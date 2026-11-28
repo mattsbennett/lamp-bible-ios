@@ -1232,8 +1232,47 @@ struct AgentRemotePanel: View {
             }
             out.append(drawn)
         }
-        replies.setObject(out, forKey: whole, cost: whole.length * 2)
-        return out
+        let relabelled = macLinksRelabelled(out)
+        replies.setObject(relabelled, forKey: whole, cost: whole.length * 2)
+        return relabelled
+    }
+
+    /// A link the Mac's agent made to a file on the Mac, which this device
+    /// can't open: one to the writing's own documents drawn as the Mac's
+    /// chat draws it — the tab's name for a file's name, ¶ for a line — and
+    /// kept as a marker nothing opens; any other Mac path no link at all, so
+    /// a tap does nothing and no preview shows the Mac's folders
+    /// (core `Documentation/WritingChatLinksPlan.md`).
+    static let writingDocumentScheme = "lamp-writing-document"
+
+    static func macLinksRelabelled(_ text: NSAttributedString) -> NSAttributedString {
+        let result = NSMutableAttributedString(attributedString: text)
+        var edits: [(NSRange, NSAttributedString)] = []
+        result.enumerateAttribute(.link, in: NSRange(location: 0, length: result.length)) { link, range, _ in
+            let destination = (link as? URL)?.absoluteString ?? (link as? String)
+            guard let destination, let target = LampWritingChatLink.target(of: destination),
+                  target.path.hasPrefix("/") else { return }
+            var attributes = result.attributes(at: range.location, effectiveRange: nil)
+            let label = (result.string as NSString).substring(with: range)
+            guard let document = LampWritingChatLink.writingDocument(of: target) else {
+                attributes[.link] = nil
+                edits.append((range, NSAttributedString(string: label, attributes: attributes)))
+                return
+            }
+            attributes[.link] = URL(string: "\(writingDocumentScheme):\(document)")
+            let name = LampWritingChatLink.tabName(of: document)
+            let shown: String
+            switch LampWritingChatLink.label(label, document: document, tabName: name) {
+            case .asWritten: shown = label
+            case .documentName(let tab): shown = tab
+            case .place: shown = LampWritingChatLink.placeMark
+            }
+            edits.append((range, NSAttributedString(string: shown, attributes: attributes)))
+        }
+        for (range, replacement) in edits.reversed() {
+            result.replaceCharacters(in: range, with: replacement)
+        }
+        return result
     }
 
     /// Replies as drawn whole, for the panel's redraws of the same text.

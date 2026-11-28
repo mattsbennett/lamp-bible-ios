@@ -144,6 +144,24 @@ final class AgentRemoteTests: XCTestCase {
         XCTAssertEqual(drawn, "Summary\n\nJohn 3 turns on a single word.\n\n•\tborn again\n•\tborn from above\n\nUnless one is born\n\nlet x = 1\n\nSee verse 3.")
     }
 
+    /// The Mac's agent links its files by the Mac's paths, which this device
+    /// can't open: a writing's documents are drawn as the Mac's chat draws
+    /// them, as inert markers, and any other Mac path is no link at all
+    /// (core WritingChatLinksPlan.md).
+    func testAMacFileLinkIsDrawnAsTheMacDrawsItAndOpensNothing() {
+        let workspace = "file:///Users/someone/Library/Application%20Support/Lamp%20Bible/Library/AgentWorkspaces/Writing/w-1"
+        let reply = "Applied in [draft.md](\(workspace)/draft.md). Trimmed ([L36](\(workspace)/draft.md#L36)), "
+            + "kept [the outline](\(workspace)/outline.md), and read [a.md](\(workspace)/context/a.md)."
+        let drawn = AgentRemotePanel.reply(reply, toolText: LampToolText(size: 16, typeface: "sans", lineSpacing: 4))
+        XCTAssertEqual(drawn.string, "Applied in Main Prose. Trimmed (¶), kept the outline, and read a.md.")
+        let text = drawn.string as NSString
+        let prose = drawn.attribute(.link, at: text.range(of: "Main Prose").location, effectiveRange: nil) as? URL
+        XCTAssertEqual(prose?.scheme, AgentRemotePanel.writingDocumentScheme)
+        XCTAssertNil(drawn.attribute(.link, at: text.range(of: "a.md").location, effectiveRange: nil))
+        let mark = drawn.attribute(.link, at: text.range(of: "¶").location, effectiveRange: nil) as? URL
+        XCTAssertEqual(mark?.scheme, AgentRemotePanel.writingDocumentScheme)
+    }
+
     /// A reply grows a piece at a time as it streams: each piece draws only
     /// its last block again, so a long reply costs no more per piece than a
     /// short one (the old reader read the whole reply again on every redraw).

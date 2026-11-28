@@ -1572,17 +1572,22 @@ struct WritingFileText: UIViewRepresentable {
         func textView(
             _ textView: UITextView, primaryActionFor textItem: UITextItem, defaultAction: UIAction
         ) -> UIAction? {
-            guard case .link(let url) = textItem.content, let index = WritingDocumentText.markIndex(url) else {
-                return defaultAction
-            }
+            guard case .link(let url) = textItem.content else { return defaultAction }
+            // A link to one of the writing's documents on the Mac: drawn as
+            // the Mac's chat draws it, and nothing here to open.
+            if url.scheme == AgentRemotePanel.writingDocumentScheme { return nil }
+            guard let index = WritingDocumentText.markIndex(url) else { return defaultAction }
             return UIAction { [weak self] _ in self?.onMark?(index) }
         }
 
         func textView(
             _ textView: UITextView, menuConfigurationFor textItem: UITextItem, defaultMenu: UIMenu
         ) -> UITextItem.MenuConfiguration? {
-            // A mark is a passage to tap, not a link to preview or copy.
-            guard case .link(let url) = textItem.content, WritingDocumentText.markIndex(url) != nil else {
+            // A mark is a passage to tap, not a link to preview or copy; nor
+            // is a document on the Mac.
+            guard case .link(let url) = textItem.content,
+                  WritingDocumentText.markIndex(url) != nil || url.scheme == AgentRemotePanel.writingDocumentScheme
+            else {
                 return UITextItem.MenuConfiguration(menu: defaultMenu)
             }
             return nil
