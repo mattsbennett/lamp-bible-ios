@@ -11,6 +11,22 @@ struct AgentRemoteWriting: Equatable, Identifiable {
     var selection: String?
     /// Sent to the Mac by a sync pass before asking.
     var syncFirst = false
+    /// Saved here on asking, so what's sent is this device's own edit.
+    var savedHere = false
+}
+
+/// What the writing's chat says while it holds sending for sync.
+enum AgentRemoteWritingSync {
+    static let sending = "Sending your latest edits to your Mac…"
+    static let finishing = "Finishing sync with your Mac…"
+
+    /// A pass running may only be taking in the Mac's own edit, which reads
+    /// as unsent here until the pass saves its records: not called this
+    /// device's edits unless it saved some, or the writing's been `judged`
+    /// with no such pass in the way.
+    static func held(savedHere: Bool, judged: Bool) -> String {
+        savedHere || judged ? sending : finishing
+    }
 }
 
 extension AgentRemoteWriting {
@@ -34,8 +50,8 @@ struct AskAssistantSheet: View {
     let writing: AgentRemoteWriting
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var client = AgentRemoteClient.shared
-    /// The latest edits are on their way to the Mac.
-    @State private var sendingEdits = false
+    /// Why sending waits, while the writing's sync is waited on.
+    @State private var syncHeld: String?
 
     var body: some View {
         NavigationStack {
@@ -44,7 +60,7 @@ struct AskAssistantSheet: View {
                 referenceLabel: writing.title,
                 toolText: .current,
                 writing: writing,
-                sendingHeld: sendingEdits ? "Sending your latest edits to your Mac…" : nil
+                sendingHeld: syncHeld
             )
             .task {
                 guard writing.syncFirst else { return }
@@ -76,14 +92,37 @@ struct AskAssistantSheet: View {
     /// revision itself, pulls if it's behind, and says so if it still is.
     private func sendEdits() async {
         guard SyncCoordinator.shared.settings.backend != .none else { return }
-        sendingEdits = true
-        defer { sendingEdits = false }
+        defer { syncHeld = nil }
+        // One deadline for all of it: best effort, the Mac checking the
+        // revision it's sent in any case.
+        let deadline = ContinuousClock.now + .seconds(120)
+        func inTime() -> Bool { !Task.isCancelled && ContinuousClock.now < deadline }
+        // A pass running may be taking in the Mac's edit, which it records as
+        // taken only once it saves its records, so until then the writing
+        // reads as unsent though nothing was edited here. What's unsent once
+        // they're saved, or with no pass running, is this device's.
+        func judged() -> Bool { !ModuleSyncManager.shared.isSyncing || LibrarySyncPass.runningPassSettled }
+        // Taken before the writing is read, so a pass that settles or ends
+        // during the read is seen to have.
+        let wasJudged = judged(), ended = LibrarySyncPass.passesEnded
+        syncHeld = AgentRemoteWritingSync.held(savedHere: writing.savedHere, judged: wasJudged)
+        guard await writing.isWaitingToGoUp() else { return }
+        if !wasJudged {
+            // That pass, not whichever is running: one it queued can start
+            // the moment it ends.
+            while inTime(), !judged(), LibrarySyncPass.passesEnded == ended {
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+            guard await writing.isWaitingToGoUp() else { return }
+        }
         // What's waited on is the writing going up, not a pass ending well:
         // one already running may have begun before the save, and one can
-        // fail elsewhere in the library with this sent.
+        // fail elsewhere in the library with this sent. A pass still running
+        // with its records unsaved is asked to be followed by another.
         var passes = 0
-        for _ in 0..<60 where passes < 3 && !Task.isCancelled {
+        while passes < 3, inTime() {
             guard await writing.isWaitingToGoUp() else { return }
+            syncHeld = AgentRemoteWritingSync.held(savedHere: writing.savedHere, judged: judged())
             do {
                 try await SyncCoordinator.shared.syncAll()
                 passes += 1

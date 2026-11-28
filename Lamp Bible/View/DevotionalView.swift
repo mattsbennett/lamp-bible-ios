@@ -1145,6 +1145,7 @@ struct DevotionalView: View {
             // Only when there's something to send: a save, now or earlier,
             // that hasn't gone up. One just made hasn't, so the sheet opens
             // without checking, and checks while it waits.
+            asked.savedHere = saving
             asked.syncFirst = saving ? true : await asked.isWaitingToGoUp()
             askingAssistant = asked
         }
