@@ -151,9 +151,19 @@ final class AgentRemoteTests: XCTestCase {
     func testAMacFileLinkIsDrawnAsTheMacDrawsItAndOpensNothing() {
         let workspace = "file:///Users/someone/Library/Application%20Support/Lamp%20Bible/Library/AgentWorkspaces/Writing/w-1"
         let reply = "Applied in [draft.md](\(workspace)/draft.md). Trimmed ([L36](\(workspace)/draft.md#L36)), "
-            + "kept [the outline](\(workspace)/outline.md), and read [a.md](\(workspace)/context/a.md)."
-        let drawn = AgentRemotePanel.reply(reply, toolText: LampToolText(size: 16, typeface: "sans", lineSpacing: 4))
-        XCTAssertEqual(drawn.string, "Applied in Main Prose. Trimmed (¶), kept the outline, and read a.md.")
+            + "kept [the outline](\(workspace)/outline.md), and read [a.md](\(workspace)/context/a.md). "
+            + "See [L40](draft.md#L40) and [my notes](my%20notes.md)."
+        let toolText = LampToolText(size: 16, typeface: "sans", lineSpacing: 4)
+        let drawn = AgentRemotePanel.reply(reply, toolText: toolText, inWriting: true)
+        XCTAssertEqual(drawn.string, "Applied in Main Prose. Trimmed (¶), kept the outline, and read a.md. See ¶ and my notes.")
+        let notes = drawn.attribute(.link, at: (drawn.string as NSString).range(of: "my notes").location, effectiveRange: nil) as? URL
+        XCTAssertEqual(notes?.scheme, AgentRemotePanel.writingDocumentScheme)
+        // Not a writing's chat: nothing is the writing's, and no file link is kept.
+        let reader = AgentRemotePanel.reply(reply, toolText: toolText)
+        XCTAssertEqual(reader.string, "Applied in draft.md. Trimmed (L36), kept the outline, and read a.md. See L40 and my notes.")
+        reader.enumerateAttribute(.link, in: NSRange(location: 0, length: reader.length)) { link, _, _ in
+            XCTAssertNil(link)
+        }
         let text = drawn.string as NSString
         let prose = drawn.attribute(.link, at: text.range(of: "Main Prose").location, effectiveRange: nil) as? URL
         XCTAssertEqual(prose?.scheme, AgentRemotePanel.writingDocumentScheme)

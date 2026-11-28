@@ -2791,7 +2791,27 @@ func finishEdges(parts: [Any], staleAtStart: Int) {
         }
 }
 
+// A chat link's place, shown with a caret: a line that is only a rule is a
+// block boundary, where typing would put a new paragraph before the rule,
+// so the caret goes to the text after it. And nothing in the text changes.
+func revealChecks(_ next: @escaping () -> Void) {
+    js("""
+    (() => { const md = 'One.\\n\\n---\\n\\nTwo.'; window.editorAPI.load(md); window.editorAPI.focus();
+      const shown = window.editorAPI.revealMarked('One.\\n\\n\\uE000---\\uE001\\n\\nTwo.');
+      const after = window.editorAPI.getContent();
+      window.editorAPI.insertFootnoteRef('9');
+      return [shown, after, window.editorAPI.getContent()] })()
+    """) { r in
+        let parts = r as? [Any] ?? []
+        check(parts.first as? Bool == true, "revealMarked finds a rule's line (read: \(String(describing: parts.first)))")
+        check(parts.count > 1 && parts[1] as? String == "One.\n\n---\n\nTwo.", "and leaves the text as it was (read: \(String(describing: parts.count > 1 ? parts[1] : nil)))")
+        check(parts.count > 2 && (parts[2] as? String)?.hasPrefix("One.\n\n---\n\n[^9]Two.") == true, "and its caret is in text, not before the rule (read: \((parts.count > 2 ? parts[2] as? String : nil).debugDescription))")
+        next()
+    }
+}
+
 probe.onReady = {
+  revealChecks {
     js("typeof window.editorAPI.load") { kind in
         let hasLoad = (kind as? String) == "function"
         print("load() present: \(hasLoad)")
@@ -2805,6 +2825,7 @@ probe.onReady = {
             }
         }
     }
+  }
 }
 view.loadFileURL(bundle, allowingReadAccessTo: bundle.deletingLastPathComponent())
 // Long enough for the review-mark cost checks, which draw and edit a
