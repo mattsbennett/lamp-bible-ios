@@ -1,6 +1,6 @@
 import './editor.css'
 import { Editor, Extension, createDocument, getMarkRange } from '@tiptap/core'
-import { EditorState, Plugin, PluginKey, TextSelection } from '@tiptap/pm/state'
+import { EditorState, Plugin, PluginKey, Selection, TextSelection } from '@tiptap/pm/state'
 import { Decoration, DecorationSet } from '@tiptap/pm/view'
 import { DOMSerializer, Fragment } from '@tiptap/pm/model'
 import { Transform } from '@tiptap/pm/transform'
@@ -2262,12 +2262,20 @@ window.editorAPI = {
     if (!byTrace || byTrace.ranges.length === 0) return false
     const { from, to } = byTrace.ranges[0]
     const doc = editor.state.doc
-    const at = Math.max(0, Math.min(from, doc.content.size))
-    editor.view.dispatch(editor.state.tr.setSelection(TextSelection.create(doc, at)).setMeta('addToHistory', false))
+    const $at = doc.resolve(Math.max(0, Math.min(from, doc.content.size)))
+    // In text, where typing goes: a place at a rule or a table's edge is a
+    // block boundary, where a caret would put a new paragraph before it.
+    const caret = Selection.findFrom($at, 1, true) || Selection.findFrom($at, -1, true)
+    if (!caret) return false
+    editor.view.dispatch(editor.state.tr.setSelection(caret).setMeta('addToHistory', false))
     editor.view.focus()
     revealCaret(editor.view)
-    // After the scroll has begun, so the flash is drawn where the words end up.
-    setTimeout(() => flashRange(editor.view, from, to), 350)
+    // After the scroll has begun, so the flash is drawn where the words end
+    // up; and only over the text it was found in.
+    const shown = editor.state.doc
+    setTimeout(() => {
+      if (editor && editor.state.doc === shown) flashRange(editor.view, from, to)
+    }, 350)
     return true
   },
 

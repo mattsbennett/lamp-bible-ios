@@ -1179,7 +1179,7 @@ struct AgentRemotePanel: View {
     }
 
     private func assistantText(_ text: String) -> some View {
-        WritingFileText(text: Self.reply(text, toolText: toolText))
+        WritingFileText(text: Self.reply(text, toolText: toolText, inWriting: client.chat?.summary.writingID != nil))
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -1205,8 +1205,10 @@ struct AgentRemotePanel: View {
     /// editor reads prose (LampProse, a soft wrap joining): its headings,
     /// lists, quotes, code and tables laid out, its emphasis and links
     /// drawn, in the panel's typeface, one text to select across.
-    static func reply(_ text: String, toolText: LampToolText) -> NSAttributedString {
-        let settings = "\(toolText.size)|\(toolText.isSerif)|\(toolText.lineSpacing)|"
+    /// `inWriting` for a writing's chat, whose links to the writing's own
+    /// documents are drawn by their tabs' names.
+    static func reply(_ text: String, toolText: LampToolText, inWriting: Bool = false) -> NSAttributedString {
+        let settings = "\(toolText.size)|\(toolText.isSerif)|\(toolText.lineSpacing)|\(inWriting)|"
         // Redrawn as it was: nothing to split or join again.
         let whole = (settings + text) as NSString
         if let drawn = replies.object(forKey: whole) { return drawn }
@@ -1232,44 +1234,47 @@ struct AgentRemotePanel: View {
             }
             out.append(drawn)
         }
-        let relabelled = macLinksRelabelled(out)
+        let relabelled = macLinksRelabelled(out, inWriting: inWriting)
         replies.setObject(relabelled, forKey: whole, cost: whole.length * 2)
         return relabelled
     }
 
     /// A link the Mac's agent made to a file on the Mac, which this device
-    /// can't open: one to the writing's own documents drawn as the Mac's
-    /// chat draws it — the tab's name for a file's name, ¶ for a line — and
-    /// kept as a marker nothing opens; any other Mac path no link at all, so
-    /// a tap does nothing and no preview shows the Mac's folders
-    /// (core `Documentation/WritingChatLinksPlan.md`).
+    /// can't open. In a writing's chat, one to the writing's own documents
+    /// is drawn as the Mac's chat draws it — the tab's name for a file's
+    /// name, ¶ for a line — and kept as a marker nothing opens. Any other
+    /// file link is no link at all, its words left as written, so a tap does
+    /// nothing and no preview shows the Mac's folders (core
+    /// `Documentation/WritingChatLinksPlan.md`).
     static let writingDocumentScheme = "lamp-writing-document"
 
-    static func macLinksRelabelled(_ text: NSAttributedString) -> NSAttributedString {
+    static func macLinksRelabelled(_ text: NSAttributedString, inWriting: Bool) -> NSAttributedString {
         let result = NSMutableAttributedString(attributedString: text)
         var edits: [(NSRange, NSAttributedString)] = []
+        // A link's whole label at once, whatever styles run through it.
         result.enumerateAttribute(.link, in: NSRange(location: 0, length: result.length)) { link, range, _ in
             let destination = (link as? URL)?.absoluteString ?? (link as? String)
-            guard let destination, let target = LampWritingChatLink.target(of: destination),
-                  target.path.hasPrefix("/") else { return }
-            var attributes = result.attributes(at: range.location, effectiveRange: nil)
-            let label = (result.string as NSString).substring(with: range)
-            guard let document = LampWritingChatLink.writingDocument(of: target) else {
-                attributes[.link] = nil
-                edits.append((range, NSAttributedString(string: label, attributes: attributes)))
+            guard let destination, let target = LampWritingChatLink.target(of: destination) else { return }
+            guard inWriting, let document = LampWritingChatLink.writingDocument(of: target),
+                  let marker = URL(string: "\(writingDocumentScheme):"
+                      + (document.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? ""))
+            else {
+                result.removeAttribute(.link, range: range)
                 return
             }
-            attributes[.link] = URL(string: "\(writingDocumentScheme):\(document)")
-            let name = LampWritingChatLink.tabName(of: document)
-            let shown: String
-            switch LampWritingChatLink.label(label, document: document, tabName: name) {
-            case .asWritten: shown = label
-            case .documentName(let tab): shown = tab
-            case .place: shown = LampWritingChatLink.placeMark
+            result.addAttribute(.link, value: marker, range: range)
+            let label = (result.string as NSString).substring(with: range)
+            let attributes = result.attributes(at: range.location, effectiveRange: nil)
+            switch LampWritingChatLink.label(label, document: document, tabName: LampWritingChatLink.tabName(of: document)) {
+            case .asWritten:
+                break
+            case .documentName(let tab):
+                edits.append((range, NSAttributedString(string: tab, attributes: attributes)))
+            case .place:
+                edits.append((range, NSAttributedString(string: LampWritingChatLink.placeMark, attributes: attributes)))
             }
-            edits.append((range, NSAttributedString(string: shown, attributes: attributes)))
         }
-        for (range, replacement) in edits.reversed() {
+        for (range, replacement) in edits.sorted(by: { $0.0.location > $1.0.location }) {
             result.replaceCharacters(in: range, with: replacement)
         }
         return result
