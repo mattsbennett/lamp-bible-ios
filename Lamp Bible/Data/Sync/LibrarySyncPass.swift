@@ -319,6 +319,7 @@ struct LibrarySyncPass {
         try database.clearPendingManifestChanges(carried + cleared, forgetting: cleared.filter {
             LampSyncFolderLayout.kind(of: $0.path) == .writingDocument && heldNow[$0.path] == nil
         })
+        Self.runningPassSettled = true
 
         if await olderDeviceIsWriting() {
             SyncCoordinator.shared.olderDeviceSyncing = true
@@ -1442,6 +1443,14 @@ extension LibrarySyncPass {
     /// change it's for: another follows it, however either was started.
     private static var passAgain = false
 
+    /// Passes ended since launch, however they ended, and whether the one
+    /// running has saved its records and cleared the changes it carried:
+    /// what a wait on it watches. The records say what's unsent from there,
+    /// before the pass's slower work after them; and a follow-up can start
+    /// the moment one ends, `isSyncing` never seen false between them.
+    private(set) static var passesEnded = 0
+    fileprivate(set) static var runningPassSettled = false
+
     /// Another pass once the one running ends.
     static func passAgainAfterThisOne() {
         passAgain = true
@@ -1487,8 +1496,10 @@ extension LibrarySyncPass {
             throw SyncError.alreadyRunning
         }
         modules.isSyncing = true
+        runningPassSettled = false
         defer {
             modules.isSyncing = false
+            passesEnded += 1
             if passAgain {
                 passAgain = false
                 schedule(on: storage, after: 0)
@@ -1658,9 +1669,12 @@ extension LibrarySyncPass {
     }
 
     /// Each collection's export digest, with the change count it was taken
-    /// at: asked again with nothing changed, the collection isn't exported.
+    /// at and which database that count came from, as `collectionExports`
+    /// keeps them: asked again with nothing changed, the collection isn't
+    /// exported.
     nonisolated private static let collectionDigests = NSLock()
-    nonisolated(unsafe) private static var collectionDigestsByID: [String: (changes: Int64, digest: String)] = [:]
+    nonisolated(unsafe) private static var collectionDigestsByID:
+        [String: (generation: UUID, changes: Int64, digest: String)] = [:]
 
     /// A collection's export digest, as a pass would send it. The count is
     /// read before the collection, so a change made while it's exported
@@ -1668,16 +1682,17 @@ extension LibrarySyncPass {
     nonisolated private static func exportDigest(ofCollection moduleID: String) -> String? {
         let database = ModuleDatabase.shared
         guard let changes = try? database.devotionalCollectionChanges(moduleID: moduleID) else { return nil }
+        let generation = database.generation
         collectionDigests.lock()
         let kept = collectionDigestsByID[moduleID]
         collectionDigests.unlock()
-        if let kept, kept.changes == changes { return kept.digest }
+        if let kept, kept.changes == changes, kept.generation == generation { return kept.digest }
         guard let module = try? database.getModule(id: moduleID),
               let exported = try? ModuleSyncManager.shared.exportDevotionalModuleToSQLite(module)
         else { return nil }
         let taken = digest(exported)
         collectionDigests.lock()
-        collectionDigestsByID[moduleID] = (changes, taken)
+        collectionDigestsByID[moduleID] = (generation, changes, taken)
         collectionDigests.unlock()
         return taken
     }

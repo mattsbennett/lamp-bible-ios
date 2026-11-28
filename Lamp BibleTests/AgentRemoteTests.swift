@@ -405,6 +405,18 @@ final class AgentRemoteTests: XCTestCase {
 
     /// A setup failure says what to do, then the Mac's own words, which
     /// are a failed preparation's and may be the system's.
+    /// A writing's chat says it's sending this device's edits only when
+    /// there are some: a pass running when nothing was saved here may only
+    /// be taking in the Mac's own edit.
+    func testAWritingsChatSaysSendingOnlyForEditsMadeHere() {
+        XCTAssertEqual(AgentRemoteWritingSync.held(savedHere: true, judged: false), AgentRemoteWritingSync.sending)
+        XCTAssertEqual(AgentRemoteWritingSync.held(savedHere: true, judged: true), AgentRemoteWritingSync.sending)
+        XCTAssertEqual(AgentRemoteWritingSync.held(savedHere: false, judged: false), AgentRemoteWritingSync.finishing)
+        // Saved earlier and still unsent once a pass has saved its records,
+        // or with none running.
+        XCTAssertEqual(AgentRemoteWritingSync.held(savedHere: false, judged: true), AgentRemoteWritingSync.sending)
+    }
+
     func testASetupFailureKeepsTheMacsWordsAsDetail() {
         let setUp = "The AI provider needs setting up on your Mac. Open Lamp Bible there to finish."
         XCTAssertEqual(AgentRemoteFailureText.text(code: LampAgentRemoteFailure.needsSetup, message: nil), setUp)
