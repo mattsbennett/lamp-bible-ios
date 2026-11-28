@@ -502,6 +502,36 @@ function goTo(view, pos) {
 // line, not its block, since a block of notes can be taller than the page.
 // A page its host lays out and scrolls doesn't scroll itself: there the host
 // has the caret's reports to follow (setReportsHeight).
+// A brief flash over the document range from…to, drawn over the page rather
+// than in it: no decoration, no transaction, nothing the history or the
+// host's text could see. It shows where a chat link led (revealMarked).
+function flashRange(view, from, to) {
+  let rects
+  try {
+    const start = view.domAtPos(from)
+    const end = view.domAtPos(Math.max(from, to))
+    const range = document.createRange()
+    range.setStart(start.node, start.offset)
+    range.setEnd(end.node, end.offset)
+    rects = [...range.getClientRects()].filter(r => r.width > 0 && r.height > 0)
+    if (rects.length === 0) rects = [view.coordsAtPos(from)].map(c => ({ left: c.left, top: c.top, width: 2, height: c.bottom - c.top }))
+  } catch (e) {
+    return
+  }
+  const boxes = rects.slice(0, 12).map(r => {
+    const box = document.createElement('div')
+    box.setAttribute('aria-hidden', 'true')
+    box.style.cssText = `position:absolute;pointer-events:none;z-index:50;border-radius:3px;`
+      + `left:${r.left + window.scrollX - 2}px;top:${r.top + window.scrollY - 1}px;`
+      + `width:${r.width + 4}px;height:${r.height + 2}px;`
+      + `background:rgba(255,214,10,.55);transition:opacity .6s ease-out .5s;opacity:1;`
+    document.body.appendChild(box)
+    return box
+  })
+  requestAnimationFrame(() => boxes.forEach(box => { box.style.opacity = '0' }))
+  setTimeout(() => boxes.forEach(box => box.remove()), 1400)
+}
+
 function revealCaret(view) {
   let coords
   try {
@@ -2219,6 +2249,28 @@ window.editorAPI = {
   // Moves to the next change still to read after the caret, or the one
   // before it, round at either end, selecting it and bringing it into view.
   // The keyboard is not raised for it. Whether there was one.
+  // Shows the place a host marked in this page's text — its Markdown with a
+  // marker at each edge (LampWritingReview.markedMarkdown), as for review
+  // marks — with the caret at its start, its line in the middle of the view,
+  // and a brief flash over it. A chat link to the writing leads here. Never
+  // a selection, which the first keystroke would replace; no history step;
+  // nothing in the text changes. False where the page holds another text or
+  // the place could not be found in it.
+  revealMarked(markedMarkdown) {
+    if (!editor || currentMode !== 'richtext' || typeof markedMarkdown !== 'string') return false
+    const byTrace = placeByTrace(markedMarkdown, currentTrace())
+    if (!byTrace || byTrace.ranges.length === 0) return false
+    const { from, to } = byTrace.ranges[0]
+    const doc = editor.state.doc
+    const at = Math.max(0, Math.min(from, doc.content.size))
+    editor.view.dispatch(editor.state.tr.setSelection(TextSelection.create(doc, at)).setMeta('addToHistory', false))
+    editor.view.focus()
+    revealCaret(editor.view)
+    // After the scroll has begun, so the flash is drawn where the words end up.
+    setTimeout(() => flashRange(editor.view, from, to), 350)
+    return true
+  },
+
   goToReviewMark(forward) {
     if (!editor) return false
     const { ranges } = reviewKey.getState(editor.state)
