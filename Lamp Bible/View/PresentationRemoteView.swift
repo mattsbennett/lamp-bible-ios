@@ -528,11 +528,14 @@ struct PresentationRemoteView: View {
             aspectRatio: state.aspectRatio
         )
         return VStack(alignment: .leading, spacing: PresenterLayout.columnSpacing) {
-            if let slide = state.currentSlide {
+            // The slide as arranged, where the Mac composes it (`shown…`):
+            // `currentSlide` is then the arrangement's projection, for a
+            // phone that draws no composition.
+            if let slide = state.shownSlide {
                 LampPresentationSlideCanvas(slide: slide, style: style, compact: compact)
                     // As far into its reveal as the room has seen; the next
                     // slide, below, is drawn whole.
-                    .revealed(atStep: state.currentRevealStep)
+                    .revealed(atStep: state.shownRevealStep)
                     .aspectRatio(state.aspectRatio.ratio, contentMode: .fit)
                     .clipShape(RoundedRectangle(cornerRadius: 14))
                     .shadow(color: .black.opacity(0.18), radius: 12, y: 5)
@@ -548,7 +551,7 @@ struct PresentationRemoteView: View {
                     }
             }
 
-            if showsNext, let next = state.nextSlide {
+            if showsNext, let next = state.shownNextSlide {
                 HStack(spacing: 12) {
                     LampPresentationSlideCanvas(slide: next, style: style, compact: true)
                         .aspectRatio(state.aspectRatio.ratio, contentMode: .fit)
@@ -580,7 +583,7 @@ struct PresentationRemoteView: View {
             Divider()
 
             ScrollView {
-                if let notes = state.currentSlide?.speakerNotes,
+                if let notes = state.shownSlide?.speakerNotes,
                    !notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Text(notes)
                         .font(.system(size: UIFontMetrics(forTextStyle: .body).scaledValue(for: notesFontSize)))
@@ -593,7 +596,7 @@ struct PresentationRemoteView: View {
                 }
             }
             // A new slide's notes are read from their start.
-            .id(state.currentSlide?.id)
+            .id(state.shownSlide?.id)
         }
         .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -666,8 +669,8 @@ struct PresentationRemoteView: View {
 
     /// Whether the room has come to the current slide's clip.
     private static func clipReached(in state: LampPresentationRemoteState) -> Bool {
-        guard let slide = state.currentSlide, let clip = slide.playedClip else { return false }
-        return slide.revealPlan.isPlaying(clip, atStep: state.currentRevealStep)
+        guard let slide = state.shownSlide, let clip = slide.playedClip else { return false }
+        return slide.revealPlan.isPlaying(clip, atStep: state.shownRevealStep)
     }
 
     private func failureView(_ message: String) -> some View {
