@@ -484,6 +484,31 @@ class ModuleSyncManager: ObservableObject {
         }
     }
 
+    /// Copies a commentary volume's front-matter sections, where it has
+    /// them: one built before core's step 4 has no such table, and a 2.2
+    /// volume's is empty. A series file's rows are named for the module
+    /// they're installed as, as its units are, and so is the parent each
+    /// names.
+    static func copyCommentaryFrontMatter(
+        from dbAlias: String,
+        standaloneModuleId: String?,
+        in db: Database
+    ) throws {
+        let present = try Bool.fetchOne(db, sql: """
+            SELECT EXISTS (SELECT 1 FROM \(dbAlias).sqlite_master WHERE type = 'table' AND name = 'commentary_front_matter')
+            """) ?? false
+        guard present else { return }
+        try copyCompiled(
+            "commentary_front_matter", of: .commentary, from: dbAlias,
+            filling: standaloneModuleId == nil ? [:] : [
+                "id": ":module || ':' || id", "module_id": ":module",
+                "parent_id": ":module || ':' || parent_id",
+            ],
+            order: "rowid",
+            arguments: ["module": standaloneModuleId], in: db
+        )
+    }
+
     /// A dictionary's own account of its publication, kept beside its
     /// entry in `modules`.
     static let dictionaryBibliography = ["editor", "publisher", "year", "isbn", "language"]
@@ -630,6 +655,7 @@ class ModuleSyncManager: ObservableObject {
 
                     // Copy commentary units (standalone format - no module_id column)
                     try Self.copyCommentaryUnits(from: dbAlias, standaloneModuleId: fileInfo.id, in: db)
+                    try Self.copyCommentaryFrontMatter(from: dbAlias, standaloneModuleId: fileInfo.id, in: db)
                 }
             } else {
                 // Traditional format with module_id in tables
@@ -651,6 +677,7 @@ class ModuleSyncManager: ObservableObject {
 
                 // Copy commentary units
                 try Self.copyCommentaryUnits(from: dbAlias, standaloneModuleId: nil, in: db)
+                try Self.copyCommentaryFrontMatter(from: dbAlias, standaloneModuleId: nil, in: db)
             }
 
         case .book:
@@ -2215,6 +2242,7 @@ enum CompiledModuleLanding {
         switch (kind, compiled) {
         case (.book, "book_modules"), (.book, "book_sections"),
              (.commentary, "commentary_books"), (.commentary, "commentary_units"),
+             (.commentary, "commentary_front_matter"),
              (.dictionary, "dictionary_entries"),
              (.plan, "plans"), (.plan, "plan_days"),
              (.quiz, "quiz_modules"):

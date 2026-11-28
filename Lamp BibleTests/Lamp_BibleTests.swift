@@ -2971,6 +2971,173 @@ final class CompiledModuleLandingTests: XCTestCase {
             XCTAssertEqual(dictionaryRow["language"] as String?, "en")
         }
     }
+
+    /// A commentary compiled by core, given what a 2.3 volume adds, as no
+    /// compiler writes yet: media, a unit's blocks and declared id, and two
+    /// front-matter sections, one inside the other. `id` names a single
+    /// volume, or with `series` a series file holding one volume of
+    /// Genesis. With `preStep4`, the file is as one built before those were
+    /// stored.
+    private func installRichCommentary(id: String, series: Bool, preStep4: Bool = false) async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let volumes = folder.appendingPathComponent("volumes", isDirectory: true)
+        try FileManager.default.createDirectory(at: volumes, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let body = #"""
+             "book": "Gen", "bookNumber": 1,
+             "chapters": [{"chapter": 1, "sections": [{"title": "C", "sv": 1001001, "ev": 1001002,
+               "pericopae": [{"title": "B", "sv": 1001001, "ev": 1001002,
+                 "verses": [{"sv": 1001001, "commentary": [{"type": "paragraph", "text": "A note"}]}]}]}]}]}
+            """#
+        let compiled = folder.appendingPathComponent("\(id).lamp")
+        if series {
+            let manifest = #"""
+                {"meta": {"schemaVersion": "1.0", "id": "\#(id)", "type": "commentary-series", "name": "Rich", "abbreviation": "\#(id)"},
+                 "volumes": [{"id": "\#(id)_Gen", "book": "Gen", "bookNumber": 1, "title": "Genesis"}]}
+                """#
+            let volume = #"{"meta": {"schemaVersion": "2.2", "id": "\#(id)_Gen", "type": "commentary", "seriesAbbrev": "\#(id)", "seriesFull": "Rich", "title": "Genesis"},"# + body
+            try Data(manifest.utf8).write(to: folder.appendingPathComponent("series.json"))
+            try Data(volume.utf8).write(to: volumes.appendingPathComponent("\(id)_Gen.json"))
+            _ = try LampModuleCompiler().compileSeries(
+                seriesURL: folder.appendingPathComponent("series.json"), volumesDirectory: volumes, destinationURL: compiled
+            )
+        } else {
+            let volume = #"{"meta": {"schemaVersion": "2.2", "id": "\#(id)", "type": "commentary", "seriesAbbrev": "RV", "seriesFull": "Rich", "title": "Genesis"},"# + body
+            _ = try LampModuleCompiler().compile(data: Data(volume.utf8), sourceFilename: "\(id).json", destinationURL: compiled)
+        }
+        let sqlite = folder.appendingPathComponent("module.sqlite")
+        try LampZlib.decompress(Data(contentsOf: compiled), to: sqlite)
+        let queue = try DatabaseQueue(path: sqlite.path)
+        try await queue.write { db in
+            XCTAssertEqual(try db.tableExists("series_meta"), series, "compiled as the format meant")
+            if preStep4 {
+                try db.execute(sql: """
+                    DROP TABLE commentary_front_matter_fts;
+                    DROP TABLE commentary_front_matter;
+                    ALTER TABLE commentary_books DROP COLUMN media_json;
+                    ALTER TABLE commentary_units DROP COLUMN blocks_json;
+                    ALTER TABLE commentary_units DROP COLUMN declared_id;
+                    """)
+                return
+            }
+            try db.execute(sql: """
+                UPDATE commentary_books SET media_json = '[{"id":"m1","type":"image","filename":"one.png"}]';
+                UPDATE commentary_units SET blocks_json = '[{"type":"image","mediaId":"m1"}]', declared_id = 'prologue'
+                    WHERE rowid = (SELECT min(rowid) FROM commentary_units);
+                """)
+            // The owner is the module in a volume, the series in a series file.
+            let intro = "\(id):1:front:intro", date = "\(id):1:front:date"
+            let rows: [(String, String, String?, String, Int, String)] = [
+                (intro, "intro", nil, "Introduction", 0, "An introduction."),
+                (date, "date", intro, "Date", 1, "Written late."),
+            ]
+            for (order, row) in rows.enumerated() {
+                let columns = (series ? [] : ["module_id"]) + [
+                    "id", "book_number", "section_id", "parent_id", "title", "depth", "order_index", "blocks_json", "search_text",
+                ]
+                let values: [(any DatabaseValueConvertible)?] = (series ? [] : [id]) + [
+                    row.0, 1, row.1, row.2, row.3, row.4, order,
+                    #"[{"type":"paragraph","content":{"text":"x"}}]"#, row.5,
+                ]
+                try db.execute(
+                    sql: "INSERT INTO commentary_front_matter (\(columns.joined(separator: ", "))) VALUES (\(columns.map { _ in "?" }.joined(separator: ", ")))",
+                    arguments: StatementArguments(values)
+                )
+            }
+        }
+        try queue.close()
+        let url = folder.appendingPathComponent("given", isDirectory: true).appendingPathComponent("\(id).lamp")
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try LampZlib.compress(fileAt: sqlite, to: url)
+        try await ModuleSyncManager.shared.importModuleFromFile(url: url, moduleType: .commentary)
+    }
+
+    /// What a 2.3 commentary adds arrives, in a series file and in a volume
+    /// naming its module: a series file's front matter is named for the
+    /// module it's installed as, parent and all. Its search index finds a
+    /// section, and keeps exact through a reinstall and a removal. A file
+    /// from before any of it installs without.
+    func testACommentarysBlocksMediaAndFrontMatterArrive() async throws {
+        let suffix = UUID().uuidString.prefix(6).uppercased()
+        let series = "LRS\(suffix)", volume = "landing-rich-volume-\(suffix.lowercased())"
+        let older = "LRO\(suffix)"
+        defer {
+            for id in [series, volume, older] { remove(.commentary, id: id) }
+            try? database.write { db in
+                try db.execute(sql: "DELETE FROM commentary_series WHERE id IN (?, ?)", arguments: [series, older])
+            }
+        }
+
+        func frontMatter(_ id: String) throws -> [Row] {
+            try database.read { db in
+                try Row.fetchAll(db, sql: """
+                    SELECT id, parent_id, section_id, depth, order_index FROM commentary_front_matter
+                    WHERE module_id = ? ORDER BY order_index
+                    """, arguments: [id])
+            }
+        }
+        func found(_ id: String, _ query: String) throws -> [String] {
+            try database.read { db in
+                try String.fetchAll(db, sql: """
+                    SELECT f.section_id FROM commentary_front_matter_fts
+                    JOIN commentary_front_matter f ON f.rowid = commentary_front_matter_fts.rowid
+                    WHERE commentary_front_matter_fts MATCH ? AND f.module_id = ?
+                    """, arguments: [query, id])
+            }
+        }
+        func assertIndexExact(file: StaticString = #filePath, line: UInt = #line) throws {
+            // A check FTS5 takes as a write.
+            try database.write { db in
+                XCTAssertNoThrow(try db.execute(sql: """
+                    INSERT INTO commentary_front_matter_fts(commentary_front_matter_fts, rank) VALUES ('integrity-check', 1)
+                    """), "the index agrees with its sections", file: file, line: line)
+            }
+        }
+
+        for (id, isSeries) in [(series, true), (volume, false)] {
+            try await installRichCommentary(id: id, series: isSeries)
+            // Twice: a reinstall replaces the sections rather than adding.
+            try await installRichCommentary(id: id, series: isSeries)
+
+            let rows = try frontMatter(id)
+            XCTAssertEqual(rows.map { $0["section_id"] as String }, ["intro", "date"], id)
+            XCTAssertEqual(rows.map { $0["depth"] as Int }, [0, 1], id)
+            let ids = rows.map { $0["id"] as String }
+            XCTAssertEqual(rows.map { $0["parent_id"] as String? }, [nil, ids.first], "\(id): the parent is named as its section is")
+            // A series file's, written by the series, are named here for
+            // the module as well, as its units are.
+            let owner = isSeries ? "\(series):\(series)" : volume
+            XCTAssertEqual(ids, ["\(owner):1:front:intro", "\(owner):1:front:date"])
+            XCTAssertEqual(try found(id, "late"), ["date"], id)
+
+            try database.read { db in
+                let media = try String.fetchOne(db, sql: "SELECT media_json FROM commentary_books WHERE module_id = ?", arguments: [id])
+                XCTAssertEqual(media?.contains("one.png"), true, id)
+                let unit = try Row.fetchOne(db, sql: """
+                    SELECT blocks_json, declared_id FROM commentary_units WHERE module_id = ? AND declared_id IS NOT NULL
+                    """, arguments: [id])
+                XCTAssertEqual(unit?["declared_id"] as String?, "prologue", id)
+                XCTAssertEqual((unit?["blocks_json"] as String?)?.contains("m1"), true, id)
+            }
+        }
+        try assertIndexExact()
+
+        // Removed, its sections go, from the index too.
+        try database.deleteAllEntriesForModule(moduleId: series)
+        try database.deleteModule(id: series)
+        XCTAssertEqual(try frontMatter(series).count, 0)
+        XCTAssertEqual(try found(series, "late"), [])
+        try database.deleteModule(id: volume)
+        XCTAssertEqual(try frontMatter(volume).count, 0, "a module's sections go with it")
+        try assertIndexExact()
+
+        try await installRichCommentary(id: older, series: true, preStep4: true)
+        XCTAssertEqual(try frontMatter(older).count, 0)
+        let units = try database.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM commentary_units WHERE module_id = ?", arguments: [older]) ?? 0
+        }
+        XCTAssertGreaterThan(units, 0, "a module from before step 4 still installs")
+    }
 }
 
 final class ModuleDatabaseWriteTests: XCTestCase {

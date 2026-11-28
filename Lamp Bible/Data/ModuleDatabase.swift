@@ -1700,7 +1700,56 @@ class ModuleDatabase {
             }
         }
 
+        // Commentary format 2.3, as core's compiled schema has it from step 4
+        // (c436d82): a volume's media, a unit's blocks and the id its author
+        // gave it, and front matter as sections of its own with its own
+        // search index. A 2.2 module leaves the columns empty and the table
+        // without rows; one built before step 4 has neither.
+        migrator.registerMigration("v46_commentary_blocks_media_front_matter") { db in
+            let added = [
+                ("commentary_books", "media_json"),
+                ("commentary_units", "blocks_json"), ("commentary_units", "declared_id"),
+            ]
+            for (table, column) in added {
+                guard try db.tableExists(table),
+                      try !db.columns(in: table).contains(where: { $0.name == column })
+                else { continue }
+                try db.execute(sql: "ALTER TABLE \(table) ADD COLUMN \(column) TEXT")
+            }
+            try Self.createCommentaryFrontMatter(in: db)
+        }
+
         return migrator
+    }
+
+    /// A commentary volume's front-matter sections, one row each, as core
+    /// compiles them (`LampModuleCompiledSchema`, `commentary_front_matter`),
+    /// with the module they belong to: a series file names none, and its rows
+    /// are given it on import. `parent_id` names another row's `id`;
+    /// `order_index` runs through the volume in reading order, `depth` from
+    /// 0 at the top. Searched by `commentary_front_matter_fts`, the name
+    /// core's search looks for.
+    static func createCommentaryFrontMatter(in db: Database) throws {
+        guard try !db.tableExists("commentary_front_matter") else { return }
+        try db.execute(sql: """
+            CREATE TABLE commentary_front_matter (
+                id TEXT PRIMARY KEY,
+                module_id TEXT NOT NULL REFERENCES modules(id) ON DELETE CASCADE,
+                book_number INTEGER NOT NULL,
+                section_id TEXT NOT NULL,
+                parent_id TEXT,
+                title TEXT NOT NULL,
+                depth INTEGER NOT NULL,
+                order_index INTEGER NOT NULL,
+                blocks_json TEXT NOT NULL,
+                search_text TEXT NOT NULL DEFAULT ''
+            );
+            CREATE UNIQUE INDEX idx_comm_front_section ON commentary_front_matter(module_id, book_number, section_id);
+            CREATE INDEX idx_comm_front_parent ON commentary_front_matter(parent_id, order_index);
+            """)
+        let index = ExternalContentSearchIndex.commentaryFrontMatter
+        try db.execute(sql: index.createIndexSQL(named: index.name))
+        try index.installTriggers(in: db)
     }
 
     /// Renames the writing collection from format 3's `devotionals` to
@@ -3044,6 +3093,7 @@ class ModuleDatabase {
     static func deleteAllEntriesForModule(moduleId: String, in db: Database) throws {
         try db.execute(sql: "DELETE FROM dictionary_entries WHERE module_id = ?", arguments: [moduleId])
         try db.execute(sql: "DELETE FROM commentary_units WHERE module_id = ?", arguments: [moduleId])
+        try db.execute(sql: "DELETE FROM commentary_front_matter WHERE module_id = ?", arguments: [moduleId])
         try db.execute(sql: "DELETE FROM commentary_books WHERE module_id = ?", arguments: [moduleId])
         try db.execute(sql: "DELETE FROM devotional_entries WHERE module_id = ?", arguments: [moduleId])
         try db.execute(sql: "DELETE FROM note_entries WHERE module_id = ?", arguments: [moduleId])
@@ -3092,6 +3142,7 @@ class ModuleDatabase {
         try dbQueue.write { db in
             // Delete units first (foreign key constraint)
             try db.execute(sql: "DELETE FROM commentary_units WHERE module_id = ?", arguments: [moduleId])
+            try db.execute(sql: "DELETE FROM commentary_front_matter WHERE module_id = ?", arguments: [moduleId])
             // Delete the book record
             try db.execute(sql: "DELETE FROM commentary_books WHERE module_id = ?", arguments: [moduleId])
         }
@@ -4513,11 +4564,19 @@ struct ExternalContentSearchIndex: Equatable {
         columns: ["title", "search_text", "footnotes_text"], tokenize: nil
     )
 
+    /// A commentary volume's front-matter sections by title and text, as
+    /// core names the index and its columns.
+    static let commentaryFrontMatter = ExternalContentSearchIndex(
+        name: "commentary_front_matter_fts", content: "commentary_front_matter", rowid: "rowid",
+        columns: ["title", "search_text"], tokenize: nil
+    )
+
     static let all: [ExternalContentSearchIndex] = [
         .init(name: "translation_verses_fts", content: "translation_verses", rowid: "id",
               columns: ["text"], tokenize: "unicode61 remove_diacritics 2"),
         dictionary,
         commentary,
+        commentaryFrontMatter,
         .init(name: "note_fts", content: "note_entries", rowid: "rowid",
               columns: ["title", "search_text"], tokenize: nil),
     ]
