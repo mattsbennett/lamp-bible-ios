@@ -942,15 +942,6 @@ private struct StatusButtonStyle: ViewModifier {
     }
 }
 
-extension CommentaryUnit {
-    /// Spaced as a heading: no introduction, translation or commentary under
-    /// it. For the cell's padding only: which units head others, and how
-    /// they fold, is core's (`LampCommentaryOutline`).
-    var isSpacedAsHeading: Bool {
-        introduction == nil && translation == nil && commentary == nil
-    }
-}
-
 /// Cell view for displaying a commentary unit
 struct CommentaryUnitCell: View {
     let row: CommentaryPanelRow
@@ -988,7 +979,7 @@ struct CommentaryUnitCell: View {
 
     private var unitView: some View {
         CommentaryUnitView(
-            unit: row.body,
+            unit: row.drawn,
             abbreviations: row.abbreviations,
             style: .tool(text),
             onScriptureTap: onScriptureTap,
@@ -2441,7 +2432,7 @@ struct ToolPanelView: View {
     @ViewBuilder
     private func commentaryScrollView(rows: [CommentaryPanelRow]) -> some View {
         UIKitVerseList(
-            items: rows.map { (verse: $0.body.sv, data: $0) },
+            items: rows.map { (verse: $0.unit.startReference, data: $0) },
             cellContent: { row in
                 CommentaryUnitCell(
                     row: row,
@@ -2462,8 +2453,8 @@ struct ToolPanelView: View {
                 .padding(.horizontal, 20)
                 // A heading with nothing under it sits close to the next, so
                 // a run of outline headings doesn't fill the panel.
-                .padding(.top, row.body.isSpacedAsHeading ? 6 : 10)
-                .padding(.bottom, row.body.isSpacedAsHeading ? 0 : 10)
+                .padding(.top, row.drawn.isSpacedAsHeading ? 6 : 10)
+                .padding(.bottom, row.drawn.isSpacedAsHeading ? 0 : 10)
             },
             listId: "commentary_\(book)_\(startChapter ?? chapter)_\(endChapter ?? chapter)_\(selectedCommentarySeries)_\(toolTextKey)",
             additionalTopOffset: 0,
@@ -2494,9 +2485,10 @@ struct ToolPanelView: View {
     /// rows there too. Applied only if the panel still asks for them: a
     /// later request's load may finish first.
     /// The rows for `request`, bundled series first; nil if cancelled, which
-    /// is never taken for "not in the bundle". `@concurrent`, so it reads
-    /// off the main actor: with approachable concurrency a plain nonisolated
-    /// async function runs on its caller's.
+    /// is never taken for "not in the bundle". It reads off the main actor:
+    /// the app target doesn't set approachable concurrency, so a plain
+    /// nonisolated async function already leaves its caller's actor, and
+    /// `@concurrent` keeps it off main should that setting be turned on.
     @concurrent nonisolated private static func readCommentaryRows(
         _ request: CommentaryPanelRequest,
         bundled: BundledModuleDatabase,
@@ -2511,9 +2503,7 @@ struct ToolPanelView: View {
         ))
         if Task.isCancelled { return nil }
         guard let content else { return (false, []) }
-        return (true, CommentaryPanelPages.rows(
-            pages: content.pages, bodies: content.bodies, abbreviations: content.book.abbreviations
-        ))
+        return (true, CommentaryPanelPages.rows(pages: content.pages, abbreviations: content.book.abbreviations))
     }
 
     private func loadCommentaryContent(_ request: CommentaryPanelRequest) async {
@@ -2590,13 +2580,7 @@ struct ToolPanelView: View {
         var index = 0
 
         for row in rows {
-            let unit = row.body
-            let fields: [(CommentaryScriptureOccurrence.Field, AnnotatedText?)] = [
-                (.introduction, unit.introduction),
-                (.translation, unit.translation),
-                (.commentary, unit.commentary),
-            ]
-            for case let (field, text?) in fields {
+            for case let .text(field, text) in row.drawn.parts {
                 for (item, start) in parseAnnotatedTextItems(text, startIndex: &index) {
                     items.append(item)
                     if case .verse = item.type {
