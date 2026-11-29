@@ -1,0 +1,96 @@
+import SwiftUI
+import LampModuleKit
+
+/// Sets a book's text as the phone shows it, from what core says each stretch
+/// is (`LampBookTextResolver`): links in the forms this reader opens, footnote
+/// markers small and raised, page markers small and grey, original-language
+/// words in their colour.
+///
+/// Small capitals are not set here: they take the face, scale and weight of
+/// wherever the text is drawn, which only the view knows
+/// (`settingSmallCaps(in:font:)`, drawn by `BookInlineText`).
+struct BookTextStyler: Sendable {
+    let footnoteNumbers: [String: Int]
+    let fontSize: Double
+
+    static func footnoteURL(_ id: String) -> URL? {
+        id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)
+            .flatMap { URL(string: "lampbible://book-footnote/\($0)") }
+    }
+
+    func text(_ content: BookAnnotatedText) -> AttributedString {
+        var value = LampBookTextResolver.resolve(content, footnoteNumbers: footnoteNumbers, containingKind: "book")
+
+        // Before the book's own links are added: only a link to the web
+        // leaves the app, so only it is underlined.
+        let webLinks = value.runs[AttributeScopes.FoundationAttributes.LinkAttribute.self]
+            .compactMap { run in run.0 == nil ? nil : run.1 }
+        for range in webLinks { value[range].underlineStyle = .single }
+
+        let passages = value.runs[LampBookTextAttributes.Scripture.self]
+            .compactMap { run in run.0.map { ($0, run.1) } }
+        for (passage, range) in passages { value[range].link = passage.verseURL }
+
+        let marks = value.runs[LampBookTextAttributes.Footnote.self]
+            .compactMap { run in run.0.map { ($0, run.1) } }
+        for (mark, range) in marks {
+            value[range].link = Self.footnoteURL(mark.id)
+            if mark.isMarker {
+                value[range].font = Font.system(size: fontSize * 0.68, weight: .medium)
+                value[range].baselineOffset = fontSize * 0.3
+            }
+        }
+
+        let words = value.runs[LampBookTextAttributes.OriginalLanguage.self]
+            .compactMap { run in run.0.map { ($0, run.1) } }
+        for (word, range) in words {
+            value[range].foregroundColor = Color.lampOriginalLanguage
+            value[range].underlineStyle = .single
+            if let key = word.strongs,
+               let encodedKey = key.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) {
+                value[range].link = URL(string: "lampbible://strongs/\(encodedKey)")
+            }
+        }
+
+        let underlined = value.runs[LampBookTextAttributes.Underline.self]
+            .compactMap { run in run.0 == true ? run.1 : nil }
+        for range in underlined { value[range].underlineStyle = .single }
+
+        let pages = value.runs[LampBookTextAttributes.Page.self]
+            .compactMap { run in run.0 == nil ? nil : run.1 }
+        for range in pages {
+            value[range].font = Font.system(size: fontSize * 0.7)
+            value[range].foregroundColor = Color.secondary
+        }
+        return value
+    }
+
+    /// The text with each small-capital run (`bookSmallCaps`) set in small
+    /// capitals of `font`, the face the text is drawn in, and every other run
+    /// left as it was. Books mark the capitals as written ("ORD" in "LORD"),
+    /// so capitals become small ones; lowercase letters do too, should a book
+    /// mark them. A face with no small capitals draws the letters as written:
+    /// the system's sans italic has none, so a quotation's "LORD" stays in
+    /// full capitals in the sans typeface.
+    static func settingSmallCaps(in text: AttributedString, font: Font) -> AttributedString {
+        let ranges = text.runs[LampBookTextAttributes.SmallCaps.self]
+            .compactMap { run in run.0 == true ? run.1 : nil }
+        guard !ranges.isEmpty else { return text }
+        var text = text
+        for range in ranges { text[range].font = font.smallCaps() }
+        return text
+    }
+}
+
+/// A book's inline text, drawn in `font` with its small capitals in that
+/// same face: the one place the reader's prose, list items, table cells and
+/// footnotes turn a styled text into a `Text`.
+struct BookInlineText: View {
+    let text: AttributedString
+    let font: Font
+
+    var body: some View {
+        Text(BookTextStyler.settingSmallCaps(in: text, font: font))
+            .font(font)
+    }
+}
