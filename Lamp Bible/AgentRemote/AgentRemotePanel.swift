@@ -1253,8 +1253,12 @@ struct AgentRemotePanel: View {
         var edits: [(NSRange, NSAttributedString)] = []
         // A link's whole label at once, whatever styles run through it.
         result.enumerateAttribute(.link, in: NSRange(location: 0, length: result.length)) { link, range, _ in
-            let destination = (link as? URL)?.absoluteString ?? (link as? String)
-            guard let destination, let target = LampWritingChatLink.target(of: destination) else { return }
+            guard let destination = (link as? URL)?.absoluteString ?? (link as? String) else { return }
+            guard let target = LampWritingChatLink.target(of: destination) else {
+                // A file elsewhere, `file://otherhost/…`, is no more this device's.
+                if destination.lowercased().hasPrefix("file:") { result.removeAttribute(.link, range: range) }
+                return
+            }
             guard inWriting, let document = LampWritingChatLink.writingDocument(of: target),
                   let marker = URL(string: "\(writingDocumentScheme):"
                       + (document.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? ""))
