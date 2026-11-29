@@ -22,9 +22,12 @@ enum BookFigureParts {
     static func parts(of figure: BookContentBlock) -> [Part] {
         guard figure.type == "figure" else { return [] }
         var parts: [Part] = []
-        if let title = figure.title?.annotatedText { parts.append(.title(title)) }
-        if let subtitle = figure.subtitle?.annotatedText { parts.append(.subtitle(subtitle)) }
-        if let caption = figure.caption?.annotatedText { parts.append(.caption(caption)) }
+        // A part with nothing in it draws nothing, as core counts parts
+        // (`LampBookDrawnText.drawsContentInstead`): drawn, an empty title
+        // left a blank line above the caption.
+        if let title = drawn(figure.title?.annotatedText) { parts.append(.title(title)) }
+        if let subtitle = drawn(figure.subtitle?.annotatedText) { parts.append(.subtitle(subtitle)) }
+        if let caption = drawn(figure.caption?.annotatedText) { parts.append(.caption(caption)) }
         // The figure's own colours first, then each child table's after
         // the ones before it, so no two entries on one figure share one.
         let key = BookLegend.key(figure.legend)
@@ -33,9 +36,18 @@ enum BookFigureParts {
             parts.append(.child(child, BookLegend.Scope(outer: key, firstColor: nextColor)))
             if child.type == "table" { nextColor += BookLegend.key(child.legend).count }
         }
-        parts += figure.notes.map(Part.note)
+        parts += figure.notes.compactMap(drawn).map(Part.note)
         if !key.isEmpty { parts.append(.legend(key)) }
         return parts
+    }
+
+    /// `text`, unless it is empty through and through: no words, footnote
+    /// marker or annotation. Never one core says draws, which also needs an
+    /// annotation to be a page marker or a picture's.
+    private static func drawn(_ text: BookAnnotatedText?) -> BookAnnotatedText? {
+        guard let text else { return nil }
+        if text.text.isEmpty, text.footnoteReferences.isEmpty, text.annotations.isEmpty { return nil }
+        return text
     }
 
     /// Every text `block` draws, in the order it draws them, through the
@@ -43,7 +55,7 @@ enum BookFigureParts {
     static func drawnTexts(of block: BookContentBlock) -> [BookAnnotatedText] {
         switch block.type {
         case "figure":
-            if drawsContentInstead(block) { return block.content.map { [$0] } ?? [] }
+            if LampBookDrawnText.drawsContentInstead(block) { return block.content.map { [$0] } ?? [] }
             return parts(of: block).flatMap(texts(of:))
         case "table":
             let columnCount = LampBookTableLayout.resolvedColumnCount(declared: block.columnCount, rows: block.rows)
@@ -58,16 +70,6 @@ enum BookFigureParts {
         default:
             return block.content.map { [$0] } ?? []
         }
-    }
-
-    /// Whether a figure is drawn as its stored `content` after all: one a
-    /// book compiled before the projection holds with only authored
-    /// `content` and no parts, which the old reader drew and its parts
-    /// would draw as nothing. Content of only a footnote or page marker,
-    /// with no words, still draws its marker.
-    static func drawsContentInstead(_ figure: BookContentBlock) -> Bool {
-        guard figure.type == "figure", parts(of: figure).isEmpty, let content = figure.content else { return false }
-        return !content.text.isEmpty || !content.annotations.isEmpty || !content.footnoteReferences.isEmpty
     }
 
     /// Whether `block` draws a text core's section index doesn't list: a

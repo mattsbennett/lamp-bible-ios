@@ -1553,7 +1553,7 @@ struct BookBlockView: View {
         case "figure":
             // By its parts, never its `content`: that is the projection a
             // compiler writes for readers that know no figures.
-            if BookFigureParts.drawsContentInstead(block) {
+            if LampBookDrawnText.drawsContentInstead(block) {
                 // A figure stored before the projection, with only its
                 // authored `content`: drawn as the default case draws one.
                 prose(block.content, leadIn: leadIn)
