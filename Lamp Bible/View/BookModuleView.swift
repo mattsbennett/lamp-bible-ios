@@ -1526,16 +1526,12 @@ private struct BookListItemView: View {
 /// wrapping in them. Wider tables scroll sideways, a fixed width to a column:
 /// in a sideways scroll a cell would otherwise run its text out on one line.
 /// Each cell sits at the column it names (`LampBookTableLayout`), so a row
-/// missing a cell keeps the rest under their headings.
+/// missing a cell keeps the rest under their headings, and reaches down the
+/// rows its `rowSpan` names, as far as core's grid lets it.
 private struct BookTableView: View {
     let block: BookContentBlock
     let document: BookSectionDocument
     let style: BookTextStyle
-
-    private enum ColumnSizing {
-        case shares([Double], minimums: [CGFloat])
-        case fixed(CGFloat)
-    }
 
     private var columnCount: Int {
         LampBookTableLayout.resolvedColumnCount(declared: block.columnCount, rows: block.rows)
@@ -1561,27 +1557,6 @@ private struct BookTableView: View {
         return widths.map { $0 + 20 }
     }
 
-    /// Widths by share, with any column too narrow for its longest word
-    /// widened, up to most of the table, at the others' expense.
-    private static func columnWidths(
-        available: CGFloat,
-        shares: [Double],
-        minimums: [CGFloat]
-    ) -> [CGFloat] {
-        var widths: [CGFloat] = shares.map { available * CGFloat($0) }
-        let narrow = Set(widths.indices.filter { widths[$0] < minimums[$0] })
-        guard !narrow.isEmpty else { return widths }
-        for index in narrow { widths[index] = min(minimums[index], available * 0.6) }
-        let taken = narrow.reduce(CGFloat(0)) { $0 + widths[$1] }
-        let others = widths.indices.filter { !narrow.contains($0) }
-        let otherShare = others.reduce(0.0) { $0 + shares[$1] }
-        guard otherShare > 0 else { return widths }
-        for index in others {
-            widths[index] = max(available - taken, 0) * CGFloat(shares[index] / otherShare)
-        }
-        return widths
-    }
-
     var body: some View {
         if columnCount <= 3 {
             grid(.shares(
@@ -1598,58 +1573,122 @@ private struct BookTableView: View {
         }
     }
 
-    private func grid(_ sizing: ColumnSizing) -> some View {
+    private func grid(_ columns: BookTableGrid.Columns) -> some View {
         let columnCount = columnCount
-        return Grid(alignment: .topLeading, horizontalSpacing: 1, verticalSpacing: 1) {
-            ForEach(Array(block.rows.enumerated()), id: \.offset) { _, row in
-                GridRow {
-                    ForEach(LampBookTableLayout.placements(of: row, columnCount: columnCount), id: \.column) { placement in
-                        cellView(placement, sizing: sizing)
-                            .gridCellColumns(placement.span)
-                    }
-                }
+        return BookTableGrid(columns: columns, columnCount: columnCount) {
+            ForEach(BookTableFrames.drawn(rows: block.rows, columnCount: columnCount)) { drawn in
+                cellView(drawn.cell)
+                    .layoutValue(key: BookTableSlotKey.self, value: drawn.slot)
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(.separator) }
     }
 
-    private func cellView(_ placement: LampBookTableLayout.Placement, sizing: ColumnSizing) -> some View {
-        let isHeader = placement.cell?.isHeader == true
-        return sized(
-            Text(placement.cell.map { document.text(for: $0.content) } ?? AttributedString())
-                .font(style.font(0.88, weight: isHeader ? .semibold : .regular))
-                .lineSpacing(style.lineSpacing * 0.6)
-                .tint(.lampLink)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8),
-            placement: placement,
-            sizing: sizing
-        )
-        .frame(maxHeight: .infinity, alignment: .topLeading)
-        .background(Color(uiColor: isHeader ? .secondarySystemFill : .tertiarySystemFill))
+    private func cellView(_ cell: LampBookTableCell?) -> some View {
+        let isHeader = cell?.isHeader == true
+        return Text(cell.map { document.text(for: $0.content) } ?? AttributedString())
+            .font(style.font(0.88, weight: isHeader ? .semibold : .regular))
+            .lineSpacing(style.lineSpacing * 0.6)
+            .tint(.lampLink)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(Color(uiColor: isHeader ? .secondarySystemFill : .tertiarySystemFill))
+    }
+}
+
+/// A book table cell's slot in its table, for `BookTableGrid` to place it by.
+private struct BookTableSlotKey: LayoutValueKey {
+    static let defaultValue = BookTableFrames.Slot(row: 0, column: 0, columnSpan: 1, rowSpan: 1)
+}
+
+/// A book table's cells at the frames `BookTableFrames` works out, each
+/// reaching across its columns and down its rows, with a line between.
+private struct BookTableGrid: Layout {
+    enum Columns {
+        /// Shares of the width proposed, each column at least as wide as its
+        /// longest word, as far as `BookTableFrames.columnWidths` allows.
+        case shares([Double], minimums: [CGFloat])
+        /// The same width to every column, whatever is proposed.
+        case fixed(CGFloat)
     }
 
-    @ViewBuilder
-    private func sized(
-        _ content: some View,
-        placement: LampBookTableLayout.Placement,
-        sizing: ColumnSizing
-    ) -> some View {
-        let gaps = CGFloat(placement.span - 1)
-        switch sizing {
-        case .fixed(let width):
-            content.frame(width: width * CGFloat(placement.span) + gaps, alignment: .topLeading)
+    let columns: Columns
+    let columnCount: Int
+    var spacing: CGFloat = 1
+
+    /// The narrowest a column is drawn, so that a squeezed one still holds
+    /// a letter or two.
+    private static let narrowestColumn: CGFloat = 44
+
+    struct Solve {
+        let columnWidths: [CGFloat]
+        let frames: [CGRect]
+        let size: CGSize
+    }
+
+    /// A few solves by the width they were made for: a layout pass asks
+    /// for the table's size and then places it at the same width, and a
+    /// reader turning sideways asks at two.
+    struct Cache {
+        var solves: [(width: CGFloat?, solve: Solve)] = []
+    }
+
+    func makeCache(subviews: Subviews) -> Cache { Cache() }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
+        solve(width: proposal.width, subviews: subviews, cache: &cache).size
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+        let solve = solve(width: proposal.width, subviews: subviews, cache: &cache)
+        for (subview, frame) in zip(subviews, solve.frames) {
+            subview.place(
+                at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(frame.size)
+            )
+        }
+    }
+
+    private func solve(width proposed: CGFloat?, subviews: Subviews, cache: inout Cache) -> Solve {
+        let width = proposed.flatMap { $0.isFinite ? $0 : nil }
+        if let cached = cache.solves.first(where: { $0.width == width }) { return cached.solve }
+
+        let columnWidths: [CGFloat]
+        switch columns {
+        case .fixed(let fixed):
+            columnWidths = Array(repeating: fixed, count: columnCount)
         case .shares(let shares, let minimums):
-            content.containerRelativeFrame(.horizontal, alignment: .topLeading) { length, _ in
-                let available = min(length - 2 * BookReaderLayout.margin, BookReaderLayout.measure)
-                    - CGFloat(shares.count - 1)
-                let widths = Self.columnWidths(available: available, shares: shares, minimums: minimums)
-                let lower = min(placement.column, widths.count)
-                let upper = min(placement.column + placement.span, widths.count)
-                return max(widths[lower..<upper].reduce(0, +) + gaps, 44)
+            if let width {
+                let available = max(width - spacing * CGFloat(max(shares.count - 1, 0)), 0)
+                columnWidths = BookTableFrames.columnWidths(
+                    available: available, shares: shares, minimums: minimums, narrowest: Self.narrowestColumn
+                )
+            } else {
+                // Nothing to share out: each column at its longest word.
+                columnWidths = minimums.map { max($0, Self.narrowestColumn) }
             }
         }
+        let slots = subviews.map { $0[BookTableSlotKey.self] }
+        let heights = zip(subviews, slots).map { subview, slot in
+            subview.sizeThatFits(ProposedViewSize(
+                width: BookTableFrames.width(of: slot, columnWidths: columnWidths, spacing: spacing),
+                height: nil
+            )).height
+        }
+        let rowHeights = BookTableFrames.rowHeights(slots: slots, heights: heights, spacing: spacing)
+        let solve = Solve(
+            columnWidths: columnWidths,
+            frames: BookTableFrames.frames(
+                slots: slots, columnWidths: columnWidths, rowHeights: rowHeights, spacing: spacing
+            ),
+            size: BookTableFrames.size(columnWidths: columnWidths, rowHeights: rowHeights, spacing: spacing)
+        )
+        cache.solves.append((width, solve))
+        if cache.solves.count > 4 { cache.solves.removeFirst() }
+        return solve
     }
 }
 
