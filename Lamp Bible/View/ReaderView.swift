@@ -267,6 +267,59 @@ struct ChapterNavigationButton: View {
     }
 }
 
+/// How far past each end of the reading the reader is pulling, 0 at rest and
+/// 1 at the point a release goes on. Kept out of the reader's own state: it
+/// changes every frame of a pull, and of a flick's bounce off the top, and
+/// each change of the reader's state rebuilt and laid out the whole reading,
+/// which stuttered the end of an upward flick on the phone.
+@Observable
+final class ReaderPullProgress {
+    var top: CGFloat = 0
+    var bottom: CGFloat = 0
+
+    func reset() {
+        if top != 0 { top = 0 }
+        if bottom != 0 { bottom = 0 }
+    }
+}
+
+/// A pull arrow that reads the pull itself, so only it redraws as the pull goes.
+struct PulledNavigationButton: View {
+    let direction: ChapterNavigationDirection
+    let pull: ReaderPullProgress
+    let label: String?
+    let action: () -> Void
+    /// Unseen at rest: a sticky copy, or the plan's stepper, stands in for it.
+    var hiddenAtRest = false
+    /// Unseen during a pull too, while the copy held at the screen's bottom
+    /// draws the pull.
+    var hiddenWhilePulled = false
+
+    var body: some View {
+        let progress = direction == .previous ? pull.top : pull.bottom
+        ChapterNavigationButton(direction: direction, progress: progress, label: label, action: action)
+            .opacity(hiddenAtRest || (hiddenWhilePulled && progress > 0) ? 0 : 1)
+    }
+}
+
+/// The next arrow held at the bottom of the screen while the reader pulls past
+/// the end, and nothing otherwise.
+private struct BottomPullOverlay: View {
+    let pull: ReaderPullProgress
+    let label: String?
+    let action: () -> Void
+
+    var body: some View {
+        if pull.bottom > 0 {
+            VStack {
+                Spacer()
+                ChapterNavigationButton(direction: .next, progress: pull.bottom, label: label, action: action)
+                    .background(LampTheme.readerBackground)
+            }
+        }
+    }
+}
+
 // MARK: - Bottom Button Position Tracking
 
 /// PreferenceKey to track the bottom button's vertical position
@@ -2005,8 +2058,10 @@ struct ReaderView: View {
     @State private var isFetchingContent: Bool = false
 
     // Pull-to-refresh progress (0.0 to 1.0+) for arrow scaling
-    @State private var pullProgressTop: CGFloat = 0
-    @State private var pullProgressBottom: CGFloat = 0
+    /// How far past either end the reading is being pulled. Read only by the
+    /// pull arrows, so a pull, or a flick bouncing off the top, redraws them
+    /// and not the whole reading each frame.
+    @State private var pull = ReaderPullProgress()
     // Track when bottom button should stick at top (scrolled above visible area)
     @State private var bottomButtonAboveViewport: Bool = false
 
@@ -2579,8 +2634,7 @@ struct ReaderView: View {
     /// Navigate to the previous chapter, scrolling to the end
     private func goToPreviousChapter() {
         // Reset pull progress immediately to hide sticky buttons
-        pullProgressTop = 0
-        pullProgressBottom = 0
+        pull.reset()
 
         guard let firstVerse = verses.first else { return }
         let (prevBook, prevChapter) = getPreviousChapter(book: firstVerse.book, chapter: firstVerse.chapter)
@@ -2601,8 +2655,7 @@ struct ReaderView: View {
     /// Navigate to the next chapter, scrolling to the beginning
     private func goToNextChapter() {
         // Reset pull progress immediately to hide sticky buttons
-        pullProgressTop = 0
-        pullProgressBottom = 0
+        pull.reset()
 
         // Simply load next chapter - it scrolls to first verse by default
         loadVerses(loadingCase: LOADING_NEXT_CHAPTER)
@@ -2680,8 +2733,8 @@ struct ReaderView: View {
     /// Rebuild the spoken text off the main thread whenever the passage changes.
     ///
     /// This walks every verse and queries the bundled database for book names, so
-    /// it can't live in a computed property the body reads: scrolling updates
-    /// `pullProgressTop`, which would rebuild the entire reading twice per frame.
+    /// it can't live in a computed property the body reads: anything the reader
+    /// redraws for would rebuild the entire reading.
     private func rebuildPlanSpeechRequest(for inputs: PlanSpeechInputs?) {
         guard let inputs else {
             // Never leave audio running for a passage that's gone — the transport is
@@ -2917,8 +2970,7 @@ struct ReaderView: View {
     /// Plan-mode counterpart to `goToPreviousChapter` / `goToNextChapter`.
     private func goToPlanReading(at index: Int, scrollToEnd: Bool) {
         // Reset pull progress immediately to hide sticky buttons
-        pullProgressTop = 0
-        pullProgressBottom = 0
+        pull.reset()
 
         animateScroll = false
         loadPlanReading(at: index, scrollToEnd: scrollToEnd)
@@ -2970,10 +3022,10 @@ struct ReaderView: View {
                                 nextNavTarget?.action()
                             },
                             onPullProgressTop: { progress in
-                                pullProgressTop = progress
+                                if pull.top != progress { pull.top = progress }
                             },
                             onPullProgressBottom: { progress in
-                                pullProgressBottom = progress
+                                if pull.bottom != progress { pull.bottom = progress }
                             },
                             onToolbarCollapseChange: { collapsed in
                                 withAnimation(.easeInOut(duration: 0.25)) {
@@ -2991,9 +3043,9 @@ struct ReaderView: View {
 
                             // Previous button - previous reading in plan mode, else previous chapter
                             if let previousNavTarget {
-                                ChapterNavigationButton(
+                                PulledNavigationButton(
                                     direction: .previous,
-                                    progress: pullProgressTop,
+                                    pull: pull,
                                     label: previousNavTarget.label,
                                     action: previousNavTarget.action
                                 )
@@ -3098,11 +3150,16 @@ struct ReaderView: View {
 
                             // Next button (inline, hidden when sticky overlay shows)
                             if let nextNavTarget {
-                                ChapterNavigationButton(
+                                PulledNavigationButton(
                                     direction: .next,
-                                    progress: pullProgressBottom,
+                                    pull: pull,
                                     label: nextNavTarget.label,
-                                    action: nextNavTarget.action
+                                    action: nextNavTarget.action,
+                                    // In plan mode the stepper above names the next
+                                    // reading; this stays, unseen at rest, for the
+                                    // pull past the end to measure and draw.
+                                    hiddenAtRest: bottomButtonAboveViewport || isPlanReadingMode,
+                                    hiddenWhilePulled: true
                                 )
                                 .background(
                                     GeometryReader { buttonGeo in
@@ -3113,10 +3170,6 @@ struct ReaderView: View {
                                     }
                                 )
                                 .padding(.top, 16)
-                                // In plan mode the stepper above names the next
-                                // reading; this stays, unseen at rest, for the
-                                // pull past the end to measure and draw.
-                                .opacity(bottomButtonAboveViewport || pullProgressBottom > 0 || isPlanReadingMode ? 0 : 1)
                             }
 
                             // Overscroll padding: allows last line to scroll to top for scroll-sync
@@ -3354,27 +3407,22 @@ struct ReaderView: View {
                         // Leave space at top for last line of content to show through
                         VStack(spacing: 0) {
                             Color.clear.frame(height: 44)  // Space for content
-                            ChapterNavigationButton(
+                            PulledNavigationButton(
                                 direction: .next,
-                                progress: pullProgressBottom,
+                                pull: pull,
                                 label: nextNavTarget.label,
                                 action: nextNavTarget.action
                             )
                             .background(LampTheme.readerBackground)
                             Spacer()
                         }
-                    } else if pullProgressBottom > 0 {
+                    } else {
                         // Stick at bottom during overscroll
-                        VStack {
-                            Spacer()
-                            ChapterNavigationButton(
-                                direction: .next,
-                                progress: pullProgressBottom,
-                                label: nextNavTarget.label,
-                                action: nextNavTarget.action
-                            )
-                            .background(LampTheme.readerBackground)
-                        }
+                        BottomPullOverlay(
+                            pull: pull,
+                            label: nextNavTarget.label,
+                            action: nextNavTarget.action
+                        )
                     }
                 }
             } // GeometryReader
