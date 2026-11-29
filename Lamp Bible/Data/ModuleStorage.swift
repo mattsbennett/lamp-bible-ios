@@ -59,6 +59,12 @@ struct ModuleFileInfo {
 
 /// One regular file inside a listed directory. Used for content the app reads
 /// by path rather than by module type, such as published presentation decks.
+/// A file's bytes and the modification date that belongs to them.
+struct DatedFile {
+    let data: Data
+    let modifiedAt: Date
+}
+
 struct StoredFileListing {
     let name: String
     let modificationDate: Date?
@@ -98,6 +104,13 @@ protocol ModuleStorage {
     /// A directory that does not exist lists as empty rather than throwing, so
     /// optional shared content can be polled without a probe first.
     func listFiles(path: String) async throws -> [StoredFileListing]
+
+    /// The file at `path`, with the date its bytes carry. `listed` is what
+    /// the folder's listing said; a backend whose listing can't date what a
+    /// later read returns reads the date with the bytes. A copy neither can
+    /// date is the oldest there is: taken where nothing is held, never over
+    /// what is.
+    func readDatedFile(path: String, listed: Date?) async throws -> DatedFile
 }
 
 // MARK: - Default Implementations
@@ -107,6 +120,12 @@ extension ModuleStorage {
     /// shipping backends both override this; the default keeps fixtures and
     /// future partial backends from having to care about shared content.
     func listFiles(path: String) async throws -> [StoredFileListing] { [] }
+
+    /// Dated by the listing, which on WebDAV comes from the server with the
+    /// file. A server that sends no date gets no guess at one.
+    func readDatedFile(path: String, listed: Date?) async throws -> DatedFile {
+        DatedFile(data: try await readFile(path: path), modifiedAt: listed ?? .distantPast)
+    }
 }
 
 // MARK: - Module Storage Extensions

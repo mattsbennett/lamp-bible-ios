@@ -1853,14 +1853,15 @@ private struct SlideDeckDownloadSettingsSection: View {
         .onChange(of: downloads) { _, isOn in
             if isOn {
                 // Fetched by the next pull: one now, or after the one running.
+                PresentationDeckSync.resetRetry()
                 SyncCoordinator.shared.syncAfterChange()
             } else {
                 // Only this device's copies go, short of those a deck still
                 // asks for; the server keeps them all.
-                let onICloud = SyncCoordinator.shared.settings.backend == .icloudDrive
                 Task.detached(priority: .utility) {
                     try? PresentationDeckSync.pruneAfterDownloadChange()
-                    if onICloud, let icloud = ICloudModuleStorage.shared.libraryEndpoint() {
+                    // Wherever iCloud kept copies, whatever syncs now.
+                    if let icloud = ICloudModuleStorage.shared.libraryEndpoint() {
                         PresentationDeckSync.evictUnwantedICloudCopies(root: icloud.store.root)
                     }
                     await MainActor.run {

@@ -159,6 +159,11 @@ struct DeckViewerView: View {
         }
         // A streamed clip's page sets its own session as it plays, and holds
         // none when there's no connection to play it.
+        // A clip's file can arrive while the deck is open, downloaded by a
+        // sync running meanwhile.
+        .onReceive(NotificationCenter.default.publisher(for: .presentationDecksDidChange)) { _ in
+            clipIsPlayable = clipReached(at: position) && clipCanPlay(at: position)
+        }
         .onChange(of: clipIsPlayable && currentClipIsFile) { _, fileClip in
             holdAudioSession(fileClip)
         }
