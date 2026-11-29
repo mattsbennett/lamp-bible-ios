@@ -610,7 +610,8 @@ struct BookModuleView: View {
     @State private var placeAfterFootnote: BookPlaceLink?
     /// Another book a link opened.
     @State private var linkedBook: BookLinkedBook?
-    @State private var showingMissingBook = false
+    /// A link's place that isn't here: its book, or its section.
+    @State private var placeAlert: BookPlaceAlert?
     /// The first block on screen, or -1 for the section's heading.
     @State private var topBlock = -1
     @State private var scrollRequest: BookScrollRequest?
@@ -728,10 +729,14 @@ struct BookModuleView: View {
         .fullScreenCover(item: $linkedBook) { linked in
             BookModuleView(moduleId: linked.moduleID, initialPlace: linked.place)
         }
-        .alert("Book Not Installed", isPresented: $showingMissingBook) {
+        .alert(
+            placeAlert?.title ?? "",
+            isPresented: Binding(get: { placeAlert != nil }, set: { if !$0 { placeAlert = nil } }),
+            presenting: placeAlert
+        ) { _ in
             Button("OK", role: .cancel) {}
-        } message: {
-            Text("The book this link goes to isn't in your library.")
+        } message: { alert in
+            Text(alert.message)
         }
         .sheet(item: $preview) { _ in
             PreviewSheet(
@@ -1026,35 +1031,50 @@ struct BookModuleView: View {
 
     /// Opens a place a link names: a section of this book, at a block if it
     /// names one (at the section's top if the block isn't there), or another
-    /// book, over this one.
+    /// book, over this one. A book or section that isn't here is said to be
+    /// missing, rather than the link opening somewhere else or nothing.
     private func openPlace(_ place: BookPlaceLink) {
         if let other = place.moduleID, other != moduleId {
             Task {
-                let installed = await Task.detached(priority: .userInitiated) {
-                    Self.holdsBook(moduleId: other)
+                let found = await Task.detached(priority: .userInitiated) {
+                    Self.readPlaceBook(moduleId: other)
                 }.value
-                if installed {
+                switch BookPlaces.resolve(place, in: found?.sections) {
+                case .missingBook:
+                    placeAlert = .missingBook
+                case .missingSection:
+                    placeAlert = .missingSection(in: found?.title ?? "")
+                case .book, .section:
                     linkedBook = BookLinkedBook(moduleID: other, place: place)
-                } else {
-                    showingMissingBook = true
                 }
             }
             return
         }
-        guard let sectionID = place.sectionID,
-              let rowID = BookPlaces.sectionRowID(forSectionID: sectionID, in: sections)
-        else { return }
-        if let document, document.sectionID == rowID {
-            select(sectionID: rowID, block: place.blockID.flatMap { document.blockIndexByID[$0] } ?? -1)
-        } else {
-            select(sectionID: rowID)
-            pendingBlock = place.blockID.map { BookPendingBlock(sectionID: rowID, blockID: $0) }
+        switch BookPlaces.resolve(place, in: sections.map(BookSectionKey.init)) {
+        case .section(let rowID, let blockID):
+            if let document, document.sectionID == rowID {
+                select(sectionID: rowID, block: blockID.flatMap { document.blockIndexByID[$0] } ?? -1)
+            } else {
+                select(sectionID: rowID)
+                pendingBlock = blockID.map { BookPendingBlock(sectionID: rowID, blockID: $0) }
+            }
+        case .missingSection:
+            placeAlert = .missingSection(in: book?.title ?? "this book")
+        case .book, .missingBook:
+            break
         }
     }
 
-    private nonisolated static func holdsBook(moduleId: String) -> Bool {
-        (try? ModuleDatabase.shared.getBookModule(id: moduleId)) != nil
-            || (try? BundledModuleDatabase.shared.getBookModule(id: moduleId)) != nil
+    /// Another book's title and its sections' IDs, without their text, or
+    /// nil if it isn't installed: looked up where `readBook` looks.
+    private nonisolated static func readPlaceBook(moduleId: String) -> (title: String, sections: [BookSectionKey])? {
+        if let book = try? ModuleDatabase.shared.getBookModule(id: moduleId) {
+            return (book.title, (try? ModuleDatabase.shared.getBookSectionKeys(moduleId: moduleId)) ?? [])
+        }
+        if let book = try? BundledModuleDatabase.shared.getBookModule(id: moduleId) {
+            return (book.title, (try? BundledModuleDatabase.shared.getBookSectionKeys(moduleId: moduleId)) ?? [])
+        }
+        return nil
     }
 
     /// Opens a cited passage in the verse preview, stepping from it through
@@ -1152,11 +1172,11 @@ struct BookModuleView: View {
             }
             resumedPosition = nil
             pendingBlock = nil
-            if let place = initialPlace, let sectionID = place.sectionID,
-               let rowID = BookPlaces.sectionRowID(forSectionID: sectionID, in: loadedSections) {
+            let linked = initialPlace.map { BookPlaces.resolve($0, in: loadedSections.map(BookSectionKey.init)) }
+            if case .section(let rowID, let blockID)? = linked {
                 selectedSectionId = rowID
                 landingBlock = -1
-                pendingBlock = place.blockID.map { BookPendingBlock(sectionID: rowID, blockID: $0) }
+                pendingBlock = blockID.map { BookPendingBlock(sectionID: rowID, blockID: $0) }
             } else if exists(initialSectionId) {
                 selectedSectionId = initialSectionId
                 landingBlock = -1
@@ -1169,6 +1189,11 @@ struct BookModuleView: View {
                 landingBlock = -1
             }
             topBlock = landingBlock
+            // Gone since the link was followed: the book opens as it would,
+            // and says the section isn't there rather than seeming to land.
+            if linked == .missingSection {
+                placeAlert = .missingSection(in: result.book.title)
+            }
         } catch {
             loadError = error.localizedDescription
         }
