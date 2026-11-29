@@ -152,19 +152,21 @@ final class AgentRemoteTests: XCTestCase {
         let workspace = "file:///Users/someone/Library/Application%20Support/Lamp%20Bible/Library/AgentWorkspaces/Writing/w-1"
         let reply = "Applied in [draft.md](\(workspace)/draft.md). Trimmed ([L36](\(workspace)/draft.md#L36)), "
             + "kept [the outline](\(workspace)/outline.md), and read [a.md](\(workspace)/context/a.md). "
-            + "See [L40](draft.md#L40) and [my notes](my%20notes.md)."
+            + "See [L40](draft.md#L40) and [my notes](my%20notes.md). [Call](tel:5551234), [elsewhere](file://otherhost/x.md)."
         let toolText = LampToolText(size: 16, typeface: "sans", lineSpacing: 4)
         let drawn = AgentRemotePanel.reply(reply, toolText: toolText, inWriting: true)
-        XCTAssertEqual(drawn.string, "Applied in Main Prose. Trimmed (¶), kept the outline, and read a.md. See ¶ and my notes.")
+        XCTAssertEqual(drawn.string, "Applied in Main Prose. Trimmed (¶), kept the outline, and read a.md. See ¶ and my notes. Call, elsewhere.")
+        let text = drawn.string as NSString
+        XCTAssertEqual((drawn.attribute(.link, at: text.range(of: "Call").location, effectiveRange: nil) as? URL)?.scheme, "tel")
+        XCTAssertNil(drawn.attribute(.link, at: text.range(of: "elsewhere").location, effectiveRange: nil))
         let notes = drawn.attribute(.link, at: (drawn.string as NSString).range(of: "my notes").location, effectiveRange: nil) as? URL
         XCTAssertEqual(notes?.scheme, AgentRemotePanel.writingDocumentScheme)
         // Not a writing's chat: nothing is the writing's, and no file link is kept.
         let reader = AgentRemotePanel.reply(reply, toolText: toolText)
-        XCTAssertEqual(reader.string, "Applied in draft.md. Trimmed (L36), kept the outline, and read a.md. See L40 and my notes.")
-        reader.enumerateAttribute(.link, in: NSRange(location: 0, length: reader.length)) { link, _, _ in
-            XCTAssertNil(link)
+        XCTAssertEqual(reader.string, "Applied in draft.md. Trimmed (L36), kept the outline, and read a.md. See L40 and my notes. Call, elsewhere.")
+        reader.enumerateAttribute(.link, in: NSRange(location: 0, length: reader.length)) { link, range, _ in
+            XCTAssert(link == nil || (link as? URL)?.scheme == "tel", "\((reader.string as NSString).substring(with: range))")
         }
-        let text = drawn.string as NSString
         let prose = drawn.attribute(.link, at: text.range(of: "Main Prose").location, effectiveRange: nil) as? URL
         XCTAssertEqual(prose?.scheme, AgentRemotePanel.writingDocumentScheme)
         XCTAssertNil(drawn.attribute(.link, at: text.range(of: "a.md").location, effectiveRange: nil))
