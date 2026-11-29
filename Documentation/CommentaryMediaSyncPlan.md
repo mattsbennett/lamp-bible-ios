@@ -112,6 +112,34 @@ code is the authority; this file records what was decided and why.
   install takes its pictures once, by name. A reinstall in a pass, with
   pictures missing on disk, can fetch them twice: accepted.
 
+## As built (items 2–4, against core 49b302b)
+
+Every name and line the plan cites held at 49b302b; the pass's lines sat
+one to seven lower after item 1. What the code settled beyond the plan:
+
+- `bookFolders` is `cacheFolders(kind: .book, otherModulesOfKind: [])`:
+  no folder for an ID that is no folder name, and books whose IDs differ
+  only in case keep the folder they shared, as before (a case-clash rule
+  for books is the book-leftovers follow-up's).
+- The install-time fetch builds `CommentaryIDs` from the commentaries in
+  the database and no server paths: an install has no manifest in hand.
+- Core's `UnsyncedCommentaryID` has no public initializer, so the phone
+  can't make one. The install detects a non-plain ID by
+  `commentaryMediaPath` refusing it, logs the same reason in its own
+  words, fetches nothing and doesn't throw. Core's `referencedMedia`
+  already gives such an ID nothing.
+- Withholding is wider than members: every manifest entry, and every
+  file core gathers, under a commentary not held here. Core gathers from a
+  server-named commentary's folder, so without the second half, what a
+  removed commentary left here that the library lacks would go up.
+- "Core gives this module no folder" means a case clash between commentary
+  IDs (an ASCII ID is always a folder name). Such a picture is installed
+  as nothing, as a book's kept off is, and its member is held without a
+  file afterwards, so it isn't fetched again. A folder present only under
+  another spelling (`isNamedAsItself`) still fails as `mediaNotKept`, and
+  says so every pass.
+- Not done: measuring `gather()`'s hashing with ESVSB.
+
 ## Out of scope
 
 Drawing commentary pictures (6.2); book leftovers (`outgoing(books:)`, a
