@@ -173,3 +173,26 @@ Left as it is:
 
 Drawing commentary pictures (6.2); book leftovers (`outgoing(books:)`, a
 core follow-up); pictures beside a local `.lamp`; the notes-import writers.
+
+### Second round (against da55333)
+
+- **[P2] A download replaced a folder where the picture goes,** removing
+  it and everything in it (a folder the reader made in Files). Fixed for
+  every kind of picture: a folder in the way is never removed; the picture
+  isn't taken and the pass says why (`mediaPlaceIsAFolder`). The test saw
+  the folder's file deleted without the fix.
+- **[P2] An install-time fetch by a name the library spells otherwise**
+  can take the other file's bytes on a case-insensitive store. Left.
+  Trigger: a commentary naming `plate.jpg` where the manifest names only
+  `Plate.jpg`. Impact: the wrong bytes under the right name, then the next
+  pass refuses the manifest's spelling. Rare, and the same class as the
+  first round's case twin; the store compares names, not the phone.
+- **[P2] A picture missing at install isn't fetched until the next pass**
+  that something else starts. Left: the plan's decision ("not there yet";
+  any manifest member is fetched later), and the cost is a picture shown
+  late, not lost.
+- **[P3] A case twin is downloaded before being refused,** each pass until
+  one completes. Left: rare, and costs one download per pass, nothing kept.
+
+No third round: the one fix guards a rare loss, with a test that bites,
+and changes no shape.
