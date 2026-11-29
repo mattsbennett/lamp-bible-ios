@@ -319,6 +319,17 @@ final class CommentaryPanelReadTests: XCTestCase {
         }
     }
 
+    /// A chapter's stored rows are found by the primary key, not the
+    /// module's index, which could scan the whole series for each batch.
+    func testStoredRowsAreFoundByTheirPrimaryKey() throws {
+        let plan = try ModuleDatabase.shared.read { db in
+            try Row.fetchAll(db, sql: "EXPLAIN QUERY PLAN " + CommentaryPanelPages.bodiesSQL(count: 3), arguments: ["a", "b", "c"])
+                .map { $0["detail"] as String? ?? "" }
+        }
+        XCTAssertTrue(plan.contains { $0.contains("(id=?)") }, "\(plan)")
+        XCTAssertFalse(plan.contains { $0.contains("module_id") }, "\(plan)")
+    }
+
     /// A series this database lacks, or a book its series lacks, gives none.
     func testASeriesWithoutTheBookGivesNone() async throws {
         let id = "LATEN\(UUID().uuidString.prefix(6).uppercased())"

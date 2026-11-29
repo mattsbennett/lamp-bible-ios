@@ -100,3 +100,21 @@ redo core's `hasChildren` and ancestor reads).
 - The 97 ESVSB chapters where a later row has an off-page ancestor the
   first row lacks are covered by core's rule: until 6.2b that ancestor is
   named nowhere on the phone.
+
+## Review findings
+
+Codex's review of the three items found three things, all fixed:
+
+- Stored rows were asked for by module as well as id, and an unanalyzed
+  database took the module's index and scanned the series for each batch
+  (865,000 instructions for a chapter of NIC against 4,800). They are now
+  asked for by the primary key alone; a test pins the query plan.
+- A load a chapter change had cancelled could still publish its rows, since
+  the request it compared against was the one it was started with. It now
+  checks for cancellation first.
+- The opening line was cut to two lines, so a long one (the study Bible's
+  Revelation 14) lost its nearest section, named nowhere else. It wraps in
+  full.
+
+The last two are view state, with no unit test: the cancellation check is
+one guard, and the line's wrapping was seen rendered.
