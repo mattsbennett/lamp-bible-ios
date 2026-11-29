@@ -527,9 +527,27 @@ struct BookTextStyle: Equatable {
     var typeface: LampProseTypeface
 
     init(fontSize: Double, lineSpacing: Double, typeface: LampProseTypeface) {
-        self.fontSize = LampTextScale.bookText.clamped(fontSize)
-        self.lineSpacing = LampTextScale.bookLineSpacing.clamped(lineSpacing)
+        self.init(
+            unclampedFontSize: LampTextScale.bookText.clamped(fontSize),
+            lineSpacing: LampTextScale.bookLineSpacing.clamped(lineSpacing),
+            typeface: typeface
+        )
+    }
+
+    private init(unclampedFontSize fontSize: Double, lineSpacing: Double, typeface: LampProseTypeface) {
+        self.fontSize = fontSize
+        self.lineSpacing = lineSpacing
         self.typeface = typeface
+    }
+
+    /// A book's blocks set as the tool panel sets its text: in its size,
+    /// typeface and line spacing as `LampToolText` gives them, never clamped
+    /// to a book's scales, whose smallest size (13) is larger than the
+    /// panel's (12).
+    static func tool(_ text: LampToolText) -> BookTextStyle {
+        BookTextStyle(
+            unclampedFontSize: Double(text.size), lineSpacing: Double(text.lineSpacing), typeface: text.typeface
+        )
     }
 
     func font(_ scale: Double = 1, weight: Font.Weight = .regular) -> Font {
@@ -1020,8 +1038,7 @@ struct BookModuleView: View {
     // MARK: Links
 
     private func open(_ url: URL) -> OpenURLAction.Result {
-        if url.host == "book-footnote",
-           let footnoteID = url.lastPathComponent.removingPercentEncoding,
+        if let footnoteID = BookTextStyler.footnoteID(in: url),
            let footnote = footnotesByID[footnoteID] {
             selectedFootnote = footnote
             return .handled
@@ -1310,7 +1327,8 @@ private struct BookScrollRequest: Equatable {
 typealias BookSectionHeading = LampBookSectionIndex.Heading
 
 /// A section made ready to read: its blocks decoded and their text set once,
-/// rather than on every redraw.
+/// rather than on every redraw. Also a commentary unit's blocks, read under
+/// the commentary's kind (`BookTextStyler.containingKind`).
 final class BookSectionDocument: Sendable {
     let sectionID: String
     let fontSize: Double
@@ -1327,7 +1345,9 @@ final class BookSectionDocument: Sendable {
     let styler: BookTextStyler
     private let texts: [BookAnnotatedText: AttributedString]
 
-    init(
+    /// A book's section from its stored JSON: the blocks that decode, as
+    /// `init(sectionID:blocks:…)` takes them.
+    convenience init(
         sectionID: String,
         contentJSON: String,
         keyScriptures: [BookScriptureRange],
@@ -1335,11 +1355,37 @@ final class BookSectionDocument: Sendable {
         fontSize: Double,
         moduleID: String
     ) {
+        self.init(
+            sectionID: sectionID,
+            blocks: LampPortableBookJSON.decodeArray(contentJSON, as: BookContentBlock.self).items,
+            keyScriptures: keyScriptures,
+            footnoteNumbers: footnoteNumbers,
+            fontSize: fontSize,
+            moduleID: moduleID
+        )
+    }
+
+    /// Blocks already decoded: a section's, or a commentary unit's.
+    /// `footnoteNumbers` are what each marker reads, `[1]`, by its note's id:
+    /// a book's position in its footnotes, a commentary unit's its own
+    /// (core's `LampCommentaryUnit.footnoteNumbers`); a marker whose note has
+    /// none reads `[•]`. `moduleID` and `containingKind` are what a link's
+    /// target that names no module or kind means.
+    init(
+        sectionID: String,
+        blocks: [BookContentBlock],
+        keyScriptures: [BookScriptureRange] = [],
+        footnoteNumbers: [String: Int],
+        fontSize: Double,
+        moduleID: String,
+        containingKind: String = "book"
+    ) {
         self.sectionID = sectionID
         self.fontSize = fontSize
-        let styler = BookTextStyler(footnoteNumbers: footnoteNumbers, fontSize: fontSize, moduleID: moduleID)
+        let styler = BookTextStyler(
+            footnoteNumbers: footnoteNumbers, fontSize: fontSize, moduleID: moduleID, containingKind: containingKind
+        )
         self.styler = styler
-        let blocks = LampPortableBookJSON.decodeArray(contentJSON, as: BookContentBlock.self).items
         self.blocks = blocks
         anchorByID = BookPlaces.anchorByID(blocks)
 

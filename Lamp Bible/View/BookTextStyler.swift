@@ -16,14 +16,35 @@ struct BookTextStyler: Sendable {
     /// The book the text is in: what a link's target that names no module
     /// means.
     let moduleID: String
+    /// The kind of module the text is in, `book` or `commentary`: what a
+    /// link's target that names no kind means (`LampLinkTarget.destination(in:)`).
+    /// A bare passage is a note in a commentary and nowhere in a book; a bare
+    /// section is a place in a book and nowhere in a commentary.
+    let containingKind: String
+
+    init(footnoteNumbers: [String: Int], fontSize: Double, moduleID: String, containingKind: String = "book") {
+        self.footnoteNumbers = footnoteNumbers
+        self.fontSize = fontSize
+        self.moduleID = moduleID
+        self.containingKind = containingKind
+    }
 
     static func footnoteURL(_ id: String) -> URL? {
         id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)
             .flatMap { URL(string: "lampbible://book-footnote/\($0)") }
     }
 
+    /// The footnote a marker's link (`footnoteURL(_:)`) names, or nil for
+    /// any other link: what a view drawing the text looks up on a tap.
+    static func footnoteID(in url: URL) -> String? {
+        guard url.host == "book-footnote" else { return nil }
+        return url.lastPathComponent.removingPercentEncoding
+    }
+
     func text(_ content: BookAnnotatedText) -> AttributedString {
-        var value = LampBookTextResolver.resolve(content, footnoteNumbers: footnoteNumbers, containingKind: "book")
+        var value = LampBookTextResolver.resolve(
+            content, footnoteNumbers: footnoteNumbers, containingKind: containingKind
+        )
 
         // A link to a place in a book opens it here, in place of its address
         // (`BookPlaceLink`). A target the phone can't open yet, or none,
@@ -84,9 +105,13 @@ struct BookTextStyler: Sendable {
     }
 
     /// The `lampbible://book?…` link a target opens, or nil for one naming
-    /// anywhere but a section of a book, or no single place.
+    /// anywhere but a section of a book, or no single place: read in a
+    /// module of `containingKind`, so in a commentary a target must name its
+    /// book.
     func placeURL(for target: LampLinkTarget) -> URL? {
-        guard let link = LampApplicationLink(target: target, containingKind: "book", containingModuleID: moduleID),
+        guard let link = LampApplicationLink(
+            target: target, containingKind: containingKind, containingModuleID: moduleID
+        ),
               case .book = link
         else { return nil }
         return link.placeURL

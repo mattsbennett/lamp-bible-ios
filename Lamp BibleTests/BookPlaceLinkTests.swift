@@ -129,6 +129,57 @@ final class BookPlaceLinkTests: XCTestCase {
         XCTAssertNil(BookPlaceLink(url: try XCTUnwrap(URL(string: "https://example.com/map"))))
     }
 
+    // MARK: In a commentary
+
+    /// A commentary unit's blocks, as the panel will build them: read under
+    /// the commentary's kind, so a target that names no kind is one of its
+    /// own notes or front matter (`LampLinkTarget.destination(in:)`).
+    private func commentaryDocument(_ content: BookAnnotatedText) -> BookSectionDocument {
+        BookSectionDocument(
+            sectionID: "unit", blocks: [BookContentBlock(type: "paragraph", content: content)],
+            footnoteNumbers: [:], fontSize: 16, moduleID: "esvsb", containingKind: "commentary"
+        )
+    }
+
+    /// A bare passage is a note in the commentary the text is in, and names
+    /// nowhere in a book. Until core reads a note (step 6.7) it opens
+    /// nothing; but it is kept, where in a book it is dropped.
+    func testABarePassageIsATargetInACommentaryOnly() throws {
+        let note = LampLinkTarget(startReference: 45_005_020)
+        let content = linked(target: note)
+
+        let inCommentary = commentaryDocument(content)
+        XCTAssertTrue(inCommentary.isStyledAhead(content))
+        let kept = try XCTUnwrap(attributes(of: "the map", in: inCommentary.text(for: content)))
+        XCTAssertEqual(kept[LampBookTextAttributes.LinkTarget.self], note)
+        XCTAssertNil(kept.link)
+
+        let inBook = try XCTUnwrap(attributes(of: "the map", in: styler.text(content)))
+        XCTAssertNil(inBook[LampBookTextAttributes.LinkTarget.self])
+        XCTAssertNil(inBook.link)
+    }
+
+    /// A bare section is a place in a book and none in a commentary, which
+    /// must name the book it links to.
+    func testABareSectionIsNoPlaceInACommentary() throws {
+        let commentary = BookTextStyler(footnoteNumbers: [:], fontSize: 16, moduleID: "esvsb", containingKind: "commentary")
+        XCTAssertNil(commentary.placeURL(for: LampLinkTarget(section: "maps")))
+        XCTAssertEqual(
+            styler.placeURL(for: LampLinkTarget(section: "maps")),
+            URL(string: "lampbible://book?module=guide&section=maps")
+        )
+        XCTAssertEqual(
+            commentary.placeURL(for: LampLinkTarget(kind: "book", module: "atlas", section: "maps")),
+            URL(string: "lampbible://book?module=atlas&section=maps")
+        )
+
+        // Drawn, the bare one links nowhere, or to its address if it has one.
+        let content = linked(url: "https://example.com/map", target: LampLinkTarget(section: "maps"))
+        let drawn = try XCTUnwrap(attributes(of: "the map", in: commentaryDocument(content).text(for: content)))
+        XCTAssertEqual(drawn.link, URL(string: "https://example.com/map"))
+        XCTAssertEqual(drawn.underlineStyle, .single)
+    }
+
     // MARK: Finding the place
 
     /// A figure's child keeps the figure as the reader's place, and names
