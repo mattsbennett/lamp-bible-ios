@@ -2818,8 +2818,8 @@ class ModuleDatabase {
             .fetchOne(db)
     }
 
-    /// The commentary panel's pages of a series for a chapter range, and the
-    /// stored rows it draws, in one read; none if the series lacks the book.
+    /// The commentary panel's pages of a series for a chapter range, in one
+    /// read; none if the series lacks the book.
     func commentaryPanelPages(seriesFull: String, bookNumber: Int, chapters: ClosedRange<Int>) throws -> CommentaryPanelContent? {
         try dbQueue.read { db in
             guard let book = try Self.commentaryBook(seriesFull: seriesFull, bookNumber: bookNumber, in: db) else { return nil }

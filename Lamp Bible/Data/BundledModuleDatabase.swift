@@ -911,8 +911,8 @@ class BundledModuleDatabase {
             .fetchOne(db)
     }
 
-    /// The commentary panel's pages of a series for a chapter range, and the
-    /// stored rows it draws, in one read; none if the series lacks the book.
+    /// The commentary panel's pages of a series for a chapter range, in one
+    /// read; none if the series lacks the book.
     func commentaryPanelPages(seriesFull: String, bookNumber: Int, chapters: ClosedRange<Int>) throws -> CommentaryPanelContent? {
         guard isAvailable else { return nil }
         return try read { db in

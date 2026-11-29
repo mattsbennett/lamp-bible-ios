@@ -1257,10 +1257,8 @@ private struct AnnotatedUITextViewWithItemsRepresentable: UIViewRepresentable {
 
 /// A commentary unit's heading, marked as a heading for VoiceOver.
 struct CommentaryUnitTitle: View {
-    let unit: CommentaryUnit
     let title: String
     let font: Font
-    let baseSize: CGFloat
 
     var body: some View {
         Text(title)
@@ -1279,8 +1277,104 @@ struct CommentaryScriptureOccurrence: Hashable {
     let start: Int
 }
 
+/// A commentary unit as `CommentaryUnitView` draws it: its heading and its
+/// parts, decoded once where it is made, so a view drawing it decodes
+/// nothing but a tapped note. The panel makes it from core's unit in its
+/// read, off the main thread; the search sheet from its stored row.
+struct CommentaryDrawnUnit {
+    /// One stretch of the unit's body, in the order drawn.
+    enum Part {
+        /// A text column, as stored.
+        case text(CommentaryScriptureOccurrence.Field, AnnotatedText)
+    }
+
+    let title: String?
+    let type: CommentaryUnitType
+    let level: Int
+    let sv: Int
+    let ev: Int?
+    let suffix: String?
+    let parts: [Part]
+    /// The unit's notes as stored, decoded when one is tapped.
+    let footnotesJSON: String?
+
+    init(
+        title: String?,
+        type: CommentaryUnitType,
+        level: Int,
+        sv: Int,
+        ev: Int?,
+        suffix: String?,
+        parts: [Part],
+        footnotesJSON: String?
+    ) {
+        self.title = title
+        self.type = type
+        self.level = level
+        self.sv = sv
+        self.ev = ev
+        self.suffix = suffix
+        self.parts = parts
+        self.footnotesJSON = footnotesJSON
+    }
+
+    /// The stored row's introduction, translation and commentary, in that
+    /// order; a column that doesn't decode is no part.
+    init(_ stored: CommentaryUnit) {
+        self.init(
+            title: stored.title,
+            type: stored.type,
+            level: stored.level,
+            sv: stored.sv,
+            ev: stored.ev,
+            suffix: stored.suffix,
+            parts: Self.parts(
+                introduction: stored.introductionJson,
+                translation: stored.translationJson,
+                commentary: stored.commentaryJson
+            ),
+            footnotesJSON: stored.footnotesJson
+        )
+    }
+
+    /// The text parts of three stored columns, in order: each that decodes.
+    static func parts(introduction: String?, translation: String?, commentary: String?) -> [Part] {
+        [(CommentaryScriptureOccurrence.Field.introduction, introduction), (.translation, translation), (.commentary, commentary)]
+            .compactMap { field, json in decoded(json).map { .text(field, $0) } }
+    }
+
+    private static func decoded(_ json: String?) -> AnnotatedText? {
+        guard let json, let data = json.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(AnnotatedText.self, from: data)
+    }
+
+    var footnotes: [CommentaryFootnote]? {
+        guard let json = footnotesJSON, let data = json.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode([CommentaryFootnote].self, from: data)
+    }
+
+    /// Spaced as a heading: nothing drawn under it. For the cell's padding
+    /// only: which units head others, and how they fold, is core's
+    /// (`LampCommentaryOutline`).
+    var isSpacedAsHeading: Bool { parts.isEmpty }
+
+    /// Format verse reference like "v. 5" or "vv. 5-7" with optional suffix
+    var verseReference: String {
+        let startVerse = sv % 1000
+        let suffix = suffix ?? ""
+
+        if let ev {
+            let endVerse = ev % 1000
+            if endVerse != startVerse {
+                return "vv. \(startVerse)\(suffix)–\(endVerse)"
+            }
+        }
+        return "v. \(startVerse)\(suffix)"
+    }
+}
+
 struct CommentaryUnitView: View {
-    let unit: CommentaryUnit
+    let unit: CommentaryDrawnUnit
     let abbreviations: [CommentaryAbbreviation]?
     let style: CommentaryRenderer.Style
     let onScriptureTap: ((Int, Int?) -> Void)?  // (sv, ev?) for verse ranges
@@ -1298,7 +1392,7 @@ struct CommentaryUnitView: View {
     var scrollCoordinateSpace: String = "commentaryScroll"
 
     init(
-        unit: CommentaryUnit,
+        unit: CommentaryDrawnUnit,
         abbreviations: [CommentaryAbbreviation]? = nil,
         style: CommentaryRenderer.Style = CommentaryRenderer.defaultStyle,
         onScriptureTap: ((Int, Int?) -> Void)? = nil,
@@ -1321,76 +1415,92 @@ struct CommentaryUnitView: View {
         self.scrollCoordinateSpace = scrollCoordinateSpace
     }
 
+    /// A stored row, drawn as it decodes: the search sheet's.
+    init(
+        unit: CommentaryUnit,
+        abbreviations: [CommentaryAbbreviation]? = nil,
+        style: CommentaryRenderer.Style = CommentaryRenderer.defaultStyle,
+        onScriptureTap: ((Int, Int?) -> Void)? = nil,
+        onStrongsTap: ((String) -> Void)? = nil,
+        onFootnoteTap: ((String, CommentaryFootnote) -> Void)? = nil,
+        onScriptureOccurrenceTap: ((Int, Int?, CommentaryScriptureOccurrence) -> Void)? = nil,
+        hideVerseReference: Bool = false,
+        shouldReportMatchOffset: Bool = false,
+        scrollCoordinateSpace: String = "commentaryScroll"
+    ) {
+        self.init(
+            unit: CommentaryDrawnUnit(unit),
+            abbreviations: abbreviations,
+            style: style,
+            onScriptureTap: onScriptureTap,
+            onStrongsTap: onStrongsTap,
+            onFootnoteTap: onFootnoteTap,
+            onScriptureOccurrenceTap: onScriptureOccurrenceTap,
+            hideVerseReference: hideVerseReference,
+            shouldReportMatchOffset: shouldReportMatchOffset,
+            scrollCoordinateSpace: scrollCoordinateSpace
+        )
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             // Title (for sections/pericopae) or verse reference (for verses)
             if let title = unit.title, !title.isEmpty {
-                CommentaryUnitTitle(unit: unit, title: title, font: titleFont,
-                                    baseSize: style.uiBodyFont?.pointSize ?? 17)
+                CommentaryUnitTitle(title: title, font: titleFont)
             } else if unit.type == .verse, !hideVerseReference {
-                Text(verseReference)
+                Text(unit.verseReference)
                     .font(titleFont)
                     .fontWeight(.semibold)
                     .foregroundColor(.secondary)
             }
 
-            // Introduction
-            if let intro = unit.introduction {
-                AnnotatedTextView(
-                    intro,
-                    style: style,
-                    onScriptureTap: onScriptureTap,
-                    onStrongsTap: onStrongsTap,
-                    onFootnoteTap: { id in handleFootnoteTap(id) },
-                    onScriptureOccurrenceTap: occurrenceTap(in: .introduction),
-                    shouldReportMatchOffset: shouldReportMatchOffset,
-                    scrollCoordinateSpace: scrollCoordinateSpace
-                )
-            }
-
-            // Translation
-            if let translation = unit.translation {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("TRANSLATION")
-                        .font(.system(size: max(11, (style.uiBodyFont?.pointSize ?? 17) - 5), weight: .semibold))
-                        .tracking(0.6)
-                        .foregroundStyle(LampTheme.caption)
-
+            ForEach(Array(unit.parts.enumerated()), id: \.offset) { _, part in
+                switch part {
+                case .text(.translation, let translation):
+                    translationView(translation)
+                case .text(let field, let text):
                     AnnotatedTextView(
-                        translation,
-                        style: translationStyle,
+                        text,
+                        style: style,
                         onScriptureTap: onScriptureTap,
                         onStrongsTap: onStrongsTap,
                         onFootnoteTap: { id in handleFootnoteTap(id) },
-                        onScriptureOccurrenceTap: occurrenceTap(in: .translation)
+                        onScriptureOccurrenceTap: occurrenceTap(in: field),
+                        shouldReportMatchOffset: shouldReportMatchOffset,
+                        scrollCoordinateSpace: scrollCoordinateSpace
                     )
-                    // Set off as a quotation: the commentator's own rendering,
-                    // apart from his discussion of it.
-                    .padding(.leading, 12)
-                    .overlay(alignment: .leading) {
-                        RoundedRectangle(cornerRadius: 1.5)
-                            .fill(LampTheme.rule)
-                            .frame(width: 3)
-                    }
                 }
-                .padding(.vertical, 4)
             }
-
-            // Commentary
-            if let commentary = unit.commentary {
-                AnnotatedTextView(
-                    commentary,
-                    style: style,
-                    onScriptureTap: onScriptureTap,
-                    onStrongsTap: onStrongsTap,
-                    onFootnoteTap: { id in handleFootnoteTap(id) },
-                    onScriptureOccurrenceTap: occurrenceTap(in: .commentary),
-                    shouldReportMatchOffset: shouldReportMatchOffset,
-                    scrollCoordinateSpace: scrollCoordinateSpace
-                )
-            }
-
         }
+    }
+
+    /// The commentator's translation: labelled, set off by a rule, and in
+    /// the serif scripture is set in. No match offset is reported from it.
+    private func translationView(_ translation: AnnotatedText) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("TRANSLATION")
+                .font(.system(size: max(11, (style.uiBodyFont?.pointSize ?? 17) - 5), weight: .semibold))
+                .tracking(0.6)
+                .foregroundStyle(LampTheme.caption)
+
+            AnnotatedTextView(
+                translation,
+                style: translationStyle,
+                onScriptureTap: onScriptureTap,
+                onStrongsTap: onStrongsTap,
+                onFootnoteTap: { id in handleFootnoteTap(id) },
+                onScriptureOccurrenceTap: occurrenceTap(in: .translation)
+            )
+            // Set off as a quotation: the commentator's own rendering,
+            // apart from his discussion of it.
+            .padding(.leading, 12)
+            .overlay(alignment: .leading) {
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(LampTheme.rule)
+                    .frame(width: 3)
+            }
+        }
+        .padding(.vertical, 4)
     }
 
     private func occurrenceTap(
@@ -1418,20 +1528,6 @@ struct CommentaryUnitView: View {
         case .verse:
             return .system(size: baseSize - 2, weight: .semibold, design: design)
         }
-    }
-
-    /// Format verse reference like "v. 5" or "vv. 5-7" with optional suffix
-    private var verseReference: String {
-        let startVerse = unit.sv % 1000
-        let suffix = unit.suffix ?? ""
-
-        if let ev = unit.ev {
-            let endVerse = ev % 1000
-            if endVerse != startVerse {
-                return "vv. \(startVerse)\(suffix)–\(endVerse)"
-            }
-        }
-        return "v. \(startVerse)\(suffix)"
     }
 
     /// The commentator's translation, set as scripture is in the reader:
@@ -1518,8 +1614,7 @@ struct CommentaryUnitViewWithItems: View {
         VStack(alignment: .leading, spacing: 12) {
             // Title (for sections/pericopae) or verse reference (for verses)
             if let title = unit.title, !title.isEmpty {
-                CommentaryUnitTitle(unit: unit, title: title, font: titleFont,
-                                    baseSize: style.uiBodyFont?.pointSize ?? 17)
+                CommentaryUnitTitle(title: title, font: titleFont)
             } else if unit.type == .verse, !hideVerseReference {
                 Text(verseReference)
                     .font(titleFont)
