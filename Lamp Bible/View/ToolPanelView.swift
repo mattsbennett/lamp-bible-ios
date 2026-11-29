@@ -915,18 +915,17 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
     }
 }
 
-// MARK: - Commentary Cell Data
+// MARK: - Commentary Panel Request
 
-/// Data for a single commentary unit
-struct CommentaryUnitData {
-    let index: Int
-    let verse: Int
-    let unit: CommentaryUnit
-    let abbreviations: [CommentaryAbbreviation]?
-    /// The outline headings this unit sits under that come straight before
-    /// it with nothing of their own ("Opening discussion", "Text, Exposition,
-    /// and Notes"), drawn as one line above it rather than as their own rows.
-    var outlineTrail: [String] = []
+/// What the commentary panel shows. A load applies only while these are
+/// still the ones asked for.
+struct CommentaryPanelRequest: Equatable {
+    let series: String
+    let book: Int
+    let firstChapter: Int
+    let lastChapter: Int
+
+    var chapters: ClosedRange<Int> { firstChapter...max(firstChapter, lastChapter) }
 }
 
 /// The notes status button: glass like its neighbours when it reports sync,
@@ -944,15 +943,17 @@ private struct StatusButtonStyle: ViewModifier {
 }
 
 extension CommentaryUnit {
-    /// Only a heading: no introduction, translation or commentary under it.
-    var isTitleOnly: Bool {
+    /// Spaced as a heading: no introduction, translation or commentary under
+    /// it. For the cell's padding only: which units head others, and how
+    /// they fold, is core's (`LampCommentaryOutline`).
+    var isSpacedAsHeading: Bool {
         introduction == nil && translation == nil && commentary == nil
     }
 }
 
 /// Cell view for displaying a commentary unit
 struct CommentaryUnitCell: View {
-    let data: CommentaryUnitData
+    let row: CommentaryPanelRow
     /// The panel's text: its size, typeface and line spacing.
     let text: LampToolText
     let onScriptureTap: ((Int, Int?) -> Void)?
@@ -963,19 +964,19 @@ struct CommentaryUnitCell: View {
     var onScriptureOccurrenceTap: ((Int, Int?, CommentaryItemOccurrence) -> Void)? = nil
 
     var body: some View {
-        if data.outlineTrail.isEmpty {
+        if row.outlineTrail.isEmpty {
             unitView
         } else {
             VStack(alignment: .leading, spacing: 6) {
                 // One small line for the outline, so the comment starts high
                 // in the panel instead of under a stack of headings.
-                Text(data.outlineTrail.joined(separator: "  ›  ").uppercased())
+                Text(row.outlineTrail.joined(separator: "  ›  ").uppercased())
                     .font(.system(size: max(11, text.size - 5), weight: .semibold))
                     .tracking(0.5)
                     .foregroundStyle(LampTheme.caption)
                     .lineLimit(2)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityLabel(data.outlineTrail.joined(separator: ", "))
+                    .accessibilityLabel(row.outlineTrail.joined(separator: ", "))
                     .accessibilityAddTraits(.isHeader)
                 unitView
             }
@@ -984,14 +985,14 @@ struct CommentaryUnitCell: View {
 
     private var unitView: some View {
         CommentaryUnitView(
-            unit: data.unit,
-            abbreviations: data.abbreviations,
+            unit: row.body,
+            abbreviations: row.abbreviations,
             style: .tool(text),
             onScriptureTap: onScriptureTap,
             onStrongsTap: onStrongsTap,
             onFootnoteTap: onFootnoteTap,
             onScriptureOccurrenceTap: onScriptureOccurrenceTap.map { tap in
-                let unitIndex = data.index
+                let unitIndex = row.index
                 return { sv, ev, occurrence in
                     tap(sv, ev, CommentaryItemOccurrence(unit: unitIndex, occurrence: occurrence))
                 }
@@ -1000,8 +1001,8 @@ struct CommentaryUnitCell: View {
     }
 }
 
-/// A reference's place in a chapter's commentary: its unit's index in the
-/// loaded units, and where in that unit it sits.
+/// A reference's place in a chapter's commentary: its row's index in the
+/// panel's rows, and where in that row's unit it sits.
 struct CommentaryItemOccurrence: Hashable {
     let unit: Int
     let occurrence: CommentaryScriptureOccurrence
@@ -1493,8 +1494,7 @@ struct ToolPanelView: View {
     @State private var commentaryFootnote: CommentaryFootnote? = nil
 
     // Commentary Data State
-    @State private var commentaryUnits: [CommentaryUnit] = []
-    @State private var commentaryBook: CommentaryBook? = nil
+    @State private var commentaryRows: [CommentaryPanelRow] = []
     @State private var commentarySeriesHasCoverage: Bool = false
     @State private var isCommentaryLoading: Bool = false
     @State private var allCommentaryItems: [PreviewItem] = []  // All tappable items for prev/next navigation
@@ -2391,7 +2391,7 @@ struct ToolPanelView: View {
                         .multilineTextAlignment(.center)
                 }
                 .centeredInVisibleSpace()
-            } else if commentaryUnits.isEmpty {
+            } else if commentaryRows.isEmpty {
                 VStack(spacing: 12) {
                     Text("No commentary for this chapter")
                         .font(toolText.font())
@@ -2399,16 +2399,12 @@ struct ToolPanelView: View {
                 }
                 .centeredInVisibleSpace()
             } else {
-                commentaryScrollView(units: commentaryUnits, commentaryBook: commentaryBook)
+                commentaryScrollView(rows: commentaryRows)
                     .id("commentaryScroll_\(book)_\(startChapter ?? chapter)_\(endChapter ?? chapter)")
             }
         }
         .id("commentary_\(book)_\(startChapter ?? chapter)_\(endChapter ?? chapter)_\(selectedCommentarySeries)")
-        .task(id: book) { await loadCommentaryContent() }
-        .task(id: chapter) { await loadCommentaryContent() }
-        .task(id: startChapter) { await loadCommentaryContent() }
-        .task(id: endChapter) { await loadCommentaryContent() }
-        .task(id: selectedCommentarySeries) { await loadCommentaryContent() }
+        .task(id: commentaryRequest) { await loadCommentaryContent(commentaryRequest) }
         .sheet(item: Binding(
             get: { commentaryStrongsKey.map { CommentaryStrongsSheetItem(key: $0) } },
             set: { commentaryStrongsKey = $0?.key }
@@ -2439,43 +2435,13 @@ struct ToolPanelView: View {
         }
     }
 
-    /// The list's rows. A heading followed straight by another heading is the
-    /// outline the next one sits in: it folds into that row's trail rather
-    /// than taking a row of its own.
-    static func commentaryItems(
-        units: [CommentaryUnit],
-        abbreviations: [CommentaryAbbreviation]?
-    ) -> [(verse: Int, data: CommentaryUnitData)] {
-        var items: [(verse: Int, data: CommentaryUnitData)] = []
-        var trail: [String] = []
-        for (index, unit) in units.enumerated() {
-            let nextIsHeading = index + 1 < units.count && units[index + 1].isTitleOnly
-            if unit.isTitleOnly, nextIsHeading, let title = unit.title, !title.isEmpty {
-                trail.append(title)
-                continue
-            }
-            items.append((verse: unit.sv, data: CommentaryUnitData(
-                index: index,
-                verse: unit.verse,
-                unit: unit,
-                abbreviations: abbreviations,
-                outlineTrail: trail
-            )))
-            trail = []
-        }
-        return items
-    }
-
     @ViewBuilder
-    private func commentaryScrollView(units: [CommentaryUnit], commentaryBook: CommentaryBook?) -> some View {
-        // Build items for UIKit list
-        let items = Self.commentaryItems(units: units, abbreviations: commentaryBook?.abbreviations)
-
+    private func commentaryScrollView(rows: [CommentaryPanelRow]) -> some View {
         UIKitVerseList(
-            items: items,
-            cellContent: { data in
+            items: rows.map { (verse: $0.body.sv, data: $0) },
+            cellContent: { row in
                 CommentaryUnitCell(
-                    data: data,
+                    row: row,
                     text: toolText,
                     onScriptureTap: { sv, ev in
                         openCommentaryReference(sv: sv, ev: ev, at: nil)
@@ -2493,8 +2459,8 @@ struct ToolPanelView: View {
                 .padding(.horizontal, 20)
                 // A heading with nothing under it sits close to the next, so
                 // a run of outline headings doesn't fill the panel.
-                .padding(.top, data.unit.isTitleOnly ? 6 : 10)
-                .padding(.bottom, data.unit.isTitleOnly ? 0 : 10)
+                .padding(.top, row.body.isSpacedAsHeading ? 6 : 10)
+                .padding(.bottom, row.body.isSpacedAsHeading ? 0 : 10)
             },
             listId: "commentary_\(book)_\(startChapter ?? chapter)_\(endChapter ?? chapter)_\(selectedCommentarySeries)_\(toolTextKey)",
             additionalTopOffset: 0,
@@ -2510,56 +2476,51 @@ struct ToolPanelView: View {
         .ignoresSafeArea(.container, edges: hideHeader ? [] : .top)
     }
 
-    private func loadCommentaryContent() async {
-        guard !selectedCommentarySeries.isEmpty else { return }
+    /// The series, book and chapters the commentary panel is showing.
+    private var commentaryRequest: CommentaryPanelRequest {
+        CommentaryPanelRequest(
+            series: selectedCommentarySeries,
+            book: book,
+            firstChapter: startChapter ?? chapter,
+            lastChapter: endChapter ?? chapter
+        )
+    }
+
+    /// Reads the request's pages off the main actor, from the bundled
+    /// database first and then the user's, each in one read, and builds the
+    /// rows there too. Applied only if the panel still asks for them: a
+    /// later request's load may finish first.
+    private func loadCommentaryContent(_ request: CommentaryPanelRequest) async {
+        guard !request.series.isEmpty else {
+            isCommentaryLoading = false
+            return
+        }
 
         isCommentaryLoading = true
-        defer { isCommentaryLoading = false }
-
-        // Use a detached task to avoid blocking the main actor
-        // We capture values to avoid actor isolation issues if we were accessing self in detached task
-        let series = selectedCommentarySeries
-        let b = book
-        let firstChapter = startChapter ?? chapter
-        let lastChapter = endChapter ?? chapter
         let userDatabase = moduleDatabase
         let bundledDb = BundledModuleDatabase.shared
 
-        let (coverage, bookInfo, units) = await Task.detached(priority: .userInitiated) {
-            // Try bundled database first
-            let bundledCoverage = (try? bundledDb.bundledSeriesHasCoverageForBook(seriesFull: series, bookNumber: b)) ?? false
-            if bundledCoverage {
-                let bookInfo = try? bundledDb.getBundledCommentaryBook(seriesFull: series, bookNumber: b)
-                var allUnits: [CommentaryUnit] = []
-                for c in firstChapter...lastChapter {
-                    let chapterUnits = (try? bundledDb.getBundledCommentaryUnitsForChapter(seriesFull: series, book: b, chapter: c)) ?? []
-                    allUnits.append(contentsOf: chapterUnits)
-                }
-                return (true, bookInfo, allUnits)
-            }
-
-            // Fall back to user module database
-            let userCoverage = (try? userDatabase.seriesHasCoverageForBook(seriesFull: series, bookNumber: b)) ?? false
-            let bookInfo = userCoverage ? (try? userDatabase.getCommentaryBookForSeries(seriesFull: series, bookNumber: b)) : nil
-            var allUnits: [CommentaryUnit] = []
-            if userCoverage {
-                for c in firstChapter...lastChapter {
-                    let chapterUnits = (try? userDatabase.getCommentaryUnitsForChapterBySeries(seriesFull: series, book: b, chapter: c)) ?? []
-                    allUnits.append(contentsOf: chapterUnits)
-                }
-            }
-            return (userCoverage, bookInfo, allUnits)
+        let (coverage, rows) = await Task.detached(priority: .userInitiated) { () -> (Bool, [CommentaryPanelRow]) in
+            let content = (try? bundledDb.commentaryPanelPages(
+                seriesFull: request.series, bookNumber: request.book, chapters: request.chapters
+            )) ?? (try? userDatabase.commentaryPanelPages(
+                seriesFull: request.series, bookNumber: request.book, chapters: request.chapters
+            ))
+            guard let content else { return (false, []) }
+            return (true, CommentaryPanelPages.rows(
+                pages: content.pages, bodies: content.bodies, abbreviations: content.book.abbreviations
+            ))
         }.value
 
-        // Update state on Main Actor
+        guard request == commentaryRequest else { return }
         commentarySeriesHasCoverage = coverage
-        commentaryBook = bookInfo
-        commentaryUnits = units
+        commentaryRows = rows
 
         // Parse all tappable items for prev/next navigation
-        let parsed = parseCommentaryItems(from: units)
+        let parsed = parseCommentaryItems(from: rows)
         allCommentaryItems = parsed.items
         commentaryItemByOccurrence = parsed.byOccurrence
+        isCommentaryLoading = false
     }
 
     /// Parse all tappable items (verse refs, strongs) from commentary units for prev/next navigation
@@ -2598,13 +2559,14 @@ struct ToolPanelView: View {
     /// and where each reference sits, so a tap opens the one tapped rather
     /// than the first reference anywhere in the chapter to the same passage.
     private func parseCommentaryItems(
-        from units: [CommentaryUnit]
+        from rows: [CommentaryPanelRow]
     ) -> (items: [PreviewItem], byOccurrence: [CommentaryItemOccurrence: PreviewItem]) {
         var items: [PreviewItem] = []
         var byOccurrence: [CommentaryItemOccurrence: PreviewItem] = [:]
         var index = 0
 
-        for (unitIndex, unit) in units.enumerated() {
+        for row in rows {
+            let unit = row.body
             let fields: [(CommentaryScriptureOccurrence.Field, AnnotatedText?)] = [
                 (.introduction, unit.introduction),
                 (.translation, unit.translation),
@@ -2615,7 +2577,7 @@ struct ToolPanelView: View {
                     items.append(item)
                     if case .verse = item.type {
                         let key = CommentaryItemOccurrence(
-                            unit: unitIndex,
+                            unit: row.index,
                             occurrence: CommentaryScriptureOccurrence(field: field, start: start)
                         )
                         byOccurrence[key] = item

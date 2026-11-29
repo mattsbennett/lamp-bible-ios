@@ -843,35 +843,6 @@ class BundledModuleDatabase {
         }
     }
 
-    /// Get commentary units for a chapter by series ID
-    func getBundledCommentaryUnitsForChapter(seriesId: String, book: Int, chapter: Int) throws -> [CommentaryUnit] {
-        guard isAvailable, hasModulesTable() else { return [] }
-        return try read { db in
-            // Get module IDs for this series
-            let moduleIds = try Row.fetchAll(db, sql: """
-                SELECT id FROM modules WHERE series_id = ? AND type = 'commentary'
-            """, arguments: [seriesId]).compactMap { $0["id"] as String? }
-
-            guard !moduleIds.isEmpty else { return [] }
-
-            // Find the commentary book for this series + book combination
-            guard let commentaryBook = try CommentaryBook
-                .filter(moduleIds.contains(Column("module_id")))
-                .filter(Column("book_number") == book)
-                .fetchOne(db) else {
-                return []
-            }
-
-            // Get all units for this module, book, and chapter
-            return try CommentaryUnit
-                .filter(Column("module_id") == commentaryBook.moduleId)
-                .filter(Column("book") == book)
-                .filter(Column("chapter") == chapter)
-                .order(Column("order_index"))
-                .fetchAll(db)
-        }
-    }
-
     /// Get all modules that belong to a specific series
     func getBundledModulesForSeries(seriesId: String) throws -> [Module] {
         guard isAvailable, hasModulesTable() else { return [] }
@@ -910,90 +881,6 @@ class BundledModuleDatabase {
                 ORDER BY series_full
             """)
             return rows.compactMap { $0["series_full"] as String? }
-        }
-    }
-
-    /// Check if a commentary series has coverage for a specific book (legacy - uses series name)
-    func bundledSeriesHasCoverageForBook(seriesFull: String, bookNumber: Int) throws -> Bool {
-        guard isAvailable else { return false }
-        return try read { db in
-            // Check if tables exist inline to avoid reentrancy
-            let hasSeriesTable = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='commentary_series'") ?? 0 > 0
-            let hasModules = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='modules'") ?? 0 > 0
-
-            // Try new schema first (commentary_series -> modules -> commentary_books)
-            if hasSeriesTable && hasModules {
-                if let series = try CommentarySeries
-                    .filter(Column("name") == seriesFull)
-                    .fetchOne(db) {
-                    let moduleIds = try Row.fetchAll(db, sql: """
-                        SELECT id FROM modules WHERE series_id = ? AND type = 'commentary'
-                    """, arguments: [series.id]).compactMap { $0["id"] as String? }
-
-                    if !moduleIds.isEmpty {
-                        return try CommentaryBook
-                            .filter(moduleIds.contains(Column("module_id")))
-                            .filter(Column("book_number") == bookNumber)
-                            .fetchCount(db) > 0
-                    }
-                }
-            }
-
-            // Fallback: direct series_full lookup on commentary_books
-            return try CommentaryBook
-                .filter(Column("series_full") == seriesFull)
-                .filter(Column("book_number") == bookNumber)
-                .fetchCount(db) > 0
-        }
-    }
-
-    /// Get commentary book for a series name and book number (legacy)
-    func getBundledCommentaryBook(seriesFull: String, bookNumber: Int) throws -> CommentaryBook? {
-        guard isAvailable else { return nil }
-        return try read { db in
-            // Check if tables exist inline to avoid reentrancy
-            let hasSeriesTable = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='commentary_series'") ?? 0 > 0
-            let hasModules = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='modules'") ?? 0 > 0
-
-            // Try new schema first
-            if hasSeriesTable && hasModules {
-                if let series = try CommentarySeries
-                    .filter(Column("name") == seriesFull)
-                    .fetchOne(db) {
-                    let moduleIds = try Row.fetchAll(db, sql: """
-                        SELECT id FROM modules WHERE series_id = ? AND type = 'commentary'
-                    """, arguments: [series.id]).compactMap { $0["id"] as String? }
-
-                    if !moduleIds.isEmpty {
-                        return try CommentaryBook
-                            .filter(moduleIds.contains(Column("module_id")))
-                            .filter(Column("book_number") == bookNumber)
-                            .fetchOne(db)
-                    }
-                }
-            }
-
-            // Fallback: direct series_full lookup
-            return try CommentaryBook
-                .filter(Column("series_full") == seriesFull)
-                .filter(Column("book_number") == bookNumber)
-                .fetchOne(db)
-        }
-    }
-
-    /// Get commentary units for a chapter by series name (legacy)
-    func getBundledCommentaryUnitsForChapter(seriesFull: String, book: Int, chapter: Int) throws -> [CommentaryUnit] {
-        guard isAvailable else { return [] }
-        return try read { db in
-            guard let cb = try Self.commentaryBook(seriesFull: seriesFull, bookNumber: book, in: db) else { return [] }
-
-            // Get all units for this module, book, and chapter
-            return try CommentaryUnit
-                .filter(Column("module_id") == cb.moduleId)
-                .filter(Column("book") == book)
-                .filter(Column("chapter") == chapter)
-                .order(Column("order_index"))
-                .fetchAll(db)
         }
     }
 
