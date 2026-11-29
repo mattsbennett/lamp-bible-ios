@@ -25,9 +25,14 @@ struct CommentaryPanelRow {
 }
 
 extension CommentaryDrawnUnit {
-    /// What the panel draws of one of core's units: its introduction,
-    /// translation and commentary as stored, in that order, and its notes.
-    init(_ unit: LampCommentaryUnit) {
+    /// What the panel draws of one of core's units: what its row stores, in
+    /// the order a reader draws it (`storedParts`), its blocks where they
+    /// draw anything and standing where their copy is stored, and its notes.
+    ///
+    /// A unit's blocks are set at `text`'s size, resolved as a commentary's
+    /// (a bare passage is a note, a bare section names nowhere), with their
+    /// markers numbered as core numbers the unit's notes.
+    init(_ unit: LampCommentaryUnit, text: LampToolText) {
         self.init(
             title: unit.title,
             type: CommentaryUnitType(rawValue: unit.unitType) ?? .verse,
@@ -35,11 +40,25 @@ extension CommentaryDrawnUnit {
             sv: unit.startReference,
             ev: unit.endReference,
             suffix: unit.suffix,
-            parts: Self.parts(
-                introduction: unit.introductionJSON,
-                translation: unit.translationJSON,
-                commentary: unit.commentaryJSON
-            ),
+            parts: unit.storedParts.compactMap { part -> Part? in
+                switch part {
+                case .text(let column, let json):
+                    return Self.parts(
+                        introduction: column == .introduction ? json : nil,
+                        translation: column == .translation ? json : nil,
+                        commentary: column == .commentary ? json : nil
+                    ).first
+                case .blocks(let blocks):
+                    return .blocks(BookSectionDocument(
+                        sectionID: unit.unitID,
+                        blocks: blocks,
+                        footnoteNumbers: unit.footnoteNumbers,
+                        fontSize: Double(text.size),
+                        moduleID: unit.moduleID,
+                        containingKind: "commentary"
+                    ))
+                }
+            },
             footnotesJSON: unit.footnotesJSON
         )
     }
@@ -50,7 +69,7 @@ extension CommentaryDrawnUnit {
 /// `LampCommentaryOutline`. The phone only draws them.
 enum CommentaryPanelPages {
     /// The rows of `pages`, a chapter range in order, each with what its cell
-    /// draws.
+    /// draws, its blocks set at `text`'s size.
     ///
     /// The range is folded at once, so a heading ending one chapter folds into
     /// the next chapter's first row where it is that row's parent. A row's
@@ -63,7 +82,8 @@ enum CommentaryPanelPages {
     /// from stops rather than decode the rest of its range (found by Codex).
     static func rows(
         pages: [LampCommentaryPage],
-        abbreviations: [CommentaryAbbreviation]?
+        abbreviations: [CommentaryAbbreviation]?,
+        text: LampToolText
     ) throws -> [CommentaryPanelRow] {
         var outline = LampCommentaryOutline()
         for page in pages { outline.add(page) }
@@ -72,7 +92,7 @@ enum CommentaryPanelPages {
             return CommentaryPanelRow(
                 index: index,
                 unit: row.unit,
-                drawn: CommentaryDrawnUnit(row.unit),
+                drawn: CommentaryDrawnUnit(row.unit, text: text),
                 abbreviations: abbreviations,
                 outlineTrail: row.opening + row.titles
             )
