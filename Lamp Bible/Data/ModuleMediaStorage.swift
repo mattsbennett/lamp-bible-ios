@@ -66,11 +66,40 @@ class ModuleMediaStorage {
 
     /// Where a book's pictures are kept here, for core's rules
     /// (`LampBookMediaFiles`) to find, publish and install them by: the
-    /// book's own folder in the cache, shared with no other book, with no
-    /// link anywhere below the cache.
+    /// book's own folder in the cache, with no link anywhere below the
+    /// cache. Core builds it (`cacheFolders`), so an ID that is no folder's
+    /// name, `..` say, has none: nothing read, nothing installed. Built
+    /// without the other books here, as before commentaries, so two books
+    /// whose IDs differ only in case still share the folder they always
+    /// had.
     func bookFolders(for moduleId: String) -> LampBookMediaFiles.Folders {
-        let folder = mediaDirectory(for: moduleId)
-        return LampBookMediaFiles.Folders(read: [folder], install: folder, anchor: mediaBaseDirectory)
+        LampBookMediaFiles.cacheFolders(
+            cacheRootURL: mediaBaseDirectory, moduleID: moduleId, kind: .book, otherModulesOfKind: []
+        )
+    }
+
+    // MARK: - Commentaries
+
+    /// Where a commentary's pictures are kept here: its own folder in
+    /// `CommentaryMediaCache`, beside the module cache, which only
+    /// commentaries use, so a removed book's pictures left under the same
+    /// ID are never taken for the commentary's. Core builds it, against
+    /// `otherCommentaries`, the commentary IDs it must be told apart from
+    /// (core's `CommentaryIDs`): none for an ID that is no folder name, or
+    /// that shares its folder with another of them as the volume compares
+    /// names. Reads nothing; the caller has the IDs.
+    func commentaryFolders(for moduleId: String, among otherCommentaries: [String]) -> LampBookMediaFiles.Folders {
+        LampBookMediaFiles.cacheFolders(
+            cacheRootURL: mediaBaseDirectory, moduleID: moduleId, kind: .commentary,
+            otherModulesOfKind: otherCommentaries
+        )
+    }
+
+    /// Where a picture a commentary names is here, or nil: not here yet, or
+    /// a name no commentary gives — nested in a folder, a web address, or
+    /// anything but one plain name — or one reached through a link.
+    func commentaryMediaURL(filename: String, moduleId: String, among otherCommentaries: [String]) -> URL? {
+        LampBookMediaFiles.url(for: filename, in: commentaryFolders(for: moduleId, among: otherCommentaries))
     }
 
     /// Where a picture a book names is: here, or the web address it names.

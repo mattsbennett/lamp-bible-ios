@@ -8960,6 +8960,69 @@ final class BookMediaTests: XCTestCase {
     }
 }
 
+/// A commentary's pictures, found by core's rules in its own folder of
+/// `CommentaryMediaCache`, beside the module media cache.
+final class CommentaryMediaTests: XCTestCase {
+    private let storage = ModuleMediaStorage.shared
+
+    /// Found under `CommentaryMediaCache/<id>/`, and not in the module
+    /// cache's folder of that ID, which a book of that ID shares; a name in
+    /// a folder, or a web address, is no commentary's picture.
+    func testACommentarysPictureIsFoundInItsOwnCache() throws {
+        let id = "commentary-media-\(UUID().uuidString.lowercased())"
+        let folders = storage.commentaryFolders(for: id, among: [id])
+        defer {
+            try? FileManager.default.removeItem(at: folders.install)
+            try? storage.deleteAllMedia(for: id)
+        }
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        XCTAssertEqual(
+            folders.install.standardizedFileURL.path,
+            documents.appendingPathComponent("CommentaryMediaCache/\(id)").standardizedFileURL.path
+        )
+
+        XCTAssertNil(storage.commentaryMediaURL(filename: "plate.jpg", moduleId: id, among: [id]), "not here yet")
+        let plate = folders.install.appendingPathComponent("plate.jpg")
+        try FileManager.default.createDirectory(at: folders.install, withIntermediateDirectories: true)
+        try Data("a plate".utf8).write(to: plate)
+        XCTAssertEqual(storage.commentaryMediaURL(filename: "plate.jpg", moduleId: id, among: [id])?.standardizedFileURL, plate.standardizedFileURL)
+
+        let book = storage.mediaDirectory(for: id).appendingPathComponent("left.jpg")
+        try FileManager.default.createDirectory(at: book.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("a book's".utf8).write(to: book)
+        XCTAssertNil(storage.commentaryMediaURL(filename: "left.jpg", moduleId: id, among: [id]), "a book's folder isn't read")
+
+        let nested = folders.install.appendingPathComponent("figures/map.jpg")
+        try FileManager.default.createDirectory(at: nested.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("a map".utf8).write(to: nested)
+        XCTAssertNil(storage.commentaryMediaURL(filename: "figures/map.jpg", moduleId: id, among: [id]), "nested")
+        XCTAssertNil(storage.commentaryMediaURL(filename: "https://example.org/plate.jpg", moduleId: id, among: [id]), "web")
+    }
+
+    /// Built against the commentaries it must be told apart from: two whose
+    /// IDs differ only in case share a folder on the phone's volume, so
+    /// neither has one.
+    func testACommentarySharingItsFolderWithAnotherHasNone() throws {
+        let id = "commentary-media-\(UUID().uuidString.lowercased())"
+        let folder = storage.commentaryFolders(for: id, among: [id]).install
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("a plate".utf8).write(to: folder.appendingPathComponent("plate.jpg"))
+
+        XCTAssertNotNil(storage.commentaryMediaURL(filename: "plate.jpg", moduleId: id, among: [id]))
+        XCTAssertTrue(storage.commentaryFolders(for: id, among: [id, id.uppercased()]).read.isEmpty)
+        XCTAssertNil(storage.commentaryMediaURL(filename: "plate.jpg", moduleId: id, among: [id, id.uppercased()]))
+    }
+
+    /// A book's folders are core's too: an ID that is no folder's name has
+    /// none, so nothing is put under it.
+    func testABookWhoseIDIsNoFolderNameHasNoFolder() {
+        let ref = MediaReference(type: .image, filename: "map.png", mimeType: "image/png")
+        XCTAssertNil(storage.bookMediaInstallURL(for: ref, moduleId: "nested/\(UUID().uuidString)"))
+        XCTAssertTrue(storage.bookFolders(for: "a/b").read.isEmpty)
+    }
+}
+
 final class NoteMediaTests: XCTestCase {
     private let database = ModuleDatabase.shared
     private var moduleId: String!
