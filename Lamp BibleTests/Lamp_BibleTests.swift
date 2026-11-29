@@ -8823,6 +8823,167 @@ extension LibrarySyncPassTests {
         XCTAssertEqual(written.manifest.entry(at: path)?.isMember, true)
     }
 
+    // MARK: - A commentary's pictures
+
+    /// A commentary held here: a module with a file, read-only.
+    private func saveCommentary(_ id: String) throws {
+        try database.saveModule(Module(
+            id: id, type: .commentary, name: "A Study", filePath: "\(id).lamp", isEditable: false
+        ))
+    }
+
+    /// Where core keeps `id`'s pictures here, told apart from `among`.
+    private func commentaryFolder(_ id: String, among: [String]? = nil) -> URL {
+        ModuleMediaStorage.shared.commentaryFolders(for: id, among: among ?? [id]).install
+    }
+
+    private func cacheCommentaryPicture(_ name: String, of id: String, _ bytes: Data) throws {
+        let url = commentaryFolder(id).appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try bytes.write(to: url)
+    }
+
+    /// Removes the commentary `id`, its rows and its pictures, in both caches.
+    private func removeCommentary(_ id: String) {
+        try? FileManager.default.removeItem(at: commentaryFolder(id))
+        try? ModuleMediaStorage.shared.deleteAllMedia(for: id)
+        try? database.deleteAllEntriesForModule(moduleId: id)
+        try? database.deleteModule(id: id)
+    }
+
+    /// A commentary volume on Genesis compiled by core, its `media_json`
+    /// naming `pictures` (as the 2.3 fixture above writes it), as the
+    /// server holds it.
+    private func commentaryFile(_ id: String, pictures: [String]) throws -> Data {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let volume = #"""
+            {"meta": {"schemaVersion": "2.2", "id": "\#(id)", "type": "commentary", "seriesAbbrev": "ST", "seriesFull": "A Study", "title": "Genesis"},
+             "book": "Gen", "bookNumber": 1,
+             "chapters": [{"chapter": 1, "sections": [{"title": "C", "sv": 1001001, "ev": 1001002,
+               "pericopae": [{"title": "B", "sv": 1001001, "ev": 1001002,
+                 "verses": [{"sv": 1001001, "commentary": [{"type": "paragraph", "text": "A note"}]}]}]}]}]}
+            """#
+        let compiled = folder.appendingPathComponent("\(id).lamp")
+        _ = try LampModuleCompiler().compile(data: Data(volume.utf8), sourceFilename: "\(id).json", destinationURL: compiled)
+        let sqlite = folder.appendingPathComponent("module.sqlite")
+        try LampZlib.decompress(Data(contentsOf: compiled), to: sqlite)
+        let queue = try DatabaseQueue(path: sqlite.path)
+        let media = pictures.enumerated().map {
+            ["id": "m\($0.offset)", "type": "image", "filename": $0.element, "mimeType": "image/jpeg"]
+        }
+        let json = String(decoding: try JSONSerialization.data(withJSONObject: media), as: UTF8.self)
+        try queue.write { db in
+            try db.execute(sql: "UPDATE commentary_books SET media_json = ?", arguments: [json])
+        }
+        try queue.close()
+        let file = folder.appendingPathComponent("given.lamp")
+        try LampZlib.compress(fileAt: sqlite, to: file)
+        return try Data(contentsOf: file)
+    }
+
+    /// A commentary the pass installs fetches its pictures by name as it is
+    /// installed, once, beside the commentary: the pass itself withholds
+    /// them, its commentary not held here when it gathered.
+    func testACommentaryInstalledByAPassFetchesItsPicturesOnce() async throws {
+        let study = "\(moduleId!)-study"
+        defer { removeCommentary(study) }
+        try await publishElsewhere("Commentaries/\(study).lamp", try commentaryFile(study, pictures: ["plate.jpg"]))
+        let plate = try LampSyncFolderLayout.commentaryMediaPath(moduleID: study, filename: "plate.jpg")
+        try await publishElsewhere(plate, Data("the plate".utf8))
+
+        guard case .synced(_, let report) = try await pass().run() else { return XCTFail("the pass syncs") }
+
+        XCTAssertEqual(try database.getModule(id: study)?.type, .commentary, "installed")
+        let found = ModuleMediaStorage.shared.commentaryMediaURL(filename: "plate.jpg", moduleId: study, among: [study])
+        XCTAssertEqual(try found.map { try Data(contentsOf: $0) }, Data("the plate".utf8))
+        let fetches = await server.fetches.filter { $0 == plate }
+        XCTAssertEqual(fetches.count, 1, "fetched once, by the install")
+        XCTAssertFalse(report.broughtDown.contains(plate))
+    }
+
+    /// A commentary whose ID is no plain name syncs no pictures: installed,
+    /// it fetches none, and its install stands.
+    func testACommentaryWhoseIDIsntPlainInstallsWithoutFetchingPictures() async throws {
+        let etude = "Étude-\(UUID().uuidString.prefix(8))"
+        defer { removeCommentary(etude) }
+        let picture = "CommentaryMedia/\(etude)/plate.jpg"
+        _ = await server.seed(picture, Data("the plate".utf8))
+
+        try await ModuleSyncManager.shared.importRemoteModuleSnapshot(
+            fileInfo: ModuleFileInfo(id: etude, type: .commentary, filePath: "\(etude).lamp", fileHash: nil, modificationDate: nil),
+            type: .commentary,
+            snapshot: LampSyncRemoteFile(data: try commentaryFile(etude, pictures: ["plate.jpg"]), revision: "1"),
+            storage: storage
+        )
+
+        XCTAssertEqual(try database.getModule(id: etude)?.type, .commentary, "installed")
+        let fetches = await server.fetches
+        XCTAssertEqual(fetches, [], "no picture asked for")
+    }
+
+    /// A commentary saved here whose volumes' `media_json` name `pictures`,
+    /// one list per volume.
+    private func saveCommentary(_ id: String, volumes: [[String]]) throws {
+        try saveCommentary(id)
+        try database.write { db in
+            for (index, pictures) in volumes.enumerated() {
+                try CommentaryBook(moduleId: id, bookNumber: 40 + index, title: "Volume \(index)").insert(db)
+                let media = pictures.enumerated().map {
+                    ["id": "v\(index)-\($0.offset)", "type": "image", "filename": $0.element, "mimeType": "image/jpeg"]
+                }
+                try db.execute(
+                    sql: "UPDATE commentary_books SET media_json = ? WHERE module_id = ? AND book_number = ?",
+                    arguments: [
+                        String(decoding: try JSONSerialization.data(withJSONObject: media), as: UTF8.self), id, 40 + index,
+                    ]
+                )
+            }
+        }
+    }
+
+    /// Two volumes naming one file fetch it once, by name, from the server,
+    /// whether or not the library names it yet; one the server hasn't got
+    /// is not there yet, and the rest still arrive.
+    func testACommentarysVolumesFetchAFileTheyShareOnce() async throws {
+        let study = "\(moduleId!)-study"
+        defer { removeCommentary(study) }
+        try saveCommentary(study, volumes: [["plate.jpg", "absent.jpg"], ["plate.jpg"]])
+        let plate = try LampSyncFolderLayout.commentaryMediaPath(moduleID: study, filename: "plate.jpg")
+        _ = await server.seed(plate, Data("the plate".utf8))
+
+        try await ModuleSyncManager.shared.downloadCommentaryMedia(moduleId: study, from: storage)
+
+        let fetches = await server.fetches.filter { $0 == plate }
+        XCTAssertEqual(fetches.count, 1)
+        let found = ModuleMediaStorage.shared.commentaryMediaURL(filename: "plate.jpg", moduleId: study, among: [study])
+        XCTAssertEqual(try found.map { try Data(contentsOf: $0) }, Data("the plate".utf8))
+        XCTAssertNil(ModuleMediaStorage.shared.commentaryMediaURL(filename: "absent.jpg", moduleId: study, among: [study]))
+    }
+
+    /// A server that fails to send a picture fails the download, after the
+    /// rest are tried, and nothing is kept under the failed one's name.
+    func testAFailedCommentaryPictureFailsTheDownloadAndKeepsNothing() async throws {
+        let study = "\(moduleId!)-study"
+        defer { removeCommentary(study) }
+        try saveCommentary(study, volumes: [["broken.jpg", "plate.jpg"]])
+        let broken = try LampSyncFolderLayout.commentaryMediaPath(moduleID: study, filename: "broken.jpg")
+        let plate = try LampSyncFolderLayout.commentaryMediaPath(moduleID: study, filename: "plate.jpg")
+        let failing = FailingPictureStorage(failing: broken, files: [plate: Data("the plate".utf8)])
+
+        do {
+            try await ModuleSyncManager.shared.downloadCommentaryMedia(moduleId: study, from: failing)
+            XCTFail("the server's failure is the download's")
+        } catch {
+            XCTAssertEqual((error as? URLError)?.code, .badServerResponse)
+        }
+
+        XCTAssertNil(ModuleMediaStorage.shared.commentaryMediaURL(filename: "broken.jpg", moduleId: study, among: [study]))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: commentaryFolder(study).appendingPathComponent("broken.jpg").path))
+        XCTAssertNotNil(ModuleMediaStorage.shared.commentaryMediaURL(filename: "plate.jpg", moduleId: study, among: [study]))
+    }
+
     /// One published elsewhere arrives where the book's reader looks.
     func testABooksPictureFromElsewhereArrivesWhereTheReaderLooks() async throws {
         let book = "\(moduleId!)-book"
