@@ -84,6 +84,9 @@ func isLexiconHidden(_ lexiconKey: String, hiddenString: String) -> Bool {
 ///
 /// Only names this app gives its own files are touched, and only those older
 /// than `cutoff`: a pass that starts while this runs keeps what it is making.
+/// Age is when an entry arrived here, not only when its bytes last changed: a
+/// copy keeps its source's modification date, so a scratch copy made this run
+/// could read as months old.
 enum TemporaryFileSweeper {
     struct Result: Equatable {
         var removed = 0
@@ -93,18 +96,20 @@ enum TemporaryFileSweeper {
     @discardableResult
     static func removeLeftovers(
         in directory: URL = FileManager.default.temporaryDirectory,
-        olderThan cutoff: Date
+        olderThan cutoff: Date,
+        dated: (URL) -> Date? = arrival(of:)
     ) -> Result {
         let fileManager = FileManager.default
-        let keys: [URLResourceKey] = [.contentModificationDateKey, .totalFileAllocatedSizeKey]
+        let keys: [URLResourceKey] = [
+            .addedToDirectoryDateKey, .contentModificationDateKey, .totalFileAllocatedSizeKey,
+        ]
         guard let entries = try? fileManager.contentsOfDirectory(
             at: directory, includingPropertiesForKeys: keys
         ) else { return Result() }
 
         var result = Result()
         for entry in entries where isLeftover(named: entry.lastPathComponent) {
-            guard let modified = try? entry.resourceValues(forKeys: [.contentModificationDateKey])
-                .contentModificationDate, modified < cutoff else { continue }
+            guard let arrived = dated(entry), arrived < cutoff else { continue }
             let bytes = allocatedSize(of: entry)
             do {
                 try fileManager.removeItem(at: entry)
@@ -115,6 +120,15 @@ enum TemporaryFileSweeper {
             }
         }
         return result
+    }
+
+    /// The later of when an entry was put in its directory and when it last
+    /// changed. Undated, it is kept.
+    static func arrival(of url: URL) -> Date? {
+        guard let values = try? url.resourceValues(
+            forKeys: [.addedToDirectoryDateKey, .contentModificationDateKey]
+        ) else { return nil }
+        return [values.addedToDirectoryDate, values.contentModificationDate].compactMap { $0 }.max()
     }
 
     /// Names the app and its sync code give their own scratch files:

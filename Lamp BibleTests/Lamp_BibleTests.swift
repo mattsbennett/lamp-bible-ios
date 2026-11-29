@@ -2531,11 +2531,34 @@ final class TemporaryFileSweeperTests: XCTestCase {
         let current = "\(UUID().uuidString).db"
         try make(current, modified: launch.addingTimeInterval(1))
 
-        let result = TemporaryFileSweeper.removeLeftovers(in: directory, olderThan: launch)
+        // Everything here was put in the directory just now, so it is aged
+        // by what each was dated, as if left by an earlier run.
+        let result = TemporaryFileSweeper.removeLeftovers(in: directory, olderThan: launch) {
+            try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        }
 
         XCTAssertEqual(try remaining(), Set(kept + [current]))
         XCTAssertEqual(result.removed, leftovers.count)
         XCTAssertGreaterThanOrEqual(result.bytes, Int64(leftovers.count * 4096))
+    }
+
+    /// As core's iCloud read and an upload's clone make them: a copy keeps
+    /// its source's old modification date, but was made after launch.
+    func testACopyMadeSinceLaunchIsKeptThoughItsDateIsOld() throws {
+        let source = try make("source.bin", modified: Date(timeIntervalSince1970: 1_000_000))
+        // A little before now, as file dates may be kept to the second.
+        let launch = Date().addingTimeInterval(-2)
+        let copy = directory.appendingPathComponent("lamp-sync-\(UUID().uuidString)")
+        try FileManager.default.copyItem(at: source, to: copy)
+        XCTAssertLessThan(
+            try XCTUnwrap(copy.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate),
+            launch, "the copy keeps its source's date"
+        )
+
+        let result = TemporaryFileSweeper.removeLeftovers(in: directory, olderThan: launch)
+
+        XCTAssertEqual(result.removed, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: copy.path))
     }
 
     func testAnEmptyOrMissingDirectoryRemovesNothing() throws {
