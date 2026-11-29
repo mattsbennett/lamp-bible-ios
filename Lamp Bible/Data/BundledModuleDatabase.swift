@@ -664,6 +664,17 @@ class BundledModuleDatabase {
         }
     }
 
+    /// Each section's row ID and declared ID, without its text.
+    func getBookSectionKeys(moduleId: String) throws -> [BookSectionKey] {
+        guard hasBookModulesTable() else { return [] }
+        return try read { db in
+            try Row.fetchAll(
+                db, sql: "SELECT id, section_id FROM book_sections WHERE module_id = ? ORDER BY rowid",
+                arguments: [moduleId]
+            ).map { BookSectionKey(id: $0["id"], sectionId: $0["section_id"]) }
+        }
+    }
+
     func getBookSections(moduleId: String) throws -> [BookSection] {
         guard hasBookModulesTable() else { return [] }
         return try read { db in

@@ -35,9 +35,10 @@ struct BookTextStyler: Sendable {
             .compactMap { run in run.0.flatMap(placeURL(for:)).map { ($0, run.1) } }
 
         // Before the book's own links are added: only a link to the web
-        // leaves the app, so only it is underlined.
+        // leaves the app, so only it is underlined; not a place in a book
+        // written as its address, which opens here as a target does.
         let webLinks = value.runs[AttributeScopes.FoundationAttributes.LinkAttribute.self]
-            .compactMap { run in run.0 == nil ? nil : run.1 }
+            .compactMap { run in run.0.flatMap { BookPlaceLink(url: $0) == nil ? run.1 : nil } }
         for range in webLinks { value[range].underlineStyle = .single }
         for (url, range) in places {
             value[range].link = url

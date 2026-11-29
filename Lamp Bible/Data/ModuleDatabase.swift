@@ -2447,6 +2447,17 @@ class ModuleDatabase {
         }
     }
 
+    /// Each section's row ID and declared ID, without its text: what a link
+    /// into the book needs to know is there.
+    func getBookSectionKeys(moduleId: String) throws -> [BookSectionKey] {
+        try dbQueue.read { db in
+            try Row.fetchAll(
+                db, sql: "SELECT id, section_id FROM book_sections WHERE module_id = ? ORDER BY rowid",
+                arguments: [moduleId]
+            ).map { BookSectionKey(id: $0["id"], sectionId: $0["section_id"]) }
+        }
+    }
+
     /// One section's title, without the text under it: naming where each
     /// book was left would otherwise read every one of those sections whole.
     func getBookSectionTitle(id: String) throws -> String? {

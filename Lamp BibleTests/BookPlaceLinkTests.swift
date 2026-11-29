@@ -60,6 +60,20 @@ final class BookPlaceLinkTests: XCTestCase {
         XCTAssertNil(link.underlineStyle)
     }
 
+    /// A place in a book written as the link's address opens here, as a
+    /// target does, so it isn't underlined as leaving the app.
+    func testAPlaceWrittenAsTheAddressIsNotUnderlined() throws {
+        let address = "lampbible://book?module=atlas&section=maps&anchor=plate"
+        let styled = styler.text(linked(url: address))
+        let link = try XCTUnwrap(attributes(of: "the map", in: styled))
+        XCTAssertEqual(link.link, URL(string: address))
+        XCTAssertNil(link.underlineStyle)
+        XCTAssertEqual(
+            link.link.flatMap(BookPlaceLink.init(url:)),
+            BookPlaceLink(moduleID: "atlas", sectionID: "maps", blockID: "plate")
+        )
+    }
+
     func testAnAddressAloneLeavesTheAppUnderlined() throws {
         let styled = styler.text(linked(url: "https://example.com/map"))
         let link = try XCTUnwrap(attributes(of: "the map", in: styled))
@@ -137,6 +151,10 @@ final class BookPlaceLinkTests: XCTestCase {
         XCTAssertNil(indexByID["missing"])
     }
 
+    private func place(_ sectionID: String?, _ blockID: String? = nil) -> BookPlaceLink {
+        BookPlaceLink(moduleID: "guide", sectionID: sectionID, blockID: blockID)
+    }
+
     func testASectionIsFoundByItsDeclaredIDAndOpenedByItsRow() {
         func section(row: String, declared: String) -> BookSection {
             BookSection(
@@ -148,8 +166,70 @@ final class BookPlaceLinkTests: XCTestCase {
         // One section's row ID is another's declared ID: the link names the
         // declared one.
         let sections = [section(row: "guide:maps", declared: "intro"), section(row: "maps", declared: "maps")]
-        XCTAssertEqual(BookPlaces.sectionRowID(forSectionID: "maps", in: sections), "maps")
-        XCTAssertEqual(BookPlaces.sectionRowID(forSectionID: "intro", in: sections), "guide:maps")
-        XCTAssertNil(BookPlaces.sectionRowID(forSectionID: "guide:maps", in: sections))
+            .map(BookSectionKey.init)
+        XCTAssertEqual(BookPlaces.resolve(place("maps", "fig2"), in: sections), .section(rowID: "maps", blockID: "fig2"))
+        XCTAssertEqual(BookPlaces.resolve(place("intro"), in: sections), .section(rowID: "guide:maps", blockID: nil))
+        XCTAssertEqual(BookPlaces.resolve(place("guide:maps"), in: sections), .missingSection)
+    }
+
+    /// A place that isn't here is said to be missing, never sent elsewhere:
+    /// a section the installed copy lacks, or a book not installed.
+    func testAPlaceThatIsntHereIsMissing() {
+        let sections = [BookSectionKey(id: "guide:one", sectionId: "one")]
+        XCTAssertEqual(BookPlaces.resolve(place("two", "fig2"), in: sections), .missingSection)
+        XCTAssertEqual(BookPlaces.resolve(place("one", "fig2"), in: nil), .missingBook)
+        XCTAssertEqual(BookPlaces.resolve(place(nil), in: nil), .missingBook)
+        // A book with no sections still has none by that ID.
+        XCTAssertEqual(BookPlaces.resolve(place("one"), in: []), .missingSection)
+        // Naming no section, a link opens the book as it opens on its own.
+        XCTAssertEqual(BookPlaces.resolve(place(nil), in: sections), .book)
+    }
+
+    /// The IDs a link is checked against, read without the sections' text,
+    /// are the sections the reader opens: those of a book imported here, with
+    /// its row IDs and declared IDs each where they belong.
+    func testTheSectionKeysAreTheBooksSections() async throws {
+        let book = "place-keys-\(UUID().uuidString.prefix(8).lowercased())"
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(book, isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: folder)
+            try? ModuleDatabase.shared.deleteAllEntriesForModule(moduleId: book)
+            try? ModuleDatabase.shared.deleteModule(id: book)
+        }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let json = folder.appendingPathComponent("book.json")
+        try Data("""
+        {
+          "meta": {"schemaVersion": "1.0", "id": "\(book)", "type": "book", "title": "Keys", "language": "en"},
+          "sections": [
+            {"id": "one", "type": "chapter", "title": "One", "content": [{"type": "paragraph", "content": {"text": "One."}}],
+             "sections": [{"id": "two", "type": "section", "title": "Two", "content": [{"type": "paragraph", "content": {"text": "Two."}}]}]},
+            {"id": "three", "type": "chapter", "title": "Three", "content": [{"type": "paragraph", "content": {"text": "Three."}}]}
+          ]
+        }
+        """.utf8).write(to: json)
+        try await ModuleSyncManager.shared.importModuleDocumentFromFile(url: json, moduleType: .book)
+
+        let sections = try ModuleDatabase.shared.getBookSections(moduleId: book)
+        let keys = try ModuleDatabase.shared.getBookSectionKeys(moduleId: book)
+        XCTAssertEqual(keys, sections.map(BookSectionKey.init))
+        XCTAssertEqual(keys.map(\.sectionId).sorted(), ["one", "three", "two"])
+        XCTAssertFalse(keys.contains { $0.id == $0.sectionId }, "a row ID is the module's and the section's together")
+        XCTAssertEqual(try ModuleDatabase.shared.getBookSectionKeys(moduleId: "no-such-book"), [])
+        // The bundle's books, where it has any, read the same way.
+        for bundled in try BundledModuleDatabase.shared.getBookModules().prefix(2) {
+            XCTAssertEqual(
+                try BundledModuleDatabase.shared.getBookSectionKeys(moduleId: bundled.id),
+                try BundledModuleDatabase.shared.getBookSections(moduleId: bundled.id).map(BookSectionKey.init)
+            )
+        }
+    }
+
+    func testAMissingSectionNamesTheBook() {
+        XCTAssertEqual(
+            BookPlaceAlert.missingSection(in: "The Atlas"),
+            BookPlaceAlert(title: "Section Not Found", message: "This section isn't in the installed copy of The Atlas.")
+        )
+        XCTAssertEqual(BookPlaceAlert.missingBook.title, "Book Not Installed")
     }
 }

@@ -32,12 +32,59 @@ struct BookPlaceLink: Hashable, Sendable {
     }
 }
 
+/// A section's two IDs, without its text: the row ID the reader selects by
+/// (`BookSection.id`) and the ID the book declares, which links name.
+struct BookSectionKey: Equatable, Sendable {
+    let id: String
+    let sectionId: String
+
+    init(id: String, sectionId: String) {
+        self.id = id
+        self.sectionId = sectionId
+    }
+
+    init(_ section: BookSection) {
+        self.init(id: section.id, sectionId: section.sectionId)
+    }
+}
+
+/// Where a place link lands in a book as installed.
+enum BookPlaceResolution: Equatable {
+    /// The book, as it opens on its own: the link names no section.
+    case book
+    /// The section's row, and the block id to scroll to in it.
+    case section(rowID: String, blockID: String?)
+    /// The book is installed, but its copy has no section by that ID.
+    case missingSection
+    case missingBook
+}
+
+/// What the reader says when a link's place isn't here, rather than
+/// opening somewhere else or nothing.
+struct BookPlaceAlert: Equatable {
+    let title: String
+    let message: String
+
+    static let missingBook = BookPlaceAlert(
+        title: "Book Not Installed",
+        message: "The book this link goes to isn't in your library."
+    )
+
+    static func missingSection(in bookTitle: String) -> BookPlaceAlert {
+        BookPlaceAlert(title: "Section Not Found", message: "This section isn't in the installed copy of \(bookTitle).")
+    }
+}
+
 /// Finding a link's section and block in a book as the reader holds it.
 enum BookPlaces {
-    /// The row ID (`BookSection.id`, which the reader selects by) of the
-    /// section a link names by its declared ID, or nil if the book has none.
-    static func sectionRowID(forSectionID sectionID: String, in sections: [BookSection]) -> String? {
-        sections.first { $0.sectionId == sectionID }?.id
+    /// Where `place` lands in a book whose sections are `sections`, or nil
+    /// for a book that isn't installed. A section is found by the ID the
+    /// book declares, never by its row ID.
+    static func resolve(_ place: BookPlaceLink, in sections: [BookSectionKey]?) -> BookPlaceResolution {
+        guard let sections else { return .missingBook }
+        guard let sectionID = place.sectionID else { return .book }
+        guard let row = sections.first(where: { $0.sectionId == sectionID }) else { return .missingSection }
+        return .section(rowID: row.id, blockID: place.blockID)
     }
 
     /// Each block id in a section, by the index of the block the reader
