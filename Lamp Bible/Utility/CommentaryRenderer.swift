@@ -1385,16 +1385,22 @@ struct CommentaryBlockCitation: Equatable {
     let endReference: Int?
     let text: String
 
-    /// Every passage `document`'s blocks cite, in the order they draw them,
-    /// each where it is drawn.
+    /// Every passage `document`'s blocks open as a preview of the reader's
+    /// translation, in the order they draw them, each where it is drawn:
+    /// read from the links drawn, a scripture annotation's and a link to a
+    /// verse alike, so the previews step through what a tap opens (found by
+    /// Codex). A link naming its translation opens on its own and isn't one.
     static func citations(in document: BookSectionDocument) -> [CommentaryBlockCitation] {
         document.blocks.flatMap(BookFigureParts.drawnTexts(of:)).flatMap { content in
             let styled = document.text(for: content)
-            return styled.runs[LampBookTextAttributes.Scripture.self].compactMap { passage, range in
-                passage.map {
-                    CommentaryBlockCitation(
-                        reference: $0.start, endReference: $0.end, text: String(styled[range].characters)
-                    )
+            return styled.runs[AttributeScopes.FoundationAttributes.LinkAttribute.self].compactMap { url, range -> CommentaryBlockCitation? in
+                guard let url, let link = LampApplicationLink(url: url) else { return nil }
+                let text = String(styled[range].characters)
+                switch link {
+                case .verse(let reference, let endReference, nil), .reading(let reference, let endReference, _):
+                    return CommentaryBlockCitation(reference: reference, endReference: endReference, text: text)
+                default:
+                    return nil
                 }
             }
         }

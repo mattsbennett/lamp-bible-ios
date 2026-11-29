@@ -247,3 +247,24 @@ Codex (gpt-6.2-sol, xhigh, against da55333) over items 1–4:
   looks tappable opens nothing; no 2.3 commentary today writes one.
   Stays because the right fix is the panel opening book places, which
   comes with links (core 6.7, the phone's P4), not keeping the address.
+
+Second round (against da55333, after those fixes):
+
+- **[P2] A link to a verse missing from Previous and Next.** Real, rare
+  (ESVSB has none). Fixed: citations are read from the links drawn, a
+  scripture annotation's and a verse link alike, so the previews step
+  through what a tap opens.
+- **[P2] A top-level picture's caption loses its links** while the picture
+  is missing. Left. Trigger: an image or audio block outside a figure with
+  an annotated caption. Impact: its links and markers draw as plain text.
+  No commentary today has one (ESVSB's 192 pictures are all in figures,
+  whose captions keep theirs), and it is P1's rule for the book reader
+  too; it goes with drawing commentary pictures, after core 7.1.
+- **[P2] Leaving a preview opened in a named translation** jumps to the
+  same verse number in the reader's, which can be another passage where
+  numbering differs. Left. Trigger: a block link naming a translation
+  numbered differently. Impact: the reader opens at the wrong verse. The
+  book reader does the same; core's `LampVersification.readerOpens`
+  (d501347) is the fix, in links (the phone's P4).
+
+No third round: the one fix resolves a rare P2 with a test that bites.
