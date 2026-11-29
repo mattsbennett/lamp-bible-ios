@@ -57,14 +57,19 @@ enum CommentaryPanelPages {
     /// trail is core's: the sections the range starts inside that it is the
     /// first row under (`Row.opening`, each named once and told apart by unit
     /// id, not title), then its folded headings.
+    ///
+    /// Throws `CancellationError` once its task is cancelled: decoding each
+    /// row's columns is the pass's cost, and a load the reader has moved on
+    /// from stops rather than decode the rest of its range (found by Codex).
     static func rows(
         pages: [LampCommentaryPage],
         abbreviations: [CommentaryAbbreviation]?
-    ) -> [CommentaryPanelRow] {
+    ) throws -> [CommentaryPanelRow] {
         var outline = LampCommentaryOutline()
         for page in pages { outline.add(page) }
-        return outline.rows(of: pages.flatMap(\.units)).enumerated().map { index, row in
-            CommentaryPanelRow(
+        return try outline.rows(of: pages.flatMap(\.units)).enumerated().map { index, row in
+            try Task.checkCancellation()
+            return CommentaryPanelRow(
                 index: index,
                 unit: row.unit,
                 drawn: CommentaryDrawnUnit(row.unit),

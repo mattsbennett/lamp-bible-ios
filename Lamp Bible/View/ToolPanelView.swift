@@ -2503,7 +2503,11 @@ struct ToolPanelView: View {
         ))
         if Task.isCancelled { return nil }
         guard let content else { return (false, []) }
-        return (true, CommentaryPanelPages.rows(pages: content.pages, abbreviations: content.book.abbreviations))
+        // Throws only when cancelled.
+        guard let rows = try? CommentaryPanelPages.rows(pages: content.pages, abbreviations: content.book.abbreviations) else {
+            return nil
+        }
+        return (true, rows)
     }
 
     private func loadCommentaryContent(_ request: CommentaryPanelRequest) async {
