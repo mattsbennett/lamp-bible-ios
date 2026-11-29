@@ -232,4 +232,18 @@ final class BookPlaceLinkTests: XCTestCase {
         )
         XCTAssertEqual(BookPlaceAlert.missingBook.title, "Book Not Installed")
     }
+
+    /// Only a book route is a place; a scripture or other address is never
+    /// handed to the shared parser from here, so a malformed one can't trap
+    /// while a section is styled.
+    func testOnlyABookRouteIsAPlace() {
+        XCTAssertNotNil(BookPlaceLink(url: URL(string: "lampbible://book?module=guide&section=maps")!))
+        XCTAssertNotNil(BookPlaceLink(url: URL(string: "lampbible:///book?module=guide&section=maps")!))
+        XCTAssertNil(BookPlaceLink(url: URL(string: "lampbible://verse/99999999999999999999")!))
+        // A legacy compact verse link whose chapter overflows core's
+        // arithmetic: handed to the shared parser, this trapped.
+        XCTAssertNil(BookPlaceLink(url: URL(string: "lampbible://gen9223372036854775:1")!))
+        XCTAssertNil(BookPlaceLink(url: URL(string: "lampbible://commentary?module=c&book=43&section=s")!))
+        XCTAssertNil(BookPlaceLink(url: URL(string: "https://example.com/book?module=guide")!))
+    }
 }
