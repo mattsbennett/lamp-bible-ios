@@ -1,0 +1,102 @@
+# Commentary panel: pages and rows from core (P2 of core's RichModulesPlan step 6)
+
+Plan for the phone's commentary panel (`Lamp Bible/View/ToolPanelView.swift`)
+to take which units a chapter shows, their order, how they fold and what
+stands above them from core (`LampCommentaryReader.page`,
+`LampCommentaryOutline`), and to drop its own chapter query and fold.
+Handed over by lamp-bible-core-56 on 2026-11-29, planned by Fable from the
+three checkouts and checked against them. The code is the authority; this
+file records what was decided and why.
+
+## What "delete the phone's own query" means before core 6.2
+
+Core decides the page: which units, in what order, how they fold, and the
+titles above. The phone fetches its own stored rows by primary key for the
+ids core returned, only to draw them, because core's `LampCommentaryUnit`
+carries plain text until 6.2 and the phone draws annotated text (passages,
+Strong's numbers, footnotes). That by-id fetch sits in one function, in the
+same read as core's `page`, so 6.2 deletes it in one hunk.
+
+Rejected: drawing core's plain text (loses every link); keeping the phone's
+chapter query and converting its rows for the outline (the phone would
+redo core's `hasChildren` and ancestor reads).
+
+## Facts the plan rests on (checked)
+
+- The phone stores a unit's id and parent as `<module>:<id>`
+  (`ModuleSyncManager.copyCommentaryUnits`), so core's
+  `LampCommentaryUnit.id` is `<module>:<module>:<id>`. Bodies are matched by
+  `unitID`, never `id`.
+- The id passed to `page` is `commentary_books.module_id` for the series and
+  book (the bundled cross references' module is `crossrefs`, not `XRef`);
+  name `book.seriesFull ?? series`, abbreviation `book.seriesAbbrev`.
+- The bundled database's `commentary_units` has `module_id` and the
+  `parent_id` index, holds TSKe and XRef only, and has no parents: nothing
+  folds there and nothing stands above.
+- Both databases are GRDB `DatabaseQueue`s; the bundled one isn't
+  reentrant, so the new read must not call a method that opens its own read.
+- The Mac reads through `LampLibrary.commentary` but still folds by itself
+  and draws no ancestors; only its call's parameters are reused.
+- `page` is called with `reference: nil`, `includingEarlierPassages: false`,
+  once per chapter of the range, as today. With a range, earlier passages
+  would list a unit twice.
+
+## Rules
+
+- **Rows:** one `LampCommentaryOutline`, every page `add`ed; one
+  `outline.rows(of:)` over the whole range's units, the pages concatenated
+  in order (core-56), so a heading ending one chapter folds into the next
+  chapter's first row where it is that row's parent, as core's coming rule
+  does. A title-only row joins the next row's trail only where it is that
+  row's ancestor by `parent_id`; sibling headings no longer fold (owner's
+  decision).
+- **Titles above the page** (core-56): only above each page's first row:
+  that row's `sections(above:)`, less any title already drawn (a row's own
+  title, or a title in an earlier trail), then the row's own trail,
+  outermost first. Never `sections(above:)` above any other row; that is the
+  agent's form, for a note served alone. Interim: core 6.2b gives this as
+  `Row.opening`, and `openingTitles` goes then.
+
+## Order of work
+
+1. **Rows, pure.** `Lamp Bible/Data/CommentaryPanelPages.swift`:
+   `CommentaryPanelRow { index, unit: LampCommentaryUnit, body: CommentaryUnit,
+   abbreviations, outlineTrail }`, `CommentaryPanelPages.rows(pages:bodies:
+   abbreviations:)`, `openingTitles(above:in:drawn:)`. Tests from hand-made
+   pages: a chain folds and siblings don't; ancestors once, above the first
+   row only; a first row with no trail of its own still gets them; a range
+   doesn't repeat a section already a row; a heading ending a chapter folds
+   into the next chapter's first row. A unit with no stored row takes no
+   row, and the chapter's next row opens it.
+2. **The read.** `CommentaryPanelPages.load(in db:, book:, series:,
+   chapters:)` calls `page` per chapter and fetches bodies by `unitID` in
+   chunks of 500; `commentaryPanelPages(seriesFull:bookNumber:chapters:)` on
+   each database, the series-to-book lookup taking `db`. Tests: a compiled
+   `lateVolume` imported as a volume and as a series file (prefixed ids);
+   parity with a frozen chapter `SELECT`; each bundled series.
+3. **The panel.** One load task keyed on series, book and range, applied
+   only if still current; rows in state; the cell draws `row.body`; the
+   preview's occurrences walk the bodies in page order. Delete
+   `commentaryItems`, `CommentaryUnitData` and the chapter queries left
+   without callers.
+
+## Left for 6.2
+
+- `CommentaryPanelRow.body` and the by-id fetch go when core's unit carries
+  its stored columns; the cell then draws core's parts.
+- The phone's record gains nothing to migrate beyond v46.
+- No link following (core 6.7, P4), and no earlier passages.
+
+## Decided with core-56
+
+- Titles above a page are subtracted by title for now, since
+  `sections(above:)` returns strings, so an ancestor sharing a row's title
+  would be dropped (not seen in NIC or ESVSB). Core 6.2b gives the rule
+  itself as `LampCommentaryOutline.Row.opening`, matched by unit id, each
+  ancestor named once where it first applies; the phone then takes
+  `row.opening` and matches no titles.
+- Ranges: one `rows(of:)` call over the whole range, and each chapter's
+  first row takes the titles above it less what is drawn.
+- The 97 ESVSB chapters where a later row has an off-page ancestor the
+  first row lacks are covered by core's rule: until 6.2b that ancestor is
+  named nowhere on the phone.
