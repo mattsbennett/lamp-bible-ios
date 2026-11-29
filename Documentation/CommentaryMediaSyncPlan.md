@@ -122,7 +122,12 @@ one to seven lower after item 1. What the code settled beyond the plan:
   only in case keep the folder they shared, as before (a case-clash rule
   for books is the book-leftovers follow-up's).
 - The install-time fetch builds `CommentaryIDs` from the commentaries in
-  the database and no server paths: an install has no manifest in hand.
+  the database and, in a pass, the library's paths (`libraryPaths`), so a
+  case twin the library names gives it no folder, as in the pass.
+- A commentary's picture whose name differs only in case from one already
+  in its folder isn't taken (`mediaNameTaken`): on the phone's volume it is
+  the same file, and core's collision check sees only one pass's
+  downloads. A book's picture has the same gap; that is the book follow-up's.
 - Core's `UnsyncedCommentaryID` has no public initializer, so the phone
   can't make one. The install detects a non-plain ID by
   `commentaryMediaPath` refusing it, logs the same reason in its own
@@ -139,6 +144,30 @@ one to seven lower after item 1. What the code settled beyond the plan:
   another spelling (`isNamedAsItself`) still fails as `mediaNotKept`, and
   says so every pass.
 - Not done: measuring `gather()`'s hashing with ESVSB.
+
+## Review
+
+Codex (gpt-6.2-sol, xhigh) against da55333, one round. Fixed: a picture
+differing only in case replacing one held here (on the simulator the
+removal before the copy left the old file and the copy failed with a raw
+error, so the overwrite didn't reproduce there; the phone now refuses it by
+name whatever the volume does), and the install-time fetch ignoring the
+library's commentary IDs. Neither fix met the bar for a second round.
+Left as it is:
+
+- **The pass after a first install reads each picture once more.**
+  Trigger: a pass installs a commentary whose pictures are already members.
+  The pass withholds them (the commentary wasn't held when it gathered),
+  and the install fetches them by name without recording a revision. The
+  next pass finds each file here unrecorded, offers it `ifAbsent`, is
+  refused, and reads the server's copy to settle it (core's
+  `settleExistingMedia`), which records it. Impact: one extra download of
+  each picture, once per commentary installed; nothing is lost or
+  published wrongly, and later passes are quiet. Why it stays: the plan
+  accepted fetching twice on first sync, as books do. Recording the
+  install's reads needs a fetch that returns revisions, and records written
+  outside core's pass. That is a change to the shared install path, for
+  books and commentaries together, not this item.
 
 ## Out of scope
 
