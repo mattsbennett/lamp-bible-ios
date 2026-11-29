@@ -128,11 +128,10 @@ one to seven lower after item 1. What the code settled beyond the plan:
   in its folder isn't taken (`mediaNameTaken`): on the phone's volume it is
   the same file, and core's collision check sees only one pass's
   downloads. A book's picture has the same gap; that is the book follow-up's.
-- Core's `UnsyncedCommentaryID` has no public initializer, so the phone
-  can't make one. The install detects a non-plain ID by
-  `commentaryMediaPath` refusing it, logs the same reason in its own
-  words, fetches nothing and doesn't throw. Core's `referencedMedia`
-  already gives such an ID nothing.
+- A commentary whose ID isn't one plain name: the install asks core
+  (`LampBookMediaFiles.unsynced(commentaryID:)`, 7.1 at 63e3ddd), logs
+  core's reason, fetches nothing and doesn't throw. Core's
+  `referencedMedia` already gives such an ID nothing.
 - Withholding is wider than members: every manifest entry, and every
   file core gathers, under a commentary not held here. Core gathers from a
   server-named commentary's folder, so without the second half, what a

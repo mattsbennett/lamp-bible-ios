@@ -2134,9 +2134,9 @@ class ModuleSyncManager: ObservableObject {
     /// it isn't here already. One the server hasn't got is not there yet,
     /// not a failed install: the pass fetches it once it is a member of the
     /// library. Any other failure fails the download, after the rest were
-    /// tried. A commentary whose ID is not one plain name syncs no pictures
-    /// (core's `UnsyncedCommentaryID`), so nothing is fetched for it and
-    /// its install stands.
+    /// tried. A commentary whose ID is not one plain name syncs no pictures,
+    /// with core's reason (`LampBookMediaFiles.unsynced(commentaryID:)`), so
+    /// nothing is fetched for it and its install stands.
     ///
     /// `libraryPaths`, the paths the library names, give the commentaries
     /// whose pictures it holds, which this one's folder is told apart from
@@ -2146,8 +2146,8 @@ class ModuleSyncManager: ObservableObject {
     func downloadCommentaryMedia(
         moduleId: String, from storage: ModuleStorage, libraryPaths: [String] = []
     ) async throws {
-        guard (try? LampSyncFolderLayout.commentaryMediaPath(moduleID: moduleId, filename: "media")) != nil else {
-            print("[ModuleSync] \(moduleId): no pictures fetched. Its ID isn't a plain name of ASCII letters, digits, '.', '_' and '-', so its pictures don't sync.")
+        if let unsynced = LampBookMediaFiles.unsynced(commentaryID: moduleId) {
+            print("[ModuleSync] \(moduleId): no pictures fetched. \(unsynced.localizedDescription)")
             return
         }
         let pictures = try commentaryMediaItems(moduleId: moduleId, libraryPaths: libraryPaths)
