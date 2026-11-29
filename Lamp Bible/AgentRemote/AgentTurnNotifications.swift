@@ -169,7 +169,9 @@ final class AgentTurnNotificationDelegate: NSObject, UNUserNotificationCenterDel
         let content = notification.request.content
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
-                completionHandler(Self.presentation(of: content))
+                // Once the databases are open: one arriving as Lamp starts
+                // would read the settings on the main thread.
+                LibraryOpening.route { completionHandler(Self.presentation(of: content)) }
             }
         }
     }
@@ -186,7 +188,10 @@ final class AgentTurnNotificationDelegate: NSObject, UNUserNotificationCenterDel
                     let pushed = AgentTurnPush.turn(fromPush: content.userInfo)
                     if let pushed, !pushed.isWait { AgentTurnPush.notePushSeen(from: pushed.deviceID) }
                     if let route = AgentTurnRoute(userInfo: content.userInfo) ?? pushed?.route {
-                        DeepLinkManager.shared.show(route)
+                        // Once the library is open: a tap that launches Lamp
+                        // arrives under the splash, and the route reads the
+                        // settings.
+                        LibraryOpening.route { DeepLinkManager.shared.show(route) }
                     }
                 }
                 completionHandler()
