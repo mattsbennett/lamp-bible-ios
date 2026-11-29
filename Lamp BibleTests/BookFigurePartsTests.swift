@@ -350,4 +350,18 @@ final class BookFigurePartsTests: XCTestCase {
             }
         }
     }
+
+    /// A picture whose size its book records holds its own shape while it
+    /// loads, so a link that landed below it in a figure isn't pushed off
+    /// screen when it arrives (Codex). Without a size, the fixed placeholder.
+    func testALoadingPictureHoldsItsOwnShape() {
+        let sized = MediaReference(type: .image, filename: "map.png", mimeType: "image/png", width: 800, height: 400)
+        XCTAssertEqual(ModuleMediaView.placeholderAspectRatio(of: sized), 2)
+        XCTAssertNil(ModuleMediaView.placeholderAspectRatio(
+            of: MediaReference(type: .image, filename: "map.png", mimeType: "image/png")
+        ))
+        XCTAssertNil(ModuleMediaView.placeholderAspectRatio(
+            of: MediaReference(type: .image, filename: "map.png", mimeType: "image/png", width: 800, height: 0)
+        ))
+    }
 }

@@ -66,9 +66,11 @@ enum BookTableFrames {
     /// Sharing what was left after the first widening, once, gave the third
     /// of 146/138/44 at 300 pt 16 pt, narrower than a cell's padding, and
     /// its text was clipped. Found by Codex. When the minimums together
-    /// don't fit, each gives up the same part of what it has above the
-    /// narrowest of them, so none goes below it and a long word breaks
-    /// rather than being cut off.
+    /// don't fit, each gives up the same part of what it has above a common
+    /// base, the narrowest of them or an equal split of the width if less,
+    /// so the table still fits and a long word breaks rather than being cut
+    /// off. Kept at the narrowest alone, three wide columns asked for more
+    /// than the reader had, and a table of three doesn't scroll (Codex).
     static func columnWidths(
         available: CGFloat,
         shares: [Double],
@@ -81,11 +83,11 @@ enum BookTableFrames {
         }
         let reserved = floors.reduce(0, +)
         if reserved >= available {
-            let least = floors.min() ?? 0
-            let above = reserved - least * CGFloat(floors.count)
-            let room = available - least * CGFloat(floors.count)
-            guard above > 0, room > 0 else { return floors }
-            return floors.map { least + ($0 - least) * room / above }
+            let base = min(floors.min() ?? 0, max(available, 0) / CGFloat(floors.count))
+            let above = reserved - base * CGFloat(floors.count)
+            let room = max(available - base * CGFloat(floors.count), 0)
+            guard above > 0 else { return floors.map { _ in base } }
+            return floors.map { base + ($0 - base) * room / above }
         }
         var held = Set<Int>()
         while true {

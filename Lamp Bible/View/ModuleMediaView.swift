@@ -54,9 +54,19 @@ struct ModuleMediaView: View {
     private var imageView: some View {
         VStack(alignment: horizontalAlignment, spacing: 8) {
             if isLoading {
-                ProgressView()
-                    .frame(height: 200)
-                    .frame(maxWidth: maxWidth)
+                if let ratio = Self.placeholderAspectRatio(of: mediaRef) {
+                    // The picture's own shape, so nothing below it moves
+                    // when it arrives: a link that landed on a figure's
+                    // later part stays on it (Codex).
+                    Color.clear
+                        .aspectRatio(ratio, contentMode: .fit)
+                        .frame(maxWidth: maxWidth)
+                        .overlay { ProgressView() }
+                } else {
+                    ProgressView()
+                        .frame(height: 200)
+                        .frame(maxWidth: maxWidth)
+                }
             } else if loadError {
                 errorView
             } else if let image = loadedImage {
@@ -114,6 +124,13 @@ struct ModuleMediaView: View {
     }
 
     // MARK: - Layout Helpers
+
+    /// Width over height, for a picture whose size its book records.
+    static func placeholderAspectRatio(of mediaRef: MediaReference) -> CGFloat? {
+        guard mediaRef.type == .image, let width = mediaRef.width, let height = mediaRef.height,
+              width > 0, height > 0 else { return nil }
+        return CGFloat(width) / CGFloat(height)
+    }
 
     private var horizontalAlignment: HorizontalAlignment {
         switch alignment {
