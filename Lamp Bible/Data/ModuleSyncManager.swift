@@ -455,6 +455,8 @@ class ModuleSyncManager: ObservableObject {
             try await downloadDevotionalMedia(moduleId: fileInfo.id, from: mediaStorage)
         } else if type == .book, let mediaStorage {
             try await downloadBookMedia(moduleId: fileInfo.id, from: mediaStorage)
+        } else if type == .commentary, let mediaStorage {
+            try await downloadCommentaryMedia(moduleId: fileInfo.id, from: mediaStorage)
         }
     }
 
@@ -2119,6 +2121,60 @@ class ModuleSyncManager: ObservableObject {
                 "BookMedia/\(moduleId)/\(mediaRef.filename)"
             )
         }
+    }
+
+    // MARK: - Commentary Media Sync
+
+    /// A commentary's pictures, fetched by name when it is installed, as a
+    /// book's are: every volume's, a file several name once, each only where
+    /// it isn't here already. One the server hasn't got is not there yet,
+    /// not a failed install: the pass fetches it once it is a member of the
+    /// library. Any other failure fails the download, after the rest were
+    /// tried. A commentary whose ID is not one plain name syncs no pictures
+    /// (core's `UnsyncedCommentaryID`), so nothing is fetched for it and
+    /// its install stands.
+    func downloadCommentaryMedia(moduleId: String, from storage: ModuleStorage) async throws {
+        guard (try? LampSyncFolderLayout.commentaryMediaPath(moduleID: moduleId, filename: "media")) != nil else {
+            print("[ModuleSync] \(moduleId): no pictures fetched. Its ID isn't a plain name of ASCII letters, digits, '.', '_' and '-', so its pictures don't sync.")
+            return
+        }
+        let pictures = try commentaryMediaItems(moduleId: moduleId)
+        guard !pictures.isEmpty else { return }
+        guard await storage.isAvailable() else { throw ModuleStorageError.notAvailable }
+        var firstFailure: Error?
+        for picture in pictures {
+            do {
+                try await LampSyncReferencedMedia.downloadMissing([picture]) { path in
+                    try await storage.readFile(path: path)
+                }
+            } catch ModuleStorageError.fileNotFound {
+                continue
+            } catch {
+                if firstFailure == nil { firstFailure = error }
+            }
+        }
+        if let firstFailure { throw firstFailure }
+    }
+
+    /// Each picture a commentary's volumes name, by core's rules: its path
+    /// on the server and where it is kept here. Read in one read: the media
+    /// every volume lists, and the commentaries here, which its folder is
+    /// told apart from. None where core gives it no folder here.
+    func commentaryMediaItems(moduleId: String) throws -> [LampSyncReferencedMedia.Item] {
+        let (media, commentaries) = try database.read { db in
+            let commentaries = try String.fetchAll(
+                db, sql: "SELECT id FROM modules WHERE type = ?", arguments: [ModuleType.commentary.rawValue]
+            )
+            let media = try LampCommentaryReader.media(
+                in: db, module: LampCommentaryReader.Module(id: moduleId, name: moduleId)
+            )
+            return (media, commentaries)
+        }
+        return LampBookMediaFiles.referencedMedia(
+            ofCommentary: moduleId, media: media,
+            ids: LampBookMediaFiles.CommentaryIDs(commentaries: commentaries, remotePaths: [String]()),
+            folders: ModuleMediaStorage.shared.commentaryFolders(for:among:)
+        )
     }
 
     // MARK: - Devotional Media Sync
