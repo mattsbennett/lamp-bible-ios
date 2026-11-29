@@ -63,9 +63,11 @@ enum BookFigureParts {
     /// Whether a figure is drawn as its stored `content` after all: one a
     /// book compiled before the projection holds with only authored
     /// `content` and no parts, which the old reader drew and its parts
-    /// would draw as nothing.
+    /// would draw as nothing. Content of only a footnote or page marker,
+    /// with no words, still draws its marker.
     static func drawsContentInstead(_ figure: BookContentBlock) -> Bool {
-        figure.type == "figure" && parts(of: figure).isEmpty && figure.content?.text.isEmpty == false
+        guard figure.type == "figure", parts(of: figure).isEmpty, let content = figure.content else { return false }
+        return !content.text.isEmpty || !content.annotations.isEmpty || !content.footnoteReferences.isEmpty
     }
 
     /// Whether `block` draws a text core's section index doesn't list: a
@@ -114,12 +116,12 @@ enum BookLegend {
         static let section = Scope()
     }
 
-    /// The key a legend draws: each entry with a title, the first only of
-    /// any label given twice, coloured in turn from `firstColor`.
+    /// The key a legend draws: each entry with a title, coloured in turn
+    /// from `firstColor`. A label given twice keeps both titles, as core's
+    /// projection and search do; its cells take the first (`entry(for:)`).
     static func key(_ legend: [LampBookLegendEntry], firstColor: Int = 0) -> [Entry] {
-        var seen: Set<String> = []
         var entries: [Entry] = []
-        for entry in legend where !entry.title.isEmpty && seen.insert(entry.label).inserted {
+        for entry in legend where !entry.title.isEmpty {
             entries.append(Entry(label: entry.label, title: entry.title, color: firstColor + entries.count))
         }
         return entries
