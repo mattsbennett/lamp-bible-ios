@@ -415,6 +415,10 @@ struct LibrarySyncPass {
     static func isPlanned(_ kind: LampSyncFileKind?) -> Bool {
         switch kind {
         case .module, .devotionalMedia, .noteMedia, .bookMedia, .writingReview, .writingDocument: true
+        // Not yet: a commentary's pictures have nowhere here to go until the
+        // pass installs them, and planned before then each would be recorded
+        // taken with nothing written (RichModulesPlan 7.3).
+        case .commentaryMedia: false
         case .deck, .deckAsset, .workspaceFile, nil: false
         }
     }
@@ -517,7 +521,7 @@ struct LibrarySyncPass {
     static func confirmsByReading(_ kind: LampSyncFileKind) -> Bool {
         switch kind {
         case .module(let content): [.notes, .devotionals, .highlights].contains(content)
-        case .devotionalMedia, .noteMedia, .bookMedia, .writingReview, .writingDocument: true
+        case .devotionalMedia, .noteMedia, .bookMedia, .commentaryMedia, .writingReview, .writingDocument: true
         case .deck, .deckAsset, .workspaceFile: false
         }
     }
