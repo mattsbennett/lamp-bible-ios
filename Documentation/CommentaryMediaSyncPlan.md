@@ -1,0 +1,99 @@
+# Commentary pictures in sync (core RichModulesPlan 7.3, the phone's half)
+
+The phone's half of syncing a commentary's pictures, landing the same day as
+core 7.1 (`LampSyncFileKind.commentaryMedia`) and the Mac's 7.2. Planned by
+Fable against core's 7.1 branch (32c3745), checked against the code. The
+code is the authority; this file records what was decided and why.
+
+## Contract
+
+- Server: `CommentaryMedia/<module>/<filename>`. Media class: never listed,
+  uploaded only where absent, never deleted as a file; a removed
+  commentary's pictures stay on the server.
+- Phone home: `CommentaryMediaCache/<module>/`, a sibling of
+  `ModuleMediaCache`. First `ModuleMediaCache/<module>/`, then
+  `ModuleMediaCache/Commentaries/<module>/` (7.1's second review: the cache
+  is keyed by module id across kinds and sync leaves a removed module's
+  cache behind, so a book's leftovers would have been published as a
+  same-id commentary's), then out of the per-module namespace altogether
+  (third review: an old book whose id is `Commentaries` has files there).
+  Book media stays at `ModuleMediaCache/<module>/`. Core builds both
+  (`cacheFolders(…kind:…)`), so neither a book nor any other module named
+  `Commentaries` needs a case on the phone.
+- Fetched at install, as a book's are.
+
+## Facts (checked)
+
+- Key everything by `modules.id`, never `series_id`: a single volume has no
+  series id; for a series file they are equal.
+- `commentary_books.media_json` is stored already (v46), and core 6.4
+  (9d6c8e1) reads it: `LampCommentaryReader.media(in:module:bookNumber:)`,
+  scoped by `module_id`. No migration, and no SQL of the phone's own.
+- Nothing on the phone lists or cleans `ModuleMediaCache` by module id;
+  `deleteAllMedia(for:)` has no caller in the app.
+- `bookFolders(for:)` builds `cache/<id>` from any id, including server-named
+  ones, so it moves onto core's builder (`cacheFolders(kind: .book)`), which
+  gives no folders for an id with no folder name or a same-kind clash.
+- Core's API (round 3; exact names with the final sha):
+  `cacheFolders(…kind:…)` (`.commentary` gives `CommentaryMediaCache/<m>`
+  as read, install and kind-only; `.book` gives `ModuleMediaCache/<m>`);
+  `outgoing`, `installURL(forCommentaryRemotePath:…)` and
+  `referencedMedia` take `commentaries:` (the installed ids), `remotePaths:`
+  and a folder-building closure, which core passes the full id list for the
+  case-clash check; exact signatures come with 7.1's final sha.
+- At `LibrarySyncPass.swift` :416 `isPlanned` and :518 `confirmsByReading`
+  break on the new case; :549 module path, :1052 install (its inner switch
+  announces `.book`), :1139 delete and :1369 `localURL(forMedia:)` default.
+
+## Order of work
+
+1. **Build against 7.1, unplanned.** `.commentaryMedia` in `isPlanned`'s
+   false arm and `confirmsByReading`'s true arm. Planned before item 4, the
+   pass would record pictures taken with nothing written. Test: one
+   published elsewhere isn't brought down, gets no record, stays a member.
+2. **Folders** (`ModuleMediaStorage`): `commentaryFolders(for:among:)` and
+   `commentaryMediaURL(filename:moduleId:among:)` over core's builder (no DB
+   read inside); `bookFolders` on core's builder.
+   Tests: found under `CommentaryMediaCache/<id>/`, not
+   `ModuleMediaCache/<id>/`; nested or web names nil; existing book tests
+   unchanged.
+3. **Fetch at install** (`ModuleSyncManager`): `commentaryMediaItems` (one
+   read: core's `LampCommentaryReader.media(in:module:)` and the commentary
+   ids) into 7.1's `referencedMedia(ofCommentary:media:…)` overload;
+   `downloadCommentaryMedia(moduleId:from:)` mirroring
+   `downloadBookMedia`; hooked after a commentary install. Tests: two
+   volumes naming one file fetch it once; one published elsewhere with its
+   picture on the server but not in the manifest arrives; a failing storage
+   fails the download and keeps nothing.
+4. **The pass**: gather through core's `outgoing(commentaries:…)` (no new
+   read); module path `Commentaries/<id>.lamp`; install and `localURL`
+   through core; kept-off widened to "core gives this module no folder
+   here"; delete keeps the file; a commentary installed in the pass joins
+   the list; `isPlanned` true only for a `CommentaryMedia/<m>/…` member
+   whose `<m>` is installed here as a commentary (core-56), so a removed or
+   manifest-only commentary never costs the phone its pictures. Tests: a removed book's leftover beside a
+   same-id commentary never reaches `CommentaryMedia/`; a second pass brings
+   nothing; removing
+   the commentary leaves the server file and its membership; a member of a
+   commentary not held here is not planned.
+
+## Decisions
+
+- A picture the server lacks at install is "not there yet"
+  (`fileNotFound`), not a failed install; other errors still throw. The pass
+  fetches any manifest member later. (Strict mirroring re-imported the whole
+  commentary every pass.)
+- First sync fetches a commentary's pictures twice (planned as members,
+  then by the install), as books do: accepted, and recorded by core.
+- A commentary the phone doesn't hold has none of its pictures planned, so
+  a removed commentary's pictures don't come down to phones. A leftover in
+  an uninstalled commentary's kind-only folder may still be gathered:
+  harmless (same id, same kind, create-only).
+- `cacheFolders(kind: .commentary)` is kind-only, so a contested id needs no
+  refusal on the phone.
+- Hashing in `gather()` follows the book pattern; measure with ESVSB.
+
+## Out of scope
+
+Drawing commentary pictures (6.2); book leftovers (`outgoing(books:)`, a
+core follow-up); pictures beside a local `.lamp`; the notes-import writers.
