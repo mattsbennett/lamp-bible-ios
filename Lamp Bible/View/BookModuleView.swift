@@ -517,7 +517,7 @@ private struct BookCover: View {
 
 /// How a book's text is set: under the Mac's keys, in the scales both apps
 /// share (`LampTextScale`), so a size means the same on both.
-private struct BookTextStyle: Equatable {
+struct BookTextStyle: Equatable {
     static let fontSizeKey = "books.fontSize"
     static let lineSpacingKey = "books.lineSpacing"
     static let typefaceKey = "books.typeface"
@@ -1156,11 +1156,11 @@ private struct BookScrollRequest: Equatable {
 
 // MARK: - Section Document
 
-private typealias BookSectionHeading = LampBookSectionIndex.Heading
+typealias BookSectionHeading = LampBookSectionIndex.Heading
 
 /// A section made ready to read: its blocks decoded and their text set once,
 /// rather than on every redraw.
-private final class BookSectionDocument: Sendable {
+final class BookSectionDocument: Sendable {
     let sectionID: String
     let fontSize: Double
     let blocks: [BookContentBlock]
@@ -1204,12 +1204,26 @@ private final class BookSectionDocument: Sendable {
         for content in index.annotatedTexts where texts[content] == nil {
             texts[content] = styler.text(content)
         }
+        // The index reads a figure as its stored `content`, which the reader
+        // doesn't draw, and no table's legend: so the texts of what is drawn
+        // instead, here too, rather than at draw.
+        for block in blocks where BookFigureParts.drawsMoreThanIndexed(block) {
+            for content in BookFigureParts.drawnTexts(of: block) where texts[content] == nil {
+                texts[content] = styler.text(content)
+            }
+        }
         self.texts = texts
     }
 
     func text(for content: BookAnnotatedText?) -> AttributedString {
         guard let content else { return AttributedString() }
         return texts[content] ?? styler.text(content)
+    }
+
+    /// Whether `content` was styled ahead, off the main thread, rather than
+    /// being left to style at draw.
+    func isStyledAhead(_ content: BookAnnotatedText) -> Bool {
+        texts[content] != nil
     }
 }
 
@@ -1317,7 +1331,32 @@ private struct BookContentBlockView: View, Equatable {
             && lhs.moduleId == rhs.moduleId && lhs.style == rhs.style
     }
 
-    private var block: BookContentBlock { document.blocks[index] }
+    var body: some View {
+        BookBlockView(
+            block: document.blocks[index],
+            document: document,
+            moduleId: moduleId,
+            mediaByID: mediaByID,
+            style: style,
+            leadIn: index == 0
+        )
+    }
+}
+
+/// A block drawn by its type: a section's, or one of a figure's children,
+/// which go through the same switch.
+struct BookBlockView: View {
+    let block: BookContentBlock
+    let document: BookSectionDocument
+    let moduleId: String
+    let mediaByID: [String: MediaReference]
+    let style: BookTextStyle
+    /// Whether a paragraph may open with a small-capital lead-in: only the
+    /// section's first block.
+    var leadIn = false
+    /// Nil for a section's block; for a figure's child, the figure's legend
+    /// its table's labels resolve against after its own.
+    var figureScope: BookLegend.Scope? = nil
 
     @ViewBuilder
     var body: some View {
@@ -1351,7 +1390,11 @@ private struct BookContentBlockView: View, Equatable {
                 }
             }
         case "table":
-            BookTableView(block: block, document: document, style: style)
+            BookTableView(block: block, document: document, style: style, scope: figureScope ?? .section)
+        case "figure":
+            // By its parts, never its `content`: that is the projection a
+            // compiler writes for readers that know no figures.
+            BookFigureView(block: block, document: document, moduleId: moduleId, mediaByID: mediaByID, style: style)
         case "thematic-break":
             Capsule()
                 .fill(.separator)
@@ -1364,7 +1407,9 @@ private struct BookContentBlockView: View, Equatable {
                 ModuleMediaView(
                     mediaRef: mediaRef,
                     moduleId: moduleId,
-                    caption: block.caption?.text ?? mediaRef.caption,
+                    // A figure's picture its own caption only: the media
+                    // entry's would repeat the figure's.
+                    caption: figureScope == nil ? block.caption?.text ?? mediaRef.caption : block.caption?.text,
                     alignment: block.alignment.flatMap(MediaAlignment.init(rawValue:)) ?? .center
                 )
             } else {
@@ -1374,7 +1419,7 @@ private struct BookContentBlockView: View, Equatable {
                 )
             }
         default:
-            if index == 0 {
+            if leadIn {
                 prose(block.content, leadIn: true)
             } else {
                 prose(block.content)
@@ -1462,11 +1507,18 @@ private struct BookListItemView: View {
 /// in a sideways scroll a cell would otherwise run its text out on one line.
 /// Each cell sits at the column it names (`LampBookTableLayout`), so a row
 /// missing a cell keeps the rest under their headings, and reaches down the
-/// rows its `rowSpan` names, as far as core's grid lets it.
+/// rows its `rowSpan` names, as far as core's grid lets it. Its legend is
+/// drawn under it as a key, and a cell its legend, or its figure's, names
+/// by label is tinted with that entry's colour.
 private struct BookTableView: View {
     let block: BookContentBlock
     let document: BookSectionDocument
     let style: BookTextStyle
+    var scope: BookLegend.Scope = .section
+
+    private var key: [BookLegend.Entry] {
+        BookLegend.key(block.legend, firstColor: scope.firstColor)
+    }
 
     private var columnCount: Int {
         LampBookTableLayout.resolvedColumnCount(declared: block.columnCount, rows: block.rows)
@@ -1493,26 +1545,36 @@ private struct BookTableView: View {
     }
 
     var body: some View {
-        if columnCount <= 3 {
-            grid(.shares(
-                LampBookTableLayout.columnWeights(rows: block.rows, columnCount: columnCount),
-                minimums: minimumWidths
-            ))
-        } else {
-            ScrollView(.horizontal) {
-                grid(.fixed(200))
+        let key = key
+        VStack(alignment: .leading, spacing: style.fontSize * 0.6) {
+            if columnCount <= 3 {
+                grid(.shares(
+                    LampBookTableLayout.columnWeights(rows: block.rows, columnCount: columnCount),
+                    minimums: minimumWidths
+                ), keys: [key, scope.outer])
+            } else {
+                ScrollView(.horizontal) {
+                    grid(.fixed(200), keys: [key, scope.outer])
+                }
+                // Drawn on into the margin, so that a table cut off at the edge
+                // reads as one that scrolls.
+                .scrollClipDisabled()
             }
-            // Drawn on into the margin, so that a table cut off at the edge
-            // reads as one that scrolls.
-            .scrollClipDisabled()
+            if !key.isEmpty {
+                BookLegendKeyView(entries: key, document: document, style: style)
+            }
         }
     }
 
-    private func grid(_ columns: BookTableGrid.Columns) -> some View {
+    private func grid(_ columns: BookTableGrid.Columns, keys: [[BookLegend.Entry]]) -> some View {
         let columnCount = columnCount
+        let labelled = keys.contains { !$0.isEmpty }
         return BookTableGrid(columns: columns, columnCount: columnCount) {
             ForEach(BookTableFrames.drawn(rows: block.rows, columnCount: columnCount)) { drawn in
-                cellView(drawn.cell)
+                let entry = labelled && block.rows.indices.contains(drawn.slot.row)
+                    ? BookLegend.entry(for: drawn.cell, in: block.rows[drawn.slot.row], keys: keys)
+                    : nil
+                cellView(drawn.cell, entry: entry)
                     .layoutValue(key: BookTableSlotKey.self, value: drawn.slot)
             }
         }
@@ -1520,7 +1582,7 @@ private struct BookTableView: View {
         .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(.separator) }
     }
 
-    private func cellView(_ cell: LampBookTableCell?) -> some View {
+    private func cellView(_ cell: LampBookTableCell?, entry: BookLegend.Entry?) -> some View {
         let isHeader = cell?.isHeader == true
         return BookInlineText(
             text: cell.map { document.text(for: $0.content) } ?? AttributedString(),
@@ -1531,7 +1593,15 @@ private struct BookTableView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .background(Color(uiColor: isHeader ? .secondarySystemFill : .tertiarySystemFill))
+            .background {
+                ZStack {
+                    Color(uiColor: isHeader ? .secondarySystemFill : .tertiarySystemFill)
+                    // Over the cell's own fill, so a header keeps its shade.
+                    if let entry { BookLegendKeyView.tint(for: entry) }
+                }
+            }
+            // What the tint means, for a reader who doesn't see colour.
+            .accessibilityValue(entry?.title ?? "")
     }
 }
 
