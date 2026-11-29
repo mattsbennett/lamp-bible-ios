@@ -48,8 +48,8 @@ final class CommentaryPanelPagesTests: XCTestCase {
         )
     }
 
-    private static func rows(_ pages: [LampCommentaryPage]) -> [CommentaryPanelRow] {
-        CommentaryPanelPages.rows(pages: pages, abbreviations: nil)
+    private static func rows(_ pages: [LampCommentaryPage]) throws -> [CommentaryPanelRow] {
+        try CommentaryPanelPages.rows(pages: pages, abbreviations: nil)
     }
 
     /// What a row draws: its title or note, and the trail above it.
@@ -86,14 +86,14 @@ final class CommentaryPanelPagesTests: XCTestCase {
 
     /// A chain of headings, each the next one's parent, folds into the note's
     /// row; two headings side by side don't, though both are title only.
-    func testAChainFoldsAndSiblingsDoNot() {
+    func testAChainFoldsAndSiblingsDoNot() throws {
         let chain = LampCommentaryPage(units: [
             Self.unit("outer", title: "Outer", order: 0, hasChildren: true),
             Self.unit("inner", parent: "outer", title: "Inner", order: 1, hasChildren: true),
             Self.unit("deepest", parent: "inner", title: "Deepest", order: 2, hasChildren: true),
             Self.unit("note", parent: "deepest", note: "A note.", order: 3),
         ])
-        XCTAssertEqual(Self.drawn(Self.rows([chain])), [
+        XCTAssertEqual(Self.drawn(try Self.rows([chain])), [
             "Deepest [\"Outer\", \"Inner\"]",
             "A note. []",
         ])
@@ -103,7 +103,7 @@ final class CommentaryPanelPagesTests: XCTestCase {
             Self.unit("second", title: "Second", order: 1),
             Self.unit("note", note: "A note.", order: 2),
         ])
-        XCTAssertEqual(Self.drawn(Self.rows([siblings])), [
+        XCTAssertEqual(Self.drawn(try Self.rows([siblings])), [
             "First []",
             "Second []",
             "A note. []",
@@ -115,8 +115,8 @@ final class CommentaryPanelPagesTests: XCTestCase {
     /// Each section the page starts inside is named once, above the first
     /// row under it: the note filed a chapter after its passage opens with
     /// the passage, which nothing else on the page names.
-    func testAncestorsAreNamedOnceAboveTheFirstRowUnderThem() {
-        let rows = Self.rows([Self.lateChapterTwo])
+    func testAncestorsAreNamedOnceAboveTheFirstRowUnderThem() throws {
+        let rows = try Self.rows([Self.lateChapterTwo])
         XCTAssertEqual(Self.drawn(rows), [
             "Water into wine [\"The Word made flesh\", \"The wedding at Cana\"]",
             "They have no wine. []",
@@ -127,13 +127,13 @@ final class CommentaryPanelPagesTests: XCTestCase {
 
     /// A section above a chapter is named though a row of the range has its
     /// title: the two are told apart by unit, not by title.
-    func testAnAncestorSharingARowsTitleIsStillNamed() {
+    func testAnAncestorSharingARowsTitleIsStillNamed() throws {
         let one = LampCommentaryPage(units: [Self.unit("heading", title: "Introduction", order: 1)])
         let two = LampCommentaryPage(
             units: [Self.unit("note", parent: "intro", note: "A note.", chapter: 2, order: 2)],
             ancestors: [Self.ancestor("intro", title: "Introduction", order: 0)]
         )
-        XCTAssertEqual(Self.drawn(Self.rows([one, two])), [
+        XCTAssertEqual(Self.drawn(try Self.rows([one, two])), [
             "Introduction []",
             "A note. [\"Introduction\"]",
         ])
@@ -141,18 +141,18 @@ final class CommentaryPanelPagesTests: XCTestCase {
 
     /// A first row with nothing folded into it still has the sections above
     /// it named.
-    func testAFirstRowWithNoTrailGetsTheSectionsAboveIt() {
+    func testAFirstRowWithNoTrailGetsTheSectionsAboveIt() throws {
         let page = LampCommentaryPage(
             units: [Self.unit("note", parent: "section", note: "A note.", chapter: 2, order: 5)],
             ancestors: [Self.ancestor("section", title: "Section", order: 1)]
         )
-        XCTAssertEqual(Self.drawn(Self.rows([page])), ["A note. [\"Section\"]"])
+        XCTAssertEqual(Self.drawn(try Self.rows([page])), ["A note. [\"Section\"]"])
     }
 
     /// Over chapters 1–2, the section that is a row in chapter 1 isn't named
     /// again above chapter 2.
-    func testARangeDoesNotNameASectionThatIsARow() {
-        let rows = Self.rows([Self.lateChapterOne, Self.lateChapterTwo])
+    func testARangeDoesNotNameASectionThatIsARow() throws {
+        let rows = try Self.rows([Self.lateChapterOne, Self.lateChapterTwo])
         XCTAssertEqual(Self.drawn(rows), [
             "The Word made flesh []",
             "Passage on one []",
@@ -167,7 +167,7 @@ final class CommentaryPanelPagesTests: XCTestCase {
     /// A range is folded at once: a heading ending one chapter folds into the
     /// next chapter's first row, which it is the parent of, rather than
     /// taking a row at the foot of its own chapter.
-    func testAHeadingEndingAChapterFoldsIntoTheNext() {
+    func testAHeadingEndingAChapterFoldsIntoTheNext() throws {
         let one = LampCommentaryPage(units: [
             Self.unit("first", note: "A note.", order: 0),
             Self.unit("heading", title: "Across", order: 1, hasChildren: true),
@@ -176,11 +176,25 @@ final class CommentaryPanelPagesTests: XCTestCase {
             Self.unit("passage", parent: "heading", title: "Passage", chapter: 2, order: 2, hasChildren: true),
             Self.unit("note", parent: "passage", note: "Under it.", chapter: 2, order: 3),
         ])
-        XCTAssertEqual(Self.drawn(Self.rows([one, two])), [
+        XCTAssertEqual(Self.drawn(try Self.rows([one, two])), [
             "A note. []",
             "Passage [\"Across\"]",
             "Under it. []",
         ])
+    }
+
+    /// A rows pass the reader has moved on from stops rather than decode
+    /// the rest of its range.
+    func testACancelledRowsPassStops() async {
+        let pages = [Self.lateChapterOne, Self.lateChapterTwo]
+        let pass = Task { () throws -> [CommentaryPanelRow] in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try CommentaryPanelPages.rows(pages: pages, abbreviations: nil)
+        }
+        switch await pass.result {
+        case .success: XCTFail("a cancelled pass went on to the end")
+        case .failure(let error): XCTAssertTrue(error is CancellationError, "\(error)")
+        }
     }
 
     // MARK: What a row draws
@@ -226,7 +240,7 @@ final class CommentaryPanelPagesTests: XCTestCase {
             translation: Self.annotated("In the beginning.", to: 1_001_001),
             commentary: Self.annotated("See Romans.", to: 45_001_001)
         )
-        let row = try XCTUnwrap(Self.rows([LampCommentaryPage(units: [unit])]).first)
+        let row = try XCTUnwrap(try Self.rows([LampCommentaryPage(units: [unit])]).first)
         XCTAssertEqual(Self.described(row.drawn.parts), [
             "introduction Before. 43003016",
             "translation In the beginning. 1001001",
@@ -381,7 +395,7 @@ final class CommentaryPanelReadTests: XCTestCase {
                     )
                 }
             }
-            let rows = CommentaryPanelPages.rows(pages: range.pages, abbreviations: nil)
+            let rows = try CommentaryPanelPages.rows(pages: range.pages, abbreviations: nil)
             XCTAssertEqual(rows.map { $0.unit.title ?? $0.unit.commentary ?? "" }, [
                 "The Word made flesh", "Passage on one", "A note after the passage.",
                 "Water into wine", "They have no wine.", "Filed a chapter later.",
@@ -480,7 +494,7 @@ final class CommentaryPanelReadTests: XCTestCase {
                 )
             }
 
-            let rows = CommentaryPanelPages.rows(pages: content.pages, abbreviations: nil)
+            let rows = try CommentaryPanelPages.rows(pages: content.pages, abbreviations: nil)
             let after = try XCTUnwrap(rows.first { $0.unit.startReference == 43_001_022 }, id)
             XCTAssertNotNil(after.unit.blocksJSON, id)
             XCTAssertEqual(Self.described(after.drawn.parts), ["commentary A note after the passage."], id)
@@ -537,7 +551,7 @@ final class CommentaryPanelReadTests: XCTestCase {
             }
             XCTAssertEqual(page.units.map(\.unitID), frozen, name)
             XCTAssertEqual(page.ancestors.count, 0, name)
-            let rows = CommentaryPanelPages.rows(pages: content.pages, abbreviations: nil)
+            let rows = try CommentaryPanelPages.rows(pages: content.pages, abbreviations: nil)
             XCTAssertEqual(rows.count, page.units.count, name)
             for row in rows {
                 XCTAssertTrue(
@@ -640,18 +654,18 @@ final class CommentaryPanelTimingTests: XCTestCase {
                 try CommentaryPanelPages.load(in: db, book: book, series: series, chapters: 1...2)
             }
         }
-        func rows(_ content: CommentaryPanelContent) -> [CommentaryPanelRow] {
-            CommentaryPanelPages.rows(pages: content.pages, abbreviations: content.book.abbreviations)
+        func rows(_ content: CommentaryPanelContent) throws -> [CommentaryPanelRow] {
+            try CommentaryPanelPages.rows(pages: content.pages, abbreviations: content.book.abbreviations)
         }
 
         let (content, coldLoad) = try Self.timed(load)
-        let (drawn, coldRows) = Self.timed { rows(content) }
+        let (drawn, coldRows) = try Self.timed { try rows(content) }
         var warmLoads: [Double] = []
         var warmRows: [Double] = []
         for _ in 0..<20 {
             let (again, loaded) = try Self.timed(load)
             warmLoads.append(loaded)
-            warmRows.append(Self.timed { rows(again) }.1)
+            warmRows.append(try Self.timed { try rows(again) }.1)
         }
         let units = content.pages.reduce(0) { $0 + $1.units.count }
         XCTAssertGreaterThan(drawn.count, 100, "Romans 1–2 drew \(drawn.count) rows")
