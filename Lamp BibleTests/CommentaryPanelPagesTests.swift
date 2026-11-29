@@ -49,7 +49,7 @@ final class CommentaryPanelPagesTests: XCTestCase {
     }
 
     private static func rows(_ pages: [LampCommentaryPage]) throws -> [CommentaryPanelRow] {
-        try CommentaryPanelPages.rows(pages: pages, abbreviations: nil)
+        try CommentaryPanelPages.rows(pages: pages, abbreviations: nil, text: .current)
     }
 
     /// What a row draws: its title or note, and the trail above it.
@@ -189,7 +189,7 @@ final class CommentaryPanelPagesTests: XCTestCase {
         let pages = [Self.lateChapterOne, Self.lateChapterTwo]
         let pass = Task { () throws -> [CommentaryPanelRow] in
             withUnsafeCurrentTask { $0?.cancel() }
-            return try CommentaryPanelPages.rows(pages: pages, abbreviations: nil)
+            return try CommentaryPanelPages.rows(pages: pages, abbreviations: nil, text: .current)
         }
         switch await pass.result {
         case .success: XCTFail("a cancelled pass went on to the end")
@@ -210,14 +210,19 @@ final class CommentaryPanelPagesTests: XCTestCase {
         introduction: String? = nil,
         translation: String? = nil,
         commentary: String? = nil,
+        footnotes: String? = nil,
+        blocks: String? = nil,
+        type: String = "verse",
+        title: String? = nil,
         sv: Int = 43_001_003,
         ev: Int? = nil,
         suffix: String? = nil
     ) -> LampCommentaryUnit {
         LampCommentaryUnit(
             unitID: "\(module):v", moduleID: module, moduleName: "Notes", bookNumber: 43, chapterNumber: 1,
-            startReference: sv, endReference: ev, unitType: "verse", level: 1, orderIndex: 0, suffix: suffix,
-            introductionJSON: introduction, translationJSON: translation, commentaryJSON: commentary
+            startReference: sv, endReference: ev, unitType: type, level: 1, title: title, orderIndex: 0,
+            suffix: suffix, introductionJSON: introduction, translationJSON: translation, commentaryJSON: commentary,
+            footnotesJSON: footnotes, blocksJSON: blocks
         )
     }
 
@@ -228,6 +233,8 @@ final class CommentaryPanelPagesTests: XCTestCase {
             switch part {
             case .text(let field, let text):
                 "\(field) \(text.text) \(text.annotations?.first?.data?.sv ?? 0)"
+            case .blocks(let document):
+                "blocks \(document.blocks.compactMap(\.content?.text).joined(separator: " / "))"
             }
         }
     }
@@ -253,9 +260,9 @@ final class CommentaryPanelPagesTests: XCTestCase {
     /// stored row; a unit with nothing else is spaced as a heading.
     func testAColumnThatDoesNotDecodeIsNoPart() throws {
         let mixed = Self.stored(introduction: Self.annotated("Before.", to: 43_003_016), commentary: "not annotated text")
-        XCTAssertEqual(Self.described(CommentaryDrawnUnit(mixed).parts), ["introduction Before. 43003016"])
+        XCTAssertEqual(Self.described(CommentaryDrawnUnit(mixed, text: .current).parts), ["introduction Before. 43003016"])
 
-        let broken = CommentaryDrawnUnit(Self.stored(commentary: "{\"words\": 1}"))
+        let broken = CommentaryDrawnUnit(Self.stored(commentary: "{\"words\": 1}"), text: .current)
         XCTAssertTrue(broken.parts.isEmpty)
         XCTAssertTrue(broken.isSpacedAsHeading)
 
@@ -270,13 +277,97 @@ final class CommentaryPanelPagesTests: XCTestCase {
             (nil, nil, "v. 3"), (nil, "a", "v. 3a"), (43_001_005, nil, "vv. 3–5"), (43_001_003, nil, "v. 3"),
         ]
         for (ev, suffix, label) in cases {
-            let core = CommentaryDrawnUnit(Self.stored(ev: ev, suffix: suffix))
+            let core = CommentaryDrawnUnit(Self.stored(ev: ev, suffix: suffix), text: .current)
             let row = CommentaryDrawnUnit(CommentaryUnit(
                 moduleId: Self.module, book: 43, sv: 43_001_003, ev: ev, unitType: .verse, suffix: suffix
             ))
-            XCTAssertEqual(core.verseReference, label)
-            XCTAssertEqual(row.verseReference, label)
+            XCTAssertEqual(core.label, label)
+            XCTAssertEqual(row.label, label)
         }
+    }
+
+    /// Every untitled unit is labelled by its verses, a pericope as a verse
+    /// is, and a range into the next chapter names both chapters: core's
+    /// label (`LampCommentaryUnit.verseLabel`), which the phone's own rule
+    /// gave a verse only, by its verse numbers alone. A title still wins.
+    func testAnyUntitledUnitIsLabelledByCoresRule() {
+        let pericope = CommentaryDrawnUnit(Self.stored(type: "pericope", ev: 43_001_005), text: .current)
+        XCTAssertEqual(pericope.label, "vv. 3–5")
+        let across = CommentaryDrawnUnit(Self.stored(sv: 13_021_001, ev: 13_022_001), text: .current)
+        XCTAssertEqual(across.label, "vv. 21:1–22:1")
+        let titled = CommentaryDrawnUnit(Self.stored(type: "pericope", title: "The Word", ev: 43_001_005), text: .current)
+        XCTAssertEqual(titled.label, "The Word")
+    }
+
+    // MARK: Blocks
+
+    private static let noteBlocks = #"[{"type":"paragraph","content":{"text":"The Word was God.","footnote_refs":[{"id":"n7","offset":17}]}}]"#
+    private static let twoNotes = #"[{"id":"n3","content":{"text":"Earlier."}},{"id":"n7","content":{"text":"Later."}}]"#
+
+    /// A unit's blocks stand where their copy is stored, drawn once, by the
+    /// book reader's views: not as the copy too, or the note reads twice.
+    /// The other columns draw as stored.
+    func testAUnitsBlocksDrawInPlaceOfTheirCopy() {
+        let unit = Self.stored(
+            translation: Self.annotated("In the beginning.", to: 1_001_001),
+            commentary: #"{"text":"The Word was God."}"#,
+            blocks: Self.noteBlocks
+        )
+        XCTAssertEqual(Self.described(CommentaryDrawnUnit(unit, text: .current).parts), [
+            "translation In the beginning. 1001001",
+            "blocks The Word was God.",
+        ])
+    }
+
+    /// A section's blocks stand in its introduction, where an older reader
+    /// shows a section.
+    func testASectionsBlocksStandInItsIntroduction() {
+        let unit = Self.stored(introduction: #"{"text":"The Word was God."}"#, blocks: Self.noteBlocks, type: "section")
+        XCTAssertEqual(Self.described(CommentaryDrawnUnit(unit, text: .current).parts), ["blocks The Word was God."])
+    }
+
+    /// Blocks that draw nothing leave the copy to be drawn.
+    func testBlocksThatDrawNothingLeaveTheirCopy() {
+        let unit = Self.stored(
+            commentary: Self.annotated("The copy.", to: 45_001_001),
+            blocks: #"[{"type":"paragraph","content":{"text":""}}]"#
+        )
+        XCTAssertEqual(Self.described(CommentaryDrawnUnit(unit, text: .current).parts), ["commentary The copy. 45001001"])
+    }
+
+    /// A unit's blocks are set as a commentary's, at the panel's size, with
+    /// each marker numbered as core numbers the unit's notes, and styled
+    /// ahead, in the read.
+    func testAUnitsBlocksAreSetAsACommentarysWithItsNotesNumbers() throws {
+        var text = LampToolText.current
+        text.size = 12
+        let unit = Self.stored(footnotes: Self.twoNotes, blocks: Self.noteBlocks)
+        guard case .blocks(let document)? = CommentaryDrawnUnit(unit, text: text).parts.first else {
+            return XCTFail("no blocks")
+        }
+        XCTAssertEqual(document.styler.containingKind, "commentary")
+        XCTAssertEqual(document.styler.moduleID, Self.module)
+        XCTAssertEqual(document.fontSize, 12)
+        let content = try XCTUnwrap(document.blocks.first?.content)
+        XCTAssertTrue(document.isStyledAhead(content))
+        XCTAssertEqual(String(document.text(for: content).characters), "The Word was God.[2]")
+    }
+
+    /// A link in a unit's blocks does what the book reader does with it,
+    /// short of opening a place in a book, which the panel can't yet.
+    func testABlockLinkIsTakenAsTheBookReaderTakesIt() throws {
+        let footnote = try XCTUnwrap(BookTextStyler.footnoteURL("a/7"))
+        XCTAssertEqual(CommentaryBlockLink(footnote), .footnote("a/7"))
+        XCTAssertEqual(CommentaryBlockLink(try XCTUnwrap(URL(string: "lampbible://verse/45005020"))), .passage(45_005_020, nil))
+        XCTAssertEqual(
+            CommentaryBlockLink(try XCTUnwrap(URL(string: "lampbible://verse/45005020/45005021"))),
+            .passage(45_005_020, 45_005_021)
+        )
+        XCTAssertEqual(CommentaryBlockLink(try XCTUnwrap(URL(string: "lampbible://strongs/G26"))), .strongs("G26"))
+        XCTAssertEqual(
+            CommentaryBlockLink(try XCTUnwrap(URL(string: "lampbible://book?module=guide&section=maps"))), .ignored
+        )
+        XCTAssertEqual(CommentaryBlockLink(try XCTUnwrap(URL(string: "https://example.com/a"))), .system)
     }
 }
 
@@ -395,7 +486,7 @@ final class CommentaryPanelReadTests: XCTestCase {
                     )
                 }
             }
-            let rows = try CommentaryPanelPages.rows(pages: range.pages, abbreviations: nil)
+            let rows = try CommentaryPanelPages.rows(pages: range.pages, abbreviations: nil, text: .current)
             XCTAssertEqual(rows.map { $0.unit.title ?? $0.unit.commentary ?? "" }, [
                 "The Word made flesh", "Passage on one", "A note after the passage.",
                 "Water into wine", "They have no wine.", "Filed a chapter later.",
@@ -475,8 +566,8 @@ final class CommentaryPanelReadTests: XCTestCase {
     }
 
     /// An installed volume's units, read by the panel, carry every column
-    /// stored for them. The note given blocks has them, and the panel still
-    /// draws its copy as text until it draws blocks.
+    /// stored for them. The note given blocks has them, and the panel draws
+    /// them in place of its copy.
     func testAnInstalledVolumesUnitsCarryEveryStoredColumn() async throws {
         let suffix = UUID().uuidString.prefix(6).uppercased()
         for (id, series) in [("LATEB\(suffix)", false), ("LATET\(suffix)", true)] {
@@ -494,10 +585,10 @@ final class CommentaryPanelReadTests: XCTestCase {
                 )
             }
 
-            let rows = try CommentaryPanelPages.rows(pages: content.pages, abbreviations: nil)
+            let rows = try CommentaryPanelPages.rows(pages: content.pages, abbreviations: nil, text: .current)
             let after = try XCTUnwrap(rows.first { $0.unit.startReference == 43_001_022 }, id)
             XCTAssertNotNil(after.unit.blocksJSON, id)
-            XCTAssertEqual(Self.described(after.drawn.parts), ["commentary A note after the passage."], id)
+            XCTAssertEqual(Self.described(after.drawn.parts), ["blocks A note after the passage."], id)
         }
     }
 
@@ -506,6 +597,7 @@ final class CommentaryPanelReadTests: XCTestCase {
         parts.map { part in
             switch part {
             case .text(let field, let text): "\(field) \(text.text)"
+            case .blocks(let document): "blocks \(document.blocks.compactMap(\.content?.text).joined(separator: " / "))"
             }
         }
     }
@@ -551,7 +643,7 @@ final class CommentaryPanelReadTests: XCTestCase {
             }
             XCTAssertEqual(page.units.map(\.unitID), frozen, name)
             XCTAssertEqual(page.ancestors.count, 0, name)
-            let rows = try CommentaryPanelPages.rows(pages: content.pages, abbreviations: nil)
+            let rows = try CommentaryPanelPages.rows(pages: content.pages, abbreviations: nil, text: .current)
             XCTAssertEqual(rows.count, page.units.count, name)
             for row in rows {
                 XCTAssertTrue(
@@ -655,7 +747,7 @@ final class CommentaryPanelTimingTests: XCTestCase {
             }
         }
         func rows(_ content: CommentaryPanelContent) throws -> [CommentaryPanelRow] {
-            try CommentaryPanelPages.rows(pages: content.pages, abbreviations: content.book.abbreviations)
+            try CommentaryPanelPages.rows(pages: content.pages, abbreviations: content.book.abbreviations, text: .current)
         }
 
         let (content, coldLoad) = try Self.timed(load)

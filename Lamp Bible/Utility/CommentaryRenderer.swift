@@ -1286,6 +1286,9 @@ struct CommentaryDrawnUnit {
     enum Part {
         /// A text column, as stored.
         case text(CommentaryScriptureOccurrence.Field, AnnotatedText)
+        /// Blocks, drawn by the book reader's views, standing where their
+        /// copy for an older reader is stored (`LampCommentaryStoredBody.parts`).
+        case blocks(BookSectionDocument)
     }
 
     let title: String?
@@ -1358,18 +1361,47 @@ struct CommentaryDrawnUnit {
     /// (`LampCommentaryOutline`).
     var isSpacedAsHeading: Bool { parts.isEmpty }
 
-    /// Format verse reference like "v. 5" or "vv. 5-7" with optional suffix
-    var verseReference: String {
-        let startVerse = sv % 1000
-        let suffix = suffix ?? ""
+    /// Its title, or else its verses (`v. 5`, `vv. 5–7`, `vv. 21:1–22:1`):
+    /// core's label for a row, the same in both readers and for every kind
+    /// of unit (`LampCommentaryUnit.verseLabel`).
+    var label: String? {
+        LampCommentaryUnit.verseLabel(
+            title: title, unitType: type.rawValue, startReference: sv, endReference: ev, suffix: suffix
+        )
+    }
+}
 
-        if let ev {
-            let endVerse = ev % 1000
-            if endVerse != startVerse {
-                return "vv. \(startVerse)\(suffix)–\(endVerse)"
-            }
+/// What a link tapped in a commentary unit's blocks does, as the book
+/// reader takes its links (`BookModuleView.open`): a marker opens its note,
+/// a passage its preview, a Strong's number the lexicon. A place in a book
+/// opens nothing from the panel yet (links, core RichModulesPlan 6.7); a web
+/// link goes to the system.
+enum CommentaryBlockLink: Equatable {
+    case footnote(String)
+    case passage(Int, Int?)
+    case strongs(String)
+    case ignored
+    case system
+
+    init(_ url: URL) {
+        if let id = BookTextStyler.footnoteID(in: url) {
+            self = .footnote(id)
+            return
         }
-        return "v. \(startVerse)\(suffix)"
+        if BookPlaceLink(url: url) != nil {
+            self = .ignored
+            return
+        }
+        switch LampbibleURL.parse(url) {
+        case .verse(let reference, let endReference, _)?, .reading(let reference, let endReference, _)?:
+            self = .passage(reference, endReference)
+        case .strongs(let key)?:
+            self = .strongs(key)
+        case .writing?:
+            self = .ignored
+        case .external?, nil:
+            self = .system
+        }
     }
 }
 
@@ -1386,6 +1418,9 @@ struct CommentaryUnitView: View {
 
     // Display options
     var hideVerseReference: Bool = false  // Hide "v. X" when context already shows it
+    /// How `.blocks` parts are set: the book reader's style at the panel's
+    /// size.
+    var blockStyle: BookTextStyle? = nil
 
     // Scroll-to-match support
     var shouldReportMatchOffset: Bool = false
@@ -1395,6 +1430,7 @@ struct CommentaryUnitView: View {
         unit: CommentaryDrawnUnit,
         abbreviations: [CommentaryAbbreviation]? = nil,
         style: CommentaryRenderer.Style = CommentaryRenderer.defaultStyle,
+        blockStyle: BookTextStyle? = nil,
         onScriptureTap: ((Int, Int?) -> Void)? = nil,
         onStrongsTap: ((String) -> Void)? = nil,
         onFootnoteTap: ((String, CommentaryFootnote) -> Void)? = nil,
@@ -1404,6 +1440,7 @@ struct CommentaryUnitView: View {
         scrollCoordinateSpace: String = "commentaryScroll"
     ) {
         self.unit = unit
+        self.blockStyle = blockStyle
         self.onScriptureOccurrenceTap = onScriptureOccurrenceTap
         self.abbreviations = abbreviations
         self.style = style
@@ -1447,8 +1484,8 @@ struct CommentaryUnitView: View {
             // Title (for sections/pericopae) or verse reference (for verses)
             if let title = unit.title, !title.isEmpty {
                 CommentaryUnitTitle(title: title, font: titleFont)
-            } else if unit.type == .verse, !hideVerseReference {
-                Text(unit.verseReference)
+            } else if !hideVerseReference, let label = unit.label {
+                Text(label)
                     .font(titleFont)
                     .fontWeight(.semibold)
                     .foregroundColor(.secondary)
@@ -1469,9 +1506,48 @@ struct CommentaryUnitView: View {
                         shouldReportMatchOffset: shouldReportMatchOffset,
                         scrollCoordinateSpace: scrollCoordinateSpace
                     )
+                case .blocks(let document):
+                    blocksView(document)
                 }
             }
         }
+    }
+
+    /// A unit's blocks, as the book reader draws a section's: a picture as
+    /// one not there (no commentary picture is kept here yet, core 7.1), and
+    /// each link taken here, since the environment set on the panel doesn't
+    /// reach a cell's hosted view.
+    private func blocksView(_ document: BookSectionDocument) -> some View {
+        let style = blockStyle ?? .tool(.current)
+        return VStack(alignment: .leading, spacing: style.paragraphSpacing) {
+            ForEach(document.blocks.indices, id: \.self) { index in
+                BookBlockView(
+                    block: document.blocks[index],
+                    document: document,
+                    moduleId: document.styler.moduleID,
+                    mediaByID: [:],
+                    style: style,
+                    blockIndex: index
+                )
+            }
+        }
+        .environment(\.openURL, OpenURLAction { url in
+            switch CommentaryBlockLink(url) {
+            case .footnote(let id):
+                handleFootnoteTap(id)
+                return .handled
+            case .passage(let sv, let ev):
+                onScriptureTap?(sv, ev)
+                return .handled
+            case .strongs(let key):
+                onStrongsTap?(key)
+                return .handled
+            case .ignored:
+                return .handled
+            case .system:
+                return .systemAction
+            }
+        })
     }
 
     /// The commentator's translation: labelled, set off by a rule, and in
@@ -1554,205 +1630,6 @@ struct CommentaryUnitView: View {
         } else {
             print("CommentaryUnitView: Footnote ID '\(footnoteId)' not found. Available: \(footnotes.map { $0.id })")
         }
-    }
-}
-
-// MARK: - Commentary Unit View With Navigation Support
-
-/// Commentary unit view that supports prev/next navigation through tappable items
-/// Collects items from introduction, translation, and commentary sections
-struct CommentaryUnitViewWithItems: View {
-    let unit: CommentaryUnit
-    let abbreviations: [CommentaryAbbreviation]?
-    let style: CommentaryRenderer.Style
-    let baseOffset: Int
-    let onLinkTap: (Int) -> Void
-    let onItemsParsed: (([CommentaryTappableItem]) -> Void)?
-    let onFootnoteTap: ((String, CommentaryFootnote) -> Void)?
-
-    // Display options
-    var hideVerseReference: Bool = false
-
-    // Scroll-to-match support
-    var shouldReportMatchOffset: Bool = false
-    var scrollCoordinateSpace: String = "commentaryScroll"
-
-    // Track items from each section
-    @State private var introItems: [CommentaryTappableItem] = []
-    @State private var translationItems: [CommentaryTappableItem] = []
-    @State private var commentaryItems: [CommentaryTappableItem] = []
-
-    init(
-        unit: CommentaryUnit,
-        abbreviations: [CommentaryAbbreviation]? = nil,
-        style: CommentaryRenderer.Style = CommentaryRenderer.defaultStyle,
-        baseOffset: Int = 0,
-        onLinkTap: @escaping (Int) -> Void,
-        onItemsParsed: (([CommentaryTappableItem]) -> Void)? = nil,
-        onFootnoteTap: ((String, CommentaryFootnote) -> Void)? = nil,
-        hideVerseReference: Bool = false,
-        shouldReportMatchOffset: Bool = false,
-        scrollCoordinateSpace: String = "commentaryScroll"
-    ) {
-        self.unit = unit
-        self.abbreviations = abbreviations
-        self.style = style
-        self.baseOffset = baseOffset
-        self.onLinkTap = onLinkTap
-        self.onItemsParsed = onItemsParsed
-        self.onFootnoteTap = onFootnoteTap
-        self.hideVerseReference = hideVerseReference
-        self.shouldReportMatchOffset = shouldReportMatchOffset
-        self.scrollCoordinateSpace = scrollCoordinateSpace
-    }
-
-    private var introOffset: Int { baseOffset }
-    private var translationOffset: Int { baseOffset + introItems.count }
-    private var commentaryOffset: Int { baseOffset + introItems.count + translationItems.count }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            // Title (for sections/pericopae) or verse reference (for verses)
-            if let title = unit.title, !title.isEmpty {
-                CommentaryUnitTitle(title: title, font: titleFont)
-            } else if unit.type == .verse, !hideVerseReference {
-                Text(verseReference)
-                    .font(titleFont)
-                    .fontWeight(.semibold)
-                    .foregroundColor(.secondary)
-            }
-
-            // Introduction
-            if let intro = unit.introduction {
-                AnnotatedTextViewWithItems(
-                    intro,
-                    style: style,
-                    baseOffset: introOffset,
-                    onLinkTap: handleLinkTap,
-                    onItemsParsed: { items in
-                        introItems = items
-                        reportAllItems()
-                    },
-                    shouldReportMatchOffset: shouldReportMatchOffset,
-                    scrollCoordinateSpace: scrollCoordinateSpace
-                )
-            }
-
-            // Translation
-            if let translation = unit.translation {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("TRANSLATION")
-                        .font(.system(size: max(11, (style.uiBodyFont?.pointSize ?? 17) - 5), weight: .semibold))
-                        .tracking(0.6)
-                        .foregroundStyle(LampTheme.caption)
-
-                    AnnotatedTextViewWithItems(
-                        translation,
-                        style: translationStyle,
-                        baseOffset: translationOffset,
-                        onLinkTap: handleLinkTap,
-                        onItemsParsed: { items in
-                            translationItems = items
-                            reportAllItems()
-                        }
-                    )
-                    // Set off as a quotation: the commentator's own rendering,
-                    // apart from his discussion of it.
-                    .padding(.leading, 12)
-                    .overlay(alignment: .leading) {
-                        RoundedRectangle(cornerRadius: 1.5)
-                            .fill(LampTheme.rule)
-                            .frame(width: 3)
-                    }
-                }
-                .padding(.vertical, 4)
-            }
-
-            // Commentary
-            if let commentary = unit.commentary {
-                AnnotatedTextViewWithItems(
-                    commentary,
-                    style: style,
-                    baseOffset: commentaryOffset,
-                    onLinkTap: handleLinkTap,
-                    onItemsParsed: { items in
-                        commentaryItems = items
-                        reportAllItems()
-                    },
-                    shouldReportMatchOffset: shouldReportMatchOffset,
-                    scrollCoordinateSpace: scrollCoordinateSpace
-                )
-            }
-        }
-    }
-
-    private var titleFont: Font {
-        let baseSize = style.uiBodyFont?.pointSize ?? 17
-        // In the text's own typeface, serif or sans as it is set.
-        let design: Font.Design = style.isSerif ? .serif : .default
-        // A close scale, so a pericope's title and the sections around it
-        // read as one outline rather than jumping between sizes.
-        switch unit.type {
-        case .section:
-            return unit.level == 1
-                ? .system(size: baseSize + 3, weight: .bold, design: design)
-                : .system(size: baseSize + 1.5, weight: .semibold, design: design)
-        case .pericope:
-            return .system(size: baseSize + 0.5, weight: .semibold, design: design)
-        case .verse:
-            return .system(size: baseSize - 2, weight: .semibold, design: design)
-        }
-    }
-
-    private var verseReference: String {
-        let startVerse = unit.sv % 1000
-        let suffix = unit.suffix ?? ""
-
-        if let ev = unit.ev {
-            let endVerse = ev % 1000
-            if endVerse != startVerse {
-                return "vv. \(startVerse)\(suffix)–\(endVerse)"
-            }
-        }
-        return "v. \(startVerse)\(suffix)"
-    }
-
-    /// The commentator's translation, set as scripture is in the reader:
-    /// upright serif in the text colour. Light italic sans was hard going for
-    /// more than a line or two.
-    private var translationStyle: CommentaryRenderer.Style {
-        var s = style
-        let size = style.uiBodyFont?.pointSize ?? 17
-        s.bodyFont = .system(size: size, design: .serif)
-        s.uiBodyFont = LampTheme.serif(size: size)
-        return s
-    }
-
-    private func handleLinkTap(_ index: Int) {
-        // Check if it's a footnote tap
-        let allItems = introItems + translationItems + commentaryItems
-        if let item = allItems.first(where: { $0.index == index }) {
-            if case .footnote(let id) = item.type {
-                handleFootnoteTap(id)
-                return
-            }
-        }
-        // Otherwise forward to parent
-        onLinkTap(index)
-    }
-
-    private func handleFootnoteTap(_ footnoteId: String) {
-        guard let footnotes = unit.footnotes else { return }
-
-        if let footnote = footnotes.first(where: { $0.id == footnoteId }) ??
-                          footnotes.first(where: { $0.id.trimmingCharacters(in: .whitespaces) == footnoteId }) {
-            onFootnoteTap?(footnoteId, footnote)
-        }
-    }
-
-    private func reportAllItems() {
-        let allItems = introItems + translationItems + commentaryItems
-        onItemsParsed?(allItems)
     }
 }
 

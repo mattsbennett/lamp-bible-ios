@@ -924,6 +924,8 @@ struct CommentaryPanelRequest: Equatable {
     let book: Int
     let firstChapter: Int
     let lastChapter: Int
+    /// The panel's text, which a unit's blocks are set in as they are read.
+    let text: LampToolText
 
     var chapters: ClosedRange<Int> { firstChapter...max(firstChapter, lastChapter) }
 }
@@ -982,6 +984,7 @@ struct CommentaryUnitCell: View {
             unit: row.drawn,
             abbreviations: row.abbreviations,
             style: .tool(text),
+            blockStyle: .tool(text),
             onScriptureTap: onScriptureTap,
             onStrongsTap: onStrongsTap,
             onFootnoteTap: onFootnoteTap,
@@ -2476,7 +2479,8 @@ struct ToolPanelView: View {
             series: selectedCommentarySeries,
             book: book,
             firstChapter: startChapter ?? chapter,
-            lastChapter: endChapter ?? chapter
+            lastChapter: endChapter ?? chapter,
+            text: toolText
         )
     }
 
@@ -2504,7 +2508,9 @@ struct ToolPanelView: View {
         if Task.isCancelled { return nil }
         guard let content else { return (false, []) }
         // Throws only when cancelled.
-        guard let rows = try? CommentaryPanelPages.rows(pages: content.pages, abbreviations: content.book.abbreviations) else {
+        guard let rows = try? CommentaryPanelPages.rows(
+            pages: content.pages, abbreviations: content.book.abbreviations, text: request.text
+        ) else {
             return nil
         }
         return (true, rows)
