@@ -7,7 +7,7 @@ import LampModuleKit
 /// resolved text, and the small capitals the reader draws in the face of
 /// wherever the text sits.
 final class BookTextStylerTests: XCTestCase {
-    private let styler = BookTextStyler(footnoteNumbers: ["n1": 1], fontSize: 17)
+    private let styler = BookTextStyler(footnoteNumbers: ["n1": 1], fontSize: 17, moduleID: "book")
 
     /// "the LORD said", its capitals after the first marked as small, as
     /// books mark them.

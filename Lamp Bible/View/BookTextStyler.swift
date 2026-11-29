@@ -1,4 +1,5 @@
 import SwiftUI
+import LampCore
 import LampModuleKit
 
 /// Sets a book's text as the phone shows it, from what core says each stretch
@@ -12,6 +13,9 @@ import LampModuleKit
 struct BookTextStyler: Sendable {
     let footnoteNumbers: [String: Int]
     let fontSize: Double
+    /// The book the text is in: what a link's target that names no module
+    /// means.
+    let moduleID: String
 
     static func footnoteURL(_ id: String) -> URL? {
         id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)
@@ -21,11 +25,24 @@ struct BookTextStyler: Sendable {
     func text(_ content: BookAnnotatedText) -> AttributedString {
         var value = LampBookTextResolver.resolve(content, footnoteNumbers: footnoteNumbers, containingKind: "book")
 
+        // A link to a place in a book opens it here, in place of its address
+        // (`BookPlaceLink`). A target the phone can't open yet, or none,
+        // leaves the address. A commentary's note waits on core's
+        // `LampCommentaryReader.resolve` (step 6.7), as does a scripture
+        // annotation's note (`bookScriptureTarget`), which still opens its
+        // passage below.
+        let places = value.runs[LampBookTextAttributes.LinkTarget.self]
+            .compactMap { run in run.0.flatMap(placeURL(for:)).map { ($0, run.1) } }
+
         // Before the book's own links are added: only a link to the web
         // leaves the app, so only it is underlined.
         let webLinks = value.runs[AttributeScopes.FoundationAttributes.LinkAttribute.self]
             .compactMap { run in run.0 == nil ? nil : run.1 }
         for range in webLinks { value[range].underlineStyle = .single }
+        for (url, range) in places {
+            value[range].link = url
+            value[range].underlineStyle = nil
+        }
 
         let passages = value.runs[LampBookTextAttributes.Scripture.self]
             .compactMap { run in run.0.map { ($0, run.1) } }
@@ -63,6 +80,15 @@ struct BookTextStyler: Sendable {
             value[range].foregroundColor = Color.secondary
         }
         return value
+    }
+
+    /// The `lampbible://book?…` link a target opens, or nil for one naming
+    /// anywhere but a section of a book, or no single place.
+    func placeURL(for target: LampLinkTarget) -> URL? {
+        guard let link = LampApplicationLink(target: target, containingKind: "book", containingModuleID: moduleID),
+              case .book = link
+        else { return nil }
+        return link.placeURL
     }
 
     /// The text with each small-capital run (`bookSmallCaps`) set in small

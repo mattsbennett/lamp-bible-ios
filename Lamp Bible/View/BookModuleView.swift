@@ -580,6 +580,9 @@ private enum BookReaderLayout {
 struct BookModuleView: View {
     let moduleId: String
     var initialSectionId: String? = nil
+    /// A place a link in another book opened this one at: a section by its
+    /// declared ID, and a block in it by its block id.
+    var initialPlace: BookPlaceLink? = nil
 
     @Environment(\.dismiss) private var dismiss
     @AppStorage(BookTextStyle.fontSizeKey) private var fontSize = LampTextScale.bookText.defaultValue
@@ -600,6 +603,14 @@ struct BookModuleView: View {
     /// again once the section's blocks are decoded, in case a rebuild of the
     /// book has moved them.
     @State private var resumedPosition: LampBookReadingPosition?
+    /// A block a link opened a section at, by its block id: found once the
+    /// section's blocks are decoded.
+    @State private var pendingBlock: BookPendingBlock?
+    /// A place in the open footnote's text, opened once its sheet is gone.
+    @State private var placeAfterFootnote: BookPlaceLink?
+    /// Another book a link opened.
+    @State private var linkedBook: BookLinkedBook?
+    @State private var showingMissingBook = false
     /// The first block on screen, or -1 for the section's heading.
     @State private var topBlock = -1
     @State private var scrollRequest: BookScrollRequest?
@@ -692,17 +703,35 @@ struct BookModuleView: View {
                 translationId: translationID
             )
         }
-        .sheet(item: $selectedFootnote) { footnote in
+        .sheet(item: $selectedFootnote, onDismiss: {
+            guard let place = placeAfterFootnote else { return }
+            placeAfterFootnote = nil
+            openPlace(place)
+        }) { footnote in
             BookFootnoteSheet(
                 footnote: footnote,
                 number: footnoteNumbers[footnote.id],
-                styler: BookTextStyler(footnoteNumbers: footnoteNumbers, fontSize: style.fontSize),
+                styler: BookTextStyler(footnoteNumbers: footnoteNumbers, fontSize: style.fontSize, moduleID: moduleId),
                 style: style,
-                translationID: translationID
-            ) { verseID in
-                selectedFootnote = nil
-                openReader(at: verseID)
-            }
+                translationID: translationID,
+                openReader: { verseID in
+                    selectedFootnote = nil
+                    openReader(at: verseID)
+                },
+                openPlace: { place in
+                    placeAfterFootnote = place
+                    selectedFootnote = nil
+                }
+            )
+        }
+        // As the library opens a book, so closing it comes back here.
+        .fullScreenCover(item: $linkedBook) { linked in
+            BookModuleView(moduleId: linked.moduleID, initialPlace: linked.place)
+        }
+        .alert("Book Not Installed", isPresented: $showingMissingBook) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("The book this link goes to isn't in your library.")
         }
         .sheet(item: $preview) { _ in
             PreviewSheet(
@@ -928,6 +957,7 @@ struct BookModuleView: View {
 
     private func select(sectionID: String, block: Int = -1) {
         resumedPosition = nil
+        pendingBlock = nil
         if sectionID == selectedSectionId {
             requestScroll(to: block)
         } else {
@@ -972,6 +1002,10 @@ struct BookModuleView: View {
             selectedFootnote = footnote
             return .handled
         }
+        if let place = BookPlaceLink(url: url) {
+            openPlace(place)
+            return .handled
+        }
         guard let parsed = LampbibleURL.parse(url) else { return .systemAction }
         switch parsed {
         case .verse(let reference, let endReference, let translationID):
@@ -988,6 +1022,39 @@ struct BookModuleView: View {
             return .systemAction
         }
         return .handled
+    }
+
+    /// Opens a place a link names: a section of this book, at a block if it
+    /// names one (at the section's top if the block isn't there), or another
+    /// book, over this one.
+    private func openPlace(_ place: BookPlaceLink) {
+        if let other = place.moduleID, other != moduleId {
+            Task {
+                let installed = await Task.detached(priority: .userInitiated) {
+                    Self.holdsBook(moduleId: other)
+                }.value
+                if installed {
+                    linkedBook = BookLinkedBook(moduleID: other, place: place)
+                } else {
+                    showingMissingBook = true
+                }
+            }
+            return
+        }
+        guard let sectionID = place.sectionID,
+              let rowID = BookPlaces.sectionRowID(forSectionID: sectionID, in: sections)
+        else { return }
+        if let document, document.sectionID == rowID {
+            select(sectionID: rowID, block: place.blockID.flatMap { document.blockIndexByID[$0] } ?? -1)
+        } else {
+            select(sectionID: rowID)
+            pendingBlock = place.blockID.map { BookPendingBlock(sectionID: rowID, blockID: $0) }
+        }
+    }
+
+    private nonisolated static func holdsBook(moduleId: String) -> Bool {
+        (try? ModuleDatabase.shared.getBookModule(id: moduleId)) != nil
+            || (try? BundledModuleDatabase.shared.getBookModule(id: moduleId)) != nil
     }
 
     /// Opens a cited passage in the verse preview, stepping from it through
@@ -1084,7 +1151,13 @@ struct BookModuleView: View {
                 id.map { id in loadedSections.contains { $0.id == id } } ?? false
             }
             resumedPosition = nil
-            if exists(initialSectionId) {
+            pendingBlock = nil
+            if let place = initialPlace, let sectionID = place.sectionID,
+               let rowID = BookPlaces.sectionRowID(forSectionID: sectionID, in: loadedSections) {
+                selectedSectionId = rowID
+                landingBlock = -1
+                pendingBlock = place.blockID.map { BookPendingBlock(sectionID: rowID, blockID: $0) }
+            } else if exists(initialSectionId) {
                 selectedSectionId = initialSectionId
                 landingBlock = -1
             } else if let saved, exists(saved.sectionID) {
@@ -1110,13 +1183,15 @@ struct BookModuleView: View {
         let contentJSON = section.contentJson
         let keyScriptures = section.keyScriptures
         let numbers = footnoteNumbers
+        let moduleID = moduleId
         let prepared = await Task.detached(priority: .userInitiated) {
             BookSectionDocument(
                 sectionID: sectionID,
                 contentJSON: contentJSON,
                 keyScriptures: keyScriptures,
                 footnoteNumbers: numbers,
-                fontSize: fontSize
+                fontSize: fontSize,
+                moduleID: moduleID
             )
         }.value
         guard !Task.isCancelled, selectedSectionId == sectionID else { return }
@@ -1125,7 +1200,15 @@ struct BookModuleView: View {
             topBlock = landingBlock
             resumedPosition = nil
         }
+        var landsOnLinkedBlock = false
+        if !keepsPlace, let pending = pendingBlock, pending.sectionID == sectionID {
+            landingBlock = prepared.blockIndexByID[pending.blockID] ?? -1
+            topBlock = landingBlock
+            pendingBlock = nil
+            landsOnLinkedBlock = true
+        }
         document = prepared
+        if landsOnLinkedBlock { savePosition() }
         requestScroll(to: keepsPlace ? topBlock : landingBlock)
     }
 }
@@ -1133,6 +1216,19 @@ struct BookModuleView: View {
 private struct BookScriptureDestination: Hashable {
     let reference: Int
     let translationID: String?
+}
+
+/// A block a link opened a section at, before the section is decoded.
+private struct BookPendingBlock: Equatable {
+    /// The section's row ID.
+    let sectionID: String
+    let blockID: String
+}
+
+private struct BookLinkedBook: Identifiable {
+    let moduleID: String
+    let place: BookPlaceLink
+    var id: String { moduleID }
 }
 
 private struct BookStrongsDestination: Identifiable {
@@ -1171,6 +1267,8 @@ final class BookSectionDocument: Sendable {
     let references: [PreviewItem]
     /// The footnotes it cites, in the order first cited.
     let footnoteIDs: [String]
+    /// Each block id a link can open the section at, by its block's index.
+    let blockIndexByID: [String: Int]
     let styler: BookTextStyler
     private let texts: [BookAnnotatedText: AttributedString]
 
@@ -1179,14 +1277,16 @@ final class BookSectionDocument: Sendable {
         contentJSON: String,
         keyScriptures: [BookScriptureRange],
         footnoteNumbers: [String: Int],
-        fontSize: Double
+        fontSize: Double,
+        moduleID: String
     ) {
         self.sectionID = sectionID
         self.fontSize = fontSize
-        let styler = BookTextStyler(footnoteNumbers: footnoteNumbers, fontSize: fontSize)
+        let styler = BookTextStyler(footnoteNumbers: footnoteNumbers, fontSize: fontSize, moduleID: moduleID)
         self.styler = styler
         let blocks = LampPortableBookJSON.decodeArray(contentJSON, as: BookContentBlock.self).items
         self.blocks = blocks
+        blockIndexByID = BookPlaces.blockIndexByID(blocks)
 
         let index = LampBookSectionIndex(blocks: blocks)
         headings = index.headings.filter { $0.level <= 3 }
@@ -2170,6 +2270,9 @@ private struct BookFootnoteSheet: View {
     let style: BookTextStyle
     let translationID: String
     let openReader: (Int) -> Void
+    /// Hands a place a link in the footnote names to the reader, which
+    /// closes the sheet to open it.
+    let openPlace: (BookPlaceLink) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var preview: PreviewSheetState?
@@ -2195,6 +2298,10 @@ private struct BookFootnoteSheet: View {
             }
         }
         .environment(\.openURL, OpenURLAction { url in
+            if let place = BookPlaceLink(url: url) {
+                openPlace(place)
+                return .handled
+            }
             switch LampbibleURL.parse(url) {
             case .verse(let reference, let endReference, let translationID)?:
                 showPassage(reference, through: endReference, translationID: translationID)

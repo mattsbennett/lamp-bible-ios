@@ -296,7 +296,7 @@ final class BookFigurePartsTests: XCTestCase {
     private func document() -> BookSectionDocument {
         BookSectionDocument(
             sectionID: "s1", contentJSON: Self.sectionJSON, keyScriptures: [],
-            footnoteNumbers: [:], fontSize: 18
+            footnoteNumbers: [:], fontSize: 18, moduleID: "book"
         )
     }
 
