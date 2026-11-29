@@ -134,10 +134,66 @@ class DeepLinkManager: ObservableObject {
     }
 }
 
-/// Opens the library before constructing the content views: the bundled
-/// modules unpacked (off the main thread, as it takes tens of seconds after
-/// an update and would otherwise freeze the launch screen), then the
-/// one-time data migration. The lamplight splash is shown meanwhile.
+/// This device's databases opening at launch (the bundled one may still be
+/// unpacking). What the app does on coming to the foreground or going to
+/// the background waits for them, and so do notifications: run before,
+/// they would open the databases on the main thread, under the launch
+/// screen, before the splash is drawn.
+@MainActor
+enum LibraryOpening {
+    private(set) static var isOpen = false
+    /// The latest change of scene's work, held while the library opens:
+    /// coming back to the foreground replaces going to the background's,
+    /// and the other way round.
+    private static var held: (() -> Void)?
+    /// Kept while background work is held, so the library finishes opening
+    /// and the work runs before the app is suspended.
+    private static var keepingAlive: UIBackgroundTaskIdentifier = .invalid
+    /// Routes asked for meanwhile, in order.
+    private static var routes: [() -> Void] = []
+
+    /// `work` now, or once the library is open, in place of any held
+    /// before. `inBackground` keeps the app running until then.
+    static func whenOpen(_ work: @escaping () -> Void, inBackground: Bool = false) {
+        guard !isOpen else { return work() }
+        held = work
+        stopKeepingAlive()
+        if inBackground {
+            keepingAlive = UIApplication.shared.beginBackgroundTask { stopKeepingAlive() }
+        }
+    }
+
+    /// `route` now, or once the library is open, after any asked for before.
+    static func route(_ route: @escaping () -> Void) {
+        guard !isOpen else { return route() }
+        routes.append(route)
+    }
+
+    static func open() {
+        isOpen = true
+        let (work, waiting) = (held, routes)
+        held = nil
+        routes = []
+        work?()
+        waiting.forEach { $0() }
+        // After the work, which takes its own time to finish if it needs it.
+        stopKeepingAlive()
+    }
+
+    private static func stopKeepingAlive() {
+        guard keepingAlive != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(keepingAlive)
+        keepingAlive = .invalid
+    }
+}
+
+/// Opens the library before constructing the content views, with the
+/// lamplight splash shown meanwhile, and nothing before it: the splash is
+/// the first frame, so the launch screen's plain background gives way to it
+/// at once. Off the main thread, the databases opened, with any migration
+/// an update brings, and the bundled modules unpacked, which takes tens of
+/// seconds after an update; the sync once this device's own are open; and
+/// the one-time data migration.
 private struct ContentBootstrapView: View {
     @State private var isReady = false
     @State private var didBootstrap = false
@@ -147,12 +203,16 @@ private struct ContentBootstrapView: View {
     /// act on them only hear of a change, so set before those screens exist
     /// they would be lost. Handed on once the content has appeared.
     @State private var heldURLs: [URL] = []
-    @ObservedObject private var sync = SyncCoordinator.shared
 
     var body: some View {
         ZStack {
             if isReady {
                 ContentView()
+                    // Apple's Writing Tools in the app's SwiftUI text, sheets
+                    // included, only with the AI features on: read from the
+                    // settings, so once they're open.
+                    .writingToolsFollowAIFeatures()
+                    .offeringLibraryMove()
                     .onAppear {
                         let urls = heldURLs
                         heldURLs = []
@@ -181,24 +241,32 @@ private struct ContentBootstrapView: View {
                 heldURLs.append(url)
             }
         }
-        .alert("Move to the new sync?", isPresented: $sync.libraryMoveOffered) {
-            Button("Move") {
-                Task { try? await SyncCoordinator.shared.movePhoneLibraryToNewSync() }
-            }
-            Button("Not Now", role: .cancel) {}
-        } message: {
-            Text("Only this device has kept this library. The new sync keeps each module as its own file, so a change no longer uploads the whole library.\n\nUpdate Lamp Bible to 1.2.0 or later on your other devices first: older versions won't see changes made after the move.")
-        }
         .task {
             guard !didBootstrap else { return }
             didBootstrap = true
 
-            // First touch of the bundled database unpacks it when the bundle
-            // has changed. Here, off the main thread, while the splash
-            // animates; the steps below read it, and on the main thread they
-            // would have done the unpacking with the screen frozen.
-            await Task.detached(priority: .userInitiated) { _ = BundledModuleDatabase.shared }.value
+            // First touches, off the main thread while the splash animates,
+            // side by side: the databases this device keeps opened,
+            // migrating after an update; and the bundled one, unpacked when
+            // the bundle has changed. The steps below read them, and on the
+            // main thread they would have done all this with the screen
+            // frozen.
+            let personal = Task.detached(priority: .userInitiated) {
+                _ = UserDatabase.shared
+                _ = ModuleDatabase.shared
+            }
+            let bundled = Task.detached(priority: .userInitiated) {
+                _ = BundledModuleDatabase.shared
+            }
+            await personal.value
+            // Sync needs only this device's own: it, and the foreground's or
+            // background's work held meanwhile, needn't wait on the bundle.
+            _ = SyncCoordinator.shared
+            LibraryOpening.open()
 
+            await bundled.value
+            // Indexed once and kept, so a Strong's search is a lookup.
+            StrongsIndex.shared.prepare(readerTranslationId: UserDatabase.shared.getSettings().readerTranslationId)
             RealmMigrator.migrateIfNeeded()
             WidgetDataService.shared.writeAll()
             withAnimation { isReady = true }
@@ -209,6 +277,27 @@ private struct ContentBootstrapView: View {
             TipTapPagePool.shared.warmUp(.note)
         }
     }
+}
+
+/// The offer to move a library only this device has kept to the new sync,
+/// once a sync has found one.
+private struct LibraryMoveOffer: ViewModifier {
+    @ObservedObject private var sync = SyncCoordinator.shared
+
+    func body(content: Content) -> some View {
+        content.alert("Move to the new sync?", isPresented: $sync.libraryMoveOffered) {
+            Button("Move") {
+                Task { try? await SyncCoordinator.shared.movePhoneLibraryToNewSync() }
+            }
+            Button("Not Now", role: .cancel) {}
+        } message: {
+            Text("Only this device has kept this library. The new sync keeps each module as its own file, so a change no longer uploads the whole library.\n\nUpdate Lamp Bible to 1.2.0 or later on your other devices first: older versions won't see changes made after the move.")
+        }
+    }
+}
+
+private extension View {
+    func offeringLibraryMove() -> some View { modifier(LibraryMoveOffer()) }
 }
 
 /// Shown while the library opens, as the Mac's is: the app's icon, small, with
@@ -454,10 +543,9 @@ struct LampBibleApp: App {
     @UIApplicationDelegateAdaptor(LampBibleAppDelegate.self) private var appDelegate
     @Environment(\.scenePhase) private var scenePhase
 
+    /// Nothing here opens a database on the main thread: until the first
+    /// frame is drawn, the launch screen shows (`ContentBootstrapView`).
     init() {
-        // Initialize UserDatabase first (creates schema if needed)
-        _ = UserDatabase.shared
-
         // Off the main thread, and only what predates this launch, so the
         // first sync can start making its own files while this runs.
         let launch = Date()
@@ -471,11 +559,6 @@ struct LampBibleApp: App {
         // speech service for them is slow, and the speaker button needs them.
         DispatchQueue.global(qos: .utility).async { _ = SpeechVoiceCatalog.installedVoices }
         SearchIndexMaintenance.start()
-        // Indexed once and kept, so a Strong's search is a lookup.
-        // The setting as stored: the index resolves it on its own queue, as
-        // reading the installed translations opens the bundle, which mustn't
-        // happen here on the main thread.
-        StrongsIndex.shared.prepare(readerTranslationId: UserDatabase.shared.getSettings().readerTranslationId)
     }
 
     var body: some Scene {
@@ -483,49 +566,54 @@ struct LampBibleApp: App {
             // Opened links are handled by the bootstrap, which holds them
             // until the library is open.
             ContentBootstrapView()
-                // Apple's Writing Tools in the app's SwiftUI text, sheets
-                // included, only with the AI features on.
-                .writingToolsFollowAIFeatures()
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .active {
-                WidgetDataService.shared.refreshWidget()
-                // The subscription that tells of a finished turn by iCloud.
-                AgentTurnPush.refresh()
-                // And alerts of requests answered since, on the Mac.
-                AgentTurnPush.sweepWaitsSoon()
-                // Start debounce + polling for user settings
-                UserSettingsSyncManager.shared.startSync()
-                // Full sync from remote on foreground
-                Task {
-                    try? await SyncCoordinator.shared.syncAll()
-                }
+                LibraryOpening.whenOpen(Self.cameToForeground)
             } else if newPhase == .background {
-                // Refresh widget so any throttled reloads are picked up. Skips
-                // the debounce and holds a background assertion so the write
-                // survives suspension.
-                WidgetDataService.shared.refreshWidgetImmediately()
-                // Stop debounce + polling
-                UserSettingsSyncManager.shared.stopSync()
-                // Send what this device still has to send before suspension.
-                guard let endpoint = libraryEndpoint(for: SyncCoordinator.shared.activeStorage),
-                      LibrarySyncPass.isInUse(at: endpoint),
-                      LibrarySyncPass.hasLocalWork(at: endpoint) else { return }
-                let app = UIApplication.shared
-                var bgTaskId: UIBackgroundTaskIdentifier = .invalid
-                bgTaskId = app.beginBackgroundTask {
+                LibraryOpening.whenOpen(Self.wentToBackground, inBackground: true)
+            }
+        }
+    }
+
+    private static func cameToForeground() {
+        WidgetDataService.shared.refreshWidget()
+        // The subscription that tells of a finished turn by iCloud.
+        AgentTurnPush.refresh()
+        // And alerts of requests answered since, on the Mac.
+        AgentTurnPush.sweepWaitsSoon()
+        // Start debounce + polling for user settings
+        UserSettingsSyncManager.shared.startSync()
+        // Full sync from remote on foreground
+        Task {
+            try? await SyncCoordinator.shared.syncAll()
+        }
+    }
+
+    private static func wentToBackground() {
+        // Refresh widget so any throttled reloads are picked up. Skips
+        // the debounce and holds a background assertion so the write
+        // survives suspension.
+        WidgetDataService.shared.refreshWidgetImmediately()
+        // Stop debounce + polling
+        UserSettingsSyncManager.shared.stopSync()
+        // Send what this device still has to send before suspension.
+        guard let endpoint = libraryEndpoint(for: SyncCoordinator.shared.activeStorage),
+              LibrarySyncPass.isInUse(at: endpoint),
+              LibrarySyncPass.hasLocalWork(at: endpoint) else { return }
+        let app = UIApplication.shared
+        var bgTaskId: UIBackgroundTaskIdentifier = .invalid
+        bgTaskId = app.beginBackgroundTask {
+            app.endBackgroundTask(bgTaskId)
+            bgTaskId = .invalid
+        }
+        Task {
+            defer {
+                if bgTaskId != .invalid {
                     app.endBackgroundTask(bgTaskId)
-                    bgTaskId = .invalid
-                }
-                Task {
-                    defer {
-                        if bgTaskId != .invalid {
-                            app.endBackgroundTask(bgTaskId)
-                        }
-                    }
-                    _ = try? await LibrarySyncPass.runIfMigrated(storage: endpoint)
                 }
             }
+            _ = try? await LibrarySyncPass.runIfMigrated(storage: endpoint)
         }
     }
 }
