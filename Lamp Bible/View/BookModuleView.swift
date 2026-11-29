@@ -1213,69 +1213,6 @@ private final class BookSectionDocument: Sendable {
     }
 }
 
-// MARK: - Text
-
-/// Sets a book's text as the phone shows it, from what core says each stretch
-/// is (`LampBookTextResolver`): links in the forms this reader opens, footnote
-/// markers small and raised, page markers small and grey, original-language
-/// words in their colour.
-private struct BookTextStyler: Sendable {
-    let footnoteNumbers: [String: Int]
-    let fontSize: Double
-
-    static func footnoteURL(_ id: String) -> URL? {
-        id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)
-            .flatMap { URL(string: "lampbible://book-footnote/\($0)") }
-    }
-
-    func text(_ content: BookAnnotatedText) -> AttributedString {
-        var value = LampBookTextResolver.resolve(content, footnoteNumbers: footnoteNumbers)
-
-        // Before the book's own links are added: only a link to the web
-        // leaves the app, so only it is underlined.
-        let webLinks = value.runs[AttributeScopes.FoundationAttributes.LinkAttribute.self]
-            .compactMap { run in run.0 == nil ? nil : run.1 }
-        for range in webLinks { value[range].underlineStyle = .single }
-
-        let passages = value.runs[LampBookTextAttributes.Scripture.self]
-            .compactMap { run in run.0.map { ($0, run.1) } }
-        for (passage, range) in passages { value[range].link = passage.verseURL }
-
-        let marks = value.runs[LampBookTextAttributes.Footnote.self]
-            .compactMap { run in run.0.map { ($0, run.1) } }
-        for (mark, range) in marks {
-            value[range].link = Self.footnoteURL(mark.id)
-            if mark.isMarker {
-                value[range].font = Font.system(size: fontSize * 0.68, weight: .medium)
-                value[range].baselineOffset = fontSize * 0.3
-            }
-        }
-
-        let words = value.runs[LampBookTextAttributes.OriginalLanguage.self]
-            .compactMap { run in run.0.map { ($0, run.1) } }
-        for (word, range) in words {
-            value[range].foregroundColor = Color.lampOriginalLanguage
-            value[range].underlineStyle = .single
-            if let key = word.strongs,
-               let encodedKey = key.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) {
-                value[range].link = URL(string: "lampbible://strongs/\(encodedKey)")
-            }
-        }
-
-        let underlined = value.runs[LampBookTextAttributes.Underline.self]
-            .compactMap { run in run.0 == true ? run.1 : nil }
-        for range in underlined { value[range].underlineStyle = .single }
-
-        let pages = value.runs[LampBookTextAttributes.Page.self]
-            .compactMap { run in run.0 == nil ? nil : run.1 }
-        for range in pages {
-            value[range].font = Font.system(size: fontSize * 0.7)
-            value[range].foregroundColor = Color.secondary
-        }
-        return value
-    }
-}
-
 // MARK: - Section Views
 
 private struct BookSectionHeader: View {
@@ -1477,8 +1414,7 @@ private struct BookContentBlockView: View, Equatable {
         // Each link run that names its own colour keeps it; the tint covers
         // any that doesn't, which would otherwise take the accent.
         let text = document.text(for: content)
-        return Text(leadIn ? withSmallCapLeadIn(text) : text)
-            .font(style.font(scale, weight: weight))
+        return BookInlineText(text: leadIn ? withSmallCapLeadIn(text) : text, font: style.font(scale, weight: weight))
             .lineSpacing(style.lineSpacing * (scale > 1 ? 0.5 : 1))
             .tint(.lampLink)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1508,8 +1444,7 @@ private struct BookListItemView: View {
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
                     .frame(minWidth: style.fontSize * 1.2, alignment: .trailing)
-                Text(document.text(for: item.content))
-                    .font(style.font())
+                BookInlineText(text: document.text(for: item.content), font: style.font())
                     .lineSpacing(style.lineSpacing)
                     .tint(.lampLink)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1587,8 +1522,10 @@ private struct BookTableView: View {
 
     private func cellView(_ cell: LampBookTableCell?) -> some View {
         let isHeader = cell?.isHeader == true
-        return Text(cell.map { document.text(for: $0.content) } ?? AttributedString())
-            .font(style.font(0.88, weight: isHeader ? .semibold : .regular))
+        return BookInlineText(
+            text: cell.map { document.text(for: $0.content) } ?? AttributedString(),
+            font: style.font(0.88, weight: isHeader ? .semibold : .regular)
+        )
             .lineSpacing(style.lineSpacing * 0.6)
             .tint(.lampLink)
             .padding(.horizontal, 10)
@@ -1710,7 +1647,7 @@ private struct BookSectionFootnotesView: View {
                                 .monospacedDigit()
                                 .foregroundStyle(.secondary)
                                 .frame(minWidth: style.fontSize * 1.6, alignment: .trailing)
-                            Text(document.styler.text(footnote.content.annotatedText))
+                            BookInlineText(text: document.styler.text(footnote.content.annotatedText), font: style.font(0.85))
                                 .lineSpacing(style.lineSpacing * 0.8)
                                 .tint(.lampLink)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -2144,8 +2081,7 @@ private struct BookFootnoteSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                Text(styler.text(footnote.content.annotatedText))
-                    .font(style.font(0.94))
+                BookInlineText(text: styler.text(footnote.content.annotatedText), font: style.font(0.94))
                     .lineSpacing(style.lineSpacing)
                     .tint(.lampLink)
                     .textSelection(.enabled)

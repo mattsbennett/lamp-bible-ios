@@ -21,6 +21,8 @@
 		B0B000022FE0000000000001 /* BookModuleView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0B000012FE0000000000001 /* BookModuleView.swift */; };
 		B0B067A22FE0000000000001 /* BookTableFrames.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0B067A12FE0000000000001 /* BookTableFrames.swift */; };
 		B0B067A42FE0000000000001 /* BookTableFramesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0B067A32FE0000000000001 /* BookTableFramesTests.swift */; };
+		5B7E00022FE5000000000001 /* BookTextStyler.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B7E00012FE5000000000001 /* BookTextStyler.swift */; };
+		5B7E00042FE5000000000001 /* BookTextStylerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B7E00032FE5000000000001 /* BookTextStylerTests.swift */; };
 		B8210A972B549ADD008341F0 /* ViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8210A962B549ADD008341F0 /* ViewModel.swift */; };
 		B8210A9B2B549ED7008341F0 /* ChapterListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8210A9A2B549ED7008341F0 /* ChapterListView.swift */; };
 		B8210AA02B54A6CE008341F0 /* Utilities.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8210A9F2B54A6CE008341F0 /* Utilities.swift */; };
@@ -218,6 +220,8 @@
 		B0B000012FE0000000000001 /* BookModuleView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookModuleView.swift; sourceTree = "<group>"; };
 		B0B067A12FE0000000000001 /* BookTableFrames.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookTableFrames.swift; sourceTree = "<group>"; };
 		B0B067A32FE0000000000001 /* BookTableFramesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookTableFramesTests.swift; sourceTree = "<group>"; };
+		5B7E00012FE5000000000001 /* BookTextStyler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookTextStyler.swift; sourceTree = "<group>"; };
+		5B7E00032FE5000000000001 /* BookTextStylerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookTextStylerTests.swift; sourceTree = "<group>"; };
 		B8210A962B549ADD008341F0 /* ViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ViewModel.swift; sourceTree = "<group>"; };
 		B8210A9A2B549ED7008341F0 /* ChapterListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChapterListView.swift; sourceTree = "<group>"; };
 		B8210A9F2B54A6CE008341F0 /* Utilities.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Utilities.swift; sourceTree = "<group>"; };
@@ -504,6 +508,7 @@
 				C1A100172FE1000000000001 /* DeckViewerView.swift */,
 				B0B000012FE0000000000001 /* BookModuleView.swift */,
 				B0B067A12FE0000000000001 /* BookTableFrames.swift */,
+				5B7E00012FE5000000000001 /* BookTextStyler.swift */,
 				B85B89B42F1F2A20004B4F61 /* AudioBlockView.swift */,
 				B85B89B52F1F2A20004B4F61 /* AudioRecorderSheet.swift */,
 				B85B89A02F1F11CC004B4F61 /* ImageBlockView.swift */,
@@ -647,6 +652,7 @@
 				C1A100192FE1000000000002 /* SearchQueryGrammarTests.swift */,
 				B0B067A32FE0000000000001 /* BookTableFramesTests.swift */,
 				C1A1001A2FE1000000000003 /* XcodeProjectSourcesTests.swift */,
+				5B7E00032FE5000000000001 /* BookTextStylerTests.swift */,
 				C1A1001B2FE1000000000003 /* DevotionalAuthoredMarkdownTests.swift */,
 				C1A1001C2FE1000000000004 /* DevotionalModuleRoundTripTests.swift */,
 				C1A1001F2FE1000000000007 /* DevotionalFolderTransferTests.swift */,
@@ -872,6 +878,7 @@
 				C1A1000A2FE1000000000001 /* DeckViewerView.swift in Sources */,
 				B0B000022FE0000000000001 /* BookModuleView.swift in Sources */,
 				B0B067A22FE0000000000001 /* BookTableFrames.swift in Sources */,
+				5B7E00022FE5000000000001 /* BookTextStyler.swift in Sources */,
 				B851FFD12B79D1AA00C74C1D /* ConditionalStack.swift in Sources */,
 				B82BBB842B4CCEC5002248CC /* ReaderNavigationToolbarView.swift in Sources */,
 				B87B2ADB2F022F00006DC53D /* SearchResult.swift in Sources */,
@@ -986,6 +993,7 @@
 				C1A1000C2FE1000000000002 /* SearchQueryGrammarTests.swift in Sources */,
 				B0B067A42FE0000000000001 /* BookTableFramesTests.swift in Sources */,
 				C1A1000D2FE1000000000003 /* XcodeProjectSourcesTests.swift in Sources */,
+				5B7E00042FE5000000000001 /* BookTextStylerTests.swift in Sources */,
 				C1A1000E2FE1000000000003 /* DevotionalAuthoredMarkdownTests.swift in Sources */,
 				C1A1000F2FE1000000000004 /* DevotionalModuleRoundTripTests.swift in Sources */,
 				C1A100122FE1000000000007 /* DevotionalFolderTransferTests.swift in Sources */,
