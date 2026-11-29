@@ -63,6 +63,11 @@ enum LibrarySyncError: LocalizedError, Equatable {
     /// A picture that arrived with nowhere here core lets it be kept, such
     /// as through a link: never recorded as taken, so it is tried again.
     case mediaNotKept(String)
+    /// A commentary's picture whose name differs only in case from one
+    /// already kept here, which the phone's volume takes for the same file:
+    /// taken, it would replace the other, and the next pass would take that
+    /// one back over it. Neither is replaced; both stay on the server.
+    case mediaNameTaken(String, by: String)
     /// Another module here is called `writing`, the writing collection's name
     /// on the server since bundle format 4: so the collection cannot take
     /// it, or what arrives as the collection would be taken into that module.
@@ -79,6 +84,8 @@ enum LibrarySyncError: LocalizedError, Equatable {
             return "\(path) holds a whole collection, so it is kept here."
         case .mediaNotKept(let path):
             return "\(path) has nowhere on this device it can be kept."
+        case .mediaNameTaken(let path, let held):
+            return "\(path) differs only in case from \(held), already on this device, so it isn't taken."
         case .writingCollectionNotRenamed:
             return "Your writing couldn’t take its new name, “writing”, because another module on this device already has it. Remove the module called “writing”, then sync. Nothing was changed."
         }
@@ -1132,6 +1139,10 @@ final class PhonePassLibrary: LampSyncPassLibrary {
                 }
                 throw LibrarySyncError.mediaNotKept(path)
             }
+            if LampSyncFolderLayout.kind(of: path) == .commentaryMedia,
+               let held = Self.otherSpelling(of: local) {
+                throw LibrarySyncError.mediaNameTaken(path, by: held)
+            }
             try FileManager.default.createDirectory(
                 at: local.deletingLastPathComponent(), withIntermediateDirectories: true
             )
@@ -1275,7 +1286,8 @@ final class PhonePassLibrary: LampSyncPassLibrary {
         try await modules.importRemoteModuleSnapshot(
             fileInfo: fileInfo, type: type,
             snapshot: LampSyncRemoteFile(data: data, revision: nil), storage: storage,
-            mergingHighlights: merging || editedDuringPass
+            mergingHighlights: merging || editedDuringPass,
+            libraryPaths: manifestPaths
         )
         // A commentary installed now is one the rest of the pass tells
         // others' folders apart from, as the install's own fetch did.
@@ -1481,6 +1493,15 @@ final class PhonePassLibrary: LampSyncPassLibrary {
         return LampSyncFolderLayout.kind(of: path) == .bookMedia
             && LampBookMediaFiles.installURL(forRemotePath: path, folders: folders, otherModules: otherModuleIDs) == nil
             && LampBookMediaFiles.installURL(forRemotePath: path, folders: folders) != nil
+    }
+
+    /// The name in `url`'s folder that the volume takes for `url`'s own but
+    /// that isn't it byte for byte, if one is there. A commentary's names
+    /// are ASCII, so case is the only way two can differ and be one file.
+    private static func otherSpelling(of url: URL) -> String? {
+        let name = url.lastPathComponent
+        let entries = (try? FileManager.default.contentsOfDirectory(atPath: url.deletingLastPathComponent().path)) ?? []
+        return entries.first { $0.lowercased() == name.lowercased() && !$0.utf8.elementsEqual(name.utf8) }
     }
 
     /// A commentary's picture with nowhere here only because core gives its

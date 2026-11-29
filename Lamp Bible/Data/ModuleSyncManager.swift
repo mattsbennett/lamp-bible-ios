@@ -264,7 +264,8 @@ class ModuleSyncManager: ObservableObject {
         type: ModuleType,
         snapshot: LampSyncRemoteFile,
         storage: ModuleStorage,
-        mergingHighlights: Bool = true
+        mergingHighlights: Bool = true,
+        libraryPaths: [String] = []
     ) async throws {
         let pairedInfo = ModuleFileInfo(
             id: fileInfo.id,
@@ -293,7 +294,8 @@ class ModuleSyncManager: ObservableObject {
             compressedData: snapshot.data,
             mediaStorage: storage,
             mergingHighlights: mergingHighlights,
-            forSync: true
+            forSync: true,
+            libraryPaths: libraryPaths
         )
     }
 
@@ -324,14 +326,16 @@ class ModuleSyncManager: ObservableObject {
     /// own (`mergeHighlightSet`), unless `mergingHighlights` is off: a sync
     /// pass turns it off when the set here is as it last agreed, so has no
     /// edits to keep, and is replaced. `forSync` is off for a file taken in
-    /// by hand.
+    /// by hand. `libraryPaths` are the paths the library names, which a
+    /// commentary's pictures are fetched in view of (`downloadCommentaryMedia`).
     private func importModuleFromSQLite(
         fileInfo: ModuleFileInfo,
         type: ModuleType,
         compressedData data: Data,
         mediaStorage: ModuleStorage?,
         mergingHighlights: Bool = true,
-        forSync: Bool = false
+        forSync: Bool = false,
+        libraryPaths: [String] = []
     ) async throws {
         let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".db")
 
@@ -456,7 +460,7 @@ class ModuleSyncManager: ObservableObject {
         } else if type == .book, let mediaStorage {
             try await downloadBookMedia(moduleId: fileInfo.id, from: mediaStorage)
         } else if type == .commentary, let mediaStorage {
-            try await downloadCommentaryMedia(moduleId: fileInfo.id, from: mediaStorage)
+            try await downloadCommentaryMedia(moduleId: fileInfo.id, from: mediaStorage, libraryPaths: libraryPaths)
         }
     }
 
@@ -2133,12 +2137,20 @@ class ModuleSyncManager: ObservableObject {
     /// tried. A commentary whose ID is not one plain name syncs no pictures
     /// (core's `UnsyncedCommentaryID`), so nothing is fetched for it and
     /// its install stands.
-    func downloadCommentaryMedia(moduleId: String, from storage: ModuleStorage) async throws {
+    ///
+    /// `libraryPaths`, the paths the library names, give the commentaries
+    /// whose pictures it holds, which this one's folder is told apart from
+    /// as well as those installed here: a removed `Study`'s pictures, on a
+    /// server that ignores case, would otherwise be fetched as a new
+    /// `study`'s.
+    func downloadCommentaryMedia(
+        moduleId: String, from storage: ModuleStorage, libraryPaths: [String] = []
+    ) async throws {
         guard (try? LampSyncFolderLayout.commentaryMediaPath(moduleID: moduleId, filename: "media")) != nil else {
             print("[ModuleSync] \(moduleId): no pictures fetched. Its ID isn't a plain name of ASCII letters, digits, '.', '_' and '-', so its pictures don't sync.")
             return
         }
-        let pictures = try commentaryMediaItems(moduleId: moduleId)
+        let pictures = try commentaryMediaItems(moduleId: moduleId, libraryPaths: libraryPaths)
         guard !pictures.isEmpty else { return }
         guard await storage.isAvailable() else { throw ModuleStorageError.notAvailable }
         var firstFailure: Error?
@@ -2159,8 +2171,9 @@ class ModuleSyncManager: ObservableObject {
     /// Each picture a commentary's volumes name, by core's rules: its path
     /// on the server and where it is kept here. Read in one read: the media
     /// every volume lists, and the commentaries here, which its folder is
-    /// told apart from. None where core gives it no folder here.
-    func commentaryMediaItems(moduleId: String) throws -> [LampSyncReferencedMedia.Item] {
+    /// told apart from, with those `libraryPaths` name. None where core
+    /// gives it no folder here.
+    func commentaryMediaItems(moduleId: String, libraryPaths: [String] = []) throws -> [LampSyncReferencedMedia.Item] {
         let (media, commentaries) = try database.read { db in
             let commentaries = try String.fetchAll(
                 db, sql: "SELECT id FROM modules WHERE type = ?", arguments: [ModuleType.commentary.rawValue]
@@ -2172,7 +2185,7 @@ class ModuleSyncManager: ObservableObject {
         }
         return LampBookMediaFiles.referencedMedia(
             ofCommentary: moduleId, media: media,
-            ids: LampBookMediaFiles.CommentaryIDs(commentaries: commentaries, remotePaths: [String]()),
+            ids: LampBookMediaFiles.CommentaryIDs(commentaries: commentaries, remotePaths: libraryPaths),
             folders: ModuleMediaStorage.shared.commentaryFolders(for:among:)
         )
     }
