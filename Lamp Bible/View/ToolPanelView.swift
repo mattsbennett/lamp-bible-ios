@@ -974,7 +974,10 @@ struct CommentaryUnitCell: View {
                     .font(.system(size: max(11, text.size - 5), weight: .semibold))
                     .tracking(0.5)
                     .foregroundStyle(LampTheme.caption)
-                    .lineLimit(2)
+                    // Wrapped in full: a chapter's opening line names every
+                    // section it sits in, and cut to two lines it lost the
+                    // nearest one, named nowhere else (found by Codex).
+                    .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityLabel(row.outlineTrail.joined(separator: ", "))
                     .accessibilityAddTraits(.isHeader)
@@ -2512,7 +2515,11 @@ struct ToolPanelView: View {
             ))
         }.value
 
-        guard request == commentaryRequest else { return }
+        // A chapter change cancels this task, but `commentaryRequest` here
+        // still reads the inputs it was started with, so the comparison
+        // alone let a superseded load publish over the new chapter (found
+        // by Codex).
+        guard !Task.isCancelled, request == commentaryRequest else { return }
         commentarySeriesHasCoverage = coverage
         commentaryRows = rows
 

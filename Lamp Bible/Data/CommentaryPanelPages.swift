@@ -119,6 +119,16 @@ extension CommentaryPanelPages {
     /// limit on a statement's arguments.
     static let batch = 500
 
+    /// The stored rows of `count` ids, by the primary key alone. The ids are
+    /// unique in the table and core's page has already scoped them to the
+    /// module; asked by module as well, an unanalyzed database could take
+    /// the module's index and scan the whole series for each batch, 865,000
+    /// instructions for a chapter of NIC against 4,800 (found by Codex).
+    static func bodiesSQL(count: Int) -> String {
+        let marks = Array(repeating: "?", count: max(count, 1)).joined(separator: ", ")
+        return "SELECT * FROM commentary_units WHERE id IN (\(marks))"
+    }
+
     /// The pages of `chapters` in `book`'s module, read in `db` as core reads
     /// them, and the stored row of each of their units.
     ///
@@ -151,10 +161,9 @@ extension CommentaryPanelPages {
         var bodies: [String: CommentaryUnit] = [:]
         for start in stride(from: 0, to: ids.count, by: batch) {
             let chunk = Array(ids[start..<min(start + batch, ids.count)])
-            let stored = try CommentaryUnit
-                .filter(Column("module_id") == book.moduleId)
-                .filter(chunk.contains(Column("id")))
-                .fetchAll(db)
+            let stored = try CommentaryUnit.fetchAll(
+                db, sql: bodiesSQL(count: chunk.count), arguments: StatementArguments(chunk)
+            )
             for unit in stored { bodies[unit.id] = unit }
         }
         return CommentaryPanelContent(book: book, pages: pages, bodies: bodies)
