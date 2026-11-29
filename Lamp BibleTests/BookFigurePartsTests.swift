@@ -151,7 +151,7 @@ final class BookFigurePartsTests: XCTestCase {
     /// it, and styled ahead. A figure with parts never is.
     func testAFigureWithOnlyContentIsDrawnAsItsContent() throws {
         XCTAssertEqual(BookFigureParts.parts(of: contentOnlyFigure), [])
-        XCTAssertTrue(BookFigureParts.drawsContentInstead(contentOnlyFigure))
+        XCTAssertTrue(LampBookDrawnText.drawsContentInstead(contentOnlyFigure))
         XCTAssertEqual(
             BookFigureParts.drawnTexts(of: contentOnlyFigure).map(\.text),
             ["A figure compiled before the projection, with only its own words."]
@@ -162,22 +162,59 @@ final class BookFigurePartsTests: XCTestCase {
     func testAFigureWithPartsOrNothingIsNotDrawnAsContent() {
         // The kings figure holds `content` too, the compiler's projection.
         XCTAssertNotNil(figure.content)
-        XCTAssertFalse(BookFigureParts.drawsContentInstead(figure))
-        XCTAssertFalse(BookFigureParts.drawsContentInstead(BookContentBlock(type: "figure")))
-        XCTAssertFalse(BookFigureParts.drawsContentInstead(
+        XCTAssertFalse(LampBookDrawnText.drawsContentInstead(figure))
+        XCTAssertFalse(LampBookDrawnText.drawsContentInstead(BookContentBlock(type: "figure")))
+        XCTAssertFalse(LampBookDrawnText.drawsContentInstead(
             BookContentBlock(type: "figure", content: BookAnnotatedText(text: ""))
         ))
-        XCTAssertFalse(BookFigureParts.drawsContentInstead(Self.blocks[0]))
+        XCTAssertFalse(LampBookDrawnText.drawsContentInstead(Self.blocks[0]))
         // Content of a marker alone, with no words, still draws the marker.
-        XCTAssertTrue(BookFigureParts.drawsContentInstead(BookContentBlock(
+        XCTAssertTrue(LampBookDrawnText.drawsContentInstead(BookContentBlock(
             type: "figure",
             content: BookAnnotatedText(text: "", footnoteReferences: [LampBookFootnoteReference(id: "n1", offset: 0)])
         )))
         // A picture alone is a part, though it has no words.
-        XCTAssertFalse(BookFigureParts.drawsContentInstead(BookContentBlock(
+        XCTAssertFalse(LampBookDrawnText.drawsContentInstead(BookContentBlock(
             type: "figure", content: BookAnnotatedText(text: "words"),
             children: [BookContentBlock(type: "image", mediaID: "m")]
         )))
+    }
+
+    /// Core's rule (1820e7a): an empty title, or a media annotation naming
+    /// no picture, draws nothing, so a figure whose parts are only those is
+    /// drawn as its content, not blank, as the phone's own rule drew it.
+    func testAFigureWhosePartsDrawNothingIsDrawnAsItsContent() throws {
+        let figures = LampPortableBookJSON.decodeArray(#"""
+        [
+          {"type": "figure", "title": "",
+           "content": {"text": "Words compiled before the projection."}},
+          {"type": "figure",
+           "caption": {"text": "", "annotations": [{"type": "media", "start": 0, "end": 0, "data": {}}]},
+           "content": {"text": "Words compiled before the projection."}}
+        ]
+        """#, as: BookContentBlock.self).items
+        XCTAssertEqual(figures.count, 2)
+        for figure in figures {
+            XCTAssertTrue(LampBookDrawnText.drawsContentInstead(figure))
+            XCTAssertEqual(
+                BookFigureParts.drawnTexts(of: figure).map(\.text), ["Words compiled before the projection."]
+            )
+        }
+    }
+
+    /// A part with nothing in it isn't drawn beside the parts that are: an
+    /// empty title left a blank line above the caption.
+    func testAnEmptyPartIsNotDrawn() throws {
+        let figure = try XCTUnwrap(LampPortableBookJSON.decodeArray(#"""
+        [{"type": "figure", "title": "", "subtitle": "",
+          "caption": {"text": "The caption."},
+          "notes": [{"text": ""}, {"text": "A note."}]}]
+        """#, as: BookContentBlock.self).items.first)
+        XCTAssertFalse(LampBookDrawnText.drawsContentInstead(figure))
+        XCTAssertEqual(
+            BookFigureParts.parts(of: figure),
+            [.caption(BookAnnotatedText(text: "The caption.")), .note(BookAnnotatedText(text: "A note."))]
+        )
     }
 
     // MARK: Captions of pictures
