@@ -151,8 +151,12 @@ extension CommentaryPanelPages {
             name: book.seriesFull ?? series,
             abbreviation: book.seriesAbbrev
         )
+        // Checked between chapters and batches: a load the reader has moved
+        // on from stops holding the database's queue rather than reading the
+        // rest of its range (found by Codex).
         let pages = try chapters.map { chapter in
-            try LampCommentaryReader.page(
+            try Task.checkCancellation()
+            return try LampCommentaryReader.page(
                 in: db, module: module, bookNumber: book.bookNumber, chapterNumber: chapter,
                 reference: nil, includingEarlierPassages: false
             )
@@ -160,6 +164,7 @@ extension CommentaryPanelPages {
         let ids = Array(Set(pages.flatMap { $0.units.map(\.unitID) })).sorted()
         var bodies: [String: CommentaryUnit] = [:]
         for start in stride(from: 0, to: ids.count, by: batch) {
+            try Task.checkCancellation()
             let chunk = Array(ids[start..<min(start + batch, ids.count)])
             let stored = try CommentaryUnit.fetchAll(
                 db, sql: bodiesSQL(count: chunk.count), arguments: StatementArguments(chunk)

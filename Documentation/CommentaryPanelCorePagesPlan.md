@@ -118,3 +118,19 @@ Codex's review of the three items found three things, all fixed:
 
 The last two are view state, with no unit test: the cancellation check is
 one guard, and the line's wrapping was seen rendered.
+
+Codex's second round found one more to fix: a load the reader had moved on
+from still held the database's queue through every chapter of its range,
+its detached worker not cancelled with the view's task. The read is now a
+child of that task (`@concurrent`, so still off the main actor), and stops
+between chapters and batches; a test pins it. Left as they are:
+
+- **Core's page decodes every unit's scripture links,** which the panel
+  doesn't use: about 150 ms for two chapters of NIC against 6–8 ms before,
+  in a debug build. Stays: core 6.2b computes them on access, and the read
+  is off main and cancellable meanwhile.
+- **Test imports could publish.** Trigger: running these tests on a host
+  with a live sync backend. Impact: fixtures left in that library. Stays:
+  the existing test-import pattern; simulators have none.
+- **Unit ids differing only in Unicode normalisation share a body.** The
+  class P1 accepted; core compares unit ids by bytes from 6.7b.
