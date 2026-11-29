@@ -87,6 +87,17 @@ From Codex's review of the place links:
 (Codex's second round on the figures also asked that a label given two titles show both,
 and that a figure holding only a marker still draw it. Both are fixed.)
 
+From core-56's Codex review of the whole of P1, three findings, all fixed:
+a table's columns now keep every minimum before the rest is shared (and
+when the minimums don't fit, each gives up the same part of what it has
+above the narrowest); a link to a figure's child scrolls on to that child,
+the reader's place still kept by the figure; and picking a section from
+Contents or the footer outruns another book's lookup still pending. The
+last has no unit test: it is view state, a counter `select` and
+`openPlace` both advance. Trigger for it to matter: a section picked in
+the moment between tapping a link to another book and that book's
+sections being read, a lookup of a few milliseconds.
+
 ## Known gaps left for later
 
 - Following a link inside a book overwrites the saved reading position, and

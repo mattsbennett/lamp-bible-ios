@@ -131,7 +131,10 @@ final class BookPlaceLinkTests: XCTestCase {
 
     // MARK: Finding the place
 
-    func testABlockIdFindsItsBlockTheFirstOfTwoAndAFiguresChildItsFigure() {
+    /// A figure's child keeps the figure as the reader's place, and names
+    /// itself as where the scroll ends: landing at the figure alone left a
+    /// tall figure's later child off screen (Codex).
+    func testABlockIdFindsItsBlockTheFirstOfTwoAndAFiguresChildItself() {
         let blocks = [
             BookContentBlock(type: "paragraph", id: "intro"),
             BookContentBlock(type: "paragraph"),
@@ -142,13 +145,13 @@ final class BookPlaceLinkTests: XCTestCase {
             BookContentBlock(type: "heading", id: "intro"),
             BookContentBlock(type: "paragraph", id: "end"),
         ]
-        let indexByID = BookPlaces.blockIndexByID(blocks)
-        XCTAssertEqual(indexByID["intro"], 0)
-        XCTAssertEqual(indexByID["fig1"], 2)
-        XCTAssertEqual(indexByID["map1"], 2)
-        XCTAssertEqual(indexByID["key"], 2)
-        XCTAssertEqual(indexByID["end"], 4)
-        XCTAssertNil(indexByID["missing"])
+        let anchorByID = BookPlaces.anchorByID(blocks)
+        XCTAssertEqual(anchorByID["intro"], BookBlockAnchor(block: 0, child: nil))
+        XCTAssertEqual(anchorByID["fig1"], BookBlockAnchor(block: 2, child: nil))
+        XCTAssertEqual(anchorByID["map1"], BookBlockAnchor(block: 2, child: 0))
+        XCTAssertEqual(anchorByID["key"], BookBlockAnchor(block: 2, child: 1))
+        XCTAssertEqual(anchorByID["end"], BookBlockAnchor(block: 4, child: nil))
+        XCTAssertNil(anchorByID["missing"])
     }
 
     private func place(_ sectionID: String?, _ blockID: String? = nil) -> BookPlaceLink {
