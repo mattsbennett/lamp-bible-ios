@@ -29,10 +29,11 @@ extension CommentaryDrawnUnit {
     /// the order a reader draws it (`storedParts`), its blocks where they
     /// draw anything and standing where their copy is stored, and its notes.
     ///
-    /// A unit's blocks are set at `text`'s size, resolved as a commentary's
-    /// (a bare passage is a note, a bare section names nowhere), with their
-    /// markers numbered as core numbers the unit's notes.
-    init(_ unit: LampCommentaryUnit, text: LampToolText) {
+    /// A unit's blocks are set at `fontSize`, resolved as a commentary's (a
+    /// bare passage is a note, a bare section names nowhere), with their
+    /// markers numbered as core numbers the unit's notes, and the passages
+    /// they cite gathered here, off the main thread.
+    init(_ unit: LampCommentaryUnit, fontSize: Double) {
         self.init(
             title: unit.title,
             type: CommentaryUnitType(rawValue: unit.unitType) ?? .verse,
@@ -49,14 +50,15 @@ extension CommentaryDrawnUnit {
                         commentary: column == .commentary ? json : nil
                     ).first
                 case .blocks(let blocks):
-                    return .blocks(BookSectionDocument(
+                    let document = BookSectionDocument(
                         sectionID: unit.unitID,
                         blocks: blocks,
                         footnoteNumbers: unit.footnoteNumbers,
-                        fontSize: Double(text.size),
+                        fontSize: fontSize,
                         moduleID: unit.moduleID,
                         containingKind: "commentary"
-                    ))
+                    )
+                    return .blocks(document, citations: CommentaryBlockCitation.citations(in: document))
                 }
             },
             footnotesJSON: unit.footnotesJSON
@@ -69,7 +71,7 @@ extension CommentaryDrawnUnit {
 /// `LampCommentaryOutline`. The phone only draws them.
 enum CommentaryPanelPages {
     /// The rows of `pages`, a chapter range in order, each with what its cell
-    /// draws, its blocks set at `text`'s size.
+    /// draws, its blocks set at `fontSize`.
     ///
     /// The range is folded at once, so a heading ending one chapter folds into
     /// the next chapter's first row where it is that row's parent. A row's
@@ -83,7 +85,7 @@ enum CommentaryPanelPages {
     static func rows(
         pages: [LampCommentaryPage],
         abbreviations: [CommentaryAbbreviation]?,
-        text: LampToolText
+        fontSize: Double
     ) throws -> [CommentaryPanelRow] {
         var outline = LampCommentaryOutline()
         for page in pages { outline.add(page) }
@@ -92,7 +94,7 @@ enum CommentaryPanelPages {
             return CommentaryPanelRow(
                 index: index,
                 unit: row.unit,
-                drawn: CommentaryDrawnUnit(row.unit, text: text),
+                drawn: CommentaryDrawnUnit(row.unit, fontSize: fontSize),
                 abbreviations: abbreviations,
                 outlineTrail: row.opening + row.titles
             )
