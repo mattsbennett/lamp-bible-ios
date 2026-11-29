@@ -168,6 +168,11 @@ final class BookFigurePartsTests: XCTestCase {
             BookContentBlock(type: "figure", content: BookAnnotatedText(text: ""))
         ))
         XCTAssertFalse(BookFigureParts.drawsContentInstead(Self.blocks[0]))
+        // Content of a marker alone, with no words, still draws the marker.
+        XCTAssertTrue(BookFigureParts.drawsContentInstead(BookContentBlock(
+            type: "figure",
+            content: BookAnnotatedText(text: "", footnoteReferences: [LampBookFootnoteReference(id: "n1", offset: 0)])
+        )))
         // A picture alone is a part, though it has no words.
         XCTAssertFalse(BookFigureParts.drawsContentInstead(BookContentBlock(
             type: "figure", content: BookAnnotatedText(text: "words"),
@@ -274,12 +279,16 @@ final class BookFigurePartsTests: XCTestCase {
         XCTAssertEqual(BookLegend.key(sectionTable.legend).map(\.color), [0])
     }
 
-    func testALabelGivenTwiceKeepsItsFirstEntry() {
+    /// Both titles are drawn, as core projects and searches both; a cell
+    /// of that label takes the first.
+    func testALabelGivenTwiceKeepsBothTitlesAndTintsByTheFirst() {
         let key = BookLegend.key([
             LampBookLegendEntry(label: "a", title: "First"),
             LampBookLegendEntry(label: "a", title: "Second"),
         ])
-        XCTAssertEqual(key.map(\.title), ["First"])
+        XCTAssertEqual(key.map(\.title), ["First", "Second"])
+        let row = LampBookTableRow(cells: [LampBookTableCell(content: BookAnnotatedText(text: "x"), column: 0, label: "a")])
+        XCTAssertEqual(BookLegend.entry(for: row.cells.first, in: row, keys: [key])?.title, "First")
     }
 
     // MARK: Styled ahead
