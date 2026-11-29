@@ -8802,6 +8802,27 @@ extension LibrarySyncPassTests {
         XCTAssertNil(try database.syncFileRecord(source: source, path: path))
     }
 
+    /// A commentary's picture published elsewhere isn't taken yet: until the
+    /// pass installs commentary pictures it has nowhere to put one, and
+    /// planned, it would be recorded taken with nothing written
+    /// (RichModulesPlan 7.3). It stays a member of the library.
+    func testACommentarysPictureIsNotTakenYet() async throws {
+        let study = "\(moduleId!)-study"
+        defer { try? database.deleteModule(id: study) }
+        try database.saveModule(Module(
+            id: study, type: .commentary, name: "A Study", filePath: "\(study).lamp", isEditable: false
+        ))
+        let path = try LampSyncFolderLayout.commentaryMediaPath(moduleID: study, filename: "plate.jpg")
+        try await publishElsewhere(path, Data("the plate".utf8))
+
+        guard case .synced(_, let report) = try await pass().run() else { return XCTFail("the pass syncs") }
+
+        XCTAssertFalse(report.broughtDown.contains(path))
+        XCTAssertNil(try database.syncFileRecord(source: source, path: path))
+        let written = try await bundle()
+        XCTAssertEqual(written.manifest.entry(at: path)?.isMember, true)
+    }
+
     /// One published elsewhere arrives where the book's reader looks.
     func testABooksPictureFromElsewhereArrivesWhereTheReaderLooks() async throws {
         let book = "\(moduleId!)-book"
