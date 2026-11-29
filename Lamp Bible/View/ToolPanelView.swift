@@ -924,8 +924,9 @@ struct CommentaryPanelRequest: Equatable {
     let book: Int
     let firstChapter: Int
     let lastChapter: Int
-    /// The panel's text, which a unit's blocks are set in as they are read.
-    let text: LampToolText
+    /// The panel's text size, which a unit's blocks are set at as they are
+    /// read; its typeface and spacing are the view's, and change no read.
+    let fontSize: Double
 
     var chapters: ClosedRange<Int> { firstChapter...max(firstChapter, lastChapter) }
 }
@@ -955,6 +956,9 @@ struct CommentaryUnitCell: View {
     /// Called instead of `onScriptureTap` when set, with which reference in
     /// which unit was tapped.
     var onScriptureOccurrenceTap: ((Int, Int?, CommentaryItemOccurrence) -> Void)? = nil
+    /// A passage tapped in the unit's blocks, with the translation its link
+    /// names.
+    var onPassageTap: ((Int, Int?, String?) -> Void)? = nil
 
     var body: some View {
         if row.outlineTrail.isEmpty {
@@ -993,7 +997,8 @@ struct CommentaryUnitCell: View {
                 return { sv, ev, occurrence in
                     tap(sv, ev, CommentaryItemOccurrence(unit: unitIndex, occurrence: occurrence))
                 }
-            }
+            },
+            onPassageTap: onPassageTap
         )
     }
 }
@@ -2451,6 +2456,9 @@ struct ToolPanelView: View {
                     },
                     onScriptureOccurrenceTap: { sv, ev, occurrence in
                         openCommentaryReference(sv: sv, ev: ev, at: occurrence)
+                    },
+                    onPassageTap: { sv, ev, translationID in
+                        openCommentaryReference(sv: sv, ev: ev, at: nil, translationID: translationID)
                     }
                 )
                 .padding(.horizontal, 20)
@@ -2480,7 +2488,7 @@ struct ToolPanelView: View {
             book: book,
             firstChapter: startChapter ?? chapter,
             lastChapter: endChapter ?? chapter,
-            text: toolText
+            fontSize: Double(toolFontSize)
         )
     }
 
@@ -2509,7 +2517,7 @@ struct ToolPanelView: View {
         guard let content else { return (false, []) }
         // Throws only when cancelled.
         guard let rows = try? CommentaryPanelPages.rows(
-            pages: content.pages, abbreviations: content.book.abbreviations, text: request.text
+            pages: content.pages, abbreviations: content.book.abbreviations, fontSize: request.fontSize
         ) else {
             return nil
         }
@@ -2552,7 +2560,19 @@ struct ToolPanelView: View {
     /// through the chapter's references from that one. The tap's place
     /// finds it; without one (or if the units changed under it) the first
     /// reference to the same passage stands in.
-    private func openCommentaryReference(sv: Int, ev: Int?, at occurrence: CommentaryItemOccurrence?) {
+    private func openCommentaryReference(
+        sv: Int, ev: Int?, at occurrence: CommentaryItemOccurrence?, translationID: String? = nil
+    ) {
+        // A link naming its translation opens there, on its own, as the book
+        // reader opens one: the chapter's citations are in the reader's.
+        if let translationID {
+            let item = PreviewItem.verse(
+                index: 0, verseId: sv, endVerseId: ev,
+                displayText: formatVerseRangeReference(sv, endVerseId: ev), translationId: translationID
+            )
+            commentaryPreviewState = PreviewSheetState(currentItem: item, allItems: [item])
+            return
+        }
         let tapped = occurrence.flatMap { commentaryItemByOccurrence[$0] }
             .flatMap { item -> PreviewItem? in
                 if case .verse(let itemSv, let itemEv, _, _) = item.type, itemSv == sv, itemEv == ev {
@@ -2590,15 +2610,29 @@ struct ToolPanelView: View {
         var index = 0
 
         for row in rows {
-            for case let .text(field, text) in row.drawn.parts {
-                for (item, start) in parseAnnotatedTextItems(text, startIndex: &index) {
-                    items.append(item)
-                    if case .verse = item.type {
-                        let key = CommentaryItemOccurrence(
-                            unit: row.index,
-                            occurrence: CommentaryScriptureOccurrence(field: field, start: start)
-                        )
-                        byOccurrence[key] = item
+            for part in row.drawn.parts {
+                switch part {
+                case .text(let field, let text):
+                    for (item, start) in parseAnnotatedTextItems(text, startIndex: &index) {
+                        items.append(item)
+                        if case .verse = item.type {
+                            let key = CommentaryItemOccurrence(
+                                unit: row.index,
+                                occurrence: CommentaryScriptureOccurrence(field: field, start: start)
+                            )
+                            byOccurrence[key] = item
+                        }
+                    }
+                case .blocks(_, let citations):
+                    // Gathered in the read. A tap in blocks names no place
+                    // in them, so it opens at the first citation of its
+                    // passage, with the rest still to step through.
+                    for citation in citations {
+                        items.append(.verse(
+                            index: index, verseId: citation.reference, endVerseId: citation.endReference,
+                            displayText: citation.text
+                        ))
+                        index += 1
                     }
                 }
             }

@@ -8,6 +8,7 @@
 import SwiftUI
 import UIKit
 import LampCore
+import LampModuleKit
 
 // MARK: - Custom Tappable Attributes
 
@@ -1287,8 +1288,9 @@ struct CommentaryDrawnUnit {
         /// A text column, as stored.
         case text(CommentaryScriptureOccurrence.Field, AnnotatedText)
         /// Blocks, drawn by the book reader's views, standing where their
-        /// copy for an older reader is stored (`LampCommentaryStoredBody.parts`).
-        case blocks(BookSectionDocument)
+        /// copy for an older reader is stored (`LampCommentaryStoredBody.parts`),
+        /// with the passages they cite in the order drawn.
+        case blocks(BookSectionDocument, citations: [CommentaryBlockCitation])
     }
 
     let title: String?
@@ -1376,9 +1378,33 @@ struct CommentaryDrawnUnit {
 /// a passage its preview, a Strong's number the lexicon. A place in a book
 /// opens nothing from the panel yet (links, core RichModulesPlan 6.7); a web
 /// link goes to the system.
+/// A passage a unit's blocks cite, as drawn: where it points and the words
+/// it is drawn on. What the panel's previews step through.
+struct CommentaryBlockCitation: Equatable {
+    let reference: Int
+    let endReference: Int?
+    let text: String
+
+    /// Every passage `document`'s blocks cite, in the order they draw them,
+    /// each where it is drawn.
+    static func citations(in document: BookSectionDocument) -> [CommentaryBlockCitation] {
+        document.blocks.flatMap(BookFigureParts.drawnTexts(of:)).flatMap { content in
+            let styled = document.text(for: content)
+            return styled.runs[LampBookTextAttributes.Scripture.self].compactMap { passage, range in
+                passage.map {
+                    CommentaryBlockCitation(
+                        reference: $0.start, endReference: $0.end, text: String(styled[range].characters)
+                    )
+                }
+            }
+        }
+    }
+}
+
 enum CommentaryBlockLink: Equatable {
     case footnote(String)
-    case passage(Int, Int?)
+    /// A passage, and the translation its link names, if any.
+    case passage(Int, Int?, String?)
     case strongs(String)
     case ignored
     case system
@@ -1393,8 +1419,10 @@ enum CommentaryBlockLink: Equatable {
             return
         }
         switch LampbibleURL.parse(url) {
-        case .verse(let reference, let endReference, _)?, .reading(let reference, let endReference, _)?:
-            self = .passage(reference, endReference)
+        case .verse(let reference, let endReference, let translationID)?:
+            self = .passage(reference, endReference, translationID)
+        case .reading(let reference, let endReference, _)?:
+            self = .passage(reference, endReference, nil)
         case .strongs(let key)?:
             self = .strongs(key)
         case .writing?:
@@ -1416,6 +1444,10 @@ struct CommentaryUnitView: View {
     /// was tapped as well as where it points.
     var onScriptureOccurrenceTap: ((Int, Int?, CommentaryScriptureOccurrence) -> Void)? = nil
 
+    /// Called for a passage tapped in the unit's blocks, with the
+    /// translation its link names, in place of `onScriptureTap`.
+    var onPassageTap: ((Int, Int?, String?) -> Void)? = nil
+
     // Display options
     var hideVerseReference: Bool = false  // Hide "v. X" when context already shows it
     /// How `.blocks` parts are set: the book reader's style at the panel's
@@ -1435,12 +1467,14 @@ struct CommentaryUnitView: View {
         onStrongsTap: ((String) -> Void)? = nil,
         onFootnoteTap: ((String, CommentaryFootnote) -> Void)? = nil,
         onScriptureOccurrenceTap: ((Int, Int?, CommentaryScriptureOccurrence) -> Void)? = nil,
+        onPassageTap: ((Int, Int?, String?) -> Void)? = nil,
         hideVerseReference: Bool = false,
         shouldReportMatchOffset: Bool = false,
         scrollCoordinateSpace: String = "commentaryScroll"
     ) {
         self.unit = unit
         self.blockStyle = blockStyle
+        self.onPassageTap = onPassageTap
         self.onScriptureOccurrenceTap = onScriptureOccurrenceTap
         self.abbreviations = abbreviations
         self.style = style
@@ -1506,7 +1540,7 @@ struct CommentaryUnitView: View {
                         shouldReportMatchOffset: shouldReportMatchOffset,
                         scrollCoordinateSpace: scrollCoordinateSpace
                     )
-                case .blocks(let document):
+                case .blocks(let document, _):
                     blocksView(document)
                 }
             }
@@ -1536,8 +1570,12 @@ struct CommentaryUnitView: View {
             case .footnote(let id):
                 handleFootnoteTap(id)
                 return .handled
-            case .passage(let sv, let ev):
-                onScriptureTap?(sv, ev)
+            case .passage(let sv, let ev, let translationID):
+                if let onPassageTap {
+                    onPassageTap(sv, ev, translationID)
+                } else {
+                    onScriptureTap?(sv, ev)
+                }
                 return .handled
             case .strongs(let key):
                 onStrongsTap?(key)

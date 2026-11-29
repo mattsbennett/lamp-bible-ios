@@ -200,3 +200,50 @@ fixed:
 
 No second round: the one finding was a P3 with no change to a shared
 shape.
+
+## Core 6.2b on the phone: blocks in the panel (items 3 and 4)
+
+- **Book views in a commentary.** `BookTextStyler` and `BookSectionDocument`
+  take a containing kind (`"commentary"` here), so a bare passage target is
+  a commentary note and a bare section names nowhere. A document can be
+  built from decoded blocks, with the footnote numbers given explicitly: a
+  book section's come from its whole book's notes, so no default could
+  stand in. `BookTextStyle.tool` keeps the panel's sizes down to 12.
+- **What a row draws.** Core's `storedParts`: blocks, where they draw
+  anything, stand where their copy is stored; the other columns draw as
+  stored. The blocks' document is built in the read, at the panel's size
+  (the request carries the size only, so a typeface or spacing change
+  reads nothing again), with markers numbered by core's
+  `LampCommentaryUnit.footnoteNumbers` (5216ea7). Pictures draw as not
+  there until core 7.1's folders land. The phone's text columns keep their
+  `[<id>]` markers.
+- **Labels.** Core's `LampCommentaryUnit.verseLabel` (07a4201, 3711bc7)
+  for the panel and the search sheet: every untitled unit is labelled by
+  its verses, sections and pericopes included, and a range into the next
+  chapter names both chapters. The phone's own two copies are gone.
+- **Links in blocks.** A marker opens its note, a passage its preview (in
+  the translation its link names, if any), a Strong's number the lexicon,
+  a web link the system. The passages the blocks cite are gathered in the
+  read, in drawn order, for the previews' Previous and Next.
+- Seen in the simulator: ESVSB Genesis 1, light and dark, labels, bold
+  lead words, italics and scripture links drawn by the book views.
+
+### Review findings
+
+Codex (gpt-6.2-sol, xhigh, against da55333) over items 1–4:
+
+- **[P2] Block citations missing from the previews' Previous and Next.**
+  Real: every ESVSB note is blocks, so a tapped citation opened a preview
+  of one. Fixed: each block's scripture runs are gathered in the read and
+  appended in order. Left: a tap in blocks names no place in them, so a
+  passage cited twice in a chapter opens at its first citation, with the
+  rest still to step through.
+- **[P2] A block link's translation dropped.** Fixed: the preview opens in
+  the translation the link names, on its own, as the book reader's does.
+- **[P3] A typeface or spacing change reread the chapter.** Fixed: the
+  request carries the font size, the only part a read uses.
+- **[P3] A link with both a web address and a book target does nothing.**
+  Left. Trigger: a commentary block link carrying both. Impact: a link that
+  looks tappable opens nothing; no 2.3 commentary today writes one.
+  Stays because the right fix is the panel opening book places, which
+  comes with links (core 6.7, the phone's P4), not keeping the address.
