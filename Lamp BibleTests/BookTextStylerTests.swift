@@ -147,7 +147,9 @@ final class BookTextStylerTests: XCTestCase {
     /// What a view drawing the text reads back from a marker's link, and
     /// nothing from any other.
     func testAFootnoteURLReadsBackAsItsNote() throws {
-        XCTAssertEqual(BookTextStyler.footnoteID(in: try XCTUnwrap(BookTextStyler.footnoteURL("note 1"))), "note 1")
+        for id in ["note 1", "appendix/7", "note%20a", "née?#&"] {
+            XCTAssertEqual(BookTextStyler.footnoteID(in: try XCTUnwrap(BookTextStyler.footnoteURL(id))), id)
+        }
         XCTAssertNil(BookTextStyler.footnoteID(in: try XCTUnwrap(URL(string: "lampbible://strongs/G3056"))))
         XCTAssertNil(BookTextStyler.footnoteID(in: try XCTUnwrap(URL(string: "lampbible://verse/45005020"))))
     }

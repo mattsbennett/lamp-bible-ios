@@ -29,16 +29,29 @@ struct BookTextStyler: Sendable {
         self.containingKind = containingKind
     }
 
+    /// A marker's link to its note: the id as one path component, with
+    /// every character but letters, digits and `-._~` escaped, so a `/` or a
+    /// `%` in it reads back as itself (`footnoteID(in:)`).
     static func footnoteURL(_ id: String) -> URL? {
-        id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)
+        id.addingPercentEncoding(withAllowedCharacters: footnoteIDAllowed)
             .flatMap { URL(string: "lampbible://book-footnote/\($0)") }
     }
 
-    /// The footnote a marker's link (`footnoteURL(_:)`) names, or nil for
-    /// any other link: what a view drawing the text looks up on a tap.
+    private static let footnoteIDAllowed = CharacterSet(
+        charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~"
+    )
+
+    /// The footnote a marker's link (`footnoteURL(_:)`) names, exactly, or
+    /// nil for any other link: what a view drawing the text looks up on a
+    /// tap. Its path decoded once: `lastPathComponent` cut an id at a `/`
+    /// and, decoded again, read an escape in one as the character. Found by
+    /// Codex.
     static func footnoteID(in url: URL) -> String? {
-        guard url.host == "book-footnote" else { return nil }
-        return url.lastPathComponent.removingPercentEncoding
+        guard url.host == "book-footnote",
+              let path = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath,
+              path.hasPrefix("/"), path.count > 1
+        else { return nil }
+        return String(path.dropFirst()).removingPercentEncoding
     }
 
     func text(_ content: BookAnnotatedText) -> AttributedString {
