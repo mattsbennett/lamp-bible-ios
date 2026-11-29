@@ -57,6 +57,8 @@ struct BookFigureView: View {
         BookInlineText(text: document.text(for: content), font: style.font(scale, weight: weight))
             .lineSpacing(style.lineSpacing * (scale < 1 ? 0.8 : 1))
             .tint(.lampLink)
+            // Wrapped, never cut off to a line, wherever it is laid out.
+            .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

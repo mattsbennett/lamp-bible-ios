@@ -24,7 +24,9 @@ final class BookFigurePartsTests: XCTestCase {
                     "annotations": [{"type": "scripture", "start": 53, "end": 61, "data": {"sv": 11015001}}]},
         "content": {"text": "The stored projection, for readers that know no figures."},
         "children": [
-          {"type": "image", "mediaId": "kings-map", "caption": "The divided kingdom."},
+          {"type": "image", "mediaId": "kings-map",
+           "caption": {"text": "The divided kingdom (1 Kgs 12).",
+                       "annotations": [{"type": "scripture", "start": 21, "end": 29, "data": {"sv": 11012001}}]}},
           {"type": "paragraph", "content": {"text": "Each king's verdict follows the record."}},
           {"type": "list", "listType": "bulleted", "items": [
             {"content": {"text": "Good kings"}, "children": [{"content": {"text": "Asa, Jehoshaphat"}}]},
@@ -64,6 +66,11 @@ final class BookFigurePartsTests: XCTestCase {
         "type": "table",
         "rows": [{"cells": [{"column": 0, "label": "k", "content": {"text": "A section's table"}}]}],
         "legend": [{"label": "k", "title": "A section table's key"}]
+      },
+      {
+        "type": "figure",
+        "content": {"text": "A figure compiled before the projection, with only its own words."},
+        "children": []
       }
     ]
     """#
@@ -73,13 +80,15 @@ final class BookFigurePartsTests: XCTestCase {
     private var figure: BookContentBlock { Self.blocks[1] }
     private var childTable: BookContentBlock { figure.children[4] }
     private var sectionTable: BookContentBlock { Self.blocks[2] }
+    private var contentOnlyFigure: BookContentBlock { Self.blocks[3] }
+    private var imageChild: BookContentBlock { figure.children[0] }
 
     private func texts(_ lines: [[LampBookDrawnText.Field]]) -> [String] {
         lines.flatMap { $0.map(\.text.text) }
     }
 
     func testTheFixtureDecodesAsAFigureWithEveryPart() throws {
-        XCTAssertEqual(Self.blocks.map(\.type), ["paragraph", "figure", "table"])
+        XCTAssertEqual(Self.blocks.map(\.type), ["paragraph", "figure", "table", "figure"])
         XCTAssertEqual(figure.children.map(\.type), ["image", "paragraph", "list", "heading", "table"])
         XCTAssertEqual(childTable.legend.count, 2)
     }
@@ -133,6 +142,68 @@ final class BookFigurePartsTests: XCTestCase {
 
     func testABlockOtherThanAFigureHasNoParts() {
         XCTAssertEqual(BookFigureParts.parts(of: sectionTable), [])
+    }
+
+    // MARK: A figure with only its content
+
+    /// One a book compiled before the projection stores, with authored
+    /// `content` and no parts: drawn as that content, as the old reader drew
+    /// it, and styled ahead. A figure with parts never is.
+    func testAFigureWithOnlyContentIsDrawnAsItsContent() throws {
+        XCTAssertEqual(BookFigureParts.parts(of: contentOnlyFigure), [])
+        XCTAssertTrue(BookFigureParts.drawsContentInstead(contentOnlyFigure))
+        XCTAssertEqual(
+            BookFigureParts.drawnTexts(of: contentOnlyFigure).map(\.text),
+            ["A figure compiled before the projection, with only its own words."]
+        )
+        XCTAssertTrue(document().isStyledAhead(try XCTUnwrap(contentOnlyFigure.content)))
+    }
+
+    func testAFigureWithPartsOrNothingIsNotDrawnAsContent() {
+        // The kings figure holds `content` too, the compiler's projection.
+        XCTAssertNotNil(figure.content)
+        XCTAssertFalse(BookFigureParts.drawsContentInstead(figure))
+        XCTAssertFalse(BookFigureParts.drawsContentInstead(BookContentBlock(type: "figure")))
+        XCTAssertFalse(BookFigureParts.drawsContentInstead(
+            BookContentBlock(type: "figure", content: BookAnnotatedText(text: ""))
+        ))
+        XCTAssertFalse(BookFigureParts.drawsContentInstead(Self.blocks[0]))
+        // A picture alone is a part, though it has no words.
+        XCTAssertFalse(BookFigureParts.drawsContentInstead(BookContentBlock(
+            type: "figure", content: BookAnnotatedText(text: "words"),
+            children: [BookContentBlock(type: "image", mediaID: "m")]
+        )))
+    }
+
+    // MARK: Captions of pictures
+
+    /// A figure's picture's caption is set beneath it by the reader with its
+    /// annotations — here a scripture link — not handed to the media view as
+    /// plain text; the media entry's caption is never used there.
+    func testAFigurePicturesCaptionKeepsItsAnnotations() throws {
+        let caption = BookMediaCaption.of(imageChild, mediaCaption: "The media entry's caption", inFigure: true)
+        guard case .beneath(let text) = caption else { return XCTFail("\(caption)") }
+        let annotated = try XCTUnwrap(text)
+        XCTAssertEqual(annotated, imageChild.caption?.annotatedText)
+        XCTAssertEqual(annotated.annotations.map(\.type), ["scripture"])
+        XCTAssertTrue(document().isStyledAhead(annotated))
+        XCTAssertEqual(
+            BookMediaCaption.of(BookContentBlock(type: "image", mediaID: "m"), mediaCaption: "The media entry's caption", inFigure: true),
+            .beneath(nil)
+        )
+    }
+
+    /// A section's picture keeps the media view's plain line: its own
+    /// caption, else its media entry's.
+    func testASectionPicturesCaptionIsUnchanged() {
+        XCTAssertEqual(
+            BookMediaCaption.of(imageChild, mediaCaption: "The media entry's caption", inFigure: false),
+            .onMedia("The divided kingdom (1 Kgs 12).")
+        )
+        XCTAssertEqual(
+            BookMediaCaption.of(BookContentBlock(type: "image", mediaID: "m"), mediaCaption: "The media entry's caption", inFigure: false),
+            .onMedia("The media entry's caption")
+        )
     }
 
     // MARK: Legends

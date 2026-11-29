@@ -43,6 +43,7 @@ enum BookFigureParts {
     static func drawnTexts(of block: BookContentBlock) -> [BookAnnotatedText] {
         switch block.type {
         case "figure":
+            if drawsContentInstead(block) { return block.content.map { [$0] } ?? [] }
             return parts(of: block).flatMap(texts(of:))
         case "table":
             let columnCount = LampBookTableLayout.resolvedColumnCount(declared: block.columnCount, rows: block.rows)
@@ -57,6 +58,14 @@ enum BookFigureParts {
         default:
             return block.content.map { [$0] } ?? []
         }
+    }
+
+    /// Whether a figure is drawn as its stored `content` after all: one a
+    /// book compiled before the projection holds with only authored
+    /// `content` and no parts, which the old reader drew and its parts
+    /// would draw as nothing.
+    static func drawsContentInstead(_ figure: BookContentBlock) -> Bool {
+        figure.type == "figure" && parts(of: figure).isEmpty && figure.content?.text.isEmpty == false
     }
 
     /// Whether `block` draws a text core's section index doesn't list: a
@@ -128,5 +137,22 @@ enum BookLegend {
             return nil
         }
         return lookUp(cell?.label) ?? lookUp(row.label)
+    }
+}
+
+/// Where a picture's or recording's caption is drawn.
+enum BookMediaCaption: Equatable {
+    /// A section's: the media view's own line, plain, as it always was —
+    /// the block's caption, else its media entry's.
+    case onMedia(String?)
+    /// A figure's: its own caption only (the media entry's would repeat
+    /// the figure's), set beneath by the reader with its links and markers,
+    /// and the media drawn without one.
+    case beneath(BookAnnotatedText?)
+
+    static func of(_ block: BookContentBlock, mediaCaption: String?, inFigure: Bool) -> Self {
+        inFigure
+            ? .beneath(block.caption?.annotatedText)
+            : .onMedia(block.caption?.text ?? mediaCaption)
     }
 }

@@ -1394,7 +1394,13 @@ struct BookBlockView: View {
         case "figure":
             // By its parts, never its `content`: that is the projection a
             // compiler writes for readers that know no figures.
-            BookFigureView(block: block, document: document, moduleId: moduleId, mediaByID: mediaByID, style: style)
+            if BookFigureParts.drawsContentInstead(block) {
+                // A figure stored before the projection, with only its
+                // authored `content`: drawn as the default case draws one.
+                prose(block.content, leadIn: leadIn)
+            } else {
+                BookFigureView(block: block, document: document, moduleId: moduleId, mediaByID: mediaByID, style: style)
+            }
         case "thematic-break":
             Capsule()
                 .fill(.separator)
@@ -1403,20 +1409,22 @@ struct BookBlockView: View {
                 .padding(.vertical, style.fontSize * 0.6)
                 .accessibilityHidden(true)
         case "image", "audio":
-            if let mediaId = block.mediaID, let mediaRef = mediaByID[mediaId] {
-                ModuleMediaView(
-                    mediaRef: mediaRef,
-                    moduleId: moduleId,
-                    // A figure's picture its own caption only: the media
-                    // entry's would repeat the figure's.
-                    caption: figureScope == nil ? block.caption?.text ?? mediaRef.caption : block.caption?.text,
-                    alignment: block.alignment.flatMap(MediaAlignment.init(rawValue:)) ?? .center
-                )
-            } else {
-                MissingBookMediaView(
-                    icon: block.type == "image" ? "photo" : "waveform",
-                    label: block.caption?.text ?? (block.type == "image" ? "Image unavailable" : "Audio unavailable")
-                )
+            let mediaRef = block.mediaID.flatMap { mediaByID[$0] }
+            switch BookMediaCaption.of(block, mediaCaption: mediaRef?.caption, inFigure: figureScope != nil) {
+            case .onMedia(let caption):
+                media(mediaRef, caption: caption)
+            case .beneath(let caption):
+                VStack(alignment: .leading, spacing: 8) {
+                    media(mediaRef, caption: nil)
+                    if let caption {
+                        BookInlineText(text: document.text(for: caption), font: style.font(0.85))
+                            .lineSpacing(style.lineSpacing * 0.8)
+                            .tint(.lampLink)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
             }
         default:
             if leadIn {
@@ -1424,6 +1432,25 @@ struct BookBlockView: View {
             } else {
                 prose(block.content)
             }
+        }
+    }
+
+    /// A picture or recording, with `caption` as the media view's own line,
+    /// or the reader's placeholder for one the book doesn't hold.
+    @ViewBuilder
+    private func media(_ mediaRef: MediaReference?, caption: String?) -> some View {
+        if let mediaRef {
+            ModuleMediaView(
+                mediaRef: mediaRef,
+                moduleId: moduleId,
+                caption: caption,
+                alignment: block.alignment.flatMap(MediaAlignment.init(rawValue:)) ?? .center
+            )
+        } else {
+            MissingBookMediaView(
+                icon: block.type == "image" ? "photo" : "waveform",
+                label: caption ?? (block.type == "image" ? "Image unavailable" : "Audio unavailable")
+            )
         }
     }
 
