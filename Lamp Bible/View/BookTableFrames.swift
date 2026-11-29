@@ -60,23 +60,47 @@ enum BookTableFrames {
 
     /// Widths by share, with any column too narrow for its longest word
     /// widened, up to most of the table, at the others' expense.
+    ///
+    /// Each column's minimum is kept before the rest is shared out, and a
+    /// column the widening squeezed below its own is held there in turn.
+    /// Sharing what was left after the first widening, once, gave the third
+    /// of 146/138/44 at 300 pt 16 pt, narrower than a cell's padding, and
+    /// its text was clipped. Found by Codex. When the minimums together
+    /// don't fit, each gives up the same part of what it has above the
+    /// narrowest of them, so none goes below it and a long word breaks
+    /// rather than being cut off.
     static func columnWidths(
         available: CGFloat,
         shares: [Double],
         minimums: [CGFloat]
     ) -> [CGFloat] {
-        var widths: [CGFloat] = shares.map { available * CGFloat($0) }
-        let narrow = Set(widths.indices.filter { widths[$0] < minimums[$0] })
-        guard !narrow.isEmpty else { return widths }
-        for index in narrow { widths[index] = min(minimums[index], available * 0.6) }
-        let taken = narrow.reduce(CGFloat(0)) { $0 + widths[$1] }
-        let others = widths.indices.filter { !narrow.contains($0) }
-        let otherShare = others.reduce(0.0) { $0 + shares[$1] }
-        guard otherShare > 0 else { return widths }
-        for index in others {
-            widths[index] = max(available - taken, 0) * CGFloat(shares[index] / otherShare)
+        guard !shares.isEmpty else { return [] }
+        let floors = shares.indices.map { index in
+            let minimum = minimums.indices.contains(index) ? minimums[index] : 0
+            return max(min(minimum, available * 0.6), 0)
         }
-        return widths
+        let reserved = floors.reduce(0, +)
+        if reserved >= available {
+            let least = floors.min() ?? 0
+            let above = reserved - least * CGFloat(floors.count)
+            let room = available - least * CGFloat(floors.count)
+            guard above > 0, room > 0 else { return floors }
+            return floors.map { least + ($0 - least) * room / above }
+        }
+        var held = Set<Int>()
+        while true {
+            let rest = available - held.reduce(CGFloat(0)) { $0 + floors[$1] }
+            let free = shares.indices.filter { !held.contains($0) }
+            let freeShare = free.reduce(0.0) { $0 + max(shares[$1], 0) }
+            let widths = shares.indices.map { index -> CGFloat in
+                if held.contains(index) { return floors[index] }
+                guard freeShare > 0 else { return rest / CGFloat(free.count) }
+                return rest * CGFloat(max(shares[index], 0) / freeShare)
+            }
+            let squeezed = free.filter { widths[$0] < floors[$0] }
+            if squeezed.isEmpty { return widths }
+            held.formUnion(squeezed)
+        }
     }
 
     /// A slot's width: its columns' and the lines between them.

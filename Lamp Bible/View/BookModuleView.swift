@@ -599,6 +599,9 @@ struct BookModuleView: View {
     @State private var document: BookSectionDocument?
     /// Where to put the reader once the selected section is ready.
     @State private var landingBlock = -1
+    /// Which of the landing block's children the scroll goes on to: a
+    /// figure's, that a link named.
+    @State private var landingChild: Int?
     /// The place the book was left, when it opens there: its block is found
     /// again once the section's blocks are decoded, in case a rebuild of the
     /// book has moved them.
@@ -612,8 +615,9 @@ struct BookModuleView: View {
     @State private var linkedBook: BookLinkedBook?
     /// A link's place that isn't here: its book, or its section.
     @State private var placeAlert: BookPlaceAlert?
-    /// Counts place links followed, so another book's lookup that a later
-    /// tap overtook opens nothing over where the reader went since.
+    /// Counts place links followed and sections picked, so another book's
+    /// lookup that a later tap overtook opens nothing over where the reader
+    /// went since.
     @State private var placeRequest = 0
     /// The first block on screen, or -1 for the section's heading.
     @State private var topBlock = -1
@@ -827,6 +831,13 @@ struct BookModuleView: View {
                 await Task.yield()
                 proxy.scrollTo(scrollRequest.block, anchor: .top)
                 landedSerial = scrollRequest.serial
+                if let child = scrollRequest.child {
+                    // The figure is drawn once scrolled to, lazily; then
+                    // its child has a place to go on to.
+                    try? await Task.sleep(for: .milliseconds(50))
+                    guard !Task.isCancelled else { return }
+                    proxy.scrollTo(BookChildScrollID(block: scrollRequest.block, child: child), anchor: .top)
+                }
                 // Let the jump's own visibility changes go by.
                 try? await Task.sleep(for: .milliseconds(150))
             }
@@ -963,25 +974,30 @@ struct BookModuleView: View {
 
     // MARK: Moving
 
-    private func select(sectionID: String, block: Int = -1) {
+    private func select(sectionID: String, block: Int = -1, child: Int? = nil) {
+        // Going somewhere outruns another book's lookup still pending, from
+        // Contents or the footer as from a link. Found by Codex.
+        placeRequest += 1
         resumedPosition = nil
         pendingBlock = nil
         if sectionID == selectedSectionId {
-            requestScroll(to: block)
+            requestScroll(to: block, child: child)
         } else {
             landingBlock = block
+            landingChild = child
             selectedSectionId = sectionID
         }
         topBlock = block
         savePosition()
     }
 
-    private func requestScroll(to block: Int) {
+    private func requestScroll(to block: Int, child: Int? = nil) {
         guard let sectionID = selectedSectionId else { return }
         isLanding = true
         scrollRequest = BookScrollRequest(
             sectionID: sectionID,
             block: block,
+            child: child,
             serial: (scrollRequest?.serial ?? 0) + 1
         )
     }
@@ -1059,7 +1075,8 @@ struct BookModuleView: View {
         switch BookPlaces.resolve(place, in: sections.map(BookSectionKey.init)) {
         case .section(let rowID, let blockID):
             if let document, document.sectionID == rowID {
-                select(sectionID: rowID, block: blockID.flatMap { document.blockIndexByID[$0] } ?? -1)
+                let anchor = blockID.flatMap { document.anchorByID[$0] } ?? .top
+                select(sectionID: rowID, block: anchor.block, child: anchor.child)
             } else {
                 select(sectionID: rowID)
                 pendingBlock = blockID.map { BookPendingBlock(sectionID: rowID, blockID: $0) }
@@ -1178,6 +1195,7 @@ struct BookModuleView: View {
             }
             resumedPosition = nil
             pendingBlock = nil
+            landingChild = nil
             let linked = initialPlace.map { BookPlaces.resolve($0, in: loadedSections.map(BookSectionKey.init)) }
             if case .section(let rowID, let blockID)? = linked {
                 selectedSectionId = rowID
@@ -1233,14 +1251,18 @@ struct BookModuleView: View {
         }
         var landsOnLinkedBlock = false
         if !keepsPlace, let pending = pendingBlock, pending.sectionID == sectionID {
-            landingBlock = prepared.blockIndexByID[pending.blockID] ?? -1
+            let anchor = prepared.anchorByID[pending.blockID] ?? .top
+            landingBlock = anchor.block
+            landingChild = anchor.child
             topBlock = landingBlock
             pendingBlock = nil
             landsOnLinkedBlock = true
         }
         document = prepared
         if landsOnLinkedBlock { savePosition() }
-        requestScroll(to: keepsPlace ? topBlock : landingBlock)
+        let child = keepsPlace ? nil : landingChild
+        landingChild = nil
+        requestScroll(to: keepsPlace ? topBlock : landingBlock, child: child)
     }
 }
 
@@ -1278,6 +1300,8 @@ private struct BookDocumentKey: Equatable {
 private struct BookScrollRequest: Equatable {
     let sectionID: String
     let block: Int
+    /// Which of the block's children to go on to: a figure's.
+    var child: Int? = nil
     let serial: Int
 }
 
@@ -1298,8 +1322,8 @@ final class BookSectionDocument: Sendable {
     let references: [PreviewItem]
     /// The footnotes it cites, in the order first cited.
     let footnoteIDs: [String]
-    /// Each block id a link can open the section at, by its block's index.
-    let blockIndexByID: [String: Int]
+    /// Each block id a link can open the section at, by where it lands.
+    let anchorByID: [String: BookBlockAnchor]
     let styler: BookTextStyler
     private let texts: [BookAnnotatedText: AttributedString]
 
@@ -1317,7 +1341,7 @@ final class BookSectionDocument: Sendable {
         self.styler = styler
         let blocks = LampPortableBookJSON.decodeArray(contentJSON, as: BookContentBlock.self).items
         self.blocks = blocks
-        blockIndexByID = BookPlaces.blockIndexByID(blocks)
+        anchorByID = BookPlaces.anchorByID(blocks)
 
         let index = LampBookSectionIndex(blocks: blocks)
         headings = index.headings.filter { $0.level <= 3 }
@@ -1469,7 +1493,8 @@ private struct BookContentBlockView: View, Equatable {
             moduleId: moduleId,
             mediaByID: mediaByID,
             style: style,
-            leadIn: index == 0
+            leadIn: index == 0,
+            blockIndex: index
         )
     }
 }
@@ -1488,6 +1513,9 @@ struct BookBlockView: View {
     /// Nil for a section's block; for a figure's child, the figure's legend
     /// its table's labels resolve against after its own.
     var figureScope: BookLegend.Scope? = nil
+    /// The section's block this is, for a figure to give its children ids
+    /// a link's scroll goes on to; nil for a figure's child.
+    var blockIndex: Int? = nil
 
     @ViewBuilder
     var body: some View {
@@ -1530,7 +1558,10 @@ struct BookBlockView: View {
                 // authored `content`: drawn as the default case draws one.
                 prose(block.content, leadIn: leadIn)
             } else {
-                BookFigureView(block: block, document: document, moduleId: moduleId, mediaByID: mediaByID, style: style)
+                BookFigureView(
+                    block: block, document: document, moduleId: moduleId, mediaByID: mediaByID, style: style,
+                    blockIndex: blockIndex
+                )
             }
         case "thematic-break":
             Capsule()

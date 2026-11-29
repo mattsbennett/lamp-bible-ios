@@ -94,18 +94,41 @@ enum BookPlaces {
         return .section(rowID: row.id, blockID: place.blockID)
     }
 
-    /// Each block id in a section, by the index of the block the reader
-    /// scrolls to: a block's own, or for a block inside a figure, the
-    /// figure's, which the reader draws as one block. Where two blocks share
-    /// an id, the first.
-    static func blockIndexByID(_ blocks: [BookContentBlock]) -> [String: Int] {
-        var indexByID: [String: Int] = [:]
+    /// Each block id in a section, by where the reader lands for it: its
+    /// block, or for a block inside a figure, the figure and which of its
+    /// children it is. Where two blocks share an id, the first.
+    static func anchorByID(_ blocks: [BookContentBlock]) -> [String: BookBlockAnchor] {
+        var anchorByID: [String: BookBlockAnchor] = [:]
         for (index, block) in blocks.enumerated() {
-            for id in [block.id] + block.children.map(\.id) {
-                guard let id, indexByID[id] == nil else { continue }
-                indexByID[id] = index
+            if let id = block.id, anchorByID[id] == nil {
+                anchorByID[id] = BookBlockAnchor(block: index, child: nil)
+            }
+            for (child, inner) in block.children.enumerated() {
+                guard let id = inner.id, anchorByID[id] == nil else { continue }
+                anchorByID[id] = BookBlockAnchor(block: index, child: child)
             }
         }
-        return indexByID
+        return anchorByID
     }
+}
+
+/// Where a link lands in a section: a block, and for one of a figure's
+/// children, which. The reader's place is kept by `block`, the figure being
+/// one of the section's blocks; the scroll goes on to the child, so that a
+/// link to a tall figure's last part doesn't leave it off screen. Landing at
+/// the figure alone did. Found by Codex.
+struct BookBlockAnchor: Hashable, Sendable {
+    /// The section's block, or -1 for its heading.
+    let block: Int
+    /// Which of the block's children, for a figure's.
+    let child: Int?
+
+    static let top = BookBlockAnchor(block: -1, child: nil)
+}
+
+/// The id a figure's child is drawn with, for the reader to scroll on to it.
+/// Apart from a block's `Int` id, which alone marks the reader's place.
+struct BookChildScrollID: Hashable {
+    let block: Int
+    let child: Int
 }

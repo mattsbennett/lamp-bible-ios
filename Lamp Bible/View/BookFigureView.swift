@@ -12,11 +12,24 @@ struct BookFigureView: View {
     let moduleId: String
     let mediaByID: [String: MediaReference]
     let style: BookTextStyle
+    /// The section's block the figure is, for its children's scroll ids.
+    var blockIndex: Int? = nil
 
     var body: some View {
-        VStack(alignment: .leading, spacing: style.fontSize * 0.6) {
-            ForEach(Array(BookFigureParts.parts(of: block).enumerated()), id: \.offset) { _, part in
-                partView(part)
+        let parts = BookFigureParts.parts(of: block)
+        // Each child part's place among the figure's children, in order.
+        var childNumbers: [Int: Int] = [:]
+        for (offset, part) in parts.enumerated() {
+            if case .child = part { childNumbers[offset] = childNumbers.count }
+        }
+        return VStack(alignment: .leading, spacing: style.fontSize * 0.6) {
+            ForEach(Array(parts.enumerated()), id: \.offset) { offset, part in
+                if let blockIndex, let child = childNumbers[offset] {
+                    partView(part)
+                        .id(BookChildScrollID(block: blockIndex, child: child))
+                } else {
+                    partView(part)
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

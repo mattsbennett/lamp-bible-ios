@@ -205,4 +205,28 @@ final class BookTableFramesTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(widths[1], 44)
         XCTAssertTrue(widths.allSatisfy { $0 >= 44 })
     }
+
+    /// Widening the first two for their long words left the third 16 pt,
+    /// less than a cell's padding, when its own minimum was 44 (Codex).
+    func testWideningTwoColumnsNeverSqueezesTheThirdBelowItsMinimum() {
+        let widths = BookTableFrames.columnWidths(
+            available: 300, shares: [0.2, 0.2, 0.6], minimums: [146, 138, 44], narrowest: 44
+        )
+        XCTAssertGreaterThanOrEqual(widths[2], 44)
+        XCTAssertTrue(widths.allSatisfy { $0 >= 44 })
+        XCTAssertEqual(widths.reduce(0, +), 300, accuracy: 0.001)
+        XCTAssertGreaterThan(widths[0], widths[1], "the longer word keeps the wider column")
+    }
+
+    /// Room for every minimum: each is kept, and a column the first
+    /// widening squeezed below its own is held there too. Widening the
+    /// first alone left the third 133 pt against its 150.
+    func testEveryMinimumIsKeptWhenTheyFit() {
+        let widths = BookTableFrames.columnWidths(
+            available: 400, shares: [0.1, 0.3, 0.6], minimums: [200, 40, 150]
+        )
+        XCTAssertEqual(widths[0], 200, accuracy: 0.001)
+        XCTAssertEqual(widths[1], 50, accuracy: 0.001)
+        XCTAssertEqual(widths[2], 150, accuracy: 0.001)
+    }
 }
