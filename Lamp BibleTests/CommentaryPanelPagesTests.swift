@@ -353,14 +353,18 @@ final class CommentaryPanelPagesTests: XCTestCase {
 
     /// The passages a unit's blocks cite are gathered in the read, in the
     /// order drawn, each on the words it is drawn on: the panel's previews
-    /// step through them, as they did through the copy's references.
+    /// step through them, as they did through the copy's references. A link
+    /// to a verse is one; one naming its translation opens on its own.
     func testABlocksCitationsAreGatheredInTheOrderDrawn() {
         let blocks = #"""
         [{"type":"paragraph","content":{"text":"See Rom. 1:16 and Gen. 1:1.","annotations":[
            {"type":"scripture","start":4,"end":13,"data":{"sv":45001016}},
            {"type":"scripture","start":18,"end":26,"data":{"sv":1001001}}]}},
          {"type":"list","items":[{"content":{"text":"Also John 1:1-3.","annotations":[
-           {"type":"scripture","start":5,"end":15,"data":{"sv":43001001,"ev":43001003}}]}}]}]
+           {"type":"scripture","start":5,"end":15,"data":{"sv":43001001,"ev":43001003}}]}}]},
+         {"type":"paragraph","content":{"text":"Then Ps. 23 here and Ps. 1 there.","annotations":[
+           {"type":"link","start":5,"end":11,"data":{"url":"lampbible://verse/19023001"}},
+           {"type":"link","start":21,"end":26,"data":{"url":"lampbible://verse/19001001?translation=KJV"}}]}}]
         """#
         let unit = Self.stored(commentary: #"{"text":"copy"}"#, blocks: blocks)
         guard case .blocks(_, let citations)? = CommentaryDrawnUnit(unit, fontSize: 17).parts.first else {
@@ -370,6 +374,7 @@ final class CommentaryPanelPagesTests: XCTestCase {
             CommentaryBlockCitation(reference: 45_001_016, endReference: nil, text: "Rom. 1:16"),
             CommentaryBlockCitation(reference: 1_001_001, endReference: nil, text: "Gen. 1:1"),
             CommentaryBlockCitation(reference: 43_001_001, endReference: 43_001_003, text: "John 1:1-3"),
+            CommentaryBlockCitation(reference: 19_023_001, endReference: nil, text: "Ps. 23"),
         ])
     }
 
