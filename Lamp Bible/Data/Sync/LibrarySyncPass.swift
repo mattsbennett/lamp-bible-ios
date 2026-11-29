@@ -336,7 +336,19 @@ struct LibrarySyncPass {
 
         var failures = outcome.failures
         do {
-            try await PresentationDeckSync.pull(from: storage, deletions: written.bundle.deckDeletions)
+            let manifest = written.bundle.manifest
+            let decks = try await PresentationDeckSync.pull(
+                from: storage,
+                deletions: written.bundle.deckDeletions,
+                libraryHas: { manifest.entry(at: $0)?.isMember == true }
+            )
+            // Files a deck wanted that couldn't be fetched don't fail the
+            // pass, which would leave its revision unremembered and the poll
+            // running it again every 30 seconds: they're retried on their own.
+            PresentationDeckSync.recordUnfetched(decks.unfetched)
+            if !decks.unfetched.isEmpty {
+                print("[LibrarySync] decks: \(decks.unfetched.count) file(s) not fetched, tried again later: \(decks.unfetched.sorted().joined(separator: ", "))")
+            }
         } catch {
             failures.append("mirroring decks: \(error.localizedDescription)")
         }

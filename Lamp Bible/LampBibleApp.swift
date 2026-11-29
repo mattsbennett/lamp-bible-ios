@@ -584,6 +584,8 @@ struct LampBibleApp: App {
         AgentTurnPush.sweepWaitsSoon()
         // Start debounce + polling for user settings
         UserSettingsSyncManager.shared.startSync()
+        // Deck files a pull couldn't fetch, tried again from the start.
+        PresentationDeckSync.resetRetry()
         // Full sync from remote on foreground
         Task {
             try? await SyncCoordinator.shared.syncAll()

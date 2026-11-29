@@ -228,7 +228,8 @@ class UserSettingsSyncManager {
         // a pass runs only then or with something of this device's to send.
         if let endpoint = libraryEndpoint(for: storage),
            let revision = LibrarySyncPass.bundleRevision(for: endpoint.librarySource) {
-            var due = LibrarySyncPass.hasLocalWork(at: endpoint)
+            // Or deck files a pull couldn't fetch, on their own delays.
+            var due = LibrarySyncPass.hasLocalWork(at: endpoint) || PresentationDeckSync.claimRetry()
             if !due {
                 due = (try? await LampSyncSettingsStore.hasChanged(since: revision, in: endpoint)) ?? true
             }

@@ -357,6 +357,24 @@ struct ICloudLibraryStorage: LibraryEndpoint, LampSyncVersionedStore {
         guard let file = try await store.read(path: path) else { throw ModuleStorageError.fileNotFound(path) }
         return file.data
     }
+    /// Dated by the copy read: core copies the file out under coordination,
+    /// and a copy keeps its source's date. The listing's date was taken
+    /// before, of a file that may since have changed, or was a placeholder
+    /// with no date of its own.
+    func readDatedFile(path: String, listed: Date?) async throws -> DatedFile {
+        // In a scratch folder of the launch sweep's naming, dated now: the
+        // copy inside keeps its source's older date, which the sweep would
+        // take for a leftover while it's being read.
+        let staging = LampSyncScratchFile.url()
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: staging) }
+        let scratch = staging.appendingPathComponent("file")
+        guard let file = try await store.read(path: path, into: scratch),
+              let date = try file.url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        else { throw ModuleStorageError.fileNotFound(path) }
+        return DatedFile(data: try Data(contentsOf: file.url), modifiedAt: date)
+    }
+
     func listFiles(path: String) async throws -> [StoredFileListing] {
         (try await store.list(directory: path) ?? [])
             .filter { !$0.isDirectory }

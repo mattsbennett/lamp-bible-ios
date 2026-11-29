@@ -212,7 +212,7 @@ final class PresentationDeckSyncTests: XCTestCase {
         try writeDeckFile(deck(id: "b", title: "Advent"), modifiedAt: .init(timeIntervalSince1970: 200))
 
         let storage = FolderBackedStorage(root: root)
-        let changed = try await PresentationDeckSync.pull(from: storage, into: decks)
+        let changed = try await PresentationDeckSync.pull(from: storage, into: decks).changed
         XCTAssertTrue(changed)
         XCTAssertEqual(decks.entries().map(\.deck.title), ["Advent", "Living Hope"])
     }
@@ -234,7 +234,7 @@ final class PresentationDeckSyncTests: XCTestCase {
         )
         try FileManager.default.removeItem(at: directory.appendingPathComponent("a.lampdeck"))
 
-        let changed = try await PresentationDeckSync.pull(from: storage, into: decks)
+        let changed = try await PresentationDeckSync.pull(from: storage, into: decks).changed
         XCTAssertTrue(changed)
         XCTAssertTrue(decks.entries().isEmpty)
     }
@@ -246,14 +246,14 @@ final class PresentationDeckSyncTests: XCTestCase {
         try Data("notes".utf8).write(to: directory.appendingPathComponent("readme.txt"))
 
         let storage = FolderBackedStorage(root: root)
-        let changed = try await PresentationDeckSync.pull(from: storage, into: decks)
+        let changed = try await PresentationDeckSync.pull(from: storage, into: decks).changed
         XCTAssertFalse(changed)
         XCTAssertTrue(decks.entries().isEmpty)
     }
 
     func testLooseFilePullWithNoDirectoryIsNotAnError() async throws {
         let storage = FolderBackedStorage(root: root)
-        let changed = try await PresentationDeckSync.pull(from: storage, into: decks)
+        let changed = try await PresentationDeckSync.pull(from: storage, into: decks).changed
         XCTAssertFalse(changed)
     }
 
@@ -392,7 +392,7 @@ final class PresentationDeckSyncTests: XCTestCase {
         try Data("image bytes".utf8).write(to: assetsDirectory.appendingPathComponent("photo.jpg"))
 
         let storage = FolderBackedStorage(root: root)
-        let changed = try await PresentationDeckSync.pull(from: storage, into: decks)
+        let changed = try await PresentationDeckSync.pull(from: storage, into: decks).changed
         XCTAssertTrue(changed)
         XCTAssertEqual(storedAsset("photo.jpg"), "image bytes")
     }
@@ -476,6 +476,191 @@ final class PresentationDeckSyncTests: XCTestCase {
 
         XCTAssertNil(storedAsset("drift.mov"))
         XCTAssertEqual(storedAsset("still.jpg"), "still")
+    }
+
+    // MARK: - Dates from iCloud
+
+    func testANewerDeckStillInICloudReplacesTheHeldOne() async throws {
+        let icloud = try StagedICloud()
+        let path = "\(LampPresentationDeckPortableLayout.directoryPath)/a.lampdeck"
+        try icloud.place(path, try encoded(deck(id: "a", title: "First")), date: Date(timeIntervalSince1970: 100))
+        try await PresentationDeckSync.pull(from: icloud.storage, into: decks)
+        XCTAssertEqual(decks.entries().first?.deck.title, "First")
+
+        // Another device's newer copy, not yet downloaded here: the listing
+        // has no date for it.
+        try icloud.evict(path, try encoded(deck(id: "a", title: "Second")), date: Date(timeIntervalSince1970: 200))
+        let outcome = try await PresentationDeckSync.pull(from: icloud.storage, into: decks)
+
+        XCTAssertTrue(outcome.changed)
+        XCTAssertTrue(outcome.unfetched.isEmpty)
+        XCTAssertEqual(decks.entries().first?.deck.title, "Second")
+        XCTAssertEqual(decks.entries().first?.modifiedAt, Date(timeIntervalSince1970: 200))
+    }
+
+    func testADeckInICloudSavedAfterItsDeletionIsKept() async throws {
+        let icloud = try StagedICloud()
+        let directory = LampPresentationDeckPortableLayout.directoryPath
+        var ledger = LampPresentationDeckDeletionLedger()
+        ledger.record("again", at: Date(timeIntervalSince1970: 150))
+        ledger.record("gone", at: Date(timeIntervalSince1970: 150))
+        try icloud.evict("\(directory)/again.lampdeck", try encoded(deck(id: "again", title: "Made Again")), date: Date(timeIntervalSince1970: 200))
+        try icloud.evict("\(directory)/gone.lampdeck", try encoded(deck(id: "gone", title: "Deleted")), date: Date(timeIntervalSince1970: 100))
+
+        try await PresentationDeckSync.pull(from: icloud.storage, deletions: try ledger.encoded(), into: decks)
+
+        XCTAssertEqual(decks.entries().map(\.deck.title), ["Made Again"])
+    }
+
+    /// The iCloud read dates its bytes by core's coordinated copy, which
+    /// has to keep its source's date.
+    func testCoresICloudReadKeepsTheFilesDate() async throws {
+        let icloud = try StagedICloud()
+        try icloud.place("Some/file.txt", Data("bytes".utf8), date: Date(timeIntervalSince1970: 1_234))
+        let copy = root.appendingPathComponent("copy.txt")
+        let file = try await icloud.storage.store.read(path: "Some/file.txt", into: copy)
+        XCTAssertEqual(
+            try XCTUnwrap(file).url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+            Date(timeIntervalSince1970: 1_234)
+        )
+    }
+
+    func testAnUndatedReadLeavesTheHeldDeckAlone() async throws {
+        try writeDeckFile(deck(id: "a", title: "Held"), modifiedAt: .init(timeIntervalSince1970: 100))
+        let storage = FolderBackedStorage(root: root)
+        try await PresentationDeckSync.pull(from: storage, into: decks)
+        try writeDeckFile(deck(id: "a", title: "Undated"), modifiedAt: .init(timeIntervalSince1970: 900))
+
+        storage.listsUndated = true
+        let outcome = try await PresentationDeckSync.pull(from: storage, into: decks)
+
+        XCTAssertEqual(decks.entries().first?.deck.title, "Held")
+        XCTAssertEqual(outcome.unfetched, [], "trying again wouldn't date it")
+    }
+
+    /// As a server that sends no dates: what isn't held here is still taken.
+    func testAnUndatedDeckNothingHoldsIsTaken() async throws {
+        try writeDeckFile(deck(id: "a", title: "Undated"), modifiedAt: .init(timeIntervalSince1970: 900))
+        let storage = FolderBackedStorage(root: root)
+        storage.listsUndated = true
+
+        let outcome = try await PresentationDeckSync.pull(from: storage, into: decks)
+
+        XCTAssertEqual(decks.entries().map(\.deck.title), ["Undated"])
+        XCTAssertEqual(outcome.unfetched, [])
+    }
+
+    // MARK: - What a pull couldn't fetch
+
+    /// Publishes `videoDeck` and its files as loose files, as iCloud has them.
+    private func publishVideoDeck() throws -> FolderBackedStorage {
+        try writeDeckFile(videoDeck(id: "a", video: "drift.mov", clip: "talk.mp4"), modifiedAt: .init(timeIntervalSince1970: 100))
+        let assets = root.appendingPathComponent(LampPresentationDeckPortableLayout.assetsDirectoryPath)
+        try FileManager.default.createDirectory(at: assets, withIntermediateDirectories: true)
+        for (name, contents) in [("still.jpg", "still"), ("poster.jpg", "poster"), ("drift.mov", "video"), ("talk.mp4", "clip")] {
+            let url = assets.appendingPathComponent(name)
+            try Data(contents.utf8).write(to: url)
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 100)], ofItemAtPath: url.path)
+        }
+        return FolderBackedStorage(root: root)
+    }
+
+    private var clipPath: String { "\(LampPresentationDeckPortableLayout.assetsDirectoryPath)/talk.mp4" }
+
+    func testAWantedClipThatCantBeReadIsLeftForTheNextPull() async throws {
+        defaults.set(true, forKey: PresentationDeckStorage.downloadsLargeFilesKey)
+        let storage = try publishVideoDeck()
+        storage.failingReads = [clipPath]
+
+        let outcome = try await PresentationDeckSync.pull(from: storage, into: decks)
+
+        XCTAssertEqual(outcome.unfetched, [clipPath])
+        XCTAssertEqual(decks.entries().count, 1)
+        XCTAssertEqual(storedAsset("drift.mov"), "video")
+        XCTAssertNil(storedAsset("talk.mp4"))
+
+        storage.failingReads = []
+        let retried = try await PresentationDeckSync.pull(from: storage, into: decks)
+        XCTAssertTrue(retried.unfetched.isEmpty)
+        XCTAssertEqual(storedAsset("talk.mp4"), "clip")
+    }
+
+    func testAFileNoOneEverHadIsNotWaitedFor() async throws {
+        defaults.set(true, forKey: PresentationDeckStorage.downloadsLargeFilesKey)
+        let storage = try publishVideoDeck()
+        try FileManager.default.removeItem(at: root.appendingPathComponent(clipPath))
+
+        let outcome = try await PresentationDeckSync.pull(from: storage, libraryHas: { _ in false }, into: decks)
+
+        XCTAssertTrue(outcome.unfetched.isEmpty)
+    }
+
+    func testAFileTheLibraryRecordsButDoesNotListYetIsWaitedFor() async throws {
+        defaults.set(true, forKey: PresentationDeckStorage.downloadsLargeFilesKey)
+        let storage = try publishVideoDeck()
+        try FileManager.default.removeItem(at: root.appendingPathComponent(clipPath))
+        let clipPath = self.clipPath
+
+        let outcome = try await PresentationDeckSync.pull(from: storage, libraryHas: { $0 == clipPath }, into: decks)
+
+        XCTAssertEqual(outcome.unfetched, [clipPath])
+    }
+
+    func testAnAssetListingThatFailsIsReportedNotTakenAsEmpty() async throws {
+        let storage = try publishVideoDeck()
+        storage.failingLists = [LampPresentationDeckPortableLayout.assetsDirectoryPath]
+
+        let outcome = try await PresentationDeckSync.pull(from: storage, into: decks)
+
+        XCTAssertEqual(outcome.unfetched, [LampPresentationDeckPortableLayout.assetsDirectoryPath])
+        XCTAssertEqual(decks.entries().count, 1)
+    }
+
+    func testADeckThatCantBeReadIsLeftForLaterButOneThatWontDecodeIsNot() async throws {
+        try writeDeckFile(deck(id: "a", title: "Unreadable"), modifiedAt: .init(timeIntervalSince1970: 100))
+        let directory = root.appendingPathComponent(LampPresentationDeckPortableLayout.directoryPath)
+        try Data("not a deck".utf8).write(to: directory.appendingPathComponent("broken.lampdeck"))
+        let storage = FolderBackedStorage(root: root)
+        storage.failingReads = ["\(LampPresentationDeckPortableLayout.directoryPath)/a.lampdeck"]
+
+        let outcome = try await PresentationDeckSync.pull(from: storage, into: decks)
+
+        XCTAssertEqual(outcome.unfetched, ["\(LampPresentationDeckPortableLayout.directoryPath)/a.lampdeck"])
+    }
+
+    func testRetriesWaitLongerEachTimeThenStop() {
+        let start = Date(timeIntervalSince1970: 1_000)
+        var retry = PresentationDeckSync.Retry()
+        XCTAssertFalse(retry.claim(now: start))
+
+        retry.record(["x"], now: start)
+        XCTAssertFalse(retry.claim(now: start.addingTimeInterval(59)))
+        XCTAssertTrue(retry.claim(now: start.addingTimeInterval(60)))
+        // Claimed, the next delay runs from the claim, whether or not a pull
+        // follows; the same set recorded again leaves it.
+        retry.record(["x"], now: start.addingTimeInterval(61))
+        XCTAssertFalse(retry.claim(now: start.addingTimeInterval(60 + 299)))
+        XCTAssertTrue(retry.claim(now: start.addingTimeInterval(60 + 300)))
+        XCTAssertFalse(retry.claim(now: start.addingTimeInterval(360 + 899)))
+        XCTAssertTrue(retry.claim(now: start.addingTimeInterval(360 + 900)))
+        XCTAssertFalse(retry.claim(now: start.addingTimeInterval(100_000)))
+    }
+
+    func testRetriesStartAgainForSomethingNewOrOnAReset() {
+        let start = Date(timeIntervalSince1970: 1_000)
+        var retry = PresentationDeckSync.Retry()
+        retry.record(["x"], now: start)
+        XCTAssertTrue(retry.claim(now: start.addingTimeInterval(60)))
+
+        retry.record(["x", "y"], now: start.addingTimeInterval(100))
+        XCTAssertFalse(retry.claim(now: start.addingTimeInterval(159)))
+        XCTAssertTrue(retry.claim(now: start.addingTimeInterval(160)))
+
+        retry.reset(now: start.addingTimeInterval(200))
+        XCTAssertTrue(retry.claim(now: start.addingTimeInterval(260)))
+
+        retry.record([], now: start.addingTimeInterval(300))
+        XCTAssertFalse(retry.claim(now: start.addingTimeInterval(100_000)))
     }
 
     func testADeckNamingAFileOutsideTheLibraryIsRejected() async throws {
@@ -635,7 +820,7 @@ extension PresentationDeckSync {
                 [.modificationDate: entry.modifiedAt], ofItemAtPath: url.path
             )
         }
-        return try await pull(from: FolderBackedStorage(root: library), into: decks)
+        return try await pull(from: FolderBackedStorage(root: library), into: decks).changed
     }
 }
 
@@ -645,12 +830,19 @@ extension PresentationDeckSync {
 /// Documents. Only the path-based reads the deck pull uses are implemented.
 private final class FolderBackedStorage: ModuleStorage {
     private let root: URL
+    /// Paths whose read fails, as a timed-out download or a 503 would.
+    var failingReads: Set<String> = []
+    /// Folders whose listing fails.
+    var failingLists: Set<String> = []
+    /// Lists without dates, as a listing that can't date its files.
+    var listsUndated = false
 
     init(root: URL) {
         self.root = root
     }
 
     func listFiles(path: String) async throws -> [StoredFileListing] {
+        if failingLists.contains(path) { throw ModuleStorageError.fileCoordinationFailed }
         let directory = root.appendingPathComponent(path)
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(
@@ -666,14 +858,15 @@ private final class FolderBackedStorage: ModuleStorage {
             let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
             return StoredFileListing(
                 name: url.lastPathComponent,
-                modificationDate: values?.contentModificationDate,
+                modificationDate: listsUndated ? nil : values?.contentModificationDate,
                 size: values?.fileSize.map(Int64.init)
             )
         }
     }
 
     func readFile(path: String) async throws -> Data {
-        try Data(contentsOf: root.appendingPathComponent(path))
+        if failingReads.contains(path) { throw ModuleStorageError.fileCoordinationFailed }
+        return try Data(contentsOf: root.appendingPathComponent(path))
     }
 
     // MARK: Unused by the deck pull
@@ -715,5 +908,60 @@ private final class FolderBackedStorage: ModuleStorage {
 
     func writeFile(path: String, data: Data) async throws {
         throw ModuleStorageError.notAvailable
+    }
+}
+
+// MARK: - iCloud, staged
+
+/// The real iCloud store over a temporary folder. An evicted file sits as
+/// iCloud's `.name.icloud` placeholder until it's read, which downloads it
+/// with the bytes and date staged for it.
+private final class StagedICloud: @unchecked Sendable {
+    let root: URL
+    private let lock = NSLock()
+    private var staged: [String: (data: Data, date: Date)] = [:]
+
+    init() throws {
+        root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("staged-icloud-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    }
+
+    deinit { try? FileManager.default.removeItem(at: root) }
+
+    var storage: ICloudLibraryStorage {
+        ICloudLibraryStorage(store: LampSyncDirectoryStore(
+            root: root,
+            downloadTimeout: .milliseconds(300),
+            conflictVersions: .init(unresolved: { _ in [] }, resolve: { _, _ in }),
+            startDownloading: { [self] url in try download(url) }
+        ))
+    }
+
+    /// A file that is here.
+    func place(_ path: String, _ data: Data, date: Date) throws {
+        let url = root.appendingPathComponent(path)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: url)
+        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+    }
+
+    /// A file iCloud has but this device hasn't downloaded.
+    func evict(_ path: String, _ data: Data, date: Date) throws {
+        let url = root.appendingPathComponent(path)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? FileManager.default.removeItem(at: url)
+        try Data().write(to: placeholder(for: url))
+        lock.withLock { staged[url.lastPathComponent] = (data, date) }
+    }
+
+    private func placeholder(for url: URL) -> URL {
+        url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).icloud")
+    }
+
+    private func download(_ url: URL) throws {
+        guard let file = lock.withLock({ staged.removeValue(forKey: url.lastPathComponent) }) else { return }
+        try place(String(url.path.dropFirst(root.path.count + 1)), file.data, date: file.date)
+        try FileManager.default.removeItem(at: placeholder(for: url))
     }
 }

@@ -74,7 +74,7 @@ struct PresentationDeckStorage: Sendable {
     let importedStore: LampPresentationDeckStore
     /// Where the large-file settings are kept, which the Settings screen
     /// and the deck list write as app storage.
-    let defaults: UserDefaults
+    nonisolated(unsafe) let defaults: UserDefaults
 
     init(documentsURL: URL? = nil, defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -212,7 +212,8 @@ struct PresentationDeckStorage: Sendable {
         for revision in plan.decksToSave {
             let url = syncedStore.deckFileURL(for: revision.id)
             try revision.data.write(to: url, options: [.atomic])
-            try? fileManager.setAttributes(
+            // A deck kept without its date would lose to every later copy.
+            try fileManager.setAttributes(
                 [.modificationDate: revision.modifiedAt],
                 ofItemAtPath: url.path
             )
@@ -224,7 +225,9 @@ struct PresentationDeckStorage: Sendable {
 
     /// Mirrors an image or video published alongside the decks, written
     /// newest-wins like the decks themselves.
-    func mergeSyncedAsset(_ asset: LampPresentationAssetRevision) throws {
+    /// Whether it replaced what was here.
+    @discardableResult
+    func mergeSyncedAsset(_ asset: LampPresentationAssetRevision) throws -> Bool {
         try LampPresentationAssetFiles.merge([asset], into: syncedStore.assetsDirectoryURL)
     }
 

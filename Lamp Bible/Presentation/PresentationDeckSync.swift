@@ -60,16 +60,32 @@ enum PresentationDeckSync {
         }
     }
 
+    /// What a pull did, and what it couldn't fetch.
+    struct Outcome {
+        /// Decks or their files changed here.
+        var changed = false
+        /// Paths the library has that this device wanted and couldn't read:
+        /// a deck, a picture or a video, or the asset folder itself. Not a
+        /// failure of the pass: a slide without its file shows the picture's
+        /// still, and these are tried again later (`Retry`).
+        var unfetched: Set<String> = []
+    }
+
     /// Decks are the Mac's to publish, as files in the library's deck folder
-    /// on either provider; this device mirrors them.
+    /// on either provider; this device mirrors them. `libraryHas` says
+    /// whether the library's manifest records a path, so a file it has that
+    /// the folder doesn't list yet is waited for, and one no one ever had is
+    /// not.
     @discardableResult
     static func pull(
         from storage: ModuleStorage,
         deletions bundleDeletions: Data? = nil,
+        libraryHas: (String) -> Bool = { _ in false },
         into decks: PresentationDeckStorage = .shared
-    ) async throws -> Bool {
+    ) async throws -> Outcome {
         pulls.withLock { $0.running += 1 }
         defer { endPull(decks) }
+        var outcome = Outcome()
         let directory = LampPresentationDeckPortableLayout.directoryPath
         let listings = try await storage.listFiles(path: directory)
 
@@ -77,17 +93,18 @@ enum PresentationDeckSync {
         for listing in listings {
             let path = "\(directory)/\(listing.name)"
             guard LampPresentationDeckPortableLayout.isDeckPath(path) else { continue }
-            // One unreadable deck must not stop the rest from arriving.
-            guard let data = try? await storage.readFile(path: path),
-                  let deck = try? LampPresentationDeckStore.decode(data)
-            else { continue }
-            incoming.append(
-                LampPresentationDeckRevision(
-                    deck: deck,
-                    data: data,
-                    modifiedAt: listing.modificationDate ?? .distantPast
-                )
-            )
+            // One unreadable deck must not stop the rest from arriving. One
+            // that can't be read is tried again; one that reads but doesn't
+            // decode would read the same next time.
+            let file: DatedFile
+            do {
+                file = try await storage.readDatedFile(path: path, listed: listing.modificationDate)
+            } catch {
+                outcome.unfetched.insert(path)
+                continue
+            }
+            guard let deck = try? LampPresentationDeckStore.decode(file.data) else { continue }
+            incoming.append(LampPresentationDeckRevision(deck: deck, data: file.data, modifiedAt: file.modifiedAt))
         }
 
         // With the settings bundle in use, deck deletions travel in it.
@@ -117,12 +134,16 @@ enum PresentationDeckSync {
         // a slide without its video shows the picture's still.
         let wanted = decks.wantedSyncedAssets(of: Array(stored.values))
 
-        var changed = false
-        // A picture that can't be written here, a video too big for the disk
-        // say, is reported once the decks it has nothing to do with are in.
-        var assetFailure: Error?
         let assetsDirectory = LampPresentationDeckPortableLayout.assetsDirectoryPath
-        for listing in (try? await storage.listFiles(path: assetsDirectory)) ?? [] {
+        var assetListings: [StoredFileListing] = []
+        do {
+            assetListings = try await storage.listFiles(path: assetsDirectory)
+        } catch {
+            // Not an empty folder: nothing listed can be told apart from
+            // nothing there.
+            outcome.unfetched.insert(assetsDirectory)
+        }
+        for listing in assetListings {
             let path = "\(assetsDirectory)/\(listing.name)"
             guard LampPresentationDeckPortableLayout.isAssetPath(path), wanted.contains(listing.name) else { continue }
             // Images are merged newest-wins, so one held here newer than the
@@ -136,43 +157,44 @@ enum PresentationDeckSync {
                held > listed || (held == listed && listing.size != nil && values.fileSize.map(Int64.init) == listing.size) {
                 continue
             }
-            let data: Data
-            do {
-                data = try await storage.readFile(path: path)
-            } catch {
-                // Reported with the pass, as a file that couldn't be written is.
-                assetFailure = assetFailure ?? error
-                continue
-            }
             // Written as each arrives: a video can be 100 MB, and holding
             // every changed one until the last is read could cost the app
-            // its memory.
+            // its memory. One that can't be read, or written here, is tried
+            // again later.
             do {
-                try decks.mergeSyncedAsset(
-                    LampPresentationAssetRevision(
-                        name: listing.name,
-                        data: data,
-                        modifiedAt: listing.modificationDate ?? .distantPast
-                    )
-                )
-                changed = true
+                let file = try await storage.readDatedFile(path: path, listed: listing.modificationDate)
+                if try decks.mergeSyncedAsset(
+                    LampPresentationAssetRevision(name: listing.name, data: file.data, modifiedAt: file.modifiedAt)
+                ) {
+                    outcome.changed = true
+                }
             } catch {
-                assetFailure = assetFailure ?? error
+                outcome.unfetched.insert(path)
             }
+        }
+        // A wanted file the library records but the folder doesn't list yet,
+        // as iCloud can show a manifest before the file it names.
+        let listedNames = Set(assetListings.map(\.name))
+        for name in wanted where !listedNames.contains(name) {
+            let path = "\(assetsDirectory)/\(name)"
+            let held = FileManager.default.fileExists(
+                atPath: decks.syncedStore.assetsDirectoryURL.appendingPathComponent(name).path
+            )
+            if !held, libraryHas(path) { outcome.unfetched.insert(path) }
         }
 
         // Decks after their images, so a deck isn't shown before what it
         // draws has arrived.
         if !plan.isEmpty {
             try decks.applySyncPlan(plan)
-            changed = true
+            outcome.changed = true
         }
         // Images are kept only for as long as a stored deck references them.
         // Pruned on every pull, so one left behind by a pull cut short goes on
         // the next; a deck that can't be read keeps them all. Only a pull that
         // changed something reports a failed prune, as it always has.
         let heldBefore = decks.syncedAssetCount()
-        if changed {
+        if outcome.changed {
             try decks.pruneSyncedAssets()
         } else {
             try? decks.pruneSyncedAssets()
@@ -184,10 +206,71 @@ enum PresentationDeckSync {
             evictUnwantedICloudCopies(root: icloud.store.root, decks: decks)
         }
 
-        if changed || pruned {
+        if outcome.changed || pruned {
             NotificationCenter.default.post(name: .presentationDecksDidChange, object: nil)
         }
-        if let assetFailure { throw assetFailure }
-        return changed
+        return outcome
+    }
+
+    // MARK: - Retrying what a pull couldn't fetch
+
+    /// When to try again for files a pull couldn't fetch: after a minute,
+    /// five, then fifteen, and then not until something else runs a pass. In
+    /// memory only, since every pull tries everything again from disk.
+    struct Retry: Equatable {
+        static let delays: [TimeInterval] = [60, 300, 900]
+
+        private(set) var unfetched: Set<String> = []
+        private(set) var attempts = 0
+        private(set) var notBefore: Date?
+
+        /// What a pull left unfetched. Nothing clears it; something new
+        /// starts the delays again; the same again leaves them, so a retry
+        /// that fetches nothing moves on to the next delay.
+        mutating func record(_ paths: Set<String>, now: Date) {
+            guard !paths.isEmpty else {
+                self = Retry()
+                return
+            }
+            guard paths != unfetched else { return }
+            unfetched = paths
+            attempts = 0
+            notBefore = now.addingTimeInterval(Self.delays[0])
+        }
+
+        /// Whether a retry is due now, and if so takes it: the next delay
+        /// starts when it's claimed, not when its pull ends, so a pass that
+        /// fails before reaching the decks isn't claimed every poll.
+        mutating func claim(now: Date) -> Bool {
+            guard !unfetched.isEmpty, let notBefore, now >= notBefore else { return false }
+            attempts += 1
+            self.notBefore = attempts < Self.delays.count
+                ? now.addingTimeInterval(Self.delays[attempts]) : nil
+            return true
+        }
+
+        /// The delays from the start, as when a download is asked for again
+        /// or the app comes forward; both run a pass of their own.
+        mutating func reset(now: Date) {
+            guard !unfetched.isEmpty else { return }
+            attempts = 0
+            notBefore = now.addingTimeInterval(Self.delays[0])
+        }
+    }
+
+    private static let retry = OSAllocatedUnfairLock(initialState: Retry())
+
+    /// Records what the pass's pull couldn't fetch.
+    static func recordUnfetched(_ paths: Set<String>, now: Date = Date()) {
+        retry.withLock { $0.record(paths, now: now) }
+    }
+
+    /// Whether the poll should run a pass to fetch them again.
+    static func claimRetry(now: Date = Date()) -> Bool {
+        retry.withLock { $0.claim(now: now) }
+    }
+
+    static func resetRetry(now: Date = Date()) {
+        retry.withLock { $0.reset(now: now) }
     }
 }

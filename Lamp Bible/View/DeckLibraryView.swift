@@ -333,18 +333,21 @@ struct DeckLibraryView: View {
                 PresentationDeckStorage.shared.setDownloadsLargeFiles(downloads, forDeck: entry.id)
                 largeFiles[entry.id]?.isDownloading = downloads
                 // Fetched by the next pull: one now, or after the one running.
-                if downloads { SyncCoordinator.shared.syncAfterChange() }
+                if downloads {
+                    PresentationDeckSync.resetRetry()
+                    SyncCoordinator.shared.syncAfterChange()
+                }
             }
         ))
         if files.heldBytes > 0 {
             Button(role: .destructive) {
-                let onICloud = SyncCoordinator.shared.settings.backend == .icloudDrive
                 // Off the main actor: the prune reads every deck.
                 Task {
                     let failure = await Task.detached(priority: .userInitiated) {
                         do {
                             try PresentationDeckStorage.shared.removeDownloadedLargeFiles(forDeck: entry.id)
-                            if onICloud, let icloud = ICloudModuleStorage.shared.libraryEndpoint() {
+                            // Wherever iCloud kept copies, whatever syncs now.
+                            if let icloud = ICloudModuleStorage.shared.libraryEndpoint() {
                                 PresentationDeckSync.evictUnwantedICloudCopies(root: icloud.store.root)
                             }
                             return nil as String?
@@ -387,15 +390,23 @@ struct DeckLibraryView: View {
             // Every stored synced deck, as the prune weighs them, shown or not.
             let synced = entries.filter { $0.origin == .synced }
             let stored = decks.revisions(in: decks.syncedStore).map(\.deck)
+            // How many decks keep each file, counted once for the library.
+            let wantedBy = Dictionary(stored.map { ($0.id, decks.wantedSyncedAssets(of: [$0])) }, uniquingKeysWith: { first, _ in first })
+            let keepers = wantedBy.values.reduce(into: [String: Int]()) { counts, names in
+                for name in names { counts[name, default: 0] += 1 }
+            }
             let large = synced.reduce(into: [String: DeckLargeFiles]()) { large, entry in
                 let names = LampPresentationLargeAssets.largeNames(in: [entry.deck])
                 guard !names.isEmpty else { return }
                 let held = decks.heldLargeFiles(of: entry)
                 // What removing would free: not a file another deck keeps.
-                let keptByOthers = decks.wantedSyncedAssets(of: stored.filter { $0.id != entry.id })
+                let own = wantedBy[entry.id] ?? []
+                let keptByOthers: (String) -> Bool = { name in
+                    (keepers[name] ?? 0) - (own.contains(name) ? 1 : 0) > 0
+                }
                 large[entry.id] = DeckLargeFiles(
                     isDownloading: decks.decksDownloadingLarge.contains(entry.id),
-                    heldBytes: held.filter { !keptByOthers.contains($0.name) }.reduce(0) { $0 + $1.bytes },
+                    heldBytes: held.filter { !keptByOthers($0.name) }.reduce(0) { $0 + $1.bytes },
                     isMissing: held.count < names.count
                 )
             }
