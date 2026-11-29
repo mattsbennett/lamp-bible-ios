@@ -319,6 +319,21 @@ final class CommentaryPanelReadTests: XCTestCase {
         }
     }
 
+    /// A read the reader has moved on from stops rather than reading the
+    /// rest of its range while holding the database's queue.
+    func testACancelledReadStops() async throws {
+        let id = "LATEC\(UUID().uuidString.prefix(6).uppercased())"
+        let seriesFull = try await installLateVolume(id: id, series: false)
+        let read = Task { () throws -> CommentaryPanelContent? in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try ModuleDatabase.shared.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: 1...2)
+        }
+        switch await read.result {
+        case .success: XCTFail("a cancelled read went on to the end")
+        case .failure(let error): XCTAssertTrue(error is CancellationError, "\(error)")
+        }
+    }
+
     /// A chapter's stored rows are found by the primary key, not the
     /// module's index, which could scan the whole series for each batch.
     func testStoredRowsAreFoundByTheirPrimaryKey() throws {

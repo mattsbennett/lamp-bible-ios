@@ -2493,6 +2493,29 @@ struct ToolPanelView: View {
     /// database first and then the user's, each in one read, and builds the
     /// rows there too. Applied only if the panel still asks for them: a
     /// later request's load may finish first.
+    /// The rows for `request`, bundled series first; nil if cancelled, which
+    /// is never taken for "not in the bundle". `@concurrent`, so it reads
+    /// off the main actor: with approachable concurrency a plain nonisolated
+    /// async function runs on its caller's.
+    @concurrent nonisolated private static func readCommentaryRows(
+        _ request: CommentaryPanelRequest,
+        bundled: BundledModuleDatabase,
+        user: ModuleDatabase
+    ) async -> (Bool, [CommentaryPanelRow])? {
+        let fromBundle = try? bundled.commentaryPanelPages(
+            seriesFull: request.series, bookNumber: request.book, chapters: request.chapters
+        )
+        if Task.isCancelled { return nil }
+        let content = fromBundle ?? (try? user.commentaryPanelPages(
+            seriesFull: request.series, bookNumber: request.book, chapters: request.chapters
+        ))
+        if Task.isCancelled { return nil }
+        guard let content else { return (false, []) }
+        return (true, CommentaryPanelPages.rows(
+            pages: content.pages, bodies: content.bodies, abbreviations: content.book.abbreviations
+        ))
+    }
+
     private func loadCommentaryContent(_ request: CommentaryPanelRequest) async {
         guard !request.series.isEmpty else {
             isCommentaryLoading = false
@@ -2503,17 +2526,11 @@ struct ToolPanelView: View {
         let userDatabase = moduleDatabase
         let bundledDb = BundledModuleDatabase.shared
 
-        let (coverage, rows) = await Task.detached(priority: .userInitiated) { () -> (Bool, [CommentaryPanelRow]) in
-            let content = (try? bundledDb.commentaryPanelPages(
-                seriesFull: request.series, bookNumber: request.book, chapters: request.chapters
-            )) ?? (try? userDatabase.commentaryPanelPages(
-                seriesFull: request.series, bookNumber: request.book, chapters: request.chapters
-            ))
-            guard let content else { return (false, []) }
-            return (true, CommentaryPanelPages.rows(
-                pages: content.pages, bodies: content.bodies, abbreviations: content.book.abbreviations
-            ))
-        }.value
+        // A child of this task, not a detached one, so the chapter change
+        // that cancels this task cancels the read too.
+        guard let (coverage, rows) = await Self.readCommentaryRows(request, bundled: bundledDb, user: userDatabase) else {
+            return
+        }
 
         // A chapter change cancels this task, but `commentaryRequest` here
         // still reads the inputs it was started with, so the comparison
