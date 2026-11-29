@@ -92,6 +92,18 @@ code is the authority; this file records what was decided and why.
 - `cacheFolders(kind: .commentary)` is kind-only, so a contested id needs no
   refusal on the phone.
 - Hashing in `gather()` follows the book pattern; measure with ESVSB.
+- `<module>` is one plain ASCII name, enforced by core's `kind(of:)` (from
+  the Mac's 7.2 work). A commentary with another id syncs no pictures: core
+  gives it no folders, and the install-time fetch skips it with that reason
+  rather than throwing.
+- Core's `settleExistingMedia` adds identical bytes already on the server to
+  `written`, books included; nothing on the phone.
+- Core downloads and installs in path order, so `Commentaries/<m>.lamp`
+  installs before `CommentaryMedia/<m>/…`. The install fetches only what
+  isn't on disk, but a planned member download doesn't check. Since a member
+  is planned only when its commentary was installed at gather time, a first
+  install takes its pictures once, by name. A reinstall in a pass, with
+  pictures missing on disk, can fetch them twice: accepted.
 
 ## Out of scope
 
