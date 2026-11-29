@@ -985,40 +985,7 @@ class BundledModuleDatabase {
     func getBundledCommentaryUnitsForChapter(seriesFull: String, book: Int, chapter: Int) throws -> [CommentaryUnit] {
         guard isAvailable else { return [] }
         return try read { db in
-            // Check if tables exist inline to avoid reentrancy
-            let hasSeriesTable = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='commentary_series'") ?? 0 > 0
-            let hasModules = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='modules'") ?? 0 > 0
-
-            // First find the commentary book
-            var commentaryBook: CommentaryBook? = nil
-
-            // Try new schema first
-            if hasSeriesTable && hasModules {
-                if let series = try CommentarySeries
-                    .filter(Column("name") == seriesFull)
-                    .fetchOne(db) {
-                    let moduleIds = try Row.fetchAll(db, sql: """
-                        SELECT id FROM modules WHERE series_id = ? AND type = 'commentary'
-                    """, arguments: [series.id]).compactMap { $0["id"] as String? }
-
-                    if !moduleIds.isEmpty {
-                        commentaryBook = try CommentaryBook
-                            .filter(moduleIds.contains(Column("module_id")))
-                            .filter(Column("book_number") == book)
-                            .fetchOne(db)
-                    }
-                }
-            }
-
-            // Fallback: direct series_full lookup
-            if commentaryBook == nil {
-                commentaryBook = try CommentaryBook
-                    .filter(Column("series_full") == seriesFull)
-                    .filter(Column("book_number") == book)
-                    .fetchOne(db)
-            }
-
-            guard let cb = commentaryBook else { return [] }
+            guard let cb = try Self.commentaryBook(seriesFull: seriesFull, bookNumber: book, in: db) else { return [] }
 
             // Get all units for this module, book, and chapter
             return try CommentaryUnit
@@ -1027,6 +994,43 @@ class BundledModuleDatabase {
                 .filter(Column("chapter") == chapter)
                 .order(Column("order_index"))
                 .fetchAll(db)
+        }
+    }
+
+    /// The volume a series, by name, has for a book: by `commentary_series`
+    /// and the series' modules where the bundle has them, else by
+    /// `commentary_books.series_full`. Inside a read, which it opens none of:
+    /// the queue isn't reentrant.
+    static func commentaryBook(seriesFull: String, bookNumber: Int, in db: Database) throws -> CommentaryBook? {
+        let hasSeriesTable = try db.tableExists("commentary_series")
+        let hasModules = try db.tableExists("modules")
+
+        if hasSeriesTable && hasModules,
+           let series = try CommentarySeries.filter(Column("name") == seriesFull).fetchOne(db) {
+            let moduleIds = try String.fetchAll(db, sql: """
+                SELECT id FROM modules WHERE series_id = ? AND type = 'commentary'
+            """, arguments: [series.id])
+            if !moduleIds.isEmpty, let book = try CommentaryBook
+                .filter(moduleIds.contains(Column("module_id")))
+                .filter(Column("book_number") == bookNumber)
+                .fetchOne(db) {
+                return book
+            }
+        }
+
+        return try CommentaryBook
+            .filter(Column("series_full") == seriesFull)
+            .filter(Column("book_number") == bookNumber)
+            .fetchOne(db)
+    }
+
+    /// The commentary panel's pages of a series for a chapter range, and the
+    /// stored rows it draws, in one read; none if the series lacks the book.
+    func commentaryPanelPages(seriesFull: String, bookNumber: Int, chapters: ClosedRange<Int>) throws -> CommentaryPanelContent? {
+        guard isAvailable else { return nil }
+        return try read { db in
+            guard let book = try Self.commentaryBook(seriesFull: seriesFull, bookNumber: bookNumber, in: db) else { return nil }
+            return try CommentaryPanelPages.load(in: db, book: book, series: seriesFull, chapters: chapters)
         }
     }
 

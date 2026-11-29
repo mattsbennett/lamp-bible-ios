@@ -2824,10 +2824,24 @@ class ModuleDatabase {
     /// Get commentary book info for a series (by full name) and book number
     func getCommentaryBookForSeries(seriesFull: String, bookNumber: Int) throws -> CommentaryBook? {
         try dbQueue.read { db in
-            try CommentaryBook
-                .filter(Column("series_full") == seriesFull)
-                .filter(Column("book_number") == bookNumber)
-                .fetchOne(db)
+            try Self.commentaryBook(seriesFull: seriesFull, bookNumber: bookNumber, in: db)
+        }
+    }
+
+    /// The volume a series, by name, has for a book, inside a read.
+    static func commentaryBook(seriesFull: String, bookNumber: Int, in db: Database) throws -> CommentaryBook? {
+        try CommentaryBook
+            .filter(Column("series_full") == seriesFull)
+            .filter(Column("book_number") == bookNumber)
+            .fetchOne(db)
+    }
+
+    /// The commentary panel's pages of a series for a chapter range, and the
+    /// stored rows it draws, in one read; none if the series lacks the book.
+    func commentaryPanelPages(seriesFull: String, bookNumber: Int, chapters: ClosedRange<Int>) throws -> CommentaryPanelContent? {
+        try dbQueue.read { db in
+            guard let book = try Self.commentaryBook(seriesFull: seriesFull, bookNumber: bookNumber, in: db) else { return nil }
+            return try CommentaryPanelPages.load(in: db, book: book, series: seriesFull, chapters: chapters)
         }
     }
 
@@ -2844,12 +2858,7 @@ class ModuleDatabase {
     func getCommentaryUnitsForChapterBySeries(seriesFull: String, book: Int, chapter: Int) throws -> [CommentaryUnit] {
         try dbQueue.read { db in
             // First find the module ID for this series + book combination
-            let commentaryBook = try CommentaryBook
-                .filter(Column("series_full") == seriesFull)
-                .filter(Column("book_number") == book)
-                .fetchOne(db)
-
-            guard let moduleId = commentaryBook?.moduleId else {
+            guard let moduleId = try Self.commentaryBook(seriesFull: seriesFull, bookNumber: book, in: db)?.moduleId else {
                 return []
             }
 
@@ -2866,11 +2875,7 @@ class ModuleDatabase {
     /// Check if a series has coverage for a specific book
     func seriesHasCoverageForBook(seriesFull: String, bookNumber: Int) throws -> Bool {
         try dbQueue.read { db in
-            let count = try CommentaryBook
-                .filter(Column("series_full") == seriesFull)
-                .filter(Column("book_number") == bookNumber)
-                .fetchCount(db)
-            return count > 0
+            try Self.commentaryBook(seriesFull: seriesFull, bookNumber: bookNumber, in: db) != nil
         }
     }
 
