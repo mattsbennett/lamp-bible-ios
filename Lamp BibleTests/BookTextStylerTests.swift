@@ -144,6 +144,48 @@ final class BookTextStylerTests: XCTestCase {
         XCTAssertEqual(BookTextStyler.footnoteURL("note 1"), URL(string: "lampbible://book-footnote/note%201"))
     }
 
+    /// What a view drawing the text reads back from a marker's link, and
+    /// nothing from any other.
+    func testAFootnoteURLReadsBackAsItsNote() throws {
+        XCTAssertEqual(BookTextStyler.footnoteID(in: try XCTUnwrap(BookTextStyler.footnoteURL("note 1"))), "note 1")
+        XCTAssertNil(BookTextStyler.footnoteID(in: try XCTUnwrap(URL(string: "lampbible://strongs/G3056"))))
+        XCTAssertNil(BookTextStyler.footnoteID(in: try XCTUnwrap(URL(string: "lampbible://verse/45005020"))))
+    }
+
+    // MARK: Blocks drawn outside a book
+
+    /// The numbers a document is given are the ones its blocks' markers
+    /// read: a commentary unit's own, `[7]` here, not a book's.
+    func testADocumentsMarkersReadTheNumbersItIsGiven() throws {
+        let content = BookAnnotatedText(
+            text: "A note here.",
+            footnoteReferences: [LampBookFootnoteReference(id: "n1", offset: 6)]
+        )
+        let document = BookSectionDocument(
+            sectionID: "unit", blocks: [BookContentBlock(type: "paragraph", content: content)],
+            footnoteNumbers: ["n1": 7], fontSize: 16, moduleID: "esvsb", containingKind: "commentary"
+        )
+        XCTAssertTrue(document.isStyledAhead(content))
+        let styled = document.text(for: content)
+        XCTAssertEqual(String(styled.characters), "A note[7] here.")
+        let marker = try XCTUnwrap(attributes(of: "[7]", in: styled))
+        XCTAssertEqual(marker[LampBookTextAttributes.Footnote.self], LampBookFootnoteMark(id: "n1", number: 7, isMarker: true))
+        XCTAssertEqual(marker.link, URL(string: "lampbible://book-footnote/n1"))
+        XCTAssertEqual(document.footnoteIDs, ["n1"])
+    }
+
+    /// The tool panel's text as it is set, down to its smallest size, 12,
+    /// below a book's smallest, 13.
+    func testAToolStyleKeepsThePanelsSizeUnclamped() {
+        let small = BookTextStyle.tool(LampToolText(size: 12, typeface: "sansSerif", lineSpacing: 3))
+        XCTAssertEqual(small.fontSize, 12)
+        XCTAssertEqual(small.lineSpacing, 3)
+        XCTAssertEqual(small.typeface, .sansSerif)
+        XCTAssertEqual(BookTextStyle.tool(LampToolText(size: 24, typeface: "serif", lineSpacing: 16)).fontSize, 24)
+        // A book's own style still keeps to a book's scale.
+        XCTAssertEqual(BookTextStyle(fontSize: 12, lineSpacing: 3, typeface: .serif).fontSize, 13)
+    }
+
     // MARK: A look by eye
 
     /// Small capitals in the faces the reader draws them in, beside the same

@@ -351,6 +351,50 @@ final class BookFigurePartsTests: XCTestCase {
         XCTAssertTrue(document.isStyledAhead(BookAnnotatedText(text: "Before the figure.")))
     }
 
+    /// A section read from its JSON is the one its decoded blocks make: the
+    /// same blocks, passages, footnotes, headings and anchors, and every text
+    /// styled ahead the same, its markers numbered as given.
+    func testTheTwoDocumentInitsAgree() throws {
+        let json = #"[{"type": "paragraph", "content": {"text": "A noted line.", "footnote_refs": "#
+            + #"[{"id": "n2", "offset": 7}, {"id": "n1", "offset": 13}]}}, "#
+            + Self.sectionJSON.dropFirst()
+        let blocks = LampPortableBookJSON.decodeArray(json, as: BookContentBlock.self).items
+        XCTAssertEqual(blocks.count, Self.blocks.count + 1)
+        let keys = [try JSONDecoder().decode(BookScriptureRange.self, from: Data(#"{"sv": 1001001, "ev": 1001005, "label": "Gen 1"}"#.utf8))]
+        let numbers = ["n1": 1, "n2": 2]
+        let fromJSON = BookSectionDocument(
+            sectionID: "s1", contentJSON: json, keyScriptures: keys,
+            footnoteNumbers: numbers, fontSize: 18, moduleID: "book"
+        )
+        let fromBlocks = BookSectionDocument(
+            sectionID: "s1", blocks: blocks, keyScriptures: keys,
+            footnoteNumbers: numbers, fontSize: 18, moduleID: "book"
+        )
+
+        XCTAssertEqual(fromJSON.blocks, fromBlocks.blocks)
+        XCTAssertEqual(fromJSON.blocks, blocks)
+        XCTAssertEqual(fromJSON.footnoteIDs, ["n2", "n1"])
+        XCTAssertEqual(fromJSON.footnoteIDs, fromBlocks.footnoteIDs)
+        XCTAssertEqual(fromJSON.headings, fromBlocks.headings)
+        XCTAssertEqual(fromJSON.references, fromBlocks.references)
+        XCTAssertEqual(fromJSON.references.count, 3)
+        XCTAssertEqual(fromJSON.anchorByID, fromBlocks.anchorByID)
+        XCTAssertEqual(fromJSON.styler.containingKind, "book")
+        XCTAssertEqual(fromBlocks.styler.containingKind, "book")
+
+        let drawn = LampBookSectionIndex(blocks: blocks).annotatedTexts
+            + blocks.filter(BookFigureParts.drawsMoreThanIndexed).flatMap(BookFigureParts.drawnTexts(of:))
+        XCTAssertGreaterThan(drawn.count, 10)
+        for content in drawn {
+            XCTAssertTrue(fromJSON.isStyledAhead(content), content.text)
+            XCTAssertTrue(fromBlocks.isStyledAhead(content), content.text)
+            XCTAssertEqual(fromJSON.text(for: content), fromBlocks.text(for: content), content.text)
+        }
+        XCTAssertEqual(String(fromJSON.text(for: blocks[0].content).characters), "A noted[2] line.[1]")
+        XCTAssertFalse(fromJSON.isStyledAhead(BookAnnotatedText(text: "Not in the section.")))
+        XCTAssertFalse(fromBlocks.isStyledAhead(BookAnnotatedText(text: "Not in the section.")))
+    }
+
     // MARK: Seen
 
     /// The figure drawn as the reader draws it, light and dark, saved where
