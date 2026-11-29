@@ -736,12 +736,55 @@ func placedFootnotes() {
                             let parts = r as? [Any] ?? []
                             check(parts.first as? String == "Before.[^1]\n\n[^1]: Note\n\nAfter **it**.", "footnotes written close to prose keep their place (read: \(String(describing: parts.first).debugDescription))")
                             check((parts.last as? [String])?.last == "After <strong>it</strong>.", "and the prose after them is read as prose (read: \(String(describing: parts.last)))")
-                            markerClicks()
+                            definitionLines()
                         }
                     }
                 }
             }
         }
+    }
+}
+
+// A footnote's definition is read a line at a time as inline Markdown, as
+// core's LampProse reads it: nothing a line starts with makes it a block,
+// and no mark or link runs from one line into the next.
+func definitionLines() {
+    print("-- a footnote's lines read one at a time")
+    let docs = [
+        "Body[^1].\n\n[^1]: ```\n    code",
+        "Body[^1].\n\n[^1]: see [John\n    3:16](lampbible://verse/43003016)",
+        "Body[^1].\n\n[^1]: one\n    - a\n    # b",
+        "Body[^1].\n\n[^1]: *a\n    b*",
+    ]
+    let literal = String(data: try! JSONSerialization.data(withJSONObject: docs), encoding: .utf8)!
+    js("""
+        var a = window.editorAPI;
+        var docs = \(literal);
+        docs.map(doc => {
+          a.load(doc);
+          var d = document.querySelector('.footnote-definition');
+          return [a.getContent(), d.innerText,
+                  d.querySelectorAll('pre, code, a, ul, ol, li, h1, h2, em, strong').length,
+                  document.querySelectorAll('.tiptap > pre, .tiptap > ul, .tiptap > h1').length]
+        })
+        """) { r in
+        let rows = r as? [[Any]] ?? []
+        guard rows.count == docs.count else { check(false, "footnote lines read (read: \(String(describing: r)))"); exit(1) }
+        let indent = String(repeating: "\u{00A0}", count: 4)
+        let shown = [
+            "[1] ```\n\(indent)code",
+            "[1] see [John\n\(indent)3:16](lampbible://verse/43003016)",
+            "[1] one\n\(indent)- a\n\(indent)# b",
+            "[1] *a\n\(indent)b*",
+        ]
+        let what = ["``` after [^n]: is text, not a fence", "a link split over two lines is no link",
+                    "- a and # b on later lines are text, not a list or a heading", "*a and b* across lines are no emphasis"]
+        for (index, row) in rows.enumerated() {
+            check(row.count == 4 && row[0] as? String == docs[index], "\(what[index]), and comes back as written (read: \(String(describing: row.first).debugDescription))")
+            check(row.count == 4 && row[1] as? String == shown[index], "\(what[index]): shown as typed (read: \(String(describing: row.dropFirst().first).debugDescription))")
+            check(row.count == 4 && row[2] as? Int == 0 && row[3] as? Int == 0, "\(what[index]): no mark, link or block drawn (read: \(row.dropFirst(2)))")
+        }
+        markerClicks()
     }
 }
 
