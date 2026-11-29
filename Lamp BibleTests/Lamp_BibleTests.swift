@@ -8987,6 +8987,60 @@ extension LibrarySyncPassTests {
         XCTAssertFalse(FileManager.default.fileExists(atPath: commentaryFolder(study).appendingPathComponent("plate.jpg").path))
     }
 
+    /// A picture whose name differs only in case from one kept here is the
+    /// same file to the phone's volume: it isn't taken, so neither replaces
+    /// the other, pass after pass.
+    func testACommentarysPictureDifferingOnlyInCaseDoesntReplaceOneHere() async throws {
+        let study = "\(moduleId!)-study"
+        defer { removeCommentary(study) }
+        try saveCommentary(study)
+        let plate = try LampSyncFolderLayout.commentaryMediaPath(moduleID: study, filename: "plate.jpg")
+        try await publishElsewhere(plate, Data("the plate".utf8))
+        guard case .synced = try await pass().run() else { return XCTFail("the first pass syncs") }
+
+        let upper = try LampSyncFolderLayout.commentaryMediaPath(moduleID: study, filename: "Plate.jpg")
+        try await publishElsewhere(upper, Data("another plate".utf8))
+        // Refused, and said so, rather than left to the volume: the copy
+        // here and the one arriving are one file to it.
+        do {
+            _ = try await pass().run()
+            XCTFail("the pass says it left one out")
+        } catch LibrarySyncError.incomplete(let failures) {
+            XCTAssertTrue(failures.contains { $0.contains("differs only in case from plate.jpg") }, "\(failures)")
+        }
+        _ = try? await pass().run()
+
+        let folder = commentaryFolder(study)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["plate.jpg"])
+        XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("plate.jpg")), Data("the plate".utf8))
+        XCTAssertNil(try database.syncFileRecord(source: source, path: upper), "not taken")
+        let lower = await server.file(plate), other = await server.file(upper)
+        XCTAssertEqual(lower?.data, Data("the plate".utf8), "both stay on the server")
+        XCTAssertEqual(other?.data, Data("another plate".utf8))
+    }
+
+    /// The fetch a commentary's install makes in a pass tells its folder
+    /// apart from the commentaries the library names too: one whose ID
+    /// differs only in case, removed from this device or never here, shares
+    /// its folder, so nothing is fetched.
+    func testACommentaryInstalledByAPassFetchesNothingBesideACaseTwinTheLibraryNames() async throws {
+        let study = "\(moduleId!)-study"
+        defer { removeCommentary(study) }
+        try await publishElsewhere(
+            try LampSyncFolderLayout.commentaryMediaPath(moduleID: study.uppercased(), filename: "map.jpg"),
+            Data("a removed commentary's".utf8)
+        )
+        try await publishElsewhere("Commentaries/\(study).lamp", try commentaryFile(study, pictures: ["plate.jpg"]))
+        let plate = try LampSyncFolderLayout.commentaryMediaPath(moduleID: study, filename: "plate.jpg")
+        _ = await server.seed(plate, Data("the plate".utf8))
+
+        _ = try await pass().run()
+
+        XCTAssertEqual(try database.getModule(id: study)?.type, .commentary, "installed")
+        let fetches = await server.fetches.filter { $0 == plate }
+        XCTAssertEqual(fetches, [], "no picture fetched into a folder it would share")
+    }
+
     /// A commentary the pass installs fetches its pictures by name as it is
     /// installed, once, beside the commentary: the pass itself withholds
     /// them, its commentary not held here when it gathered.
