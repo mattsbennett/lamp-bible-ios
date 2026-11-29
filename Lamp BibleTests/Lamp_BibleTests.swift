@@ -8987,6 +8987,30 @@ extension LibrarySyncPassTests {
         XCTAssertFalse(FileManager.default.fileExists(atPath: commentaryFolder(study).appendingPathComponent("plate.jpg").path))
     }
 
+    /// A folder where a picture would go, made in Files, is never removed
+    /// to make way for it, with what is in it: the picture isn't taken, and
+    /// the pass says why.
+    func testAPicturesPlaceHoldingAFolderKeepsTheFolder() async throws {
+        let study = "\(moduleId!)-study"
+        defer { removeCommentary(study) }
+        try saveCommentary(study)
+        let folder = commentaryFolder(study).appendingPathComponent("plate.jpg", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let kept = folder.appendingPathComponent("mine.txt")
+        try Data("the reader's".utf8).write(to: kept)
+        let plate = try LampSyncFolderLayout.commentaryMediaPath(moduleID: study, filename: "plate.jpg")
+        try await publishElsewhere(plate, Data("the plate".utf8))
+
+        do {
+            _ = try await pass().run()
+            XCTFail("the pass says it left one out")
+        } catch LibrarySyncError.incomplete(let failures) {
+            XCTAssertTrue(failures.contains { $0.contains("a folder on this device") }, "\(failures)")
+        }
+        XCTAssertEqual(try Data(contentsOf: kept), Data("the reader's".utf8), "the folder and what is in it stay")
+        XCTAssertNil(try database.syncFileRecord(source: source, path: plate), "not taken")
+    }
+
     /// A picture whose name differs only in case from one kept here is the
     /// same file to the phone's volume: it isn't taken, so neither replaces
     /// the other, pass after pass.

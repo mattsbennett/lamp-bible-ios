@@ -68,6 +68,9 @@ enum LibrarySyncError: LocalizedError, Equatable {
     /// taken, it would replace the other, and the next pass would take that
     /// one back over it. Neither is replaced; both stay on the server.
     case mediaNameTaken(String, by: String)
+    /// A picture whose place here holds a folder, which the reader may have
+    /// made in Files: never removed to make way, with whatever is in it.
+    case mediaPlaceIsAFolder(String)
     /// Another module here is called `writing`, the writing collection's name
     /// on the server since bundle format 4: so the collection cannot take
     /// it, or what arrives as the collection would be taken into that module.
@@ -86,6 +89,8 @@ enum LibrarySyncError: LocalizedError, Equatable {
             return "\(path) has nowhere on this device it can be kept."
         case .mediaNameTaken(let path, let held):
             return "\(path) differs only in case from \(held), already on this device, so it isn't taken."
+        case .mediaPlaceIsAFolder(let path):
+            return "\(path) isn't taken: a folder on this device is where it would go."
         case .writingCollectionNotRenamed:
             return "Your writing couldn’t take its new name, “writing”, because another module on this device already has it. Remove the module called “writing”, then sync. Nothing was changed."
         }
@@ -1142,6 +1147,13 @@ final class PhonePassLibrary: LampSyncPassLibrary {
             if LampSyncFolderLayout.kind(of: path) == .commentaryMedia,
                let held = Self.otherSpelling(of: local) {
                 throw LibrarySyncError.mediaNameTaken(path, by: held)
+            }
+            // A folder where the picture goes is the reader's, made in
+            // Files, not an older copy: removed to make way, it went with
+            // everything in it (found by Codex).
+            var isFolder: ObjCBool = false
+            if FileManager.default.fileExists(atPath: local.path, isDirectory: &isFolder), isFolder.boolValue {
+                throw LibrarySyncError.mediaPlaceIsAFolder(path)
             }
             try FileManager.default.createDirectory(
                 at: local.deletingLastPathComponent(), withIntermediateDirectories: true
