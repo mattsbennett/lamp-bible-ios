@@ -69,9 +69,13 @@ code is the authority; this file records what was decided and why.
    read); module path `Commentaries/<id>.lamp`; install and `localURL`
    through core; kept-off widened to "core gives this module no folder
    here"; delete keeps the file; a commentary installed in the pass joins
-   the list; `isPlanned` true only for a `CommentaryMedia/<m>/…` member
-   whose `<m>` is installed here as a commentary (core-56), so a removed or
-   manifest-only commentary never costs the phone its pictures. Tests: a removed book's leftover beside a
+   the list; `isPlanned` true for `.commentaryMedia`, and `gather()` puts in
+   `Gathered.withheld` every `CommentaryMedia/<m>/…` member whose `<m>` is
+   not installed here as a commentary when the pass gathers (core-56: 7.1
+   adds no per-path planning hook, and `plannedKinds` takes a kind). A
+   withheld path is neither fetched, published nor recorded, and stays a
+   member, so a removed or manifest-only commentary never costs the phone
+   its pictures. Tests: a removed book's leftover beside a
    same-id commentary never reaches `CommentaryMedia/`; a second pass brings
    nothing; removing
    the commentary leaves the server file and its membership; a member of a
@@ -86,12 +90,15 @@ code is the authority; this file records what was decided and why.
 - First sync fetches a commentary's pictures twice (planned as members,
   then by the install), as books do: accepted, and recorded by core.
 - A commentary the phone doesn't hold has none of its pictures planned, so
-  a removed commentary's pictures don't come down to phones. A leftover in
-  an uninstalled commentary's kind-only folder may still be gathered:
-  harmless (same id, same kind, create-only).
+  a removed commentary's pictures don't come down to phones. Withheld by
+  path, a leftover in an uninstalled commentary's kind-only folder isn't
+  published either.
 - `cacheFolders(kind: .commentary)` is kind-only, so a contested id needs no
   refusal on the phone.
 - Hashing in `gather()` follows the book pattern; measure with ESVSB.
+- Each row in the panel keeps its own verse label ("v. 3"); the Mac
+  heads a run where the start verse changes. Same text, each app's style
+  (core-56).
 - `<module>` is one plain ASCII name, enforced by core's `kind(of:)` (from
   the Mac's 7.2 work). A commentary with another id syncs no pictures: core
   gives it no folders, and the install-time fetch skips it with that reason
