@@ -218,6 +218,18 @@ final class BookTableFramesTests: XCTestCase {
         XCTAssertGreaterThan(widths[0], widths[1], "the longer word keeps the wider column")
     }
 
+    /// Every minimum past an equal split: the columns share the width, the
+    /// wider word keeping the wider column, rather than asking for 370 pt
+    /// of 300 in a table that doesn't scroll (Codex).
+    func testMinimumsPastAnEqualSplitStillFitTheWidth() {
+        let widths = BookTableFrames.columnWidths(
+            available: 300, shares: [0.2, 0.4, 0.4], minimums: [150, 110, 110], narrowest: 44
+        )
+        XCTAssertEqual(widths.reduce(0, +), 300, accuracy: 0.001)
+        XCTAssertGreaterThanOrEqual(widths[0], widths[1])
+        XCTAssertTrue(widths.allSatisfy { $0 >= 44 })
+    }
+
     /// Room for every minimum: each is kept, and a column the first
     /// widening squeezed below its own is held there too. Widening the
     /// first alone left the third 133 pt against its 150.

@@ -98,6 +98,18 @@ last has no unit test: it is view state, a counter `select` and
 the moment between tapping a link to another book and that book's
 sections being read, a lookup of a few milliseconds.
 
+Codex's review of those fixes found two more, both fixed: three columns
+whose minimums each passed an equal split still asked for more than the
+reader had, and now shrink toward an equal split; and a picture still
+loading held a fixed 200 pt, so a link that landed on a figure's later
+part could be pushed off screen when it arrived. A picture whose size the
+book records now holds its own shape while it loads. Left: one whose size
+isn't recorded still holds 200 pt. Trigger: a link to a figure's part
+below such a picture, fetched from the web, much taller or shorter than
+200 pt. Impact: the part lands off screen by the difference. Stays: the
+fix is the book recording its pictures' sizes, which core's compiler can
+do; the reader has nothing to measure until the picture arrives.
+
 ## Known gaps left for later
 
 - Following a link inside a book overwrites the saved reading position, and
