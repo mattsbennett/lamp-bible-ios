@@ -1481,6 +1481,13 @@ class TranslationDatabase {
     private let coverageLock = NSLock()
     /// The installed translations' IDs, read once, forgotten with coverage.
     private var installed: [String]?
+    /// Each translation's own book names, read once, forgotten with coverage.
+    /// The reader names the chapters either side of it, and its title, on
+    /// every redraw — every frame of the toolbars showing or going — so
+    /// these must not be a query each.
+    private var ownNames: [String: [Int: String]] = [:]
+    /// The English names of the books, from the bundle, which doesn't change.
+    private var englishNames: [Int: String] = [:]
 
     private init() {}
 
@@ -1557,6 +1564,7 @@ class TranslationDatabase {
         coverageLock.lock()
         coverage.removeAll()
         installed = nil
+        ownNames.removeAll()
         coverageGeneration &+= 1
         coverageLock.unlock()
     }
@@ -1843,27 +1851,56 @@ class TranslationDatabase {
     /// stay in English, the interface's language.
     func ownBookName(_ book: Int, translationId: String?) -> String? {
         let translationId = translationId.map(held)
-        guard let translationId, !translationId.isEmpty,
-              let name = try? getTranslationBook(translationId: translationId, bookNumber: book)?.name,
-              !name.isEmpty else { return nil }
-        return name
+        guard let translationId, !translationId.isEmpty else { return nil }
+        return ownBookNames(translationId: translationId)[book]
     }
 
     /// The translation's own name for a book, else the English one.
     func bookName(_ book: Int, translationId: String?) -> String? {
         let translationId = translationId.map(held)
-        return ownBookName(book, translationId: translationId)
-            ?? (try? BundledModuleDatabase.shared.getBook(id: book))?.name
+        return ownBookName(book, translationId: translationId) ?? englishBookName(book)
+    }
+
+    /// A book's English name, read from the bundle once.
+    private func englishBookName(_ book: Int) -> String? {
+        coverageLock.lock()
+        if let known = englishNames[book] {
+            coverageLock.unlock()
+            return known
+        }
+        coverageLock.unlock()
+        guard let name = (try? bundledDb.getBook(id: book))?.name else { return nil }
+        coverageLock.lock()
+        englishNames[book] = name
+        coverageLock.unlock()
+        return name
     }
 
     /// Every book's own name in a translation, by book number, for lists.
+    /// Read once per translation, and again after one is installed, replaced
+    /// or removed.
     func ownBookNames(translationId: String) -> [Int: String] {
         let translationId = held(translationId)
+        coverageLock.lock()
+        if let known = ownNames[translationId] {
+            coverageLock.unlock()
+            return known
+        }
+        let generation = coverageGeneration
+        coverageLock.unlock()
         let read = { (db: Database) in
             try LampTranslationCoverage.bookNames(in: db, translationID: translationId)
         }
-        return (try? (bundledDb.isTranslationBundled(id: translationId)
-            ? bundledDb.read(read) : userDb.read(read))) ?? [:]
+        // A failed read answers nothing and keeps nothing, so the next asks again.
+        guard let names = try? (bundledDb.isTranslationBundled(id: translationId)
+            ? bundledDb.read(read) : userDb.read(read)) else { return [:] }
+        coverageLock.lock()
+        // As for coverage: a translation changed during the read isn't kept.
+        if generation == coverageGeneration {
+            ownNames[translationId] = names
+        }
+        coverageLock.unlock()
+        return names
     }
 
     // MARK: - Navigation Helpers
