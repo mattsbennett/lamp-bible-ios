@@ -1,5 +1,7 @@
 import XCTest
+import GRDB
 import LampCore
+import LampModuleKit
 @testable import Lamp_Bible
 
 /// The commentary panel's rows from core's pages: how they fold, and what is
@@ -195,5 +197,172 @@ final class CommentaryPanelPagesTests: XCTestCase {
         ])
         XCTAssertEqual(rows.map(\.index), [0, 1])
         XCTAssertEqual(rows.map(\.body.id), rows.map(\.unit.unitID))
+    }
+}
+
+/// The panel's read: core's pages of a commentary installed here, and the
+/// stored row of each unit, from the user's database and the bundled one.
+final class CommentaryPanelReadTests: XCTestCase {
+    private var installed: [String] = []
+
+    override func tearDown() {
+        let database = ModuleDatabase.shared
+        for id in installed {
+            try? database.deleteAllEntriesForModule(moduleId: id)
+            try? database.deleteModule(id: id)
+            try? database.write { db in
+                try db.execute(sql: "DELETE FROM commentary_series WHERE id = ?", arguments: [id])
+            }
+        }
+        installed = []
+        super.tearDown()
+    }
+
+    /// Core's `lateVolume` (LampCommentaryReaderTests), as a 2.3 volume of
+    /// John: a section on 1:1 whose subsection, and the passage and note
+    /// under it, start in chapter 2; a passage on 1:20 whose only note is
+    /// on 2:10; a note on 1:22 after it.
+    private static func lateVolume(id: String, seriesFull: String) -> String {
+        #"""
+        {"meta":{"schemaVersion":"2.3","id":"\#(id)","type":"commentary","seriesAbbrev":"LATE","seriesFull":"\#(seriesFull)","title":"John"},
+         "book":"John","bookNumber":43,
+         "chapters":[{"chapter":1,
+           "sections":[{"title":"The Word made flesh","sv":43001001,
+             "subsections":[{"title":"The wedding at Cana","sv":43002001,
+               "pericopae":[{"title":"Water into wine","sv":43002001,
+                 "verses":[{"sv":43002003,"commentary":{"text":"They have no wine."}}]}]}]}],
+           "pericopae":[{"title":"Passage on one","sv":43001020,
+             "verses":[{"sv":43002010,"commentary":{"text":"Filed a chapter later."}}]}],
+           "verses":[{"sv":43001022,"commentary":{"text":"A note after the passage."}}]}]}
+        """#
+    }
+
+    /// Installs the volume as itself, or in a series file, whose units the
+    /// phone names `<module>:<id>`; gives the series name it's read by.
+    private func installLateVolume(id: String, series: Bool) async throws -> String {
+        let seriesFull = "Late Notes \(id)"
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let volumes = folder.appendingPathComponent("volumes", isDirectory: true)
+        try FileManager.default.createDirectory(at: volumes, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let compiled = folder.appendingPathComponent("\(id).lamp")
+        if series {
+            let manifest = #"""
+                {"meta": {"schemaVersion": "1.0", "id": "\#(id)", "type": "commentary-series", "name": "\#(seriesFull)", "abbreviation": "LATE"},
+                 "volumes": [{"id": "\#(id)_John", "book": "John", "bookNumber": 43, "title": "John"}]}
+                """#
+            try Data(manifest.utf8).write(to: folder.appendingPathComponent("series.json"))
+            try Data(Self.lateVolume(id: "\(id)_John", seriesFull: seriesFull).utf8)
+                .write(to: volumes.appendingPathComponent("\(id)_John.json"))
+            _ = try LampModuleCompiler().compileSeries(
+                seriesURL: folder.appendingPathComponent("series.json"), volumesDirectory: volumes, destinationURL: compiled
+            )
+        } else {
+            _ = try LampModuleCompiler().compile(
+                data: Data(Self.lateVolume(id: id, seriesFull: seriesFull).utf8),
+                sourceFilename: "\(id).json", destinationURL: compiled
+            )
+        }
+        installed.append(id)
+        try await ModuleSyncManager.shared.importModuleFromFile(url: compiled, moduleType: .commentary)
+        return seriesFull
+    }
+
+    /// The units a chapter held by the query the panel read before core did,
+    /// frozen here.
+    private static func frozenChapter(module: String, book: Int, chapter: Int, in db: Database) throws -> [String] {
+        try String.fetchAll(db, sql: """
+            SELECT id FROM commentary_units WHERE module_id = ? AND book = ? AND chapter = ? ORDER BY order_index
+            """, arguments: [module, book, chapter])
+    }
+
+    /// Chapter 2 of the volume read from the user's database, as a volume
+    /// and in a series file: core's units in order with the sections above
+    /// them, each with its stored row, and the chapters' units the ones the
+    /// panel's old query gave.
+    func testAnInstalledVolumeGivesCoresPagesAndEveryBody() async throws {
+        let suffix = UUID().uuidString.prefix(6).uppercased()
+        for (id, series) in [("LATEV\(suffix)", false), ("LATES\(suffix)", true)] {
+            let seriesFull = try await installLateVolume(id: id, series: series)
+            let content = try XCTUnwrap(
+                try ModuleDatabase.shared.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: 2...2), id
+            )
+            XCTAssertEqual(content.book.moduleId, id)
+            let page = try XCTUnwrap(content.pages.first, id)
+            XCTAssertEqual(content.pages.count, 1)
+            XCTAssertEqual(page.units.map(\.title), ["The wedding at Cana", "Water into wine", nil, nil], id)
+            XCTAssertEqual(page.units.map(\.commentary), [nil, nil, "They have no wine.", "Filed a chapter later."], id)
+            XCTAssertEqual(page.ancestors.map(\.title), ["The Word made flesh", "Passage on one"], id)
+            XCTAssertEqual(page.units.map { content.bodies[$0.unitID]?.id }, page.units.map(\.unitID), "\(id): a body for every unit")
+            if series {
+                XCTAssertTrue(page.units.allSatisfy { $0.unitID.hasPrefix("\(id):") }, "a series' units are named for it")
+            }
+
+            let range = try XCTUnwrap(
+                try ModuleDatabase.shared.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: 1...2)
+            )
+            try ModuleDatabase.shared.read { db in
+                for (chapter, page) in zip(1...2, range.pages) {
+                    XCTAssertEqual(
+                        page.units.map(\.unitID),
+                        try Self.frozenChapter(module: id, book: 43, chapter: chapter, in: db),
+                        "\(id) chapter \(chapter)"
+                    )
+                }
+            }
+            let rows = CommentaryPanelPages.rows(pages: range.pages, bodies: range.bodies, abbreviations: nil)
+            XCTAssertEqual(rows.map { $0.unit.title ?? $0.unit.commentary ?? "" }, [
+                "The Word made flesh", "Passage on one", "A note after the passage.",
+                "Water into wine", "They have no wine.", "Filed a chapter later.",
+            ], id)
+            XCTAssertEqual(rows.count > 3 ? rows[3].outlineTrail : nil, ["The wedding at Cana"], id)
+        }
+    }
+
+    /// A series this database lacks, or a book its series lacks, gives none.
+    func testASeriesWithoutTheBookGivesNone() async throws {
+        let id = "LATEN\(UUID().uuidString.prefix(6).uppercased())"
+        let seriesFull = try await installLateVolume(id: id, series: false)
+        XCTAssertNotNil(try ModuleDatabase.shared.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: 1...1))
+        XCTAssertNil(try ModuleDatabase.shared.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 1, chapters: 1...1))
+        XCTAssertNil(try ModuleDatabase.shared.commentaryPanelPages(seriesFull: "No such \(id)", bookNumber: 43, chapters: 1...1))
+    }
+
+    /// Each bundled series: a chapter's units are the ones the old query
+    /// gave, each with its stored row. Nothing in them has a parent, so
+    /// nothing stands above and nothing folds.
+    func testEachBundledSeriesGivesItsChapter() throws {
+        let bundled = BundledModuleDatabase.shared
+        let names = try bundled.getBundledCommentarySeriesNames()
+        guard !names.isEmpty else { throw XCTSkip("The bundle holds no commentary series") }
+        for name in names {
+            let found = try bundled.read { db -> (CommentaryBook, Int)? in
+                for number in 1...66 {
+                    guard let book = try BundledModuleDatabase.commentaryBook(seriesFull: name, bookNumber: number, in: db),
+                          let chapter = try Int.fetchOne(db, sql: """
+                              SELECT chapter FROM commentary_units
+                              WHERE module_id = ? AND book = ? AND chapter IS NOT NULL ORDER BY order_index LIMIT 1
+                              """, arguments: [book.moduleId, number])
+                    else { continue }
+                    return (book, chapter)
+                }
+                return nil
+            }
+            let (book, chapter) = try XCTUnwrap(found, "\(name) has no chapter")
+            let content = try XCTUnwrap(
+                try bundled.commentaryPanelPages(seriesFull: name, bookNumber: book.bookNumber, chapters: chapter...chapter), name
+            )
+            XCTAssertEqual(content.book.moduleId, book.moduleId)
+            let page = try XCTUnwrap(content.pages.first)
+            XCTAssertFalse(page.units.isEmpty, name)
+            let frozen = try bundled.read { db in
+                try Self.frozenChapter(module: book.moduleId, book: book.bookNumber, chapter: chapter, in: db)
+            }
+            XCTAssertEqual(page.units.map(\.unitID), frozen, name)
+            XCTAssertEqual(page.ancestors.count, 0, name)
+            XCTAssertEqual(page.units.map { content.bodies[$0.unitID]?.id }, page.units.map(\.unitID), "\(name): a body for every unit")
+            let rows = CommentaryPanelPages.rows(pages: content.pages, bodies: content.bodies, abbreviations: nil)
+            XCTAssertEqual(rows.count, page.units.count, name)
+        }
     }
 }

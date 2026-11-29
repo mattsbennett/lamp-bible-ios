@@ -7,6 +7,7 @@
 //
 
 import Foundation
+import GRDB
 import LampCore
 
 /// A unit as the commentary panel draws it: core's unit, which says where it
@@ -99,5 +100,63 @@ enum CommentaryPanelPages {
     private static func title(_ title: String?) -> String? {
         guard let title = title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else { return nil }
         return title
+    }
+}
+
+/// What the panel reads for one series, book and chapter range: the pages
+/// core gives, and the stored rows the cell draws.
+struct CommentaryPanelContent {
+    /// The series' volume for the book, for its abbreviations.
+    let book: CommentaryBook
+    /// One per chapter of the range, in order.
+    let pages: [LampCommentaryPage]
+    /// The stored rows of the pages' units, by `unitID`.
+    let bodies: [String: CommentaryUnit]
+}
+
+extension CommentaryPanelPages {
+    /// Stored rows are asked for this many ids at a time, under SQLite's
+    /// limit on a statement's arguments.
+    static let batch = 500
+
+    /// The pages of `chapters` in `book`'s module, read in `db` as core reads
+    /// them, and the stored row of each of their units.
+    ///
+    /// Each chapter is its own page, without the passages an earlier chapter
+    /// starts: over a range those would list a unit twice. The stored rows
+    /// are matched by `unitID`, the id as stored: core's `id` adds its
+    /// module again, and the phone already names a series' units
+    /// `<module>:<id>`. They are fetched here only to be drawn, until core
+    /// 6.2's unit carries its stored columns; that deletes this fetch.
+    ///
+    /// Opens no read of its own, so it runs inside the caller's.
+    static func load(
+        in db: Database,
+        book: CommentaryBook,
+        series: String,
+        chapters: ClosedRange<Int>
+    ) throws -> CommentaryPanelContent {
+        let module = LampCommentaryReader.Module(
+            id: book.moduleId,
+            name: book.seriesFull ?? series,
+            abbreviation: book.seriesAbbrev
+        )
+        let pages = try chapters.map { chapter in
+            try LampCommentaryReader.page(
+                in: db, module: module, bookNumber: book.bookNumber, chapterNumber: chapter,
+                reference: nil, includingEarlierPassages: false
+            )
+        }
+        let ids = Array(Set(pages.flatMap { $0.units.map(\.unitID) })).sorted()
+        var bodies: [String: CommentaryUnit] = [:]
+        for start in stride(from: 0, to: ids.count, by: batch) {
+            let chunk = Array(ids[start..<min(start + batch, ids.count)])
+            let stored = try CommentaryUnit
+                .filter(Column("module_id") == book.moduleId)
+                .filter(chunk.contains(Column("id")))
+                .fetchAll(db)
+            for unit in stored { bodies[unit.id] = unit }
+        }
+        return CommentaryPanelContent(book: book, pages: pages, bodies: bodies)
     }
 }
