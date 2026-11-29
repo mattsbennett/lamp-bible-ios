@@ -54,67 +54,24 @@ enum CommentaryPanelPages {
     ///
     /// The range is folded at once, so a heading ending one chapter folds into
     /// the next chapter's first row where it is that row's parent. A row's
-    /// trail is its folded headings, except on each chapter's first row,
-    /// which also names the sections above it not drawn anywhere else in the
-    /// list (`openingTitles`).
+    /// trail is core's: the sections the range starts inside that it is the
+    /// first row under (`Row.opening`, each named once and told apart by unit
+    /// id, not title), then its folded headings.
     static func rows(
         pages: [LampCommentaryPage],
         abbreviations: [CommentaryAbbreviation]?
     ) -> [CommentaryPanelRow] {
         var outline = LampCommentaryOutline()
         for page in pages { outline.add(page) }
-
-        var chapterOf: [String: Int] = [:]
-        for (number, page) in pages.enumerated() {
-            for unit in page.units where chapterOf[unit.id] == nil {
-                chapterOf[unit.id] = number
-            }
-        }
-        let folded = outline.rows(of: pages.flatMap(\.units))
-
-        var drawn = Set(folded.compactMap { title($0.unit.title) })
-        var opened = Set<Int>()
-        var rows: [CommentaryPanelRow] = []
-        for row in folded {
-            var trail = row.titles
-            if let chapter = chapterOf[row.unit.id], opened.insert(chapter).inserted {
-                trail = openingTitles(above: row, in: outline, drawn: drawn)
-            }
-            drawn.formUnion(trail)
-            rows.append(CommentaryPanelRow(
-                index: rows.count,
+        return outline.rows(of: pages.flatMap(\.units)).enumerated().map { index, row in
+            CommentaryPanelRow(
+                index: index,
                 unit: row.unit,
                 drawn: CommentaryDrawnUnit(row.unit),
                 abbreviations: abbreviations,
-                outlineTrail: trail
-            ))
+                outlineTrail: row.opening + row.titles
+            )
         }
-        return rows
-    }
-
-    /// What stands above a chapter's first row: the sections it sits in,
-    /// less any title `drawn` already (a row's own, or one in an earlier
-    /// trail) and the row's own trail, then its trail, outermost first.
-    /// Asked only of a chapter's first row: above every row is the agent's
-    /// form, for a note served alone.
-    ///
-    /// Interim: core 6.2b gives this rule itself as `Row.opening`, matched by
-    /// unit id rather than by title and naming each ancestor once where it
-    /// first applies; this goes when the phone takes it.
-    static func openingTitles(
-        above row: LampCommentaryOutline.Row,
-        in outline: LampCommentaryOutline,
-        drawn: Set<String>
-    ) -> [String] {
-        let own = row.titles
-        let shown = drawn.union(own)
-        return outline.sections(above: row.unit).filter { !shown.contains($0) } + own
-    }
-
-    /// A title as core's outline reads one: trimmed, and none if empty.
-    private static func title(_ title: String?) -> String? {
-        guard let title = title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else { return nil }
-        return title
     }
 }
 

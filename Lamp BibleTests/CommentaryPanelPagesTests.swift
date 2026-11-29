@@ -112,20 +112,31 @@ final class CommentaryPanelPagesTests: XCTestCase {
 
     // MARK: Above a chapter
 
-    /// The sections above a chapter are named once, above its first row.
-    /// The note filed a chapter after its passage sits under it, but no row
-    /// but the first is named above.
-    func testAncestorsAreNamedOnceAboveTheFirstRow() {
+    /// Each section the page starts inside is named once, above the first
+    /// row under it: the note filed a chapter after its passage opens with
+    /// the passage, which nothing else on the page names.
+    func testAncestorsAreNamedOnceAboveTheFirstRowUnderThem() {
         let rows = Self.rows([Self.lateChapterTwo])
         XCTAssertEqual(Self.drawn(rows), [
             "Water into wine [\"The Word made flesh\", \"The wedding at Cana\"]",
             "They have no wine. []",
-            "Filed a chapter later. []",
+            "Filed a chapter later. [\"Passage on one\"]",
         ])
         XCTAssertEqual(rows.map(\.index), [0, 1, 2])
-        // What the outline would name above it, were it asked.
-        let outline = LampCommentaryOutline(Self.lateChapterTwo)
-        XCTAssertEqual(outline.sections(above: rows[2].unit), ["Passage on one"])
+    }
+
+    /// A section above a chapter is named though a row of the range has its
+    /// title: the two are told apart by unit, not by title.
+    func testAnAncestorSharingARowsTitleIsStillNamed() {
+        let one = LampCommentaryPage(units: [Self.unit("heading", title: "Introduction", order: 1)])
+        let two = LampCommentaryPage(
+            units: [Self.unit("note", parent: "intro", note: "A note.", chapter: 2, order: 2)],
+            ancestors: [Self.ancestor("intro", title: "Introduction", order: 0)]
+        )
+        XCTAssertEqual(Self.drawn(Self.rows([one, two])), [
+            "Introduction []",
+            "A note. [\"Introduction\"]",
+        ])
     }
 
     /// A first row with nothing folded into it still has the sections above
