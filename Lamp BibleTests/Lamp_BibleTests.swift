@@ -8802,27 +8802,6 @@ extension LibrarySyncPassTests {
         XCTAssertNil(try database.syncFileRecord(source: source, path: path))
     }
 
-    /// A commentary's picture published elsewhere isn't taken yet: until the
-    /// pass installs commentary pictures it has nowhere to put one, and
-    /// planned, it would be recorded taken with nothing written
-    /// (RichModulesPlan 7.3). It stays a member of the library.
-    func testACommentarysPictureIsNotTakenYet() async throws {
-        let study = "\(moduleId!)-study"
-        defer { try? database.deleteModule(id: study) }
-        try database.saveModule(Module(
-            id: study, type: .commentary, name: "A Study", filePath: "\(study).lamp", isEditable: false
-        ))
-        let path = try LampSyncFolderLayout.commentaryMediaPath(moduleID: study, filename: "plate.jpg")
-        try await publishElsewhere(path, Data("the plate".utf8))
-
-        guard case .synced(_, let report) = try await pass().run() else { return XCTFail("the pass syncs") }
-
-        XCTAssertFalse(report.broughtDown.contains(path))
-        XCTAssertNil(try database.syncFileRecord(source: source, path: path))
-        let written = try await bundle()
-        XCTAssertEqual(written.manifest.entry(at: path)?.isMember, true)
-    }
-
     // MARK: - A commentary's pictures
 
     /// A commentary held here: a module with a file, read-only.
@@ -8881,6 +8860,131 @@ extension LibrarySyncPassTests {
         let file = folder.appendingPathComponent("given.lamp")
         try LampZlib.compress(fileAt: sqlite, to: file)
         return try Data(contentsOf: file)
+    }
+
+    /// One published elsewhere for a commentary held here arrives where its
+    /// reader looks, under `CommentaryMediaCache`, and is recorded taken: a
+    /// second pass brings nothing and sends nothing.
+    func testACommentarysPictureFromElsewhereArrivesWhereTheReaderLooks() async throws {
+        let study = "\(moduleId!)-study"
+        defer { removeCommentary(study) }
+        try saveCommentary(study)
+        let path = try LampSyncFolderLayout.commentaryMediaPath(moduleID: study, filename: "plate.jpg")
+        let bytes = Data("the plate".utf8)
+        try await publishElsewhere(path, bytes)
+
+        guard case .synced(_, let first) = try await pass().run() else { return XCTFail("the first pass syncs") }
+
+        XCTAssertTrue(first.broughtDown.contains(path))
+        let found = try XCTUnwrap(
+            ModuleMediaStorage.shared.commentaryMediaURL(filename: "plate.jpg", moduleId: study, among: [study])
+        )
+        XCTAssertEqual(try Data(contentsOf: found), bytes)
+        XCTAssertEqual(found.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent, "CommentaryMediaCache")
+        XCTAssertNotNil(try database.syncFileRecord(source: source, path: path))
+
+        guard case .synced(_, let second) = try await pass().run() else { return XCTFail("the second pass syncs") }
+        XCTAssertEqual(second.broughtDown, [], "nothing brought down again")
+        XCTAssertEqual(second.sent, [], "nor sent back")
+    }
+
+    /// A commentary's own pictures go up under `CommentaryMedia`; a removed
+    /// book's left in the module cache under the commentary's ID never do,
+    /// as the commentary's or as the book's. A second pass sends nothing.
+    func testABooksLeftoverBesideASameIDCommentaryNeverReachesItsPictures() async throws {
+        let study = "\(moduleId!)-study"
+        defer { removeCommentary(study) }
+        try saveCommentary(study)
+        try cacheCommentaryPicture("plate.jpg", of: study, Data("the commentary's plate".utf8))
+        try cachePicture("left.png", of: study, Data("a removed book's".utf8))
+
+        guard case .synced(_, let first) = try await pass().run() else { return XCTFail("the first pass syncs") }
+
+        let plate = try LampSyncFolderLayout.commentaryMediaPath(moduleID: study, filename: "plate.jpg")
+        let sent = await server.file(plate)
+        XCTAssertEqual(sent?.data, Data("the commentary's plate".utf8))
+        XCTAssertEqual(first.sent.filter { $0.contains(study) }, [plate], "only the commentary's own picture")
+        let left = await server.file("CommentaryMedia/\(study)/left.png")
+        XCTAssertNil(left)
+        let asBook = await server.file("BookMedia/\(study)/left.png")
+        XCTAssertNil(asBook)
+
+        guard case .synced(_, let second) = try await pass().run() else { return XCTFail("the second pass syncs") }
+        XCTAssertEqual(second.sent, [])
+        XCTAssertEqual(second.broughtDown, [])
+    }
+
+    /// The pictures of a commentary not held here are withheld: not
+    /// fetched, not recorded, still the library's; and what such a
+    /// commentary left in its folder here doesn't go up.
+    func testThePicturesOfACommentaryNotHeldHereAreWithheld() async throws {
+        let gone = "\(moduleId!)-gone"
+        defer { removeCommentary(gone) }
+        let path = try LampSyncFolderLayout.commentaryMediaPath(moduleID: gone, filename: "plate.jpg")
+        try await publishElsewhere(path, Data("the plate".utf8))
+        try cacheCommentaryPicture("left.jpg", of: gone, Data("left behind".utf8))
+
+        guard case .synced(_, let report) = try await pass().run() else { return XCTFail("the pass syncs") }
+
+        XCTAssertFalse(report.broughtDown.contains(path), "not fetched")
+        XCTAssertNil(try database.syncFileRecord(source: source, path: path), "not recorded")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: commentaryFolder(gone).appendingPathComponent("plate.jpg").path))
+        let written = try await bundle()
+        XCTAssertEqual(written.manifest.entry(at: path)?.isMember, true, "still the library's")
+        let left = await server.file("CommentaryMedia/\(gone)/left.jpg")
+        XCTAssertNil(left, "a leftover of a commentary not here doesn't go up")
+        XCTAssertEqual(report.sent.filter { $0.contains(gone) }, [])
+    }
+
+    /// Removed here, a commentary's pictures stay the library's: none is
+    /// deleted on the server or here, and one another device adds after is
+    /// not fetched.
+    func testRemovingACommentaryLeavesItsPicturesInTheLibrary() async throws {
+        let study = "\(moduleId!)-study"
+        defer { removeCommentary(study) }
+        try saveCommentary(study)
+        let plate = try LampSyncFolderLayout.commentaryMediaPath(moduleID: study, filename: "plate.jpg")
+        try await publishElsewhere(plate, Data("the plate".utf8))
+        guard case .synced(_, let first) = try await pass().run() else { return XCTFail("the first pass syncs") }
+        XCTAssertTrue(first.broughtDown.contains(plate))
+
+        try database.deleteModule(id: study)
+        let later = try LampSyncFolderLayout.commentaryMediaPath(moduleID: study, filename: "later.jpg")
+        try await publishElsewhere(later, Data("added elsewhere".utf8))
+        guard case .synced(_, let second) = try await pass().run() else { return XCTFail("the second pass syncs") }
+
+        let kept = await server.file(plate)
+        XCTAssertEqual(kept?.data, Data("the plate".utf8), "the server keeps it")
+        let deletes = await server.deletes
+        XCTAssertFalse(deletes.contains(plate))
+        let written = try await bundle()
+        XCTAssertEqual(written.manifest.entry(at: plate)?.isMember, true, "and so does the library")
+        XCTAssertEqual(written.manifest.entry(at: later)?.isMember, true)
+        XCTAssertFalse(second.broughtDown.contains(later), "one added since isn't fetched")
+        XCTAssertNil(try database.syncFileRecord(source: source, path: later))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: commentaryFolder(study).appendingPathComponent("plate.jpg").path))
+    }
+
+    /// A commentary held here whose ID shares its folder, as the volume
+    /// compares names, with another the library names has no folder here:
+    /// its picture is kept off this device, taken as here with nothing
+    /// written, so the pass neither fails for it nor fetches it again.
+    func testACommentarysPictureWithNoFolderHereIsKeptOff() async throws {
+        let study = "\(moduleId!)-study", other = "\(moduleId!)-study".uppercased()
+        defer { removeCommentary(study) }
+        try saveCommentary(study)
+        let plate = try LampSyncFolderLayout.commentaryMediaPath(moduleID: study, filename: "plate.jpg")
+        try await publishElsewhere(plate, Data("the plate".utf8))
+        try await publishElsewhere(
+            try LampSyncFolderLayout.commentaryMediaPath(moduleID: other, filename: "map.jpg"), Data("another's".utf8)
+        )
+
+        guard case .synced(_, let first) = try await pass().run() else { return XCTFail("the first pass syncs") }
+        guard case .synced(_, let second) = try await pass().run() else { return XCTFail("the second pass syncs") }
+
+        XCTAssertTrue(first.broughtDown.contains(plate), "taken once, as here")
+        XCTAssertFalse(second.broughtDown.contains(plate), "and not fetched again")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: commentaryFolder(study).appendingPathComponent("plate.jpg").path))
     }
 
     /// A commentary the pass installs fetches its pictures by name as it is
