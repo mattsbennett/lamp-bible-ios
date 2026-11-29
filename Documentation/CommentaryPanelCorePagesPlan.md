@@ -134,3 +134,69 @@ between chapters and batches; a test pins it. Left as they are:
   the existing test-import pattern; simulators have none.
 - **Unit ids differing only in Unicode normalisation share a body.** The
   class P1 accepted; core compares unit ids by bytes from 6.7b.
+
+## Core 6.2b on the phone: the read and the openings (items 1 and 2)
+
+Planned by Fable against phone da55333 and core e058c39. Core's unit now
+carries its row's stored columns, and `LampCommentaryOutline.Row.opening`
+names the sections a page or range starts inside.
+
+- **The read is core's alone** (c37421e). `CommentaryPanelPages.load`
+  makes core's statements and no others: the by-id fetch of
+  `commentary_units`, `CommentaryPanelContent.bodies` and the filter on
+  them are gone. Each row carries a `CommentaryDrawnUnit`, decoded in the
+  read, off the main thread, from the unit's introduction, translation and
+  commentary columns in that order; a column that doesn't decode is no
+  part. The cell, its padding and the preview's reference list walk the
+  decoded parts, so nothing decodes JSON on main as the panel draws. The
+  search sheet keeps its stored row and draws it through the same value.
+  Blocks are not drawn yet: a unit given blocks still draws their copy in
+  its commentary column (item 4 switches to `storedParts`).
+- **Openings from core** (baed1bd). A row's trail is `row.opening +
+  row.titles`. Core names each section once, above the first row under
+  it, and tells sections apart by unit id, so the note filed a chapter
+  after its passage now opens with that passage, and a section sharing a
+  row's title is still named. `openingTitles` is gone.
+- The phone compiled unchanged at core e058c39; its unit suite passed
+  there (681 tests) before the change.
+
+### Measurement
+
+NIC Romans 1–2 (339 units) in the iPhone simulator's test host, Debug, on
+this Mac (ios-67b), by `CommentaryPanelTimingTests`: one cold run, then 20
+warm, median and minimum. Each point ran under this Mac's build lock with
+the simulator already booted, after the load average fell.
+
+Two rounds, each A, B, C in turn; 1-minute load average before each run.
+
+| Point | `load` median / min (ms) | `rows` median / min (ms) | Load |
+|---|---|---|---|
+| A: phone da55333, core 1820e7a | 48.9 / 46.9, 59.3 / 54.0 | 2.1 / 1.9, 2.4 / 2.2 | 5.45, 4.01 |
+| B: core e058c39, phone unchanged | 42.7 / 37.2, 35.6 / 30.9 | 4.2 / 3.5, 3.4 / 3.0 | 4.20, 4.38 |
+| C: after item 1 | 29.2 / 28.1, 27.7 / 25.7 | 9.4 / 8.8, 8.9 / 8.3 | 4.45, 4.40 |
+
+Off the main thread, `load` and `rows` together (medians) go from 51–62
+ms at A to 39–47 at B and 37–38 at C, and C's `rows` includes decoding
+every row's columns, which at A and B the cell did on the main thread as
+each row drew. Earlier runs that booted the
+simulator themselves read about twice as slow (A 106 ms, B 63 ms median)
+and are set aside.
+
+`load` is core's pages (and at A and B the stored rows by id); `rows` is
+folding and, at C, decoding each row's columns, work the cell did on the
+main thread before. The import names the copy by a fresh id: the file
+names its module inside, and the importer takes a file only under that id,
+so the test rewrites the copy's ids before importing it.
+
+### Review findings
+
+Codex's review (gpt-6.2-sol, xhigh, against da55333) found one thing,
+fixed:
+
+- **[P3] A superseded load still decoded every row** after its pages were
+  read, the rows pass now being where columns are decoded. The pass checks
+  for cancellation before each row and throws; the panel gives no rows for
+  a cancelled load (9a27d7f). A test pins it.
+
+No second round: the one finding was a P3 with no change to a shared
+shape.
