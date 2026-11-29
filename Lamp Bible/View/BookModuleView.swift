@@ -612,6 +612,9 @@ struct BookModuleView: View {
     @State private var linkedBook: BookLinkedBook?
     /// A link's place that isn't here: its book, or its section.
     @State private var placeAlert: BookPlaceAlert?
+    /// Counts place links followed, so another book's lookup that a later
+    /// tap overtook opens nothing over where the reader went since.
+    @State private var placeRequest = 0
     /// The first block on screen, or -1 for the section's heading.
     @State private var topBlock = -1
     @State private var scrollRequest: BookScrollRequest?
@@ -1034,11 +1037,14 @@ struct BookModuleView: View {
     /// book, over this one. A book or section that isn't here is said to be
     /// missing, rather than the link opening somewhere else or nothing.
     private func openPlace(_ place: BookPlaceLink) {
+        placeRequest += 1
         if let other = place.moduleID, other != moduleId {
+            let request = placeRequest
             Task {
                 let found = await Task.detached(priority: .userInitiated) {
                     Self.readPlaceBook(moduleId: other)
                 }.value
+                guard request == placeRequest else { return }
                 switch BookPlaces.resolve(place, in: found?.sections) {
                 case .missingBook:
                     placeAlert = .missingBook

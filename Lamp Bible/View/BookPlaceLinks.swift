@@ -17,7 +17,14 @@ struct BookPlaceLink: Hashable, Sendable {
     /// A `lampbible://book?…` link, as `BookTextStyler` writes one for a
     /// link's target in a book.
     init?(url: URL) {
-        guard case .book(let moduleID, let sectionID, let blockID)? = LampApplicationLink(url: url) else {
+        // Only a book route goes to core's parser: the styler asks this of
+        // every link in a section as it prepares it, and a malformed
+        // scripture address could trap there before anything was tapped.
+        // Found by Codex. The route is read as core reads it.
+        guard url.scheme?.lowercased() == "lampbible",
+              let route = (url.host?.isEmpty == false ? url.host : url.pathComponents.dropFirst().first)?.lowercased(),
+              route == "book" || route == "books",
+              case .book(let moduleID, let sectionID, let blockID)? = LampApplicationLink(url: url) else {
             return nil
         }
         self.moduleID = moduleID
