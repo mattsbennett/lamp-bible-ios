@@ -236,6 +236,9 @@ class ModuleDatabase {
         try migrator.migrate(dbQueue)
 
         lastCorruptionError = nil
+        // Its translations went with it: forget what they covered and were
+        // called, or a lookup would still find them.
+        TranslationDatabase.shared.forgetCoverage()
         print("[ModuleDatabase] Database reset complete")
     }
 
