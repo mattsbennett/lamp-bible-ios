@@ -35,7 +35,7 @@ core's translation track (T6, its decoder, T7).
 | 2 | `TranslationVerse.crossReferencesJson`, read as text only | done |
 | 3 | Note sheet, `(ref, kind, index)` lookup, hide toggle | done |
 | 4 | Decode through core and place markers from its runs | done (core bb031a3) |
-| 5 | Footnote styles and links (`resolvedContent`) | waits on core T7 |
+| 5 | Footnote styles and links (`resolvedContent`) | done (core bb031a3) |
 
 ## Where markers come from
 
@@ -70,6 +70,31 @@ under the load's generation guard. Per verse:
 
 `ReaderChapterApparatus.note(for:)` resolves a tapped marker from what the
 app holds.
+
+## The footnote sheet
+
+- Draws `LampVerseFootnote.resolvedContent` (core's resolved italic, bold,
+  small capitals, passages and links) through `BookTextStyler.styled(_:)`,
+  the styler's entry for a text core already resolved, with
+  `containingKind: LampTranslationNoteText.containingKind`, so a link opens
+  only where its target names its module's kind and the module. Small
+  capitals take the sheet's face (`BookInlineText`).
+- A passage is written as a translation-named verse link,
+  `lampbible://verse/<sv>[/<ev>]?translation=<id>`
+  (`BookTextStyler.verseURL(_:translationID:)`), so `ModuleTextLink` gives
+  `.passage(…, translationID:)` and the preview shows it unmapped, as a
+  cross-reference's passage.
+- A link opens as the commentary link sheet opens one: a commentary place
+  through `CommentaryLinkOpener` (its note or front matter over the sheet
+  in `CommentaryLinkSheet`), a book place through `BookPlaceOpener` (the
+  book, full screen), a missing section or book in P1's alert.
+- A link whose module isn't installed is drawn as plain words, its link
+  and target taken off (`ReaderFootnoteText.styled`). Which are installed
+  is found by one read when the sheet opens, off main
+  (`ReaderFootnoteText.installed`: the bundled database, then the user's,
+  each once), only for a note with links; until it returns, links draw
+  plain. A commentary counts as installed where its volume for the link's
+  Bible book is.
 
 ## Rules the map keeps
 

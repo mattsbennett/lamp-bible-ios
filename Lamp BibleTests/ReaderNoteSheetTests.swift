@@ -1,5 +1,7 @@
 import XCTest
+import SwiftUI
 import LampCore
+import LampModuleKit
 @testable import Lamp_Bible
 
 /// The note a marker opens, found from what the reader holds, and the
@@ -94,5 +96,100 @@ final class ReaderNoteSheetTests: XCTestCase {
         XCTAssertEqual(ReaderNoteSheet.destination(inPlanReading: true, withinReading: false), .leavePlan)
         XCTAssertEqual(ReaderNoteSheet.destination(inPlanReading: true, withinReading: true), .scroll)
         XCTAssertEqual(ReaderNoteSheet.destination(inPlanReading: false, withinReading: false), .scroll)
+    }
+}
+
+/// A translation footnote's words as the note sheet sets them: core's
+/// resolved styles, passages named by the translation, and links only to
+/// installed modules.
+final class ReaderFootnoteTextTests: XCTestCase {
+    /// A note given as annotated text, as a module stores it.
+    private func footnote(_ text: String, _ annotations: [[String: Any]]) throws -> LampVerseFootnote {
+        let annotated = try XCTUnwrap(LampTranslationNoteText.annotatedText(from: ["text": text, "annotations": annotations]))
+        return LampVerseFootnote(id: "a", content: text, annotatedContent: annotated)
+    }
+
+    private func range(of words: String, in text: AttributedString) throws -> Range<AttributedString.Index> {
+        try XCTUnwrap(text.range(of: words), "no \(words)")
+    }
+
+    private func links(in text: AttributedString) -> [ModuleTextLink] {
+        text.runs[AttributeScopes.FoundationAttributes.LinkAttribute.self].compactMap { url, _ in url.map(ModuleTextLink.init) }
+    }
+
+    /// A passage opens in the note's translation, unmapped: its link names
+    /// the translation, as a verse link `ModuleTextLink` reads with it.
+    func testScriptureLinksNameTheTranslation() throws {
+        let note = try footnote("See Psalm 34:1 and 1 Kings 2:39-40.", [
+            ["type": "scripture", "start": 4, "end": 14, "data": ["sv": 19_034_001]],
+            ["type": "scripture", "start": 19, "end": 34, "data": ["sv": 11_002_039, "ev": 11_002_040]],
+        ])
+        let styled = ReaderFootnoteText.styled(note, translationID: "BSB", fontSize: 17, installed: [])
+        XCTAssertEqual(String(styled.characters), "See Psalm 34:1 and 1 Kings 2:39-40.")
+        XCTAssertEqual(styled[try range(of: "Psalm 34:1", in: styled)].link.map(ModuleTextLink.init),
+                       .passage(reference: 19_034_001, endReference: nil, translationID: "BSB"))
+        XCTAssertEqual(styled[try range(of: "1 Kings 2:39-40", in: styled)].link.map(ModuleTextLink.init),
+                       .passage(reference: 11_002_039, endReference: 11_002_040, translationID: "BSB"))
+    }
+
+    /// A link to a module that isn't installed is plain words: no link, the
+    /// words kept. Installed, it opens its place.
+    func testALinkToAnUninstalledModuleIsPlainWords() throws {
+        let text = "Compare the introduction and the note on the verse."
+        let note = try footnote(text, [
+            ["type": "link", "start": 12, "end": 24, "data": ["target": ["kind": "book", "module": "nosuchbook", "section": "intro"]]],
+            ["type": "link", "start": 33, "end": 37, "data": ["target": ["kind": "commentary", "module": "tske", "sv": 19_034_001]]],
+        ])
+        let book = ReaderFootnoteText.LinkedModule(kind: .book, moduleID: "nosuchbook")
+        let commentary = ReaderFootnoteText.LinkedModule(kind: .commentary(bookNumber: 19), moduleID: "tske")
+        XCTAssertEqual(ReaderFootnoteText.linkedModules(in: note.resolvedContent), [book, commentary])
+
+        let plain = ReaderFootnoteText.styled(note, translationID: "BSB", fontSize: 17, installed: [commentary])
+        XCTAssertEqual(String(plain.characters), text)
+        XCTAssertNil(plain[try range(of: "introduction", in: plain)].link)
+        XCTAssertTrue(plain.runs[LampBookTextAttributes.LinkTarget.self].allSatisfy { target, range in
+            target == nil || String(plain[range].characters) == "note"
+        })
+        guard case .commentaryPlace(.commentaryPassage(let moduleID, let reference, _, _, _, _))? =
+                plain[try range(of: "note", in: plain)].link.map(ModuleTextLink.init) else {
+            return XCTFail("the installed commentary's link opens its note")
+        }
+        XCTAssertEqual(moduleID, "tske")
+        XCTAssertEqual(reference, 19_034_001)
+
+        let both = ReaderFootnoteText.styled(note, translationID: "BSB", fontSize: 17, installed: [book, commentary])
+        XCTAssertEqual(both[try range(of: "introduction", in: both)].link.map(ModuleTextLink.init),
+                       .bookPlace(BookPlaceLink(moduleID: "nosuchbook", sectionID: "intro", blockID: nil)))
+        XCTAssertEqual(links(in: ReaderFootnoteText.styled(note, translationID: "BSB", fontSize: 17, installed: [])), [])
+    }
+
+    /// Small capitals and italic come through from core's resolved text.
+    func testSmallCapsAndItalicSurvive() throws {
+        let note = try footnote("Or the LORD my Shepherd", [
+            ["type": "italic", "start": 0, "end": 2],
+            ["type": "smallcaps", "start": 7, "end": 11],
+            ["type": "bold", "start": 15, "end": 23],
+        ])
+        let styled = ReaderFootnoteText.styled(note, translationID: "BSB", fontSize: 17, installed: [])
+        XCTAssertEqual(String(styled.characters), "Or the LORD my Shepherd")
+        XCTAssertEqual(styled[try range(of: "Or", in: styled)].inlinePresentationIntent, .emphasized)
+        XCTAssertEqual(styled[try range(of: "LORD", in: styled)].bookSmallCaps, true)
+        XCTAssertNil(styled[try range(of: "the ", in: styled)].bookSmallCaps)
+        XCTAssertEqual(styled[try range(of: "Shepherd", in: styled)].inlinePresentationIntent, .stronglyEmphasized)
+        // drawn in small capitals of the sheet's face
+        let drawn = BookTextStyler.settingSmallCaps(in: styled, font: .body)
+        XCTAssertEqual(drawn[try range(of: "LORD", in: drawn)].font, Font.body.smallCaps())
+    }
+
+    /// Which linked modules are installed, read from the databases: the
+    /// bundled TSKe has Psalms; no book is called nosuchbook.
+    func testTheReadFindsOnlyInstalledModules() async throws {
+        try XCTSkipUnless(BundledModuleDatabase.shared.available, "No bundled database in this build")
+        let commentary = ReaderFootnoteText.LinkedModule(kind: .commentary(bookNumber: 19), moduleID: "tske")
+        let book = ReaderFootnoteText.LinkedModule(kind: .book, moduleID: "nosuchbook")
+        let found = await ReaderFootnoteText.installed([commentary, book])
+        XCTAssertEqual(found, [commentary])
+        let none = await ReaderFootnoteText.installed([])
+        XCTAssertEqual(none, [])
     }
 }
