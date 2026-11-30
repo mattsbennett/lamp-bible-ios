@@ -83,15 +83,15 @@ final class ReaderVerseBodyTests: XCTestCase {
 
 /// Which markers are drawn, where and as what.
 final class ReaderMarkerLayoutTests: XCTestCase {
-    func testTheHideFlagHidesCrossReferencesOnly() {
+    func testTheShowFlagHidesCrossReferencesOnly() {
         let markers = [
             ReaderMarker(kind: .crossReference, index: 0, utf16Offset: 5, label: "a"),
             ReaderMarker(kind: .footnote, index: 0, utf16Offset: 5),
             ReaderMarker(kind: .crossReference, index: 1, utf16Offset: 9),
         ]
-        let hidden = ReaderMarkerLayout.drawn(markers, in: "Jesus wept.", hidesCrossReferences: true)
+        let hidden = ReaderMarkerLayout.drawn(markers, in: "Jesus wept.", showsCrossReferences: false)
         XCTAssertEqual(hidden, [.init(kind: .footnote, index: 0, utf16Offset: 5, label: "1")])
-        let shown = ReaderMarkerLayout.drawn(markers, in: "Jesus wept.", hidesCrossReferences: false)
+        let shown = ReaderMarkerLayout.drawn(markers, in: "Jesus wept.", showsCrossReferences: true)
         XCTAssertEqual(shown, [
             // At one place, the footnote first
             .init(kind: .footnote, index: 0, utf16Offset: 5, label: "1"),
@@ -126,7 +126,7 @@ final class ReaderMarkerLayoutTests: XCTestCase {
             ReaderMarker(kind: .footnote, index: 0, utf16Offset: 0),
             ReaderMarker(kind: .footnote, index: 1, utf16Offset: 9),
             ReaderMarker(kind: .footnote, index: 2, utf16Offset: 20),
-        ], in: "who walks\nnor stands", hidesCrossReferences: true)
+        ], in: "who walks\nnor stands", showsCrossReferences: false)
         ReaderMarkerLayout.insert(drawn, into: result, verseStart: 2, ref: 1, fallbackStyle: fallback) { _ in
             [.foregroundColor: UIColor.red]
         }
@@ -149,7 +149,7 @@ final class ReaderMarkerLayoutTests: XCTestCase {
             ReaderMarker(kind: .footnote, index: 0, utf16Offset: 7),
             ReaderMarker(kind: .footnote, index: 1, utf16Offset: 7),
             ReaderMarker(kind: .crossReference, index: 0, utf16Offset: 7, label: "ab"),
-        ], in: "Blessed is", hidesCrossReferences: false)
+        ], in: "Blessed is", showsCrossReferences: true)
         ReaderMarkerLayout.insert(drawn, into: result, verseStart: 0, ref: 1, fallbackStyle: NSParagraphStyle()) { _ in
             [.font: UIFont.systemFont(ofSize: 10)]
         }
@@ -170,7 +170,7 @@ final class ReaderMarkerLayoutTests: XCTestCase {
             ReaderMarker(kind: .footnote, index: 1, utf16Offset: 2),
             ReaderMarker(kind: .footnote, index: 2, utf16Offset: 40),
         ]
-        XCTAssertEqual(ReaderMarkerLayout.drawn(markers, in: text, hidesCrossReferences: true), [
+        XCTAssertEqual(ReaderMarkerLayout.drawn(markers, in: text, showsCrossReferences: false), [
             .init(kind: .footnote, index: 1, utf16Offset: 3, label: "1"),
             .init(kind: .footnote, index: 0, utf16Offset: 9, label: "2"),
         ])
@@ -203,7 +203,7 @@ final class ReaderMarkerDrawingTests: XCTestCase {
         _ verses: [TranslationVerse],
         highlights: [Int: [HighlightEntry]] = [:],
         markers: [Int: [ReaderMarker]],
-        hidesCrossReferences: Bool = false
+        showsCrossReferences: Bool = true
     ) async throws -> (UIWindow, UITextView, ChapterTextView.Coordinator) {
         let reader = ChapterTextView(
             verses: verses, headings: [], fontSize: 22, bookName: "John", chapter: verses[0].chapter,
@@ -211,7 +211,7 @@ final class ReaderMarkerDrawingTests: XCTestCase {
             onAddNote: { _ in }, onShowStrongs: { _ in },
             scrollToVerseId: .constant(nil), positionTracker: VersePositionTracker(),
             onScrollToPosition: nil, onPositionsCalculated: nil, isUserScrolling: false,
-            markers: markers, hidesCrossReferenceMarkers: hidesCrossReferences
+            markers: markers, showsCrossReferenceMarkers: showsCrossReferences
         )
         let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
         let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: UIScreen.main.bounds)
@@ -467,7 +467,7 @@ final class ReaderMarkerDrawingTests: XCTestCase {
 /// are drawn, change.
 @MainActor
 final class ChapterTextViewMarkerKeyTests: XCTestCase {
-    private func key(_ markers: [Int: [ReaderMarker]], hides: Bool = true) -> String {
+    private func key(_ markers: [Int: [ReaderMarker]], shows: Bool = true) -> String {
         let reader = ChapterTextView(
             verses: [TranslationVerse(translationId: "test", ref: 43_011_035, book: 43, chapter: 11, verse: 35, text: "Jesus wept.")],
             headings: [], fontSize: 17, bookName: "John", chapter: 11,
@@ -475,7 +475,7 @@ final class ChapterTextViewMarkerKeyTests: XCTestCase {
             onAddNote: { _ in }, onShowStrongs: { _ in },
             scrollToVerseId: .constant(nil), positionTracker: VersePositionTracker(),
             onScrollToPosition: nil, onPositionsCalculated: nil, isUserScrolling: false,
-            markers: markers, hidesCrossReferenceMarkers: hides
+            markers: markers, showsCrossReferenceMarkers: shows
         )
         return reader.makeCoordinator().buildKey()
     }
@@ -484,7 +484,7 @@ final class ChapterTextViewMarkerKeyTests: XCTestCase {
         let one = [43_011_035: [ReaderMarker(kind: .footnote, index: 0, utf16Offset: 5)]]
         XCTAssertNotEqual(key([:]), key(one), "markers redraw")
         XCTAssertNotEqual(key(one), key([43_011_035: [ReaderMarker(kind: .footnote, index: 0, utf16Offset: 11)]]), "a moved marker redraws")
-        XCTAssertNotEqual(key(one), key(one, hides: false), "the hide flag redraws")
+        XCTAssertNotEqual(key(one), key(one, shows: false), "the hide flag redraws")
         XCTAssertEqual(key(one), key(one))
     }
 }
@@ -617,7 +617,7 @@ extension ReaderMarkerDrawingTests {
         let loaded = try ReaderView.VerseFetch.chapter(translationId: "BSB", book: 19, chapter: 34).run()
         let one = try XCTUnwrap(loaded.verses.first { $0.ref == ref }, "No bundled BSB")
         let (window, textView, coordinator) = try await host(
-            Array(loaded.verses.prefix(3)), markers: loaded.apparatus.markers, hidesCrossReferences: true
+            Array(loaded.verses.prefix(3)), markers: loaded.apparatus.markers, showsCrossReferences: false
         )
         defer { window.isHidden = true }
         let range = try XCTUnwrap(coordinator.verseTextRanges[ref])

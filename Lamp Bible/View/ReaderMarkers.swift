@@ -76,11 +76,11 @@ enum ReaderMarkerLayout {
 
     /// The markers of `verseText` to draw, in the order drawn: by place, and
     /// at one place footnotes before cross-references, each in the order
-    /// given. Cross-references are left out while `hidesCrossReferences`.
+    /// given. Cross-references are left out unless `showsCrossReferences`.
     /// Footnotes are numbered 1, 2, … in that order; a cross-reference shows
     /// its label, or a dagger.
-    static func drawn(_ markers: [ReaderMarker], in verseText: String, hidesCrossReferences: Bool) -> [Drawn] {
-        let shown = markers.filter { !(hidesCrossReferences && $0.kind == .crossReference) }
+    static func drawn(_ markers: [ReaderMarker], in verseText: String, showsCrossReferences: Bool) -> [Drawn] {
+        let shown = markers.filter { showsCrossReferences || $0.kind != .crossReference }
         guard !shown.isEmpty else { return [] }
         let length = verseText.utf16.count
         // Each Character's end, in UTF-16: a marker inside one goes there.

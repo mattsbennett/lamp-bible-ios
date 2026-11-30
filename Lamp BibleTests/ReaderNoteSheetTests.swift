@@ -70,10 +70,12 @@ final class ReaderNoteSheetTests: XCTestCase {
         XCTAssertNil(ReaderNoteSheet.previewState(for: passages, opening: 2))
     }
 
-    /// Cross-reference markers are hidden until turned on, under the key the
-    /// reader and its View Options share.
-    @MainActor func testCrossReferenceMarkersAreHiddenByDefault() {
-        XCTAssertEqual(ReaderMarkerSettings.hidesCrossReferencesKey, "reader.hidesCrossReferenceMarkers")
+    /// Cross-reference markers are shown until turned off (the owner's
+    /// call), under the key the reader and its View Options share: the
+    /// setting's default, and the chapter view's when it is given none.
+    @MainActor func testCrossReferenceMarkersAreShownByDefault() {
+        XCTAssertEqual(ReaderMarkerSettings.showsCrossReferencesKey, "reader.showsCrossReferenceMarkers")
+        XCTAssertTrue(ReaderMarkerSettings.showsCrossReferencesByDefault)
         let reader = ChapterTextView(
             verses: [], headings: [], fontSize: 17, bookName: "John", chapter: 1,
             showBookTitle: false, showStrongsHints: false, highlightsByVerse: [:],
@@ -81,7 +83,7 @@ final class ReaderNoteSheetTests: XCTestCase {
             scrollToVerseId: .constant(nil), positionTracker: VersePositionTracker(),
             onScrollToPosition: nil, onPositionsCalculated: nil, isUserScrolling: false
         )
-        XCTAssertTrue(reader.hidesCrossReferenceMarkers)
+        XCTAssertTrue(reader.showsCrossReferenceMarkers)
         // and View Options offers the switch, now markers arrive
         XCTAssertTrue(ReaderMarkerSettings.offersCrossReferenceToggle)
     }
