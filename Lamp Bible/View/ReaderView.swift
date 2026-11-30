@@ -810,6 +810,14 @@ struct ChapterTextView: UIViewRepresentable {
         // number: a line inside a verse is indented by its paragraph instead,
         // which keeps the drawn verse as long as its text.
         let indentWidth = ("    " as NSString).size(withAttributes: [.font: bodyFont(fontSize)]).width
+        /// Where a poetry line at `indent` goes on when it wraps: a step past
+        /// its start, as poetry is set; a flush line (`indent` 0, prose such
+        /// as USFM's `\m`) at the margin; and never past the deepest indent,
+        /// which leaves a narrow pane room for the words.
+        func hangingIndent(_ indent: Int) -> CGFloat {
+            guard indent > 0 else { return 0 }
+            return indentWidth * CGFloat(min(indent + 1, TranslationVerseLineLayout.deepestIndent))
+        }
 
         // Add verses
         for (index, verse) in verses.enumerated() {
@@ -869,9 +877,9 @@ struct ChapterTextView: UIViewRepresentable {
             let poetryIndent = lineLayout?.indent ?? TranslationVerseLineLayout.drawnIndent(verse.poetry?.indent ?? 0)
             let indentString = poetryIndent > 0 ? String(repeating: "    ", count: poetryIndent) : ""
             // A poetry verse's first line wraps under itself a step in, as its
-            // other lines do.
-            if lineLayout != nil || verse.poetry != nil {
-                verseParagraphStyle.headIndent = indentWidth * CGFloat(poetryIndent + 1)
+            // other lines do; prose before a verse's first line doesn't.
+            if lineLayout?.beginsLine ?? (verse.poetry != nil) {
+                verseParagraphStyle.headIndent = hangingIndent(poetryIndent)
             }
 
             // Verse number: small sans figures raised above the line, firm
@@ -1000,7 +1008,7 @@ struct ChapterTextView: UIViewRepresentable {
                     // A line too long for the column wraps under itself, a
                     // step in, as poetry is set: back at the margin it read
                     // as prose.
-                    lineStyle.headIndent = indentWidth * CGFloat(line.indent + 1)
+                    lineStyle.headIndent = hangingIndent(line.indent)
                     if line.stanzaBreak {
                         lineStyle.paragraphSpacingBefore = scripture.paragraphSpacing * 1.4
                     }

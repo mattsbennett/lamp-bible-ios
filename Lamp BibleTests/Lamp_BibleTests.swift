@@ -12474,6 +12474,22 @@ final class ReaderPoetryLinesTests: XCTestCase {
         XCTAssertEqual(string.substring(with: range1), drawn(one, linesAt: [flush]))
         XCTAssertEqual(string.substring(with: NSRange(location: NSMaxRange(range1), length: 1)), " ")
         XCTAssertEqual(try XCTUnwrap(style(textView, at: range1.location + flush)).firstLineHeadIndent, 0)
+        // A flush line is prose: wrapped, it goes on at the margin
+        XCTAssertEqual(try XCTUnwrap(style(textView, at: range1.location + flush)).headIndent, 0)
+    }
+
+    /// Prose before a verse's first poetry line wraps at the margin, as prose
+    /// does; only the lines hang.
+    func testProseBeforeAVersesFirstLineDoesNotHang() async throws {
+        let one = "Then Moses and the people of Israel sang this song to the LORD, saying, I will sing to the LORD"
+        let line = try scalarOffset(of: "I will sing", in: one)
+        let (window, textView, coordinator) = try await host([
+            verse(1, one, poetry: #"{"indent":0,"lines":[{"offset":\#(line),"indent":1}]}"#),
+        ])
+        defer { window.isHidden = true }
+        let range1 = try XCTUnwrap(coordinator.verseTextRanges[19_001_001])
+        XCTAssertEqual(try XCTUnwrap(style(textView, at: range1.location)).headIndent, 0)
+        XCTAssertGreaterThan(try XCTUnwrap(style(textView, at: range1.location + line)).headIndent, 0)
     }
 
     /// An indent from a broken module is drawn at the deepest the reader
@@ -12499,6 +12515,8 @@ final class ReaderPoetryLinesTests: XCTestCase {
         let font = try XCTUnwrap(textView.attributedText.attribute(.font, at: range.location, effectiveRange: nil) as? UIFont)
         let indentWidth = ("    " as NSString).size(withAttributes: [.font: font]).width
         XCTAssertEqual(try XCTUnwrap(style(textView, at: range.location + line)).firstLineHeadIndent, indentWidth * CGFloat(deepest), accuracy: 0.01)
+        // and it wraps no deeper than the deepest, leaving the words room
+        XCTAssertEqual(try XCTUnwrap(style(textView, at: range.location + line)).headIndent, indentWidth * CGFloat(deepest), accuracy: 0.01)
     }
 
     func testAVerseWhoseLinesCannotBeDrawnIsDrawnAsBefore() async throws {
