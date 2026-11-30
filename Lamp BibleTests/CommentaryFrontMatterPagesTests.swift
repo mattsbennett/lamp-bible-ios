@@ -368,3 +368,74 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
         }
     }
 }
+
+/// What a front-matter page draws and opens, apart from its read.
+final class CommentaryFrontMatterViewTests: XCTestCase {
+    private static func section(_ id: String, parent: String? = nil, depth: Int = 0, order: Int) -> LampCommentaryFrontMatterSection {
+        LampCommentaryFrontMatterSection(
+            moduleID: "M", bookNumber: 43, sectionID: id, parentSectionID: parent,
+            title: id.capitalized, depth: depth, orderIndex: order
+        )
+    }
+
+    private static let contents = CommentaryFrontMatterContents(
+        moduleID: "M", bookNumber: 43, seriesName: "Notes", volumeTitle: "John",
+        sections: [
+            section("intro", order: 0),
+            section("author", parent: "intro", depth: 1, order: 1),
+            section("themes", parent: "intro", depth: 1, order: 2),
+            section("signs", parent: "themes", depth: 2, order: 3),
+            section("outline", order: 4),
+        ]
+    )
+
+    /// A page lists every section below it, indented by how far below it
+    /// they are; the list of all of them by how far below the top.
+    func testTheListIndentsBySectionsBelow() {
+        let below = CommentaryFrontMatterList.entries(Self.contents, below: "intro")
+        XCTAssertEqual(below.map(\.section.sectionID), ["author", "themes", "signs"])
+        XCTAssertEqual(below.map(\.level), [0, 0, 1])
+        XCTAssertEqual(CommentaryFrontMatterList.entries(Self.contents, below: "themes").map(\.level), [0])
+        let all = CommentaryFrontMatterList.entries(Self.contents, below: nil)
+        XCTAssertEqual(all.map(\.level), [0, 1, 1, 2, 0])
+    }
+
+    /// A passage tapped on a page opens at its citation, with the page's
+    /// others to step through; one naming its translation opens alone.
+    func testAPassageOpensAtItsCitationAmongThePages() throws {
+        let citations = [
+            CommentaryBlockCitation(reference: 43_020_031, endReference: nil, text: "20:31"),
+            CommentaryBlockCitation(reference: 43_002_011, endReference: nil, text: "2:11"),
+            CommentaryBlockCitation(reference: 43_002_001, endReference: 43_002_011, text: "2:1-11"),
+        ]
+        let state = CommentaryFrontMatterPageView.preview(sv: 43_002_011, ev: nil, translationID: nil, citations: citations)
+        XCTAssertEqual(state.allItems.count, 3)
+        XCTAssertEqual(state.currentIndex, 1)
+        guard case .verse(let start, let end, _, _) = state.currentItem.type else { return XCTFail("a verse") }
+        XCTAssertEqual(start, 43_002_011)
+        XCTAssertNil(end)
+
+        let ranged = CommentaryFrontMatterPageView.preview(sv: 43_002_001, ev: 43_002_011, translationID: nil, citations: citations)
+        XCTAssertEqual(ranged.currentIndex, 2)
+
+        let named = CommentaryFrontMatterPageView.preview(sv: 43_002_011, ev: nil, translationID: "KJV", citations: citations)
+        XCTAssertEqual(named.allItems.count, 1)
+        guard case .verse(_, _, _, let translation) = named.currentItem.type else { return XCTFail("a verse") }
+        XCTAssertEqual(translation, "KJV")
+
+        let uncited = CommentaryFrontMatterPageView.preview(sv: 43_001_001, ev: nil, translationID: nil, citations: citations)
+        XCTAssertEqual(uncited.allItems.count, 1)
+    }
+
+    /// Each title of a page's trail links to its own section, and no other
+    /// link is taken for one.
+    func testTheTrailLinksEachSectionAbove() throws {
+        let trail = Self.contents.ancestors(of: "signs")
+        let text = CommentaryFrontMatterPageBody.trailText(trail)
+        XCTAssertEqual(String(text.characters), "INTRO  ›  THEMES")
+        let links = text.runs.compactMap(\.link)
+        XCTAssertEqual(links.compactMap(CommentaryFrontMatterPageBody.trailIndex(in:)), [0, 1])
+        XCTAssertNil(CommentaryFrontMatterPageBody.trailIndex(in: try XCTUnwrap(URL(string: "lampbible://verse/43002011"))))
+        XCTAssertNil(CommentaryFrontMatterPageBody.trailIndex(in: try XCTUnwrap(URL(string: "https://section/1"))))
+    }
+}

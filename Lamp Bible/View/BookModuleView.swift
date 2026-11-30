@@ -849,18 +849,9 @@ struct BookModuleView: View {
                 defer { isLanding = false }
                 guard let scrollRequest, scrollRequest.sectionID == section.id,
                       scrollRequest.serial != landedSerial else { return }
-                await Task.yield()
-                proxy.scrollTo(scrollRequest.block, anchor: .top)
-                landedSerial = scrollRequest.serial
-                if let child = scrollRequest.child {
-                    // The figure is drawn once scrolled to, lazily; then
-                    // its child has a place to go on to.
-                    try? await Task.sleep(for: .milliseconds(50))
-                    guard !Task.isCancelled else { return }
-                    proxy.scrollTo(BookChildScrollID(block: scrollRequest.block, child: child), anchor: .top)
+                await landOnBlock(scrollRequest.block, child: scrollRequest.child, with: proxy) {
+                    landedSerial = scrollRequest.serial
                 }
-                // Let the jump's own visibility changes go by.
-                try? await Task.sleep(for: .milliseconds(150))
             }
         }
     }
@@ -1325,6 +1316,26 @@ private struct BookScrollRequest: Equatable {
     let serial: Int
 }
 
+/// Scrolls a lazily drawn page of blocks, each `.id(index)`, to `block`
+/// (-1 its heading), and for one of a figure's children on to it, as a
+/// link's place lands: `landed` is called once the block is scrolled to.
+/// Returns once the jump's own visibility changes have gone by.
+@MainActor
+func landOnBlock(_ block: Int, child: Int?, with proxy: ScrollViewProxy, landed: () -> Void = {}) async {
+    await Task.yield()
+    proxy.scrollTo(block, anchor: .top)
+    landed()
+    if let child {
+        // The figure is drawn once scrolled to, lazily; then its child has
+        // a place to go on to.
+        try? await Task.sleep(for: .milliseconds(50))
+        guard !Task.isCancelled else { return }
+        proxy.scrollTo(BookChildScrollID(block: block, child: child), anchor: .top)
+    }
+    // Let the jump's own visibility changes go by.
+    try? await Task.sleep(for: .milliseconds(150))
+}
+
 // MARK: - Section Document
 
 typealias BookSectionHeading = LampBookSectionIndex.Heading
@@ -1523,7 +1534,7 @@ private struct BookSectionHeader: View {
 
 /// One block of a section. Equatable on what it draws, so that scrolling,
 /// which changes the reader's state as each block passes, redraws none of them.
-private struct BookContentBlockView: View, Equatable {
+struct BookContentBlockView: View, Equatable {
     let index: Int
     let document: BookSectionDocument
     let moduleId: String
