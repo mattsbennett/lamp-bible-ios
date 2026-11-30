@@ -1055,6 +1055,7 @@ struct ChapterTextView: UIViewRepresentable {
                 ReaderMarkerLayout.insert(
                     ReaderMarkerLayout.drawn(verseMarkers, in: verse.text, showsCrossReferences: showsCrossReferenceMarkers),
                     into: result, verseStart: verseTextStart, ref: verse.ref, fallbackStyle: verseParagraphStyle,
+                    rightToLeft: ReaderMarkerLayout.isRightToLeft(verse.text),
                     attributes: markerAttributes
                 )
             }
