@@ -868,6 +868,11 @@ struct ChapterTextView: UIViewRepresentable {
             // and its first words start one
             let poetryIndent = lineLayout?.indent ?? TranslationVerseLineLayout.drawnIndent(verse.poetry?.indent ?? 0)
             let indentString = poetryIndent > 0 ? String(repeating: "    ", count: poetryIndent) : ""
+            // A poetry verse's first line wraps under itself a step in, as its
+            // other lines do.
+            if lineLayout != nil || verse.poetry != nil {
+                verseParagraphStyle.headIndent = indentWidth * CGFloat(poetryIndent + 1)
+            }
 
             // Verse number: small sans figures raised above the line, firm
             // enough to find when scanning but quieter than the text.
@@ -992,6 +997,10 @@ struct ChapterTextView: UIViewRepresentable {
                         : result.length
                     let lineStyle = paragraphStyle.mutableCopy() as! NSMutableParagraphStyle
                     lineStyle.firstLineHeadIndent = indentWidth * CGFloat(line.indent)
+                    // A line too long for the column wraps under itself, a
+                    // step in, as poetry is set: back at the margin it read
+                    // as prose.
+                    lineStyle.headIndent = indentWidth * CGFloat(line.indent + 1)
                     if line.stanzaBreak {
                         lineStyle.paragraphSpacingBefore = scripture.paragraphSpacing * 1.4
                     }
