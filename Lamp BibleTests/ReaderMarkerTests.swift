@@ -161,6 +161,24 @@ final class ReaderMarkerLayoutTests: XCTestCase {
         XCTAssertNil(kern(10), "not after the last marker")
     }
 
+    /// Markers at a verse's start stand clear of its first word: the last of
+    /// them takes the kern too, so "2" and "I" don't run together.
+    func testMarkersAtAVersesStartStandClearOfItsFirstWord() {
+        let result = NSMutableAttributedString(string: "I will bless")
+        let drawn = ReaderMarkerLayout.drawn([
+            ReaderMarker(kind: .footnote, index: 0, utf16Offset: 0),
+            ReaderMarker(kind: .footnote, index: 1, utf16Offset: 0),
+        ], in: "I will bless", showsCrossReferences: true)
+        ReaderMarkerLayout.insert(drawn, into: result, verseStart: 0, ref: 1, fallbackStyle: NSParagraphStyle()) { _ in
+            [.font: UIFont.systemFont(ofSize: 10)]
+        }
+        XCTAssertEqual(result.string, "12I will bless")
+        func kern(_ location: Int) -> CGFloat? { result.attribute(.kern, at: location, effectiveRange: nil) as? CGFloat }
+        XCTAssertEqual(kern(0) ?? 0, 3, accuracy: 0.01)
+        XCTAssertEqual(kern(1) ?? 0, 3, accuracy: 0.01, "the last, before the first word")
+        XCTAssertNil(kern(2), "not on the word")
+    }
+
     /// Footnotes are numbered in the order drawn; a marker inside a letter
     /// goes after it, and one past the text is dropped.
     func testFootnotesAreNumberedInTheOrderDrawn() {

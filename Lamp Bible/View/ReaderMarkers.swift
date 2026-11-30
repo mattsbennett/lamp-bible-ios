@@ -139,9 +139,14 @@ enum ReaderMarkerLayout {
             let label = NSMutableAttributedString(string: marker.label, attributes: markerAttributes)
             // Markers at one place drawn apart, so footnotes 1 and 2 don't
             // read as a 12: a kern after this one's last letter, which adds
-            // no character (found by Codex).
-            if location < result.length, result.attribute(.readerMarker, at: location, effectiveRange: nil) != nil,
-               label.length > 0 {
+            // no character (found by Codex). So too the last marker before a
+            // verse's first word, which would otherwise touch it ("2I").
+            let beforeMarker = location < result.length
+                && result.attribute(.readerMarker, at: location, effectiveRange: nil) != nil
+            let beforeFirstWord = marker.utf16Offset == 0 && location < result.length
+                && !(result.string as NSString).substring(with: NSRange(location: location, length: 1))
+                    .unicodeScalars.allSatisfy(CharacterSet.whitespacesAndNewlines.contains)
+            if beforeMarker || beforeFirstWord, label.length > 0 {
                 let size = (markerAttributes[.font] as? UIFont)?.pointSize ?? 10
                 let last = (marker.label as NSString).rangeOfComposedCharacterSequence(at: label.length - 1)
                 label.addAttribute(.kern, value: size * 0.3, range: last)
