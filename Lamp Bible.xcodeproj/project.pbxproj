@@ -34,6 +34,8 @@
 		D4A1C0022FE7000000000001 /* ReaderPlaces.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4A1C0012FE7000000000001 /* ReaderPlaces.swift */; };
 		D4A1C0042FE7000000000001 /* ReaderPlacesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4A1C0032FE7000000000001 /* ReaderPlacesTests.swift */; };
 		C0A3F0042FE8000000000001 /* CommentaryFrontMatterPagesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A3F0032FE8000000000001 /* CommentaryFrontMatterPagesTests.swift */; };
+		C0A4B0122FE8000000000001 /* ModuleTextLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A4B0112FE8000000000001 /* ModuleTextLink.swift */; };
+		C0A4B0142FE8000000000001 /* ModuleTextLinkTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A4B0132FE8000000000001 /* ModuleTextLinkTests.swift */; };
 		E17C00042FE6000000000001 /* BookPlaceLinkTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E17C00032FE6000000000001 /* BookPlaceLinkTests.swift */; };
 		B8210A972B549ADD008341F0 /* ViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8210A962B549ADD008341F0 /* ViewModel.swift */; };
 		B8210A9B2B549ED7008341F0 /* ChapterListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8210A9A2B549ED7008341F0 /* ChapterListView.swift */; };
@@ -245,6 +247,8 @@
 		D4A1C0012FE7000000000001 /* ReaderPlaces.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderPlaces.swift; sourceTree = "<group>"; };
 		D4A1C0032FE7000000000001 /* ReaderPlacesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderPlacesTests.swift; sourceTree = "<group>"; };
 		C0A3F0032FE8000000000001 /* CommentaryFrontMatterPagesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommentaryFrontMatterPagesTests.swift; sourceTree = "<group>"; };
+		C0A4B0112FE8000000000001 /* ModuleTextLink.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModuleTextLink.swift; sourceTree = "<group>"; };
+		C0A4B0132FE8000000000001 /* ModuleTextLinkTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModuleTextLinkTests.swift; sourceTree = "<group>"; };
 		E17C00032FE6000000000001 /* BookPlaceLinkTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookPlaceLinkTests.swift; sourceTree = "<group>"; };
 		B8210A962B549ADD008341F0 /* ViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ViewModel.swift; sourceTree = "<group>"; };
 		B8210A9A2B549ED7008341F0 /* ChapterListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChapterListView.swift; sourceTree = "<group>"; };
@@ -453,6 +457,7 @@
 				C0A2C0012FE7000000000001 /* CommentaryPanelPages.swift */,
 				D4A1C0012FE7000000000001 /* ReaderPlaces.swift */,
 				C0A3F0012FE8000000000001 /* CommentaryFrontMatterPages.swift */,
+				C0A4B0112FE8000000000001 /* ModuleTextLink.swift */,
 				B8FC333D2B3E2CAF009C544D /* DataModel.swift */,
 				B84968DD2AFB3D4000955089 /* ExternalBibleApp.swift */,
 				B892295A2F05FE3C00A58F81 /* ICloudModuleStorage.swift */,
@@ -689,6 +694,7 @@
 				C0A2C0032FE7000000000001 /* CommentaryPanelPagesTests.swift */,
 				D4A1C0032FE7000000000001 /* ReaderPlacesTests.swift */,
 				C0A3F0032FE8000000000001 /* CommentaryFrontMatterPagesTests.swift */,
+				C0A4B0132FE8000000000001 /* ModuleTextLinkTests.swift */,
 				C1A1001B2FE1000000000003 /* DevotionalAuthoredMarkdownTests.swift */,
 				C1A1001C2FE1000000000004 /* DevotionalModuleRoundTripTests.swift */,
 				C1A1001F2FE1000000000007 /* DevotionalFolderTransferTests.swift */,
@@ -947,6 +953,7 @@
 				C0A2C0022FE7000000000001 /* CommentaryPanelPages.swift in Sources */,
 				D4A1C0022FE7000000000001 /* ReaderPlaces.swift in Sources */,
 				C0A3F0022FE8000000000001 /* CommentaryFrontMatterPages.swift in Sources */,
+				C0A4B0122FE8000000000001 /* ModuleTextLink.swift in Sources */,
 				B82BBB882B4D0679002248CC /* PlanDateToolbarView.swift in Sources */,
 				B8FC333E2B3E2CAF009C544D /* DataModel.swift in Sources */,
 				B87B2AD92F022EEE006DC53D /* SearchView.swift in Sources */,
@@ -1042,6 +1049,7 @@
 				C0A2C0042FE7000000000001 /* CommentaryPanelPagesTests.swift in Sources */,
 				D4A1C0042FE7000000000001 /* ReaderPlacesTests.swift in Sources */,
 				C0A3F0042FE8000000000001 /* CommentaryFrontMatterPagesTests.swift in Sources */,
+				C0A4B0142FE8000000000001 /* ModuleTextLinkTests.swift in Sources */,
 				C1A1000E2FE1000000000003 /* DevotionalAuthoredMarkdownTests.swift in Sources */,
 				C1A1000F2FE1000000000004 /* DevotionalModuleRoundTripTests.swift in Sources */,
 				C1A100122FE1000000000007 /* DevotionalFolderTransferTests.swift in Sources */,

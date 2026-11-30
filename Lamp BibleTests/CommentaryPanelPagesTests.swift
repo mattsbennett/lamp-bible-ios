@@ -377,33 +377,6 @@ final class CommentaryPanelPagesTests: XCTestCase {
             CommentaryBlockCitation(reference: 19_023_001, endReference: nil, text: "Ps. 23"),
         ])
     }
-
-    /// A passage link naming a translation keeps it, as the book reader's
-    /// does.
-    func testABlockLinkKeepsItsTranslation() throws {
-        let url = try XCTUnwrap(URL(string: "lampbible://verse/45005020?translation=KJV"))
-        guard case .passage(45_005_020, nil, let translation?) = CommentaryBlockLink(url) else {
-            return XCTFail("\(CommentaryBlockLink(url))")
-        }
-        XCTAssertFalse(translation.isEmpty)
-    }
-
-    /// A link in a unit's blocks does what the book reader does with it,
-    /// short of opening a place in a book, which the panel can't yet.
-    func testABlockLinkIsTakenAsTheBookReaderTakesIt() throws {
-        let footnote = try XCTUnwrap(BookTextStyler.footnoteURL("a/7"))
-        XCTAssertEqual(CommentaryBlockLink(footnote), .footnote("a/7"))
-        XCTAssertEqual(CommentaryBlockLink(try XCTUnwrap(URL(string: "lampbible://verse/45005020"))), .passage(45_005_020, nil, nil))
-        XCTAssertEqual(
-            CommentaryBlockLink(try XCTUnwrap(URL(string: "lampbible://verse/45005020/45005021"))),
-            .passage(45_005_020, 45_005_021, nil)
-        )
-        XCTAssertEqual(CommentaryBlockLink(try XCTUnwrap(URL(string: "lampbible://strongs/G26"))), .strongs("G26"))
-        XCTAssertEqual(
-            CommentaryBlockLink(try XCTUnwrap(URL(string: "lampbible://book?module=guide&section=maps"))), .ignored
-        )
-        XCTAssertEqual(CommentaryBlockLink(try XCTUnwrap(URL(string: "https://example.com/a"))), .system)
-    }
 }
 
 /// The panel's read: core's pages of a commentary installed here, whose
