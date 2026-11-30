@@ -391,6 +391,58 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
             XCTAssertNil(contents.entryTitle, name)
         }
     }
+
+    // MARK: 7. The panel's entry
+
+    /// The panel's entry reads a series' volume of a book by the series'
+    /// name, as a volume and in a series file: its module and its sections,
+    /// and what a tap opens. A book the series lacks gives none; a 2.2
+    /// volume, which has no front matter, gives contents with no sections
+    /// and no entry.
+    func testTheEntryReadsASeriesVolumeByItsName() async throws {
+        let suffix = UUID().uuidString.prefix(6).uppercased()
+        let volume = "FME\(suffix)", series = "FMF\(suffix)", older = "FMP\(suffix)"
+        let volumeName = try await install(id: volume, series: false)
+        let seriesName = try await install(id: series, series: true, oneRoot: true)
+        let user = ModuleDatabase.shared
+
+        let two = try XCTUnwrap(try user.commentaryFrontMatterContents(seriesFull: volumeName, bookNumber: 43))
+        XCTAssertEqual(two.moduleID, volume)
+        XCTAssertEqual(two.sections.map(\.sectionID), ["intro", "author", "themes", "signs", "outline"])
+        XCTAssertEqual(two.entryTitle, "Front Matter")
+        let twoEntry = CommentaryFrontMatterEntry(request: CommentaryFrontMatterEntryRequest(series: volumeName, book: 43), contents: two)
+        XCTAssertEqual(twoEntry.place, CommentaryFrontMatterPlace(moduleID: volume, bookNumber: 43, sectionID: nil))
+
+        let one = try XCTUnwrap(try user.commentaryFrontMatterContents(seriesFull: seriesName, bookNumber: 43))
+        XCTAssertEqual(one.moduleID, series)
+        XCTAssertEqual(one.sections.map(\.sectionID), ["intro", "author", "themes", "signs"])
+        XCTAssertEqual(one.entryTitle, "Introduction to John")
+        let oneEntry = CommentaryFrontMatterEntry(request: CommentaryFrontMatterEntryRequest(series: seriesName, book: 43), contents: one)
+        XCTAssertEqual(oneEntry.place, CommentaryFrontMatterPlace(moduleID: series, bookNumber: 43, sectionID: "intro"))
+
+        XCTAssertNil(try user.commentaryFrontMatterContents(seriesFull: seriesName, bookNumber: 44))
+
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let compiled = folder.appendingPathComponent("\(older).lamp")
+        let olderName = "Front Matter Notes \(older)"
+        _ = try LampModuleCompiler().compile(
+            data: Data(#"""
+                {"meta":{"schemaVersion":"2.2","id":"\#(older)","type":"commentary","seriesAbbrev":"FMN","seriesFull":"\#(olderName)","title":"John"},
+                 "book":"John","bookNumber":43,
+                 "chapters":[{"chapter":1,"verses":[{"sv":43001001,"commentary":{"text":"In the beginning."}}]}]}
+                """#.utf8),
+            sourceFilename: "\(older).json", destinationURL: compiled
+        )
+        installed.append(older)
+        try await ModuleSyncManager.shared.importModuleFromFile(url: compiled, moduleType: .commentary)
+        let none = try XCTUnwrap(try user.commentaryFrontMatterContents(seriesFull: olderName, bookNumber: 43))
+        XCTAssertEqual(none.moduleID, older)
+        XCTAssertTrue(none.sections.isEmpty)
+        XCTAssertNil(none.entryTitle)
+        XCTAssertNil(CommentaryFrontMatterEntry(request: CommentaryFrontMatterEntryRequest(series: olderName, book: 43), contents: none).place)
+    }
 }
 
 /// What a front-matter page draws and opens, apart from its read.
