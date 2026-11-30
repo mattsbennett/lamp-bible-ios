@@ -289,29 +289,23 @@ final class CommentaryLandingTests: XCTestCase {
         // English Psalm 147:12 is the Septuagint's 147:0.
         let psalms = try XCTUnwrap(lxx.verseMapping(book: 19, chapters: 147...147))
         XCTAssertEqual(psalms.readerVerse(forRow: 19_147_012, loaded: { $0 == 19_147_000 || $0 == 19_147_001 }), 19_147_000)
+        // One kept only as a heading, with no row, lands on its verse 1
+        // (core's rule, as `readerOpens` did).
+        XCTAssertEqual(psalms.readerVerse(forRow: 19_147_012, loaded: { $0 == 19_147_001 }), 19_147_001)
         // A chapter's head, as an introduction is filed, stands for its
         // first verse: the English Malachi 4's is the original's 3:19.
         let original = LampVersification.standard(.original)
         let hebrew = CommentaryReaderNumbering(translationID: "org", versification: original)
         let malachi = try XCTUnwrap(hebrew.verseMapping(book: 39, chapters: 3...3))
         XCTAssertEqual(malachi.readerVerse(forRow: 39_004_000, loaded: loaded(original, 39_003_000, 39_003_999)), 39_003_019)
-        // A legacy module's `ev` outside the English scheme is bounded
-        // before the walk, which returns at once: one in another book reads
-        // as `sv` alone (2:18, not loaded), one past `sv`'s book as its end.
-        // And the walk stops at `walkLimit` verses (found by Codex).
+        // A legacy module's `ev` outside the English scheme returns at
+        // once: one in another book reads as `sv` alone (2:18, not loaded),
+        // one past `sv`'s book as its end (found by Codex; core bounds the
+        // walk to a scheme's books).
         let started = Date()
         XCTAssertNil(joel.readerVerse(forRow: 29_002_018, through: 30_000_000_000_000, loaded: joel3))
         XCTAssertEqual(joel.readerVerse(forRow: 29_002_018, through: 29_999_999, loaded: joel3), 29_003_001)
         XCTAssertLessThan(Date().timeIntervalSince(started), 0.2, "a malformed end walked on")
-        let psalm150 = loaded(septuagint, 19_150_000, 19_150_999)
-        XCTAssertNil(ReaderVerseMapping.readerVerse(forEnglish: 19_001_001, through: 19_150_006, in: septuagint, loaded: psalm150),
-                     "a passage past the walk's limit was walked")
-        XCTAssertEqual(ReaderVerseMapping.readerVerse(forEnglish: 19_148_001, through: 19_150_006, in: septuagint, loaded: psalm150),
-                       19_150_001)
-        // The rule itself is the shape core is to take.
-        XCTAssertEqual(
-            ReaderVerseMapping.readerVerse(forEnglish: 29_002_018, through: 29_002_032, in: septuagint, loaded: joel3), 29_003_001
-        )
     }
 
     /// An away lasts while its reader and series stay, and ends for good
