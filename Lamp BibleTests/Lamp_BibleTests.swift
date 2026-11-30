@@ -12271,3 +12271,249 @@ final class ReaderTaggedWordTests: XCTestCase {
         return (window, host)
     }
 }
+
+/// A verse's poetry lines, read through core: kept only where core says they
+/// can be drawn.
+final class TranslationVersePoetryLinesTests: XCTestCase {
+    func verse(_ text: String, poetry: String?) -> TranslationVerse {
+        var verse = TranslationVerse(translationId: "test", ref: 19_001_001, book: 19, chapter: 1, verse: 1, text: text)
+        verse.poetryJson = poetry
+        return verse
+    }
+
+    func testLinesAreReadThroughCoreAndPoetryStillDecodesByName() {
+        let lined = verse("Blessed is the man who walks not", poetry: #"{"indent":1,"stanzaBreak":true,"lines":[{"offset":0,"indent":1},{"offset":19,"indent":2,"stanzaBreak":true}]}"#)
+        XCTAssertEqual(lined.poetryLines, [LampVerseLine(offset: 0, indent: 1), LampVerseLine(offset: 19, indent: 2, stanzaBreak: true)])
+        XCTAssertEqual(lined.poetry?.indent, 1)
+        XCTAssertEqual(lined.poetry?.stanzaBreak, true)
+        XCTAssertNil(verse("Blessed is the man", poetry: #"{"indent":1}"#).poetryLines)
+    }
+
+    func testLinesThatCannotBeDrawnAreNone() {
+        // A line starting between a letter and its point: inside a Character
+        let hebrew = "\u{05D0}\u{05E9}\u{05C1}\u{05B0}\u{05E8}\u{05B5}\u{05D9} \u{05D4}\u{05B8}\u{05D0}\u{05B4}\u{05D9}\u{05E9}\u{05C1}"
+        XCTAssertNil(verse(hebrew, poetry: #"{"indent":1,"lines":[{"offset":0,"indent":1},{"offset":2,"indent":2}]}"#).poetryLines)
+        XCTAssertNotNil(verse(hebrew, poetry: #"{"indent":1,"lines":[{"offset":0,"indent":1},{"offset":8,"indent":2}]}"#).poetryLines)
+        // Out of order, or past the text's end
+        XCTAssertNil(verse("Blessed is the man who walks not", poetry: #"{"indent":1,"lines":[{"offset":19,"indent":1},{"offset":4,"indent":2}]}"#).poetryLines)
+        XCTAssertNil(verse("Blessed is the man", poetry: #"{"indent":1,"lines":[{"offset":0,"indent":1},{"offset":40,"indent":2}]}"#).poetryLines)
+    }
+}
+
+/// The reader drawing a verse's poetry lines: each on a paragraph of its own,
+/// one newline in place of each joining space, so the verse's tags and
+/// highlights land where they did.
+@MainActor
+final class ReaderPoetryLinesTests: XCTestCase {
+    func verse(_ number: Int, _ text: String, poetry: String? = nil, annotations: [VerseAnnotation]? = nil) -> TranslationVerse {
+        var verse = TranslationVerse(
+            translationId: "test", ref: 19_001_000 + number, book: 19, chapter: 1, verse: number,
+            text: text, annotations: annotations
+        )
+        verse.poetryJson = poetry
+        return verse
+    }
+
+    func host(_ verses: [TranslationVerse], highlights: [Int: [HighlightEntry]] = [:]) async throws -> (UIWindow, UITextView, ChapterTextView.Coordinator) {
+        let reader = ChapterTextView(
+            verses: verses, headings: [], fontSize: 22, bookName: "Psalms", chapter: 1,
+            showBookTitle: false, showStrongsHints: true, highlightsByVerse: highlights,
+            onAddNote: { _ in }, onShowStrongs: { _ in },
+            scrollToVerseId: .constant(nil), positionTracker: VersePositionTracker(),
+            onScrollToPosition: nil, onPositionsCalculated: nil, isUserScrolling: false
+        )
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: UIScreen.main.bounds)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 900)
+        let hosting = UIHostingController(rootView: reader.frame(width: 390, height: 900))
+        window.rootViewController = hosting
+        window.makeKeyAndVisible()
+        hosting.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(300))
+        let textView = try XCTUnwrap(ReaderTaggedWordTests.findTextView(in: hosting.view))
+        let coordinator = try XCTUnwrap(textView.delegate as? ChapterTextView.Coordinator)
+        return (window, textView, coordinator)
+    }
+
+    /// `text` with the space before each line's offset (in code points) a newline.
+    func drawn(_ text: String, linesAt offsets: [Int]) -> String {
+        var scalars = Array(text.unicodeScalars)
+        for offset in offsets where offset > 0 { scalars[offset - 1] = "\n" }
+        var string = ""
+        string.unicodeScalars.append(contentsOf: scalars)
+        return string
+    }
+
+    func style(_ textView: UITextView, at location: Int) -> NSParagraphStyle? {
+        textView.attributedText.attribute(.paragraphStyle, at: location, effectiveRange: nil) as? NSParagraphStyle
+    }
+
+    func glyphRect(_ textView: UITextView, at location: Int) -> CGRect {
+        let glyphs = textView.layoutManager.glyphRange(forCharacterRange: NSRange(location: location, length: 1), actualCharacterRange: nil)
+        return textView.layoutManager.boundingRect(forGlyphRange: glyphs, in: textView.textContainer)
+    }
+
+    func scalarOffset(of word: String, in text: String) throws -> Int {
+        let range = try XCTUnwrap(text.range(of: word))
+        return text.unicodeScalars.distance(from: text.startIndex, to: range.lowerBound)
+    }
+
+    func testEachLineIsDrawnOnItsOwnParagraphWithItsIndentAndStanza() async throws {
+        let two = "who walks not in the counsel of the wicked, nor stands in the way of sinners, nor sits in the seat of scoffers;"
+        let twoLines = [0, try scalarOffset(of: "nor stands", in: two), try scalarOffset(of: "nor sits", in: two)]
+        let three = "but his delight is in the law of the LORD, and on his law he meditates day and night."
+        let threeLine = try scalarOffset(of: "and on his", in: three)
+        let verses = [
+            verse(1, "Blessed is the man"),
+            verse(2, two, poetry: #"{"indent":1,"lines":[{"offset":\#(twoLines[0]),"indent":1},{"offset":\#(twoLines[1]),"indent":2},{"offset":\#(twoLines[2]),"indent":1,"stanzaBreak":true}]}"#),
+            // Its first words carry on the line before
+            verse(3, three, poetry: #"{"indent":0,"lines":[{"offset":\#(threeLine),"indent":2}]}"#),
+            verse(4, "He is like a tree planted by streams of water."),
+        ]
+        let (window, textView, coordinator) = try await host(verses)
+        defer { window.isHidden = true }
+        let string = textView.attributedText.string as NSString
+        let range2 = try XCTUnwrap(coordinator.verseTextRanges[19_001_002])
+        let range3 = try XCTUnwrap(coordinator.verseTextRanges[19_001_003])
+        let range4 = try XCTUnwrap(coordinator.verseTextRanges[19_001_004])
+
+        // One newline for each joining space: as long as the text
+        XCTAssertEqual(string.substring(with: range2), drawn(two, linesAt: twoLines))
+        XCTAssertEqual(range2.length, (two as NSString).length)
+        XCTAssertEqual(string.substring(with: range3), drawn(three, linesAt: [threeLine]))
+        XCTAssertEqual(range3.length, (three as NSString).length)
+
+        // Verse 3's first words carry on verse 2's last line; verse 4, prose,
+        // starts after verse 3's last line, a poetry line.
+        let between23 = string.substring(with: NSRange(location: NSMaxRange(range2), length: 1))
+        XCTAssertEqual(between23, " ")
+        XCTAssertEqual(string.substring(with: NSRange(location: NSMaxRange(range3), length: 1)), "\n")
+        XCTAssertEqual(range4.length, ("He is like a tree planted by streams of water." as NSString).length)
+
+        let font = try XCTUnwrap(textView.attributedText.attribute(.font, at: range2.location, effectiveRange: nil) as? UIFont)
+        let indentWidth = ("    " as NSString).size(withAttributes: [.font: font]).width
+        for (line, indent, stanza) in [(twoLines[1], 2, false), (twoLines[2], 1, true)] {
+            let location = range2.location + line
+            let lineStyle = try XCTUnwrap(style(textView, at: location))
+            XCTAssertEqual(lineStyle.firstLineHeadIndent, indentWidth * CGFloat(indent), accuracy: 0.01)
+            XCTAssertEqual(lineStyle.paragraphSpacingBefore > 0, stanza, "stanza spacing at \(line)")
+            // Drawn at the start of a line of its own, at its indent
+            let rect = glyphRect(textView, at: location)
+            XCTAssertGreaterThan(rect.midY, glyphRect(textView, at: location - 2).maxY)
+            XCTAssertEqual(rect.minX, indentWidth * CGFloat(indent), accuracy: 1.5)
+        }
+        // The verse's first line is indented by its spaces, before its
+        // number, and the number's range is the number's
+        let number = try XCTUnwrap(coordinator.verseNumberRanges[19_001_002])
+        XCTAssertEqual(glyphRect(textView, at: number.location).minX, indentWidth, accuracy: 1.5)
+        // A stanza's spacing: more air above the line than between two lines
+        let stanzaGap = glyphRect(textView, at: range2.location + twoLines[2]).minY - glyphRect(textView, at: range2.location + twoLines[2] - 2).maxY
+        let lineGap = glyphRect(textView, at: range2.location + twoLines[1]).minY - glyphRect(textView, at: range2.location + twoLines[1] - 2).maxY
+        XCTAssertGreaterThan(stanzaGap, lineGap + 3)
+        let verse3Line = range3.location + threeLine
+        XCTAssertEqual(try XCTUnwrap(style(textView, at: verse3Line)).firstLineHeadIndent, indentWidth * 2, accuracy: 0.01)
+        XCTAssertEqual(glyphRect(textView, at: verse3Line).minX, indentWidth * 2, accuracy: 1.5)
+    }
+
+    func testAVerseEndingInAFlushLineCarriesOnIntoProse() async throws {
+        let one = "Sing to the LORD a new song. Then the people answered and said"
+        let flush = try scalarOffset(of: "Then the people", in: one)
+        let verses = [
+            verse(1, one, poetry: #"{"indent":1,"lines":[{"offset":0,"indent":1},{"offset":\#(flush),"indent":0}]}"#),
+            verse(2, "that it was good."),
+        ]
+        let (window, textView, coordinator) = try await host(verses)
+        defer { window.isHidden = true }
+        let string = textView.attributedText.string as NSString
+        let range1 = try XCTUnwrap(coordinator.verseTextRanges[19_001_001])
+        XCTAssertEqual(string.substring(with: range1), drawn(one, linesAt: [flush]))
+        XCTAssertEqual(string.substring(with: NSRange(location: NSMaxRange(range1), length: 1)), " ")
+        XCTAssertEqual(try XCTUnwrap(style(textView, at: range1.location + flush)).firstLineHeadIndent, 0)
+    }
+
+    func testAVerseWhoseLinesCannotBeDrawnIsDrawnAsBefore() async throws {
+        let two = "who walks not in the counsel of the wicked"
+        func chapter(_ poetry: String) -> [TranslationVerse] {
+            [verse(1, "Blessed is the man"), verse(2, two, poetry: poetry), verse(3, "but his delight is in the law.")]
+        }
+        // Out of order: no list
+        let (window, textView, _) = try await host(chapter(#"{"indent":0,"lines":[{"offset":14,"indent":1},{"offset":4,"indent":2}]}"#))
+        defer { window.isHidden = true }
+        let (plainWindow, plainView, _) = try await host(chapter(#"{"indent":0}"#))
+        defer { plainWindow.isHidden = true }
+        XCTAssertEqual(textView.attributedText.string, plainView.attributedText.string)
+        XCTAssertTrue(textView.attributedText.isEqual(to: plainView.attributedText))
+        XCTAssertFalse(textView.attributedText.string.contains("\n" + "walks"))
+
+        let (indentedWindow, indentedView, _) = try await host(chapter(#"{"indent":1,"lines":[{"offset":0,"indent":1}]}"#))
+        defer { indentedWindow.isHidden = true }
+        let (oneLineWindow, oneLineView, _) = try await host(chapter(#"{"indent":1}"#))
+        defer { oneLineWindow.isHidden = true }
+        XCTAssertTrue(indentedView.attributedText.isEqual(to: oneLineView.attributedText))
+    }
+
+    /// A real pointed Hebrew psalm verse from the bundle, set in lines: every
+    /// Strong's tag and a highlight still on its own words.
+    func testTagsAndHighlightsLandOnTheirWordsInAHebrewPoetryVerse() async throws {
+        var verse = try XCTUnwrap(TranslationDatabase.shared.getVerse(translationId: "TAHOT", ref: 19_001_001))
+        let annotations = try XCTUnwrap(verse.annotations)
+        let offsets = LampVerseOffsets(verse.text)
+        XCTAssertNotEqual(offsets.scalarCount, offsets.characterCount, "pointed: its counts differ")
+        // A line after the second and the fourth spaces
+        let scalars = Array(verse.text.unicodeScalars)
+        let spaces = scalars.indices.filter { scalars[$0] == " " }
+        XCTAssertGreaterThanOrEqual(spaces.count, 5)
+        let lines = [0, spaces[1] + 1, spaces[3] + 1]
+        verse.poetryJson = #"{"indent":1,"lines":[{"offset":0,"indent":1},{"offset":\#(lines[1]),"indent":2},{"offset":\#(lines[2]),"indent":1,"stanzaBreak":true}]}"#
+        XCTAssertNotNil(verse.poetryLines)
+
+        // A highlight over the first word of the third line, in Characters
+        let wordStart = try XCTUnwrap(offsets.characterOffset(ofScalar: lines[2]))
+        let wordEnd = try XCTUnwrap(offsets.characterOffset(ofScalar: spaces[4]))
+        let highlight = HighlightEntry(setId: "test", ref: verse.ref, sc: wordStart, ec: wordEnd)
+        let (window, textView, coordinator) = try await host([verse], highlights: [verse.ref: [highlight]])
+        defer { window.isHidden = true }
+        let attributed = textView.attributedText!
+        let string = attributed.string as NSString
+        let range = try XCTUnwrap(coordinator.verseTextRanges[verse.ref])
+        XCTAssertEqual(string.substring(with: range), drawn(verse.text, linesAt: lines))
+        XCTAssertEqual(range.length, verse.text.utf16.count)
+
+        // Each tag's words drawn where the tag puts them, opening its numbers
+        var location = range.location
+        var tagged = 0
+        for run in TranslationVerseText.runs(of: verse.text, annotations: annotations) {
+            let length = run.text.utf16.count
+            if case .strongs(let strongs, _) = run.kind, !strongs.isEmpty {
+                var effective = NSRange()
+                let word = attributed.attribute(.strongsWord, at: location, effectiveRange: &effective) as? AnnotatedWord
+                XCTAssertEqual(word?.strongs, strongs)
+                XCTAssertEqual(word?.text, run.text)
+                XCTAssertEqual(string.substring(with: NSRange(location: location, length: length)), run.text)
+                tagged += 1
+            }
+            location += length
+        }
+        XCTAssertGreaterThan(tagged, 4)
+
+        // The highlight is on the third line's first word, and only it
+        let wordText = try XCTUnwrap(offsets.substring(fromScalar: lines[2], to: spaces[4]))
+        let lineStart = range.location + (try XCTUnwrap(offsets.utf16Offset(ofScalar: lines[2])))
+        var highlighted = NSRange()
+        XCTAssertNotNil(attributed.attribute(.backgroundColor, at: lineStart, longestEffectiveRange: &highlighted, in: range))
+        XCTAssertEqual(string.substring(with: highlighted), wordText)
+        XCTAssertEqual(string.substring(with: NSRange(location: lineStart - 1, length: 1)), "\n")
+
+        // A tap on a word of the second line opens that word
+        let secondLine = range.location + (try XCTUnwrap(offsets.utf16Offset(ofScalar: lines[1])))
+        var wordRange = NSRange()
+        let expected = try XCTUnwrap(attributed.attribute(.strongsWord, at: secondLine, effectiveRange: &wordRange) as? AnnotatedWord)
+        let glyphs = textView.layoutManager.glyphRange(forCharacterRange: wordRange, actualCharacterRange: nil)
+        let rect = textView.layoutManager.boundingRect(forGlyphRange: glyphs, in: textView.textContainer)
+        XCTAssertGreaterThan(rect.midY, glyphRect(textView, at: range.location).maxY, "on a line below the first")
+        let tapped = textView.layoutManager.characterIndex(tappedAt: CGPoint(x: rect.midX, y: rect.midY), in: textView.textContainer)
+        let opened = attributed.attribute(.strongsWord, at: tapped, effectiveRange: nil) as? AnnotatedWord
+        XCTAssertEqual(opened?.text, expected.text)
+        XCTAssertEqual(opened?.strongs, expected.strongs)
+    }
+}

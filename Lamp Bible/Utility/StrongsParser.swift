@@ -283,3 +283,101 @@ enum TranslationVerseText {
         return pieces
     }
 }
+
+// MARK: - A translation verse's poetry lines
+
+extension TranslationVerse {
+    /// Where the verse's poetry lines begin, read through core as every
+    /// reader reads them (`LampVerseLines.lines(fromJSON:)`), and only where
+    /// they can be drawn over the verse's text (`LampVerseLines.usable`); nil
+    /// otherwise, when the verse is drawn by its `poetry.indent` alone, as
+    /// before lines. `VersePoetry` passes over them.
+    var poetryLines: [LampVerseLine]? {
+        guard let json = poetryJson, let data = json.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let lines = LampVerseLines.lines(fromJSON: object["lines"]),
+              LampVerseLines.usable(lines, in: text)
+        else { return nil }
+        return lines
+    }
+}
+
+/// A translation verse set by its poetry lines, as the reader draws it.
+///
+/// Each line after the verse's first starts a paragraph of its own: the space
+/// that joins it to the line before is drawn as a newline, one character for
+/// one, so the drawn verse is as long as its text in Characters, code points
+/// and UTF-16, and its highlights, selection and Strong's tags land where
+/// they did. The line's indent and stanza break are its paragraph's.
+struct TranslationVerseLineLayout: Equatable {
+    /// A line that starts a paragraph inside the verse.
+    struct Break: Equatable {
+        /// The UTF-16 offset in the verse's text of the line's first
+        /// character.
+        let lineStart: Int
+        /// Whether the UTF-16 unit before it, the space that joins it to the
+        /// line before, is drawn as a newline. Not where the text breaks
+        /// there already.
+        let replacesJoiningSpace: Bool
+        let indent: Int
+        let stanzaBreak: Bool
+    }
+
+    /// Whether the verse's first words start a line, set by `indent` and
+    /// `stanzaBreak`; if not, they carry on the line before, from the verse
+    /// before.
+    let beginsLine: Bool
+    let indent: Int
+    let stanzaBreak: Bool
+    /// The lines inside the verse, in order.
+    let breaks: [Break]
+    /// Whether the verse's last line is a poetry line (indent 1 and up); a
+    /// flush line (0) carries on into a verse of prose after it.
+    let endsInPoetryLine: Bool
+
+    /// The verse's layout by its usable lines (`TranslationVerse.poetryLines`),
+    /// laid out by core (`LampVerseLayout.runs`); nil where it has none, or
+    /// none that can start a paragraph, when it is drawn as before lines.
+    init?(_ verse: TranslationVerse) {
+        guard let lines = verse.poetryLines else { return nil }
+        self.init(text: verse.text, poetry: verse.poetry, lines: lines)
+    }
+
+    init?(text: String, poetry: VersePoetry?, lines: [LampVerseLine]) {
+        let offsets = LampVerseOffsets(text)
+        // One run, and so no line inside the verse, where they aren't usable
+        let runs = LampVerseLayout.runs(
+            offsets, lines: lines,
+            indent: poetry?.indent ?? 0, stanzaBreak: poetry?.stanzaBreak ?? false
+        )
+        guard let first = runs.first else { return nil }
+        let scalars = Array(text.unicodeScalars)
+        var breaks: [Break] = []
+        for (previous, run) in zip(runs, runs.dropFirst()) {
+            // What parts the line from the one before: whole whitespace
+            // Characters, one space in a verse core wrote.
+            let gap = previous.drawnRange.upperBound..<previous.scalarRange.upperBound
+            // A line that meets the one before with no space carries on it:
+            // there is no character to draw as the break.
+            guard !gap.isEmpty, let lineStart = offsets.utf16Offset(ofScalar: run.scalarRange.lowerBound) else { continue }
+            // Its last code point, just before the line, is a Character of
+            // its own and one UTF-16 unit, unless the gap already breaks the
+            // line ("\r\n" is one Character): drawn as "\n" it keeps every
+            // count.
+            let breaksAlready = scalars[gap].contains { Self.lineBreaks.contains($0) }
+            breaks.append(Break(
+                lineStart: lineStart, replacesJoiningSpace: !breaksAlready,
+                indent: run.indent, stanzaBreak: run.stanzaBreak
+            ))
+        }
+        guard !breaks.isEmpty else { return nil }
+        beginsLine = first.beginsLine
+        indent = first.beginsLine ? first.indent : 0
+        stanzaBreak = first.stanzaBreak
+        self.breaks = breaks
+        endsInPoetryLine = (breaks.last?.indent ?? 0) > 0
+    }
+
+    /// The code points a text view takes as the end of a paragraph or line.
+    private static let lineBreaks: Set<Unicode.Scalar> = ["\n", "\r", "\u{0B}", "\u{0C}", "\u{85}", "\u{2028}", "\u{2029}"]
+}

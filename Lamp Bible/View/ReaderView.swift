@@ -799,6 +799,18 @@ struct ChapterTextView: UIViewRepresentable {
         // Track current chapter for multi-chapter readings
         var currentChapter: Int? = nil
 
+        // Each verse set by its poetry lines, where it has lines to draw and
+        // its text is drawn as it reads: not a verse in the old {word|H1234}
+        // form, whose text holds its tags.
+        let lineLayouts: [TranslationVerseLineLayout?] = verses.map { verse in
+            let isLegacyTagged = (verse.annotations ?? []).isEmpty && hasStrongsAnnotations(verse.text)
+            return isLegacyTagged ? nil : TranslationVerseLineLayout(verse)
+        }
+        // A line indented as a verse's first line is, by spaces before its
+        // number: a line inside a verse is indented by its paragraph instead,
+        // which keeps the drawn verse as long as its text.
+        let indentWidth = ("    " as NSString).size(withAttributes: [.font: bodyFont(fontSize)]).width
+
         // Add verses
         for (index, verse) in verses.enumerated() {
             // Where the titles and headings leading into this verse begin. The
@@ -842,8 +854,9 @@ struct ChapterTextView: UIViewRepresentable {
                 }
             }
 
+            let lineLayout = lineLayouts[index]
             let verseParagraphStyle = paragraphStyle.mutableCopy() as! NSMutableParagraphStyle
-            if let poetry = verse.poetry, poetry.stanzaBreak == true {
+            if lineLayout?.stanzaBreak ?? (verse.poetry?.stanzaBreak == true) {
                 verseParagraphStyle.paragraphSpacingBefore = scripture.paragraphSpacing * 1.4
             } else if hadHeadingsBeforeVerse {
                 verseParagraphStyle.paragraphSpacingBefore = 0
@@ -851,8 +864,9 @@ struct ChapterTextView: UIViewRepresentable {
                 verseParagraphStyle.paragraphSpacingBefore = scripture.paragraphSpacing
             }
 
-            // Poetry indentation
-            let poetryIndent = verse.poetry?.indent ?? 0
+            // Poetry indentation: the first line's, where the verse has lines
+            // and its first words start one
+            let poetryIndent = lineLayout?.indent ?? verse.poetry?.indent ?? 0
             let indentString = poetryIndent > 0 ? String(repeating: "    ", count: poetryIndent) : ""
 
             // Verse number: small sans figures raised above the line, firm
@@ -872,7 +886,6 @@ struct ChapterTextView: UIViewRepresentable {
             var verseTextAttributes = isSuperscription ? superscriptionAttributes : textAttributes
             verseTextAttributes[.paragraphStyle] = verseParagraphStyle
 
-            let verseNumberStart = result.length
             // Add poetry indentation before verse number (skip for superscriptions)
             if !indentString.isEmpty && !isSuperscription {
                 var indentAttributes = textAttributes
@@ -889,7 +902,9 @@ struct ChapterTextView: UIViewRepresentable {
                 // space only, not between the number's own figures.
                 verseNumber.addAttribute(.kern, value: fontSize * 0.07, range: NSRange(location: verseNumber.length - 1, length: 1))
                 result.append(verseNumber)
-                coordinator.verseNumberRanges[verse.ref] = NSRange(location: verseNumberStart, length: verseNumber.length)
+                // The number itself, after any indent: a menu opened from it
+                // points at it.
+                coordinator.verseNumberRanges[verse.ref] = NSRange(location: result.length - verseNumber.length, length: verseNumber.length)
             }
 
             // Track where verse text content starts (for highlight positioning)
@@ -965,6 +980,26 @@ struct ChapterTextView: UIViewRepresentable {
                 result.append(verseText)
             }
 
+            // Each line inside the verse on a paragraph of its own: its
+            // joining space drawn as a newline, one character for one.
+            if let lineLayout {
+                for (lineIndex, line) in lineLayout.breaks.enumerated() {
+                    if line.replacesJoiningSpace {
+                        result.replaceCharacters(in: NSRange(location: verseTextStart + line.lineStart - 1, length: 1), with: "\n")
+                    }
+                    let lineEnd = lineIndex + 1 < lineLayout.breaks.count
+                        ? verseTextStart + lineLayout.breaks[lineIndex + 1].lineStart
+                        : result.length
+                    let lineStyle = paragraphStyle.mutableCopy() as! NSMutableParagraphStyle
+                    lineStyle.firstLineHeadIndent = indentWidth * CGFloat(line.indent)
+                    if line.stanzaBreak {
+                        lineStyle.paragraphSpacingBefore = scripture.paragraphSpacing * 1.4
+                    }
+                    let lineRange = NSRange(location: verseTextStart + line.lineStart, length: lineEnd - verseTextStart - line.lineStart)
+                    result.addAttribute(.paragraphStyle, value: lineStyle, range: lineRange)
+                }
+            }
+
             // Store verse text range (for highlight positioning - text content only, no verse number)
             let verseTextLength = result.length - verseTextStart
             coordinator.verseTextRanges[verse.ref] = NSRange(location: verseTextStart, length: verseTextLength)
@@ -977,10 +1012,16 @@ struct ChapterTextView: UIViewRepresentable {
             // Add appropriate spacing between verses
             if index < verses.count - 1 {
                 let nextVerse = verses[index + 1]
-                // Poetry verses get newlines; check if current or next verse is poetry
-                let isPoetry = verse.poetry != nil || nextVerse.poetry != nil
+                let nextLayout = lineLayouts[index + 1]
+                // Poetry verses get newlines; check if current or next verse is
+                // poetry. By its lines, a verse's own: one ending in a flush
+                // line carries on into prose, and one whose first words come
+                // before its first line carries on the line before.
+                let endsInPoetry = lineLayout?.endsInPoetryLine ?? (verse.poetry != nil)
+                let nextBeginsLine = nextLayout?.beginsLine ?? (nextVerse.poetry != nil)
+                let isPoetry = nextLayout?.beginsLine == false ? false : (endsInPoetry || nextBeginsLine)
                 let nextIsParagraph = nextVerse.paragraph
-                let nextIsStanzaBreak = nextVerse.poetry?.stanzaBreak == true
+                let nextIsStanzaBreak = nextLayout?.stanzaBreak ?? (nextVerse.poetry?.stanzaBreak == true)
                 let nextVerseRef = nextVerse.book * 1000000 + nextVerse.chapter * 1000 + nextVerse.verse
                 let nextHasHeading = headingsByRef[nextVerseRef] != nil
                 let nextHasChapterTitle = nextVerse.chapter != verse.chapter

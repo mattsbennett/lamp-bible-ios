@@ -2295,7 +2295,9 @@ struct VerseFootnoteRef: Codable {
     var offset: Int             // Code-point offset in clean text
 }
 
-/// Poetry formatting for a verse
+/// Poetry formatting for a verse. Decoded by name: a verse's `lines`, where
+/// each of its lines begins, are read through core instead
+/// (`TranslationVerse.poetryLines`).
 struct VersePoetry: Codable {
     var indent: Int?            // Indent level (1, 2, etc.)
     var stanzaBreak: Bool?      // Stanza break before verse
