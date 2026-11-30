@@ -582,6 +582,20 @@ final class ReaderApparatusDecodingTests: XCTestCase {
                        .footnote(LampVerseFootnote(id: "1", content: "Abimelech: or, Achish")))
     }
 
+    /// A reference naming no footnote the verse has draws no marker and
+    /// takes no number; the others keep their indices (found by Codex).
+    func testAReferenceNamingNoFootnoteDrawsNoMarker() throws {
+        let one = verse(
+            "Jesus wept.", ref: 43_011_035,
+            footnotes: #"[{"id":"a","content":"Wept aloud"}]"#,
+            refs: #"[{"id":"missing","offset":0},{"id":"a","offset":5}]"#
+        )
+        let (apparatus, markers) = try XCTUnwrap(ReaderChapterApparatus.decoding(one, translationID: "TEST"))
+        XCTAssertEqual(apparatus.footnoteReferences.count, 2)
+        XCTAssertEqual(markers, [ReaderMarker(kind: .footnote, index: 1, utf16Offset: 5)])
+        XCTAssertEqual(ReaderMarkerLayout.drawn(markers, in: one.text, showsCrossReferences: true).map(\.label), ["1"])
+    }
+
     /// Both loads decode the apparatus with the verses: a chapter, and a
     /// plan reading. Bundled BSB Psalm 34:1 has two footnotes at its start;
     /// KJV's has one no reference names, marked at its end.

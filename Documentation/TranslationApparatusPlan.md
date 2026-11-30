@@ -133,3 +133,23 @@ app holds.
 - Codex ran two rounds (round 2 found new classes: adjacent markers, a
   marker-only selection; both fixed). No third round was run, per the
   review rule, so round 2's fixes are reviewed only by their tests.
+
+### Items 4 and 5 (Codex, one round)
+
+Four findings, all fixed:
+
+- P2: a note opened from the old verses during a translation switch named
+  its passages by the reader's new translation. `ReaderNote` now carries
+  its apparatus's `translationID`, and the footnote sheet writes passages
+  in it. Taps on the old markers are left on: the note they open is the
+  old translation's, whole.
+- P3: linked module ids are compared by their bytes (`LampExactID`).
+- P3: a footnote reference naming no footnote the verse has draws no
+  marker and takes no number.
+- P3: a link tapped in the footnote sheet cancels a read still running for
+  an earlier one of either kind. No test: it lives in the view's tap
+  handler, which the unit tests don't drive.
+
+No second round: none was a P0 or P1, an ordinary-use P2 (the switch
+window lasts one read), data loss, or a change to a shared shape.
+

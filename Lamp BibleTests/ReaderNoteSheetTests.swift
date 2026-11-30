@@ -192,4 +192,41 @@ final class ReaderFootnoteTextTests: XCTestCase {
         let none = await ReaderFootnoteText.installed([])
         XCTAssertEqual(none, [])
     }
+
+    /// A note's passages are in the translation whose apparatus it is, not
+    /// the reader's, which a switch changes before the old markers go
+    /// (found by Codex).
+    func testANotesPassagesAreInItsOwnTranslation() throws {
+        let note = try footnote("See Psalm 21:1.", [
+            ["type": "scripture", "start": 4, "end": 14, "data": ["sv": 19_021_001]],
+        ])
+        let ref = 19_022_001
+        let apparatus = LampVerseApparatus(
+            translationID: "LXX", reference: ref, footnotes: [note],
+            footnoteReferences: [LampVerseFootnoteReference(footnoteID: "a", offset: 0)], crossReferences: []
+        )
+        let found = try XCTUnwrap(ReaderNote.lookUp(ReaderNoteID(ref: ref, kind: .footnote, index: 0), in: [ref: apparatus]))
+        XCTAssertEqual(found.translationID, "LXX")
+        let text = try XCTUnwrap(found.footnoteText(fontSize: 17, installed: []))
+        XCTAssertEqual(text[try range(of: "Psalm 21:1", in: text)].link.map(ModuleTextLink.init),
+                       .passage(reference: 19_021_001, endReference: nil, translationID: "LXX"))
+    }
+
+    /// Two module ids that differ only in their Unicode form are two
+    /// modules, as SQLite compares them: one installed opens only its own
+    /// link (found by Codex).
+    func testModuleIDsAreComparedByTheirBytes() throws {
+        let composed = "caf\u{E9}", decomposed = "cafe\u{301}"
+        let note = try footnote("one and two", [
+            ["type": "link", "start": 0, "end": 3, "data": ["target": ["kind": "book", "module": composed, "section": "s"]]],
+            ["type": "link", "start": 8, "end": 11, "data": ["target": ["kind": "book", "module": decomposed, "section": "s"]]],
+        ])
+        XCTAssertEqual(ReaderFootnoteText.linkedModules(in: note.resolvedContent).count, 2)
+        let styled = ReaderFootnoteText.styled(
+            note, translationID: "BSB", fontSize: 17,
+            installed: [ReaderFootnoteText.LinkedModule(kind: .book, moduleID: composed)]
+        )
+        XCTAssertNotNil(styled[try range(of: "one", in: styled)].link)
+        XCTAssertNil(styled[try range(of: "two", in: styled)].link)
+    }
 }

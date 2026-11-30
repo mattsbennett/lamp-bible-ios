@@ -84,6 +84,11 @@ struct ReaderChapterApparatus: Equatable {
             guard let utf16Offset = offsets.utf16Offset(ofScalar: mark.offset) else { return nil }
             switch mark.kind {
             case .footnote:
+                // A reference naming no footnote the verse has opens
+                // nothing: not drawn, nor counted in the numbering. Its
+                // index is kept, so the others still name theirs (found
+                // by Codex).
+                guard ReaderNote.footnote(at: mark.index, in: apparatus) != nil else { return nil }
                 return ReaderMarker(kind: .footnote, index: mark.index, utf16Offset: utf16Offset)
             case .crossReference:
                 guard apparatus.crossReferences.indices.contains(mark.index) else { return nil }
@@ -106,6 +111,10 @@ struct ReaderNote: Identifiable, Equatable {
 
     let id: ReaderNoteID
     let content: Content
+    /// The translation whose apparatus it is: the numbering its passages
+    /// are in. Not the reader's, which a translation switch changes before
+    /// the old verses' markers are gone (found by Codex).
+    let translationID: String
 
     /// The note `id` names in `apparatus`: a footnote through its
     /// reference's footnote id, a cross-reference by its place in the
@@ -115,14 +124,30 @@ struct ReaderNote: Identifiable, Equatable {
         guard let verse = apparatus[id.ref], id.index >= 0 else { return nil }
         switch id.kind {
         case .footnote:
-            guard id.index < verse.footnoteReferences.count else { return nil }
-            let footnoteID = verse.footnoteReferences[id.index].footnoteID
-            guard let footnote = verse.footnotes.first(where: { $0.id == footnoteID }) else { return nil }
-            return ReaderNote(id: id, content: .footnote(footnote))
+            guard let footnote = footnote(at: id.index, in: verse) else { return nil }
+            return ReaderNote(id: id, content: .footnote(footnote), translationID: verse.translationID)
         case .crossReference:
             guard id.index < verse.crossReferences.count else { return nil }
-            return ReaderNote(id: id, content: .crossReference(verse.crossReferences[id.index]))
+            return ReaderNote(
+                id: id, content: .crossReference(verse.crossReferences[id.index]), translationID: verse.translationID
+            )
         }
+    }
+
+    /// The footnote the verse's reference at `index` names, by its id as
+    /// core matches them; nil past the references, or for one naming no
+    /// footnote the verse has.
+    static func footnote(at index: Int, in verse: LampVerseApparatus) -> LampVerseFootnote? {
+        guard verse.footnoteReferences.indices.contains(index) else { return nil }
+        let footnoteID = verse.footnoteReferences[index].footnoteID
+        return verse.footnotes.first { $0.id == footnoteID }
+    }
+
+    /// A footnote's words as the sheet draws them, its passages in the
+    /// apparatus's own translation; nil for a cross-reference.
+    func footnoteText(fontSize: Double, installed: Set<ReaderFootnoteText.LinkedModule>) -> AttributedString? {
+        guard case .footnote(let footnote) = content else { return nil }
+        return ReaderFootnoteText.styled(footnote, translationID: translationID, fontSize: fontSize, installed: installed)
     }
 
     /// The verse it is printed beside.
@@ -256,11 +281,11 @@ struct ReaderNoteSheet: View {
 
     /// The footnote's words as drawn, its links to modules not installed
     /// plain.
-    private func footnoteText(_ footnote: LampVerseFootnote) -> AttributedString {
-        ReaderFootnoteText.styled(
-            footnote, translationID: translationId ?? "", fontSize: Double(toolText.size),
+    private var footnoteText: AttributedString {
+        note.footnoteText(
+            fontSize: Double(toolText.size),
             installed: installed.flatMap { $0.note == note.id ? $0.modules : nil } ?? []
-        )
+        ) ?? AttributedString()
     }
 
     /// Reads which of the footnote's linked modules are installed, off
@@ -278,6 +303,10 @@ struct ReaderNoteSheet: View {
     /// A link tapped in the footnote, read as every module's text reads one
     /// (`ModuleTextLink`): only a web link leaves the app.
     private func open(_ url: URL) -> OpenURLAction.Result {
+        // The latest tap wins: a read still running for an earlier link,
+        // of either kind, hands nothing back (found by Codex).
+        commentaryLinks.cancel()
+        bookPlaces.cancel()
         switch ModuleTextLink(url) {
         case .passage(let reference, let endReference, let translationID):
             let item = PreviewItem.verse(
@@ -314,8 +343,8 @@ struct ReaderNoteSheet: View {
     @ViewBuilder
     private var content: some View {
         switch note.content {
-        case .footnote(let footnote):
-            BookInlineText(text: footnoteText(footnote), font: .body)
+        case .footnote:
+            BookInlineText(text: footnoteText, font: .body)
                 .tint(.lampLink)
                 .textSelection(.enabled)
         case .crossReference(let crossReference):
@@ -368,7 +397,10 @@ enum ReaderFootnoteText {
         }
 
         let kind: Kind
-        let moduleID: String
+        /// Compared by its bytes, as SQLite's `BINARY` compares the ids
+        /// read: two that differ only in their Unicode form are two
+        /// modules (found by Codex).
+        let moduleID: LampExactID
 
         /// The module `link` opens a place in; nil for a link to no module.
         init?(_ link: LampApplicationLink) {
@@ -386,7 +418,7 @@ enum ReaderFootnoteText {
 
         init(kind: Kind, moduleID: String) {
             self.kind = kind
-            self.moduleID = moduleID
+            self.moduleID = LampExactID(moduleID)
         }
     }
 
@@ -447,14 +479,14 @@ enum ReaderFootnoteText {
                 switch module.kind {
                 case .book:
                     // Bound, an id holding a NUL would end at it.
-                    guard !module.moduleID.utf8.contains(0) else { return false }
+                    guard !module.moduleID.string.utf8.contains(0) else { return false }
                     return (try? Bool.fetchOne(db, sql: """
                         SELECT 1 FROM book_modules WHERE id = ? COLLATE BINARY
-                        """, arguments: [module.moduleID])) == true
+                        """, arguments: [module.moduleID.string])) == true
                 case .commentary(let bookNumber):
                     let book = isBundled
-                        ? try? BundledModuleDatabase.commentaryBook(moduleID: module.moduleID, bookNumber: bookNumber, in: db)
-                        : try? ModuleDatabase.commentaryBook(moduleID: module.moduleID, bookNumber: bookNumber, in: db)
+                        ? try? BundledModuleDatabase.commentaryBook(moduleID: module.moduleID.string, bookNumber: bookNumber, in: db)
+                        : try? ModuleDatabase.commentaryBook(moduleID: module.moduleID.string, bookNumber: bookNumber, in: db)
                     return book != nil
                 }
             }
