@@ -1373,11 +1373,6 @@ struct CommentaryDrawnUnit {
     }
 }
 
-/// What a link tapped in a commentary unit's blocks does, as the book
-/// reader takes its links (`BookModuleView.open`): a marker opens its note,
-/// a passage its preview, a Strong's number the lexicon. A place in a book
-/// opens nothing from the panel yet (links, core RichModulesPlan 6.7); a web
-/// link goes to the system.
 /// A passage a unit's blocks cite, as drawn: where it points and the words
 /// it is drawn on. What the panel's previews step through.
 struct CommentaryBlockCitation: Equatable {
@@ -1403,38 +1398,6 @@ struct CommentaryBlockCitation: Equatable {
                     return nil
                 }
             }
-        }
-    }
-}
-
-enum CommentaryBlockLink: Equatable {
-    case footnote(String)
-    /// A passage, and the translation its link names, if any.
-    case passage(Int, Int?, String?)
-    case strongs(String)
-    case ignored
-    case system
-
-    init(_ url: URL) {
-        if let id = BookTextStyler.footnoteID(in: url) {
-            self = .footnote(id)
-            return
-        }
-        if BookPlaceLink(url: url) != nil {
-            self = .ignored
-            return
-        }
-        switch LampbibleURL.parse(url) {
-        case .verse(let reference, let endReference, let translationID)?:
-            self = .passage(reference, endReference, translationID)
-        case .reading(let reference, let endReference, _)?:
-            self = .passage(reference, endReference, nil)
-        case .strongs(let key)?:
-            self = .strongs(key)
-        case .writing?:
-            self = .ignored
-        case .external?, nil:
-            self = .system
         }
     }
 }
@@ -1556,7 +1519,9 @@ struct CommentaryUnitView: View {
     /// A unit's blocks, as the book reader draws a section's: a picture as
     /// one not there (no commentary picture is kept here yet, core 7.1), and
     /// each link taken here, since the environment set on the panel doesn't
-    /// reach a cell's hosted view.
+    /// reach a cell's hosted view. A link is read as the book reader reads
+    /// its own (`ModuleTextLink`): a marker opens its note, a passage its
+    /// preview, a Strong's number the lexicon; only a web link leaves the app.
     private func blocksView(_ document: BookSectionDocument) -> some View {
         let style = blockStyle ?? .tool(.current)
         return VStack(alignment: .leading, spacing: style.paragraphSpacing) {
@@ -1572,26 +1537,38 @@ struct CommentaryUnitView: View {
             }
         }
         .environment(\.openURL, OpenURLAction { url in
-            switch CommentaryBlockLink(url) {
+            let link = ModuleTextLink(url)
+            switch link {
             case .footnote(let id):
                 handleFootnoteTap(id)
-                return .handled
             case .passage(let sv, let ev, let translationID):
-                if let onPassageTap {
-                    onPassageTap(sv, ev, translationID)
-                } else {
-                    onScriptureTap?(sv, ev)
+                openPassage(sv, ev, translationID.map(TranslationDatabase.shared.held))
+            case .commentaryPlace:
+                // Its passage, as before the note could be read
+                // (`CommentaryLinkRead`), until the panel presents the note;
+                // front matter, nothing until P3.
+                if let passage = link.commentaryPassage {
+                    openPassage(passage.reference, passage.endReference, nil)
                 }
-                return .handled
             case .strongs(let key):
                 onStrongsTap?(key)
-                return .handled
-            case .ignored:
-                return .handled
-            case .system:
+            case .bookPlace, .writing, .nothing:
+                // A place in a book: the panel can't open one yet.
+                break
+            case .web:
                 return .systemAction
             }
+            return .handled
         })
+    }
+
+    /// A passage tapped in the blocks, with the translation its link names.
+    private func openPassage(_ sv: Int, _ ev: Int?, _ translationID: String?) {
+        if let onPassageTap {
+            onPassageTap(sv, ev, translationID)
+        } else {
+            onScriptureTap?(sv, ev)
+        }
     }
 
     /// The commentator's translation: labelled, set off by a rule, and in

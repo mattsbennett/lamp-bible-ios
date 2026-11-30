@@ -1031,29 +1031,31 @@ struct BookModuleView: View {
 
     // MARK: Links
 
+    /// A link tapped in the section, read as every module's text reads one
+    /// (`ModuleTextLink`): only a web link leaves the app.
     private func open(_ url: URL) -> OpenURLAction.Result {
-        if let footnoteID = BookTextStyler.footnoteID(in: url),
-           let footnote = footnotesByID[footnoteID] {
-            selectedFootnote = footnote
-            return .handled
-        }
-        if let place = BookPlaceLink(url: url) {
+        let link = ModuleTextLink(url)
+        switch link {
+        case .footnote(let id):
+            // A marker whose note the book doesn't hold opens nothing.
+            if let footnote = footnotesByID[id] { selectedFootnote = footnote }
+        case .bookPlace(let place):
             openPlace(place)
-            return .handled
-        }
-        guard let parsed = LampbibleURL.parse(url) else { return .systemAction }
-        switch parsed {
-        case .verse(let reference, let endReference, let translationID):
-            showPassage(reference, through: endReference, translationID: translationID)
-        case .reading(let reference, let endReference, _):
-            showPassage(reference, through: endReference, translationID: nil)
+        case .passage(let reference, let endReference, let translationID):
+            showPassage(reference, through: endReference, translationID: translationID.map(TranslationDatabase.shared.held))
+        case .commentaryPlace:
+            // Its passage, until the reader presents the note
+            // (`CommentaryLinkRead`); front matter, nothing until P3.
+            if let passage = link.commentaryPassage {
+                showPassage(passage.reference, through: passage.endReference, translationID: nil)
+            }
         case .strongs(let key):
             selectedStrongs = BookStrongsDestination(key: key)
-        case .writing:
+        case .writing, .nothing:
             // A book can't name one reader's own writing; and the app's sheet
             // couldn't show over the book anyway.
             break
-        case .external:
+        case .web:
             return .systemAction
         }
         return .handled
@@ -2420,22 +2422,23 @@ private struct BookFootnoteSheet: View {
             }
         }
         .environment(\.openURL, OpenURLAction { url in
-            if let place = BookPlaceLink(url: url) {
+            let link = ModuleTextLink(url)
+            switch link {
+            case .bookPlace(let place):
                 openPlace(place)
-                return .handled
-            }
-            switch LampbibleURL.parse(url) {
-            case .verse(let reference, let endReference, let translationID)?:
-                showPassage(reference, through: endReference, translationID: translationID)
-            case .reading(let reference, let endReference, _)?:
-                showPassage(reference, through: endReference, translationID: nil)
-            case .strongs(let key)?:
+            case .passage(let reference, let endReference, let translationID):
+                showPassage(reference, through: endReference, translationID: translationID.map(TranslationDatabase.shared.held))
+            case .commentaryPlace:
+                if let passage = link.commentaryPassage {
+                    showPassage(passage.reference, through: passage.endReference, translationID: nil)
+                }
+            case .strongs(let key):
                 strongs = BookStrongsDestination(key: key)
-            case .writing?:
-                break
-            case .external?, nil:
+            case .footnote, .writing, .nothing:
                 // A marker for another footnote, inside this one, goes nowhere.
-                return url.host == "book-footnote" ? .handled : .systemAction
+                break
+            case .web:
+                return .systemAction
             }
             return .handled
         })
