@@ -175,19 +175,22 @@ struct CommentaryFrontMatterPageView: View {
             }
             return .handled
         }
-        switch CommentaryBlockLink(url) {
+        switch ModuleTextLink(url) {
         case .passage(let sv, let ev, let translationID):
             guard case .page(let page)? = loaded?.load else { return .handled }
-            onPreview(Self.preview(sv: sv, ev: ev, translationID: translationID, citations: page.citations))
+            onPreview(Self.preview(
+                sv: sv, ev: ev, translationID: translationID.map(TranslationDatabase.shared.held),
+                citations: page.citations
+            ))
             return .handled
         case .strongs(let key):
             onStrongs(key)
             return .handled
-        case .system:
+        case .web:
             return .systemAction
-        default:
-            // Front matter cites no notes; a place in another section or
-            // book waits on the links work.
+        case .footnote, .bookPlace, .commentaryPlace, .writing, .nothing:
+            // Front matter has no notes; a place in another section or book
+            // waits on the links work.
             return .handled
         }
     }
