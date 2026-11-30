@@ -2916,6 +2916,66 @@ final class TranslationHeadingKindReadTests: XCTestCase {
     }
 }
 
+/// How a verse's cross-references read: as stored text only, and none from a
+/// table without the column, as the bundled database's is.
+final class TranslationVerseCrossReferenceReadTests: XCTestCase {
+    private static let verseColumns = """
+        id INTEGER PRIMARY KEY AUTOINCREMENT, translation_id TEXT NOT NULL, ref INTEGER NOT NULL,
+        book INTEGER NOT NULL, chapter INTEGER NOT NULL, verse INTEGER NOT NULL, text TEXT NOT NULL,
+        annotations_json TEXT, footnotes_json TEXT, footnote_refs_json TEXT,
+        paragraph INTEGER NOT NULL DEFAULT 0, poetry_json TEXT
+        """
+
+    /// Text reads as written; NULL, an integer and a BLOB read as none. An
+    /// untyped column, so an integer and a BLOB stay what they are.
+    func testCrossReferencesReadAsStoredTextOnly() throws {
+        let queue = try DatabaseQueue()
+        let json = #"[{"label":"a","offset":5,"refs":[{"sv":43001001}]}]"#
+        try queue.write { db in
+            try db.execute(sql: "CREATE TABLE translation_verses (\(Self.verseColumns), cross_references_json)")
+            let stored: [(any DatabaseValueConvertible)?] = [json, nil, 7, Data(json.utf8)]
+            for (index, value) in stored.enumerated() {
+                try db.execute(
+                    sql: "INSERT INTO translation_verses (translation_id, ref, book, chapter, verse, text, cross_references_json) VALUES ('T', ?, 43, 1, ?, 'In the beginning', ?)",
+                    arguments: [43_001_001 + index, index + 1, value]
+                )
+            }
+        }
+        let verses = try queue.read { try TranslationVerse.order(Column("ref")).fetchAll($0) }
+        XCTAssertEqual(verses.map(\.crossReferencesJson), [json, nil, nil, nil])
+    }
+
+    /// A table without the column: its verses read, with none, and a verse
+    /// without any saves into it.
+    func testAVerseReadsAndSavesWithoutTheColumn() throws {
+        let queue = try DatabaseQueue()
+        try queue.write { db in
+            try db.execute(sql: "CREATE TABLE translation_verses (\(Self.verseColumns))")
+            try TranslationVerse(translationId: "T", ref: 1_001_001, book: 1, chapter: 1, verse: 1, text: "In the beginning").insert(db)
+        }
+        let verses = try queue.read { try TranslationVerse.fetchAll($0) }
+        XCTAssertEqual(verses.map(\.text), ["In the beginning"])
+        XCTAssertEqual(verses.map(\.crossReferencesJson), [nil])
+
+        // One with them, into a table with the column, reads back
+        let json = #"[{"offset":0,"refs":[],"text":"See Jn 1:1"}]"#
+        try queue.write { db in
+            try db.execute(sql: "ALTER TABLE translation_verses ADD COLUMN cross_references_json TEXT")
+            try TranslationVerse(
+                translationId: "T", ref: 1_001_002, book: 1, chapter: 1, verse: 2, text: "And the earth",
+                crossReferencesJson: json
+            ).insert(db)
+        }
+        let saved = try queue.read { try TranslationVerse.filter(Column("ref") == 1_001_002).fetchOne($0) }
+        XCTAssertEqual(saved?.crossReferencesJson, json)
+
+        // And the bundled database's own, as the reader reads them
+        let bundled = try BundledModuleDatabase.shared.getChapter(translationId: bundledID("BSB"), book: 1, chapter: 1)
+        XCTAssertFalse(bundled.verses.isEmpty)
+        XCTAssertEqual(Set(bundled.verses.map(\.crossReferencesJson)), [nil])
+    }
+}
+
 /// Whether this database keeps what a compiled module holds, held to core's
 /// `LampModuleCompiledSchema` through `CompiledModuleLanding`. Core compiles
 /// each kind to check its declaration; this checks the other half, that

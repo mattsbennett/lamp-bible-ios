@@ -2619,6 +2619,12 @@ struct TranslationVerse: Codable, FetchableRecord, PersistableRecord, Identifiab
     var footnoteRefsJson: String?       // JSON array of VerseFootnoteRef
     var paragraph: Bool                 // True if starts a new paragraph
     var poetryJson: String?             // JSON: VersePoetry
+    /// The verse's cross-references as stored (`cross_references_json`, in
+    /// core's `LampVerseCrossReferences` shape), for core's
+    /// `LampVerseApparatus.decode`. Read only where stored as text
+    /// (`storedCrossReferences`): nil for none, and for a row without the
+    /// column, as the bundled database's are.
+    var crossReferencesJson: String?
 
     enum CodingKeys: String, CodingKey {
         case id, ref, book, chapter, verse, text, paragraph
@@ -2627,6 +2633,7 @@ struct TranslationVerse: Codable, FetchableRecord, PersistableRecord, Identifiab
         case footnotesJson = "footnotes_json"
         case footnoteRefsJson = "footnote_refs_json"
         case poetryJson = "poetry_json"
+        case crossReferencesJson = "cross_references_json"
     }
 
     init(
@@ -2641,7 +2648,8 @@ struct TranslationVerse: Codable, FetchableRecord, PersistableRecord, Identifiab
         footnotes: [VerseFootnote]? = nil,
         footnoteRefs: [VerseFootnoteRef]? = nil,
         paragraph: Bool = false,
-        poetry: VersePoetry? = nil
+        poetry: VersePoetry? = nil,
+        crossReferencesJson: String? = nil
     ) {
         self.id = id
         self.translationId = translationId
@@ -2650,6 +2658,7 @@ struct TranslationVerse: Codable, FetchableRecord, PersistableRecord, Identifiab
         self.chapter = chapter
         self.verse = verse
         self.text = text
+        self.crossReferencesJson = crossReferencesJson
         self.annotationsJson = annotations.flatMap { try? JSONEncoder().encode($0) }.flatMap { String(data: $0, encoding: .utf8) }
         self.footnotesJson = footnotes.flatMap { try? JSONEncoder().encode($0) }.flatMap { String(data: $0, encoding: .utf8) }
         self.footnoteRefsJson = footnoteRefs.flatMap { try? JSONEncoder().encode($0) }.flatMap { String(data: $0, encoding: .utf8) }
@@ -2707,6 +2716,11 @@ struct TranslationVerse: Codable, FetchableRecord, PersistableRecord, Identifiab
         container["footnote_refs_json"] = footnoteRefsJson
         container["paragraph"] = paragraph ? 1 : 0
         container["poetry_json"] = poetryJson
+        // Only where it has some: a table from before the column (v47), as
+        // a test's or the bundle's, takes a verse without them.
+        if let crossReferencesJson {
+            container["cross_references_json"] = crossReferencesJson
+        }
     }
 
     init(row: Row) throws {
@@ -2722,6 +2736,18 @@ struct TranslationVerse: Codable, FetchableRecord, PersistableRecord, Identifiab
         footnoteRefsJson = row["footnote_refs_json"]
         paragraph = row["paragraph"] == 1
         poetryJson = row["poetry_json"]
+        crossReferencesJson = Self.storedCrossReferences(row)
+    }
+
+    /// The row's cross-references only where stored as text, as core's
+    /// library reads them and `TranslationHeading.storedKind` reads a kind:
+    /// a typed `String?` read traps on an integer and decodes a BLOB. A row
+    /// without the column has none.
+    static func storedCrossReferences(_ row: Row) -> String? {
+        guard let value = row["cross_references_json"] as DatabaseValue?,
+              case .string(let text) = value.storage
+        else { return nil }
+        return text
     }
 }
 
