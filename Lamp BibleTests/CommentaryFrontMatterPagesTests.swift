@@ -1,0 +1,370 @@
+import XCTest
+import GRDB
+import LampCore
+import LampModuleKit
+@testable import Lamp_Bible
+
+/// A commentary's front matter read as core reads it: a book's sections in
+/// order, and one section opened by the id its author gave it, as a volume
+/// and in a series file, from the user's database and the bundled one.
+final class CommentaryFrontMatterPagesTests: XCTestCase {
+    private var installed: [String] = []
+
+    override func tearDown() {
+        let database = ModuleDatabase.shared
+        for id in installed {
+            try? database.deleteAllEntriesForModule(moduleId: id)
+            try? database.deleteModule(id: id)
+            try? database.write { db in
+                try db.execute(sql: "DELETE FROM commentary_series WHERE id = ?", arguments: [id])
+            }
+        }
+        installed = []
+        super.tearDown()
+    }
+
+    // MARK: Fixture
+
+    /// A paragraph of `text`, with a scripture annotation on each passage
+    /// given by its words in the text.
+    private static func paragraph(_ text: String, passages: [(String, Int)] = [], link: (String, Int)? = nil) -> String {
+        var annotations: [String] = passages.map { words, sv in
+            let start = text.range(of: words).map { text.distance(from: text.startIndex, to: $0.lowerBound) } ?? 0
+            return #"{"type":"scripture","start":\#(start),"end":\#(start + words.count),"data":{"sv":\#(sv)}}"#
+        }
+        if let (words, sv) = link {
+            let start = text.range(of: words).map { text.distance(from: text.startIndex, to: $0.lowerBound) } ?? 0
+            annotations.append(#"{"type":"link","start":\#(start),"end":\#(start + words.count),"data":{"target":{"sv":\#(sv)}}}"#)
+        }
+        return #"{"type":"paragraph","content":{"text":"\#(text)","annotations":[\#(annotations.joined(separator: ","))]}}"#
+    }
+
+    /// A 2.3 volume of John whose front matter is `intro` (a lead
+    /// paragraph) holding `author` and `themes`; `themes` (a paragraph,
+    /// then a figure `chart`) holding `signs`; then, unless `oneRoot`,
+    /// `outline` at the top. Its words name `words`.
+    private static func volume(id: String, seriesFull: String, words: String, oneRoot: Bool) -> String {
+        let intro = paragraph("An opening word from \(words).")
+        let author = paragraph("Written by the disciple, says \(words).", link: ("the disciple", 43_021_024))
+        let themes = paragraph(
+            "\(words) on belief, 20:31, and the first sign, 2:11.",
+            passages: [("20:31", 43_020_031), ("2:11", 43_002_011)]
+        )
+        let chart = #"{"type":"figure","id":"chart","title":{"text":"The signs"},"children":[\#(paragraph("Water into wine, 2:1.", passages: [("2:1", 43_002_001)]))]}"#
+        let signs = paragraph("Seven signs, in \(words).")
+        let outline = #",{"id":"outline","title":"Outline","blocks":[\#(paragraph("An outline from \(words)."))]}"#
+        return #"""
+        {"meta":{"schemaVersion":"2.3","id":"\#(id)","type":"commentary","seriesAbbrev":"FMN","seriesFull":"\#(seriesFull)","title":"John"},
+         "book":"John","bookNumber":43,
+         "frontMatter":{"sections":[
+           {"id":"intro","title":"Introduction to John","blocks":[\#(intro)],"sections":[
+             {"id":"author","title":"Author","blocks":[\#(author)]},
+             {"id":"themes","title":"Themes","blocks":[\#(themes),\#(chart)],"sections":[
+               {"id":"signs","title":"Signs","blocks":[\#(signs)]}]}]}\#(oneRoot ? "" : outline)]},
+         "chapters":[{"chapter":1,"verses":[{"sv":43001001,"commentary":{"text":"In the beginning."}}]}]}
+        """#
+    }
+
+    /// Installs the volume as itself, or in a series file, whose rows the
+    /// phone names for the module; gives the series name it's read by.
+    @discardableResult
+    private func install(id: String, series: Bool, oneRoot: Bool = false) async throws -> String {
+        let seriesFull = "Front Matter Notes \(id)"
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let volumes = folder.appendingPathComponent("volumes", isDirectory: true)
+        try FileManager.default.createDirectory(at: volumes, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let compiled = folder.appendingPathComponent("\(id).lamp")
+        if series {
+            let manifest = #"""
+                {"meta": {"schemaVersion": "1.0", "id": "\#(id)", "type": "commentary-series", "name": "\#(seriesFull)", "abbreviation": "FMN"},
+                 "volumes": [{"id": "\#(id)_John", "book": "John", "bookNumber": 43, "title": "John"}]}
+                """#
+            try Data(manifest.utf8).write(to: folder.appendingPathComponent("series.json"))
+            try Data(Self.volume(id: "\(id)_John", seriesFull: seriesFull, words: id, oneRoot: oneRoot).utf8)
+                .write(to: volumes.appendingPathComponent("\(id)_John.json"))
+            _ = try LampModuleCompiler().compileSeries(
+                seriesURL: folder.appendingPathComponent("series.json"), volumesDirectory: volumes, destinationURL: compiled
+            )
+        } else {
+            _ = try LampModuleCompiler().compile(
+                data: Data(Self.volume(id: id, seriesFull: seriesFull, words: id, oneRoot: oneRoot).utf8),
+                sourceFilename: "\(id).json", destinationURL: compiled
+            )
+        }
+        installed.append(id)
+        try await ModuleSyncManager.shared.importModuleFromFile(url: compiled, moduleType: .commentary)
+        return seriesFull
+    }
+
+    private struct NotAPage: Error {}
+
+    private static func place(_ module: String, _ section: String?) -> CommentaryFrontMatterPlace {
+        CommentaryFrontMatterPlace(moduleID: module, bookNumber: 43, sectionID: section)
+    }
+
+    private static func page(_ load: CommentaryFrontMatterLoad?, file: StaticString = #filePath, line: UInt = #line) throws -> CommentaryFrontMatterPage {
+        guard case .page(let page)? = load else {
+            XCTFail("not a page: \(String(describing: load))", file: file, line: line)
+            throw NotAPage()
+        }
+        return page
+    }
+
+    /// The words a page's blocks draw, figures by their parts.
+    private static func words(_ page: CommentaryFrontMatterPage) -> String {
+        page.document.blocks.flatMap(BookFigureParts.drawnTexts(of:))
+            .map { String(page.document.text(for: $0).characters) }
+            .joined(separator: " ")
+    }
+
+    // MARK: 1. Opened by its author's id
+
+    /// A section opens by the id its author gave it, as a volume and in a
+    /// series file, both installed: its title, its blocks, the book's
+    /// sections in order, and its words those of its own module.
+    func testASectionOpensByItsAuthorsID() async throws {
+        let suffix = UUID().uuidString.prefix(6).uppercased()
+        let volume = "FMV\(suffix)", series = "FMS\(suffix)"
+        try await install(id: volume, series: false)
+        try await install(id: series, series: true)
+
+        for id in [volume, series] {
+            let page = try Self.page(try ModuleDatabase.shared.commentaryFrontMatter(Self.place(id, "themes"), fontSize: 17))
+            XCTAssertEqual(page.section.sectionID, "themes", id)
+            XCTAssertEqual(page.section.title, "Themes", id)
+            XCTAssertEqual(page.section.moduleID, id, id)
+            XCTAssertEqual(page.document.blocks.map(\.type), ["paragraph", "figure"], id)
+            XCTAssertEqual(page.document.blocks.last?.id, "chart", id)
+            XCTAssertEqual(page.contents.moduleID, id)
+            XCTAssertEqual(page.contents.sections.map(\.sectionID), ["intro", "author", "themes", "signs", "outline"], id)
+            XCTAssertEqual(page.contents.sections.map(\.depth), [0, 1, 1, 2, 0], id)
+            XCTAssertEqual(page.contents.seriesName, "Front Matter Notes \(id)", id)
+            let words = Self.words(page)
+            XCTAssertTrue(words.contains("\(id) on belief"), "\(id): \(words)")
+            XCTAssertFalse(words.contains(id == volume ? series : volume), "\(id) drew another module's words")
+
+            // Every section the contents lists opens from there.
+            for section in page.contents.sections {
+                let opened = try Self.page(try ModuleDatabase.shared.commentaryFrontMatter(page.contents.place(of: section), fontSize: 17))
+                XCTAssertEqual(opened.section, section, id)
+            }
+        }
+        // A series' rows are stored under names its install gave them.
+        let stored = try ModuleDatabase.shared.read { db in
+            try String.fetchOne(db, sql: """
+                SELECT id FROM commentary_front_matter WHERE module_id = ? AND section_id = 'themes'
+                """, arguments: [series])
+        }
+        XCTAssertEqual(stored, "\(series):\(series):43:front:themes")
+        // The series' module is the series, not its volume.
+        XCTAssertNil(try ModuleDatabase.shared.commentaryFrontMatter(Self.place("\(series)_John", "themes"), fontSize: 17))
+    }
+
+    // MARK: 2. Trail, below, neighbours
+
+    private static func section(
+        _ id: String, parent: String? = nil, title: String? = nil, depth: Int = 0, order: Int
+    ) -> LampCommentaryFrontMatterSection {
+        LampCommentaryFrontMatterSection(
+            moduleID: "M", bookNumber: 43, sectionID: id, parentSectionID: parent,
+            title: title ?? id.capitalized, depth: depth, orderIndex: order
+        )
+    }
+
+    private static func contents(_ sections: [LampCommentaryFrontMatterSection]) -> CommentaryFrontMatterContents {
+        CommentaryFrontMatterContents(moduleID: "M", bookNumber: 43, seriesName: "Notes", volumeTitle: "John", sections: sections)
+    }
+
+    private static let fixtureSections = contents([
+        section("intro", title: "Introduction to John", order: 0),
+        section("author", parent: "intro", depth: 1, order: 1),
+        section("themes", parent: "intro", depth: 1, order: 2),
+        section("signs", parent: "themes", depth: 2, order: 3),
+        section("outline", order: 4),
+    ])
+
+    func testTrailBelowAndNeighboursFollowCoresOrder() {
+        let contents = Self.fixtureSections
+        XCTAssertEqual(contents.trail(above: "signs"), ["Introduction to John", "Themes"])
+        XCTAssertEqual(contents.trail(above: "intro"), [])
+        XCTAssertEqual(contents.below("intro").map(\.sectionID), ["author", "themes", "signs"])
+        XCTAssertEqual(contents.below("themes").map(\.sectionID), ["signs"])
+        XCTAssertEqual(contents.below(nil).map(\.sectionID), ["intro", "author", "themes", "signs", "outline"])
+        let around = contents.neighbours(of: "themes")
+        XCTAssertEqual(around.previous?.sectionID, "author")
+        XCTAssertEqual(around.next?.sectionID, "signs")
+        XCTAssertNil(contents.neighbours(of: "outline").next)
+        XCTAssertNil(contents.neighbours(of: "intro").previous)
+        XCTAssertEqual(contents.entryTitle, "Front Matter")
+        XCTAssertNil(contents.top)
+    }
+
+    /// Two ids differing only in their Unicode form are two sections, each
+    /// with its own parent; a parent chain that loops ends.
+    func testSectionsAreFoundByTheirIDsBytes() {
+        let composed = "caf\u{E9}", decomposed = "cafe\u{301}"
+        XCTAssertEqual(composed, decomposed, "Swift takes them for one")
+        let contents = Self.contents([
+            Self.section("a", title: "A", order: 0),
+            Self.section("b", title: "B", order: 1),
+            Self.section(composed, parent: "a", title: "Composed", depth: 1, order: 2),
+            Self.section(decomposed, parent: "b", title: "Decomposed", depth: 1, order: 3),
+        ])
+        XCTAssertEqual(contents.trail(above: composed), ["A"])
+        XCTAssertEqual(contents.trail(above: decomposed), ["B"])
+        XCTAssertEqual(contents.below("a").map(\.title), ["Composed"])
+        XCTAssertEqual(contents.neighbours(of: decomposed).previous?.title, "Composed")
+        XCTAssertNil(contents.neighbours(of: decomposed).next)
+
+        let looped = Self.contents([
+            Self.section("x", parent: "y", title: "X", order: 0),
+            Self.section("y", parent: "x", title: "Y", order: 1),
+        ])
+        XCTAssertEqual(looped.trail(above: "x"), ["Y"])
+        XCTAssertEqual(looped.below("x").map(\.title), ["Y"])
+    }
+
+    func testTheEntryNamesTheOnlyTopSectionOrTheFrontMatter() {
+        let one = Self.contents([Self.section("intro", title: "Introduction to John", order: 0), Self.section("a", parent: "intro", depth: 1, order: 1)])
+        XCTAssertEqual(one.entryTitle, "Introduction to John")
+        XCTAssertEqual(one.top, "intro")
+        let two = Self.contents([Self.section("intro", order: 0), Self.section("outline", order: 1)])
+        XCTAssertEqual(two.entryTitle, "Front Matter")
+        XCTAssertNil(two.top)
+        let none = Self.contents([])
+        XCTAssertNil(none.entryTitle)
+        XCTAssertNil(none.top)
+    }
+
+    // MARK: 3. A commentary's document
+
+    /// The page's blocks are a commentary's: a bare passage target is kept,
+    /// as a note in this commentary, and the passages it cites are listed
+    /// in the order they are drawn, a figure's too.
+    func testThePagesDocumentIsACommentarys() async throws {
+        let id = "FMD\(UUID().uuidString.prefix(6).uppercased())"
+        try await install(id: id, series: false)
+
+        let author = try Self.page(try ModuleDatabase.shared.commentaryFrontMatter(Self.place(id, "author"), fontSize: 17))
+        let paragraph = try XCTUnwrap(author.document.blocks.first?.content)
+        let styled = author.document.text(for: paragraph)
+        let range = try XCTUnwrap(styled.range(of: "the disciple"))
+        XCTAssertEqual(styled[range].runs.first?[LampBookTextAttributes.LinkTarget.self], LampLinkTarget(startReference: 43_021_024))
+
+        let themes = try Self.page(try ModuleDatabase.shared.commentaryFrontMatter(Self.place(id, "themes"), fontSize: 17))
+        XCTAssertEqual(themes.citations.map(\.reference), [43_020_031, 43_002_011, 43_002_001])
+        XCTAssertEqual(themes.citations.map(\.text), ["20:31", "2:11", "2:1"])
+        XCTAssertEqual(themes.document.fontSize, 17)
+        XCTAssertTrue(themes.mediaByID.isEmpty)
+    }
+
+    // MARK: 4. Core's statements
+
+    private static func statements(in db: Database, _ body: () throws -> Void) rethrows -> [String] {
+        var made: [String] = []
+        db.trace { made.append($0.expandedDescription) }
+        defer { db.trace() }
+        try body()
+        return made
+    }
+
+    /// A page's read makes the volume's lookup and core's statements, no
+    /// others, as a volume and in a series file.
+    func testAPagesReadMakesCoresStatementsAndNoOthers() async throws {
+        let suffix = UUID().uuidString.prefix(6).uppercased()
+        for (id, series) in [("FMQ\(suffix)", false), ("FMR\(suffix)", true)] {
+            try await install(id: id, series: series)
+            try ModuleDatabase.shared.read { db in
+                func lookup() throws -> CommentaryBook {
+                    try XCTUnwrap(try ModuleDatabase.commentaryBook(moduleID: id, bookNumber: 43, in: db), id)
+                }
+                func core() throws {
+                    let book = try lookup()
+                    let module = LampCommentaryReader.Module(id: id, name: book.seriesFull ?? id, abbreviation: book.seriesAbbrev)
+                    _ = try LampCommentaryReader.frontMatterSections(in: db, module: module, bookNumber: 43)
+                    _ = try LampCommentaryReader.frontMatterSection(in: db, module: module, bookNumber: 43, sectionID: "themes")
+                }
+                // Once untraced, so neither traced read pays for a cache
+                // the other filled.
+                try core()
+                let phone = try Self.statements(in: db) {
+                    _ = try CommentaryFrontMatterPages.load(in: db, book: try lookup(), place: Self.place(id, "themes"), fontSize: 17)
+                }
+                let cores = try Self.statements(in: db, core)
+                XCTAssertFalse(cores.isEmpty, id)
+                XCTAssertEqual(phone, cores, id)
+                XCTAssertTrue(phone.first?.contains("COLLATE BINARY") == true, "\(id): \(phone.first ?? "")")
+            }
+        }
+    }
+
+    // MARK: 5. Absent, nowhere, top, cancelled
+
+    func testWhatAPlaceOpensWhereItsSectionIsNotOne() async throws {
+        let suffix = UUID().uuidString.prefix(6).uppercased()
+        let two = "FMT\(suffix)", one = "FMO\(suffix)"
+        try await install(id: two, series: false)
+        try await install(id: one, series: true, oneRoot: true)
+        let bundled = BundledModuleDatabase.shared, user = ModuleDatabase.shared
+
+        // No such section: the book's contents, to say so with.
+        guard case .missing(let contents?)? = await CommentaryFrontMatterPages.read(
+            CommentaryFrontMatterRequest(place: Self.place(two, "nowhere"), fontSize: 17), bundled: bundled, user: user
+        ) else { return XCTFail("a section not there is missing, with its book's contents") }
+        XCTAssertEqual(contents.sections.count, 5)
+
+        // A module in neither database.
+        guard case .missing(nil)? = await CommentaryFrontMatterPages.read(
+            CommentaryFrontMatterRequest(place: Self.place("NOWHERE\(suffix)", nil), fontSize: 17), bundled: bundled, user: user
+        ) else { return XCTFail("a module not installed opens nothing") }
+
+        // From the top: the only root's page, or the list of several.
+        let root = try Self.page(await CommentaryFrontMatterPages.read(
+            CommentaryFrontMatterRequest(place: Self.place(one, nil), fontSize: 17), bundled: bundled, user: user
+        ))
+        XCTAssertEqual(root.section.sectionID, "intro")
+        XCTAssertEqual(root.contents.below("intro").map(\.sectionID), ["author", "themes", "signs"])
+        guard case .top(let tops)? = await CommentaryFrontMatterPages.read(
+            CommentaryFrontMatterRequest(place: Self.place(two, nil), fontSize: 17), bundled: bundled, user: user
+        ) else { return XCTFail("two roots open as a list") }
+        XCTAssertEqual(tops.topSections.map(\.sectionID), ["intro", "outline"])
+
+        // Cancelled before it starts.
+        let read = Task { () -> CommentaryFrontMatterLoad? in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await CommentaryFrontMatterPages.read(
+                CommentaryFrontMatterRequest(place: Self.place(two, "themes"), fontSize: 17), bundled: bundled, user: user
+            )
+        }
+        let cancelled = await read.value
+        XCTAssertNil(cancelled, "a cancelled read gives nothing, not a missing section")
+        let direct = Task { () throws -> CommentaryFrontMatterLoad? in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try user.commentaryFrontMatter(Self.place(two, "themes"), fontSize: 17)
+        }
+        switch await direct.result {
+        case .success: XCTFail("a cancelled read went on to the end")
+        case .failure(let error): XCTAssertTrue(error is CancellationError, "\(error)")
+        }
+    }
+
+    // MARK: 6. The bundle
+
+    /// Each bundled series has its books and no front matter, which the
+    /// bundle has no table for.
+    func testEachBundledSeriesHasNoFrontMatter() throws {
+        let bundled = BundledModuleDatabase.shared
+        let names = try bundled.getBundledCommentarySeriesNames()
+        XCTAssertFalse(names.isEmpty)
+        for name in names {
+            let book = try bundled.read { db in
+                try (1...66).first { try BundledModuleDatabase.commentaryBook(seriesFull: name, bookNumber: $0, in: db) != nil }
+            }
+            let bookNumber = try XCTUnwrap(book, "\(name) has a book")
+            let contents = try XCTUnwrap(try bundled.commentaryFrontMatterContents(seriesFull: name, bookNumber: bookNumber), name)
+            XCTAssertEqual(contents.sections.count, 0, name)
+            XCTAssertNil(contents.entryTitle, name)
+        }
+    }
+}
