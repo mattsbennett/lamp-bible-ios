@@ -1514,7 +1514,7 @@ struct CommentaryAnnotation: Codable {
 /// Reference to a footnote, with position in clean text
 struct FootnoteRef: Codable {
     var id: String                  // Footnote ID (matches footnotes[].id)
-    var offset: Int                 // Character offset in clean text
+    var offset: Int                 // Code-point offset in clean text
 }
 
 /// Text content with annotations - the core building block for rich commentary
@@ -1666,12 +1666,11 @@ extension AnnotatedText {
     /// text does appear, as core reads a dictionary: offsets counted another
     /// way drift across pointed Hebrew, and the words still find their place.
     func nsRange(of annotation: CommentaryAnnotation, byText: Bool = false) -> NSRange? {
-        let scalars = text.unicodeScalars
+        // Code points, a range inside a letter taking the whole letter
+        let offsets = LampVerseOffsets(text)
         var given: NSRange?
-        if annotation.start >= 0, annotation.start < annotation.end, annotation.end <= scalars.count {
-            let start = scalars.index(scalars.startIndex, offsetBy: annotation.start)
-            let end = scalars.index(scalars.startIndex, offsetBy: annotation.end)
-            given = NSRange(start..<end, in: text)
+        if annotation.start >= 0, annotation.start < annotation.end, annotation.end <= offsets.scalarCount {
+            given = offsets.utf16RangeCoveringCharacters(from: annotation.start, to: annotation.end)
         }
         guard byText, let expected = annotation.text, !expected.isEmpty else { return given }
         let string = text as NSString

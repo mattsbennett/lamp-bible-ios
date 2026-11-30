@@ -5377,8 +5377,9 @@ struct QuizSheetView: View {
         var scalars = Array(text.unicodeScalars)
         var changed = false
         for annotation in annotations where annotation.type == .scripture || annotation.type == .crossref {
-            guard annotation.start >= 0, annotation.start < annotation.end,
-                  let range = offsets.scalarsCoveringCharacters(from: annotation.start, to: min(annotation.end, offsets.scalarCount))
+            // A reference past the text draws no link, so changes no spaces
+            guard annotation.start >= 0, annotation.start < annotation.end, annotation.end <= offsets.scalarCount,
+                  let range = offsets.scalarsCoveringCharacters(from: annotation.start, to: annotation.end)
             else { continue }
             for index in range where scalars[index] == " " {
                 scalars[index] = "\u{00A0}"

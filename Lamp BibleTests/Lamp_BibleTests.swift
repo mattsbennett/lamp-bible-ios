@@ -12643,6 +12643,24 @@ final class CommentaryTextOffsetTests: XCTestCase {
         XCTAssertEqual(kept.unicodeScalars.count, Self.text.unicodeScalars.count)
     }
 
+    /// The commentary views draw through the UIKit renderers: a footnote
+    /// marker inside a letter goes after it, and an annotation ending inside
+    /// one takes it whole, its words too.
+    func testTheUIKitRenderersKeepALetterWhole() {
+        let words = "Re\u{0301}sume\u{0301} today"
+        let marked = AnnotatedText(text: words, footnoteRefs: [FootnoteRef(id: "1", offset: 2)])
+        let drawn = CommentaryRenderer.renderUIKit(marked, holdsNumbersLeftToRight: false).string
+        XCTAssertTrue(drawn.unicodeScalars.starts(with: "Re\u{0301}[1]sume".unicodeScalars), drawn.unicodeScalars.map { String($0.value, radix: 16) }.joined(separator: " "))
+        let reference = try! annotation(start: 0, end: 2)
+        XCTAssertEqual(AnnotatedText(text: words).nsRange(of: reference), NSRange(location: 0, length: 3))
+    }
+
+    /// A reference reaching past the text draws no link, so changes no spaces.
+    func testAQuizReferencePastTheTextChangesNoSpaces() throws {
+        let past = try annotation(start: 0, end: Self.text.unicodeScalars.count + 5)
+        XCTAssertEqual(QuizSheetView.keepingReferencesTogether(Self.text, annotations: [past]), Self.text)
+    }
+
     /// A commentary's annotation ending inside a letter, and a footnote
     /// marker inside one, go after the whole letter.
     func testAnOffsetInsideALetterRoundsUpForAnEndOrAMarker() {
