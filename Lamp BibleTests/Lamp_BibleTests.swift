@@ -60,12 +60,13 @@ final class Lamp_BibleTests: XCTestCase {
         XCTAssertEqual(end, 45_005_021)
         XCTAssertNil(translation)
 
-        // A note on Psalm 3's title: verse 0, opened at verse 1 under it.
+        // A note on Psalm 3's title names verse 0, in the English scheme, as
+        // it is: where that opens in a translation is `ReaderPlaces`' to say.
         let psalmTitle = try XCTUnwrap(URL(string: "lampbible://commentary?module=esvsb&sv=19003000"))
         guard case .verse(let titleStart, let titleEnd, _) = LampbibleURL.parse(psalmTitle) else {
             return XCTFail("A note on a psalm's title should open the psalm")
         }
-        XCTAssertEqual(titleStart, 19_003_001)
+        XCTAssertEqual(titleStart, 19_003_000)
         XCTAssertNil(titleEnd)
 
         let frontMatter = try XCTUnwrap(URL(string: "lampbible://commentary?module=esvsb&book=45&section=intro"))

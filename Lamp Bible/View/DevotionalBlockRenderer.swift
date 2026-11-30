@@ -44,11 +44,10 @@ enum LampbibleURL {
             return .verse(verseId: reference, endVerseId: nil, translationId: installed(translationID))
         case .commentaryPassage(_, let reference, let endReference, _, _, _):
             // Until the reader can open a commentary's note, its passage, as
-            // a scripture link between notes opens. A note on a psalm's title
-            // names verse 0, which translations keep as a heading over verse
-            // 1, not a verse: it opens at verse 1, under that heading.
-            let title = { (reference: Int) in reference % 1_000 == 0 ? reference + 1 : reference }
-            return .verse(verseId: title(reference), endVerseId: endReference.map(title), translationId: nil)
+            // a scripture link between notes opens: in the English scheme,
+            // so where it opens in a translation (a psalm's title, verse 0,
+            // included) is `ReaderPlaces`' to say, once it knows which.
+            return .verse(verseId: reference, endVerseId: endReference, translationId: nil)
         case .reader, .book, .commentaryFrontMatter, .section, .moduleFile, .dataFile:
             return nil
         }

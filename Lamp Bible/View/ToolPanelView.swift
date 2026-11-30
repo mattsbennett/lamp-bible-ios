@@ -2429,7 +2429,11 @@ struct ToolPanelView: View {
             PreviewSheet(
                 state: $commentaryPreviewState,
                 translationId: userSettings.readerTranslation,
-                onNavigateToVerse: onNavigateToVerse
+                onNavigateToVerse: onNavigateToVerse,
+                // A commentary cites in the English scheme; its arrow moves
+                // this window's reader, in the translation it shows.
+                namedByLamp: true,
+                readerTranslationId: readerTranslationId.flatMap { $0.isEmpty ? nil : $0 }
             )
         }
         .sheet(item: $commentaryFootnote) { footnote in
@@ -4859,6 +4863,13 @@ struct VerseSheetContent: View {
     var highlightQuery: String? = nil
     var highlightMode: SearchMode? = nil
 
+    /// Whether Lamp names the passage, in the English scheme, as a
+    /// commentary cites it, rather than in the translation's own numbering
+    /// as a search hit does: then it shows where the reader would open it
+    /// there (`ReaderPlaces`), so a note on a psalm's title shows the title
+    /// or, where the translation keeps no row for it, the psalm's verse 1.
+    var namedByLamp = false
+
     /// Set as the tool panel's text is, as every reference sheet is: its
     /// size, typeface and line spacing (owner, Nov 2026).
     private var toolText: LampToolText { .current }
@@ -4872,7 +4883,7 @@ struct VerseSheetContent: View {
         self.onNavigate = onNavigate
     }
 
-    init(title: String, verseId: Int, endVerseId: Int? = nil, translationId: String?, onNavigate: (() -> Void)? = nil, contextAmount: SearchContextAmount?, highlightQuery: String?, highlightMode: SearchMode?) {
+    init(title: String, verseId: Int, endVerseId: Int? = nil, translationId: String?, onNavigate: (() -> Void)? = nil, contextAmount: SearchContextAmount?, highlightQuery: String?, highlightMode: SearchMode?, namedByLamp: Bool = false) {
         self.title = title
         self.verseId = verseId
         self.endVerseId = endVerseId
@@ -4881,6 +4892,7 @@ struct VerseSheetContent: View {
         self.contextAmount = contextAmount
         self.highlightQuery = highlightQuery
         self.highlightMode = highlightMode
+        self.namedByLamp = namedByLamp
     }
 
     /// The passage as shown, built once its verses are read, and the
@@ -4893,6 +4905,7 @@ struct VerseSheetContent: View {
         let verseId: Int
         let endVerseId: Int?
         let translationId: String?
+        let namedByLamp: Bool
         let contextAmount: SearchContextAmount?
         // The text is styled by these, so a change rebuilds it.
         let highlightQuery: String?
@@ -4901,25 +4914,42 @@ struct VerseSheetContent: View {
 
     private var passageKey: PassageKey {
         PassageKey(
-            verseId: verseId, endVerseId: endVerseId, translationId: translationId,
+            verseId: verseId, endVerseId: endVerseId, translationId: translationId, namedByLamp: namedByLamp,
             contextAmount: contextAmount, highlightQuery: highlightQuery, highlightMode: highlightMode
         )
     }
 
     private func loadPassage() async {
         let key = passageKey
-        let (verses, name) = await Task.detached(priority: .userInitiated) {
-            (
-                Self.versesWithContext(
-                    verseId: key.verseId, endVerseId: key.endVerseId,
-                    translationId: key.translationId, contextAmount: key.contextAmount
-                ),
-                key.translationId.flatMap { (try? TranslationDatabase.shared.getTranslation(id: $0))?.name }
-            )
-        }.value
-        guard !Task.isCancelled else { return }
+        // A child of the view's task, so a new passage cancels the read.
+        let (verses, name) = await Self.readPassage(key)
+        // The key here is the one the read started with; the sheet may
+        // have moved on to another passage since.
+        guard !Task.isCancelled, key == passageKey else { return }
         passageText = versesText(verses)
         translationName = name
+    }
+
+    /// The passage's verses, with any context asked for, and the
+    /// translation's name, read off the main actor. A passage Lamp names is
+    /// read where the reader would open it in the translation.
+    @concurrent nonisolated private static func readPassage(
+        _ key: PassageKey
+    ) async -> (verses: [(verse: TranslationVerse, isContext: Bool)], name: String?) {
+        guard let translationId = key.translationId else { return ([], nil) }
+        let name = (try? TranslationDatabase.shared.getTranslation(id: translationId))?.name
+        if Task.isCancelled { return ([], name) }
+        guard let place = ReaderPlaces.shown(
+            key.verseId, through: key.endVerseId, in: translationId, namedByLamp: key.namedByLamp
+        ) else {
+            return ([], name)
+        }
+        if Task.isCancelled { return ([], name) }
+        let verses = versesWithContext(
+            verseId: place.start, endVerseId: place.end,
+            translationId: translationId, contextAmount: key.contextAmount
+        )
+        return (verses, name)
     }
 
     /// Returns the primary (hit) verses without context
@@ -5324,8 +5354,70 @@ struct PreviewSheet: View {
     var highlightMode: SearchMode? = nil
     /// How much of the passage around the verse to show, chosen in the sheet.
     var contextChoice: Binding<SearchContextAmount>? = nil
+    /// Whether the host's references are Lamp's, in the English scheme, as a
+    /// commentary's or a book's citations are. Then one naming no
+    /// translation shows, and its arrow goes to, where `ReaderPlaces` opens
+    /// it; one naming its translation is in that translation's numbering and
+    /// opens as it is (core-56). Off for references already in a
+    /// translation's numbering, as search hits are.
+    var namedByLamp = false
+    /// The translation the arrow opens the reader in, where it isn't
+    /// `translationId`: the one the window's reader shows.
+    var readerTranslationId: String? = nil
 
     private var item: PreviewItem? { state?.currentItem }
+
+    /// Whether `item` is a passage Lamp names, to be mapped.
+    private func isNamedByLamp(_ item: PreviewItem) -> Bool {
+        Self.isNamedByLamp(item, hostNamesByLamp: namedByLamp)
+    }
+
+    /// Whether `item`, in a host whose references are Lamp's or not, is a
+    /// passage in the English scheme: a verse naming no translation. One
+    /// naming its translation is in that translation's numbering (core-56).
+    static func isNamedByLamp(_ item: PreviewItem, hostNamesByLamp: Bool) -> Bool {
+        hostNamesByLamp && item.verseId != nil && item.translationId == nil
+    }
+
+    /// The passage the arrow is for, in the translation it opens in.
+    private struct DepartureKey: Equatable {
+        let verseId: Int
+        let endVerseId: Int?
+        let translationId: String
+    }
+
+    /// Where the arrow opens the reader for a passage Lamp names, read for
+    /// the key it was read for; a start of nil is nowhere, and hides it.
+    @State private var departure: (key: DepartureKey, start: Int?)?
+
+    private var departureKey: DepartureKey? {
+        guard let item, isNamedByLamp(item), let verseId = item.verseId,
+              let translation = readerTranslationId ?? translationId else { return nil }
+        return DepartureKey(verseId: verseId, endVerseId: item.endVerseId, translationId: translation)
+    }
+
+    /// The verse the arrow opens the reader at: the item's own, or for a
+    /// passage Lamp names, where it opens in the reader's translation once
+    /// that is read. nil hides the arrow: unknown yet, or nowhere to go.
+    private func departureStart(for item: PreviewItem) -> Int? {
+        guard let verseId = item.verseId else { return nil }
+        guard let key = departureKey else { return verseId }
+        guard let departure, departure.key == key else { return nil }
+        return departure.start
+    }
+
+    /// Reads where the arrow goes, off the main actor, as a child of the
+    /// view's task, kept only for the passage it was read for.
+    private func loadDeparture() async {
+        guard let key = departureKey else { return }
+        let start = await Self.readDeparture(key)
+        guard !Task.isCancelled, key == departureKey else { return }
+        departure = (key, start)
+    }
+
+    @concurrent nonisolated private static func readDeparture(_ key: DepartureKey) async -> Int? {
+        ReaderPlaces.opens(key.verseId, through: key.endVerseId, in: key.translationId)?.start
+    }
 
     var body: some View {
         NavigationStack {
@@ -5341,7 +5433,8 @@ struct PreviewSheet: View {
                             onNavigate: nil,
                             contextAmount: contextChoice?.wrappedValue ?? contextAmount,
                             highlightQuery: highlightQuery,
-                            highlightMode: highlightMode
+                            highlightMode: highlightMode,
+                            namedByLamp: isNamedByLamp(item)
                         )
                         .padding()
                     case .strongs(let key, _):
@@ -5361,12 +5454,14 @@ struct PreviewSheet: View {
                         }
                     }
                     ToolbarItem(placement: .primaryAction) {
-                        if let verseId = item.verseId, onNavigateToVerse != nil {
-                            Button {
-                                state = nil
-                                onNavigateToVerse?(verseId)
-                            } label: {
-                                Image(systemName: "arrow.up.right")
+                        if item.verseId != nil, onNavigateToVerse != nil {
+                            if let start = departureStart(for: item) {
+                                Button {
+                                    state = nil
+                                    onNavigateToVerse?(start)
+                                } label: {
+                                    Image(systemName: "arrow.up.right")
+                                }
                             }
                         } else if let key = item.strongsKey, onSearchStrongs != nil {
                             Button {
@@ -5434,6 +5529,7 @@ struct PreviewSheet: View {
         .presentationDetents([.fraction(0.4), .medium, .large])
         .presentationDragIndicator(.visible)
         .presentationContentInteraction(.scrolls)
+        .task(id: departureKey) { await loadDeparture() }
     }
 }
 

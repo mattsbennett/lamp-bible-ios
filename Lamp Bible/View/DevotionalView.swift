@@ -421,7 +421,10 @@ struct DevotionalView: View {
                     if let url = buildVerseURL(verseId: verseId, translationId: itemTranslationId) {
                         openURL(url)
                     }
-                }
+                },
+                // A writing's references, and a commentary's it links to,
+                // are in the English scheme unless they name a translation.
+                namedByLamp: true
             )
         }
         .sheet(isPresented: $showingLinkEditor) {
