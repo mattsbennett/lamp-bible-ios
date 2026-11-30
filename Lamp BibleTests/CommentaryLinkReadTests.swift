@@ -44,7 +44,13 @@ final class CommentaryLinkReadTests: XCTestCase {
 
     /// Installs the volume as itself, or in a series file of that id, whose
     /// units the phone names `<module>:<id>`.
-    private func install(id: String, series: Bool) async throws {
+    private func install(
+        id: String, series: Bool, volume: (_ id: String, _ seriesFull: String) -> String = CommentaryLinkReadTests.volume(id:seriesFull:)
+    ) async throws {
+        // An import publishes to a synced library, which a fixture must not
+        // reach (found by Codex).
+        let syncing = await MainActor.run { ModuleSyncManager.shared.getStorage() != nil }
+        guard !syncing else { throw XCTSkip("Sync is on: an import would publish to the library") }
         let seriesFull = "Link Notes \(id)"
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let volumes = folder.appendingPathComponent("volumes", isDirectory: true)
@@ -57,14 +63,14 @@ final class CommentaryLinkReadTests: XCTestCase {
                  "volumes": [{"id": "\#(id)_John", "book": "John", "bookNumber": 43, "title": "John"}]}
                 """#
             try Data(manifest.utf8).write(to: folder.appendingPathComponent("series.json"))
-            try Data(Self.volume(id: "\(id)_John", seriesFull: seriesFull).utf8)
+            try Data(volume("\(id)_John", seriesFull).utf8)
                 .write(to: volumes.appendingPathComponent("\(id)_John.json"))
             _ = try LampModuleCompiler().compileSeries(
                 seriesURL: folder.appendingPathComponent("series.json"), volumesDirectory: volumes, destinationURL: compiled
             )
         } else {
             _ = try LampModuleCompiler().compile(
-                data: Data(Self.volume(id: id, seriesFull: seriesFull).utf8),
+                data: Data(volume(id, seriesFull).utf8),
                 sourceFilename: "\(id).json", destinationURL: compiled
             )
         }
@@ -195,6 +201,28 @@ final class CommentaryLinkReadTests: XCTestCase {
         }
     }
 
+    /// Two headings side by side, the first spanning a note's verse and the
+    /// second starting nearer it: the note's trail names the nearer, which
+    /// is the heading before it, though it doesn't cover its verse.
+    func testATrailNamesTheHeadingBeforeTheNote() async throws {
+        let suffix = UUID().uuidString.prefix(6).uppercased()
+        for (id, series) in [("LNKHV\(suffix)", false), ("LNKHS\(suffix)", true)] {
+            try await install(id: id, series: series) { id, seriesFull in
+                #"""
+                {"meta":{"schemaVersion":"2.3","id":"\#(id)","type":"commentary","seriesAbbrev":"LINK","seriesFull":"\#(seriesFull)","title":"John"},
+                 "book":"John","bookNumber":43,
+                 "chapters":[{"chapter":1,
+                   "sections":[{"id":"wide","title":"First heading","sv":43001001,"ev":43001010},
+                               {"id":"near","title":"Second heading","sv":43001004}],
+                   "verses":[{"sv":43001005,"commentary":{"text":"The note."}}]}]}
+                """#
+            }
+            XCTAssertEqual(
+                Self.describe(try Self.read(Self.link(id, 43_001_005))), "note The note. (1) [\"Second heading\"]", id
+            )
+        }
+    }
+
     /// Front matter, which core finds, opens nothing until the phone reads
     /// it (P3).
     func testFrontMatterOpensNothing() async throws {
@@ -221,7 +249,7 @@ final class CommentaryLinkReadTests: XCTestCase {
     }
 
     /// The read makes core's statements, for the link and for the landing
-    /// row's page at its first verse, and one of its own, the book lookup.
+    /// row's chapter page, and one of its own, the book lookup.
     func testTheReadMakesCoresStatementsAndTheBookLookup() async throws {
         for id in try await installBoth("LNKQ") {
             let link = Self.link(id, unit: "prologue", anchor: "sign-jars")
@@ -235,7 +263,7 @@ final class CommentaryLinkReadTests: XCTestCase {
                         in: db,
                         module: LampCommentaryReader.Module(id: id, name: book.seriesFull ?? id, abbreviation: book.seriesAbbrev),
                         bookNumber: 43, chapterNumber: try XCTUnwrap(block.row.chapterNumber),
-                        reference: try XCTUnwrap(block.row.startReference), includingEarlierPassages: false
+                        reference: nil, includingEarlierPassages: false
                     )
                 }
                 // Once untraced, so neither traced read pays for a cache the
