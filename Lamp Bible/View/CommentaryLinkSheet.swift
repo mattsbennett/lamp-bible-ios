@@ -83,6 +83,13 @@ struct CommentaryLinkSheet: View {
     var onNavigateToVerse: ((Int) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
+    /// The translation this window's reader shows, as the reader keeps it:
+    /// where the note's arrow lands when the host doesn't say.
+    @SceneStorage("readerTranslationId") private var sceneReaderTranslationID: String = ""
+    // What the note's arrow sets: the panel shown, on the note's commentary.
+    @AppStorage("selectedCommentarySeries") private var panelSeries: String = ""
+    @AppStorage("toolPanelMode") private var panelMode: ToolPanelMode = .commentary
+    @AppStorage("notesPanelVisible") private var panelVisible: Bool = false
     @State private var path: [CommentaryLinkPage] = []
     @State private var preview: PreviewSheetState?
     @State private var strongsKey: String?
@@ -167,6 +174,8 @@ struct CommentaryLinkSheet: View {
                 CommentaryNotePageView(
                     page: note,
                     text: text,
+                    readerTranslationID: arrowTranslationID,
+                    onOpenInReader: onNavigateToVerse == nil ? nil : { openInReader(note.note, at: $0) },
                     onPreview: { preview = $0 },
                     onStrongs: { strongsKey = $0 },
                     onFootnote: { footnote = $0 },
@@ -191,6 +200,25 @@ struct CommentaryLinkSheet: View {
                 Button("Close") { dismiss() }
             }
         }
+    }
+
+    /// The translation the note's arrow opens the reader in: the host's word
+    /// for it, else the window's reader's, else the previews'.
+    private var arrowTranslationID: String? {
+        PreviewSheet.departureTranslation(host: readerTranslationID, window: sceneReaderTranslationID, preview: translationID)
+    }
+
+    /// The note's arrow: the panel shown on the note's commentary, landed on
+    /// the row drawing it once its rows are read, and the reader at `start`,
+    /// where the note's passage opens in the reader's translation.
+    private func openInReader(_ note: CommentaryLinkedNote, at start: Int) {
+        guard let navigate = onNavigateToVerse, let series = note.book.seriesFull else { return }
+        panelSeries = series
+        panelMode = .commentary
+        panelVisible = true
+        CommentaryLandings.shared.land(series: series, bookNumber: note.unit.bookNumber, unitID: note.unit.unitID)
+        dismiss()
+        navigate(start)
     }
 
     /// Whether the sheet still shows the page a link was tapped on, `origin`
@@ -235,6 +263,11 @@ struct CommentaryLinkSheet: View {
 struct CommentaryNotePageView: View {
     let page: CommentaryNotePage
     let text: LampToolText
+    /// The translation the arrow opens the reader in.
+    var readerTranslationID: String? = nil
+    /// The arrow: the reader at the verse where the note's passage opens,
+    /// and the panel on the note. Nil for no arrow.
+    var onOpenInReader: ((Int) -> Void)? = nil
     /// A passage tapped, with the note's others to step through.
     let onPreview: (PreviewSheetState) -> Void
     let onStrongs: (String) -> Void
@@ -243,8 +276,48 @@ struct CommentaryNotePageView: View {
     let onBookPlace: (BookPlaceLink) -> Void
 
     @State private var landed = false
+    /// Where the arrow takes the reader, read for the key it was read for;
+    /// a start of nil is nowhere, and hides it.
+    @State private var readerStart: (key: ReaderStartKey, start: Int?)?
 
     private var note: CommentaryLinkedNote { page.note }
+
+    /// The note's passage, in the translation the arrow opens.
+    struct ReaderStartKey: Equatable {
+        let reference: Int
+        let endReference: Int?
+        let translationID: String
+    }
+
+    /// Nil where there is no arrow: no reader to open, no translation, or a
+    /// note in a volume naming no series, which the panel can't show.
+    private var readerStartKey: ReaderStartKey? {
+        guard onOpenInReader != nil, note.book.seriesFull != nil, let readerTranslationID else { return nil }
+        return ReaderStartKey(
+            reference: note.unit.startReference, endReference: note.unit.endReference, translationID: readerTranslationID
+        )
+    }
+
+    /// The arrow's verse, once read; nil hides the arrow.
+    private var arrowStart: Int? {
+        guard let key = readerStartKey, let readerStart, readerStart.key == key else { return nil }
+        return readerStart.start
+    }
+
+    /// Reads where the note's passage opens in the reader's translation,
+    /// off the main actor, as a child of the view's task, kept only for the
+    /// key it was read for.
+    private func loadReaderStart() async {
+        guard let key = readerStartKey else { return }
+        let start = await Self.readReaderStart(key)
+        guard !Task.isCancelled, key == readerStartKey else { return }
+        readerStart = (key, start)
+    }
+
+    /// A commentary names its passages in the English scheme.
+    @concurrent nonisolated private static func readReaderStart(_ key: ReaderStartKey) async -> Int? {
+        ReaderPlaces.opens(key.reference, through: key.endReference, in: key.translationID)?.start
+    }
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -273,6 +346,15 @@ struct CommentaryNotePageView: View {
         .navigationTitle(note.book.seriesFull ?? note.book.title ?? note.book.moduleId)
         .navigationBarTitleDisplayMode(.inline)
         .lampNavigationSubtitle(subtitle)
+        .task(id: readerStartKey) { await loadReaderStart() }
+        .toolbar {
+            if let start = arrowStart, let onOpenInReader {
+                ToolbarItem(placement: .primaryAction) {
+                    Button("Open in Reader", systemImage: "arrow.up.right") { onOpenInReader(start) }
+                        .labelStyle(.iconOnly)
+                }
+            }
+        }
     }
 
     /// The volume and the chapter the note is filed under: "John 2".

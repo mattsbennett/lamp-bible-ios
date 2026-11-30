@@ -23,6 +23,10 @@ struct CommentaryPanelRow {
     let abbreviations: [CommentaryAbbreviation]?
     /// The outline titles drawn as one line above the unit, outermost first.
     var outlineTrail: [String] = []
+    /// The stored ids (`unitID`) of the title-only units folded into this
+    /// row's trail, outermost first: a link to one lands on this row
+    /// (`CommentaryPanelPages.rowIndex(holding:in:)`).
+    var foldedUnitIDs: [String] = []
 }
 
 extension CommentaryDrawnUnit {
@@ -100,7 +104,8 @@ enum CommentaryPanelPages {
                 unit: row.unit,
                 drawn: CommentaryDrawnUnit(row.unit, fontSize: fontSize, media: media),
                 abbreviations: abbreviations,
-                outlineTrail: row.opening + row.titles
+                outlineTrail: row.opening + row.titles,
+                foldedUnitIDs: row.trail.map(\.unitID)
             )
         }
     }
