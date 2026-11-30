@@ -21,12 +21,34 @@ struct BookTextStyler: Sendable {
     /// A bare passage is a note in a commentary and nowhere in a book; a bare
     /// section is a place in a book and nowhere in a commentary.
     let containingKind: String
+    /// The translation whose numbering a passage is written in, where the
+    /// text is a translation's own (a footnote): its passages then open in
+    /// it, unmapped, by a translation-named verse link
+    /// (`verseURL(_:translationID:)`). Nil for a book's or a commentary's,
+    /// whose passages name none.
+    let scriptureTranslationID: String?
 
-    init(footnoteNumbers: [String: Int], fontSize: Double, moduleID: String, containingKind: String = "book") {
+    init(
+        footnoteNumbers: [String: Int], fontSize: Double, moduleID: String, containingKind: String = "book",
+        scriptureTranslationID: String? = nil
+    ) {
         self.footnoteNumbers = footnoteNumbers
         self.fontSize = fontSize
         self.moduleID = moduleID
         self.containingKind = containingKind
+        self.scriptureTranslationID = scriptureTranslationID
+    }
+
+    /// `lampbible://verse/<start>[/<end>]?translation=<id>`: a passage named
+    /// by its translation, which `ModuleTextLink` reads as
+    /// `.passage(…, translationID:)`, so the preview shows it unmapped.
+    static func verseURL(_ passage: LampBookPassage, translationID: String) -> URL? {
+        var components = URLComponents()
+        components.scheme = "lampbible"
+        components.host = "verse"
+        components.path = "/\(passage.start)" + (passage.end.map { "/\($0)" } ?? "")
+        components.queryItems = [URLQueryItem(name: "translation", value: translationID)]
+        return components.url
     }
 
     /// A marker's link to its note: the id as one path component, with
@@ -55,9 +77,15 @@ struct BookTextStyler: Sendable {
     }
 
     func text(_ content: BookAnnotatedText) -> AttributedString {
-        var value = LampBookTextResolver.resolve(
+        styled(LampBookTextResolver.resolve(
             content, footnoteNumbers: footnoteNumbers, containingKind: containingKind
-        )
+        ))
+    }
+
+    /// A text core has already resolved (`LampBookTextResolver.resolve`,
+    /// or `LampVerseFootnote.resolvedContent`), set as `text(_:)` sets one.
+    func styled(_ resolved: AttributedString) -> AttributedString {
+        var value = resolved
 
         // A link to a place in a book, or to a commentary's note or front
         // matter, opens it here, in place of its address (`placeURL(for:)`).
@@ -85,7 +113,9 @@ struct BookTextStyler: Sendable {
         let passages = value.runs[LampBookTextAttributes.Scripture.self, LampBookTextAttributes.ScriptureTarget.self]
             .compactMap { passage, note, range in passage.map { ($0, note, range) } }
         for (passage, note, range) in passages {
-            value[range].link = note.flatMap(placeURL(for:)) ?? passage.verseURL
+            value[range].link = note.flatMap(placeURL(for:))
+                ?? scriptureTranslationID.flatMap { Self.verseURL(passage, translationID: $0) }
+                ?? passage.verseURL
         }
 
         let marks = value.runs[LampBookTextAttributes.Footnote.self]

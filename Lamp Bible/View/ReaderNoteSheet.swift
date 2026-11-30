@@ -7,6 +7,7 @@
 //
 
 import SwiftUI
+import GRDB
 import LampCore
 import LampModuleKit
 
@@ -134,6 +135,13 @@ struct ReaderNote: Identifiable, Equatable {
 /// printed with a row for each passage it names. A row opens the verse
 /// preview, every passage in it, each in the translation it names, shown
 /// and opened unmapped; its arrow goes on to the reader.
+///
+/// A footnote draws its styles, passages and links (`ReaderFootnoteText`):
+/// a passage opens in the preview, in the translation, unmapped; a link to
+/// a commentary opens its note or front matter over the sheet, as the
+/// commentary link sheet does, and one to a book opens the book. A link
+/// whose module isn't installed is drawn as plain words, found by one read
+/// when the sheet opens.
 struct ReaderNoteSheet: View {
     let note: ReaderNote
     /// The reader's translation: the preview's own where a passage names
@@ -144,6 +152,20 @@ struct ReaderNoteSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var previewState: PreviewSheetState?
+    /// The modules a footnote's links open places in that are installed,
+    /// once read, for the note it was read for; until then its links are
+    /// drawn plain.
+    @State private var installed: (note: ReaderNoteID, modules: Set<ReaderFootnoteText.LinkedModule>)?
+    @State private var commentaryLinks = CommentaryLinkOpener()
+    @State private var bookPlaces = BookPlaceOpener()
+    /// A commentary's note or front matter a link opened, over the sheet.
+    @State private var linkPage: CommentaryLinkPage?
+    /// A book a link opened.
+    @State private var linkedBook: BookLinkedBook?
+    /// A link's place that isn't here.
+    @State private var placeAlert: BookPlaceAlert?
+    /// Read once: the settings can't be changed under a sheet.
+    private let toolText = LampToolText.current
 
     /// Where the preview's arrow takes the reader.
     enum Destination: Equatable {
@@ -206,17 +228,95 @@ struct ReaderNoteSheet: View {
                 }
             }
         }
+        .environment(\.openURL, OpenURLAction(handler: open))
+        .task(id: note.id) { await loadInstalled() }
         .sheet(item: $previewState) { _ in
-            PreviewSheet(state: $previewState, translationId: translationId, onNavigateToVerse: onNavigateToVerse)
+            // Lamp's numbering only for a commentary's passage, which names
+            // no translation: every passage of the note names its own.
+            PreviewSheet(
+                state: $previewState, translationId: translationId, onNavigateToVerse: onNavigateToVerse,
+                namedByLamp: true
+            )
         }
+        .sheet(item: $linkPage) { page in
+            CommentaryLinkSheet(
+                root: page, translationID: translationId ?? "", readerTranslationID: translationId,
+                onNavigateToVerse: onNavigateToVerse
+            )
+        }
+        .fullScreenCover(item: $linkedBook) { linked in
+            BookModuleView(moduleId: linked.moduleID, initialPlace: linked.place)
+        }
+        .bookPlaceAlert($placeAlert)
+        .onDisappear {
+            commentaryLinks.cancel()
+            bookPlaces.cancel()
+        }
+    }
+
+    /// The footnote's words as drawn, its links to modules not installed
+    /// plain.
+    private func footnoteText(_ footnote: LampVerseFootnote) -> AttributedString {
+        ReaderFootnoteText.styled(
+            footnote, translationID: translationId ?? "", fontSize: Double(toolText.size),
+            installed: installed.flatMap { $0.note == note.id ? $0.modules : nil } ?? []
+        )
+    }
+
+    /// Reads which of the footnote's linked modules are installed, off
+    /// main, as a child of the view's task; nothing for a note with no
+    /// links.
+    private func loadInstalled() async {
+        guard case .footnote(let footnote) = note.content else { return }
+        let id = note.id
+        let modules = ReaderFootnoteText.linkedModules(in: footnote.resolvedContent)
+        guard !modules.isEmpty else { return }
+        guard let found = await ReaderFootnoteText.installed(modules), !Task.isCancelled, id == note.id else { return }
+        installed = (id, found)
+    }
+
+    /// A link tapped in the footnote, read as every module's text reads one
+    /// (`ModuleTextLink`): only a web link leaves the app.
+    private func open(_ url: URL) -> OpenURLAction.Result {
+        switch ModuleTextLink(url) {
+        case .passage(let reference, let endReference, let translationID):
+            let item = PreviewItem.verse(
+                index: 0, verseId: reference, endVerseId: endReference, displayText: "",
+                translationId: translationID.map(TranslationDatabase.shared.held)
+            )
+            previewState = PreviewSheetState(currentItem: item, allItems: [item])
+        case .commentaryPlace(let link):
+            commentaryLinks.open(link, fontSize: Double(toolText.size)) { opening in
+                if let page = opening.page {
+                    linkPage = page
+                } else if let alert = opening.alert {
+                    placeAlert = alert
+                } else if case .passage(let reference, let endReference) = opening {
+                    previewState = CommentaryLinkOpening.passagePreview(reference, through: endReference)
+                }
+            }
+        case .bookPlace(let place):
+            bookPlaces.open(place) { opening in
+                switch opening {
+                case .book(let linked): linkedBook = linked
+                case .alert(let alert): placeAlert = alert
+                }
+            }
+        case .strongs, .footnote, .writing, .nothing:
+            // A translation's note names none of these.
+            break
+        case .web:
+            return .systemAction
+        }
+        return .handled
     }
 
     @ViewBuilder
     private var content: some View {
         switch note.content {
         case .footnote(let footnote):
-            Text(footnote.content)
-                .font(.body)
+            BookInlineText(text: footnoteText(footnote), font: .body)
+                .tint(.lampLink)
                 .textSelection(.enabled)
         case .crossReference(let crossReference):
             if let text = crossReference.text, !text.isEmpty {
@@ -250,5 +350,123 @@ struct ReaderNoteSheet: View {
                     .foregroundStyle(.secondary)
             }
         }
+    }
+}
+
+/// A translation footnote's words as the note sheet draws them: core's
+/// resolved text (`LampVerseFootnote.resolvedContent`: italic, bold, small
+/// capitals, passages and links) set by the book styler, its passages
+/// opening in the translation unmapped, and a link whose module isn't
+/// installed drawn as plain words.
+enum ReaderFootnoteText {
+    /// The module a link in a note opens a place in, as far as installing
+    /// goes: a book, or a commentary's volume for a Bible book.
+    struct LinkedModule: Hashable, Sendable {
+        enum Kind: Hashable, Sendable {
+            case book
+            case commentary(bookNumber: Int)
+        }
+
+        let kind: Kind
+        let moduleID: String
+
+        /// The module `link` opens a place in; nil for a link to no module.
+        init?(_ link: LampApplicationLink) {
+            switch link {
+            case .book(let moduleID?, _, _):
+                self.init(kind: .book, moduleID: moduleID)
+            case .commentaryPassage(let moduleID, let reference, _, _, _, _):
+                self.init(kind: .commentary(bookNumber: reference / 1_000_000), moduleID: moduleID)
+            case .commentaryFrontMatter(let moduleID, let book, _, _):
+                self.init(kind: .commentary(bookNumber: book), moduleID: moduleID)
+            default:
+                return nil
+            }
+        }
+
+        init(kind: Kind, moduleID: String) {
+            self.kind = kind
+            self.moduleID = moduleID
+        }
+    }
+
+    /// The styler a translation's note is set by: its links read as a
+    /// translation's (`LampTranslationNoteText.containingKind`), so only a
+    /// target naming its module's kind and the module opens, and its
+    /// passages named by the translation.
+    static func styler(translationID: String, fontSize: Double) -> BookTextStyler {
+        BookTextStyler(
+            footnoteNumbers: [:], fontSize: fontSize, moduleID: translationID,
+            containingKind: LampTranslationNoteText.containingKind, scriptureTranslationID: translationID
+        )
+    }
+
+    /// The modules `resolved`'s links open places in.
+    static func linkedModules(in resolved: AttributedString) -> Set<LinkedModule> {
+        Set(resolved.runs[LampBookTextAttributes.LinkTarget.self].compactMap { target, _ in
+            target.flatMap(linkedModule(of:))
+        })
+    }
+
+    private static func linkedModule(of target: LampLinkTarget) -> LinkedModule? {
+        LampApplicationLink(
+            target: target, containingKind: LampTranslationNoteText.containingKind, containingModuleID: ""
+        ).flatMap(LinkedModule.init)
+    }
+
+    /// `footnote` as the sheet draws it, a link opening only where its
+    /// module is among `installed`: elsewhere its words are kept, plain.
+    static func styled(
+        _ footnote: LampVerseFootnote, translationID: String, fontSize: Double, installed: Set<LinkedModule>
+    ) -> AttributedString {
+        var resolved = footnote.resolvedContent
+        let absent = resolved.runs[LampBookTextAttributes.LinkTarget.self].compactMap { target, range -> Range<AttributedString.Index>? in
+            guard let target else { return nil }
+            guard let module = linkedModule(of: target), installed.contains(module) else { return range }
+            return nil
+        }
+        for range in absent {
+            resolved[range].bookLinkTarget = nil
+            resolved[range].link = nil
+        }
+        return styler(translationID: translationID, fontSize: fontSize).styled(resolved)
+    }
+
+    /// Which of `modules` are installed, the bundled database and then the
+    /// user's each read once. Off the main actor; nil once cancelled, which
+    /// is never taken for "not installed". A database that can't be read
+    /// holds none.
+    @concurrent nonisolated static func installed(
+        _ modules: Set<LinkedModule>,
+        bundled: BundledModuleDatabase = .shared,
+        user: ModuleDatabase = .shared
+    ) async -> Set<LinkedModule>? {
+        guard !modules.isEmpty else { return [] }
+        func held(_ modules: Set<LinkedModule>, in db: Database, bundled isBundled: Bool) -> Set<LinkedModule> {
+            modules.filter { module in
+                switch module.kind {
+                case .book:
+                    // Bound, an id holding a NUL would end at it.
+                    guard !module.moduleID.utf8.contains(0) else { return false }
+                    return (try? Bool.fetchOne(db, sql: """
+                        SELECT 1 FROM book_modules WHERE id = ? COLLATE BINARY
+                        """, arguments: [module.moduleID])) == true
+                case .commentary(let bookNumber):
+                    let book = isBundled
+                        ? try? BundledModuleDatabase.commentaryBook(moduleID: module.moduleID, bookNumber: bookNumber, in: db)
+                        : try? ModuleDatabase.commentaryBook(moduleID: module.moduleID, bookNumber: bookNumber, in: db)
+                    return book != nil
+                }
+            }
+        }
+        var found: Set<LinkedModule> = bundled.isReady
+            ? ((try? bundled.read { held(modules, in: $0, bundled: true) }) ?? []) : []
+        if Task.isCancelled { return nil }
+        let rest = modules.subtracting(found)
+        if !rest.isEmpty {
+            found.formUnion((try? user.read { held(rest, in: $0, bundled: false) }) ?? [])
+        }
+        if Task.isCancelled { return nil }
+        return found
     }
 }
