@@ -116,6 +116,14 @@ app holds.
   apart by a kern after each but the last, which adds no character.
 - A selection of markers alone copies nothing and offers no Highlight or
   Search; a rebuild keeps a selection only while the drawn text is the same.
+- Right to left (core's rule for both apps): in a verse whose first strong
+  letter (or direction mark, passing over text already in an isolate) is
+  right to left, markers sharing a place after right-to-left words are each
+  held in FSI…PDI, so TAHOT 1 Sam 9:1's two notes read 1 then 2 in the
+  line's direction. The isolates carry the marker attribute, so the map
+  passes over them with the label; the kern goes on the closing PDI, which
+  takes the verse's direction, so the space falls between the two. A lone
+  marker, or one after a Latin word ("LORD¹"), is drawn as before.
 
 ## Accepted for now
 
@@ -153,3 +161,25 @@ Four findings, all fixed:
 No second round: none was a P0 or P1, an ordinary-use P2 (the switch
 window lasts one read), data loss, or a change to a shared shape.
 
+
+### Right-to-left markers (Codex, three rounds)
+
+- Round 1: the kern on a digit inside its left-to-right isolate fell on the
+  label's far side (fixed: on the PDI, the drawn gap tested); a leading
+  direction mark was passed over (fixed).
+- Round 2: every label isolated moved a note after a Latin word to that
+  word's start (fixed: only after right-to-left words); a gloss already in
+  an isolate decided a verse's direction (fixed).
+- Round 3, left as they are, with the change narrowed to markers sharing a
+  place:
+  - P2: an English verse and a Hebrew verse sharing one paragraph would
+    resolve an isolate by the paragraph. Trigger: a translation mixing
+    scripts verse to verse. Impact: none found: in the bundled database
+    TAHOT's 23,261 verses are all right to left and every other
+    translation's all left to right.
+  - P3: two notes between the digits of a number in a Hebrew verse would
+    part it. Trigger: digits in a right-to-left verse. Impact: none found:
+    no Hebrew-script verse in any bundled translation has a digit.
+  - Each round found a narrower bidi edge of the same rule; a fourth was
+    not run. A per-character bidi resolution (CoreText's) would settle the
+    class if a real case appears.

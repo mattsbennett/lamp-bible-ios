@@ -176,8 +176,9 @@ enum ReaderMarkerLayout {
     /// `attributes` and its `.readerMarker`: never a word's tag, its hint or
     /// a highlight.
     ///
-    /// In a verse whose text runs right to left (`rightToLeft`), each label
-    /// after right-to-left words is held in a bidi isolate (FSI … PDI),
+    /// In a verse whose text runs right to left (`rightToLeft`), a label
+    /// sharing its place with another, after right-to-left words, is held
+    /// in a bidi isolate (FSI … PDI),
     /// which take its attributes: two
     /// markers at one place otherwise join one left-to-right run of
     /// numerals, and 2 drew to the right of 1, read first (core's rule for
@@ -205,7 +206,10 @@ enum ReaderMarkerLayout {
             // the verse): after a Latin word in a Hebrew verse the label
             // joins that word's run, which keeps it at the word's end
             // ("LORD¹"), where an isolate drew it at the start (Codex)
+            // and only where another marker shares its place: a lone one
+            // draws as it always has
             let isolate = rightToLeft && !marker.label.isEmpty
+                && drawn.contains(where: { $0 != marker && $0.utf16Offset == marker.utf16Offset })
                 && endsRightToLeft((result.string as NSString).substring(with: NSRange(location: verseStart, length: location - verseStart))) != false
             let label = NSMutableAttributedString(
                 string: isolate ? firstStrongIsolate + marker.label + popDirectionalIsolate : marker.label,
