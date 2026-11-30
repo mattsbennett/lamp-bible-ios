@@ -151,10 +151,12 @@ struct CommentaryFrontMatterPage: Sendable {
     let document: BookSectionDocument
     /// Every passage its blocks open as a preview, in drawn order.
     let citations: [CommentaryBlockCitation]
-    /// Empty until commentary pictures are kept (after core 7.1). It must
-    /// arrive with the page: `BookContentBlockView` redraws on its document,
-    /// not on this.
-    let mediaByID: [String: MediaReference]
+    /// The pictures its book's blocks name, and where they are kept, read
+    /// with the page: `BookContentBlockView` redraws on its document, not
+    /// on these.
+    let media: CommentaryMedia
+
+    var mediaByID: [String: MediaReference] { media.byID }
 }
 
 /// What a place opens.
@@ -220,6 +222,8 @@ enum CommentaryFrontMatterPages {
             in: db, module: module(for: book), bookNumber: book.bookNumber, sectionID: sectionID
         ) else { return nil }
         try Task.checkCancellation()
+        let media = try CommentaryMedia.read(in: db, module: module(for: book), bookNumber: book.bookNumber)
+        try Task.checkCancellation()
         let document = BookSectionDocument(
             sectionID: found.section.id,
             blocks: found.blocks,
@@ -233,7 +237,7 @@ enum CommentaryFrontMatterPages {
             section: found.section,
             document: document,
             citations: CommentaryBlockCitation.citations(in: document),
-            mediaByID: [:]
+            media: media
         )
     }
 

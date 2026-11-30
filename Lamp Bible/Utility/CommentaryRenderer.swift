@@ -1302,6 +1302,8 @@ struct CommentaryDrawnUnit {
     let parts: [Part]
     /// The unit's notes as stored, decoded when one is tapped.
     let footnotesJSON: String?
+    /// The pictures its blocks name, read with it.
+    let media: CommentaryMedia
 
     init(
         title: String?,
@@ -1311,8 +1313,10 @@ struct CommentaryDrawnUnit {
         ev: Int?,
         suffix: String?,
         parts: [Part],
-        footnotesJSON: String?
+        footnotesJSON: String?,
+        media: CommentaryMedia = .none
     ) {
+        self.media = media
         self.title = title
         self.type = type
         self.level = level
@@ -1530,9 +1534,9 @@ struct CommentaryUnitView: View {
         }
     }
 
-    /// A unit's blocks, as the book reader draws a section's: a picture as
-    /// one not there (no commentary picture is kept here yet, core 7.1), and
-    /// each link taken here, since the environment set on the panel doesn't
+    /// A unit's blocks, as the book reader draws a section's: a picture from
+    /// the commentary's own folder, as read with the unit, and each link
+    /// taken here, since the environment set on the panel doesn't
     /// reach a cell's hosted view. A link is read as the book reader reads
     /// its own (`ModuleTextLink`): a marker opens its note, a passage its
     /// preview, a Strong's number the lexicon, a commentary or book place
@@ -1548,13 +1552,14 @@ struct CommentaryUnitView: View {
                     block: document.blocks[index],
                     document: document,
                     moduleId: document.styler.moduleID,
-                    mediaByID: [:],
+                    mediaByID: unit.media.byID,
                     style: style,
                     blockIndex: index
                 )
                 .id(index)
             }
         }
+        .environment(\.moduleMediaLookup, unit.media.lookup)
         .environment(\.openURL, OpenURLAction { url in
             let link = ModuleTextLink(url)
             switch link {

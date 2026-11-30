@@ -1,4 +1,5 @@
 import XCTest
+import SwiftUI
 import GRDB
 import LampCore
 import LampModuleKit
@@ -393,6 +394,7 @@ final class CommentaryPanelReadTests: XCTestCase {
             try? database.write { db in
                 try db.execute(sql: "DELETE FROM commentary_series WHERE id = ?", arguments: [id])
             }
+            CommentaryPictureFixture.remove(for: id)
         }
         installed = []
         super.tearDown()
@@ -404,19 +406,27 @@ final class CommentaryPanelReadTests: XCTestCase {
     /// on 2:10; a note on 1:22 after it.
     ///
     /// With `blocks`, the note on 1:22 is stored as blocks, and the compiler
-    /// keeps their copy in its commentary column for an older reader.
-    private static func lateVolume(id: String, seriesFull: String, blocks: Bool = false) -> String {
-        let after = blocks
-            ? #""blocks":[{"type":"paragraph","content":{"text":"A note after the passage."}}]"#
+    /// keeps their copy in its commentary column for an older reader. With
+    /// `pictures`, those blocks go on to the fixture's figure and picture,
+    /// and the volume lists its media; so does the note on 2:3, so two units
+    /// name the book's pictures.
+    private static func lateVolume(id: String, seriesFull: String, blocks: Bool = false, pictures: Bool = false) -> String {
+        let pictured = pictures ? ",\(CommentaryPictureFixture.figure("plate-after")),\(CommentaryPictureFixture.absentImage)" : ""
+        let after = blocks || pictures
+            ? #""blocks":[{"type":"paragraph","content":{"text":"A note after the passage."}}\#(pictured)]"#
             : #""commentary":{"text":"A note after the passage."}"#
+        let noWine = pictures
+            ? #""blocks":[{"type":"paragraph","content":{"text":"They have no wine."}},\#(CommentaryPictureFixture.figure("plate-wine"))]"#
+            : #""commentary":{"text":"They have no wine."}"#
+        let media = pictures ? #""media":\#(CommentaryPictureFixture.mediaJSON),"# : ""
         return #"""
         {"meta":{"schemaVersion":"2.3","id":"\#(id)","type":"commentary","seriesAbbrev":"LATE","seriesFull":"\#(seriesFull)","title":"John"},
-         "book":"John","bookNumber":43,
+         "book":"John","bookNumber":43,\#(media)
          "chapters":[{"chapter":1,
            "sections":[{"title":"The Word made flesh","sv":43001001,
              "subsections":[{"title":"The wedding at Cana","sv":43002001,
                "pericopae":[{"title":"Water into wine","sv":43002001,
-                 "verses":[{"sv":43002003,"commentary":{"text":"They have no wine."}}]}]}]}],
+                 "verses":[{"sv":43002003,\#(noWine)}]}]}]}],
            "pericopae":[{"title":"Passage on one","sv":43001020,
              "verses":[{"sv":43002010,"commentary":{"text":"Filed a chapter later."}}]}],
            "verses":[{"sv":43001022,\#(after)}]}]}
@@ -425,7 +435,7 @@ final class CommentaryPanelReadTests: XCTestCase {
 
     /// Installs the volume as itself, or in a series file, whose units the
     /// phone names `<module>:<id>`; gives the series name it's read by.
-    private func installLateVolume(id: String, series: Bool, blocks: Bool = false) async throws -> String {
+    private func installLateVolume(id: String, series: Bool, blocks: Bool = false, pictures: Bool = false) async throws -> String {
         let seriesFull = "Late Notes \(id)"
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let volumes = folder.appendingPathComponent("volumes", isDirectory: true)
@@ -438,14 +448,14 @@ final class CommentaryPanelReadTests: XCTestCase {
                  "volumes": [{"id": "\#(id)_John", "book": "John", "bookNumber": 43, "title": "John"}]}
                 """#
             try Data(manifest.utf8).write(to: folder.appendingPathComponent("series.json"))
-            try Data(Self.lateVolume(id: "\(id)_John", seriesFull: seriesFull, blocks: blocks).utf8)
+            try Data(Self.lateVolume(id: "\(id)_John", seriesFull: seriesFull, blocks: blocks, pictures: pictures).utf8)
                 .write(to: volumes.appendingPathComponent("\(id)_John.json"))
             _ = try LampModuleCompiler().compileSeries(
                 seriesURL: folder.appendingPathComponent("series.json"), volumesDirectory: volumes, destinationURL: compiled
             )
         } else {
             _ = try LampModuleCompiler().compile(
-                data: Data(Self.lateVolume(id: id, seriesFull: seriesFull, blocks: blocks).utf8),
+                data: Data(Self.lateVolume(id: id, seriesFull: seriesFull, blocks: blocks, pictures: pictures).utf8),
                 sourceFilename: "\(id).json", destinationURL: compiled
             )
         }
@@ -530,10 +540,13 @@ final class CommentaryPanelReadTests: XCTestCase {
     /// The panel's read of chapters 1–2 makes core's statements for their
     /// pages and no others, as a volume and in a series file: the units
     /// carry what the cell draws, so nothing reads `commentary_units` again.
+    /// The book's pictures, which two units name, are read once for the
+    /// range: core's media list, then the commentaries they are told apart
+    /// from.
     func testThePanelsReadMakesCoresStatementsAndNoOthers() async throws {
         let suffix = UUID().uuidString.prefix(6).uppercased()
         for (id, series) in [("LATEQ\(suffix)", false), ("LATER\(suffix)", true)] {
-            let seriesFull = try await installLateVolume(id: id, series: series)
+            let seriesFull = try await installLateVolume(id: id, series: series, pictures: true)
             try ModuleDatabase.shared.read { db in
                 let book = try XCTUnwrap(try ModuleDatabase.commentaryBook(seriesFull: seriesFull, bookNumber: 43, in: db), id)
                 let module = LampCommentaryReader.Module(id: book.moduleId, name: book.seriesFull ?? seriesFull, abbreviation: book.seriesAbbrev)
@@ -544,6 +557,8 @@ final class CommentaryPanelReadTests: XCTestCase {
                             reference: nil, includingEarlierPassages: false
                         )
                     }
+                    _ = try LampCommentaryReader.media(in: db, module: module, bookNumber: 43)
+                    _ = try String.fetchAll(db, sql: "SELECT id FROM modules WHERE type = ?", arguments: ["commentary"])
                 }
                 // Once untraced, so neither traced read pays for a cache the
                 // other filled.
@@ -598,6 +613,64 @@ final class CommentaryPanelReadTests: XCTestCase {
             XCTAssertNotNil(after.unit.blocksJSON, id)
             XCTAssertEqual(Self.described(after.drawn.parts), ["blocks A note after the passage."], id)
         }
+    }
+
+    // MARK: Pictures
+
+    /// A unit's blocks get the book's pictures, read with the rows, by media
+    /// id: each found in the commentary's own folder, never where a book of
+    /// the same id keeps its pictures. One not in that folder is still
+    /// named, and found nowhere, so it draws as the book reader draws a
+    /// picture not here: "Failed to load image". As a volume and in a series
+    /// file, whose pictures are the series'.
+    func testAUnitsPicturesAreFoundInTheCommentarysOwnFolder() async throws {
+        let suffix = UUID().uuidString.prefix(6).uppercased()
+        for (id, series) in [("LATEP\(suffix)", false), ("LATEU\(suffix)", true)] {
+            let seriesFull = try await installLateVolume(id: id, series: series, pictures: true)
+            let plate = try CommentaryPictureFixture.keep(for: id)
+            let content = try XCTUnwrap(
+                try ModuleDatabase.shared.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: 1...2), id
+            )
+            let rows = try CommentaryPanelPages.rows(content, fontSize: 17)
+            let after = try XCTUnwrap(rows.first { $0.unit.startReference == 43_001_022 }, id).drawn
+            XCTAssertEqual(Set(after.media.byID.keys), ["plate", "absent"], id)
+            XCTAssertEqual(after.media.byID["plate"]?.filename, "plate.png", id)
+            XCTAssertEqual(after.media.byID["plate"]?.width, 40, id)
+
+            let found = try XCTUnwrap(
+                after.media.lookup.url(for: try XCTUnwrap(after.media.byID["plate"]), moduleId: id), id
+            )
+            XCTAssertEqual(found.standardizedFileURL.path, plate.standardizedFileURL.path, id)
+            XCTAssertTrue(found.path.hasSuffix("/CommentaryMediaCache/\(id)/plate.png"), found.path)
+
+            // Kept only where a book of this id keeps its pictures.
+            let absent = try XCTUnwrap(after.media.byID["absent"], id)
+            XCTAssertNotNil(ModuleMediaLookup.book.url(for: absent, moduleId: id), "the decoy is there for a book")
+            XCTAssertNil(after.media.lookup.url(for: absent, moduleId: id), id)
+
+            // The other unit naming them shares the one read.
+            let noWine = try XCTUnwrap(rows.first { $0.unit.startReference == 43_002_003 }, id).drawn
+            XCTAssertEqual(Set(noWine.media.byID.keys), ["plate", "absent"], id)
+        }
+    }
+
+    /// The cell draws a unit's picture from the commentary's own folder, and
+    /// not the book cache's picture of the same name.
+    @MainActor
+    func testTheCellDrawsAUnitsPictureFromTheCommentarysFolder() async throws {
+        let id = "LATEW\(UUID().uuidString.prefix(6).uppercased())"
+        let seriesFull = try await installLateVolume(id: id, series: false, pictures: true)
+        try CommentaryPictureFixture.keep(for: id)
+        let content = try XCTUnwrap(
+            try ModuleDatabase.shared.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: 1...1)
+        )
+        let rows = try CommentaryPanelPages.rows(content, fontSize: 17)
+        let after = try XCTUnwrap(rows.first { $0.unit.startReference == 43_001_022 }).drawn
+        let drawn = await CommentaryPictureFixture.colours(
+            CommentaryUnitView(unit: after, blockStyle: .tool(.current))
+        )
+        XCTAssertTrue(drawn.plate, "the commentary's picture is drawn")
+        XCTAssertFalse(drawn.decoy, "no book's picture is drawn")
     }
 
     /// A part as the cell draws it: its column and words.
@@ -776,5 +849,96 @@ final class CommentaryPanelTimingTests: XCTestCase {
         print(line)
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("lamp-commentary-panel-timing.txt")
         try? Data((line + "\n").utf8).write(to: file)
+    }
+}
+
+/// A commentary's pictures for the tests: a magenta plate kept in the
+/// commentary's own folder, and a green decoy kept under the plate's name and
+/// the other picture's where a book of the same id keeps its pictures.
+enum CommentaryPictureFixture {
+    /// What a volume lists: the plate, and a picture never kept in the
+    /// commentary's folder.
+    static let mediaJSON = #"[{"id":"plate","type":"image","filename":"plate.png","mimeType":"image/png","width":40,"height":20,"alt":"A plate"},{"id":"absent","type":"image","filename":"absent.png","mimeType":"image/png","width":40,"height":20}]"#
+    /// A figure of `id` whose child is the plate.
+    static func figure(_ id: String) -> String {
+        #"{"type":"figure","id":"\#(id)","title":{"text":"A plate"},"children":[{"type":"image","mediaId":"plate"}]}"#
+    }
+    /// A picture block naming the one never kept.
+    static let absentImage = #"{"type":"image","mediaId":"absent"}"#
+
+    /// Keeps the plate in `id`'s commentary folder and the decoys in its
+    /// book folder; gives the plate's place.
+    @discardableResult
+    static func keep(for id: String) throws -> URL {
+        let folder = ModuleMediaStorage.shared.commentaryFolders(for: id, among: []).install
+        let books = ModuleMediaStorage.shared.mediaDirectory(for: id)
+        for made in [folder, books] {
+            try FileManager.default.createDirectory(at: made, withIntermediateDirectories: true)
+        }
+        let plate = folder.appendingPathComponent("plate.png")
+        try png(.magenta).write(to: plate)
+        try png(.green).write(to: books.appendingPathComponent("plate.png"))
+        try png(.green).write(to: books.appendingPathComponent("absent.png"))
+        return plate
+    }
+
+    static func remove(for id: String) {
+        try? FileManager.default.removeItem(at: ModuleMediaStorage.shared.commentaryFolders(for: id, among: []).install)
+        try? FileManager.default.removeItem(at: ModuleMediaStorage.shared.mediaDirectory(for: id))
+    }
+
+    private static func png(_ colour: UIColor) -> Data {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        return UIGraphicsImageRenderer(size: CGSize(width: 40, height: 20), format: format).pngData { context in
+            colour.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 40, height: 20))
+        }
+    }
+
+    /// Whether `view`, hosted in a window, draws the plate's magenta or the
+    /// decoy's green once its pictures have had time to load: up to five
+    /// seconds, for the plate.
+    @MainActor
+    static func colours(_ view: some View, size: CGSize = CGSize(width: 390, height: 1600)) async -> (plate: Bool, decoy: Bool) {
+        let host = UIHostingController(rootView: view.frame(width: size.width, alignment: .topLeading).frame(maxHeight: .infinity, alignment: .top))
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow()
+        window.frame = CGRect(origin: .zero, size: size)
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        var seen = (plate: false, decoy: false)
+        for _ in 0..<50 {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            seen = colours(in: window)
+            if seen.plate { break }
+        }
+        return seen
+    }
+
+    @MainActor
+    private static func colours(in window: UIWindow) -> (plate: Bool, decoy: Bool) {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(bounds: window.bounds, format: format).image { _ in
+            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        }
+        guard let cgImage = image.cgImage else { return (false, false) }
+        let width = cgImage.width, height = cgImage.height
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        guard let context = CGContext(
+            data: &pixels, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return (false, false) }
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+        var plate = 0, decoy = 0
+        for offset in stride(from: 0, to: pixels.count, by: 4) {
+            let (r, g, b) = (pixels[offset], pixels[offset + 1], pixels[offset + 2])
+            if r > 220, g < 40, b > 220 { plate += 1 }
+            if r < 40, g > 220, b < 40 { decoy += 1 }
+        }
+        // More than a stray edge: the picture is drawn hundreds of points wide.
+        return (plate > 500, decoy > 500)
     }
 }

@@ -268,6 +268,7 @@ struct CommentaryFrontMatterPageBody: View {
                 style: style
             )
             .equatable()
+            .environment(\.moduleMediaLookup, page.media.lookup)
             .id(index)
         }
 
