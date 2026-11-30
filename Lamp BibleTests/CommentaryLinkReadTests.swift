@@ -262,6 +262,100 @@ final class CommentaryLinkReadTests: XCTestCase {
         try? image.pngData()?.write(to: folder.appendingPathComponent("note-sheet.png"))
     }
 
+    /// The panel's list on a note's own page, its rows as the panel reads
+    /// them (chapter 2, beside a reader at John 1), landed on the note,
+    /// under the away bar. Drawn light and dark under `/tmp/pc-away`, as no
+    /// assertion can see it. (`ToolPanelView` itself doesn't redraw hosted
+    /// in a test window, so its parts are hosted as it lays them out.)
+    @MainActor
+    func testTheNotesOwnPageIsDrawnUnderTheAwayBar() async throws {
+        let id = try await installBoth("LNKW")[0]
+        guard case .note(let note)? = try Self.read(Self.link(id, unit: "prologue", anchor: "sign-jars")) else { return XCTFail(id) }
+        let series = try XCTUnwrap(note.book.seriesFull)
+        let landings = CommentaryLandings()
+        landings.land(note, readerStart: 43_001_001)
+        let reader = CommentaryReaderPlace(book: 43, chapters: 1...1)
+        let landing = try XCTUnwrap(landings.pending)
+        let away = try XCTUnwrap(CommentaryPanelAway.settled(nil, pending: landing, series: series, reader: reader, now: Date()))
+        let request = CommentaryPanelRequest.shown(series: series, reader: reader, away: away, fontSize: 16)
+        XCTAssertEqual(request.chapters, .numbered(2...2))
+        let content = try XCTUnwrap(
+            try ModuleDatabase.shared.commentaryPanelPages(seriesFull: series, bookNumber: request.book, chapters: request.chapters)
+        )
+        let rows = try CommentaryPanelPages.rows(content, fontSize: request.fontSize)
+        let row = try XCTUnwrap(CommentaryLanding.rowToLand(pending: landing, away: away, series: series, reader: reader, now: Date()))
+        let index = try XCTUnwrap(CommentaryPanelPages.rowIndex(holding: row.unitID, in: rows))
+        let text = LampToolText(size: 16, typeface: LampProseTypeface.serif.rawValue, lineSpacing: LampTextScale.toolLineSpacing.defaultValue)
+        let title = away.barTitle { $0 == 43 ? "John" : "?" }
+        XCTAssertEqual(title, "John 2 · Back to John 1")
+        let page = UIKitVerseList(
+            items: rows.map { (verse: $0.unit.startReference, data: $0) },
+            cellContent: { row in
+                CommentaryUnitCell(row: row, text: text, onScriptureTap: nil, onStrongsTap: nil, onFootnoteTap: nil)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 10)
+            },
+            listId: "away_\(request.pageKey)",
+            topInset: CommentaryAwayBar.height,
+            landing: VerseListLanding(index: index, serial: row.serial),
+            syncsWithReader: false
+        )
+        .overlay(alignment: .top) { CommentaryAwayBar(title: title) {} }
+        .background(Color(uiColor: .lampPanelBackground))
+        for (style, name) in [(UIUserInterfaceStyle.light, "light"), (.dark, "dark")] {
+            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 600))
+            window.windowScene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+            window.windowLevel = .alert + 1
+            window.overrideUserInterfaceStyle = style
+            window.rootViewController = UIHostingController(rootView: page)
+            window.makeKeyAndVisible()
+            try await Task.sleep(for: .seconds(2))
+            CommentaryPanelShots.keep(window, as: "page-\(name)")
+            window.isHidden = true
+        }
+    }
+
+    /// The panel settles the commentary's away whichever tool it shows: in
+    /// Notes, beside a reader already where the arrow sends it, it takes
+    /// the landing on a note filed elsewhere (and gives the landing up,
+    /// the away holding it), where an observer living only in the
+    /// commentary's content saw nothing until Commentary showed again, and
+    /// so missed a reader leaving and coming back (found by Codex).
+    @MainActor
+    func testThePanelSettlesTheAwayWhileNotesShow() async throws {
+        let id = try await installBoth("LNKZ")[0]
+        guard case .note(let note)? = try Self.read(Self.link(id, unit: "prologue", anchor: "sign-jars")) else { return XCTFail(id) }
+        let series = try XCTUnwrap(note.book.seriesFull)
+        let defaults = UserDefaults.standard
+        let kept = ["selectedCommentarySeries", "toolPanelMode"].map { ($0, defaults.object(forKey: $0)) }
+        defer {
+            for (key, value) in kept {
+                if let value { defaults.set(value, forKey: key) } else { defaults.removeObject(forKey: key) }
+            }
+        }
+        defaults.set(series, forKey: "selectedCommentarySeries")
+        defaults.set(ToolPanelMode.notes.rawValue, forKey: "toolPanelMode")
+        let landings = CommentaryLandings.shared
+        landings.land(note, readerStart: 43_001_001)
+        let serial = try XCTUnwrap(landings.pending?.serial)
+        defer { landings.done(serial) }
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 600))
+        window.windowScene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        window.windowLevel = .alert + 1
+        window.rootViewController = UIHostingController(rootView: ToolPanelView(
+            book: 43, chapter: 1, currentVerse: 1,
+            toolbarsHidden: .constant(false), toolbarsCollapsed: .constant(false),
+            requestAddNoteForVerse: .constant(nil)
+        ))
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        let deadline = Date().addingTimeInterval(5)
+        while landings.pending?.serial == serial, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertNotEqual(landings.pending?.serial, serial, "the panel in Notes never settled the commentary's away")
+    }
+
     /// A commentary link from outside the app, handed to the deep-link
     /// manager as the system hands it, opens its note in the link sheet at
     /// the root, at the anchor's block, and moves no reader.

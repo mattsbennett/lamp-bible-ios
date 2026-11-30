@@ -724,6 +724,9 @@ struct UIKitVerseList<ItemData, CellContent: View>: UIViewControllerRepresentabl
         // Check if list changed (book/chapter change)
         let listChanged = context.coordinator.lastListId != listId
         context.coordinator.lastListId = listId
+        // Laid out anew, the list lands again on a row still asked for: a
+        // note's own page keeps its row through a change of typeface.
+        if listChanged { context.coordinator.landedSerial = nil }
 
         let verseItems = items.enumerated().map { index, item in
             VerseItem(verse: item.verse, id: "\(listId)_\(index)_\(item.verse)")
@@ -1044,6 +1047,45 @@ struct CommentaryPanelRequest: Equatable {
         case .numbered(let range): return "\(book)_\(range.lowerBound)_\(range.upperBound)"
         case .unfiled: return "\(book)_unfiled"
         }
+    }
+}
+
+/// What the commentary panel's away is settled on (`CommentaryPanelAway.settled`):
+/// one key, so one handler sees every change.
+private struct CommentaryAwayInputs: Equatable {
+    let pending: Int?
+    let series: String
+    let reader: CommentaryReaderPlace
+}
+
+/// The line over the commentary panel while it shows a note's own page
+/// away from the reader's chapters, in the collapsed header's pill: it
+/// names the page and the reader's place, and the whole capsule takes the
+/// panel back to the reader's chapters.
+struct CommentaryAwayBar: View {
+    let title: String
+    let onBack: () -> Void
+
+    /// The room it takes over the list: the pill and its padding.
+    static let height: CGFloat = 38
+
+    var body: some View {
+        Button(action: onBack) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(Color.primary)
+                .lineLimit(1)
+                .truncationMode(.head)
+                .padding(.horizontal, 12)
+                .frame(height: 30)
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .modifier(HeaderGlass(shape: Capsule()))
+        .accessibilityHint("Shows the reader's chapter")
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 4)
     }
 }
 
@@ -1715,6 +1757,9 @@ struct ToolPanelView: View {
     @State private var commentaryRowsRequest: CommentaryPanelRequest?
     /// A row the note sheet's arrow asked the panel to scroll to.
     @ObservedObject private var commentaryLandings = CommentaryLandings.shared
+    /// The note's own page the arrow opened, away from the reader's
+    /// chapters, until the reader moves or the way back is taken.
+    @State private var commentaryAway: CommentaryPanelAway?
     @State private var commentarySeriesHasCoverage: Bool = false
     @State private var isCommentaryLoading: Bool = false
     @State private var allCommentaryItems: [PreviewItem] = []  // All tappable items for prev/next navigation
@@ -2137,6 +2182,16 @@ struct ToolPanelView: View {
         }
         // In horizontal split mode, extend to top of screen so content scrolls under the shared toolbar
         .ignoresSafeArea(edges: hideHeader ? .top : [])
+        // The commentary's away, settled whichever tool shows: a reader
+        // that leaves its chapter while Notes or Chat is up, and comes back,
+        // has still left it (found by Codex). One handler for every input,
+        // so a clear and a take can't race.
+        .onChange(
+            of: CommentaryAwayInputs(
+                pending: commentaryLandings.pending?.serial, series: selectedCommentarySeries, reader: commentaryReaderPlace
+            ),
+            initial: true
+        ) { settleCommentaryAway() }
         .sheet(isPresented: $isMaximized) {
             maximizedNotesSheet
         }
@@ -2605,7 +2660,7 @@ struct ToolPanelView: View {
                     Image(systemName: "book.closed")
                         .font(.system(size: 40))
                         .foregroundStyle(.tertiary)
-                    Text("\(selectedCommentarySeries) does not include \(bookName)")
+                    Text("\(selectedCommentarySeries) does not include \(canonicalBookName(commentaryRequest.book) ?? bookName)")
                         .font(toolText.font())
                         .foregroundStyle(.tertiary)
                         .multilineTextAlignment(.center)
@@ -2623,7 +2678,15 @@ struct ToolPanelView: View {
                 .centeredInVisibleSpace()
             } else {
                 commentaryScrollView(rows: commentaryRows)
-                    .id("commentaryScroll_\(book)_\(startChapter ?? chapter)_\(endChapter ?? chapter)")
+                    .id("commentaryScroll_\(commentaryRequest.pageKey)")
+            }
+        }
+        // Over the loading and empty states too, so the way back is always
+        // there while away.
+        .overlay(alignment: .top) {
+            if let title = commentaryAwayBarTitle {
+                CommentaryAwayBar(title: title, onBack: leaveCommentaryAway)
+                    .padding(.top, commentaryAwayBarTop)
             }
         }
         .id("commentary_\(book)_\(startChapter ?? chapter)_\(endChapter ?? chapter)_\(selectedCommentarySeries)")
@@ -2712,9 +2775,10 @@ struct ToolPanelView: View {
                 .padding(.top, row.drawn.isSpacedAsHeading ? 6 : 10)
                 .padding(.bottom, row.drawn.isSpacedAsHeading ? 0 : 10)
             },
-            listId: "commentary_\(book)_\(startChapter ?? chapter)_\(endChapter ?? chapter)_\(selectedCommentarySeries)_\(toolTextKey)",
+            listId: "commentary_\(commentaryRequest.pageKey)_\(selectedCommentarySeries)_\(toolTextKey)",
             additionalTopOffset: 0,
-                        topInset: hideHeader ? sharedHeaderHeight : headerBarHeight,
+                        topInset: (hideHeader ? sharedHeaderHeight : headerBarHeight)
+                            + (isCommentaryAway ? CommentaryAwayBar.height : 0),
                         onToolbarCollapseChange: { collapsed in
                             withAnimation(.easeInOut(duration: 0.25)) {
                                 toolbarsCollapsed = collapsed
@@ -2722,20 +2786,71 @@ struct ToolPanelView: View {
                         },
                         toolbarsCollapsed: toolbarsCollapsed,
             landing: commentaryLanding(in: rows),
-            onLanded: { commentaryLandings.done($0) }
+            onLanded: { commentaryLandings.done($0) },
+            // A note's own page is in its commentary's numbering, which the
+            // reader's verse can't be compared with.
+            syncsWithReader: !isCommentaryAway
         )
         // Under the panel's header bar, which its automatic inset then clears.
         .ignoresSafeArea(.container, edges: hideHeader ? [] : .top)
     }
 
     /// The row the note sheet's arrow asked for, among `rows`, once they are
-    /// the rows of the request shown and of the landing's series and book.
+    /// the rows of the request shown, and its reader has arrived
+    /// (`CommentaryLanding.rowToLand`): in the reader's chapters, or on the
+    /// note's own page.
     private func commentaryLanding(in rows: [CommentaryPanelRow]) -> VerseListLanding? {
-        guard let landing = commentaryLandings.pending, !landing.isStale(at: Date()),
-              commentaryRowsRequest == commentaryRequest,
-              landing.isFor(series: commentaryRequest.series, book: commentaryRequest.book),
-              let index = CommentaryPanelPages.rowIndex(holding: landing.unitID, in: rows) else { return nil }
-        return VerseListLanding(index: index, serial: landing.serial)
+        guard commentaryRowsRequest == commentaryRequest,
+              let row = CommentaryLanding.rowToLand(
+                  pending: commentaryLandings.pending, away: commentaryAway,
+                  series: commentaryRequest.series, reader: commentaryReaderPlace, now: Date()
+              ),
+              let index = CommentaryPanelPages.rowIndex(holding: row.unitID, in: rows) else { return nil }
+        return VerseListLanding(index: index, serial: row.serial)
+    }
+
+    /// Whether the panel shows a note's own page, away from its reader's
+    /// chapters.
+    private var isCommentaryAway: Bool {
+        commentaryAway?.applies(series: selectedCommentarySeries, reader: commentaryReaderPlace) == true
+    }
+
+    /// What the away bar says, while away: "Malachi 4 · Back to Malachi 3".
+    private var commentaryAwayBarTitle: String? {
+        guard isCommentaryAway, let away = commentaryAway else { return nil }
+        return away.barTitle { canonicalBookName($0) ?? "Unknown" }
+    }
+
+    /// Where the away bar sits: under the panel's header bar, which the
+    /// content is laid out below, or beside the reader under the shared
+    /// header, which the panel runs on beneath to the window's top.
+    private var commentaryAwayBarTop: CGFloat {
+        hideHeader ? sharedHeaderHeight + windowSafeArea.top : 0
+    }
+
+    /// Takes in the pending landing and the reader's place: a landing taken
+    /// away opens the note's page; the reader moving, the series changing
+    /// or a newer landing here ends it. A landing taken away is given up at
+    /// once, the away holding it from there, so a panel made anew doesn't
+    /// take it again (found by Codex); an away ended gives its landing up,
+    /// so coming back soon after doesn't take it either.
+    private func settleCommentaryAway() {
+        let held = commentaryAway
+        let settled = CommentaryPanelAway.settled(
+            held, pending: commentaryLandings.pending,
+            series: selectedCommentarySeries, reader: commentaryReaderPlace, now: Date()
+        )
+        if settled != held { commentaryAway = settled }
+        for serial in CommentaryPanelAway.landingsGivenUp(held: held, settled: settled) {
+            commentaryLandings.done(serial)
+        }
+    }
+
+    /// The away bar tapped: the panel back on the reader's chapters, where
+    /// the list follows the reader again.
+    private func leaveCommentaryAway() {
+        if let away = commentaryAway { commentaryLandings.done(away.serial) }
+        commentaryAway = nil
     }
 
     /// The reader's book and chapters, which the panel follows.
@@ -2747,7 +2862,7 @@ struct ToolPanelView: View {
     /// The series, book and chapters the commentary panel is showing.
     private var commentaryRequest: CommentaryPanelRequest {
         CommentaryPanelRequest.shown(
-            series: selectedCommentarySeries, reader: commentaryReaderPlace, away: nil, fontSize: Double(toolFontSize)
+            series: selectedCommentarySeries, reader: commentaryReaderPlace, away: commentaryAway, fontSize: Double(toolFontSize)
         )
     }
 
@@ -2781,9 +2896,10 @@ struct ToolPanelView: View {
         return (true, rows)
     }
 
-    /// The series and book the panel's front-matter entry is for.
+    /// The series and book the panel's front-matter entry is for: the
+    /// book shown, which on a note's own page may not be the reader's.
     private var commentaryFrontMatterEntryRequest: CommentaryFrontMatterEntryRequest {
-        CommentaryFrontMatterEntryRequest(series: selectedCommentarySeries, book: book)
+        CommentaryFrontMatterEntryRequest(series: selectedCommentarySeries, book: commentaryRequest.book)
     }
 
     /// The entry read for what the panel shows now; nil while another
