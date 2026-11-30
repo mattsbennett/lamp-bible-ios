@@ -12036,6 +12036,9 @@ final class ChapterTextViewKeyTests: XCTestCase {
         let section = key([heading("Aleph", nil)])
         XCTAssertNotEqual(section, key([heading("Aleph", "acrostic")]), "a new kind redraws")
         XCTAssertNotEqual(section, key([heading("Alef", nil)]), "new words redraw")
+        var moved = heading("Aleph", nil)
+        moved.chapter = 120
+        XCTAssertNotEqual(section, key([moved]), "a heading moved to another chapter redraws")
         XCTAssertEqual(section, key([heading("Aleph", nil)]))
     }
 }
