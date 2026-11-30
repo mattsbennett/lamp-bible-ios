@@ -459,6 +459,10 @@ final class CommentaryPanelReadTests: XCTestCase {
                 sourceFilename: "\(id).json", destinationURL: compiled
             )
         }
+        // An import publishes to a synced library, which a fixture must not
+        // reach (found by Codex)
+        let syncing = await MainActor.run { ModuleSyncManager.shared.getStorage() != nil }
+        guard !syncing else { throw XCTSkip("Sync is on: an import would publish to the library") }
         installed.append(id)
         try await ModuleSyncManager.shared.importModuleFromFile(url: compiled, moduleType: .commentary)
         return seriesFull
@@ -799,6 +803,10 @@ final class CommentaryPanelTimingTests: XCTestCase {
         try Self.rename(sqlite, to: id)
         let compiled = folder.appendingPathComponent("\(id).lamp")
         try LampZlib.compress(fileAt: sqlite, to: compiled)
+        // An import publishes to a synced library, which a fixture must not
+        // reach (found by Codex)
+        let syncing = await MainActor.run { ModuleSyncManager.shared.getStorage() != nil }
+        guard !syncing else { throw XCTSkip("Sync is on: an import would publish to the library") }
         installed = id
         try await ModuleSyncManager.shared.importModuleFromFile(url: compiled, moduleType: .commentary)
     }
