@@ -83,6 +83,26 @@ final class ReaderVerseBodyTests: XCTestCase {
 
 /// Which markers are drawn, where and as what.
 final class ReaderMarkerLayoutTests: XCTestCase {
+    /// Markers at one place are drawn apart by a kern after each whole
+    /// label, so footnote 10 reads as one label and stays clear of 11; the
+    /// kern never falls between a label's own digits.
+    func testAKernFollowsAWholeLabelNeverSplitsIt() {
+        let result = NSMutableAttributedString(string: "In the beginning")
+        let drawn = [
+            ReaderMarkerLayout.Drawn(kind: .footnote, index: 9, utf16Offset: 2, label: "10"),
+            ReaderMarkerLayout.Drawn(kind: .footnote, index: 10, utf16Offset: 2, label: "11"),
+        ]
+        ReaderMarkerLayout.insert(drawn, into: result, verseStart: 0, ref: 1_001_001, fallbackStyle: NSParagraphStyle()) { _ in
+            [.font: UIFont.systemFont(ofSize: 10)]
+        }
+        XCTAssertEqual(result.string, "In1011 the beginning")
+        func kern(at index: Int) -> CGFloat? { result.attribute(.kern, at: index, effectiveRange: nil) as? CGFloat }
+        XCTAssertNil(kern(at: 2), "between 1 and 0 of the label 10")
+        XCTAssertNotNil(kern(at: 3), "after the label 10, before 11")
+        XCTAssertNil(kern(at: 4))
+        XCTAssertNil(kern(at: 5), "11 is followed by a space, not a marker")
+    }
+
     func testTheShowFlagHidesCrossReferencesOnly() {
         let markers = [
             ReaderMarker(kind: .crossReference, index: 0, utf16Offset: 5, label: "a"),

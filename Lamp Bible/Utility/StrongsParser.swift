@@ -134,8 +134,16 @@ extension LampVerseOffsets {
     }
 
     /// The text of a range of code points.
+    ///
+    /// By its UTF-16 places, which the table gives at once: core's
+    /// `substring(fromScalar:to:)` walks from the verse's start, and a run
+    /// for each of a dense verse's tags made that quadratic (LXX 1 Kgs 12:24,
+    /// 985 tags: 311 ms).
     func string(_ scalars: Range<Int>) -> String {
-        substring(fromScalar: scalars.lowerBound, to: scalars.upperBound) ?? ""
+        guard let lower = utf16Offset(ofScalar: scalars.lowerBound),
+              let upper = utf16Offset(ofScalar: scalars.upperBound), lower <= upper
+        else { return "" }
+        return (text as NSString).substring(with: NSRange(location: lower, length: upper - lower))
     }
 
     /// A stored offset held to the text, as the reader always has: one past
@@ -271,10 +279,10 @@ enum TranslationVerseText {
         }
         let texted = annotations.filter { !($0.text ?? "").isEmpty }
         guard !texted.isEmpty,
-              !texted.allSatisfy({ offsets.substring(fromScalar: $0.start, to: $0.end) == $0.text }),
+              !texted.allSatisfy({ offsets.string(offsets.clamped($0.start)..<max(offsets.clamped($0.start), offsets.clamped($0.end))) == $0.text }),
               texted.allSatisfy({ annotation in
                   guard let start = byCharacters(annotation.start), let end = byCharacters(annotation.end) else { return false }
-                  return offsets.substring(fromScalar: start, to: end) == annotation.text
+                  return start <= end && offsets.string(start..<end) == annotation.text
               })
         else { return annotations }
         func inScalars(_ offset: Int) -> Int {

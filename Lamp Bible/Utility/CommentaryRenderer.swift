@@ -394,9 +394,10 @@ struct CommentaryRenderer {
         // Insert Footnotes (Order matters: Reverse to keep indices valid)
         if let footnoteRefs = annotatedText.footnoteRefs {
             let sortedRefs = footnoteRefs.sorted { $0.offset > $1.offset }
+            let markerOffsets = LampVerseOffsets(text)
             for ref in sortedRefs {
                 // After the whole letter where it falls inside one
-                guard let at = LampVerseOffsets(text).utf16InsertionPoint(atScalar: ref.offset) else { continue }
+                guard let at = markerOffsets.utf16InsertionPoint(atScalar: ref.offset) else { continue }
                 let nsRange = NSRange(location: at, length: 0)
 
                 // Create Marker
@@ -624,9 +625,10 @@ struct CommentaryRenderer {
         // Note: Footnote refs are tracked separately from inline footnote annotations
         if let footnoteRefs = annotatedText.footnoteRefs {
             let sortedRefs = footnoteRefs.sorted { $0.offset > $1.offset }
+            let markerOffsets = LampVerseOffsets(text)
             for ref in sortedRefs {
                 // After the whole letter where it falls inside one
-                guard let at = LampVerseOffsets(text).utf16InsertionPoint(atScalar: ref.offset) else { continue }
+                guard let at = markerOffsets.utf16InsertionPoint(atScalar: ref.offset) else { continue }
                 let nsRange = NSRange(location: at, length: 0)
 
                 // Create Marker
