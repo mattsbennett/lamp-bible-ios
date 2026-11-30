@@ -12012,15 +12012,6 @@ final class TappedCharacterTests: XCTestCase {
 }
 
 
-/// The chapter view redraws when what it draws changes: its key takes in
-/// every heading's place, words and kind, not only the verses.
-@MainActor
-final class ChapterTextViewKeyTests: XCTestCase {
-    private func key(_ headings: [TranslationHeading]) -> String {
-        let reader = ChapterTextView(
-            verses: [TranslationVerse(translationId: "test", ref: 19_119_001, book: 19, chapter: 119, verse: 1, text: "Blessed")],
-            headings: headings, fontSize: 17, bookName: "Psalms", chapter: 119,
-            showBookTitle: false, showStrongsHints: false, highlightsByVerse: [:],
 // MARK: - Offsets into a translation verse
 
 /// A translation verse's tags count code points, as core's collector, its
@@ -12263,22 +12254,6 @@ final class ReaderTaggedWordTests: XCTestCase {
             scrollToVerseId: .constant(nil), positionTracker: VersePositionTracker(),
             onScrollToPosition: nil, onPositionsCalculated: nil, isUserScrolling: false
         )
-        return reader.makeCoordinator().buildKey()
-    }
-
-    func testAHeadingsKindOrWordsChangeTheKey() {
-        func heading(_ text: String, _ kind: String?) -> TranslationHeading {
-            var heading = TranslationHeading(translationId: "test", book: 19, chapter: 119, beforeVerse: 1, text: text)
-            heading.rawKind = kind
-            return heading
-        }
-        let section = key([heading("Aleph", nil)])
-        XCTAssertNotEqual(section, key([heading("Aleph", "acrostic")]), "a new kind redraws")
-        XCTAssertNotEqual(section, key([heading("Alef", nil)]), "new words redraw")
-        var moved = heading("Aleph", nil)
-        moved.chapter = 120
-        XCTAssertNotEqual(section, key([moved]), "a heading moved to another chapter redraws")
-        XCTAssertEqual(section, key([heading("Aleph", nil)]))
         let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
         let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: UIScreen.main.bounds)
         window.frame = CGRect(x: 0, y: 0, width: 390, height: height)
@@ -12672,5 +12647,37 @@ final class CommentaryTextOffsetTests: XCTestCase {
         // On a boundary both agree
         let boundary = text.index(text.startIndex, offsetByUnicodeScalars: 2, roundingUp: true)
         XCTAssertEqual(text.characters.distance(from: text.startIndex, to: boundary), 1)
+    }
+}
+
+/// The chapter view redraws when what it draws changes: its key takes in
+/// every heading's place, words and kind, not only the verses.
+@MainActor
+final class ChapterTextViewKeyTests: XCTestCase {
+    private func key(_ headings: [TranslationHeading]) -> String {
+        let reader = ChapterTextView(
+            verses: [TranslationVerse(translationId: "test", ref: 19_119_001, book: 19, chapter: 119, verse: 1, text: "Blessed")],
+            headings: headings, fontSize: 17, bookName: "Psalms", chapter: 119,
+            showBookTitle: false, showStrongsHints: false, highlightsByVerse: [:],
+            onAddNote: { _ in }, onShowStrongs: { _ in },
+            scrollToVerseId: .constant(nil), positionTracker: VersePositionTracker(),
+            onScrollToPosition: nil, onPositionsCalculated: nil, isUserScrolling: false
+        )
+        return reader.makeCoordinator().buildKey()
+    }
+
+    func testAHeadingsKindOrWordsChangeTheKey() {
+        func heading(_ text: String, _ kind: String?) -> TranslationHeading {
+            var heading = TranslationHeading(translationId: "test", book: 19, chapter: 119, beforeVerse: 1, text: text)
+            heading.rawKind = kind
+            return heading
+        }
+        let section = key([heading("Aleph", nil)])
+        XCTAssertNotEqual(section, key([heading("Aleph", "acrostic")]), "a new kind redraws")
+        XCTAssertNotEqual(section, key([heading("Alef", nil)]), "new words redraw")
+        var moved = heading("Aleph", nil)
+        moved.chapter = 120
+        XCTAssertNotEqual(section, key([moved]), "a heading moved to another chapter redraws")
+        XCTAssertEqual(section, key([heading("Aleph", nil)]))
     }
 }
