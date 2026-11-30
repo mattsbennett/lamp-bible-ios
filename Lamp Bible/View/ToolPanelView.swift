@@ -2638,9 +2638,7 @@ struct ToolPanelView: View {
         if Task.isCancelled { return nil }
         guard let content else { return (false, []) }
         // Throws only when cancelled.
-        guard let rows = try? CommentaryPanelPages.rows(
-            pages: content.pages, abbreviations: content.book.abbreviations, fontSize: request.fontSize
-        ) else {
+        guard let rows = try? CommentaryPanelPages.rows(content, fontSize: request.fontSize) else {
             return nil
         }
         return (true, rows)

@@ -207,3 +207,35 @@ and changes no shape.
   server yet: the picture isn't kept, the rest arrive and the install
   stands. The pass's own `mediaPlaceIsAFolder` stays: it guards the pass's
   copy of a download, which core's fetch by name doesn't make.
+
+## Drawing them (6.2 on the phone)
+
+The panel's units, the front-matter pages and their figures draw a
+commentary's pictures from `CommentaryMediaCache/<module>/`, never from
+`ModuleMediaCache/<module>`.
+
+- **Read with the page.** `CommentaryMedia.read(in:module:bookNumber:)`
+  runs inside the read that makes the rows or the page: core's
+  `LampCommentaryReader.media(in:module:bookNumber:)` once a chapter range
+  (`CommentaryPanelPages.load`) and once a front-matter page, then, only
+  where the list names any, the commentary ids the folder is told apart
+  from (`SELECT id FROM modules WHERE type = 'commentary'`, the install-time
+  fetch's statement). Core's entries become `MediaReference`s there, off
+  main; one of a kind the views don't draw is left out, as a book's would
+  fail to decode. `BookContentBlockView.==` ignores `mediaByID`, so this
+  must arrive with the document.
+- **Found by kind.** `ModuleMediaView` resolves through the
+  `moduleMediaLookup` environment value: `.book` (the default, unchanged)
+  or `.commentary(folders)`, which the unit cell and the front-matter page
+  set from what they were read with. The lookup now runs off main for both
+  kinds (a commentary's checks its folder's spelling on disk).
+- **Not here yet** draws as the book reader draws a picture its book names
+  but doesn't hold: `ModuleMediaView`'s "Failed to load image". Nothing is
+  fetched; sync does that. A picture id no entry names stays "Image
+  unavailable".
+- Rows the panel built before a picture arrived show it on the next read
+  (a new chapter or size), as for a book.
+- Not done: the note sheet's unit (`CommentaryLinkRead`) still draws with
+  no pictures; it is one call (`CommentaryDrawnUnit(_:fontSize:media:)`
+  with `CommentaryMedia.read` in the same read), left to the note sheet's
+  work, which owns that file. The search sheet's units have no blocks.

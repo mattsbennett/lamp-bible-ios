@@ -6,14 +6,51 @@
 //
 
 import SwiftUI
+import LampModuleKit
 
-/// Displays a book's media (image or audio), found by core's rules for a
-/// book's pictures (`ModuleMediaStorage.bookMediaURL`)
+/// Where `ModuleMediaView` finds a picture or recording.
+enum ModuleMediaLookup: Sendable {
+    /// A book's: by its module's id, in the module cache or on the web
+    /// (`ModuleMediaStorage.bookMediaURL`).
+    case book
+    /// A commentary's: in the folders read with its page
+    /// (`CommentaryMedia`), never the module cache; nil where none were
+    /// read, so nothing is found.
+    case commentary(LampBookMediaFiles.Folders?)
+
+    /// Where `mediaRef` is, or nil where it isn't here yet.
+    func url(for mediaRef: MediaReference, moduleId: String) -> URL? {
+        switch self {
+        case .book:
+            ModuleMediaStorage.shared.bookMediaURL(for: mediaRef, moduleId: moduleId)
+        case .commentary(let folders):
+            folders.flatMap { LampBookMediaFiles.url(for: mediaRef.filename, in: $0) }
+        }
+    }
+}
+
+private struct ModuleMediaLookupKey: EnvironmentKey {
+    static let defaultValue = ModuleMediaLookup.book
+}
+
+extension EnvironmentValues {
+    /// How the media views below find their files: a book's by default; a
+    /// commentary's pages set their own.
+    var moduleMediaLookup: ModuleMediaLookup {
+        get { self[ModuleMediaLookupKey.self] }
+        set { self[ModuleMediaLookupKey.self] = newValue }
+    }
+}
+
+/// Displays a module's media (image or audio), found as `moduleMediaLookup`
+/// says: by core's rules for a book's pictures, or in a commentary's folder.
 struct ModuleMediaView: View {
     let mediaRef: MediaReference
     let moduleId: String
     let caption: String?
     let alignment: MediaAlignment
+
+    @Environment(\.moduleMediaLookup) private var lookup
 
     @State private var loadedImage: UIImage?
     @State private var isLoading = true
@@ -164,9 +201,13 @@ struct ModuleMediaView: View {
             return
         }
 
-        // Found by core's rules for a book's pictures: here, or on the web.
-        let url = ModuleMediaStorage.shared.bookMediaURL(for: mediaRef, moduleId: moduleId)
+        // Found by core's rules for the module's kind, off the main thread:
+        // a commentary's folder is checked against its spelling on disk.
+        let lookup = lookup, mediaRef = mediaRef, moduleId = moduleId
         Task {
+            let url = await Task.detached(priority: .userInitiated) {
+                lookup.url(for: mediaRef, moduleId: moduleId)
+            }.value
             var image: UIImage?
             if let url { image = await ModuleMediaStorage.bookImage(at: url) }
             loadedImage = image
@@ -183,11 +224,12 @@ struct ModuleAudioPlayerView: View {
     let caption: String?
 
     @StateObject private var player = AudioPlayer()
+    @Environment(\.moduleMediaLookup) private var lookup
 
-    /// The recording, where a book's pictures are found; one only on the web
-    /// can't be played, as the player reads files.
+    /// The recording, where the module's pictures are found; one only on
+    /// the web can't be played, as the player reads files.
     private var playableURL: URL? {
-        ModuleMediaStorage.shared.bookMediaURL(for: mediaRef, moduleId: moduleId).flatMap { $0.isFileURL ? $0 : nil }
+        lookup.url(for: mediaRef, moduleId: moduleId).flatMap { $0.isFileURL ? $0 : nil }
     }
 
     var body: some View {

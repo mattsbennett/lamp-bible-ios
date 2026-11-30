@@ -1,4 +1,5 @@
 import XCTest
+import SwiftUI
 import GRDB
 import LampCore
 import LampModuleKit
@@ -18,6 +19,7 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
             try? database.write { db in
                 try db.execute(sql: "DELETE FROM commentary_series WHERE id = ?", arguments: [id])
             }
+            CommentaryPictureFixture.remove(for: id)
         }
         installed = []
         super.tearDown()
@@ -42,8 +44,10 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
     /// A 2.3 volume of John whose front matter is `intro` (a lead
     /// paragraph) holding `author` and `themes`; `themes` (a paragraph,
     /// then a figure `chart`) holding `signs`; then, unless `oneRoot`,
-    /// `outline` at the top. Its words name `words`.
-    private static func volume(id: String, seriesFull: String, words: String, oneRoot: Bool) -> String {
+    /// `outline` at the top. Its words name `words`. With `pictures`, the
+    /// volume lists the fixture's media and `themes` goes on to its figure
+    /// and the picture never kept.
+    private static func volume(id: String, seriesFull: String, words: String, oneRoot: Bool, pictures: Bool = false) -> String {
         let intro = paragraph("An opening word from \(words).")
         let author = paragraph("Written by the disciple, says \(words).", link: ("the disciple", 43_021_024))
         let themes = paragraph(
@@ -53,13 +57,15 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
         let chart = #"{"type":"figure","id":"chart","title":{"text":"The signs"},"children":[\#(paragraph("Water into wine, 2:1.", passages: [("2:1", 43_002_001)]))]}"#
         let signs = paragraph("Seven signs, in \(words).")
         let outline = #",{"id":"outline","title":"Outline","blocks":[\#(paragraph("An outline from \(words)."))]}"#
+        let pictured = pictures ? ",\(CommentaryPictureFixture.figure("plate-figure")),\(CommentaryPictureFixture.absentImage)" : ""
+        let media = pictures ? #""media":\#(CommentaryPictureFixture.mediaJSON),"# : ""
         return #"""
         {"meta":{"schemaVersion":"2.3","id":"\#(id)","type":"commentary","seriesAbbrev":"FMN","seriesFull":"\#(seriesFull)","title":"John"},
-         "book":"John","bookNumber":43,
+         "book":"John","bookNumber":43,\#(media)
          "frontMatter":{"sections":[
            {"id":"intro","title":"Introduction to John","blocks":[\#(intro)],"sections":[
              {"id":"author","title":"Author","blocks":[\#(author)]},
-             {"id":"themes","title":"Themes","blocks":[\#(themes),\#(chart)],"sections":[
+             {"id":"themes","title":"Themes","blocks":[\#(themes),\#(chart)\#(pictured)],"sections":[
                {"id":"signs","title":"Signs","blocks":[\#(signs)]}]}]}\#(oneRoot ? "" : outline)]},
          "chapters":[{"chapter":1,"verses":[{"sv":43001001,"commentary":{"text":"In the beginning."}}]}]}
         """#
@@ -68,7 +74,7 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
     /// Installs the volume as itself, or in a series file, whose rows the
     /// phone names for the module; gives the series name it's read by.
     @discardableResult
-    private func install(id: String, series: Bool, oneRoot: Bool = false) async throws -> String {
+    private func install(id: String, series: Bool, oneRoot: Bool = false, pictures: Bool = false) async throws -> String {
         try await Self.skipIfSyncing()
         let seriesFull = "Front Matter Notes \(id)"
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -82,14 +88,14 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
                  "volumes": [{"id": "\#(id)_John", "book": "John", "bookNumber": 43, "title": "John"}]}
                 """#
             try Data(manifest.utf8).write(to: folder.appendingPathComponent("series.json"))
-            try Data(Self.volume(id: "\(id)_John", seriesFull: seriesFull, words: id, oneRoot: oneRoot).utf8)
+            try Data(Self.volume(id: "\(id)_John", seriesFull: seriesFull, words: id, oneRoot: oneRoot, pictures: pictures).utf8)
                 .write(to: volumes.appendingPathComponent("\(id)_John.json"))
             _ = try LampModuleCompiler().compileSeries(
                 seriesURL: folder.appendingPathComponent("series.json"), volumesDirectory: volumes, destinationURL: compiled
             )
         } else {
             _ = try LampModuleCompiler().compile(
-                data: Data(Self.volume(id: id, seriesFull: seriesFull, words: id, oneRoot: oneRoot).utf8),
+                data: Data(Self.volume(id: id, seriesFull: seriesFull, words: id, oneRoot: oneRoot, pictures: pictures).utf8),
                 sourceFilename: "\(id).json", destinationURL: compiled
             )
         }
@@ -278,11 +284,12 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
     }
 
     /// A page's read makes the volume's lookup and core's statements, no
-    /// others, as a volume and in a series file.
+    /// others, as a volume and in a series file: its book's pictures once,
+    /// core's media list, then the commentaries they are told apart from.
     func testAPagesReadMakesCoresStatementsAndNoOthers() async throws {
         let suffix = UUID().uuidString.prefix(6).uppercased()
         for (id, series) in [("FMQ\(suffix)", false), ("FMR\(suffix)", true)] {
-            try await install(id: id, series: series)
+            try await install(id: id, series: series, pictures: true)
             try ModuleDatabase.shared.read { db in
                 func lookup() throws -> CommentaryBook {
                     try XCTUnwrap(try ModuleDatabase.commentaryBook(moduleID: id, bookNumber: 43, in: db), id)
@@ -292,6 +299,8 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
                     let module = LampCommentaryReader.Module(id: id, name: book.seriesFull ?? id, abbreviation: book.seriesAbbrev)
                     _ = try LampCommentaryReader.frontMatterSections(in: db, module: module, bookNumber: 43)
                     _ = try LampCommentaryReader.frontMatterSection(in: db, module: module, bookNumber: 43, sectionID: "themes")
+                    _ = try LampCommentaryReader.media(in: db, module: module, bookNumber: 43)
+                    _ = try String.fetchAll(db, sql: "SELECT id FROM modules WHERE type = ?", arguments: ["commentary"])
                 }
                 // Once untraced, so neither traced read pays for a cache
                 // the other filled.
@@ -305,6 +314,44 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
                 XCTAssertTrue(phone.first?.contains("COLLATE BINARY") == true, "\(id): \(phone.first ?? "")")
             }
         }
+    }
+
+    // MARK: 4b. Pictures
+
+    /// A page's `mediaByID` names its book's pictures, read with it, each
+    /// found in the commentary's own folder and never where a book of the
+    /// same id keeps its pictures; one not in that folder is named and found
+    /// nowhere, drawn as the book reader draws a picture not here. As a
+    /// volume and in a series file.
+    func testAPagesPicturesAreFoundInTheCommentarysOwnFolder() async throws {
+        let suffix = UUID().uuidString.prefix(6).uppercased()
+        for (id, series) in [("FMP\(suffix)", false), ("FMU\(suffix)", true)] {
+            try await install(id: id, series: series, pictures: true)
+            let plate = try CommentaryPictureFixture.keep(for: id)
+            let page = try Self.page(try ModuleDatabase.shared.commentaryFrontMatter(Self.place(id, "themes"), fontSize: 17))
+            XCTAssertEqual(Set(page.mediaByID.keys), ["plate", "absent"], id)
+            let found = try XCTUnwrap(page.media.lookup.url(for: try XCTUnwrap(page.mediaByID["plate"]), moduleId: id), id)
+            XCTAssertEqual(found.standardizedFileURL.path, plate.standardizedFileURL.path, id)
+            XCTAssertTrue(found.path.hasSuffix("/CommentaryMediaCache/\(id)/plate.png"), found.path)
+            let absent = try XCTUnwrap(page.mediaByID["absent"], id)
+            XCTAssertNotNil(ModuleMediaLookup.book.url(for: absent, moduleId: id), "the decoy is there for a book")
+            XCTAssertNil(page.media.lookup.url(for: absent, moduleId: id), id)
+        }
+    }
+
+    /// The page draws its picture from the commentary's own folder, and not
+    /// the book cache's picture of the same name.
+    @MainActor
+    func testThePageDrawsItsPictureFromTheCommentarysFolder() async throws {
+        let id = "FMW\(UUID().uuidString.prefix(6).uppercased())"
+        try await install(id: id, series: false, pictures: true)
+        try CommentaryPictureFixture.keep(for: id)
+        let page = try Self.page(try ModuleDatabase.shared.commentaryFrontMatter(Self.place(id, "themes"), fontSize: 17))
+        let drawn = await CommentaryPictureFixture.colours(
+            CommentaryFrontMatterPageBody(page: page, text: .current, onOpen: { _ in }, onStep: { _ in }, isLazy: false)
+        )
+        XCTAssertTrue(drawn.plate, "the commentary's picture is drawn")
+        XCTAssertFalse(drawn.decoy, "no book's picture is drawn")
     }
 
     // MARK: 5. Absent, nowhere, top, cancelled
