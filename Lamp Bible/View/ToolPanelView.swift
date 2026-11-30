@@ -692,6 +692,10 @@ struct UIKitVerseList<ItemData, CellContent: View>: UIViewControllerRepresentabl
     /// Whether the list follows the reader's verse and the reader follows
     /// its (`UIKitVerseListController.syncsWithReader`).
     var syncsWithReader: Bool = true
+    /// How the rows' verses and the reader's cross, where they are numbered
+    /// differently (`UIKitVerseListController.verseMapping`); nil for the
+    /// same numbering.
+    var verseMapping: ReaderVerseMapping? = nil
 
     class Coordinator {
         var lastListId: String?
@@ -716,6 +720,7 @@ struct UIKitVerseList<ItemData, CellContent: View>: UIViewControllerRepresentabl
         uiViewController.syncToolbarCollapsed(toolbarsCollapsed)
         // Before the list-change scroll below, which it may make nothing of.
         uiViewController.syncsWithReader = syncsWithReader
+        uiViewController.verseMapping = verseMapping
 
         // Ensure this controller is registered for scroll sync (re-register on every update
         // in case SwiftUI recreated the view or another panel was active)
@@ -810,6 +815,15 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
     /// reader's verse moves nothing, and the list reports no verse and
     /// claims no scroll of the coordinator's.
     var syncsWithReader = true
+
+    /// How the rows' verses and the reader's cross, where the rows are
+    /// numbered otherwise: the commentary panel's are English, and an LXX
+    /// reader's Psalm 50:3 is the English 51:1 (core-97). The reader's verse
+    /// finds the rows at any of its English counterparts; a row's verse
+    /// moves the reader where it opens that verse (`ReaderVerseMapping`).
+    /// Nil where both are numbered alike: verse ids are compared as they
+    /// are.
+    var verseMapping: ReaderVerseMapping?
 
     /// A drag in either pane is the reader's own move: a landing's hold,
     /// which keeps the reader's jump from undoing it, ends there, so the
@@ -919,15 +933,19 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
 
     func scrollToVerse(_ verse: Int, animated: Bool = false) {
         guard syncsWithReader else { return }
+        // The reader's verse in the rows' numbering: all its counterparts,
+        // or none, where it has none there.
+        let wanted = verseMapping?.rowVerses(forReader: verse) ?? [verse]
+        guard let first = wanted.min() else { return }
         // The row being read already starts at the verse: nothing to do. So
         // the reader settling on a verse leaves a row landed on there, the
         // second of two at the verse, rather than pull back to the first.
-        if let reading = indexAtReadingLine(), items[reading].verse == verse { return }
+        if let reading = indexAtReadingLine(), wanted.contains(items[reading].verse) { return }
         // Just landed: the row asked for stands through the reader's jump.
         if CACurrentMediaTime() < holdsLandingUntil { return }
-        guard let index = items.firstIndex(where: { $0.verse == verse }) else {
+        guard let index = items.firstIndex(where: { wanted.contains($0.verse) }) else {
             // Try to find closest preceding verse
-            if let index = items.lastIndex(where: { $0.verse < verse }) {
+            if let index = items.lastIndex(where: { $0.verse < first }) {
                 scrollToIndex(index, animated: animated)
             }
             return
@@ -990,8 +1008,13 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
             let verse = items[index].verse
             if verse != lastReportedVerse && verse > 0 {
                 lastReportedVerse = verse
-                // Direct coordinator call - no SwiftUI state involved
-                scrollCoordinator.toolPanelDidScrollToVerse(verse)
+                // In the reader's numbering, where it opens the row's verse;
+                // a verse it has nowhere to open moves it nowhere.
+                let readerVerse = verseMapping == nil ? verse : verseMapping?.readerVerse(forRow: verse)
+                if let readerVerse {
+                    // Direct coordinator call - no SwiftUI state involved
+                    scrollCoordinator.toolPanelDidScrollToVerse(readerVerse)
+                }
             }
         }
     }
@@ -1022,30 +1045,38 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
 /// still the ones asked for.
 struct CommentaryPanelRequest: Equatable {
     let series: String
+    /// The book asked for: the reader's, the away page's, or the first
+    /// covered English chapter's (the front matter and "does not include"
+    /// name it).
     let book: Int
-    /// The reader's chapters, or the page of a note the arrow landed on
-    /// away from them (`CommentaryPanelAway`).
+    /// The reader's chapters, the English chapters they cover, or the page
+    /// of a note the arrow landed on away from them (`CommentaryPanelAway`).
     let chapters: CommentaryPanelChapters
     /// The panel's text size, which a unit's blocks are set at as they are
     /// read; its typeface and spacing are the view's, and change no read.
     let fontSize: Double
 
     /// What the panel shows of `series` beside a reader at `reader`: the
-    /// away page while `away` applies, else the reader's chapters.
+    /// away page while `away` applies, else the chapters shown beside the
+    /// reader (`CommentaryReaderPlace.panelChapters`): its own, or the
+    /// English chapters they cover.
     static func shown(
         series: String, reader: CommentaryReaderPlace, away: CommentaryPanelAway?, fontSize: Double
     ) -> CommentaryPanelRequest {
         if let away, away.applies(series: series, reader: reader) {
             return CommentaryPanelRequest(series: series, book: away.book, chapters: away.chapters, fontSize: fontSize)
         }
-        return CommentaryPanelRequest(series: series, book: reader.book, chapters: .numbered(reader.chapters), fontSize: fontSize)
+        let shown = reader.panelChapters
+        return CommentaryPanelRequest(series: series, book: shown.book, chapters: shown.chapters, fontSize: fontSize)
     }
 
-    /// The page in an id: "43_1_3", or "43_unfiled".
+    /// The page in an id: "43_1_3", "43_unfiled", or "16_c16.3_16.4" for
+    /// covered chapters.
     var pageKey: String {
         switch chapters {
         case .numbered(let range): return "\(book)_\(range.lowerBound)_\(range.upperBound)"
         case .unfiled: return "\(book)_unfiled"
+        case .covering(let covered): return "\(book)_c" + covered.map { "\($0.book).\($0.chapter)" }.joined(separator: "_")
         }
     }
 }
@@ -1056,6 +1087,9 @@ private struct CommentaryAwayInputs: Equatable {
     let pending: Int?
     let series: String
     let reader: CommentaryReaderPlace
+    /// Whether the reader's numbering is read, without which the chapters
+    /// shown beside it aren't known.
+    let numbered: Bool
 }
 
 /// The line over the commentary panel while it shows a note's own page
@@ -1760,6 +1794,10 @@ struct ToolPanelView: View {
     /// The note's own page the arrow opened, away from the reader's
     /// chapters, until the reader moves or the way back is taken.
     @State private var commentaryAway: CommentaryPanelAway?
+    /// How the reader's translation numbers its verses, read off main; the
+    /// panel shows the English chapters the reader's cover, and syncs
+    /// verses across, by it (core-97).
+    @State private var commentaryNumbering: CommentaryReaderNumbering?
     @State private var commentarySeriesHasCoverage: Bool = false
     @State private var isCommentaryLoading: Bool = false
     @State private var allCommentaryItems: [PreviewItem] = []  // All tappable items for prev/next navigation
@@ -2188,10 +2226,12 @@ struct ToolPanelView: View {
         // so a clear and a take can't race.
         .onChange(
             of: CommentaryAwayInputs(
-                pending: commentaryLandings.pending?.serial, series: selectedCommentarySeries, reader: commentaryReaderPlace
+                pending: commentaryLandings.pending?.serial, series: selectedCommentarySeries, reader: commentaryReaderPlace,
+                numbered: currentCommentaryNumbering != nil
             ),
             initial: true
         ) { settleCommentaryAway() }
+        .task(id: commentaryReaderTranslationID) { await loadCommentaryNumbering(commentaryReaderTranslationID) }
         .sheet(isPresented: $isMaximized) {
             maximizedNotesSheet
         }
@@ -2690,7 +2730,11 @@ struct ToolPanelView: View {
             }
         }
         .id("commentary_\(book)_\(startChapter ?? chapter)_\(endChapter ?? chapter)_\(selectedCommentarySeries)")
-        .task(id: commentaryRequest) { await loadCommentaryContent(commentaryRequest) }
+        // Once the reader's numbering is read: before, the chapters shown
+        // beside it aren't known, and its own numbers would be read.
+        .task(id: currentCommentaryNumbering == nil ? nil : commentaryRequest) {
+            await loadCommentaryContent(currentCommentaryNumbering == nil ? nil : commentaryRequest)
+        }
         .task(id: commentaryFrontMatterEntryRequest) { await loadCommentaryFrontMatterEntry(commentaryFrontMatterEntryRequest) }
         .sheet(item: Binding(
             get: { commentaryStrongsKey.map { CommentaryStrongsSheetItem(key: $0) } },
@@ -2789,7 +2833,10 @@ struct ToolPanelView: View {
             onLanded: { commentaryLandings.done($0) },
             // A note's own page is in its commentary's numbering, which the
             // reader's verse can't be compared with.
-            syncsWithReader: !isCommentaryAway
+            syncsWithReader: !isCommentaryAway,
+            // Beside the reader, its verses cross into the rows' English
+            // numbering.
+            verseMapping: commentaryVerseMapping
         )
         // Under the panel's header bar, which its automatic inset then clears.
         .ignoresSafeArea(.container, edges: hideHeader ? [] : .top)
@@ -2835,6 +2882,9 @@ struct ToolPanelView: View {
     /// take it again (found by Codex); an away ended gives its landing up,
     /// so coming back soon after doesn't take it either.
     private func settleCommentaryAway() {
+        // Until the reader's numbering is read, the chapters shown beside
+        // it aren't known: a landing on a covered chapter would go away.
+        guard currentCommentaryNumbering != nil else { return }
         let held = commentaryAway
         let settled = CommentaryPanelAway.settled(
             held, pending: commentaryLandings.pending,
@@ -2853,10 +2903,53 @@ struct ToolPanelView: View {
         commentaryAway = nil
     }
 
-    /// The reader's book and chapters, which the panel follows.
-    private var commentaryReaderPlace: CommentaryReaderPlace {
+    /// The reader's chapters, in its own numbering.
+    private var commentaryReaderChapters: ClosedRange<Int> {
         let first = startChapter ?? chapter
-        return CommentaryReaderPlace(book: book, chapters: first...max(first, endChapter ?? chapter))
+        return first...max(first, endChapter ?? chapter)
+    }
+
+    /// The reader's book and chapters, which the panel follows, with the
+    /// English chapters it shows beside them; its own numbers until its
+    /// numbering is read.
+    private var commentaryReaderPlace: CommentaryReaderPlace {
+        currentCommentaryNumbering?.place(book: book, chapters: commentaryReaderChapters)
+            ?? CommentaryReaderPlace(book: book, chapters: commentaryReaderChapters)
+    }
+
+    /// The translation the reader beside the panel shows.
+    private var commentaryReaderTranslationID: String {
+        readerTranslationId ?? userSettings.readerTranslation
+    }
+
+    /// The reader's numbering, once read for the translation it shows, by
+    /// this panel or an earlier one.
+    private var currentCommentaryNumbering: CommentaryReaderNumbering? {
+        commentaryNumbering.flatMap { $0.translationID == commentaryReaderTranslationID ? $0 : nil }
+            ?? CommentaryReaderNumbering.known(commentaryReaderTranslationID)
+    }
+
+    /// How the list's verse sync crosses into the reader's numbering; nil
+    /// where its chapters are numbered as English.
+    private var commentaryVerseMapping: ReaderVerseMapping? {
+        currentCommentaryNumbering?.verseMapping(book: book, chapters: commentaryReaderChapters)
+    }
+
+    /// Reads the reader translation's numbering off main, and keeps it if
+    /// the reader still shows that translation.
+    private func loadCommentaryNumbering(_ translationID: String) async {
+        guard commentaryNumbering?.translationID != translationID else { return }
+        if let known = CommentaryReaderNumbering.known(translationID) {
+            commentaryNumbering = known
+            return
+        }
+        let numbering = await Self.readCommentaryNumbering(translationID)
+        guard !Task.isCancelled, translationID == commentaryReaderTranslationID else { return }
+        commentaryNumbering = numbering
+    }
+
+    @concurrent nonisolated private static func readCommentaryNumbering(_ translationID: String) async -> CommentaryReaderNumbering {
+        CommentaryReaderNumbering.read(translationID: translationID)
     }
 
     /// The series, book and chapters the commentary panel is showing.
@@ -2880,20 +2973,7 @@ struct ToolPanelView: View {
         bundled: BundledModuleDatabase,
         user: ModuleDatabase
     ) async -> (Bool, [CommentaryPanelRow])? {
-        let fromBundle = try? bundled.commentaryPanelPages(
-            seriesFull: request.series, bookNumber: request.book, chapters: request.chapters
-        )
-        if Task.isCancelled { return nil }
-        let content = fromBundle ?? (try? user.commentaryPanelPages(
-            seriesFull: request.series, bookNumber: request.book, chapters: request.chapters
-        ))
-        if Task.isCancelled { return nil }
-        guard let content else { return (false, []) }
-        // Throws only when cancelled.
-        guard let rows = try? CommentaryPanelPages.rows(content, fontSize: request.fontSize) else {
-            return nil
-        }
-        return (true, rows)
+        CommentaryPanelPages.read(request, bundled: bundled, user: user)
     }
 
     /// The series and book the panel's front-matter entry is for: the
@@ -2948,7 +3028,13 @@ struct ToolPanelView: View {
         commentaryLinkPage = .frontMatter(place)
     }
 
-    private func loadCommentaryContent(_ request: CommentaryPanelRequest) async {
+    /// Reads and applies the rows of `request`; nil, while the reader's
+    /// numbering is read, waits.
+    private func loadCommentaryContent(_ request: CommentaryPanelRequest?) async {
+        guard let request else {
+            isCommentaryLoading = !selectedCommentarySeries.isEmpty
+            return
+        }
         guard !request.series.isEmpty else {
             isCommentaryLoading = false
             return

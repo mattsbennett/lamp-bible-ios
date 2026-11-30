@@ -994,3 +994,219 @@ enum CommentaryPictureFixture {
         return (plate > 500, decoy > 500)
     }
 }
+
+/// The panel beside a reader numbered otherwise than English reads the
+/// English chapters its chapter covers (core-97), from a series installed
+/// here and a translation written straight to the database.
+final class CommentaryPanelCoveringTests: XCTestCase {
+    private var installedSeries: [String] = []
+    private var installedTranslations: [String] = []
+
+    override func tearDown() {
+        let database = ModuleDatabase.shared
+        for id in installedSeries {
+            try? database.deleteAllEntriesForModule(moduleId: id)
+            try? database.deleteModule(id: id)
+            try? database.write { db in
+                try db.execute(sql: "DELETE FROM commentary_series WHERE id = ?", arguments: [id])
+            }
+        }
+        for id in installedTranslations {
+            try? database.write { db in
+                for table in ["translation_headings", "translation_verses", "translation_books"] {
+                    try db.execute(sql: "DELETE FROM \(table) WHERE translation_id = ?", arguments: [id])
+                }
+                try db.execute(sql: "DELETE FROM translations WHERE id = ?", arguments: [id])
+            }
+        }
+        installedSeries = []
+        installedTranslations = []
+        super.tearDown()
+    }
+
+    /// A translation numbered by `versification`, with one row; written
+    /// straight to the database, not imported, as `ReaderPlacesTests` does.
+    private func installTranslation(_ name: String, versification: String) throws -> String {
+        let id = "covering-\(name)-\(UUID().uuidString.prefix(8).lowercased())"
+        installedTranslations.append(id)
+        try ModuleDatabase.shared.write { db in
+            try db.execute(
+                sql: "INSERT INTO translations (id, name, abbreviation, language, versification) VALUES (?, ?, ?, 'en', ?)",
+                arguments: [id, name, name.prefix(4).uppercased(), versification]
+            )
+            try db.execute(
+                sql: "INSERT INTO translation_verses (translation_id, ref, book, chapter, verse, text) VALUES (?, 1001001, 1, 1, 1, 'In the beginning')",
+                arguments: [id]
+            )
+        }
+        return id
+    }
+
+    /// A note, `text`, on `sv` (through `ev`), filed under `sv`'s chapter.
+    private static func note(_ text: String, _ sv: Int, through ev: Int? = nil) -> String {
+        let end = ev.map { #","ev":\#($0)"# } ?? ""
+        return #"{"sv":\#(sv)\#(end),"commentary":{"text":"\#(text)"}}"#
+    }
+
+    /// The series' books: each with its chapters' notes.
+    private static let books: [(name: String, number: Int, chapters: [Int: [String]])] = [
+        ("Ezra", 15, [
+            3: [note("Ezra 3:1", 15_003_001)],
+            4: [note("Ezra 4:1", 15_004_001)],
+            10: [note("Ezra 10:1", 15_010_001)],
+        ]),
+        ("Nehemiah", 16, [
+            3: [note("Neh 3:1", 16_003_001)],
+            4: [note("Neh 4:1", 16_004_001)],
+        ]),
+        ("Psalms", 19, [
+            9: [note("Ps 9:1", 19_009_001), note("Ps 9:20-10:2", 19_009_020, through: 19_010_002)],
+            10: [note("Ps 10:5", 19_010_005)],
+            49: [note("Ps 49:20-50:1", 19_049_020, through: 19_050_001)],
+            50: [note("Ps 50:1", 19_050_001)],
+            51: [note("Ps 51:1", 19_051_001), note("Ps 51:6", 19_051_006)],
+        ]),
+        ("Malachi", 39, [
+            3: [note("Mal 3:1", 39_003_001)],
+            4: [note("Mal 4:1", 39_004_001)],
+        ]),
+        ("Romans", 45, [
+            14: [note("Rom 14:1", 45_014_001)],
+            15: [note("Rom 15:1", 45_015_001), note("Rom 15:30-16:2", 45_015_030, through: 45_016_002)],
+            16: [note("Rom 16:25", 45_016_025)],
+        ]),
+    ]
+
+    /// Installs the series, a volume per book; gives the name it is read by.
+    private func installSeries() async throws -> String {
+        let id = "COVER\(UUID().uuidString.prefix(6).uppercased())"
+        let seriesFull = "Covering Notes \(id)"
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let volumes = folder.appendingPathComponent("volumes", isDirectory: true)
+        try FileManager.default.createDirectory(at: volumes, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        var listed: [String] = []
+        for book in Self.books {
+            let volume = "\(id)_\(book.name)"
+            listed.append(#"{"id": "\#(volume)", "book": "\#(book.name)", "bookNumber": \#(book.number), "title": "\#(book.name)"}"#)
+            let chapters = book.chapters.keys.sorted().map { chapter in
+                #"{"chapter":\#(chapter),"verses":[\#(book.chapters[chapter]!.joined(separator: ","))]}"#
+            }
+            let json = #"""
+                {"meta":{"schemaVersion":"2.3","id":"\#(volume)","type":"commentary","seriesAbbrev":"COV","seriesFull":"\#(seriesFull)","title":"\#(book.name)"},
+                 "book":"\#(book.name)","bookNumber":\#(book.number),
+                 "chapters":[\#(chapters.joined(separator: ","))]}
+                """#
+            try Data(json.utf8).write(to: volumes.appendingPathComponent("\(volume).json"))
+        }
+        let manifest = #"""
+            {"meta": {"schemaVersion": "1.0", "id": "\#(id)", "type": "commentary-series", "name": "\#(seriesFull)", "abbreviation": "COV"},
+             "volumes": [\#(listed.joined(separator: ","))]}
+            """#
+        try Data(manifest.utf8).write(to: folder.appendingPathComponent("series.json"))
+        let compiled = folder.appendingPathComponent("\(id).lamp")
+        _ = try LampModuleCompiler().compileSeries(
+            seriesURL: folder.appendingPathComponent("series.json"), volumesDirectory: volumes, destinationURL: compiled
+        )
+        installedSeries.append(id)
+        try await ModuleSyncManager.shared.importModuleFromFile(url: compiled, moduleType: .commentary)
+        return seriesFull
+    }
+
+    /// What the panel asks for beside a reader of `translation` at
+    /// `chapters` of `book`, as the panel builds it.
+    private static func request(
+        series: String, translation: String, book: Int, chapters: ClosedRange<Int>
+    ) -> CommentaryPanelRequest {
+        let place = CommentaryReaderNumbering.read(translationID: translation).place(book: book, chapters: chapters)
+        return CommentaryPanelRequest.shown(series: series, reader: place, away: nil, fontSize: 17)
+    }
+
+    /// The notes the panel draws for `request`, in order.
+    private static func notes(_ request: CommentaryPanelRequest) throws -> [String] {
+        let read = try XCTUnwrap(CommentaryPanelPages.read(request, bundled: .shared, user: .shared))
+        XCTAssertTrue(read.coverage)
+        return read.rows.map { $0.unit.commentary ?? $0.unit.title ?? "" }
+    }
+
+    /// The Septuagint's Psalm 50 shows the English 51's notes; its Psalm 9,
+    /// the English 9 and 10, a note running from 9 into 10 drawn once; its
+    /// Psalm 151, which no English psalm holds, the empty page.
+    func testASeptuagintReaderSeesTheEnglishPsalmsItsPsalmCovers() async throws {
+        let series = try await installSeries()
+        let lxx = try installTranslation("lxx", versification: "lxx")
+
+        let psalm50 = Self.request(series: series, translation: lxx, book: 19, chapters: 50...50)
+        XCTAssertEqual(psalm50.chapters, .covering([CommentaryChapter(book: 19, chapter: 51)]))
+        XCTAssertEqual(try Self.notes(psalm50), ["Ps 51:1", "Ps 51:6"])
+
+        let psalm9 = Self.request(series: series, translation: lxx, book: 19, chapters: 9...9)
+        XCTAssertEqual(psalm9.chapters, .covering([CommentaryChapter(book: 19, chapter: 9), CommentaryChapter(book: 19, chapter: 10)]))
+        XCTAssertEqual(try Self.notes(psalm9), ["Ps 9:1", "Ps 9:20-10:2", "Ps 10:5"], "a unit read on both pages is drawn once")
+
+        let psalm151 = Self.request(series: series, translation: lxx, book: 19, chapters: 151...151)
+        XCTAssertEqual(psalm151.chapters, .covering([]))
+        let empty = try XCTUnwrap(CommentaryPanelPages.read(psalm151, bundled: .shared, user: .shared))
+        XCTAssertTrue(empty.coverage, "the empty page, not \"does not include\"")
+        XCTAssertTrue(empty.rows.isEmpty)
+    }
+
+    /// The original's Malachi 3 shows the English 3 and 4.
+    func testAHebrewReaderSeesBothEnglishChaptersOfMalachi3() async throws {
+        let series = try await installSeries()
+        let hebrew = try installTranslation("hebrew", versification: "org")
+        let malachi = Self.request(series: series, translation: hebrew, book: 39, chapters: 3...3)
+        XCTAssertEqual(try Self.notes(malachi), ["Mal 3:1", "Mal 4:1"])
+    }
+
+    /// The Septuagint's Ezra 13 is the English Nehemiah 3 and 4: both pages
+    /// are read from Nehemiah's volume, and the front matter and "does not
+    /// include" name Nehemiah. A reading of its Ezra 10–13 reads both
+    /// books' volumes, in order.
+    func testAChapterCoveringAnotherBookReadsThatBooksVolume() async throws {
+        let series = try await installSeries()
+        let lxx = try installTranslation("lxx", versification: "lxx")
+        let ezra13 = Self.request(series: series, translation: lxx, book: 15, chapters: 13...13)
+        XCTAssertEqual(ezra13.book, 16)
+        XCTAssertEqual(try Self.notes(ezra13), ["Neh 3:1", "Neh 4:1"])
+
+        let reading = Self.request(series: series, translation: lxx, book: 15, chapters: 10...13)
+        XCTAssertEqual(try Self.notes(reading), ["Ezra 10:1", "Neh 3:1", "Neh 4:1"])
+    }
+
+    /// Earlier passages are read on every covered chapter's page: Russian
+    /// Romans 14 covers the English 14 and 16, and a note filed under 15
+    /// that runs into 16 is on the page of 16; one of 15 alone is not.
+    func testANoteBetweenTwoCoveredChaptersIsShown() async throws {
+        let series = try await installSeries()
+        let russian = try installTranslation("russian", versification: "rso")
+        let romans = Self.request(series: series, translation: russian, book: 45, chapters: 14...14)
+        XCTAssertEqual(romans.chapters, .covering([CommentaryChapter(book: 45, chapter: 14), CommentaryChapter(book: 45, chapter: 16)]))
+        XCTAssertEqual(try Self.notes(romans), ["Rom 14:1", "Rom 15:30-16:2", "Rom 16:25"])
+    }
+
+    /// An English-numbered reader reads as the panel always did: its own
+    /// chapter, without the passages an earlier chapter starts, and verse
+    /// sync by the ids as they are. So does a reader numbered otherwise at
+    /// a chapter whose verses are all English ones.
+    func testAnEnglishReaderReadsAsBefore() async throws {
+        let series = try await installSeries()
+        let english = try installTranslation("english", versification: "standard")
+        let psalm50 = Self.request(series: series, translation: english, book: 19, chapters: 50...50)
+        XCTAssertEqual(psalm50, CommentaryPanelRequest(series: series, book: 19, chapters: .numbered(50...50), fontSize: 17))
+        XCTAssertEqual(try Self.notes(psalm50), ["Ps 50:1"])
+        let numbering = CommentaryReaderNumbering.read(translationID: english)
+        XCTAssertNil(numbering.verseMapping(book: 19, chapters: 50...50))
+        XCTAssertEqual(
+            Self.request(series: series, translation: english, book: 39, chapters: 3...4).chapters, .numbered(3...4)
+        )
+
+        let hebrew = CommentaryReaderNumbering.read(translationID: try installTranslation("hebrew", versification: "org"))
+        XCTAssertEqual(
+            CommentaryPanelRequest.shown(series: series, reader: hebrew.place(book: 1, chapters: 1...1), away: nil, fontSize: 17).chapters,
+            .numbered(1...1)
+        )
+        XCTAssertNil(hebrew.verseMapping(book: 1, chapters: 1...1))
+        XCTAssertNotNil(hebrew.verseMapping(book: 39, chapters: 3...3))
+    }
+}
