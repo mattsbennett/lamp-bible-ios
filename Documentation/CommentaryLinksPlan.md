@@ -39,12 +39,13 @@ X's own numbering and opens unmapped in X (core-56).
   lost the verse-0 rule with the copy). Search, cross-reference and lexicon
   previews are unchanged. A writing's link picker, which saves a passage
   naming no translation, offers the English scheme's chapters and verses.
-- Interim: a link from outside (`DeepLinkManager.handleURL`) naming no
-  translation and a verse 0 opens the reader at verse 1, the old rule kept
-  for that route alone (the reader never settles on a verse 0 it lacks),
-  until item 7 asks `ReaderPlaces` in the reader's translation. So from
-  outside, a psalm title's note lands on verse 1 even in a translation with
-  a title row.
+- Interim: a commentary link from outside (`DeepLinkManager.handleURL`) to
+  a verse 0 opens the reader at verse 1, the old rule kept for that route
+  alone (the reader never settles on a verse 0 it lacks), until item 7 asks
+  `ReaderPlaces` in the reader's translation. So from outside, a psalm
+  title's note lands on verse 1 even in a translation with a title row. A
+  verse link keeps its verse 0: a writing's preview arrow sends one it has
+  already resolved in the reader's translation.
 - Left: `StrongsAnalysisView`'s verse-0 copy stays until core's
   `readerOpens(_:through:from:in:holds:)` lands.
 
@@ -55,3 +56,11 @@ start the translation's rows lack still opening; the outside link to a
 psalm's title sent to verse 0; the book's and the writing's arrows mapped in
 the default translation rather than the window reader's; the writing link
 picker numbering by the default translation while saving English.
+
+A second round found two more P2s, both fixed: the outside-link fallback
+also moved a writing arrow's already-resolved verse 0 to verse 1 (now only
+commentary links fall back; a test bites), and the tests' translations went
+through the user-facing import, which publishes to a synced library if the
+test host has one (they are now written straight to the database). The
+older `CompiledModuleLandingTests` install the same way and still do; that
+is outside this item.
