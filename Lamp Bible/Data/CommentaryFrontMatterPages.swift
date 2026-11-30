@@ -166,6 +166,11 @@ enum CommentaryFrontMatterLoad: Sendable {
     /// No such section: the book's contents, or nil where the module is in
     /// neither database.
     case missing(CommentaryFrontMatterContents?)
+
+    var isMissing: Bool {
+        if case .missing = self { return true }
+        return false
+    }
 }
 
 /// A place read at a size: a page's text is set at its size in the read.
@@ -253,8 +258,8 @@ enum CommentaryFrontMatterPages {
         return .page(page)
     }
 
-    /// What `request` opens, bundled commentaries first; nil only when
-    /// cancelled, which is never taken for "not in the bundle". It reads
+    /// What `request` opens, bundled commentaries first (`preferring`); nil
+    /// only when cancelled, which is never taken for "not in the bundle". It reads
     /// off the main actor, as the panel's rows are read
     /// (`ToolPanelView.readCommentaryRows`); await it from the view's task,
     /// as a child, so cancelling that task cancels the read.
@@ -265,8 +270,19 @@ enum CommentaryFrontMatterPages {
     ) async -> CommentaryFrontMatterLoad? {
         let fromBundle = try? bundled.commentaryFrontMatter(request.place, fontSize: request.fontSize)
         if Task.isCancelled { return nil }
-        let load = fromBundle ?? (try? user.commentaryFrontMatter(request.place, fontSize: request.fontSize))
+        let load = preferring(fromBundle) { try? user.commentaryFrontMatter(request.place, fontSize: request.fontSize) }
         if Task.isCancelled { return nil }
         return load ?? .missing(nil)
+    }
+
+    /// The bundle's load where it opens something, else the user's: the
+    /// bundle holds no front matter, so a module installed under a bundled
+    /// module's id would otherwise open as missing (found by Codex). The
+    /// bundle's `.missing` stands where the user's database has no volume.
+    static func preferring(
+        _ bundled: CommentaryFrontMatterLoad?, else user: () -> CommentaryFrontMatterLoad?
+    ) -> CommentaryFrontMatterLoad? {
+        if let bundled, !bundled.isMissing { return bundled }
+        return user() ?? bundled
     }
 }

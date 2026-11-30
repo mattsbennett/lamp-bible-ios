@@ -113,6 +113,27 @@ Chronicles Key Themes (its comparison table) and Numbers Outline ("Image
 unavailable"). One block of Key Themes at size 24 is over 20,000 points
 tall, past what `ImageRenderer` draws; it was seen at size 12.
 
+## Review findings left unfixed
+
+Codex's review of items 1–2 (`gpt-6.2-sol`, against eb47625):
+
+- **A passage link the preview's step list leaves out.** Trigger: a block
+  holding a link such as `lampbible://reader?reference=43002011`. A tap
+  goes through `CommentaryBlockLink` (`LampbibleURL.parse`), which opens it
+  as a passage; `CommentaryBlockCitation.citations` reads links with
+  `LampApplicationLink` and doesn't list it. Impact: that tap opens a
+  preview of its passage alone, and stepping through the page's other
+  passages skips it. Stays: both are shared code in
+  `CommentaryRenderer.swift`, which the P4 links work is changing now, and
+  the commentary panel has the same gap today; the two parsers should be
+  made one there. ESVSB's front matter writes its passages as scripture
+  annotations, which both read.
+
+Fixed from the same review: the bundle's "no such section" no longer hides
+the front matter of a module installed under a bundled module's id
+(`CommentaryFrontMatterPages.preferring`), and a list indents a section
+nested deep no further than four steps (`CommentaryFrontMatterList.Entry.indent`).
+
 ## Items 3–5
 
 After the P4 links work lands: the panel's entry, links into front matter,
