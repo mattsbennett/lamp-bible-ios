@@ -1202,8 +1202,15 @@ final class CommentaryPanelCoveringTests: XCTestCase {
         XCTAssertEqual(CommentaryReaderNumbering.read(translationID: id).place(book: 19, chapters: 50...50).shown,
                        [CommentaryChapter(book: 19, chapter: 51)])
         XCTAssertNotNil(CommentaryReaderNumbering.known(id))
+        let before = CommentaryReaderNumbering.read(translationID: id)
+        XCTAssertTrue(before.isCurrent)
         TranslationDatabase.shared.forgetCoverage()
         XCTAssertNil(CommentaryReaderNumbering.known(id), "a translation's change left its numbering kept")
+        // A read begun before the change is stale, though its ID matches:
+        // the panel drops it rather than keep it over the replacement's
+        // (found by Codex).
+        XCTAssertFalse(before.isCurrent, "a numbering read before a translation changed was current")
+        XCTAssertTrue(CommentaryReaderNumbering.read(translationID: id).isCurrent)
     }
 
     /// An English-numbered reader reads as the panel always did: its own
