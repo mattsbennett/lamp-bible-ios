@@ -342,6 +342,42 @@ final class ReaderMarkerDrawingTests: XCTestCase {
         }
     }
 
+    /// A footnote and a cross-reference at one place inside a tagged word
+    /// are two runs; the word is still marked whole (found by Codex).
+    func testATaggedWordTwoMarkersPartIsMarkedWhole() async throws {
+        let tagged = verse(1, "Blessed is the man", book: 19, chapter: 1, annotations: [
+            VerseAnnotation(type: .strongs, start: 0, end: 7, text: nil, data: VerseAnnotationData(strongs: "H835")),
+        ])
+        let (window, textView, coordinator) = try await host([tagged], markers: [
+            tagged.ref: [
+                ReaderMarker(kind: .footnote, index: 0, utf16Offset: 3),
+                ReaderMarker(kind: .crossReference, index: 0, utf16Offset: 3, label: "a"),
+            ],
+        ])
+        defer { window.isHidden = true }
+        let range = try XCTUnwrap(coordinator.verseTextRanges[tagged.ref])
+        let attributed = try XCTUnwrap(textView.attributedText)
+        XCTAssertEqual((attributed.string as NSString).substring(with: NSRange(location: range.location, length: 9)), "Ble1assed")
+        for half in [range.location + 1, range.location + 6] {
+            var run = NSRange()
+            let word = try XCTUnwrap(attributed.attributes(at: half, effectiveRange: &run)[.strongsWord] as? AnnotatedWord)
+            XCTAssertEqual(
+                ChapterTextView.Coordinator.wholeWord(word, around: run, in: attributed),
+                NSRange(location: range.location, length: 9), "from \(half - range.location)"
+            )
+        }
+    }
+
+    /// A rebuild keeps the selection only while the text drawn is the same:
+    /// a marker added or hidden moves the words after it (found by Codex).
+    func testASelectionIsKeptOnlyOverTheSameText() {
+        let selection = NSRange(location: 4, length: 3)
+        XCTAssertEqual(ChapterTextView.keptSelection(selection, from: "For God so loved", to: "For God so loved"), selection)
+        XCTAssertNil(ChapterTextView.keptSelection(selection, from: "For God so loved", to: "For1 God so loved"))
+        XCTAssertNil(ChapterTextView.keptSelection(NSRange(location: 4, length: 0), from: "For God", to: "For God"))
+        XCTAssertNil(ChapterTextView.keptSelection(NSRange(location: 4, length: 30), from: "For God", to: "For God"))
+    }
+
     /// A poetry verse's lines are drawn as without markers: the same words,
     /// the same paragraph styles, and a marker at a line's end before the
     /// newline that ends it.

@@ -82,5 +82,15 @@ final class ReaderNoteSheetTests: XCTestCase {
             onScrollToPosition: nil, onPositionsCalculated: nil, isUserScrolling: false
         )
         XCTAssertTrue(reader.hidesCrossReferenceMarkers)
+        // and View Options offers no switch until markers arrive (found by Codex)
+        XCTAssertFalse(ReaderMarkerSettings.offersCrossReferenceToggle)
+    }
+
+    /// The preview's arrow leaves a plan reading for a passage outside it,
+    /// and scrolls to one inside it or in the ordinary reader (found by Codex).
+    func testTheArrowLeavesAPlanReadingForAPassageOutsideIt() {
+        XCTAssertEqual(ReaderNoteSheet.destination(inPlanReading: true, withinReading: false), .leavePlan)
+        XCTAssertEqual(ReaderNoteSheet.destination(inPlanReading: true, withinReading: true), .scroll)
+        XCTAssertEqual(ReaderNoteSheet.destination(inPlanReading: false, withinReading: false), .scroll)
     }
 }

@@ -17,7 +17,10 @@ core's translation track (T6, its decoder, T7).
 - Unreferenced footnotes are placed by core's decoder, at the verse's end.
   The phone synthesises no places.
 - `reader.hidesCrossReferenceMarkers`, default true, hides cross-reference
-  markers only. One toggle row on the reader's View Options page.
+  markers only. One toggle row on the reader's View Options page, shown
+  once `ReaderMarkerSettings.offersCrossReferenceToggle` is true: item 4
+  turns it on (and its test with it), so no build offers a switch that
+  changes nothing.
 - A cross-reference's passage row opens the verse preview, with its arrow to
   the reader, each passage named by its translation and shown unmapped.
 
@@ -60,6 +63,7 @@ function:
    utf16Offset: offsets.utf16Offset(ofScalar: mark.offset), label:
    apparatus.crossReferences[mark.index].label` for a cross-reference`)`.
 3. Assign on main, for the reading it was read for.
+4. Set `ReaderMarkerSettings.offersCrossReferenceToggle` to true.
 
 The tap, sheet and toggle are wired; `ReaderChapterApparatus.note(for:)`
 resolves a tapped marker from what the app holds.
@@ -85,3 +89,13 @@ resolves a tapped marker from what the app holds.
 
 - Look Up, Translate and Share see marker characters (an attachment-based
   marker would change only the marker factory). VoiceOver reads labels.
+
+## Review findings left as they are
+
+- The preview's arrow passes back a verse id only, and the reader reads it
+  in its own translation (Codex, P3). Trigger: a cross-reference passage
+  naming a translation other than the reader's. Impact: none today: the
+  apparatus is decoded from the reader's own translation and core gives
+  every passage that translation's id, so the two always agree. Revisit if
+  a sheet ever shows another translation's apparatus (a companion column).
+

@@ -594,6 +594,7 @@ struct ChapterTextView: UIViewRepresentable {
 
             // Preserve selection during rebuild
             let savedSelection = textView.selectedRange
+            let savedText = textView.attributedText.string
 
             // The size may have changed, and the bands with it.
             if let layoutManager = textView.layoutManager as? CompactBackgroundLayoutManager {
@@ -607,9 +608,9 @@ struct ChapterTextView: UIViewRepresentable {
                 textView.attributedText = attributedString
             }
 
-            // Restore selection if it was valid
-            if savedSelection.length > 0 && savedSelection.location + savedSelection.length <= textView.attributedText.length {
-                textView.selectedRange = savedSelection
+            // Restore selection if it still covers the same words
+            if let kept = Self.keptSelection(savedSelection, from: savedText, to: textView.attributedText.string) {
+                textView.selectedRange = kept
             }
 
             textView.invalidateIntrinsicContentSize()
@@ -637,6 +638,15 @@ struct ChapterTextView: UIViewRepresentable {
                 textView.isUserInteractionEnabled = true
             }
         }
+    }
+
+    /// The selection to restore after a rebuild: the same range while the
+    /// text drawn is the same, as a new font or highlight leaves it, and none
+    /// once it changed, as a marker added or hidden shifts the words after
+    /// it (found by Codex).
+    static func keptSelection(_ saved: NSRange, from old: String, to new: String) -> NSRange? {
+        guard saved.length > 0, NSMaxRange(saved) <= (new as NSString).length, old == new else { return nil }
+        return saved
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
@@ -1517,13 +1527,23 @@ struct ChapterTextView: UIViewRepresentable {
                       (found.value as? AnnotatedWord)?.id == word.id else { return nil }
                 return found.range
             }
+            /// Past every marker run from `index` on, forward or back: a
+            /// footnote and a cross-reference at one place are two runs
+            /// (found by Codex).
+            func pastMarkers(from index: Int, forward: Bool) -> Int {
+                var index = index
+                while let marker = run(of: .readerMarker, at: index) {
+                    index = forward ? NSMaxRange(marker.range) : marker.range.location - 1
+                }
+                return index
+            }
             var whole = sameWord(at: range.location).map { NSUnionRange($0, range) } ?? range
-            while let marker = run(of: .readerMarker, at: NSMaxRange(whole)),
-                  let after = sameWord(at: NSMaxRange(marker.range)) {
+            while case let next = pastMarkers(from: NSMaxRange(whole), forward: true), next != NSMaxRange(whole),
+                  let after = sameWord(at: next) {
                 whole = NSUnionRange(whole, after)
             }
-            while let marker = run(of: .readerMarker, at: whole.location - 1),
-                  let before = sameWord(at: marker.range.location - 1) {
+            while case let previous = pastMarkers(from: whole.location - 1, forward: false), previous != whole.location - 1,
+                  let before = sameWord(at: previous) {
                 whole = NSUnionRange(whole, before)
             }
             return whole
@@ -3601,8 +3621,15 @@ struct ReaderView: View {
                     translationId: translationId,
                     onNavigateToVerse: { verseId in
                         shownNote = nil
-                        requestScrollAnimated = false
-                        requestScrollToVerseId = verseId
+                        switch ReaderNoteSheet.destination(
+                            inPlanReading: isPlanReadingMode, withinReading: isWithinCurrentPlanReading(verseId)
+                        ) {
+                        case .leavePlan:
+                            exitPlanMode(at: verseId)
+                        case .scroll:
+                            requestScrollAnimated = false
+                            requestScrollToVerseId = verseId
+                        }
                     }
                 )
                 .presentationDetents([.medium, .large])
