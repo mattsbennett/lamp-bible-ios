@@ -2849,13 +2849,18 @@ class ModuleDatabase {
             """, arguments: [moduleID, bookNumber])
     }
 
-    /// The commentary panel's pages of a series for a chapter range, in one
-    /// read; none if the series lacks the book.
-    func commentaryPanelPages(seriesFull: String, bookNumber: Int, chapters: ClosedRange<Int>) throws -> CommentaryPanelContent? {
+    /// The commentary panel's pages of a series, a chapter range or the
+    /// page of no chapter, in one read; none if the series lacks the book.
+    func commentaryPanelPages(seriesFull: String, bookNumber: Int, chapters: CommentaryPanelChapters) throws -> CommentaryPanelContent? {
         try dbQueue.read { db in
             guard let book = try Self.commentaryBook(seriesFull: seriesFull, bookNumber: bookNumber, in: db) else { return nil }
             return try CommentaryPanelPages.load(in: db, book: book, series: seriesFull, chapters: chapters)
         }
+    }
+
+    /// The commentary panel's pages of a series for a chapter range.
+    func commentaryPanelPages(seriesFull: String, bookNumber: Int, chapters: ClosedRange<Int>) throws -> CommentaryPanelContent? {
+        try commentaryPanelPages(seriesFull: seriesFull, bookNumber: bookNumber, chapters: .numbered(chapters))
     }
 
     /// What a front-matter place opens, in one read; nil where this

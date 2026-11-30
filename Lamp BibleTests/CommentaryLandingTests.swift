@@ -83,26 +83,211 @@ final class CommentaryLandingTests: XCTestCase {
         XCTAssertEqual(CommentaryPanelPages.rowIndex(holding: "\(Self.module):\(composed)", in: rows), 0)
     }
 
+    /// A note of `series`' volume of `book`, filed under `chapter`, as the
+    /// note sheet hands it to the arrow.
+    private static func note(
+        _ id: String = "note", series: String? = "Notes", book: Int = 43, chapter: Int?
+    ) -> CommentaryLinkedNote {
+        let unit = LampCommentaryUnit(
+            unitID: "\(module):\(id)",
+            moduleID: module,
+            moduleName: "Notes",
+            bookNumber: book,
+            chapterNumber: chapter,
+            startReference: book * 1_000_000 + (chapter ?? 1) * 1_000 + 1,
+            endReference: nil,
+            unitType: "verse",
+            level: 1,
+            parentID: nil,
+            title: nil,
+            commentary: "A note.",
+            orderIndex: 0,
+            hasChildren: false
+        )
+        let volume = CommentaryBook(moduleId: module, bookNumber: book, seriesFull: series)
+        return CommentaryLinkedNote(unit: unit, drawn: CommentaryDrawnUnit(unit, fontSize: 17), trail: [], book: volume, anchor: nil)
+    }
+
+    /// The landing the arrow on `note` makes, sending the reader to `start`.
+    @MainActor
+    private static func landing(_ note: CommentaryLinkedNote, start: Int, at now: Date = Date()) throws -> CommentaryLanding {
+        let landings = CommentaryLandings()
+        landings.land(note, readerStart: start, now: now)
+        return try XCTUnwrap(landings.pending)
+    }
+
+    private static func reader(_ book: Int, _ chapters: ClosedRange<Int>) -> CommentaryReaderPlace {
+        CommentaryReaderPlace(book: book, chapters: chapters)
+    }
+
     /// A landing is for the panel's rows of its series and book, made once
     /// and given up when the panel doesn't make it in time.
     @MainActor
-    func testALandingIsForItsSeriesAndBookAndGoesStale() {
+    func testALandingIsForItsSeriesAndBookAndGoesStale() throws {
         let landings = CommentaryLandings()
         let asked = Date(timeIntervalSince1970: 1_000)
-        landings.land(series: "Notes", bookNumber: 43, unitID: "\(Self.module):note", now: asked)
-        let landing = try? XCTUnwrap(landings.pending)
-        XCTAssertEqual(landing?.isFor(series: "Notes", book: 43), true)
-        XCTAssertEqual(landing?.isFor(series: "Other", book: 43), false)
-        XCTAssertEqual(landing?.isFor(series: "Notes", book: 44), false)
-        XCTAssertEqual(landing?.isStale(at: asked.addingTimeInterval(1)), false)
-        XCTAssertEqual(landing?.isStale(at: asked.addingTimeInterval(CommentaryLanding.patience + 1)), true)
+        landings.land(Self.note(chapter: 1), readerStart: 43_001_001, now: asked)
+        let landing = try XCTUnwrap(landings.pending)
+        XCTAssertEqual(landing.unitID, "\(Self.module):note")
+        XCTAssertEqual(landing.chapterNumber, 1)
+        XCTAssertEqual(landing.readerStart, 43_001_001)
+        XCTAssertEqual(landing.isFor(series: "Notes", book: 43), true)
+        XCTAssertEqual(landing.isFor(series: "Other", book: 43), false)
+        XCTAssertEqual(landing.isFor(series: "Notes", book: 44), false)
+        XCTAssertEqual(landing.isStale(at: asked.addingTimeInterval(1)), false)
+        XCTAssertEqual(landing.isStale(at: asked.addingTimeInterval(CommentaryLanding.patience + 1)), true)
 
         // A later arrow replaces it: the earlier one, once made, clears nothing.
-        landings.land(series: "Notes", bookNumber: 43, unitID: "\(Self.module):later", now: asked)
-        landings.done(landing?.serial ?? 0)
+        landings.land(Self.note("later", chapter: 1), readerStart: 43_001_006, now: asked)
+        landings.done(landing.serial)
         XCTAssertEqual(landings.pending?.unitID, "\(Self.module):later")
         landings.done(landings.pending?.serial ?? 0)
         XCTAssertNil(landings.pending)
+
+        // A volume with no series name has no panel to land in.
+        landings.land(Self.note(series: nil, chapter: 1), readerStart: 43_001_001, now: asked)
+        XCTAssertNil(landings.pending)
+    }
+
+    /// The panel waits for its reader to arrive where the arrow sent it,
+    /// then lands here where the note's chapter is among those it shows
+    /// beside the reader, and opens the note's own chapter, or the page of
+    /// no chapter, where not.
+    @MainActor
+    func testALandingWaitsForItsReaderThenOpensTheNotesChapter() throws {
+        // Malachi 4 in the commentary, 3:19 in a Hebrew-numbered reader.
+        let malachi = try Self.landing(Self.note(book: 39, chapter: 4), start: 39_003_019)
+        XCTAssertEqual(malachi.take(series: "Notes", reader: Self.reader(39, 3...3)), .away)
+        XCTAssertEqual(malachi.take(series: "Notes", reader: Self.reader(39, 1...1)), .wait, "decided before the reader arrived")
+        XCTAssertEqual(malachi.take(series: "Other", reader: Self.reader(39, 3...3)), .wait, "another series")
+        let away = try XCTUnwrap(CommentaryPanelAway.settled(
+            nil, pending: malachi, series: "Notes", reader: Self.reader(39, 3...3), now: malachi.asked
+        ))
+        XCTAssertEqual(away.chapters, .numbered(4...4))
+        XCTAssertEqual(away.book, 39)
+
+        let unfiled = try Self.landing(Self.note(book: 39, chapter: nil), start: 39_003_019)
+        XCTAssertEqual(unfiled.take(series: "Notes", reader: Self.reader(39, 3...3)), .away)
+        XCTAssertEqual(
+            CommentaryPanelAway.settled(nil, pending: unfiled, series: "Notes", reader: Self.reader(39, 3...3), now: unfiled.asked)?.chapters,
+            .unfiled
+        )
+
+        // John 3, from a reader at John 1: wait until it gets there.
+        let john = try Self.landing(Self.note(chapter: 3), start: 43_003_016)
+        XCTAssertEqual(john.take(series: "Notes", reader: Self.reader(43, 1...1)), .wait)
+        XCTAssertEqual(john.take(series: "Notes", reader: Self.reader(43, 3...3)), .here)
+        XCTAssertNil(CommentaryPanelAway.settled(nil, pending: john, series: "Notes", reader: Self.reader(43, 1...1), now: john.asked))
+        XCTAssertNil(CommentaryPanelAway.settled(nil, pending: john, series: "Notes", reader: Self.reader(43, 3...3), now: john.asked))
+
+        // A note of chapter 4 in a reading of 3–5 is in the reading.
+        let reading = try Self.landing(Self.note(chapter: 4), start: 43_004_001)
+        XCTAssertEqual(reading.take(series: "Notes", reader: Self.reader(43, 3...5)), .here)
+        // Another book than the reader's is away, though its chapter matches.
+        let otherBook = try Self.landing(Self.note(book: 44, chapter: 3), start: 43_003_001)
+        XCTAssertEqual(otherBook.take(series: "Notes", reader: Self.reader(43, 3...3)), .away)
+
+        // Home is the chapters the panel shows, not the reader's numbers: a
+        // Hebrew Malachi 3 shown as the English 3 and 4 holds the note on 4,
+        // and an LXX Psalm 50 shown as Psalm 51 holds 51's note, not 50's.
+        let hebrew = CommentaryReaderPlace(
+            book: 39, chapters: 3...3, shown: [CommentaryChapter(book: 39, chapter: 3), CommentaryChapter(book: 39, chapter: 4)]
+        )
+        XCTAssertEqual(malachi.take(series: "Notes", reader: hebrew), .here)
+        XCTAssertNil(CommentaryPanelAway.settled(nil, pending: malachi, series: "Notes", reader: hebrew, now: malachi.asked))
+        XCTAssertEqual(unfiled.take(series: "Notes", reader: hebrew), .away, "no chapter is ever shown")
+        let lxx = CommentaryReaderPlace(book: 19, chapters: 50...50, shown: [CommentaryChapter(book: 19, chapter: 51)])
+        let psalm51 = try Self.landing(Self.note(book: 19, chapter: 51), start: 19_050_003)
+        let psalm50 = try Self.landing(Self.note(book: 19, chapter: 50), start: 19_050_003)
+        XCTAssertEqual(psalm51.take(series: "Notes", reader: lxx), .here)
+        XCTAssertEqual(psalm50.take(series: "Notes", reader: lxx), .away)
+    }
+
+    /// An away lasts while its reader and series stay, and ends for good
+    /// when either moves, or a newer landing lands here.
+    @MainActor
+    func testAnAwayLastsWhileItsReaderAndSeriesStay() throws {
+        let atA = Self.reader(39, 3...3)
+        let atB = Self.reader(39, 2...2)
+        let landing = try Self.landing(Self.note(book: 39, chapter: 4), start: 39_003_019)
+        let now = landing.asked
+        let taken = try XCTUnwrap(CommentaryPanelAway.settled(nil, pending: landing, series: "Notes", reader: atA, now: now))
+        XCTAssertEqual(CommentaryPanelAway.settled(taken, pending: landing, series: "Notes", reader: atA, now: now), taken)
+        // Landed: nothing pending, still away.
+        XCTAssertEqual(CommentaryPanelAway.settled(taken, pending: nil, series: "Notes", reader: atA, now: now), taken)
+
+        let left = CommentaryPanelAway.settled(taken, pending: nil, series: "Notes", reader: atB, now: now)
+        XCTAssertNil(left, "the reader moved on")
+        XCTAssertNil(CommentaryPanelAway.settled(left, pending: nil, series: "Notes", reader: atA, now: now), "came back")
+        XCTAssertNil(CommentaryPanelAway.settled(taken, pending: nil, series: "Other", reader: atA, now: now), "another series")
+
+        // A newer landing here ends it.
+        let here = try Self.landing(Self.note("here", book: 39, chapter: 3), start: 39_003_001)
+        XCTAssertNil(CommentaryPanelAway.settled(taken, pending: here, series: "Notes", reader: atA, now: now))
+    }
+
+    /// Before the reader arrives the list lands on nothing, though the page
+    /// it is leaving may hold the note (an LXX reader on Psalm 51, whose
+    /// note's arrow sends it to its Psalm 50); after, on the away's unit.
+    @MainActor
+    func testARowOnThePageBeingLeftIsNotLandedOn() throws {
+        let landing = try Self.landing(Self.note(book: 19, chapter: 51), start: 19_050_003)
+        let leaving = Self.reader(19, 51...51)
+        let arrived = Self.reader(19, 50...50)
+        let now = landing.asked
+        let before = CommentaryPanelAway.settled(nil, pending: landing, series: "Notes", reader: leaving, now: now)
+        XCTAssertNil(before)
+        XCTAssertNil(CommentaryLanding.rowToLand(pending: landing, away: before, series: "Notes", reader: leaving, now: now))
+
+        let away = CommentaryPanelAway.settled(nil, pending: landing, series: "Notes", reader: arrived, now: now)
+        XCTAssertEqual(away?.chapters, .numbered(51...51))
+        let row = CommentaryLanding.rowToLand(pending: landing, away: away, series: "Notes", reader: arrived, now: now)
+        XCTAssertEqual(row?.unitID, landing.unitID)
+        XCTAssertEqual(row?.serial, landing.serial)
+        // Not yet settled: the reader's own page isn't the note's.
+        XCTAssertNil(CommentaryLanding.rowToLand(pending: landing, away: nil, series: "Notes", reader: arrived, now: now))
+        // Landed and given up, the away's unit still: a rebuilt list finds it.
+        XCTAssertEqual(
+            CommentaryLanding.rowToLand(pending: nil, away: away, series: "Notes", reader: arrived, now: now)?.unitID, landing.unitID
+        )
+        XCTAssertNil(CommentaryLanding.rowToLand(pending: nil, away: away, series: "Notes", reader: leaving, now: now))
+
+        // A landing here, once arrived.
+        let john = try Self.landing(Self.note(chapter: 3), start: 43_003_016)
+        XCTAssertNil(CommentaryLanding.rowToLand(pending: john, away: nil, series: "Notes", reader: Self.reader(43, 1...1), now: now))
+        XCTAssertEqual(
+            CommentaryLanding.rowToLand(pending: john, away: nil, series: "Notes", reader: Self.reader(43, 3...3), now: now)?.serial,
+            john.serial
+        )
+    }
+
+    /// The request the panel reads: the away page while the away applies,
+    /// the reader's chapters otherwise.
+    @MainActor
+    func testTheRequestShownIsTheAwayPageWhileItApplies() throws {
+        let reader = Self.reader(39, 3...3)
+        let landing = try Self.landing(Self.note(book: 39, chapter: 4), start: 39_003_019)
+        let away = try XCTUnwrap(CommentaryPanelAway.settled(nil, pending: landing, series: "Notes", reader: reader, now: landing.asked))
+        let shown = CommentaryPanelRequest.shown(series: "Notes", reader: reader, away: away, fontSize: 17)
+        XCTAssertEqual(shown.book, 39)
+        XCTAssertEqual(shown.chapters, .numbered(4...4))
+        let readers = CommentaryPanelRequest.shown(series: "Notes", reader: reader, away: nil, fontSize: 17)
+        XCTAssertEqual(readers.chapters, .numbered(3...3))
+        XCTAssertNotEqual(shown, readers)
+        XCTAssertNotEqual(shown.pageKey, readers.pageKey)
+        // Moved on, or on another series: the reader's chapters again.
+        XCTAssertEqual(
+            CommentaryPanelRequest.shown(series: "Notes", reader: Self.reader(39, 2...2), away: away, fontSize: 17).chapters,
+            .numbered(2...2)
+        )
+        XCTAssertEqual(CommentaryPanelRequest.shown(series: "Other", reader: reader, away: away, fontSize: 17).chapters, .numbered(3...3))
+
+        let unfiled = CommentaryPanelAway(series: "Notes", book: 39, chapter: nil, reader: reader, unitID: "u", serial: 9)
+        let unfiledShown = CommentaryPanelRequest.shown(series: "Notes", reader: reader, away: unfiled, fontSize: 17)
+        XCTAssertEqual(unfiledShown.chapters, .unfiled)
+        XCTAssertEqual(unfiledShown.chapters.pageNumbers, [nil])
+        XCTAssertEqual(CommentaryPanelChapters.numbered(1...3).pageNumbers, [1, 2, 3])
+        XCTAssertNotEqual(unfiledShown, shown)
     }
 }
 

@@ -210,14 +210,15 @@ struct CommentaryLinkSheet: View {
     }
 
     /// The note's arrow: the panel shown on the note's commentary, landed on
-    /// the row drawing it once its rows are read, and the reader at `start`,
-    /// where the note's passage opens in the reader's translation.
+    /// the row drawing it once the reader is at `start`, where the note's
+    /// passage opens in the reader's translation: in the reader's chapter
+    /// where it holds the note, else on the note's own page.
     private func openInReader(_ note: CommentaryLinkedNote, at start: Int) {
         guard let navigate = onNavigateToVerse, let series = note.book.seriesFull else { return }
         panelSeries = series
         panelMode = .commentary
         panelVisible = true
-        CommentaryLandings.shared.land(series: series, bookNumber: note.unit.bookNumber, unitID: note.unit.unitID)
+        CommentaryLandings.shared.land(note, readerStart: start)
         dismiss()
         navigate(start)
     }
