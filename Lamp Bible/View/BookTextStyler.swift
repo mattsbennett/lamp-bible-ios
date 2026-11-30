@@ -59,12 +59,11 @@ struct BookTextStyler: Sendable {
             content, footnoteNumbers: footnoteNumbers, containingKind: containingKind
         )
 
-        // A link to a place in a book opens it here, in place of its address
-        // (`BookPlaceLink`). A target the phone can't open yet, or none,
-        // leaves the address. A commentary's note waits on core's
-        // `LampCommentaryReader.resolve` (step 6.7), as does a scripture
-        // annotation's note (`bookScriptureTarget`), which still opens its
-        // passage below.
+        // A link to a place in a book, or to a commentary's note, opens it
+        // here, in place of its address (`placeURL(for:)`). A target the
+        // phone can't open yet, or none, leaves the address: front matter
+        // until the phone opens it (P3). A scripture annotation's note
+        // (`bookScriptureTarget`) takes its passage's place below.
         let places = value.runs[LampBookTextAttributes.LinkTarget.self]
             .compactMap { run in run.0.flatMap(placeURL(for:)).map { ($0, run.1) } }
 
@@ -79,9 +78,14 @@ struct BookTextStyler: Sendable {
             value[range].underlineStyle = nil
         }
 
-        let passages = value.runs[LampBookTextAttributes.Scripture.self]
-            .compactMap { run in run.0.map { ($0, run.1) } }
-        for (passage, range) in passages { value[range].link = passage.verseURL }
+        // A passage with a note ("see note on…") opens the note, by the
+        // note's address; one without, its verses. Core sets the two as one
+        // pair, so a run's note is its own passage's.
+        let passages = value.runs[LampBookTextAttributes.Scripture.self, LampBookTextAttributes.ScriptureTarget.self]
+            .compactMap { passage, note, range in passage.map { ($0, note, range) } }
+        for (passage, note, range) in passages {
+            value[range].link = note.flatMap(placeURL(for:)) ?? passage.verseURL
+        }
 
         let marks = value.runs[LampBookTextAttributes.Footnote.self]
             .compactMap { run in run.0.map { ($0, run.1) } }
@@ -117,17 +121,23 @@ struct BookTextStyler: Sendable {
         return value
     }
 
-    /// The `lampbible://book?…` link a target opens, or nil for one naming
-    /// anywhere but a section of a book, or no single place: read in a
-    /// module of `containingKind`, so in a commentary a target must name its
-    /// book.
+    /// The link a target opens: `lampbible://book?…` for a section of a
+    /// book, `lampbible://commentary?…` for a commentary's note, as core
+    /// writes them (`LampApplicationLink.placeURL`). Nil for front matter,
+    /// which the phone opens nowhere yet (P3), and for a target naming no
+    /// single place. Read in a module of `containingKind`, so in a
+    /// commentary a target must name its book, and a bare passage is one of
+    /// its own notes.
     func placeURL(for target: LampLinkTarget) -> URL? {
         guard let link = LampApplicationLink(
             target: target, containingKind: containingKind, containingModuleID: moduleID
-        ),
-              case .book = link
-        else { return nil }
-        return link.placeURL
+        ) else { return nil }
+        switch link {
+        case .book, .commentaryPassage:
+            return link.placeURL
+        default:
+            return nil
+        }
     }
 
     /// The text with each small-capital run (`bookSmallCaps`) set in small

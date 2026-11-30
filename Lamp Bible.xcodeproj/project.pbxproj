@@ -20,6 +20,7 @@
 		8DAB54CEB39AB2E388070726 /* GRDB in Frameworks */ = {isa = PBXBuildFile; productRef = 0E27D0DD0B6FBDAAD354572B /* GRDB */; };
 		B0B000022FE0000000000001 /* BookModuleView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0B000012FE0000000000001 /* BookModuleView.swift */; };
 		C0A3F0062FE8000000000001 /* CommentaryFrontMatterView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A3F0052FE8000000000001 /* CommentaryFrontMatterView.swift */; };
+		C0A4C0022FE8000000000001 /* CommentaryLinkSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A4C0012FE8000000000001 /* CommentaryLinkSheet.swift */; };
 		B0B067A22FE0000000000001 /* BookTableFrames.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0B067A12FE0000000000001 /* BookTableFrames.swift */; };
 		B0B067A42FE0000000000001 /* BookTableFramesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0B067A32FE0000000000001 /* BookTableFramesTests.swift */; };
 		5B7E00022FE5000000000001 /* BookTextStyler.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B7E00012FE5000000000001 /* BookTextStyler.swift */; };
@@ -235,6 +236,7 @@
 		A95873C478D642C9B5444C02 /* TipTapEditorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TipTapEditorView.swift; sourceTree = "<group>"; };
 		B0B000012FE0000000000001 /* BookModuleView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookModuleView.swift; sourceTree = "<group>"; };
 		C0A3F0052FE8000000000001 /* CommentaryFrontMatterView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommentaryFrontMatterView.swift; sourceTree = "<group>"; };
+		C0A4C0012FE8000000000001 /* CommentaryLinkSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommentaryLinkSheet.swift; sourceTree = "<group>"; };
 		B0B067A12FE0000000000001 /* BookTableFrames.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookTableFrames.swift; sourceTree = "<group>"; };
 		B0B067A32FE0000000000001 /* BookTableFramesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookTableFramesTests.swift; sourceTree = "<group>"; };
 		5B7E00012FE5000000000001 /* BookTextStyler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookTextStyler.swift; sourceTree = "<group>"; };
@@ -545,6 +547,7 @@
 				C1A100172FE1000000000001 /* DeckViewerView.swift */,
 				B0B000012FE0000000000001 /* BookModuleView.swift */,
 				C0A3F0052FE8000000000001 /* CommentaryFrontMatterView.swift */,
+				C0A4C0012FE8000000000001 /* CommentaryLinkSheet.swift */,
 				B0B067A12FE0000000000001 /* BookTableFrames.swift */,
 				F16D00012FE6000000000001 /* BookFigureParts.swift */,
 				F16D00032FE6000000000001 /* BookFigureView.swift */,
@@ -926,6 +929,7 @@
 				C1A1000A2FE1000000000001 /* DeckViewerView.swift in Sources */,
 				B0B000022FE0000000000001 /* BookModuleView.swift in Sources */,
 				C0A3F0062FE8000000000001 /* CommentaryFrontMatterView.swift in Sources */,
+				C0A4C0022FE8000000000001 /* CommentaryLinkSheet.swift in Sources */,
 				B0B067A22FE0000000000001 /* BookTableFrames.swift in Sources */,
 				5B7E00022FE5000000000001 /* BookTextStyler.swift in Sources */,
 				F16D00022FE6000000000001 /* BookFigureParts.swift in Sources */,
