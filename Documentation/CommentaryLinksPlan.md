@@ -371,7 +371,9 @@ Fixed, each with a test that bites:
 
 Left:
 - **A reader numbered differently gets commentary by its own chapter
-  number.** (Was "The panel shows the reader's chapter, not the note's";
+  number.** Resolved: the panel reads the English chapters a reader's
+  chapter covers ("The panel reads the English chapters a reader's chapter
+  covers (core-97)", below). (Was "The panel shows the reader's chapter, not the note's";
   the arrow's case is answered by "The panel opens the note's own chapter"
   below.) Trigger: a reader whose chapters differ from English (a
   Hebrew-numbered Malachi 3, the Septuagint's Psalms), reading on with no
@@ -460,11 +462,10 @@ offers a way back. The reader still moves by `readerOpens`.
   then is `.here` where the note's book and chapter are among those the
   panel shows beside the reader (`CommentaryReaderPlace.shown`), else
   `.away`, a nil chapter included. Here, there is no bar and verse sync
-  stays on. The shown list is the reader's book and chapter numbers for
-  now; once core's `LampVersification.englishChapters(covering:of:in:)`
-  lands, a follow-up builds it from that (Hebrew Malachi 3 shows the
-  English 3 and 4, LXX Psalm 50 shows Psalm 51), and the panel's own
-  request with it, changing nothing here. Waiting is
+  stays on. The shown list is built from core's
+  `LampVersification.englishChapters(covering:of:in:)` (Hebrew Malachi 3
+  shows the English 3 and 4, LXX Psalm 50 shows Psalm 51), and the panel's
+  own request with it (core-97, below), changing nothing here. Waiting is
   load-bearing: decided before the reader moved, the reader's own jump
   would end it; and the list's landing waits too
   (`CommentaryLanding.rowToLand`), so an LXX reader on Psalm 51 sent to its
@@ -553,7 +554,110 @@ Fixed, each with a test that bites:
 No second round: neither is a P0 or P1, data loss or a change of a shared
 shape, and the P2 needs a round trip through another tool.
 
-Left: none from the review. From the design, as above: a reader numbered
-differently, reading on with no arrow, gets commentary by its own chapter
-number (the left entry under items 6–7) until the shown list is built from
-core's `englishChapters`; the bar in a horizontal split is not seen.
+Left: none from the review. From the design, as above: the bar in a
+horizontal split is not seen. A reader numbered differently, reading on
+with no arrow, got commentary by its own chapter number (the left entry
+under items 6–7): resolved below.
+
+## The panel reads the English chapters a reader's chapter covers (core-97)
+
+Core's record 0097, the phone's half. Beside a reader numbered otherwise
+than English, the panel, when not away, shows the English chapters the
+reader's chapters cover, and its verse sync crosses between the two
+numberings. Core main a09b96e's API fit as given; nothing new was asked
+of core.
+
+- **The reader's numbering.** `CommentaryReaderNumbering`
+  (`Lamp Bible/Data/CommentaryLanding.swift`): the reader translation's
+  `LampVersification` (`TranslationDatabase.versification(of:)`) and the
+  verse-0 rows it holds, read off main once per translation
+  (`ToolPanelView.loadCommentaryNumbering`, a task on the panel's body,
+  keyed on `readerTranslationId ?? userSettings.readerTranslation`), and
+  kept for the run (`CommentaryReaderNumbering.known`), so a panel made
+  anew has it on its first frame. The panel maps by it in memory.
+- **The chapters shown.** `CommentaryReaderNumbering.place(book:chapters:)`
+  gives `CommentaryReaderPlace.shown`: each reader chapter's
+  `englishChapters(covering:of:in:)`, joined in order, each once (a plan
+  reading maps each of its chapters). A chapter the numbering lacks keeps
+  its own number, as the panel always read it. Until the numbering is
+  read, the panel neither reads rows nor settles an away (both wait on
+  `currentCommentaryNumbering`), so it never reads the raw-number page
+  first, and a landing on a covered chapter can't go away early.
+- **The request.** `CommentaryPanelChapters.covering([CommentaryChapter])`
+  beside `.numbered` and `.unfiled`: a list of (book, chapter), which may
+  cross books (the Septuagint's Ezra 13 is Nehemiah 3 and 4).
+  `CommentaryReaderPlace.panelChapters` gives `.numbered(reader.chapters)`
+  where the chapters shown are the reader's own numbers, so an
+  English-numbered reader, or one at a chapter that maps to itself, reads
+  exactly as before (one book, no earlier passages); else `.covering`,
+  with the request's `book` the first covered chapter's (the front matter
+  and "does not include" name it). An empty list (the Septuagint's
+  Psalm 151) reads nothing and shows the existing "No commentary for this
+  chapter".
+- **The read.** `CommentaryPanelPages.read(_:bundled:user:)`, which the
+  panel's `readCommentaryRows` now calls: each book of the request in
+  order, bundled volume first then the user's; covered pages read with
+  `includingEarlierPassages` on every page
+  (`CommentaryPanelChapters.includesEarlierPassages`); rows made once over
+  the joined list (`CommentaryPanelPages.rows(_ contents:)`), a unit read
+  twice drawn once by `LampExactID`, each row with its own volume's
+  abbreviations and pictures. Coverage is true where the series has any of
+  the books.
+- **Verse sync.** `ReaderVerseMapping`, given to the list as
+  `UIKitVerseList.verseMapping`, at the list
+  (`UIKitVerseListController`), where both directions already pass:
+  `scrollToVerse` takes the reader's verse (the coordinator's
+  `currentVerse` and `readerDidScrollToVerse` stay in the reader's
+  numbering) and looks for a row at any of
+  `counterparts(of:in: .standard(.english))`, the closest preceding the
+  first where none; `scrollViewDidScroll` reports a row's verse as
+  `readerOpens(_:in:holds:)` opens it (`holds` from the verse-0 rows
+  read with the numbering), nothing where it has nowhere to open.
+  `verseMapping(book:chapters:)` is nil where every verse of the reader's
+  chapters is its own English counterpart, and the list compares ids as
+  before. `ScrollSyncCoordinator` is untouched. While away, sync stays off
+  as before.
+- **Home.** With `shown` built from the mapping, a landing on any covered
+  chapter is `.here` (`CommentaryLanding.take`): no bar, sync on.
+
+Recorded edges: a covered chapter is read whole (core-97's Joel 3 shows
+all of English Joel 2); covered pages carry the passages an earlier
+chapter starts and runs into them, which a reader's own chapter, read as
+before, does not; a translation's numbering is read once per run and
+not again if the translation is re-installed with another.
+
+Tests (each bit; the smallest undoing edit, seen failing, then restored
+from a kept copy and checked with `git diff`):
+`CommentaryPanelCoveringTests` (`CommentaryPanelPagesTests.swift`; an
+installed series of Ezra, Nehemiah, Psalms, Malachi and Romans volumes,
+and translations written straight to the database) —
+`testASeptuagintReaderSeesTheEnglishPsalmsItsPsalmCovers` (LXX Psalm 50
+shows 51's notes; Psalm 9 shows 9 and 10, a note on 9:20–10:2 once;
+Psalm 151 the empty page),
+`testAHebrewReaderSeesBothEnglishChaptersOfMalachi3`,
+`testAChapterCoveringAnotherBookReadsThatBooksVolume` (Ezra 13 reads both
+pages from Nehemiah; a reading of Ezra 10–13 reads Ezra 10 and
+Nehemiah 3–4), `testANoteBetweenTwoCoveredChaptersIsShown` (Russian
+Romans 14 shows 14 and 16, the note filed under 15 running into 16, not
+15's own), `testAnEnglishReaderReadsAsBefore` (`.numbered`, no earlier
+passage, no mapping; a Hebrew reader at Genesis 1 likewise).
+Bit: `place` without its shown list failed all five mapped cases and the
+landing test; the rows without the dedupe drew 9:20–10:2 twice; earlier
+passages off lost the Romans 15 note; one book only lost Nehemiah from the
+Ezra reading; `panelChapters` always covering failed the English case
+(Psalm 49's note came in); no early return for an empty list read the
+Psalm 151 page as "does not include".
+`CommentaryLandingTests.testALandingOnACoveredChapterIsAtHome` (Hebrew
+Malachi 3, a note on English 4: here, no away, landed on; a note on 2
+away; bit: without the shown list, away).
+`CommentaryLinkReadTests.testThePanelSettlesTheAwayWhileNotesShow` now
+reads the reader's numbering first, as an earlier panel would have (a
+hosted panel never redraws after its first frame; without the kept
+numbering it waited for it, and the landing was never settled: seen in the
+whole-target run before `known`).
+`CommentaryLandingListTests.testAListSyncsAcrossItsReadersNumbering`,
+hosted (an LXX reader's 50:12 and 50:3 bring the English 51:10 and 51:1
+rows; the English 51:6 row moves the reader to 50:8; bit: unmapped,
+the reader's verse left the list at its first row, and the list reported
+19051006).
+
