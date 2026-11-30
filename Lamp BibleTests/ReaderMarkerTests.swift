@@ -141,6 +141,26 @@ final class ReaderMarkerLayoutTests: XCTestCase {
         }
     }
 
+    /// Markers at one place are drawn apart by a kern after each but the
+    /// last, adding no character (found by Codex).
+    func testMarkersAtOnePlaceAreDrawnApart() {
+        let result = NSMutableAttributedString(string: "Blessed is")
+        let drawn = ReaderMarkerLayout.drawn([
+            ReaderMarker(kind: .footnote, index: 0, utf16Offset: 7),
+            ReaderMarker(kind: .footnote, index: 1, utf16Offset: 7),
+            ReaderMarker(kind: .crossReference, index: 0, utf16Offset: 7, label: "ab"),
+        ], in: "Blessed is", hidesCrossReferences: false)
+        ReaderMarkerLayout.insert(drawn, into: result, verseStart: 0, ref: 1, fallbackStyle: NSParagraphStyle()) { _ in
+            [.font: UIFont.systemFont(ofSize: 10)]
+        }
+        XCTAssertEqual(result.string, "Blessed12ab is")
+        func kern(_ location: Int) -> CGFloat? { result.attribute(.kern, at: location, effectiveRange: nil) as? CGFloat }
+        XCTAssertEqual(kern(7) ?? 0, 3, accuracy: 0.01)
+        XCTAssertEqual(kern(8) ?? 0, 3, accuracy: 0.01)
+        XCTAssertNil(kern(9), "not inside a label")
+        XCTAssertNil(kern(10), "not after the last marker")
+    }
+
     /// Footnotes are numbered in the order drawn; a marker inside a letter
     /// goes after it, and one past the text is dropped.
     func testFootnotesAreNumberedInTheOrderDrawn() {
@@ -313,6 +333,17 @@ final class ReaderMarkerDrawingTests: XCTestCase {
         UIPasteboard.general.string = ""
         textView.copy(nil)
         XCTAssertEqual(UIPasteboard.general.string, one.text)
+        // Markers alone: the pasteboard is left as it was, and the menu
+        // offers nothing to highlight
+        let footnote = NSRange(location: range.location + 18, length: 1)
+        UIPasteboard.general.string = "kept"
+        let written = UIPasteboard.general.changeCount
+        textView.selectedRange = footnote
+        textView.copy(nil)
+        XCTAssertEqual(UIPasteboard.general.changeCount, written, "nothing written")
+        XCTAssertEqual(UIPasteboard.general.string, "kept")
+        let menu = coordinator.textView(textView, editMenuForTextIn: footnote, suggestedActions: [])
+        XCTAssertFalse(menu?.children.contains { $0.title == "Highlight" } ?? false)
         // A selection with no marker copies as UIKit does, its words the same
         textView.selectedRange = NSRange(location: range.location, length: 7)
         textView.copy(nil)

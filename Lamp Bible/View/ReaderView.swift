@@ -1636,6 +1636,10 @@ struct ChapterTextView: UIViewRepresentable {
             }
 
             var actions = suggestedActions
+            // A selection of markers alone holds no words to highlight or
+            // look for (found by Codex)
+            let selectedWords = searchText(for: range)
+            guard !selectedWords.isEmpty else { return UIMenu(children: actions) }
 
             // Only show highlight actions when selection overlaps actual verse text
             let selectionOverlapsVerseText = verseTextRanges.values.contains { verseRange in
@@ -1656,9 +1660,8 @@ struct ChapterTextView: UIViewRepresentable {
 
             // Add Search action
             if let onSearch = parent.onSearchText {
-                let selectedText = searchText(for: range)
                 let searchAction = UIAction(title: "Search", image: UIImage(systemName: "magnifyingglass")) { _ in
-                    onSearch(selectedText)
+                    onSearch(selectedWords)
                 }
                 let insertIndex = min(1, actions.count)
                 actions.insert(searchAction, at: insertIndex)

@@ -83,7 +83,11 @@ resolves a tapped marker from what the app holds.
   after the markers at it and its end before them; one spanning a marker is
   one band, its underline under the words only.
 - A marker inside a tagged word parts it in two runs; a tap marks the whole
-  word, joined by `AnnotatedWord.id`.
+  word, joined by `AnnotatedWord.id` past every marker run between.
+- Markers at one place (BSB Psalm 34:1 has two footnotes at 0) are drawn
+  apart by a kern after each but the last, which adds no character.
+- A selection of markers alone copies nothing and offers no Highlight or
+  Search; a rebuild keeps a selection only while the drawn text is the same.
 
 ## Accepted for now
 
@@ -98,4 +102,6 @@ resolves a tapped marker from what the app holds.
   apparatus is decoded from the reader's own translation and core gives
   every passage that translation's id, so the two always agree. Revisit if
   a sheet ever shows another translation's apparatus (a companion column).
-
+- Codex ran two rounds (round 2 found new classes: adjacent markers, a
+  marker-only selection; both fixed). No third round was run, per the
+  review rule, so round 2's fixes are reviewed only by their tests.
