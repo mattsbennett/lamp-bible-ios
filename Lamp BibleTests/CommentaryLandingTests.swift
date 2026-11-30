@@ -203,6 +203,32 @@ final class CommentaryLandingTests: XCTestCase {
         XCTAssertEqual(psalm50.take(series: "Notes", reader: lxx), .away)
     }
 
+    /// A landing on a chapter the panel shows by the reader's numbering is
+    /// at home: a Hebrew-numbered reader at Malachi 3 is shown the English
+    /// 3 and 4, so the note on 4 is landed on there, with no bar and verse
+    /// sync on, and the request is the reader's covered chapters. A note on
+    /// 2 is still away.
+    @MainActor
+    func testALandingOnACoveredChapterIsAtHome() throws {
+        let hebrew = CommentaryReaderNumbering(translationID: "hebrew", versification: .standard(.original), titleRows: [])
+        let reader = hebrew.place(book: 39, chapters: 3...3)
+        XCTAssertEqual(reader.shown, [CommentaryChapter(book: 39, chapter: 3), CommentaryChapter(book: 39, chapter: 4)])
+        let malachi4 = try Self.landing(Self.note(book: 39, chapter: 4), start: 39_003_019)
+        XCTAssertEqual(malachi4.take(series: "Notes", reader: reader), .here)
+        let away = CommentaryPanelAway.settled(nil, pending: malachi4, series: "Notes", reader: reader, now: malachi4.asked)
+        XCTAssertNil(away, "a covered chapter went away")
+        XCTAssertEqual(
+            CommentaryLanding.rowToLand(pending: malachi4, away: away, series: "Notes", reader: reader, now: malachi4.asked)?.serial,
+            malachi4.serial
+        )
+        XCTAssertEqual(
+            CommentaryPanelRequest.shown(series: "Notes", reader: reader, away: away, fontSize: 17).chapters,
+            .covering(reader.shown)
+        )
+        let malachi2 = try Self.landing(Self.note(book: 39, chapter: 2), start: 39_003_019)
+        XCTAssertEqual(malachi2.take(series: "Notes", reader: reader), .away)
+    }
+
     /// An away lasts while its reader and series stay, and ends for good
     /// when either moves, or a newer landing lands here.
     @MainActor
@@ -301,8 +327,12 @@ final class CommentaryLandingTests: XCTestCase {
         let unfiled = CommentaryPanelAway(series: "Notes", book: 39, chapter: nil, reader: reader, unitID: "u", serial: 9)
         let unfiledShown = CommentaryPanelRequest.shown(series: "Notes", reader: reader, away: unfiled, fontSize: 17)
         XCTAssertEqual(unfiledShown.chapters, .unfiled)
-        XCTAssertEqual(unfiledShown.chapters.pageNumbers, [nil])
-        XCTAssertEqual(CommentaryPanelChapters.numbered(1...3).pageNumbers, [1, 2, 3])
+        XCTAssertEqual(unfiledShown.chapters.pageNumbers(in: 39), [nil])
+        XCTAssertEqual(CommentaryPanelChapters.numbered(1...3).pageNumbers(in: 39), [1, 2, 3])
+        XCTAssertEqual(
+            CommentaryPanelChapters.covering([CommentaryChapter(book: 15, chapter: 10), CommentaryChapter(book: 16, chapter: 3)]).pageNumbers(in: 16),
+            [3]
+        )
         XCTAssertNotEqual(unfiledShown, shown)
     }
 }
@@ -451,6 +481,66 @@ final class CommentaryLandingListTests: XCTestCase {
         controller.scrollToVerse(43_001_012)
         settle()
         XCTAssertEqual(controller.indexAtReadingLine(), 4, "the reader's own drag was held off")
+    }
+
+    /// Beside a Septuagint reader, the list's English rows follow its
+    /// verse at its English counterparts, and the reader is moved where it
+    /// opens a row's verse: its Psalm 50:3 is the English 51:1, and the
+    /// English 51:6 is its 50:8.
+    @MainActor
+    func testAListSyncsAcrossItsReadersNumbering() throws {
+        let defaults = UserDefaults.standard
+        let linked = defaults.object(forKey: "toolPanelScrollLinked")
+        defaults.set(true, forKey: "toolPanelScrollLinked")
+        defer {
+            if let linked { defaults.set(linked, forKey: "toolPanelScrollLinked") } else { defaults.removeObject(forKey: "toolPanelScrollLinked") }
+        }
+        let lxx = CommentaryReaderNumbering(translationID: "lxx", versification: .standard(.septuagint), titleRows: [])
+        let mapping = try XCTUnwrap(lxx.verseMapping(book: 19, chapters: 50...50))
+        let verses = [19_051_001, 19_051_003, 19_051_006, 19_051_010, 19_051_014, 19_051_018]
+        let controller = UIKitVerseListController<Int, AnyView>()
+        controller.verseMapping = mapping
+        controller.cellContent = { index in
+            AnyView(
+                Text("Row \(index), verse \(verses[index] % 1_000)")
+                    .frame(maxWidth: .infinity, minHeight: 240, alignment: .topLeading)
+                    .padding()
+            )
+        }
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 700))
+        window.windowScene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        window.windowLevel = .alert + 1
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        controller.view.layoutIfNeeded()
+        controller.updateItems(
+            verses.enumerated().map { VerseItem(verse: $1, id: "mapped_\($0)_\($1)") },
+            rawData: Array(verses.indices)
+        )
+        func settle() { RunLoop.main.run(until: Date().addingTimeInterval(0.6)) }
+        settle()
+        let list = try XCTUnwrap(controller.view.subviews.compactMap { $0 as? UICollectionView }.first)
+        func move(to index: Int) throws {
+            let frame = try XCTUnwrap(list.layoutAttributesForItem(at: IndexPath(item: index, section: 0))).frame
+            list.setContentOffset(CGPoint(x: 0, y: frame.minY - list.adjustedContentInset.top), animated: false)
+            settle()
+        }
+        let coordinator = ScrollSyncCoordinator.shared
+        coordinator.scrollEnded(from: .reader)
+
+        // The reader to the list.
+        controller.scrollToVerse(19_050_012)
+        settle()
+        XCTAssertEqual(controller.indexAtReadingLine(), 3, "the reader's 50:12 is the English 51:10")
+        controller.scrollToVerse(19_050_003)
+        settle()
+        XCTAssertEqual(controller.indexAtReadingLine(), 0, "the reader's 50:3 is the English 51:1")
+
+        // The list to the reader.
+        try move(to: 2)
+        XCTAssertEqual(coordinator.currentVerse, 19_050_008, "the English 51:6 opens at the reader's 50:8")
+        coordinator.scrollEnded(from: .toolPanel)
     }
 
     /// A list apart from its reader, as the commentary panel's is on a

@@ -95,15 +95,43 @@ enum CommentaryPanelPages {
         fontSize: Double,
         media: CommentaryMedia = .none
     ) throws -> [CommentaryPanelRow] {
+        try rows(volumes: [(pages, abbreviations, media)], fontSize: fontSize)
+    }
+
+    /// The rows of several volumes' pages, in order, each unit drawn with
+    /// its own volume's abbreviations and pictures: the English chapters a
+    /// reader's chapter covers can cross into another book (the
+    /// Septuagint's Ezra 13 is the English Nehemiah 3 and 4).
+    ///
+    /// A unit read twice, as a page read with the passages earlier chapters
+    /// start reads one the page before it holds, is drawn once, where it is
+    /// first read; ids are compared by their bytes (`LampExactID`), as core
+    /// compares them. Rows are made once over the joined list, so a section
+    /// is named once over the whole run (core-97).
+    private static func rows(
+        volumes: [(pages: [LampCommentaryPage], abbreviations: [CommentaryAbbreviation]?, media: CommentaryMedia)],
+        fontSize: Double
+    ) throws -> [CommentaryPanelRow] {
         var outline = LampCommentaryOutline()
-        for page in pages { outline.add(page) }
-        return try outline.rows(of: pages.flatMap(\.units)).enumerated().map { index, row in
+        var units: [LampCommentaryUnit] = []
+        var volumeOf: [LampExactID: Int] = [:]
+        for (index, volume) in volumes.enumerated() {
+            for page in volume.pages {
+                outline.add(page)
+                for unit in page.units where volumeOf[LampExactID(unit.id)] == nil {
+                    volumeOf[LampExactID(unit.id)] = index
+                    units.append(unit)
+                }
+            }
+        }
+        return try outline.rows(of: units).enumerated().map { index, row in
             try Task.checkCancellation()
+            let volume = volumes[volumeOf[LampExactID(row.unit.id)] ?? 0]
             return CommentaryPanelRow(
                 index: index,
                 unit: row.unit,
-                drawn: CommentaryDrawnUnit(row.unit, fontSize: fontSize, media: media),
-                abbreviations: abbreviations,
+                drawn: CommentaryDrawnUnit(row.unit, fontSize: fontSize, media: volume.media),
+                abbreviations: volume.abbreviations,
                 outlineTrail: row.opening + row.titles,
                 foldedUnitIDs: row.trail.map(\.unitID)
             )
@@ -115,7 +143,13 @@ extension CommentaryPanelPages {
     /// The rows of `content`: its pages, with its volume's abbreviations and
     /// the pictures read with them.
     static func rows(_ content: CommentaryPanelContent, fontSize: Double) throws -> [CommentaryPanelRow] {
-        try rows(pages: content.pages, abbreviations: content.book.abbreviations, fontSize: fontSize, media: content.media)
+        try rows([content], fontSize: fontSize)
+    }
+
+    /// The rows of several volumes' contents, in order: one per book the
+    /// panel's chapters are in (`rows(volumes:fontSize:)`).
+    static func rows(_ contents: [CommentaryPanelContent], fontSize: Double) throws -> [CommentaryPanelRow] {
+        try rows(volumes: contents.map { ($0.pages, $0.book.abbreviations, $0.media) }, fontSize: fontSize)
     }
 }
 
@@ -130,13 +164,22 @@ struct CommentaryPanelContent {
     var media: CommentaryMedia = .none
 }
 
-/// Which of a book's pages the commentary panel shows: a run of numbered
-/// chapters (the reader's chapter, or a plan reading's run), or the page of
-/// the units filed under no chapter, which only a note's arrow opens.
+/// Which pages the commentary panel shows: a run of numbered chapters of a
+/// book (the reader's chapter, or a plan reading's run), the page of the
+/// units filed under no chapter, which only a note's arrow opens, or the
+/// English chapters a reader numbered otherwise covers.
 enum CommentaryPanelChapters: Equatable, Hashable, Sendable {
     case numbered(ClosedRange<Int>)
     /// Core's page with no chapter (`page(chapterNumber: nil)`).
     case unfiled
+    /// The English chapters a reader's chapters cover, where they aren't
+    /// its own numbers (core's `LampVersification.englishChapters`,
+    /// `CommentaryReaderNumbering`): the Septuagint's Psalm 50 is the
+    /// English [51], the original's Malachi 3 is [3, 4], the Septuagint's
+    /// Ezra 13 is Nehemiah [3, 4]. In order, each its own page, read with
+    /// the passages earlier chapters start, as covered chapters need not
+    /// run on (core-97); none for a chapter no English chapter holds.
+    case covering([CommentaryChapter])
 
     /// The one page a unit filed under `chapter` is on: that chapter's, or
     /// the unfiled page for none.
@@ -148,13 +191,35 @@ enum CommentaryPanelChapters: Equatable, Hashable, Sendable {
         }
     }
 
-    /// The chapter numbers core's page is asked for, in order: nil is the
-    /// page of no chapter.
-    var pageNumbers: [Int?] {
+    /// The chapter numbers core's page is asked for in `book`, in order:
+    /// nil is the page of no chapter. A numbered run and the unfiled page
+    /// are of the one book asked for.
+    func pageNumbers(in book: Int) -> [Int?] {
         switch self {
         case .numbered(let chapters): return chapters.map { $0 }
         case .unfiled: return [nil]
+        case .covering(let chapters): return chapters.filter { $0.book == book }.map(\.chapter)
         }
+    }
+
+    /// Whether each page is read with the passages an earlier chapter
+    /// starts and runs into it: the covered English chapters, which need
+    /// not run on, so a note filed under the chapter between two of them
+    /// is on the later one (Russian Romans 14 covers English 14 and 16; a
+    /// note filed under 15 running into 16 would be on neither). A run of
+    /// the reader's own chapters is read as it always was, without them.
+    var includesEarlierPassages: Bool {
+        if case .covering = self { return true }
+        return false
+    }
+
+    /// The books the pages are in, in order, each once: the one book asked
+    /// for, or the covered chapters' books.
+    func books(asking book: Int) -> [Int] {
+        guard case .covering(let chapters) = self else { return [book] }
+        var books: [Int] = []
+        for chapter in chapters where !books.contains(chapter.book) { books.append(chapter.book) }
+        return books
     }
 }
 
@@ -163,9 +228,12 @@ extension CommentaryPanelPages {
     /// them, core's statements and no others, and the book's pictures once
     /// for the range (`CommentaryMedia.read`).
     ///
-    /// Each chapter is its own page, without the passages an earlier chapter
-    /// starts: over a range those would list a unit twice. The unfiled page
-    /// is core's page of no chapter.
+    /// Each chapter is its own page. A run of the reader's own chapters is
+    /// read without the passages an earlier chapter starts, as it always
+    /// was; covered English chapters with them, the rows drawing a unit read
+    /// twice once (`CommentaryPanelChapters.includesEarlierPassages`). Of
+    /// covered chapters, only those in `book`. The unfiled page is core's
+    /// page of no chapter.
     ///
     /// Opens no read of its own, so it runs inside the caller's.
     static func load(
@@ -182,17 +250,49 @@ extension CommentaryPanelPages {
         // Checked between chapters: a load the reader has moved on from
         // stops holding the database's queue rather than reading the rest of
         // its range (found by Codex).
-        let pages = try chapters.pageNumbers.map { chapter in
+        let pages = try chapters.pageNumbers(in: book.bookNumber).map { chapter in
             try Task.checkCancellation()
             return try LampCommentaryReader.page(
                 in: db, module: module, bookNumber: book.bookNumber, chapterNumber: chapter,
-                reference: nil, includingEarlierPassages: false
+                reference: nil, includingEarlierPassages: chapters.includesEarlierPassages
             )
         }
         try Task.checkCancellation()
         return CommentaryPanelContent(
             book: book, pages: pages, media: try CommentaryMedia.read(in: db, module: module, bookNumber: book.bookNumber)
         )
+    }
+
+    /// The rows the panel shows for `request`, and whether the series has a
+    /// volume of any book they are in; nil once cancelled, which is never
+    /// taken for "not in the series". Each book's volume is read from the
+    /// bundled database first, then the user's, in one read each; the
+    /// books in the order their chapters are shown, as covered English
+    /// chapters can cross into another book. No chapters (a reader's
+    /// chapter no English chapter holds) read nothing, and show the empty
+    /// page. Reads the databases, so never on main.
+    nonisolated static func read(
+        _ request: CommentaryPanelRequest,
+        bundled: BundledModuleDatabase,
+        user: ModuleDatabase
+    ) -> (coverage: Bool, rows: [CommentaryPanelRow])? {
+        if case .covering(let chapters) = request.chapters, chapters.isEmpty { return (true, []) }
+        var contents: [CommentaryPanelContent] = []
+        for book in request.chapters.books(asking: request.book) {
+            let fromBundle = try? bundled.commentaryPanelPages(
+                seriesFull: request.series, bookNumber: book, chapters: request.chapters
+            )
+            if Task.isCancelled { return nil }
+            let content = fromBundle ?? (try? user.commentaryPanelPages(
+                seriesFull: request.series, bookNumber: book, chapters: request.chapters
+            ))
+            if Task.isCancelled { return nil }
+            if let content { contents.append(content) }
+        }
+        guard !contents.isEmpty else { return (false, []) }
+        // Throws only when cancelled.
+        guard let rows = try? rows(contents, fontSize: request.fontSize) else { return nil }
+        return (true, rows)
     }
 
     /// The pages of a run of numbered chapters (`load(in:book:series:chapters:)`).

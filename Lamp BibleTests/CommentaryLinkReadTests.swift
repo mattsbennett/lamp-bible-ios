@@ -335,6 +335,10 @@ final class CommentaryLinkReadTests: XCTestCase {
         }
         defaults.set(series, forKey: "selectedCommentarySeries")
         defaults.set(ToolPanelMode.notes.rawValue, forKey: "toolPanelMode")
+        // As an earlier panel would have: a hosted panel never redraws
+        // after its first frame, so it must know its reader's numbering
+        // there, or it waits for it.
+        _ = CommentaryReaderNumbering.read(translationID: UserDatabase.shared.getSettings().readerTranslation)
         let landings = CommentaryLandings.shared
         landings.land(note, readerStart: 43_001_001)
         let serial = try XCTUnwrap(landings.pending?.serial)
