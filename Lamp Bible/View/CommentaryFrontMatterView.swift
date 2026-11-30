@@ -355,11 +355,15 @@ struct CommentaryFrontMatterList: View {
     let text: LampToolText
     let onOpen: (CommentaryFrontMatterPlace) -> Void
 
-    /// A section in the list, and how far it is indented.
+    /// A section in the list, and how far below the list's top it is.
     struct Entry: Identifiable {
         let section: LampCommentaryFrontMatterSection
         let level: Int
         var id: String { section.id }
+        /// How many steps it is indented: its level, up to `maxIndent`, so a
+        /// section nested deep keeps room for its title (found by Codex).
+        var indent: Int { min(level, Self.maxIndent) }
+        static let maxIndent = 4
     }
 
     static func entries(_ contents: CommentaryFrontMatterContents, below sectionID: String?) -> [Entry] {
@@ -381,7 +385,7 @@ struct CommentaryFrontMatterList: View {
             }
             Divider()
             ForEach(Self.entries(contents, below: below)) { entry in
-                let indent = CGFloat(entry.level) * style.fontSize * 1.1
+                let indent = CGFloat(entry.indent) * style.fontSize * 1.1
                 Button {
                     onOpen(contents.place(of: entry.section))
                 } label: {

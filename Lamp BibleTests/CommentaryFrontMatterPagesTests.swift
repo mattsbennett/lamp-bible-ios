@@ -349,6 +349,30 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
         }
     }
 
+    /// The bundle's load stands where it opens something; where it says
+    /// missing, the user's database is asked, as a module installed under a
+    /// bundled module's id has its front matter only there.
+    func testTheBundleGivesWayWhereItHasNoSuchSection() {
+        let contents = Self.fixtureSections
+        var asked = 0
+        func user(_ load: CommentaryFrontMatterLoad?) -> () -> CommentaryFrontMatterLoad? {
+            { asked += 1; return load }
+        }
+        let fromUser = CommentaryFrontMatterPages.preferring(.missing(contents), else: user(.top(contents)))
+        guard case .top? = fromUser else { return XCTFail("the user's load: \(String(describing: fromUser))") }
+        guard case .missing(_?)? = CommentaryFrontMatterPages.preferring(.missing(contents), else: user(nil)) else {
+            return XCTFail("the bundle's missing stands where the user's database has no volume")
+        }
+        asked = 0
+        guard case .top? = CommentaryFrontMatterPages.preferring(.top(contents), else: user(.missing(nil))) else {
+            return XCTFail("the bundle's load stands")
+        }
+        XCTAssertEqual(asked, 0, "the user's database isn't asked")
+        guard case .missing(nil)? = CommentaryFrontMatterPages.preferring(nil, else: user(.missing(nil))) else {
+            return XCTFail("nowhere")
+        }
+    }
+
     // MARK: 6. The bundle
 
     /// Each bundled series has its books and no front matter, which the
@@ -398,6 +422,15 @@ final class CommentaryFrontMatterViewTests: XCTestCase {
         XCTAssertEqual(CommentaryFrontMatterList.entries(Self.contents, below: "themes").map(\.level), [0])
         let all = CommentaryFrontMatterList.entries(Self.contents, below: nil)
         XCTAssertEqual(all.map(\.level), [0, 1, 1, 2, 0])
+
+        // A section nested deep is indented no further than four steps.
+        let deep = CommentaryFrontMatterContents(
+            moduleID: "M", bookNumber: 43, seriesName: "Notes", volumeTitle: "John",
+            sections: (0..<8).map { Self.section("s\($0)", parent: $0 == 0 ? nil : "s\($0 - 1)", depth: $0, order: $0) }
+        )
+        let entries = CommentaryFrontMatterList.entries(deep, below: nil)
+        XCTAssertEqual(entries.map(\.level), Array(0..<8))
+        XCTAssertEqual(entries.map(\.indent), [0, 1, 2, 3, 4, 4, 4, 4])
     }
 
     /// A passage tapped on a page opens at its citation, with the page's
