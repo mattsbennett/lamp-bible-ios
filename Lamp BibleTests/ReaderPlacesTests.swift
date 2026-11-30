@@ -233,6 +233,31 @@ final class ReaderPlacesTests: XCTestCase {
         )
     }
 
+    /// The reader a search's verse opens in: standalone, its own reader in
+    /// the translation the verses were shown in; in a sheet, the reader it
+    /// was opened over, which a lexicon's search names, as it searches
+    /// another translation (found by Codex).
+    func testASearchsVerseOpensInTheReaderItGoesTo() {
+        XCTAssertEqual(SearchView.readerTranslation(standalone: true, shown: "LXX", searched: "KJV", hostReader: "ESV"), "LXX")
+        XCTAssertEqual(SearchView.readerTranslation(standalone: true, shown: nil, searched: "KJV", hostReader: nil), "KJV")
+        XCTAssertEqual(SearchView.readerTranslation(standalone: false, shown: "LXX", searched: "KJV", hostReader: "WLC"), "WLC")
+        XCTAssertEqual(SearchView.readerTranslation(standalone: false, shown: nil, searched: "KJV", hostReader: nil), "KJV")
+    }
+
+    /// A writing in a sheet with no reader of its host's to move opens a
+    /// verse as a link to it, the sheet closed first so the reader isn't
+    /// left under it (found by Codex).
+    @MainActor
+    func testAWritingsSheetClosesBeforeItsVerseOpens() throws {
+        var steps: [String] = []
+        let url = try XCTUnwrap(URL(string: "lampbible://verse/19003000"))
+        DevotionalView.openThroughLink(url, closingHost: { steps.append("close") }) { steps.append("open \($0.absoluteString)") }
+        XCTAssertEqual(steps, ["close", "open lampbible://verse/19003000"])
+        steps = []
+        DevotionalView.openThroughLink(url, closingHost: nil) { steps.append("open \($0.absoluteString)") }
+        XCTAssertEqual(steps, ["open lampbible://verse/19003000"])
+    }
+
     /// Open in Reader is offered only once the verse is found in the host's
     /// reader: not while that is read, and not where the reader has nowhere
     /// to show it (an Old Testament verse in a New Testament alone), so the

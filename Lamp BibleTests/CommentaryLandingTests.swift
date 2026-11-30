@@ -139,6 +139,8 @@ final class CommentaryLandingListTests: XCTestCase {
         settle()
         XCTAssertEqual(controller.indexAtReadingLine(), 0)
 
+        // A short hold, over by the time the checks below run.
+        controller.landingHold = 0.3
         controller.land(at: 2)
         settle()
         XCTAssertEqual(controller.indexAtReadingLine(), 2, "landed on the second row at 1:5")
@@ -158,6 +160,17 @@ final class CommentaryLandingListTests: XCTestCase {
         controller.scrollToVerse(43_001_005)
         settle()
         XCTAssertEqual(controller.indexAtReadingLine(), 1)
+
+        // Just landed, the reader's jump reports its verse in its own
+        // numbering, which may name another row: the landed row stands
+        // through it (found by Codex).
+        controller.landingHold = 5
+        controller.land(at: 2)
+        settle()
+        XCTAssertEqual(controller.indexAtReadingLine(), 2)
+        controller.scrollToVerse(43_001_012)
+        settle()
+        XCTAssertEqual(controller.indexAtReadingLine(), 2, "the reader's jump undid the landing")
     }
 
     /// The window drawn, kept as an attachment and, where the host allows,

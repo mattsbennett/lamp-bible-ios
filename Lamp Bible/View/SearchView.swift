@@ -284,6 +284,10 @@ struct SearchView: View {
 
     // GRDB translation ID - if set, will use GRDB for searches
     var providedTranslationId: String?
+    /// In a sheet, the translation the reader it was opened over shows,
+    /// where the host searches another (a lexicon's search): a verse is
+    /// mapped into it. Nil: the search's.
+    var hostReaderTranslationId: String? = nil
 
     var initialSearchText: String = ""
     var initialSearchMode: SearchMode? = nil  // If set, overrides persisted mode on appear
@@ -324,10 +328,12 @@ struct SearchView: View {
         initialSearchText: String = "",
         initialSearchMode: SearchMode? = nil,
         initialSearchScope: SearchScope? = nil,
-        fontSize: Int = 18
+        fontSize: Int = 18,
+        readerTranslationId: String? = nil
     ) {
         self.isPresentedBinding = isPresented
         self.providedTranslationId = translationId
+        self.hostReaderTranslationId = readerTranslationId
         self.requestScrollToVerseIdBinding = requestScrollToVerseId
         self.requestScrollAnimatedBinding = requestScrollAnimated
         self.initialSearchText = initialSearchText
@@ -2112,19 +2118,37 @@ struct SearchView: View {
     /// it was opened over, in its translation, which a verse shown in
     /// another is mapped into.
     private func resultsReader(shown: String?) -> ReaderDestination {
+        let translation = Self.readerTranslation(
+            standalone: isStandaloneMode, shown: shown, searched: translationId, hostReader: hostReaderTranslationId
+        )
         if isStandaloneMode {
-            let translation = shown ?? translationId
             return ReaderDestination(translationID: translation) { verse in
                 navigateToVerse(verse, translationId: translation)
             }
         }
-        return ReaderDestination(translationID: translationId, open: navigateToHighlightedVerse)
+        return ReaderDestination(translationID: translation, open: navigateToHighlightedVerse)
     }
 
     /// The reader a verse opens in from the analysis: the one this search
     /// opens (standalone, in the search's translation) or was opened over.
     private var analysisReader: ReaderDestination {
-        ReaderDestination(translationID: translationId, open: navigateToHighlightedVerse)
+        ReaderDestination(
+            translationID: Self.readerTranslation(
+                standalone: isStandaloneMode, shown: nil, searched: translationId, hostReader: hostReaderTranslationId
+            ),
+            open: navigateToHighlightedVerse
+        )
+    }
+
+    /// The translation the reader a verse opens in shows. Standalone, the
+    /// search opens a reader of its own in the translation the verses were
+    /// shown in (`shown`, when they came from another than the one
+    /// searched), else the one searched. In a sheet, the reader it was
+    /// opened over: the host's word for it, else the one searched, which
+    /// is the reader's own where the reader opened the search.
+    static func readerTranslation(standalone: Bool, shown: String?, searched: String, hostReader: String?) -> String {
+        if standalone { return shown ?? searched }
+        return hostReader ?? searched
     }
 
     /// Navigate to a highlighted verse by verseId

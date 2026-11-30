@@ -258,6 +258,26 @@ final class CommentaryLinkReadTests: XCTestCase {
         XCTAssertNil(manager.pendingVerseId)
     }
 
+    /// A link from outside handled while a commentary link is still being
+    /// read supersedes it: the verse opens, and the note read before it
+    /// opens nothing after it (found by Codex).
+    @MainActor
+    func testALaterLinkFromOutsideSupersedesACommentaryRead() async throws {
+        let id = try await installBoth("LNKY")[0]
+        let manager = DeepLinkManager.shared
+        manager.pendingCommentaryPage = nil
+        manager.clearPending()
+        defer {
+            manager.pendingCommentaryPage = nil
+            manager.clearPending()
+        }
+        manager.handleURL(try XCTUnwrap(URL(string: "lampbible://commentary?module=\(id)&sv=43001001&unit=prologue")))
+        manager.handleURL(try XCTUnwrap(URL(string: "lampbible://verse/43003016")))
+        XCTAssertEqual(manager.pendingVerseId, 43_003_016)
+        try await Task.sleep(for: .seconds(2))
+        XCTAssertNil(manager.pendingCommentaryPage, "the superseded note opened")
+    }
+
     /// A module this database doesn't hold is left to the next, with only
     /// the book lookup made: core's resolver would answer its passage here.
     /// Held by neither database, the link opens its passage.

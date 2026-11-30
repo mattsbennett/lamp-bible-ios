@@ -337,3 +337,55 @@ no other build running; 5 timed runs after one traced):
 Genesis's opening section, ESVSB's largest kind, costs 20 statements and
 2 ms: no index is wanted. A phone runs Debug builds of the app but core's
 statements are SQLite's, so the count, not the Swift, is what scales.
+
+## Review of items 6–7 (Codex, against 818cbf5)
+
+Fixed, each with a test that bites:
+- **The reader's jump undid a landing** where its numbering differs from
+  the rows' (a Hebrew-numbered reader's Psalm 3:3 is the English 3:2): the
+  list now holds a landed row for `landingHold` (1.5 s) against the
+  reader's verse. `CommentaryLandingListTests` (bit: without the hold the
+  reader's verse moved it to row 4).
+- **A lexicon's search mapped into the search's translation**, not the
+  reader it opens: `SearchView(…readerTranslationId:)` and
+  `LexiconSearchSheet.readerTranslationId` carry the host's reader;
+  `SearchView.readerTranslation(standalone:shown:searched:hostReader:)`.
+  `ReaderPlacesTests.testASearchsVerseOpensInTheReaderItGoesTo` (bit: the
+  search's translation came back).
+- **A linked writing's sheet stayed over the reader** its note's (or
+  preview's) arrow opened by a link: `DevotionalView.closeHost`, given by
+  `LinkedWritingSheet`, closes it first (`openThroughLink`).
+  `ReaderPlacesTests.testAWritingsSheetClosesBeforeItsVerseOpens` (bit: the
+  link opened with the sheet left up).
+- **A commentary link's read outlived a later link** from outside: every
+  `handleURL` cancels one in flight.
+  `CommentaryLinkReadTests.testALaterLinkFromOutsideSupersedesACommentaryRead`
+  (bit: the superseded note opened after the verse).
+
+Left:
+- **The panel shows the reader's chapter, not the note's.** Trigger: a
+  reader whose chapters differ from English where the note sits (Malachi
+  4:1 is the Hebrew 3:19; the Septuagint's Psalms), or a note filed under
+  no chapter. Impact: the reader moves and the panel shows that chapter's
+  commentary, but the landing finds no row and is dropped after 15 s.
+  Stays: the panel reads commentary by the reader's chapter number in every
+  case, not only after a landing; loading the note's own chapter is a
+  change to what the panel shows, for core's verse mapping to answer
+  (which commentary chapter a reader's chapter shows).
+- **An outside link's sheet can't show over another root sheet.** Trigger:
+  a commentary link arriving while a writing or reader-chat sheet is up.
+  Impact: the note appears once that sheet is closed. Stays: the same holds
+  for a reader chat a notification opens; routing either through whatever
+  is presented is its own change.
+- **The arrow picks the panel's volume by series name.** Trigger: an
+  installed commentary whose series name and Bible book match a bundled
+  one of another module. Impact: the panel shows the bundled volume and the
+  landing finds no row. Stays: the panel itself has no way to choose a
+  module under one series name; none is known to collide.
+- **Landings are one for the app.** Trigger: two windows (iPad) each with a
+  panel, the arrow tapped in one. Impact: the other window's panel could
+  take the landing if its rows for that series and book publish first.
+  Stays: rare, harmless (a scroll), and it expires in 15 s.
+
+No second round was needed by the rule for the P3s; one ran because the
+writing-sheet fix answers a P2 in ordinary use (below).

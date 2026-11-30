@@ -74,7 +74,10 @@ struct LinkedWritingSheet: View {
                 devotional: linked.devotional,
                 moduleId: linked.moduleId,
                 onNavigateToVerse: onNavigateToVerse,
-                opensAssistant: linked.opensAssistant
+                opensAssistant: linked.opensAssistant,
+                // A verse opened through a link opens the reader under this
+                // sheet: closed first, so the reader is what's seen.
+                closeHost: { dismiss() }
             )
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -229,7 +232,11 @@ struct DevotionalView: View {
         case error
     }
 
-    init(devotional: Devotional, moduleId: String, initialMode: DevotionalViewMode = .read, onBack: (() -> Void)? = nil, onNavigateToVerse: ((Int) -> Void)? = nil, opensAssistant: Bool = false) {
+    /// Closes the sheet the writing is in, where it is in one.
+    var closeHost: (() -> Void)? = nil
+
+    init(devotional: Devotional, moduleId: String, initialMode: DevotionalViewMode = .read, onBack: (() -> Void)? = nil, onNavigateToVerse: ((Int) -> Void)? = nil, opensAssistant: Bool = false, closeHost: (() -> Void)? = nil) {
+        self.closeHost = closeHost
         self.opensAssistant = opensAssistant
         self.initialDevotional = devotional
         self.moduleId = moduleId
@@ -423,9 +430,7 @@ struct DevotionalView: View {
                 onNavigateToVerse: onNavigateToVerse ?? { verseId in
                     // As the preview's arrow: a verse link, naming no
                     // translation, opens the reader in its own.
-                    if let url = buildVerseURL(verseId: verseId, translationId: nil) {
-                        openURL(url)
-                    }
+                    Self.openThroughLink(buildVerseURL(verseId: verseId, translationId: nil), closingHost: closeHost) { openURL($0) }
                 }
             )
         }
@@ -438,8 +443,8 @@ struct DevotionalView: View {
                 translationId: effectiveTranslationId,
                 onNavigateToVerse: onNavigateToVerse ?? { verseId in
                     // Use deep link URL when callback not provided
-                    if let url = buildVerseURL(verseId: verseId, translationId: itemTranslationId) {
-                        openURL(url)
+                    Self.openThroughLink(buildVerseURL(verseId: verseId, translationId: itemTranslationId), closingHost: closeHost) {
+                        openURL($0)
                     }
                 },
                 // A writing's references, and a commentary's it links to,
@@ -2262,6 +2267,15 @@ struct DevotionalView: View {
         case .external(let externalUrl):
             UIApplication.shared.open(externalUrl)
         }
+    }
+
+    /// A verse opened as a link to it, with no reader of the host's to move:
+    /// the sheet the writing is in closed first, so the reader the link
+    /// opens isn't left under it (found by Codex).
+    static func openThroughLink(_ url: URL?, closingHost closeHost: (() -> Void)?, open: (URL) -> Void) {
+        guard let url else { return }
+        closeHost?()
+        open(url)
     }
 
     /// A commentary place a writing links to: its note, or a section of front
