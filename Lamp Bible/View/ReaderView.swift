@@ -897,191 +897,46 @@ struct ChapterTextView: UIViewRepresentable {
 
             // Verse text - check for Strong's annotations
             if let annotations = verse.annotations, !annotations.isEmpty {
-                // New GRDB annotation format - render with offset-based annotations
-                let verseText = verse.text
-                var currentIndex = 0
-
-                // Sort annotations: by start position, then by priority (strongs first for interactivity)
-                let sortedAnnotations = annotations.sorted { a, b in
-                    if a.start != b.start {
-                        return a.start < b.start
+                // Offset-based annotations, sliced by code point as they count
+                for run in TranslationVerseText.runs(of: verse.text, annotations: annotations) {
+                    var attributes = verseTextAttributes
+                    if run.isRedLetter {
+                        attributes[.foregroundColor] = UIColor.lampWordsOfChrist
                     }
-                    // When same start, prefer strongs (interactive) over styling annotations
-                    let priorityA = a.type == .strongs ? 0 : 1
-                    let priorityB = b.type == .strongs ? 0 : 1
-                    return priorityA < priorityB
-                }
-
-                // Find the active red letter range (if any) to apply styling to strongs words
-                let redLetterRanges = annotations.filter { $0.type == .redLetter }.map { ($0.start, $0.end) }
-                func isInRedLetter(_ index: Int) -> Bool {
-                    redLetterRanges.contains { $0.0 <= index && index < $0.1 }
-                }
-
-                // Group overlapping Strong's annotations by position to collect multiple Strong's numbers
-                var strongsGrouped: [Int: (end: Int, strongs: [String], morphology: String?)] = [:]
-                for annotation in sortedAnnotations where annotation.type == .strongs {
-                    if var existing = strongsGrouped[annotation.start] {
-                        if let s = annotation.data?.strongs {
-                            existing.strongs.append(s)
-                        }
-                        strongsGrouped[annotation.start] = existing
-                    } else {
-                        strongsGrouped[annotation.start] = (
-                            end: annotation.end,
-                            strongs: annotation.data?.strongs.map { [$0] } ?? [],
-                            morphology: annotation.data?.morphology
+                    switch run.kind {
+                    case .strongs(let strongs, let morphology):
+                        attributes[.strongsWord] = AnnotatedWord(
+                            text: run.text,
+                            strongs: strongs,
+                            morphology: morphology,
+                            isAnnotated: !strongs.isEmpty
                         )
-                    }
-                }
-
-                for annotation in sortedAnnotations {
-                    // Skip red letter annotations - we handle them by checking ranges for other annotations
-                    if annotation.type == .redLetter {
-                        continue
-                    }
-
-                    // Skip annotations that start before current position (overlapping)
-                    if annotation.start < currentIndex {
-                        continue
-                    }
-
-                    // Add plain text before this annotation
-                    // Must split at red-letter boundaries to apply correct styling
-                    if annotation.start > currentIndex {
-                        var segmentStart = currentIndex
-                        let segmentEnd = min(annotation.start, verseText.count)
-
-                        while segmentStart < segmentEnd {
-                            // Find the next boundary (red-letter start or end)
-                            var nextBoundary = segmentEnd
-                            for (rlStart, rlEnd) in redLetterRanges {
-                                if rlStart > segmentStart && rlStart < nextBoundary {
-                                    nextBoundary = rlStart
-                                }
-                                if rlEnd > segmentStart && rlEnd < nextBoundary {
-                                    nextBoundary = rlEnd
-                                }
-                            }
-
-                            let startIdx = verseText.index(verseText.startIndex, offsetBy: segmentStart)
-                            let endIdx = verseText.index(verseText.startIndex, offsetBy: nextBoundary)
-                            let plainPart = String(verseText[startIdx..<endIdx])
-
-                            var plainAttributes = verseTextAttributes
-                            if isInRedLetter(segmentStart) {
-                                plainAttributes[.foregroundColor] = UIColor.lampWordsOfChrist
-                            }
-                            result.append(NSAttributedString(string: plainPart, attributes: plainAttributes))
-
-                            segmentStart = nextBoundary
-                        }
-                    }
-
-                    // Add annotated text
-                    let annotationStartIdx = verseText.index(verseText.startIndex, offsetBy: min(annotation.start, verseText.count))
-                    let annotationEndIdx = verseText.index(verseText.startIndex, offsetBy: min(annotation.end, verseText.count))
-                    let annotatedText = String(verseText[annotationStartIdx..<annotationEndIdx])
-
-                    // Check if this annotation is within a red letter range
-                    let inRedLetter = isInRedLetter(annotation.start)
-
-                    switch annotation.type {
-                    case .strongs:
-                        // Get all Strong's numbers from overlapping annotations at this position
-                        let grouped = strongsGrouped[annotation.start]
-                        let strongsArray: [String] = grouped?.strongs ?? []
-                        let annotatedWord = AnnotatedWord(
-                            text: annotatedText,
-                            strongs: strongsArray,
-                            morphology: grouped?.morphology,
-                            isAnnotated: !strongsArray.isEmpty
-                        )
-                        var strongsAttributes = verseTextAttributes
-                        strongsAttributes[.strongsWord] = annotatedWord
-
-                        // Apply red letter color if in red letter range
-                        if inRedLetter {
-                            strongsAttributes[.foregroundColor] = UIColor.lampWordsOfChrist
-                        }
-
                         if showStrongsHints {
-                            strongsAttributes[.underlineStyle] = NSUnderlineStyle.single.rawValue
-                            strongsAttributes[.underlineColor] = UIColor.secondaryLabel.withAlphaComponent(0.4)
+                            attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue
+                            attributes[.underlineColor] = UIColor.secondaryLabel.withAlphaComponent(0.4)
                         }
-
-                        result.append(NSAttributedString(string: annotatedText, attributes: strongsAttributes))
-
-                    case .redLetter:
-                        // Red letter is handled separately via isInRedLetter - shouldn't reach here
-                        break
+                        result.append(NSAttributedString(string: run.text, attributes: attributes))
 
                     case .added:
-                        var addedAttributes = verseTextAttributes
-                        addedAttributes[.font] = bodyFont(fontSize, italic: true)
-                        if inRedLetter {
-                            addedAttributes[.foregroundColor] = UIColor.lampWordsOfChrist
-                        }
-                        result.append(NSAttributedString(string: annotatedText, attributes: addedAttributes))
+                        attributes[.font] = bodyFont(fontSize, italic: true)
+                        result.append(NSAttributedString(string: run.text, attributes: attributes))
 
                     case .divineName:
-                        var divineNameAttributes = verseTextAttributes
-                        if inRedLetter {
-                            divineNameAttributes[.foregroundColor] = UIColor.lampWordsOfChrist
-                        }
                         // The divine name (LORD, GOD) in small capitals, as printed
                         // Bibles set it: the first letter full height, the rest small.
-                        let initial = String(annotatedText.prefix(1))
-                        let rest = String(annotatedText.dropFirst())
-                        result.append(NSAttributedString(string: initial, attributes: divineNameAttributes))
+                        let initial = String(run.text.prefix(1))
+                        let rest = String(run.text.dropFirst())
+                        result.append(NSAttributedString(string: initial, attributes: attributes))
                         if !rest.isEmpty {
-                            var smallCapAttributes = divineNameAttributes
+                            var smallCapAttributes = attributes
                             smallCapAttributes[.font] = smallCapitals(bodyFont(fontSize))
                             smallCapAttributes[.kern] = fontSize * 0.03
                             result.append(NSAttributedString(string: rest, attributes: smallCapAttributes))
                         }
 
-                    default:
-                        // footnote, selah, variant - render as plain text (with red letter if applicable)
-                        var defaultAttributes = verseTextAttributes
-                        if inRedLetter {
-                            defaultAttributes[.foregroundColor] = UIColor.lampWordsOfChrist
-                        }
-                        result.append(NSAttributedString(string: annotatedText, attributes: defaultAttributes))
-                    }
-
-                    currentIndex = annotation.end
-                }
-
-                // Add remaining plain text after last annotation
-                // Must split at red-letter boundaries to apply correct styling
-                if currentIndex < verseText.count {
-                    var segmentStart = currentIndex
-                    let segmentEnd = verseText.count
-
-                    while segmentStart < segmentEnd {
-                        // Find the next boundary (red-letter start or end)
-                        var nextBoundary = segmentEnd
-                        for (rlStart, rlEnd) in redLetterRanges {
-                            if rlStart > segmentStart && rlStart < nextBoundary {
-                                nextBoundary = rlStart
-                            }
-                            if rlEnd > segmentStart && rlEnd < nextBoundary {
-                                nextBoundary = rlEnd
-                            }
-                        }
-
-                        let startIdx = verseText.index(verseText.startIndex, offsetBy: segmentStart)
-                        let endIdx = verseText.index(verseText.startIndex, offsetBy: nextBoundary)
-                        let plainPart = String(verseText[startIdx..<endIdx])
-
-                        var plainAttributes = verseTextAttributes
-                        if isInRedLetter(segmentStart) {
-                            plainAttributes[.foregroundColor] = UIColor.lampWordsOfChrist
-                        }
-                        result.append(NSAttributedString(string: plainPart, attributes: plainAttributes))
-
-                        segmentStart = nextBoundary
+                    case .plain, .other:
+                        // A footnote's, selah's or variant's words are drawn as text
+                        result.append(NSAttributedString(string: run.text, attributes: attributes))
                     }
                 }
             } else if hasStrongsAnnotations(verse.text) {

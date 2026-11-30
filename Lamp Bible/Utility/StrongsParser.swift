@@ -7,6 +7,7 @@
 
 import Foundation
 import LampCore
+import LampModuleKit
 
 /// Represents a word or segment from an annotated verse
 struct AnnotatedWord: Identifiable {
@@ -89,4 +90,154 @@ func stripStrongsAnnotations(_ text: String) -> String {
 
     let words = parseAnnotatedVerse(text)
     return words.map { $0.text }.joined()
+}
+
+// MARK: - Offsets into a translation verse
+
+extension LampVerseOffsets {
+    /// The code points of every Character a stored range touches: its start
+    /// moved back to the start of the Character it falls in, its end on to
+    /// the end of its own, so a range never splits a letter from its points.
+    /// Core's collector writes ranges on Character boundaries; only outside
+    /// data falls inside one. Nil where either end is outside the text or
+    /// they are out of order.
+    func scalarsCoveringCharacters(from start: Int, to end: Int) -> Range<Int>? {
+        guard start <= end,
+              let first = characterOffset(ofScalar: start),
+              let lower = scalarOffset(ofCharacter: first),
+              let last = characterOffset(ofScalar: end)
+        else { return nil }
+        if isCharacterBoundary(scalar: end) { return lower..<end }
+        guard let upper = scalarOffset(ofCharacter: last + 1) else { return nil }
+        return lower..<upper
+    }
+
+    /// The text of a range of code points.
+    func string(_ scalars: Range<Int>) -> String {
+        substring(fromScalar: scalars.lowerBound, to: scalars.upperBound) ?? ""
+    }
+
+    /// A stored offset held to the text, as the reader always has: one past
+    /// the end is the end.
+    func clamped(_ offset: Int) -> Int {
+        min(max(offset, 0), scalarCount)
+    }
+}
+
+/// A piece of a translation verse as the reader draws it: plain, or one
+/// annotation's words, with whether it falls in the words of Christ.
+struct TranslationVerseRun: Equatable {
+    enum Kind: Equatable {
+        case plain
+        /// Words tagged with Strong's numbers; every tag that starts with
+        /// them, so a word tagged twice opens both.
+        case strongs([String], morphology: String?)
+        case added
+        case divineName
+        /// A footnote's, a selah's or a variant's words, drawn as text.
+        case other
+    }
+
+    let text: String
+    let kind: Kind
+    let isRedLetter: Bool
+}
+
+enum TranslationVerseText {
+    /// A verse's text in the pieces the reader draws, each annotation's
+    /// words sliced where its offsets put them. The offsets count code
+    /// points (`LampVerseOffsets`); counted as Characters they landed words
+    /// early in pointed Hebrew and decomposed Greek, and a tap opened the
+    /// wrong word. One inside a Character takes in the whole Character.
+    /// The pieces read as the verse's text, every code point once.
+    static func runs(of text: String, annotations: [VerseAnnotation]) -> [TranslationVerseRun] {
+        let offsets = LampVerseOffsets(text)
+        func covering(_ annotation: VerseAnnotation) -> Range<Int>? {
+            offsets.scalarsCoveringCharacters(from: offsets.clamped(annotation.start), to: offsets.clamped(annotation.end))
+        }
+
+        // By where they start; at the same place a Strong's tag first, which
+        // can be tapped, before a styling one.
+        let placed = annotations.compactMap { annotation in covering(annotation).map { (annotation, $0) } }
+            .sorted { a, b in
+                if a.1.lowerBound != b.1.lowerBound { return a.1.lowerBound < b.1.lowerBound }
+                return (a.0.type == .strongs ? 0 : 1) < (b.0.type == .strongs ? 0 : 1)
+            }
+
+        let redLetter = placed.filter { $0.0.type == .redLetter }.map(\.1)
+        func isRedLetter(_ offset: Int) -> Bool {
+            redLetter.contains { $0.contains(offset) }
+        }
+
+        // Every Strong's number tagged on the words starting at one place
+        var strongsByStart: [Int: (strongs: [String], morphology: String?)] = [:]
+        for (annotation, range) in placed where annotation.type == .strongs {
+            if var existing = strongsByStart[range.lowerBound] {
+                if let strongs = annotation.data?.strongs { existing.strongs.append(strongs) }
+                strongsByStart[range.lowerBound] = existing
+            } else {
+                strongsByStart[range.lowerBound] = (
+                    annotation.data?.strongs.map { [$0] } ?? [],
+                    annotation.data?.morphology
+                )
+            }
+        }
+
+        var runs: [TranslationVerseRun] = []
+        // Plain text, split where the words of Christ begin and end
+        func appendPlain(_ range: Range<Int>) {
+            var start = range.lowerBound
+            while start < range.upperBound {
+                var next = range.upperBound
+                for words in redLetter {
+                    if words.lowerBound > start, words.lowerBound < next { next = words.lowerBound }
+                    if words.upperBound > start, words.upperBound < next { next = words.upperBound }
+                }
+                runs.append(TranslationVerseRun(text: offsets.string(start..<next), kind: .plain, isRedLetter: isRedLetter(start)))
+                start = next
+            }
+        }
+
+        var current = 0
+        for (annotation, range) in placed where annotation.type != .redLetter {
+            // One overlapping words already drawn is passed over.
+            guard range.lowerBound >= current else { continue }
+            appendPlain(current..<range.lowerBound)
+            let kind: TranslationVerseRun.Kind
+            switch annotation.type {
+            case .strongs:
+                let grouped = strongsByStart[range.lowerBound]
+                kind = .strongs(grouped?.strongs ?? [], morphology: grouped?.morphology)
+            case .added: kind = .added
+            case .divineName: kind = .divineName
+            default: kind = .other
+            }
+            if !range.isEmpty {
+                runs.append(TranslationVerseRun(text: offsets.string(range), kind: kind, isRedLetter: isRedLetter(range.lowerBound)))
+            }
+            current = range.upperBound
+        }
+        appendPlain(current..<offsets.scalarCount)
+        return runs
+    }
+
+    /// A verse's text in pieces, the words of `annotations` marked: a Strong's
+    /// search's hits. Overlapping ones are marked as one.
+    static func pieces(of text: String, marking annotations: [VerseAnnotation]) -> [(text: String, isMarked: Bool)] {
+        let offsets = LampVerseOffsets(text)
+        let ranges = annotations
+            .compactMap { offsets.scalarsCoveringCharacters(from: offsets.clamped($0.start), to: offsets.clamped($0.end)) }
+            .sorted { $0.lowerBound < $1.lowerBound }
+        var pieces: [(text: String, isMarked: Bool)] = []
+        var current = 0
+        for range in ranges {
+            let lower = max(range.lowerBound, current)
+            guard range.upperBound > lower else { continue }
+            if lower > current { pieces.append((offsets.string(current..<lower), false)) }
+            pieces.append((offsets.string(lower..<range.upperBound), true))
+            current = range.upperBound
+        }
+        if current < offsets.scalarCount { pieces.append((offsets.string(current..<offsets.scalarCount), false)) }
+        return pieces
+    }
 }

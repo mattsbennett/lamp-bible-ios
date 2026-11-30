@@ -2266,11 +2266,13 @@ struct VerseAnnotationData: Codable {
     var lemma: String?          // Original language lemma
 }
 
-/// Inline annotation within verse text
+/// Inline annotation within verse text. `start` and `end` count code points
+/// (Unicode scalars), as core's collector writes them: place them through
+/// `LampVerseOffsets` (`TranslationVerseText`), never by Character.
 struct VerseAnnotation: Codable {
     var type: VerseAnnotationType
-    var start: Int              // Character offset start position in clean text
-    var end: Int                // Character offset end position in clean text
+    var start: Int              // Code-point offset where the words start in clean text
+    var end: Int                // Code-point offset where they end
     var text: String?           // The annotated text itself
     var data: VerseAnnotationData?
 }
@@ -2290,7 +2292,7 @@ struct VerseFootnote: Codable, Identifiable {
 /// Reference to a footnote with position in clean text
 struct VerseFootnoteRef: Codable {
     var id: String              // Matches footnote.id
-    var offset: Int             // Character offset in clean text
+    var offset: Int             // Code-point offset in clean text
 }
 
 /// Poetry formatting for a verse

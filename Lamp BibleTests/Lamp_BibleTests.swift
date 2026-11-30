@@ -6,6 +6,7 @@
 //
 
 import XCTest
+import SwiftUI
 import WebKit
 import GRDB
 import LampCore
@@ -12020,6 +12021,196 @@ final class ChapterTextViewKeyTests: XCTestCase {
             verses: [TranslationVerse(translationId: "test", ref: 19_119_001, book: 19, chapter: 119, verse: 1, text: "Blessed")],
             headings: headings, fontSize: 17, bookName: "Psalms", chapter: 119,
             showBookTitle: false, showStrongsHints: false, highlightsByVerse: [:],
+// MARK: - Offsets into a translation verse
+
+/// A translation verse's tags count code points, as core's collector, its
+/// readers and the converters write them. Pointed Hebrew and polytonic Greek
+/// written with separate marks have far more code points than Characters,
+/// so a tag counted in Characters lands on the wrong word.
+final class TranslationVerseOffsetTests: XCTestCase {
+    /// Genesis 1:1's first three words as TAHOT writes them: 12, 7 and 9
+    /// code points, 6, 3 and 4 Characters.
+    private let bereshit = "\u{05D1}\u{05BC}\u{05B0}\u{05E8}\u{05B5}\u{05D0}\u{05E9}\u{05C1}\u{05B4}\u{0596}\u{05D9}\u{05EA}"
+    private let bara = "\u{05D1}\u{05BC}\u{05B8}\u{05E8}\u{05B8}\u{05A3}\u{05D0}"
+    private let elohim = "\u{05D0}\u{05B1}\u{05DC}\u{05B9}\u{05D4}\u{05B4}\u{0591}\u{05D9}\u{05DD}"
+    private var hebrew: String { "\(bereshit) \(bara) \(elohim)" }
+
+    private func tag(_ start: Int, _ end: Int, _ strongs: String) -> VerseAnnotation {
+        VerseAnnotation(type: .strongs, start: start, end: end, text: nil, data: VerseAnnotationData(strongs: strongs))
+    }
+
+    private func tagged(_ runs: [TranslationVerseRun]) -> [String] {
+        runs.compactMap { run in
+            guard case .strongs(let strongs, _) = run.kind else { return nil }
+            return "\(run.text)=\(strongs.joined(separator: ","))"
+        }
+    }
+
+    func testTheReaderDrawsEachHebrewTagOnItsOwnWord() {
+        XCTAssertNotEqual(hebrew.count, hebrew.unicodeScalars.count)
+        let runs = TranslationVerseText.runs(of: hebrew, annotations: [
+            tag(0, 12, "H7225"), tag(13, 20, "H1254"), tag(21, 30, "H430"),
+        ])
+        XCTAssertEqual(tagged(runs), ["\(bereshit)=H7225", "\(bara)=H1254", "\(elohim)=H430"])
+        XCTAssertEqual(runs.map(\.text).joined(), hebrew, "every code point drawn once")
+    }
+
+    /// John 1:1's opening with its breathings, accents and iota subscript as
+    /// marks of their own: 26 code points, 18 Characters.
+    func testTheReaderDrawsEachDecomposedGreekTagOnItsOwnWord() {
+        let greek = "Ἐν ἀρχῇ ἦν ὁ λόγος".decomposedStringWithCanonicalMapping
+        XCTAssertEqual(greek.unicodeScalars.count, 26)
+        XCTAssertEqual(greek.count, 18)
+        let runs = TranslationVerseText.runs(of: greek, annotations: [
+            tag(0, 3, "G1722"), tag(4, 11, "G746"), tag(12, 16, "G1510"), tag(17, 19, "G3588"), tag(20, 26, "G3056"),
+        ])
+        let words = greek.split(separator: " ").map(String.init)
+        XCTAssertEqual(tagged(runs), zip(words, ["G1722", "G746", "G1510", "G3588", "G3056"]).map { "\($0)=\($1)" })
+        XCTAssertEqual(runs.map(\.text).joined(), greek)
+    }
+
+    /// A range from outside data that starts between a letter and its points
+    /// and ends inside another letter takes in both letters whole.
+    func testARangeInsideALetterTakesInTheWholeLetter() {
+        // 2 falls inside בּ ְ (0..<3), 8 inside שׁ ִ ֖ (6..<10)
+        let runs = TranslationVerseText.runs(of: hebrew, annotations: [tag(2, 8, "H7225")])
+        let word = String(hebrew.unicodeScalars.prefix(10))
+        XCTAssertEqual(tagged(runs), ["\(word)=H7225"])
+        XCTAssertEqual(runs.first?.text, word, "nothing of the first letter is left before the word")
+        XCTAssertEqual(runs.map(\.text).joined(), hebrew)
+        XCTAssertTrue(runs.allSatisfy { $0.text.unicodeScalars.first.map { !$0.properties.isGraphemeExtend } ?? true },
+                      "no piece starts with a point parted from its letter")
+
+        let offsets = LampVerseOffsets(hebrew)
+        XCTAssertEqual(offsets.scalarsCoveringCharacters(from: 2, to: 8), 0..<10)
+        XCTAssertEqual(offsets.scalarsCoveringCharacters(from: 13, to: 20), 13..<20, "boundaries stay where they are")
+        XCTAssertEqual(offsets.scalarsCoveringCharacters(from: 4, to: 4), 3..<5, "an empty range inside a letter covers it")
+        XCTAssertNil(offsets.scalarsCoveringCharacters(from: 5, to: 31))
+    }
+
+    /// The words of Christ, the added words and the divine name keep their
+    /// pieces when the offsets count code points.
+    func testStylingRunsFollowCodePoints() {
+        let greek = "ἐγώ εἰμι".decomposedStringWithCanonicalMapping   // 5 + 1 + 5 code points, 8 Characters
+        let runs = TranslationVerseText.runs(of: greek + " the way", annotations: [
+            VerseAnnotation(type: .redLetter, start: 0, end: 11, text: nil, data: nil),
+            tag(6, 11, "G1510"),
+            VerseAnnotation(type: .added, start: 12, end: 15, text: nil, data: nil),
+        ])
+        XCTAssertEqual(runs.map(\.text), [String(greek.prefix(4)), "εἰμι".decomposedStringWithCanonicalMapping, " ", "the", " way"])
+        XCTAssertEqual(runs.map(\.isRedLetter), [true, true, false, false, false])
+        XCTAssertEqual(runs[2].kind, .plain)
+        XCTAssertEqual(runs[3].kind, .added)
+    }
+
+    /// A Strong's search's verse in the panel marks the word tagged with the
+    /// key, and only it.
+    func testAKeySearchMarksTheTaggedHebrewWord() {
+        let pieces = TranslationVerseText.pieces(of: hebrew, marking: [tag(21, 30, "H430")])
+        XCTAssertEqual(pieces.map(\.text), ["\(bereshit) \(bara) ", elohim])
+        XCTAssertEqual(pieces.map(\.isMarked), [false, true])
+        // Overlapping hits are marked once, the text never doubled.
+        let overlapping = TranslationVerseText.pieces(of: hebrew, marking: [tag(0, 20, "H430"), tag(13, 30, "H430")])
+        XCTAssertEqual(overlapping.map(\.text).joined(), hebrew)
+        XCTAssertEqual(overlapping.filter(\.isMarked).map(\.text).joined(), hebrew)
+        // One inside a letter marks the letter whole.
+        XCTAssertEqual(TranslationVerseText.pieces(of: hebrew, marking: [tag(2, 8, "H430")]).first?.text,
+                       String(hebrew.unicodeScalars.prefix(10)))
+    }
+
+    /// The analysis rows mark the Hebrew word where its tag says, and a span
+    /// inside a letter takes the letter whole.
+    func testTheAnalysisRowsMarkByCodePointAndNeverPartALetter() {
+        XCTAssertEqual(
+            StrongsSeptuagint.marked(hebrew, at: [LampSeptuagintSection.Span(start: 21, end: 30)]),
+            "\(bereshit) \(bara) <mark>\(elohim)</mark>"
+        )
+        XCTAssertEqual(
+            StrongsSeptuagint.marked("e\u{0301}ν λόγος", at: [LampSeptuagintSection.Span(start: 1, end: 3)]),
+            "<mark>e\u{0301}ν</mark> λόγος"
+        )
+        // English with a mark of its own: 6 falls between "e" and its accent.
+        XCTAssertEqual(
+            StrongsSeptuagint.englishPieces("a cafe\u{0301} b", marks: [LampSeptuagintSection.Span(start: 2, end: 6)], isInterlinear: false),
+            [.plain("a "), .match("cafe\u{0301}"), .plain(" b")]
+        )
+        XCTAssertEqual(
+            StrongsSeptuagint.englishPieces(
+                "\(hebrew) light", marks: [LampSeptuagintSection.Span(start: 31, end: 36)], isInterlinear: false
+            ),
+            [.plain("\(hebrew) "), .match("light")]
+        )
+    }
+
+    /// From the bundle: TAHOT's Genesis 1:1, whose seven tags the reader
+    /// set on the wrong words, and past the verse's end, counted by
+    /// Character.
+    func testTheBundledHebrewTagsFallOnTheirWords() throws {
+        try XCTSkipUnless(BundledModuleDatabase.shared.available, "No bundled database in this build")
+        let verse = try XCTUnwrap(TranslationDatabase.shared.getVerse(translationId: "TAHOT", ref: 1_001_001))
+        let annotations = try XCTUnwrap(verse.annotations)
+        let runs = TranslationVerseText.runs(of: verse.text, annotations: annotations)
+        XCTAssertEqual(runs.map(\.text).joined(), verse.text)
+        XCTAssertEqual(
+            tagged(runs),
+            annotations.filter { $0.type == .strongs }.map { "\($0.text ?? "")=\($0.data?.strongs ?? "")" }
+        )
+        XCTAssertEqual(tagged(runs).prefix(3), ["\(bereshit)=H7225", "\(bara)=H1254", "\(elohim)=H430"])
+    }
+}
+
+/// The reader itself, set in a window: a tap on a tagged Hebrew word opens
+/// that word's own tag.
+@MainActor
+final class ReaderTaggedWordTests: XCTestCase {
+    static func findTextView(in view: UIView) -> UITextView? {
+        if let textView = view as? UITextView { return textView }
+        for subview in view.subviews {
+            if let found = findTextView(in: subview) { return found }
+        }
+        return nil
+    }
+
+    func testATapOnATaggedHebrewWordOpensThatWord() async throws {
+        let bereshit = "\u{05D1}\u{05BC}\u{05B0}\u{05E8}\u{05B5}\u{05D0}\u{05E9}\u{05C1}\u{05B4}\u{0596}\u{05D9}\u{05EA}"
+        let bara = "\u{05D1}\u{05BC}\u{05B8}\u{05E8}\u{05B8}\u{05A3}\u{05D0}"
+        let elohim = "\u{05D0}\u{05B1}\u{05DC}\u{05B9}\u{05D4}\u{05B4}\u{0591}\u{05D9}\u{05DD}"
+        func tag(_ start: Int, _ end: Int, _ strongs: String) -> VerseAnnotation {
+            VerseAnnotation(type: .strongs, start: start, end: end, text: nil, data: VerseAnnotationData(strongs: strongs))
+        }
+        let verse = TranslationVerse(
+            translationId: "test", ref: 1_001_001, book: 1, chapter: 1, verse: 1,
+            text: "\(bereshit) \(bara) \(elohim)",
+            annotations: [tag(0, 12, "H7225"), tag(13, 20, "H1254"), tag(21, 30, "H430")]
+        )
+        let (window, host) = Self.host([verse])
+        defer { window.isHidden = true }
+        try await Task.sleep(for: .milliseconds(300))
+
+        let textView = try XCTUnwrap(Self.findTextView(in: host.view))
+        let string = textView.attributedText.string as NSString
+        for (word, strongs) in [(bereshit, "H7225"), (bara, "H1254"), (elohim, "H430")] {
+            let range = string.range(of: word, options: .literal)
+            guard range.location != NSNotFound else {
+                XCTFail("\(word) is not drawn whole: \(string)")
+                continue
+            }
+            // Where a finger lands on the word's middle
+            let glyphs = textView.layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            let rect = textView.layoutManager.boundingRect(forGlyphRange: glyphs, in: textView.textContainer)
+            let tapped = textView.layoutManager.characterIndex(
+                tappedAt: CGPoint(x: rect.midX, y: rect.midY), in: textView.textContainer
+            )
+            let opened = textView.attributedText.attribute(.strongsWord, at: tapped, effectiveRange: nil) as? AnnotatedWord
+            XCTAssertEqual(opened?.text, word)
+            XCTAssertEqual(opened?.strongs, [strongs])
+        }
+    }
+
+    static func host(_ verses: [TranslationVerse], height: CGFloat = 500) -> (UIWindow, UIViewController) {
+        let reader = ChapterTextView(
+            verses: verses, headings: [], fontSize: 22, bookName: "Genesis", chapter: 1,
+            showBookTitle: false, showStrongsHints: true, highlightsByVerse: [:],
             onAddNote: { _ in }, onShowStrongs: { _ in },
             scrollToVerseId: .constant(nil), positionTracker: VersePositionTracker(),
             onScrollToPosition: nil, onPositionsCalculated: nil, isUserScrolling: false
@@ -12040,5 +12231,13 @@ final class ChapterTextViewKeyTests: XCTestCase {
         moved.chapter = 120
         XCTAssertNotEqual(section, key([moved]), "a heading moved to another chapter redraws")
         XCTAssertEqual(section, key([heading("Aleph", nil)]))
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: UIScreen.main.bounds)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: height)
+        let host = UIHostingController(rootView: reader.frame(width: 390, height: height))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.layoutIfNeeded()
+        return (window, host)
     }
 }
