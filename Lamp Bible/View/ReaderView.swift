@@ -1357,7 +1357,16 @@ struct ChapterTextView: UIViewRepresentable {
                     highlights.combine(highlight.color)
                 }
             }
-            return "\(verseIds)-\(parent.fontSize)-\(parent.lineSpacingChoice ?? -1)-\(parent.typeface.rawValue)-\(parent.chapter)-\(parent.showStrongsHints)-\(highlights.finalize())"
+            // Each heading's place, words and kind: a reinstall that changes
+            // them under the same verses redraws, not only a new chapter
+            // (found by Codex).
+            var headings = Hasher()
+            for heading in parent.headings {
+                headings.combine(heading.beforeVerse)
+                headings.combine(heading.text)
+                headings.combine(heading.rawKind)
+            }
+            return "\(verseIds)-\(parent.fontSize)-\(parent.lineSpacingChoice ?? -1)-\(parent.typeface.rawValue)-\(parent.chapter)-\(parent.showStrongsHints)-\(highlights.finalize())-\(headings.finalize())"
         }
 
         func markVersePositionsDirty() {
