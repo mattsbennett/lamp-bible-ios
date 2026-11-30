@@ -79,6 +79,12 @@ class ScrollSyncCoordinator {
             .sorted { $0.yPos < $1.yPos }
     }
 
+    /// Whether the reader has laid out `verse`: the verses of its passage,
+    /// a plan reading's and no more, as its text measured them.
+    func readerHolds(_ verse: Int) -> Bool {
+        readerVersePositions[verse] != nil
+    }
+
     func registerToolPanel(_ controller: any ToolPanelScrollable) {
         toolPanelController = controller
     }
@@ -663,6 +669,10 @@ struct ReaderScrollSpy: UIViewRepresentable {
 struct VerseItem: Hashable {
     let verse: Int
     let id: String // Unique identifier for diffable data source
+    /// The last verse the row covers, where it covers more than `verse`: a
+    /// commentary note's passage, which verse sync crosses into the reader
+    /// by (`ReaderVerseMapping.readerVerse(forRow:through:loaded:)`).
+    var endVerse: Int? = nil
 }
 
 /// A row a list is asked to scroll to once: the note sheet's arrow lands the
@@ -696,6 +706,9 @@ struct UIKitVerseList<ItemData, CellContent: View>: UIViewControllerRepresentabl
     /// differently (`UIKitVerseListController.verseMapping`); nil for the
     /// same numbering.
     var verseMapping: ReaderVerseMapping? = nil
+    /// The last verse a row covers, where it covers more than its own
+    /// (`VerseItem.endVerse`).
+    var endVerse: ((ItemData) -> Int?)? = nil
 
     class Coordinator {
         var lastListId: String?
@@ -734,7 +747,7 @@ struct UIKitVerseList<ItemData, CellContent: View>: UIViewControllerRepresentabl
         if listChanged { context.coordinator.landedSerial = nil }
 
         let verseItems = items.enumerated().map { index, item in
-            VerseItem(verse: item.verse, id: "\(listId)_\(index)_\(item.verse)")
+            VerseItem(verse: item.verse, id: "\(listId)_\(index)_\(item.verse)", endVerse: endVerse?(item.data))
         }
         uiViewController.updateItems(verseItems, rawData: items.map { $0.data })
 
@@ -819,8 +832,9 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
     /// How the rows' verses and the reader's cross, where the rows are
     /// numbered otherwise: the commentary panel's are English, and an LXX
     /// reader's Psalm 50:3 is the English 51:1 (core-97). The reader's verse
-    /// finds the rows at any of its English counterparts; a row's verse
-    /// moves the reader where it opens that verse (`ReaderVerseMapping`).
+    /// finds the rows at any of its English counterparts; a row moves the
+    /// reader to the first counterpart of its passage the reader has laid
+    /// out (`ReaderVerseMapping.readerVerse(forRow:through:loaded:)`).
     /// Nil where both are numbered alike: verse ids are compared as they
     /// are.
     var verseMapping: ReaderVerseMapping?
@@ -1016,9 +1030,12 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
             let verse = items[index].verse
             if verse != lastReportedVerse && verse > 0 {
                 lastReportedVerse = verse
-                // In the reader's numbering, where it opens the row's verse;
-                // a verse it has nowhere to open moves it nowhere.
-                let readerVerse = verseMapping == nil ? verse : verseMapping?.readerVerse(forRow: verse)
+                // In the reader's numbering, among the verses it has laid
+                // out; a row with none there moves it nowhere.
+                let coordinator = scrollCoordinator
+                let readerVerse = verseMapping == nil
+                    ? verse
+                    : verseMapping?.readerVerse(forRow: verse, through: items[index].endVerse, loaded: coordinator.readerHolds)
                 if let readerVerse {
                     // Direct coordinator call - no SwiftUI state involved
                     scrollCoordinator.toolPanelDidScrollToVerse(readerVerse)
@@ -2854,7 +2871,8 @@ struct ToolPanelView: View {
             syncsWithReader: !isCommentaryAway,
             // Beside the reader, its verses cross into the rows' English
             // numbering.
-            verseMapping: commentaryVerseMapping
+            verseMapping: commentaryVerseMapping,
+            endVerse: { $0.unit.endReference }
         )
         // Under the panel's header bar, which its automatic inset then clears.
         .ignoresSafeArea(.container, edges: hideHeader ? [] : .top)

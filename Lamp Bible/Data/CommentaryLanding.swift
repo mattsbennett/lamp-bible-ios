@@ -68,9 +68,8 @@ struct CommentaryReaderPlace: Equatable, Hashable, Sendable {
 }
 
 /// How the reader beside the commentary panel numbers its verses: its
-/// translation's `LampVersification`, and the psalm titles it keeps as rows
-/// of their own. Read off main once for the translation (`read`); the panel
-/// maps by it in memory (core-97).
+/// translation's `LampVersification`. Read off main once for the
+/// translation (`read`); the panel maps by it in memory (core-97).
 ///
 /// A commentary is keyed to the English scheme, so the panel shows the
 /// English chapters the reader's chapters cover (`place`), and its verse
@@ -79,10 +78,6 @@ struct CommentaryReaderNumbering: Sendable {
     /// The translation it was read for, as asked.
     let translationID: String
     let versification: LampVersification
-    /// The verse-0 rows the translation holds: where a mapped verse is a
-    /// psalm's title, the reader opens it there, or at verse 1 where it
-    /// keeps the title as a heading (`readerOpens`'s `holds`).
-    let titleRows: Set<Int>
 
     /// Each installed translation's numbering read since translations last
     /// changed, by the ID it was asked by: a panel made anew (a switch of
@@ -122,17 +117,10 @@ struct CommentaryReaderNumbering: Sendable {
         let generation = known.withLock { $0.generation }
         let id = database.held(translationID)
         guard let translation = try? database.getTranslation(id: id) else {
-            return CommentaryReaderNumbering(translationID: translationID, versification: .standard(.english), titleRows: [])
+            return CommentaryReaderNumbering(translationID: translationID, versification: .standard(.english))
         }
-        let titles = (try? database.verseSource(for: translation.id).read { db in
-            try Int.fetchAll(db, sql: """
-                SELECT ref FROM translation_verses WHERE translation_id = ? AND verse = 0
-                """, arguments: [translation.id])
-        }) ?? []
         let numbering = CommentaryReaderNumbering(
-            translationID: translationID,
-            versification: database.versification(of: translation),
-            titleRows: Set(titles)
+            translationID: translationID, versification: database.versification(of: translation)
         )
         known.withLock {
             if $0.generation == generation { $0.byID[translationID] = numbering }
@@ -169,7 +157,7 @@ struct CommentaryReaderNumbering: Sendable {
     /// by raw ids (found by Codex).
     func verseMapping(book: Int, chapters: ClosedRange<Int>) -> ReaderVerseMapping? {
         let english = LampVersification.standard(.english)
-        let mapping = ReaderVerseMapping(reader: versification, titleRows: titleRows, book: book, chapters: chapters)
+        let mapping = ReaderVerseMapping(reader: versification)
         for chapter in chapters {
             let head = book * 1_000_000 + chapter * 1_000
             for verse in versification.verses(from: head, through: head + 999)
@@ -186,17 +174,10 @@ struct CommentaryReaderNumbering: Sendable {
 }
 
 /// The verse sync between a reader in its own numbering and the commentary
-/// panel's rows in the English scheme, by core's rules (core-97): no new
-/// map, the two `counterparts` and `readerOpens` already give.
+/// panel's rows in the English scheme, by core's verse map (core-97).
 struct ReaderVerseMapping: Sendable {
     /// The reader's numbering.
     let reader: LampVersification
-    /// The verse-0 rows the reader's translation holds.
-    let titleRows: Set<Int>
-    /// The reader's book and chapters, in its numbering: the passage it has
-    /// loaded.
-    let book: Int
-    let chapters: ClosedRange<Int>
 
     /// The English verses the reader's `verse` is: every one of its
     /// counterparts, as a title can be two; none where English has none.
@@ -204,19 +185,50 @@ struct ReaderVerseMapping: Sendable {
         reader.counterparts(of: verse, in: .standard(.english))
     }
 
-    /// The reader's verse a row at English `verse` takes it to: where the
-    /// reader opens it (`readerOpens`, the one rule for opening a passage),
-    /// so a title kept as a heading opens at verse 1; nil where the reader
-    /// has nowhere to open it, or opens it outside the chapters it has
-    /// loaded. A covered chapter is shown whole, and some of its notes are
-    /// elsewhere in the reader: beside the Septuagint's Ezra 13, the English
-    /// Nehemiah 4:10 is its Ezra 14:4, which the reader's closest preceding
-    /// verse would turn into the end of Ezra 13 (found by Codex).
-    func readerVerse(forRow verse: Int) -> Int? {
-        let titles = titleRows
-        guard let start = LampVersification.readerOpens(verse, in: reader, holds: { titles.contains($0) })?.start,
-              start / 1_000_000 == book, chapters.contains(start / 1_000 % 1_000) else { return nil }
-        return start
+    /// The reader's verse a row covering English `start` through `end` (or
+    /// `start` alone) takes the reader to
+    /// (`readerVerse(forEnglish:through:in:loaded:)`). A row on a chapter's
+    /// head, a verse 0 the English scheme doesn't title, as an introduction
+    /// is filed, stands for the chapter's first verse.
+    func readerVerse(forRow start: Int, through end: Int? = nil, loaded: (Int) -> Bool) -> Int? {
+        let english = LampVersification.standard(.english)
+        if start % 1_000 == 0, !english.has(start), end.map({ $0 <= start }) ?? true,
+           let first = english.verses(from: start, through: start + 999).first {
+            return Self.readerVerse(forEnglish: first, through: nil, in: reader, loaded: loaded)
+        }
+        return Self.readerVerse(forEnglish: start, through: end, in: reader, loaded: loaded)
+    }
+
+    /// Where a passage Lamp names, English `sv` through `ev` (or `sv`
+    /// alone), takes a reader numbered by `source` that has laid out the
+    /// verses `loaded` accepts: the first counterpart in `source`
+    /// (`counterparts(of:in:)`, all of them, in the reader's order) of the
+    /// passage's verses, in the passage's order, that is loaded; nil where
+    /// none is, and the reader stays. `loaded` is the verses the reader's
+    /// text lays out: a plan reading's verses, not its whole chapters.
+    ///
+    /// The shape core is to take for both apps
+    /// (`LampVersification.readerVerse(forEnglish:through:in:loaded:)`);
+    /// until it lands, the phone's.
+    ///
+    /// One rule for every destination, where choosing one place and then
+    /// checking it lost the rest (found by Codex, two rounds): the English
+    /// Isaiah 63:19 is the Russian 63:19 and 64:1, and beside Isaiah 64 the
+    /// reader goes to 64:1; a note on Joel 2:18–32 beside Brenton's Joel 3
+    /// takes the reader to 3:1, the English 2:28; a reading of Romans
+    /// 14:1–23 is shown the English 16, whose 16:25 is the reader's 14:24,
+    /// not loaded, so it moves nothing rather than to 14:23; beside the
+    /// Septuagint's Ezra 13, Nehemiah 4:10 is its Ezra 14:4, likewise. A
+    /// title the reader keeps as a row of its own is loaded like a verse;
+    /// one kept only as a heading has no row, and goes nowhere.
+    static func readerVerse(forEnglish sv: Int, through ev: Int?, in source: LampVersification, loaded: (Int) -> Bool) -> Int? {
+        let english = LampVersification.standard(.english)
+        for verse in english.verses(from: sv, through: max(ev ?? sv, sv)) {
+            for there in english.counterparts(of: verse, in: source).sorted() where loaded(there) {
+                return there
+            }
+        }
+        return nil
     }
 }
 

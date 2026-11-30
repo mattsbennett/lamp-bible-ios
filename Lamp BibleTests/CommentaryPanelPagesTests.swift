@@ -1079,6 +1079,10 @@ final class CommentaryPanelCoveringTests: XCTestCase {
 
     /// Installs the series, a volume per book; gives the name it is read by.
     private func installSeries() async throws -> String {
+        // An import publishes to a synced library, which a fixture must not
+        // reach, as the link tests guard (found by Codex).
+        let syncing = await MainActor.run { ModuleSyncManager.shared.getStorage() != nil }
+        guard !syncing else { throw XCTSkip("Sync is on: an import would publish to the library") }
         let id = "COVER\(UUID().uuidString.prefix(6).uppercased())"
         let seriesFull = "Covering Notes \(id)"
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
