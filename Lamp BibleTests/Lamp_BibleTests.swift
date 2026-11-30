@@ -8223,6 +8223,16 @@ final class BundledLexiconTests: XCTestCase {
 /// notes, and the Hebrew word's verses with the Septuagint's Greek beside them.
 final class StrongsSeptuagintTests: XCTestCase {
 
+    /// A row is a psalm's title by its English counterpart, so a Hebrew
+    /// text numbering the superscription as verse 1 still names it the
+    /// title, and its first verse isn't one.
+    func testARowIsATitleByItsEnglishCounterpart() {
+        XCTAssertTrue(SeptuagintLoader.Verse.isTitle(19_003_000, hebrewNumbering: .standard(.english)))
+        XCTAssertTrue(SeptuagintLoader.Verse.isTitle(19_003_001, hebrewNumbering: .standard(.original)))
+        XCTAssertFalse(SeptuagintLoader.Verse.isTitle(19_003_002, hebrewNumbering: .standard(.original)))
+        XCTAssertFalse(SeptuagintLoader.Verse.isTitle(19_003_001, hebrewNumbering: .standard(.english)))
+    }
+
     /// A row in the Hebrew text's numbering opens where core says the
     /// reader's Bible shows it: a psalm's title as its title where that
     /// Bible holds one, else at verse 1 under the heading, and a verse the

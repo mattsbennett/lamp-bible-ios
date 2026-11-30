@@ -127,6 +127,9 @@ struct StrongsAnalysisView: View {
     var initialBookRange: ClosedRange<Int>? = nil
     var onNavigateToVerse: ((Int) -> Void)? = nil
 
+    /// The translation the window's reader shows, which a verse opened from
+    /// here goes to.
+    @SceneStorage("readerTranslationId") private var sceneReaderTranslationId: String = ""
     @State private var analysis: LampStrongsAnalysis?
     @State private var isLoading = true
     @State private var loadError: String?
@@ -280,7 +283,7 @@ struct StrongsAnalysisView: View {
                 translationId: translationId,
                 highlightQuery: key,
                 highlightMode: .strongs,
-                onOpen: onNavigateToVerse.map { navigate in { navigate(preview.id) } }
+                onOpen: onNavigateToVerse.map { navigate in { openInReader(preview.id, navigate) } }
             )
         }
         .sheet(item: $septuagintPreview) { preview in
@@ -290,9 +293,27 @@ struct StrongsAnalysisView: View {
                 translationId: translationId,
                 highlightQuery: preview.key,
                 highlightMode: .strongs,
-                onOpen: onNavigateToVerse.map { navigate in { navigate(preview.id) } }
+                onOpen: onNavigateToVerse.map { navigate in { openInReader(preview.id, navigate) } }
             )
         }
+    }
+
+    /// Opens `verse`, in this analysis's translation's numbering, in the
+    /// window's reader: as it is where that reader shows this translation,
+    /// else where core says its own translation shows it (a psalm's title the
+    /// reader keeps only as a heading opens at verse 1). Read off main; a
+    /// verse with nowhere to open leaves the reader where it is.
+    private func openInReader(_ verse: Int, _ navigate: @escaping (Int) -> Void) {
+        let source = translationId
+        let reader = sceneReaderTranslationId
+        guard !reader.isEmpty, reader != source else { return navigate(verse) }
+        Task {
+            if let start = await Self.readerStart(verse, from: source, in: reader) { navigate(start) }
+        }
+    }
+
+    @concurrent nonisolated private static func readerStart(_ verse: Int, from source: String, in reader: String) async -> Int? {
+        ReaderPlaces.opens(verse, from: source, in: reader)?.start
     }
 
     private func load() async {
@@ -3404,6 +3425,10 @@ final class SeptuagintLoader {
         /// the line came from, and a Septuagint in English numbers some
         /// verses its own way.
         var opensAt: Int?
+        /// Whether the row is a psalm's title, which it says it is whatever
+        /// verse it opens: its verse 0 in English, a numbered superscription
+        /// in the Hebrew's own scheme. Nil until its numbering is read.
+        var isTitle: Bool?
         var english: English = .pending
         var greek: Greek = .pending
 
@@ -3419,6 +3444,13 @@ final class SeptuagintLoader {
             holds: (Int) -> Bool
         ) -> Int? {
             LampVersification.readerOpens(reference, from: hebrewNumbering, in: readerNumbering, holds: holds)?.start
+        }
+
+        /// Whether `reference`, in the Hebrew text's numbering, is a psalm's
+        /// title: verse 0 of its English counterpart, so a Hebrew text
+        /// numbering the superscription as verse 1 still names it the title.
+        static func isTitle(_ reference: Int, hebrewNumbering: LampVersification) -> Bool {
+            hebrewNumbering.opens(reference, in: .standard(.english)).map { $0 % 1_000 == 0 } ?? false
         }
 
         /// The number the row names, which is also the one it opens at:
@@ -3982,6 +4014,7 @@ final class SeptuagintLoader {
             Verse(
                 reference: $0,
                 opensAt: opensAt[$0],
+                isTitle: Verse.isTitle($0, hebrewNumbering: hebrewNumbering),
                 english: english[$0].map(Verse.English.read) ?? .none,
                 greek: greek[$0].map(Verse.Greek.text) ?? .absent
             )
@@ -4215,7 +4248,7 @@ private struct SeptuagintWordGroup: View {
         // A psalm's title is verse 0 in the Hebrew's numbering: the row says
         // it is the title, and opens where core says the reader's Bible shows
         // it (`readerVerse`), its title or its verse 1 under the heading.
-        let isTitle = verse.reference % 1_000 == 0
+        let isTitle = verse.isTitle ?? (verse.reference % 1_000 == 0)
         // Not before its English is read: until then the number may be the
         // Hebrew one. Refused in the action rather than disabled, which would
         // dim every row while the page loads.

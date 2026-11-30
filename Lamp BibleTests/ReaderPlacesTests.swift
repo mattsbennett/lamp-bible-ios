@@ -121,6 +121,20 @@ final class ReaderPlacesTests: XCTestCase {
         XCTAssertNil(ReaderPlaces.opens(2_036_009, in: id))
     }
 
+    /// A verse one translation shows opens in another where core says: from
+    /// a Bible keeping a psalm's title as verse 0 to one keeping it as a
+    /// heading, verse 1; from the Hebrew's own numbering, its counterpart.
+    func testAVerseInOneTranslationOpensWhereAnotherShowsIt() throws {
+        let titled = try installTranslation("titled", verses: Self.psalm3(withTitleRow: true))
+        let untitled = try installTranslation("untitled", verses: Self.psalm3(withTitleRow: false))
+        let hebrew = try installTranslation("hebrew", versification: "org", verses: [19_051_003])
+        let english = try installTranslation("english", verses: [19_051_001])
+        XCTAssertEqual(ReaderPlaces.opens(19_003_000, from: titled, in: untitled)?.start, 19_003_001)
+        XCTAssertEqual(ReaderPlaces.opens(19_003_000, from: titled, in: titled)?.start, 19_003_000)
+        XCTAssertEqual(ReaderPlaces.opens(19_051_003, from: hebrew, in: english)?.start, 19_051_001)
+        XCTAssertNil(ReaderPlaces.opens(19_051_003, from: "not-installed", in: english))
+    }
+
     /// A translation that isn't installed has nowhere to open anything.
     func testATranslationNotInstalledOpensNothing() {
         XCTAssertNil(ReaderPlaces.opens(43_003_016, in: "places-not-installed-\(UUID().uuidString)"))

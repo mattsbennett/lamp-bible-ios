@@ -24,19 +24,31 @@ enum ReaderPlaces {
     ///
     /// An end on verse 900 or above is the chapter's end, as a link to a
     /// whole chapter names it (`43003999`), not a verse to map.
+    ///
+    /// With `sourceTranslationID`, the passage is in that translation's own
+    /// numbering instead: a verse one translation shows, opened in another
+    /// (core's `readerOpens(_:through:from:in:holds:)`). nil where the source
+    /// isn't installed.
     nonisolated static func opens(
         _ reference: Int,
         through end: Int? = nil,
+        from sourceTranslationID: String? = nil,
         in translationID: String,
         database: TranslationDatabase = .shared
     ) -> LampVersification.ReaderPlace? {
         let id = database.held(translationID)
         guard let translation = try? database.getTranslation(id: id) else { return nil }
+        var source = LampVersification.standard(.english)
+        if let sourceTranslationID {
+            guard let from = try? database.getTranslation(id: database.held(sourceTranslationID)) else { return nil }
+            source = database.versification(of: from)
+        }
         // One question: is there a row. A failed read is no row.
         let holds = { (try? database.verseExists(translationId: translation.id, ref: $0)) ?? false }
         guard let place = LampVersification.readerOpens(
             reference,
             through: end.map(chapterEnd),
+            from: source,
             in: database.versification(of: translation),
             holds: holds
         ), holds(place.start) else {

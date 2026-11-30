@@ -64,3 +64,21 @@ through the user-facing import, which publishes to a synced library if the
 test host has one (they are now written straight to the database). The
 older `CompiledModuleLandingTests` install the same way and still do; that
 is outside this item.
+
+## The Strong's analysis rows (core d48d565)
+
+A row in the Hebrew text's numbering opens by `readerOpens` with the Hebrew
+as its source; the phone's last verse-0 copy is gone. A row names itself the
+title by its English counterpart, so a Hebrew text numbering the
+superscription as verse 1 still says "title". Opened in the reader, a verse
+from an analysis in another translation goes through
+`ReaderPlaces.opens(_:from:in:)` into the window reader's translation: a
+title the reader keeps only as a heading opens at verse 1.
+
+Review (Codex, two P2s fixed as above). Left:
+- **A row's marked snippet and the verse it opens can differ** where the
+  reader's own tagged text numbers a verse's counterparts out of reading
+  order (a tagged Vulgate's Isaiah 9:20–21). Trigger: such a translation as
+  the reader's, tagged. Impact: the row's words are its source verse's,
+  opening the neighbour. Stays: rare, and core's
+  `LampSeptuagintSection.english` would take the destination to fix it.
