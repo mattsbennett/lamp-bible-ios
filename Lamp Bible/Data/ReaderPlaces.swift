@@ -81,3 +81,33 @@ enum ReaderPlaces {
         return opens(reference, through: end, in: translationID, database: database)
     }
 }
+
+/// A verse as the translation it was shown in numbers it: where a jump into
+/// the reader starts from. A Strong's analysis row's verse is in its
+/// translation's numbering; a Septuagint row's is in the Hebrew text's.
+struct ReaderSource: Equatable, Hashable, Sendable {
+    let reference: Int
+    let translationID: String
+}
+
+/// A host's reader, which a verse shown elsewhere opens in: the translation
+/// it shows, which only the host knows (standalone Search opens its own
+/// reader in the search's translation, the panel's window shows its own),
+/// and how the host goes there. A verse is mapped into it from the
+/// numbering it was shown in before the host offers to open it.
+struct ReaderDestination {
+    /// The translation the host's reader shows.
+    let translationID: String
+    /// Opens the host's reader at a verse in that translation's numbering.
+    let open: (Int) -> Void
+
+    /// Where `source` opens in the reader showing `translationID`, in its
+    /// numbering: core's `readerOpens` from the source translation's own
+    /// numbering, so a psalm's title the source keeps as verse 0 opens at
+    /// verse 1 in a reader keeping it as a heading, and a verse in the
+    /// Hebrew's numbering at its counterpart. nil where it has nowhere to
+    /// go there. Reads the database, so off the main actor.
+    @concurrent nonisolated static func start(of source: ReaderSource, in translationID: String) async -> Int? {
+        ReaderPlaces.opens(source.reference, from: source.translationID, in: translationID)?.start
+    }
+}

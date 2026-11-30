@@ -72,7 +72,9 @@ struct StrongsAnalysisSheet: View {
     let translationId: String
     /// The books a search was narrowed to, which its analysis opens on.
     var bookRange: ClosedRange<Int>? = nil
-    var onNavigateToVerse: ((Int) -> Void)? = nil
+    /// The host's reader, which a verse opens in: the host says which
+    /// translation it shows, and the verse is mapped into it.
+    var reader: ReaderDestination? = nil
 
     @Environment(\.dismiss) private var dismiss
 
@@ -103,10 +105,10 @@ struct StrongsAnalysisSheet: View {
             key: key,
             translationId: translationId,
             initialBookRange: bookRange,
-            onNavigateToVerse: onNavigateToVerse.map { navigate in
-                { verse in
+            reader: reader.map { reader in
+                ReaderDestination(translationID: reader.translationID) { verse in
                     dismiss()
-                    navigate(verse)
+                    reader.open(verse)
                 }
             }
         )
@@ -125,7 +127,9 @@ struct StrongsAnalysisView: View {
     /// The books the analysis opens on, a search's own; the toolbar's menu
     /// chooses others.
     var initialBookRange: ClosedRange<Int>? = nil
-    var onNavigateToVerse: ((Int) -> Void)? = nil
+    /// The host's reader, where a verse's Open in Reader goes, mapped from
+    /// the numbering the verse is in.
+    var reader: ReaderDestination? = nil
 
     @State private var analysis: LampStrongsAnalysis?
     @State private var isLoading = true
@@ -280,7 +284,7 @@ struct StrongsAnalysisView: View {
                 translationId: translationId,
                 highlightQuery: key,
                 highlightMode: .strongs,
-                onOpen: onNavigateToVerse.map { navigate in { navigate(preview.id) } }
+                reader: reader
             )
         }
         .sheet(item: $septuagintPreview) { preview in
@@ -290,7 +294,10 @@ struct StrongsAnalysisView: View {
                 translationId: translationId,
                 highlightQuery: preview.key,
                 highlightMode: .strongs,
-                onOpen: onNavigateToVerse.map { navigate in { navigate(preview.id) } }
+                reader: reader,
+                // From the Hebrew, not the verse previewed, which is already
+                // mapped into the translation read.
+                source: preview.source
             )
         }
     }
@@ -834,7 +841,7 @@ struct StrongsAnalysisView: View {
     private var definitionSection: some View {
         Section {
             NavigationLink {
-                StrongsDefinitionPage(key: key, translationId: translationId, onNavigateToVerse: onNavigateToVerse)
+                StrongsDefinitionPage(key: key, translationId: translationId, onNavigateToVerse: reader?.open)
             } label: {
                 Label {
                     Text("Definition")
@@ -2078,8 +2085,8 @@ struct StrongsAnalysisView: View {
                     translationId: translationId,
                     showsGreek: showsSeptuagintGreek,
                     loader: septuagint
-                ) { reference, key in
-                    septuagintPreview = SeptuagintPreview(id: reference, key: key)
+                ) { reference, key, source in
+                    septuagintPreview = SeptuagintPreview(id: reference, key: key, source: source)
                 }
             }
         }
@@ -3410,8 +3417,24 @@ final class SeptuagintLoader {
         var isTitle: Bool?
         var english: English = .pending
         var greek: Greek = .pending
+        /// The Hebrew text `reference` is numbered by, once read.
+        var hebrewTranslationID: String? = nil
 
         var id: Int { reference }
+
+        /// Where the row opens in a reader from: its own reference, in the
+        /// Hebrew text's numbering, which the host maps into its reader's.
+        /// Not the verse it previews, already mapped into the translation
+        /// read: mapped again, a psalm's title that translation keeps as a
+        /// heading (3:1 there) would open in a Hebrew-numbered reader at
+        /// 3:2, not its title at 3:1 (found by Codex). Before the Hebrew is
+        /// read, the verse shown, in `translationID`.
+        func readerSource(shownIn translationID: String) -> ReaderSource {
+            guard let hebrewTranslationID else {
+                return ReaderSource(reference: shownReference, translationID: translationID)
+            }
+            return ReaderSource(reference: reference, translationID: hebrewTranslationID)
+        }
 
         /// Where a row in the Hebrew text's numbering opens in the reader's
         /// text, by core's rule for going somewhere
@@ -3995,7 +4018,8 @@ final class SeptuagintLoader {
                 opensAt: opensAt[$0],
                 isTitle: Verse.isTitle($0, hebrewNumbering: hebrewNumbering),
                 english: english[$0].map(Verse.English.read) ?? .none,
-                greek: greek[$0].map(Verse.Greek.text) ?? .absent
+                greek: greek[$0].map(Verse.Greek.text) ?? .absent,
+                hebrewTranslationID: hebrew.id
             )
         }
 
@@ -4039,6 +4063,8 @@ final class SeptuagintLoader {
 private struct SeptuagintPreview: Identifiable {
     let id: Int
     let key: String
+    /// Where Open in Reader opens from: the row's Hebrew reference.
+    let source: ReaderSource
 }
 
 /// One Hebrew word's Old Testament verses, a page at a time: each in English
@@ -4060,7 +4086,9 @@ private struct SeptuagintWordGroup: View {
     /// Whether the Septuagint's Greek is drawn under each verse.
     var showsGreek = false
     let loader: SeptuagintLoader
-    let onPreview: (Int, String) -> Void
+    /// A row tapped: the verse to preview, the key to mark, and where it
+    /// opens in a reader from.
+    let onPreview: (Int, String, ReaderSource) -> Void
 
     @State private var shownVerses = StrongsSeptuagint.shownVerses
     /// The rows whose doubt is open, by reference.
@@ -4236,7 +4264,7 @@ private struct SeptuagintWordGroup: View {
             // A title with nowhere found to open stays put rather than
             // opening a verse 0 the reader's Bible may not hold.
             guard isKnown, let target = verse.opensAt ?? (isTitle ? nil : reference) else { return }
-            onPreview(target, word.hebrew.strongs ?? "")
+            onPreview(target, word.hebrew.strongs ?? "", verse.readerSource(shownIn: translationId))
         }
         // Tapped for the verse, not a Button: a row's doubt is a button of
         // its own, and a button inside a button's label never gets the tap.

@@ -139,7 +139,8 @@ struct CommentaryLinkSheet: View {
                         dismiss()
                         navigate(verse)
                     }
-                }
+                },
+                readerTranslationId: arrowTranslationID
             )
             .presentationDetents([.fraction(0.325), .medium, .large])
             .presentationDragIndicator(.visible)

@@ -2582,7 +2582,9 @@ struct ToolPanelView: View {
                 onNavigateToVerse: { verseId in
                     commentaryStrongsKey = nil
                     onNavigateToVerse?(verseId)
-                }
+                },
+                // An analysis's verse opens in this window's reader.
+                readerTranslationId: readerTranslationId
             )
             .presentationDetents([.fraction(0.325), .medium, .large])
             .presentationDragIndicator(.visible)

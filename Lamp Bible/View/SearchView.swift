@@ -758,7 +758,7 @@ struct SearchView: View {
                         key: item.key,
                         translationId: translationId,
                         bookRange: bookRange,
-                        onNavigateToVerse: navigateToHighlightedVerse
+                        reader: analysisReader
                     )
                 }
             }
@@ -1750,13 +1750,7 @@ struct SearchView: View {
             totalResultCount: totalResultCount,
             resultLimit: resultLimit,
             stateManager: stateManager,
-            onNavigate: { result in
-                if let shown = scripture?.choice.translationID {
-                    navigateToVerse(result.id, translationId: shown)
-                } else {
-                    navigateToVerse(result)
-                }
-            },
+            reader: resultsReader(shown: scripture?.choice.translationID),
             onLoadMore: loadMoreResults,
             onAnalyze: searchMode == .strongs && !searchResults.isEmpty
                 ? { analysisItem = StrongsAnalysisItem(key: LampStrongsKey.normalized(currentSearchText)) }
@@ -2112,19 +2106,25 @@ struct SearchView: View {
         }
     }
 
-    private func navigateToVerse(_ result: SearchResult) {
+    /// The reader a result opens in: standalone, a reader of its own in the
+    /// translation the verses were shown in (`shown`, where they came from
+    /// another translation than the one searched); in a sheet, the reader
+    /// it was opened over, in its translation, which a verse shown in
+    /// another is mapped into.
+    private func resultsReader(shown: String?) -> ReaderDestination {
         if isStandaloneMode {
-            // In standalone mode, navigate to reader view
-            navigateToVerseId = result.id
-        } else {
-            // In sheet mode, use bindings to scroll existing reader
-            if let scrollBinding = requestScrollToVerseIdBinding,
-               let animatedBinding = requestScrollAnimatedBinding {
-                animatedBinding.wrappedValue = false
-                scrollBinding.wrappedValue = result.id
+            let translation = shown ?? translationId
+            return ReaderDestination(translationID: translation) { verse in
+                navigateToVerse(verse, translationId: translation)
             }
-            dismissView()
         }
+        return ReaderDestination(translationID: translationId, open: navigateToHighlightedVerse)
+    }
+
+    /// The reader a verse opens in from the analysis: the one this search
+    /// opens (standalone, in the search's translation) or was opened over.
+    private var analysisReader: ReaderDestination {
+        ReaderDestination(translationID: translationId, open: navigateToHighlightedVerse)
     }
 
     /// Navigate to a highlighted verse by verseId
@@ -2170,11 +2170,58 @@ struct VersePreviewSheet: View {
     let translationId: String
     let highlightQuery: String
     let highlightMode: SearchMode
-    /// Nil where there is no reader to open it in.
-    let onOpen: (() -> Void)?
+    /// The host's reader, where Open in Reader goes. Nil where there is none.
+    let reader: ReaderDestination?
+    /// The verse the reader opens from, in the numbering it is in: the verse
+    /// shown, unless the host says otherwise, as a Septuagint row opens from
+    /// its Hebrew reference rather than the verse it previews.
+    var source: ReaderSource? = nil
 
     @Environment(\.dismiss) private var dismiss
     @AppStorage("searchContextAmount") private var contextAmount: SearchContextAmount = .oneVerse
+    /// Where Open in Reader goes, read for the key it was read for.
+    @State private var readerStart: (key: StartKey, start: Int?)?
+
+    /// A verse, in the numbering it is in, and the reader it opens in.
+    struct StartKey: Equatable, Sendable {
+        let source: ReaderSource
+        let readerTranslationID: String
+    }
+
+    private var startKey: StartKey? {
+        reader.map {
+            StartKey(
+                source: source ?? ReaderSource(reference: verseId, translationID: translationId),
+                readerTranslationID: $0.translationID
+            )
+        }
+    }
+
+    /// The verse Open in Reader opens, once found in the reader's
+    /// translation: nil, and no button, while it is read and where the
+    /// reader has nowhere to show it, so the preview stays open to read.
+    nonisolated static func openStart(_ read: (key: StartKey, start: Int?)?, for key: StartKey?) -> Int? {
+        guard let key, let read, read.key == key else { return nil }
+        return read.start
+    }
+
+    /// Reads where the verse opens in the host's reader, off the main
+    /// actor, as a child of the view's task, kept only for its key.
+    private func loadReaderStart() async {
+        guard let key = startKey else { return }
+        let start = await ReaderDestination.start(of: key.source, in: key.readerTranslationID)
+        guard !Task.isCancelled, key == startKey else { return }
+        readerStart = (key, start)
+    }
+
+    /// Open in Reader, where there is somewhere to go.
+    private var open: (() -> Void)? {
+        guard let reader, let start = Self.openStart(readerStart, for: startKey) else { return nil }
+        return {
+            dismiss()
+            reader.open(start)
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -2184,12 +2231,7 @@ struct VersePreviewSheet: View {
                     verseId: verseId,
                     endVerseId: nil,
                     translationId: translationId,
-                    onNavigate: onOpen.map { open in
-                        {
-                            dismiss()
-                            open()
-                        }
-                    },
+                    onNavigate: open,
                     contextAmount: contextAmount,
                     highlightQuery: highlightQuery,
                     highlightMode: highlightMode
@@ -2216,17 +2258,15 @@ struct VersePreviewSheet: View {
                     } label: {
                         Label("Context", systemImage: "rectangle.expand.vertical")
                     }
-                    if let onOpen {
-                        Button {
-                            dismiss()
-                            onOpen()
-                        } label: {
+                    if let open {
+                        Button(action: open) {
                             Label("Open in Reader", systemImage: "arrow.up.right")
                         }
                     }
                 }
             }
         }
+        .task(id: startKey) { await loadReaderStart() }
         .presentationDetents([.fraction(0.4), .medium, .large])
         .presentationDragIndicator(.visible)
         .presentationContentInteraction(.scrolls)
@@ -2246,7 +2286,8 @@ struct SearchResultRow: View {
     let searchMode: SearchMode
     let fontSize: Int
     let translationId: String
-    let onNavigate: () -> Void
+    /// The host's reader, which the result opens in from its preview.
+    let reader: ReaderDestination?
 
     @State private var showingSheet: Bool = false
 
@@ -2288,7 +2329,7 @@ struct SearchResultRow: View {
                 translationId: translationId,
                 highlightQuery: searchQuery,
                 highlightMode: searchMode,
-                onOpen: onNavigate
+                reader: reader
             )
         }
     }
@@ -3768,7 +3809,8 @@ private struct BibleResultsListView: View {
     let totalResultCount: Int
     let resultLimit: Int
     let stateManager: SearchStateManager
-    let onNavigate: (SearchResult) -> Void
+    /// The reader a result opens in, from its preview.
+    let reader: ReaderDestination?
     let onLoadMore: () -> Void
     /// For a Strong's search: opens the key's analysis.
     var onAnalyze: (() -> Void)? = nil
@@ -3798,7 +3840,7 @@ private struct BibleResultsListView: View {
                             searchMode: searchMode,
                             fontSize: fontSize,
                             translationId: translationId,
-                            onNavigate: { onNavigate(result) }
+                            reader: reader
                         )
                         .id(result.id)
                         .listRowSeparator(isLast ? .hidden : .visible, edges: .bottom)

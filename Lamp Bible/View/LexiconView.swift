@@ -3702,6 +3702,10 @@ struct LexiconSheetView: View {
     let morphology: String?
     let translationId: String  // GRDB translation ID
     var onNavigateToVerse: ((Int) -> Void)? = nil
+    /// The translation the reader `onNavigateToVerse` moves shows, where the
+    /// host knows it differs from `translationId`: a verse from the
+    /// analysis is mapped into it.
+    var readerTranslationId: String? = nil
     var restrictToLexicon: String? = nil  // If set, only show this specific lexicon (no pagination)
     var searchQuery: String? = nil  // If set, highlight search terms and scroll to first match
     @Environment(\.dismiss) private var dismiss
@@ -3870,7 +3874,9 @@ struct LexiconSheetView: View {
                 StrongsAnalysisSheet(
                     key: item.key,
                     translationId: translationId,
-                    onNavigateToVerse: handleNavigateToVerse
+                    reader: onNavigateToVerse == nil ? nil : ReaderDestination(
+                        translationID: readerTranslationId ?? translationId, open: handleNavigateToVerse
+                    )
                 )
             }
         }
