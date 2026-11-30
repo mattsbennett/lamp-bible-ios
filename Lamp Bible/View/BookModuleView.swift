@@ -767,7 +767,10 @@ struct BookModuleView: View {
             PreviewSheet(
                 state: $preview,
                 translationId: translationID,
-                onNavigateToVerse: { openReader(at: $0) }
+                onNavigateToVerse: { openReader(at: $0) },
+                // A book cites in the English scheme, and the reader it
+                // opens shows `translationID`.
+                namedByLamp: true
             )
         }
         .task(id: moduleId) { await loadBook() }
@@ -2426,7 +2429,7 @@ private struct BookFootnoteSheet: View {
             return .handled
         })
         .sheet(item: $preview) { _ in
-            PreviewSheet(state: $preview, translationId: translationID, onNavigateToVerse: openReader)
+            PreviewSheet(state: $preview, translationId: translationID, onNavigateToVerse: openReader, namedByLamp: true)
         }
         .sheet(item: $strongs) { destination in
             LexiconSheetView(
