@@ -25,6 +25,11 @@ struct CommentaryFrontMatterPageView: View {
     /// A passage tapped, with the page's others to step through.
     let onPreview: (PreviewSheetState) -> Void
     let onStrongs: (String) -> Void
+    /// A commentary place tapped: a note, or a section, of this volume or
+    /// another, read by the host (`CommentaryLinkOpener`).
+    let onCommentaryPlace: (LampApplicationLink) -> Void
+    /// A place in a book tapped.
+    let onBookPlace: (BookPlaceLink) -> Void
 
     @State private var place: CommentaryFrontMatterPlace
     @State private var loaded: Loaded?
@@ -36,13 +41,17 @@ struct CommentaryFrontMatterPageView: View {
         text: LampToolText,
         onOpen: @escaping (CommentaryFrontMatterPlace) -> Void,
         onPreview: @escaping (PreviewSheetState) -> Void,
-        onStrongs: @escaping (String) -> Void
+        onStrongs: @escaping (String) -> Void,
+        onCommentaryPlace: @escaping (LampApplicationLink) -> Void = { _ in },
+        onBookPlace: @escaping (BookPlaceLink) -> Void = { _ in }
     ) {
         _place = State(initialValue: place)
         self.text = text
         self.onOpen = onOpen
         self.onPreview = onPreview
         self.onStrongs = onStrongs
+        self.onCommentaryPlace = onCommentaryPlace
+        self.onBookPlace = onBookPlace
     }
 
     /// A load and the request it answers, numbered so a page lands on its
@@ -165,8 +174,8 @@ struct CommentaryFrontMatterPageView: View {
     // MARK: Links
 
     /// A trail title opens its section; a passage its preview, stepping
-    /// through the page's other passages; a Strong's number its lexicon.
-    /// Another section or book opens nothing yet.
+    /// through the page's other passages; a Strong's number its lexicon; a
+    /// commentary or book place whatever the host opens for it.
     private func open(_ url: URL) -> OpenURLAction.Result {
         if let index = CommentaryFrontMatterPageBody.trailIndex(in: url) {
             if case .page(let page)? = loaded?.load {
@@ -186,11 +195,16 @@ struct CommentaryFrontMatterPageView: View {
         case .strongs(let key):
             onStrongs(key)
             return .handled
+        case .commentaryPlace(let link):
+            onCommentaryPlace(link)
+            return .handled
+        case .bookPlace(let link):
+            onBookPlace(link)
+            return .handled
         case .web:
             return .systemAction
-        case .footnote, .bookPlace, .commentaryPlace, .writing, .nothing:
-            // Front matter has no notes; a place in another section or book
-            // waits on the links work.
+        case .footnote, .writing, .nothing:
+            // Front matter has no notes.
             return .handled
         }
     }
@@ -409,81 +423,6 @@ struct CommentaryFrontMatterList: View {
                 .padding(.leading, indent)
                 Divider()
                     .padding(.leading, indent)
-            }
-        }
-    }
-}
-
-/// The front matter in a sheet of its own, until the panel's link sheet
-/// takes its pages: a stack of sections from `root`, and the verse preview
-/// and lexicon over it as the panel presents them.
-struct CommentaryFrontMatterSheet: View {
-    let root: CommentaryFrontMatterPlace
-    let translationID: String
-    var onNavigateToVerse: ((Int) -> Void)? = nil
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var path: [CommentaryFrontMatterPlace] = []
-    @State private var preview: PreviewSheetState?
-    @State private var strongsKey: String?
-    /// Read once: the settings can't be changed under a sheet.
-    private let text = LampToolText.current
-
-    var body: some View {
-        NavigationStack(path: $path) {
-            page(root)
-                .navigationDestination(for: CommentaryFrontMatterPlace.self) { place in
-                    page(place)
-                }
-        }
-        .sheet(item: $preview) { _ in
-            PreviewSheet(
-                state: $preview,
-                translationId: translationID,
-                onNavigateToVerse: onNavigateToVerse.map { navigate in
-                    { verse in
-                        preview = nil
-                        dismiss()
-                        navigate(verse)
-                    }
-                }
-            )
-        }
-        .sheet(item: Binding(
-            get: { strongsKey.map { CommentaryStrongsSheetItem(key: $0) } },
-            set: { strongsKey = $0?.key }
-        )) { item in
-            LexiconSheetView(
-                word: "",
-                strongs: [item.key],
-                morphology: nil,
-                translationId: translationID,
-                onNavigateToVerse: onNavigateToVerse.map { navigate in
-                    { verse in
-                        strongsKey = nil
-                        dismiss()
-                        navigate(verse)
-                    }
-                }
-            )
-            .presentationDetents([.fraction(0.325), .medium, .large])
-            .presentationDragIndicator(.visible)
-            .presentationContentInteraction(.scrolls)
-        }
-    }
-
-    private func page(_ place: CommentaryFrontMatterPlace) -> some View {
-        CommentaryFrontMatterPageView(
-            place: place,
-            text: text,
-            onOpen: { path.append($0) },
-            onPreview: { preview = $0 },
-            onStrongs: { strongsKey = $0 }
-        )
-        .id(place)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button("Close") { dismiss() }
             }
         }
     }

@@ -37,7 +37,14 @@ enum CommentaryLinkOpening {
     /// The passage, shown as a verse link's is: no unit the link names, or
     /// the commentary isn't installed.
     case passage(reference: Int, endReference: Int?)
-    /// Nothing: a front-matter place until P3, or no commentary place.
+    /// A section of a volume's front matter, with the block its anchor
+    /// names, as core's resolver found it.
+    case frontMatter(CommentaryFrontMatterPlace)
+    /// A front-matter section the installed volume doesn't have, in the
+    /// commentary named: said to be missing, as a book's section is.
+    case missingSection(in: String)
+    /// Nothing: a front-matter place in a commentary not installed, or no
+    /// commentary place.
     case nothing
 }
 
@@ -63,12 +70,20 @@ enum CommentaryLinkRead {
         try Task.checkCancellation()
         guard let volume = try books(moduleID, named.bookNumber, db) else { return nil }
         try Task.checkCancellation()
-        // Nil only for a link core refuses (a NUL in a key).
-        guard let destination = try LampCommentaryReader.resolve(link, in: db) else { return .nothing }
+        // Nil for a front-matter section the volume doesn't have, and for a
+        // link core refuses (a NUL in a key).
+        guard let destination = try LampCommentaryReader.resolve(link, in: db) else {
+            guard case .commentaryFrontMatter = link else { return .nothing }
+            return .missingSection(in: volume.seriesFull ?? volume.title ?? volume.moduleId)
+        }
         switch destination {
-        case .frontMatter:
-            // Front matter opens nothing until the phone reads it (P3).
-            return .nothing
+        case .frontMatter(let row, let block):
+            // An anchor in a section below lands on that section.
+            let landing = block?.row ?? row
+            guard let sectionID = landing.sectionID else { return .nothing }
+            return .frontMatter(CommentaryFrontMatterPlace(
+                moduleID: volume.moduleId, bookNumber: landing.bookNumber, sectionID: sectionID, anchor: block?.anchor
+            ))
         case .passage(let reference, let endReference):
             return .passage(reference: reference, endReference: endReference)
         case .unit(let row, let block):
@@ -90,7 +105,8 @@ enum CommentaryLinkRead {
     }
 
     /// What a link opens where no database holds its module: its passage,
-    /// as a commentary link always opened; front matter, nothing.
+    /// as a commentary link always opened; front matter, nothing, as the
+    /// module isn't there to say a section of it is missing.
     static func notInstalled(_ link: LampApplicationLink) -> CommentaryLinkOpening {
         passage(of: link)
     }
@@ -178,6 +194,11 @@ final class CommentaryLinkOpener {
     /// Where `link` opens: in the bundled database if it holds the module,
     /// as the panel reads its series, else in the user's, each in one read
     /// of its own; its passage where neither does. Off the main actor.
+    ///
+    /// A section the bundle's volume lacks is asked of the user's too: the
+    /// bundle holds no front matter, so a module installed under a bundled
+    /// module's id has its sections only there (as
+    /// `CommentaryFrontMatterPages.preferring`).
     /// Throws only `CancellationError`: a database that can't be read is
     /// taken as not holding the module.
     @concurrent nonisolated static func read(
@@ -186,19 +207,27 @@ final class CommentaryLinkOpener {
         bundled: BundledModuleDatabase = .shared,
         user: ModuleDatabase = .shared
     ) async throws -> CommentaryLinkOpening {
-        if bundled.isReady, let found = try opening(
+        let fromBundle = bundled.isReady ? try opening(
             of: link, fontSize: fontSize, reading: bundled.read, books: BundledModuleDatabase.commentaryBook(moduleID:bookNumber:in:)
-        ) {
-            return found
+        ) : nil
+        try Task.checkCancellation()
+        let found = try preferring(fromBundle) {
+            try opening(of: link, fontSize: fontSize, reading: user.read, books: ModuleDatabase.commentaryBook(moduleID:bookNumber:in:))
         }
         try Task.checkCancellation()
-        if let found = try opening(
-            of: link, fontSize: fontSize, reading: user.read, books: ModuleDatabase.commentaryBook(moduleID:bookNumber:in:)
-        ) {
-            return found
+        return found ?? CommentaryLinkRead.notInstalled(link)
+    }
+
+    /// The bundle's opening where it holds the module and opens something
+    /// there, else the user's; the bundle's missing section where the user's
+    /// database doesn't hold the module either. Nil where neither does.
+    nonisolated static func preferring(
+        _ bundled: CommentaryLinkOpening?, else user: () throws -> CommentaryLinkOpening?
+    ) rethrows -> CommentaryLinkOpening? {
+        if let bundled {
+            guard case .missingSection = bundled else { return bundled }
         }
-        try Task.checkCancellation()
-        return CommentaryLinkRead.notInstalled(link)
+        return try user() ?? bundled
     }
 
     private nonisolated static func opening(

@@ -1095,14 +1095,17 @@ struct BookModuleView: View {
         }
     }
 
-    /// Opens a commentary place a link names ("see note on…"): its note in
-    /// the note sheet over the book; its passage, where the commentary has
+    /// Opens a commentary place a link names ("see note on…"): its note, or
+    /// a section of front matter, in the link sheet over the book, or P1's
+    /// alert for a section the volume lacks; its passage, where the commentary has
     /// no unit there or isn't installed, in the verse preview, in Lamp's
     /// numbering, as the book's own citations open.
     private func openCommentaryPlace(_ link: LampApplicationLink) {
         commentaryLinks.open(link, fontSize: Double(LampToolText.current.size)) { opening in
             if let page = opening.page {
                 linkPage = page
+            } else if let alert = opening.alert {
+                placeAlert = alert
             } else if case .passage(let reference, let endReference) = opening {
                 showPassage(reference, through: endReference, translationID: nil)
             }
@@ -2391,6 +2394,8 @@ private struct BookFootnoteSheet: View {
     @State private var commentaryLinks = CommentaryLinkOpener()
     /// The note sheet a commentary link in the footnote opened, over it.
     @State private var linkPage: CommentaryLinkPage?
+    /// A front-matter section a link names that isn't here.
+    @State private var placeAlert: BookPlaceAlert?
 
     var body: some View {
         NavigationStack {
@@ -2424,6 +2429,8 @@ private struct BookFootnoteSheet: View {
                 commentaryLinks.open(place, fontSize: Double(LampToolText.current.size)) { opening in
                     if let page = opening.page {
                         linkPage = page
+                    } else if let alert = opening.alert {
+                        placeAlert = alert
                     } else if case .passage(let reference, let endReference) = opening {
                         showPassage(reference, through: endReference, translationID: nil)
                     }
@@ -2444,6 +2451,7 @@ private struct BookFootnoteSheet: View {
         .sheet(item: $linkPage) { page in
             CommentaryLinkSheet(root: page, translationID: translationID, onNavigateToVerse: openReader)
         }
+        .bookPlaceAlert($placeAlert)
         .sheet(item: $strongs) { destination in
             LexiconSheetView(
                 word: destination.key,

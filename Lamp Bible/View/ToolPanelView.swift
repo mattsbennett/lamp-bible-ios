@@ -2712,7 +2712,9 @@ struct ToolPanelView: View {
         isCommentaryLoading = false
     }
 
-    /// A commentary place tapped in the panel: its note in the note sheet;
+    /// A commentary place tapped in the panel: its note, or a section of
+    /// front matter, in the link sheet, or a section not there said to be
+    /// missing;
     /// its passage, where no unit is there or the commentary isn't
     /// installed, in the panel's preview, stepping through the chapter's
     /// citations, in Lamp's numbering (the preview's `namedByLamp`).
@@ -2720,6 +2722,8 @@ struct ToolPanelView: View {
         commentaryLinks.open(link, fontSize: Double(toolFontSize)) { opening in
             if let page = opening.page {
                 commentaryLinkPage = page
+            } else if let alert = opening.alert {
+                commentaryPlaceAlert = alert
             } else if case .passage(let reference, let endReference) = opening {
                 openCommentaryReference(sv: reference, ev: endReference, at: nil)
             }

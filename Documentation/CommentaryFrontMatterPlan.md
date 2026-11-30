@@ -96,9 +96,10 @@ the book reader styles a section the same way. minitail gave the same shape
 - A passage opens the verse preview at its citation with the page's other
   citations to step through, as the panel opens a unit's; one naming its
   translation opens alone. A Strong's number opens the lexicon. Another
-  section or a book opens nothing until item 4.
+  section or a book opens nothing until item 4 (now: through the link
+  sheet).
 - `CommentaryFrontMatterSheet(root:translationID:onNavigateToVerse:)`, the
-  interim host item 4 deletes: a `NavigationStack` over a path of places,
+  interim host, deleted by item 4 for P4's link sheet: a `NavigationStack` over a path of places,
   Close, and the verse preview and lexicon sheets as the panel presents
   them.
 - `BookContentBlockView` is no longer private, and the book reader's landing
@@ -134,7 +135,59 @@ the front matter of a module installed under a bundled module's id
 (`CommentaryFrontMatterPages.preferring`), and a list indents a section
 nested deep no further than four steps (`CommentaryFrontMatterList.Entry.indent`).
 
-## Items 3–5
+## Item 3: the entry in the panel (done)
 
-After the P4 links work lands: the panel's entry, links into front matter,
-and the docs and stale comments (see the P3 plan).
+`Lamp Bible/View/ToolPanelView.swift`:
+
+- One `@State` (`CommentaryFrontMatterEntry`: the request it answers and the
+  volume's contents, nil where the series lacks the book), one
+  `.task(id:)` keyed by series and book beside the rows' task, read by
+  `@concurrent nonisolated private static readCommentaryFrontMatterEntry`
+  (bundled first, then the user's, as `readCommentaryRows`; nil only when
+  cancelled), published only if the panel still asks for that request, and
+  skipped when the request is the one held: a chapter change in the same
+  book reads nothing. Shown only for the request it was read for.
+- The sheet is P4's link sheet (`commentaryLinkPage`), opened at
+  `.frontMatter(place)`: the volume's only top-level section, or from the
+  top (`sectionID: nil`, the list) where there are several
+  (`CommentaryFrontMatterEntry.place`).
+- `CommentaryUnitCell` takes `frontMatterTitle`/`onFrontMatterTap`, given
+  only where `row.index == 0`: one line (`CommentaryFrontMatterEntryButton`)
+  above the first cell's trail. The same button sits under "No commentary
+  for this chapter". The list's items are unchanged, so its indices are too
+  (P4 item 6).
+
+Test: `CommentaryFrontMatterPagesTests.testTheEntryReadsASeriesVolumeByItsName`
+(as a volume and in a series: its module, sections, title and what a tap
+opens; a book the series lacks gives nil; a 2.2 volume gives contents with
+no sections and no entry).
+
+## Item 4: links (done)
+
+- `CommentaryLinkRead`'s `.frontMatter(row, block:)` arm gives
+  `.frontMatter(CommentaryFrontMatterPlace)` from `block?.row ?? row` (the
+  section's author id) and `block?.anchor`; a front-matter link that core
+  resolves to nothing in an installed volume gives
+  `.missingSection(in: series)`, P1's "Section Not Found" alert
+  (`CommentaryLinkOpening.alert`). A module in neither database opens
+  nothing. The opener asks the user's database when the bundle's volume
+  says missing (`CommentaryLinkOpener.preferring`), as
+  `CommentaryFrontMatterPages.preferring` does.
+- `CommentaryLinkPage.frontMatter(place)` is a destination of the link
+  sheet; `CommentaryFrontMatterPageView` hands its commentary and book
+  places to the sheet (`onCommentaryPlace`, `onBookPlace`), so a section
+  linked from a note, or a note from a section, pushes over the page that
+  linked, and Back returns to it.
+- `BookTextStyler.placeURL(for:)` gives a front-matter target core's
+  address, in a book and in a commentary.
+- `CommentaryFrontMatterSheet`, the interim host, is deleted.
+
+Tests: `CommentaryLinkReadTests.testFrontMatterOpensItsSectionOrIsMissing`
+(was "opens nothing"), `testTheBundleGivesWayWhereItHasNoSuchSection`;
+`BookPlaceLinkTests.testAFrontMatterTargetOpensByItsAddress` (was "has no
+link").
+
+## Item 5
+
+The docs and stale comments (see the P3 plan). The comments items 3 and 4
+touched no longer say front matter opens nothing.

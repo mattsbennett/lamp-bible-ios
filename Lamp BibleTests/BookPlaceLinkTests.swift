@@ -74,6 +74,15 @@ final class BookPlaceLinkTests: XCTestCase {
         )
     }
 
+    /// A commentary's note written as the link's address opens here too, so
+    /// it isn't underlined as leaving the app either.
+    func testACommentaryAddressIsNotUnderlined() throws {
+        let address = "lampbible://commentary?module=esvsb&sv=45005020"
+        let link = try XCTUnwrap(attributes(of: "the map", in: styler.text(linked(url: address))))
+        XCTAssertEqual(link.link, URL(string: address))
+        XCTAssertNil(link.underlineStyle)
+    }
+
     func testAnAddressAloneLeavesTheAppUnderlined() throws {
         let styled = styler.text(linked(url: "https://example.com/map"))
         let link = try XCTUnwrap(attributes(of: "the map", in: styled))
@@ -97,12 +106,12 @@ final class BookPlaceLinkTests: XCTestCase {
         )
     }
 
-    /// A target the phone can't open falls back to the address: a
-    /// commentary's front matter, until the phone opens it (P3), and a
-    /// target naming no module in a styler that knows no book.
+    /// A target the phone can't open falls back to the address: one naming
+    /// no single place in a commentary, and a target naming no module in a
+    /// styler that knows no book.
     func testAnUnusableTargetLeavesTheAddress() throws {
-        let front = LampLinkTarget(kind: "commentary", module: "esvsb", book: 45, section: "intro")
-        let styled = styler.text(linked(url: "https://example.com/intro", target: front))
+        let nowhere = LampLinkTarget(kind: "commentary", module: "esvsb")
+        let styled = styler.text(linked(url: "https://example.com/intro", target: nowhere))
         let link = try XCTUnwrap(attributes(of: "the map", in: styled))
         XCTAssertEqual(link.link, URL(string: "https://example.com/intro"))
         XCTAssertEqual(link.underlineStyle, .single)
@@ -114,16 +123,28 @@ final class BookPlaceLinkTests: XCTestCase {
         XCTAssertEqual(fallback.underlineStyle, .single)
 
         // With no address either, the words link nowhere, as before.
-        let nowhere = styler.text(linked(target: front))
-        XCTAssertNil(try XCTUnwrap(attributes(of: "the map", in: nowhere)).link)
+        let unlinked = styler.text(linked(target: nowhere))
+        XCTAssertNil(try XCTUnwrap(attributes(of: "the map", in: unlinked)).link)
     }
 
-    /// A front-matter target gets no address of its own: it opens nowhere
-    /// until the phone reads front matter (P3).
-    func testAFrontMatterTargetHasNoLink() {
-        for styler in [styler, BookTextStyler(footnoteNumbers: [:], fontSize: 16, moduleID: "esvsb", containingKind: "commentary")] {
-            XCTAssertNil(styler.placeURL(for: LampLinkTarget(kind: "commentary", module: "esvsb", book: 45, section: "intro")))
+    /// A front-matter target opens the section by core's address, in a book
+    /// and in a commentary, where a bare one is the commentary's own.
+    func testAFrontMatterTargetOpensByItsAddress() throws {
+        let commentary = BookTextStyler(footnoteNumbers: [:], fontSize: 16, moduleID: "esvsb", containingKind: "commentary")
+        for styler in [styler, commentary] {
+            XCTAssertEqual(
+                styler.placeURL(for: LampLinkTarget(kind: "commentary", module: "esvsb", book: 45, section: "intro", anchor: "p1")),
+                URL(string: "lampbible://commentary?module=esvsb&book=45&section=intro&anchor=p1")
+            )
         }
+        XCTAssertEqual(
+            commentary.placeURL(for: LampLinkTarget(book: 45, section: "intro")),
+            URL(string: "lampbible://commentary?module=esvsb&book=45&section=intro")
+        )
+        let styled = styler.text(linked(url: "https://example.com/intro", target: LampLinkTarget(kind: "commentary", module: "esvsb", book: 45, section: "intro")))
+        let link = try XCTUnwrap(attributes(of: "the map", in: styled))
+        XCTAssertEqual(link.link.map(ModuleTextLink.init), .commentaryPlace(.commentaryFrontMatter(moduleID: "esvsb", book: 45, sectionID: "intro", anchor: nil)))
+        XCTAssertNil(link.underlineStyle)
     }
 
     /// A scripture annotation's note ("see note on…") opens the note, by

@@ -76,9 +76,9 @@ enum ModuleTextLink: Equatable, Sendable {
         }
     }
 
-    /// The passage a commentary place on one opens until the note does
-    /// (items 3 and 4): nil for any other link, and for front matter, which
-    /// opens nothing until P3.
+    /// The passage of a commentary place on one, which a view that opens no
+    /// note opens in its place: nil for any other link, and for front
+    /// matter, which has none.
     var commentaryPassage: (reference: Int, endReference: Int?)? {
         guard case .commentaryPlace(.commentaryPassage(_, let reference, let endReference, _, _, _)) = self else { return nil }
         return (reference, endReference)
