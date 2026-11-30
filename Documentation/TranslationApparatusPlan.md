@@ -26,8 +26,8 @@ core's translation track (T6, its decoder, T7).
 | Item | What | State |
 |---|---|---|
 | 1 | `.readerMarker`, insertion, `ReaderVerseBody` at every offset site | done |
-| 2 | `TranslationVerse.crossReferencesJson`, read as text only | next |
-| 3 | Note sheet, `(ref, kind, index)` lookup, hide toggle | next |
+| 2 | `TranslationVerse.crossReferencesJson`, read as text only | done |
+| 3 | Note sheet, `(ref, kind, index)` lookup, hide toggle | done; no markers arrive yet |
 | 4 | Decode through core and place markers from its runs | waits on core T6 + decoder |
 | 5 | Footnote styles and links (`resolvedContent`) | waits on core T7 |
 

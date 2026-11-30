@@ -28,6 +28,8 @@ struct ReaderNavigationToolbarView: View {
     /// Serif or sans for scripture, under the key the Mac reader uses.
     @AppStorage("reader.typeface") private var readerTypeface = LampProseTypeface.serif.rawValue
     @AppStorage(LampTextScale.readerLineSpacingKey) private var readerLineSpacing = LampTextScale.readerLineSpacing.defaultValue
+    /// Cross-reference markers in the text: off until turned on.
+    @AppStorage(ReaderMarkerSettings.hidesCrossReferencesKey) private var hidesCrossReferenceMarkers = true
     let readerDismiss: DismissAction
     var onHideToolbars: (() -> Void)? = nil
 
@@ -515,6 +517,24 @@ struct ReaderNavigationToolbarView: View {
                 lineSpacing: $readerLineSpacing,
                 scale: .readerLineSpacing
             )
+            .background(LampTheme.menuCard, in: RoundedRectangle(cornerRadius: LampTheme.Radius.card, style: .continuous))
+
+            // A translation's cross-reference markers among the words, one
+            // flat row; its footnotes always show.
+            Toggle(isOn: Binding(
+                get: { !hidesCrossReferenceMarkers },
+                set: { hidesCrossReferenceMarkers = !$0 }
+            )) {
+                HStack(spacing: 14) {
+                    Image(systemName: "arrow.turn.down.right")
+                        .font(.system(size: 17))
+                        .frame(width: 24)
+                        .foregroundStyle(Color.primary)
+                    Text("Cross-References")
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
             .background(LampTheme.menuCard, in: RoundedRectangle(cornerRadius: LampTheme.Radius.card, style: .continuous))
 
             // Tool options section (only in horizontal split mode)
