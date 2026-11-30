@@ -17,7 +17,7 @@ struct CommentaryLinkedNote {
     /// Core's unit, as its chapter's page gives it.
     let unit: LampCommentaryUnit
     /// What is drawn of it, its blocks set at the size the read was asked
-    /// for (`CommentaryDrawnUnit(_:fontSize:)`).
+    /// for, with its book's pictures (`CommentaryDrawnUnit(_:fontSize:media:)`).
     let drawn: CommentaryDrawnUnit
     /// The titles above it, outermost first: the units it sits in and the
     /// heading before it (`LampCommentaryOutline.sections(above:)`).
@@ -94,9 +94,12 @@ enum CommentaryLinkRead {
                 ? volume : try books(moduleID, landing.bookNumber, db) ?? volume
             guard let found = try pagedUnit(landing, of: book, in: db) else { return passage(of: link) }
             try Task.checkCancellation()
+            // Its book's pictures, read with it, as the panel's rows read theirs.
+            let media = try CommentaryMedia.read(in: db, module: module(of: book), bookNumber: book.bookNumber)
+            try Task.checkCancellation()
             return .note(CommentaryLinkedNote(
                 unit: found.unit,
-                drawn: CommentaryDrawnUnit(found.unit, fontSize: fontSize),
+                drawn: CommentaryDrawnUnit(found.unit, fontSize: fontSize, media: media),
                 trail: LampCommentaryOutline(found.page).sections(above: found.unit),
                 book: book,
                 anchor: block?.anchor
@@ -141,15 +144,17 @@ enum CommentaryLinkRead {
     /// chapter (`u.chapter = ?`) and no core read gives a unit by its id, so
     /// a unit filed under no chapter is on no page: nil here sends the link
     /// to its passage.
+    /// The module core reads `book`'s volume as.
+    private static func module(of book: CommentaryBook) -> LampCommentaryReader.Module {
+        LampCommentaryReader.Module(id: book.moduleId, name: book.seriesFull ?? book.moduleId, abbreviation: book.seriesAbbrev)
+    }
+
     private static func pagedUnit(
         _ row: LampCommentaryReader.LinkedRow, of book: CommentaryBook, in db: Database
     ) throws -> (unit: LampCommentaryUnit, page: LampCommentaryPage)? {
         guard let chapter = row.chapterNumber else { return nil }
-        let module = LampCommentaryReader.Module(
-            id: book.moduleId, name: book.seriesFull ?? book.moduleId, abbreviation: book.seriesAbbrev
-        )
         let page = try LampCommentaryReader.page(
-            in: db, module: module, bookNumber: row.bookNumber, chapterNumber: chapter,
+            in: db, module: module(of: book), bookNumber: row.bookNumber, chapterNumber: chapter,
             reference: nil, includingEarlierPassages: false
         )
         let wanted = LampExactID(row.id)

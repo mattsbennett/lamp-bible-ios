@@ -17,6 +17,7 @@ final class CommentaryLinkReadTests: XCTestCase {
             try? database.write { db in
                 try db.execute(sql: "DELETE FROM commentary_series WHERE id = ?", arguments: [id])
             }
+            CommentaryPictureFixture.remove(for: id)
         }
         installed = []
         super.tearDown()
@@ -316,8 +317,9 @@ final class CommentaryLinkReadTests: XCTestCase {
         }
     }
 
-    /// The read makes core's statements, for the link and for the landing
-    /// row's chapter page, and one of its own, the book lookup.
+    /// The read makes core's statements, for the link, for the landing
+    /// row's chapter page and for its book's pictures, and one of its own,
+    /// the book lookup.
     func testTheReadMakesCoresStatementsAndTheBookLookup() async throws {
         for id in try await installBoth("LNKQ") {
             let link = Self.link(id, unit: "prologue", anchor: "sign-jars")
@@ -333,6 +335,11 @@ final class CommentaryLinkReadTests: XCTestCase {
                         bookNumber: 43, chapterNumber: try XCTUnwrap(block.row.chapterNumber),
                         reference: nil, includingEarlierPassages: false
                     )
+                    _ = try LampCommentaryReader.media(
+                        in: db,
+                        module: LampCommentaryReader.Module(id: id, name: book.seriesFull ?? id, abbreviation: book.seriesAbbrev),
+                        bookNumber: 43
+                    )
                 }
                 // Once untraced, so neither traced read pays for a cache the
                 // other filled.
@@ -346,5 +353,25 @@ final class CommentaryLinkReadTests: XCTestCase {
                 XCTAssertEqual(Array(read.dropFirst()), cores, id)
             }
         }
+    }
+
+    /// A note a link opens draws its book's pictures, read with it, from the
+    /// commentary's own folder, as the panel's rows do.
+    func testANotesPicturesAreFoundInTheCommentarysOwnFolder() async throws {
+        let id = "LNKP\(UUID().uuidString.prefix(6).uppercased())"
+        try await install(id: id, series: false) { id, seriesFull in
+            CommentaryLinkReadTests.volume(id: id, seriesFull: seriesFull)
+                .replacingOccurrences(of: #""book":"John","bookNumber":43,"#, with: #""book":"John","bookNumber":43,"media":\#(CommentaryPictureFixture.mediaJSON),"#)
+                .replacingOccurrences(
+                    of: #"{"type":"paragraph","id":"pro-open","content":{"text":"The prologue opens the Gospel."}}"#,
+                    with: #"{"type":"paragraph","id":"pro-open","content":{"text":"The prologue opens the Gospel."}},\#(CommentaryPictureFixture.figure("plate-figure"))"#
+                )
+        }
+        let plate = try CommentaryPictureFixture.keep(for: id)
+        guard case .note(let note)? = try Self.read(Self.link(id, unit: "prologue")) else { return XCTFail("no note") }
+        XCTAssertEqual(Set(note.drawn.media.byID.keys), ["plate", "absent"])
+        let found = try XCTUnwrap(note.drawn.media.lookup.url(for: try XCTUnwrap(note.drawn.media.byID["plate"]), moduleId: id))
+        XCTAssertEqual(found.standardizedFileURL.path, plate.standardizedFileURL.path)
+        XCTAssertNil(note.drawn.media.lookup.url(for: try XCTUnwrap(note.drawn.media.byID["absent"]), moduleId: id))
     }
 }

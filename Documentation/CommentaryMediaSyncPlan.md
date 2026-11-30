@@ -235,10 +235,9 @@ commentary's pictures from `CommentaryMediaCache/<module>/`, never from
   unavailable".
 - Rows the panel built before a picture arrived show it on the next read
   (a new chapter or size), as for a book.
-- Not done: the note sheet's unit (`CommentaryLinkRead`) still draws with
-  no pictures; it is one call (`CommentaryDrawnUnit(_:fontSize:media:)`
-  with `CommentaryMedia.read` in the same read), left to the note sheet's
-  work, which owns that file. The search sheet's units have no blocks.
+- The link sheet's note pages (`CommentaryLinkRead`) read their book's
+  pictures in the same read, once a note, and draw them through the same
+  `CommentaryUnitView`. The search sheet's units have no blocks.
 
 ### Review of the drawing (Codex, gpt-6.2-sol, xhigh, against 2d0c6de)
 
