@@ -258,6 +258,16 @@ final class ReaderPlacesTests: XCTestCase {
         XCTAssertEqual(steps, ["open lampbible://verse/19003000"])
     }
 
+    /// A verse a translation holds opens in that translation's reader as it
+    /// is, though its declared scheme doesn't number it, as the bundled
+    /// Septuagint holds Proverbs 24:35 (found by Codex).
+    func testAVerseOpensInItsOwnTranslationWhereItsSchemeLacksIt() async throws {
+        let id = try installTranslation("extra", verses: [20_024_034, 20_024_035])
+        XCTAssertNil(ReaderPlaces.opens(20_024_035, from: id, in: id), "the scheme numbers Proverbs 24:35 after all")
+        let start = await ReaderDestination.start(of: ReaderSource(reference: 20_024_035, translationID: id), in: id)
+        XCTAssertEqual(start, 20_024_035)
+    }
+
     /// Open in Reader is offered only once the verse is found in the host's
     /// reader: not while that is read, and not where the reader has nowhere
     /// to show it (an Old Testament verse in a New Testament alone), so the

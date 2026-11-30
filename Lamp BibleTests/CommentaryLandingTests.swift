@@ -171,6 +171,13 @@ final class CommentaryLandingListTests: XCTestCase {
         controller.scrollToVerse(43_001_012)
         settle()
         XCTAssertEqual(controller.indexAtReadingLine(), 2, "the reader's jump undid the landing")
+
+        // A drag of the reader ends the hold: where it settles is followed
+        // (found by Codex).
+        controller.readerBeganDragging()
+        controller.scrollToVerse(43_001_012)
+        settle()
+        XCTAssertEqual(controller.indexAtReadingLine(), 4, "the reader's own drag was held off")
     }
 
     /// The window drawn, kept as an attachment and, where the host allows,

@@ -387,5 +387,38 @@ Left:
   take the landing if its rows for that series and book publish first.
   Stays: rare, harmless (a scroll), and it expires in 15 s.
 
-No second round was needed by the rule for the P3s; one ran because the
-writing-sheet fix answers a P2 in ordinary use (below).
+A second round ran because the writing-sheet fix answers a P2 in ordinary
+use.
+
+### Round 2 (Codex, against 818cbf5, at 7c7bd60)
+
+Fixed, each with a test that bites:
+- **A verse its translation holds but its scheme doesn't number lost Open
+  in Reader** in that same translation (the bundled Septuagint's Proverbs
+  24:35, a regression from mapping every jump): `ReaderDestination.start`
+  opens the verse itself where source and reader are one translation holding
+  its row. `ReaderPlacesTests.testAVerseOpensInItsOwnTranslationWhereItsSchemeLacksIt`
+  (bit: without it, nil).
+- **The landing's hold swallowed a drag's verse** that settled within it: a
+  drag of the reader (`ToolPanelScrollable.readerBeganDragging`) or of the
+  panel ends the hold. `CommentaryLandingListTests` (bit: the drag's verse
+  was held off).
+
+Stopped here: both rounds found the same class, a landing that doesn't
+reach the row it was made for (round 1, the reader's jump undoing it;
+round 2, the next two below). Left, for the lead:
+- **The panel shows the reader's chapter, not the note's** (again; above).
+- **An outside note's landing can be taken by the panel already open.**
+  Trigger: a commentary link from outside, its note's arrow tapped while
+  the scene's reader under the plan screen shows that series, book and
+  chapter. Impact: that panel lands and clears the landing during the
+  0.1 s before `PlanView` pushes the new reader, whose panel then scrolls
+  by verse: the first row at the verse where several share it. Stays: the
+  landing would need an owner (the reader the arrow opens), which the
+  root sheet can't name before `PlanView` makes it; the same design
+  question as one landing for the app.
+- **A writing opened from a writing leaves the outer sheet up** when the
+  inner one's arrow opens the reader by a link (P3). Trigger: a writing
+  linked from a writing already in a sheet. Impact: the outer writing's
+  sheet covers the reader. Stays: the dismissal would need to run up the
+  chain of linked-writing sheets; one level, the usual case, is fixed.

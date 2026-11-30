@@ -232,6 +232,7 @@ class ScrollSyncCoordinator {
     /// Called when drag begins
     func readerBeganScrolling() {
         activeScroller = .reader
+        toolPanelController?.readerBeganDragging()
     }
 
     func toolPanelBeganScrolling() {
@@ -241,6 +242,9 @@ class ScrollSyncCoordinator {
 
 protocol ToolPanelScrollable: AnyObject {
     func scrollToVerse(_ verse: Int, animated: Bool)
+    /// The reader is being dragged: what it reports from here is the
+    /// reader's own reading, to follow.
+    func readerBeganDragging()
 }
 
 // MARK: - Empty states in visible space
@@ -790,6 +794,13 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
     var landingHold: CFTimeInterval = 1.5
     private var holdsLandingUntil: CFTimeInterval = 0
 
+    /// A drag in either pane is the reader's own move: a landing's hold,
+    /// which keeps the reader's jump from undoing it, ends there, so the
+    /// verse the drag settles on is followed (found by Codex).
+    func readerBeganDragging() {
+        holdsLandingUntil = 0
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         setupCollectionView()
@@ -968,6 +979,7 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
     }
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        holdsLandingUntil = 0
         scrollCoordinator.toolPanelBeganScrolling()
     }
 

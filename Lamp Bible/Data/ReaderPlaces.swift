@@ -107,7 +107,19 @@ struct ReaderDestination {
     /// verse 1 in a reader keeping it as a heading, and a verse in the
     /// Hebrew's numbering at its counterpart. nil where it has nowhere to
     /// go there. Reads the database, so off the main actor.
-    @concurrent nonisolated static func start(of source: ReaderSource, in translationID: String) async -> Int? {
-        ReaderPlaces.opens(source.reference, from: source.translationID, in: translationID)?.start
+    ///
+    /// In the translation it was shown in, the verse itself wherever that
+    /// translation holds its row, though its declared scheme may not number
+    /// it (the bundled Septuagint's Proverbs 24:35): shown there, it is
+    /// there to open (found by Codex).
+    @concurrent nonisolated static func start(
+        of source: ReaderSource, in translationID: String, database: TranslationDatabase = .shared
+    ) async -> Int? {
+        if database.held(source.translationID) == database.held(translationID),
+           (try? database.verseExists(translationId: database.held(translationID), ref: source.reference)) == true {
+            return source.reference
+        }
+        let place = ReaderPlaces.opens(source.reference, from: source.translationID, in: translationID, database: database)
+        return place?.start
     }
 }
