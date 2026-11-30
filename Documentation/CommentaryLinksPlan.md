@@ -569,8 +569,8 @@ of core.
 
 - **The reader's numbering.** `CommentaryReaderNumbering`
   (`Lamp Bible/Data/CommentaryLanding.swift`): the reader translation's
-  `LampVersification` (`TranslationDatabase.versification(of:)`) and the
-  verse-0 rows it holds, read off main once per translation
+  `LampVersification` (`TranslationDatabase.versification(of:)`), read
+  off main once per translation
   (`ToolPanelView.loadCommentaryNumbering`, a task on the panel's body,
   keyed on `readerTranslationId ?? userSettings.readerTranslation`), and
   kept (`CommentaryReaderNumbering.known`) for an installed translation
@@ -612,13 +612,24 @@ of core.
   `currentVerse` and `readerDidScrollToVerse` stay in the reader's
   numbering) and looks for a row at any of
   `counterparts(of:in: .standard(.english))`, the closest preceding the
-  first where none; `scrollViewDidScroll` reports a row's verse as
-  `readerOpens(_:in:holds:)` opens it (`holds` from the verse-0 rows
-  read with the numbering), nothing where it has nowhere to open.
+  first where none, by verse rather than row order. A row moves the
+  reader by one rule,
+  `ReaderVerseMapping.readerVerse(forEnglish:through:in:loaded:)`, a pure
+  static in the shape core is to take for both apps
+  (`LampVersification.readerVerse(forEnglish:through:in:loaded:)`; the
+  swap is one line): walk the row's English `sv…ev` in order, take every
+  counterpart of each in the reader's numbering, in its order, and
+  return the first the reader has laid out (`loaded`:
+  `ScrollSyncCoordinator.readerHolds`, the verses its text measured, a plan
+  reading's and no more); none, and nothing is reported. A row on a
+  chapter's head (a verse 0 English doesn't title) stands for the
+  chapter's first verse (`readerVerse(forRow:through:loaded:)`); a title
+  the reader keeps as a row is loaded like a verse, and one kept only as a
+  heading goes nowhere. The rows carry their end
+  (`VerseItem.endVerse`, `UIKitVerseList.endVerse`).
   `verseMapping(book:chapters:)` is nil where every verse of the reader's
-  chapters is its own English counterpart, and the list compares ids as
-  before. `ScrollSyncCoordinator` is untouched. While away, sync stays off
-  as before.
+  chapters is its own English counterpart both ways, and the list compares
+  ids as before. While away, sync stays off as before.
 - **Home.** With `shown` built from the mapping, a landing on any covered
   chapter is `.here` (`CommentaryLanding.take`): no bar, sync on.
 
@@ -692,4 +703,40 @@ Fixed, each with a test that bites:
 
 A second round ran: the first is a P2 in ordinary use (a first sync, the
 reader's translation arriving after its setting).
+
+### Round 2 (Codex, against 61197b6, at a2debca)
+
+Rebased onto main 633126a (the translation track) and core 9097f3e
+first; no conflicts.
+
+Round 2 found the same class as round 1's second and fourth findings:
+the panel chose one destination in the reader and then checked it. So
+the fix is one rule for every destination rather than three more
+patches (above, under Verse sync): the first loaded counterpart of the
+row's whole passage. `readerOpens` and the verse-0 rows it needed are
+gone from the panel; the loaded set answers what `holds` did.
+
+Fixed, each with a test that bites:
+- **The fixtures could publish to a synced library**:
+  `CommentaryPanelCoveringTests.installSeries` skips when sync is on, as
+  the link tests do. (A skip; the test host has no synced library to bite
+  it with.)
+- **The first counterpart alone was checked**: the English Isaiah 63:19 is
+  the Russian 63:19 and 64:1, and beside Isaiah 64 the scroll was dropped.
+- **A plan reading's unloaded verse passed a chapter check**: a reading
+  of Romans 14:1–23 in a text whose 14:24–26 is English 16:25–27 sent
+  16:25's note to the unloaded 14:24, and the reader to 14:23.
+- **A ranged note starting before the chapter moved nothing**: NIC's Joel
+  2:18–32 beside Brenton's Joel 3 now goes to 3:1.
+
+`CommentaryLandingTests.testARowTakesTheReaderToItsFirstCounterpartTheReaderHasLoaded`
+holds every case of both rounds (Isaiah, Joel, Romans, Ezra 13, Genesis 35,
+a title row, a chapter's head) and the static itself. Bit: the first
+counterpart alone lost Isaiah's 64:1; the start alone lost Joel; no
+loaded check sent Romans to 14:24 and Ezra to 14:4; without the head
+rule Malachi 4's introduction went nowhere.
+`CommentaryLandingListTests.testAListSyncsAcrossItsReadersNumbering` now
+lays out the reader's Psalm 50, and a reading stopping at 50:10 is sent
+nothing for the English 51:10 (bit: with every verse taken as loaded, the
+list sent 19050012).
 
