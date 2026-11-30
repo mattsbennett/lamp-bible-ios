@@ -35,6 +35,7 @@
 		D4A1C0022FE7000000000001 /* ReaderPlaces.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4A1C0012FE7000000000001 /* ReaderPlaces.swift */; };
 		D4A1C0122FE7000000000001 /* CommentaryLanding.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4A1C0112FE7000000000001 /* CommentaryLanding.swift */; };
 		D4A1C0042FE7000000000001 /* ReaderPlacesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4A1C0032FE7000000000001 /* ReaderPlacesTests.swift */; };
+		E8B7A0042FF0000000000001 /* ReaderMarkerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8B7A0032FF0000000000001 /* ReaderMarkerTests.swift */; };
 		D4A1C0142FE7000000000001 /* CommentaryLandingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4A1C0132FE7000000000001 /* CommentaryLandingTests.swift */; };
 		C0A3F0042FE8000000000001 /* CommentaryFrontMatterPagesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A3F0032FE8000000000001 /* CommentaryFrontMatterPagesTests.swift */; };
 		C0A4B0222FE8000000000001 /* CommentaryLinkRead.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A4B0212FE8000000000001 /* CommentaryLinkRead.swift */; };
@@ -156,6 +157,7 @@
 		B8EF6E44301EF91700ACF12D /* bundled_modules.db.zlib in Resources */ = {isa = PBXBuildFile; fileRef = B8EF6E43301EF91700ACF12D /* bundled_modules.db.zlib */; };
 		B8FC333E2B3E2CAF009C544D /* DataModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8FC333D2B3E2CAF009C544D /* DataModel.swift */; };
 		B8FC33482B3F4AC7009C544D /* ReaderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8FC33472B3F4AC7009C544D /* ReaderView.swift */; };
+		E8B7A0022FF0000000000001 /* ReaderMarkers.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8B7A0012FF0000000000001 /* ReaderMarkers.swift */; };
 		C0D1CE022FE0000000000001 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = C0D1CE012FE0000000000001 /* PrivacyInfo.xcprivacy */; };
 		C1A100012FE1000000000001 /* PresentationRemoteClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A100112FE1000000000001 /* PresentationRemoteClient.swift */; };
 		C1A100022FE1000000000001 /* PresentationRemoteView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A100122FE1000000000001 /* PresentationRemoteView.swift */; };
@@ -253,6 +255,7 @@
 		D4A1C0012FE7000000000001 /* ReaderPlaces.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderPlaces.swift; sourceTree = "<group>"; };
 		D4A1C0112FE7000000000001 /* CommentaryLanding.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommentaryLanding.swift; sourceTree = "<group>"; };
 		D4A1C0032FE7000000000001 /* ReaderPlacesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderPlacesTests.swift; sourceTree = "<group>"; };
+		E8B7A0032FF0000000000001 /* ReaderMarkerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderMarkerTests.swift; sourceTree = "<group>"; };
 		D4A1C0132FE7000000000001 /* CommentaryLandingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommentaryLandingTests.swift; sourceTree = "<group>"; };
 		C0A3F0032FE8000000000001 /* CommentaryFrontMatterPagesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommentaryFrontMatterPagesTests.swift; sourceTree = "<group>"; };
 		C0A4B0212FE8000000000001 /* CommentaryLinkRead.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommentaryLinkRead.swift; sourceTree = "<group>"; };
@@ -378,6 +381,7 @@
 		B8EF6E43301EF91700ACF12D /* bundled_modules.db.zlib */ = {isa = PBXFileReference; lastKnownFileType = file; name = bundled_modules.db.zlib; path = "../lamp-bible-modules/modules_db/bundled_modules.db.zlib"; sourceTree = SOURCE_ROOT; };
 		B8FC333D2B3E2CAF009C544D /* DataModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DataModel.swift; sourceTree = "<group>"; };
 		B8FC33472B3F4AC7009C544D /* ReaderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderView.swift; sourceTree = "<group>"; };
+		E8B7A0012FF0000000000001 /* ReaderMarkers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderMarkers.swift; sourceTree = "<group>"; };
 		7A3E0000000000000000001A /* LampTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LampTheme.swift; sourceTree = "<group>"; };
 		C0D1CE012FE0000000000001 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		C1A100112FE1000000000001 /* PresentationRemoteClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PresentationRemoteClient.swift; sourceTree = "<group>"; };
@@ -593,6 +597,7 @@
 				B82BBB852B4CF238002248CC /* ReaderBottomToolbarView.swift */,
 				B82BBB832B4CCEC5002248CC /* ReaderNavigationToolbarView.swift */,
 				B8FC33472B3F4AC7009C544D /* ReaderView.swift */,
+				E8B7A0012FF0000000000001 /* ReaderMarkers.swift */,
 				7A3E0000000000000000001A /* LampTheme.swift */,
 				B87B2AD82F022EEE006DC53D /* SearchView.swift */,
 				B8A1C0DE2F0A000000000001 /* StrongsAnalysisView.swift */,
@@ -706,6 +711,7 @@
 				E17C00032FE6000000000001 /* BookPlaceLinkTests.swift */,
 				C0A2C0032FE7000000000001 /* CommentaryPanelPagesTests.swift */,
 				D4A1C0032FE7000000000001 /* ReaderPlacesTests.swift */,
+				E8B7A0032FF0000000000001 /* ReaderMarkerTests.swift */,
 				D4A1C0132FE7000000000001 /* CommentaryLandingTests.swift */,
 				C0A3F0032FE8000000000001 /* CommentaryFrontMatterPagesTests.swift */,
 				C0A4B0232FE8000000000001 /* CommentaryLinkReadTests.swift */,
@@ -954,6 +960,7 @@
 				B892295D2F05FE4200A58F81 /* ModuleDatabase.swift in Sources */,
 				B87B2AD72F01FAE7006DC53D /* NavigationHistory.swift in Sources */,
 				B8FC33482B3F4AC7009C544D /* ReaderView.swift in Sources */,
+				E8B7A0022FF0000000000001 /* ReaderMarkers.swift in Sources */,
 				7A3E0000000000000000002A /* LampTheme.swift in Sources */,
 				B89229592F05FE3100A58F81 /* MarkdownConverter.swift in Sources */,
 				B851FFD52B7B221700C74C1D /* WrappingHStack.swift in Sources */,
@@ -1066,6 +1073,7 @@
 				E17C00042FE6000000000001 /* BookPlaceLinkTests.swift in Sources */,
 				C0A2C0042FE7000000000001 /* CommentaryPanelPagesTests.swift in Sources */,
 				D4A1C0042FE7000000000001 /* ReaderPlacesTests.swift in Sources */,
+				E8B7A0042FF0000000000001 /* ReaderMarkerTests.swift in Sources */,
 				D4A1C0142FE7000000000001 /* CommentaryLandingTests.swift in Sources */,
 				C0A3F0042FE8000000000001 /* CommentaryFrontMatterPagesTests.swift in Sources */,
 				C0A4B0242FE8000000000001 /* CommentaryLinkReadTests.swift in Sources */,

@@ -1,0 +1,423 @@
+import XCTest
+import SwiftUI
+import UIKit
+import LampCore
+import LampModuleKit
+@testable import Lamp_Bible
+
+/// The map between a verse as drawn, markers and all, and the verse's own
+/// words, which highlights and selections count.
+final class ReaderVerseBodyTests: XCTestCase {
+    /// `words` with a two-unit marker drawn at each UTF-16 offset of
+    /// `places`, and the drawn string.
+    private func drawn(_ words: String, markersAt places: [Int]) -> NSAttributedString {
+        let result = NSMutableAttributedString(string: words)
+        for (index, place) in places.enumerated().reversed() {
+            result.insert(NSAttributedString(string: "ab", attributes: [
+                .readerMarker: ReaderNoteID(ref: 1, kind: .crossReference, index: index),
+            ]), at: place)
+        }
+        return result
+    }
+
+    func testTheBodyMapsBothWays() {
+        // "For God so |loved| the": a marker before "loved" and one after it
+        let words = "For God so loved the"
+        let attributed = drawn(words, markersAt: [11, 16])
+        XCTAssertEqual(attributed.string, "For God so ablovedab the")
+        let body = ReaderVerseBody(attributed, range: NSRange(location: 0, length: attributed.length))
+        XCTAssertEqual(body.text, words)
+        XCTAssertEqual(body.markers, [.init(place: 11, length: 2), .init(place: 16, length: 2)])
+
+        // Drawn to text: at, inside and after a marker
+        XCTAssertEqual(body.textOffset(drawn: 11), 11)
+        XCTAssertEqual(body.textOffset(drawn: 12), 11, "inside the marker: its place")
+        XCTAssertEqual(body.textOffset(drawn: 13), 11, "just after it: the word it stands before")
+        XCTAssertEqual(body.textOffset(drawn: 14), 12)
+        XCTAssertEqual(body.textOffset(drawn: 18), 16)
+        XCTAssertEqual(body.textOffset(drawn: 21), 17)
+
+        // Text to drawn: a range's start after the markers at it, its end before
+        let loved = NSRange(location: 11, length: 5)
+        XCTAssertEqual(body.drawnRange(text: loved), NSRange(location: 13, length: 5))
+        XCTAssertEqual((attributed.string as NSString).substring(with: body.drawnRange(text: loved)), "loved")
+        // Spanning a marker takes it in, as one band
+        let soLovedThe = NSRange(location: 8, length: 12)
+        XCTAssertEqual(body.drawnRange(text: soLovedThe), NSRange(location: 8, length: 16))
+        // and its underline leaves it out
+        XCTAssertEqual(body.drawnWordRanges(text: soLovedThe), [
+            NSRange(location: 8, length: 3), NSRange(location: 13, length: 5), NSRange(location: 20, length: 4),
+        ])
+        XCTAssertEqual(body.drawnWordRanges(text: loved), [NSRange(location: 13, length: 5)])
+    }
+
+    /// Pointed Hebrew: a letter and its points are several UTF-16 units.
+    func testTheBodyMapsBothWaysInPointedHebrew() {
+        let bereshit = "\u{05D1}\u{05BC}\u{05B0}\u{05E8}\u{05B5}\u{05D0}\u{05E9}\u{05C1}\u{05B4}\u{0596}\u{05D9}\u{05EA}"
+        let bara = "\u{05D1}\u{05BC}\u{05B8}\u{05E8}\u{05B8}\u{05A3}\u{05D0}"
+        let words = "\(bereshit) \(bara)"
+        let after = bereshit.utf16.count
+        let attributed = drawn(words, markersAt: [after])
+        let body = ReaderVerseBody(attributed, range: NSRange(location: 0, length: attributed.length))
+        XCTAssertEqual(body.text, words)
+        XCTAssertEqual(body.textOffset(drawn: after + 1), after)
+        XCTAssertEqual(body.textOffset(drawn: after + 3), after + 1)
+        let baraRange = NSRange(location: after + 1, length: bara.utf16.count)
+        XCTAssertEqual(body.drawnRange(text: baraRange), NSRange(location: after + 3, length: bara.utf16.count))
+        let first = NSRange(location: 0, length: after)
+        XCTAssertEqual(body.drawnRange(text: first), first, "the marker after the word is left bare")
+        XCTAssertEqual(
+            VerseTextOffsets.characterOffset(utf16: body.textOffset(drawn: after + 3), in: body.text), 7,
+            "the Character after the space: bereshit is six"
+        )
+    }
+
+    /// Copy and Search take the words alone.
+    func testTheWordsLeaveTheMarkersOut() {
+        let attributed = drawn("For God so loved the", markersAt: [11, 16])
+        XCTAssertEqual(ReaderVerseBody.words(in: attributed, range: NSRange(location: 4, length: 16)), "God so loved")
+        XCTAssertTrue(ReaderVerseBody.containsMarker(attributed, range: NSRange(location: 10, length: 2)))
+        XCTAssertFalse(ReaderVerseBody.containsMarker(attributed, range: NSRange(location: 0, length: 11)))
+    }
+}
+
+/// Which markers are drawn, where and as what.
+final class ReaderMarkerLayoutTests: XCTestCase {
+    func testTheHideFlagHidesCrossReferencesOnly() {
+        let markers = [
+            ReaderMarker(kind: .crossReference, index: 0, utf16Offset: 5, label: "a"),
+            ReaderMarker(kind: .footnote, index: 0, utf16Offset: 5),
+            ReaderMarker(kind: .crossReference, index: 1, utf16Offset: 9),
+        ]
+        let hidden = ReaderMarkerLayout.drawn(markers, in: "Jesus wept.", hidesCrossReferences: true)
+        XCTAssertEqual(hidden, [.init(kind: .footnote, index: 0, utf16Offset: 5, label: "1")])
+        let shown = ReaderMarkerLayout.drawn(markers, in: "Jesus wept.", hidesCrossReferences: false)
+        XCTAssertEqual(shown, [
+            // At one place, the footnote first
+            .init(kind: .footnote, index: 0, utf16Offset: 5, label: "1"),
+            .init(kind: .crossReference, index: 0, utf16Offset: 5, label: "a"),
+            // No label: a dagger
+            .init(kind: .crossReference, index: 1, utf16Offset: 9, label: "\u{2020}"),
+        ])
+    }
+
+    /// A marker takes the paragraph style of the character before it, the
+    /// one at its place when first in the verse, and nothing else of the
+    /// words: no tag, hint or highlight. (A text view evens a paragraph's
+    /// styles out, so the reader itself can't show this.)
+    func testAMarkerTakesOnlyTheParagraphStyleBeforeIt() {
+        let first = NSMutableParagraphStyle()
+        first.headIndent = 10
+        let second = NSMutableParagraphStyle()
+        second.headIndent = 20
+        let fallback = NSParagraphStyle()
+        let word = AnnotatedWord(text: "who walks", strongs: ["H1980"], morphology: nil, isAnnotated: true)
+        let words: [NSAttributedString.Key: Any] = [
+            .strongsWord: word, .underlineStyle: NSUnderlineStyle.single.rawValue, .backgroundColor: UIColor.yellow,
+        ]
+        let result = NSMutableAttributedString(string: "1 ")
+        var line1 = words
+        line1[.paragraphStyle] = first
+        result.append(NSAttributedString(string: "who walks\n", attributes: line1))
+        var line2 = words
+        line2[.paragraphStyle] = second
+        result.append(NSAttributedString(string: "nor stands", attributes: line2))
+        let drawn = ReaderMarkerLayout.drawn([
+            ReaderMarker(kind: .footnote, index: 0, utf16Offset: 0),
+            ReaderMarker(kind: .footnote, index: 1, utf16Offset: 9),
+            ReaderMarker(kind: .footnote, index: 2, utf16Offset: 20),
+        ], in: "who walks\nnor stands", hidesCrossReferences: true)
+        ReaderMarkerLayout.insert(drawn, into: result, verseStart: 2, ref: 1, fallbackStyle: fallback) { _ in
+            [.foregroundColor: UIColor.red]
+        }
+        XCTAssertEqual(result.string, "1 1who walks2\nnor stands3")
+        for (location, style) in [(2, first), (12, first), (24, second)] {
+            let attributes = result.attributes(at: location, effectiveRange: nil)
+            XCTAssertEqual(attributes[.paragraphStyle] as? NSParagraphStyle, style, "at \(location)")
+            XCTAssertNotNil(attributes[.readerMarker])
+            XCTAssertNil(attributes[.strongsWord])
+            XCTAssertNil(attributes[.underlineStyle])
+            XCTAssertNil(attributes[.backgroundColor])
+        }
+    }
+
+    /// Footnotes are numbered in the order drawn; a marker inside a letter
+    /// goes after it, and one past the text is dropped.
+    func testFootnotesAreNumberedInTheOrderDrawn() {
+        let text = "Re\u{0301}sume\u{0301} today"
+        let markers = [
+            ReaderMarker(kind: .footnote, index: 0, utf16Offset: 9),
+            ReaderMarker(kind: .footnote, index: 1, utf16Offset: 2),
+            ReaderMarker(kind: .footnote, index: 2, utf16Offset: 40),
+        ]
+        XCTAssertEqual(ReaderMarkerLayout.drawn(markers, in: text, hidesCrossReferences: true), [
+            .init(kind: .footnote, index: 1, utf16Offset: 3, label: "1"),
+            .init(kind: .footnote, index: 0, utf16Offset: 9, label: "2"),
+        ])
+    }
+}
+
+/// The reader drawing a verse's markers among its words, every offset
+/// consumer counting the words alone.
+@MainActor
+final class ReaderMarkerDrawingTests: XCTestCase {
+    static let words = "For God so loved the world, that he gave"
+
+    func verse(_ number: Int, _ text: String = words, book: Int = 43, chapter: Int = 3, poetry: String? = nil,
+               annotations: [VerseAnnotation]? = nil) -> TranslationVerse {
+        var verse = TranslationVerse(
+            translationId: "test", ref: book * 1_000_000 + chapter * 1_000 + number, book: book, chapter: chapter,
+            verse: number, text: text, annotations: annotations
+        )
+        verse.poetryJson = poetry
+        return verse
+    }
+
+    /// A cross-reference "ab" before "loved", and footnote 1 after it.
+    static let lovedMarkers = [
+        ReaderMarker(kind: .crossReference, index: 0, utf16Offset: 11, label: "ab"),
+        ReaderMarker(kind: .footnote, index: 0, utf16Offset: 16),
+    ]
+
+    func host(
+        _ verses: [TranslationVerse],
+        highlights: [Int: [HighlightEntry]] = [:],
+        markers: [Int: [ReaderMarker]],
+        hidesCrossReferences: Bool = false
+    ) async throws -> (UIWindow, UITextView, ChapterTextView.Coordinator) {
+        let reader = ChapterTextView(
+            verses: verses, headings: [], fontSize: 22, bookName: "John", chapter: verses[0].chapter,
+            showBookTitle: false, showStrongsHints: true, highlightsByVerse: highlights,
+            onAddNote: { _ in }, onShowStrongs: { _ in },
+            scrollToVerseId: .constant(nil), positionTracker: VersePositionTracker(),
+            onScrollToPosition: nil, onPositionsCalculated: nil, isUserScrolling: false,
+            markers: markers, hidesCrossReferenceMarkers: hidesCrossReferences
+        )
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: UIScreen.main.bounds)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 900)
+        let hosting = UIHostingController(rootView: reader.frame(width: 390, height: 900))
+        window.rootViewController = hosting
+        window.makeKeyAndVisible()
+        hosting.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(300))
+        let textView = try XCTUnwrap(ReaderTaggedWordTests.findTextView(in: hosting.view))
+        let coordinator = try XCTUnwrap(textView.delegate as? ChapterTextView.Coordinator)
+        return (window, textView, coordinator)
+    }
+
+    func testMarkersAreDrawnWhereTheirOffsetsPutThem() async throws {
+        let one = verse(16)
+        let (window, textView, coordinator) = try await host([one], markers: [one.ref: Self.lovedMarkers])
+        defer { window.isHidden = true }
+        let range = try XCTUnwrap(coordinator.verseTextRanges[one.ref])
+        let string = textView.attributedText.string as NSString
+        XCTAssertEqual(string.substring(with: range), "For God so abloved1 the world, that he gave")
+        // Each tagged with the note it opens, and drawn as its kind is
+        let crossReference = textView.attributedText.attribute(.readerMarker, at: range.location + 11, effectiveRange: nil) as? ReaderNoteID
+        XCTAssertEqual(crossReference, ReaderNoteID(ref: one.ref, kind: .crossReference, index: 0))
+        let footnote = textView.attributedText.attribute(.readerMarker, at: range.location + 18, effectiveRange: nil) as? ReaderNoteID
+        XCTAssertEqual(footnote, ReaderNoteID(ref: one.ref, kind: .footnote, index: 0))
+        XCTAssertEqual(textView.attributedText.attribute(.foregroundColor, at: range.location + 18, effectiveRange: nil) as? UIColor, .lampLink)
+        XCTAssertEqual(textView.attributedText.attribute(.foregroundColor, at: range.location + 11, effectiveRange: nil) as? UIColor, .lampCaption)
+        let italic = try XCTUnwrap(textView.attributedText.attribute(.font, at: range.location + 11, effectiveRange: nil) as? UIFont)
+        XCTAssertTrue(italic.fontDescriptor.symbolicTraits.contains(.traitItalic))
+        XCTAssertNil(textView.attributedText.attribute(.readerMarker, at: range.location + 10, effectiveRange: nil))
+    }
+
+    /// The legacy {word|H1234} form draws its tags, not its text: no markers.
+    func testALegacyTaggedVerseTakesNoMarkers() async throws {
+        let legacy = verse(16, "{In the beginning|H7225} {God|H430} created")
+        let (window, textView, coordinator) = try await host([legacy], markers: [legacy.ref: Self.lovedMarkers])
+        defer { window.isHidden = true }
+        let range = try XCTUnwrap(coordinator.verseTextRanges[legacy.ref])
+        XCTAssertFalse(ReaderVerseBody.containsMarker(textView.attributedText, range: range))
+    }
+
+    func testAHighlightLandsOnItsWords() async throws {
+        let onLoved = verse(16)
+        let spanning = verse(17)
+        let underlined = verse(18)
+        let highlights = [
+            onLoved.ref: [HighlightEntry(setId: "test", ref: onLoved.ref, sc: 11, ec: 16)],
+            spanning.ref: [HighlightEntry(setId: "test", ref: spanning.ref, sc: 8, ec: 20)],
+            underlined.ref: [HighlightEntry(setId: "test", ref: underlined.ref, sc: 8, ec: 20, style: .underlineSolid)],
+        ]
+        let markers = [onLoved.ref: Self.lovedMarkers, spanning.ref: Self.lovedMarkers, underlined.ref: Self.lovedMarkers]
+        let (window, textView, coordinator) = try await host([onLoved, spanning, underlined], highlights: highlights, markers: markers)
+        defer { window.isHidden = true }
+        let attributed = try XCTUnwrap(textView.attributedText)
+        let string = attributed.string as NSString
+
+        // On "loved", the markers either side bare
+        let range16 = try XCTUnwrap(coordinator.verseTextRanges[onLoved.ref])
+        var band = NSRange()
+        XCTAssertNotNil(attributed.attribute(.backgroundColor, at: range16.location + 13, longestEffectiveRange: &band, in: range16))
+        XCTAssertEqual(string.substring(with: band), "loved")
+        XCTAssertNil(attributed.attribute(.backgroundColor, at: range16.location + 12, effectiveRange: nil))
+        XCTAssertNil(attributed.attribute(.backgroundColor, at: range16.location + 18, effectiveRange: nil))
+
+        // Spanning a marker: one band over it
+        let range17 = try XCTUnwrap(coordinator.verseTextRanges[spanning.ref])
+        XCTAssertNotNil(attributed.attribute(.backgroundColor, at: range17.location + 8, longestEffectiveRange: &band, in: range17))
+        XCTAssertEqual(string.substring(with: band), "so abloved1 the")
+
+        // An underline under the words only
+        let range18 = try XCTUnwrap(coordinator.verseTextRanges[underlined.ref])
+        func underline(_ offset: Int) -> Int? {
+            attributed.attribute(.underlineStyle, at: range18.location + offset, effectiveRange: nil) as? Int
+        }
+        XCTAssertNotNil(underline(8))
+        XCTAssertNil(underline(11), "not under the cross-reference")
+        XCTAssertNotNil(underline(13))
+        XCTAssertNil(underline(18), "not under the footnote")
+        XCTAssertNotNil(underline(19))
+        XCTAssertNotNil(underline(22))
+        XCTAssertNil(underline(23))
+    }
+
+    func testASelectionAcrossAMarkerCountsTheWords() async throws {
+        let one = verse(16)
+        let (window, _, coordinator) = try await host([one], markers: [one.ref: Self.lovedMarkers])
+        defer { window.isHidden = true }
+        let range = try XCTUnwrap(coordinator.verseTextRanges[one.ref])
+        // "so ab" + "loved" + "1", drawn
+        let selections = coordinator.verseSelections(NSRange(location: range.location + 8, length: 11))
+        XCTAssertEqual(selections.count, 1)
+        XCTAssertEqual(selections.first?.text, Array(one.text))
+        XCTAssertEqual(selections.first?.sc, 8)
+        XCTAssertEqual(selections.first?.ec, 16)
+    }
+
+    func testAHighlightIsFoundAfterAMarker() async throws {
+        let one = verse(16)
+        // On "the", after both markers
+        let the = HighlightEntry(setId: "test", ref: one.ref, sc: 17, ec: 20)
+        let (window, textView, coordinator) = try await host([one], highlights: [one.ref: [the]], markers: [one.ref: Self.lovedMarkers])
+        defer { window.isHidden = true }
+        let range = try XCTUnwrap(coordinator.verseTextRanges[one.ref])
+        let string = textView.attributedText.string as NSString
+        XCTAssertEqual(string.substring(with: NSRange(location: range.location + 20, length: 3)), "the")
+        XCTAssertEqual(coordinator.highlight(at: range.location + 20)?.sc, 17)
+        XCTAssertEqual(coordinator.highlight(at: range.location + 22)?.sc, 17)
+        XCTAssertNil(coordinator.highlight(at: range.location + 19))
+    }
+
+    func testCopyAndSearchLeaveTheMarkersOut() async throws {
+        let one = verse(16)
+        let (window, textView, coordinator) = try await host([one], markers: [one.ref: Self.lovedMarkers])
+        defer { window.isHidden = true }
+        let range = try XCTUnwrap(coordinator.verseTextRanges[one.ref])
+        XCTAssertEqual(coordinator.searchText(for: range), one.text)
+        textView.selectedRange = range
+        UIPasteboard.general.string = ""
+        textView.copy(nil)
+        XCTAssertEqual(UIPasteboard.general.string, one.text)
+        // A selection with no marker copies as UIKit does, its words the same
+        textView.selectedRange = NSRange(location: range.location, length: 7)
+        textView.copy(nil)
+        XCTAssertEqual(UIPasteboard.general.string, "For God")
+    }
+
+    /// A marker inside a tagged word parts it; a tap on either half marks
+    /// the whole word.
+    func testATaggedWordAMarkerPartsIsMarkedWhole() async throws {
+        let tagged = verse(1, "Blessed is the man", book: 19, chapter: 1, annotations: [
+            VerseAnnotation(type: .strongs, start: 0, end: 7, text: nil, data: VerseAnnotationData(strongs: "H835")),
+        ])
+        let (window, textView, coordinator) = try await host([tagged], markers: [
+            tagged.ref: [ReaderMarker(kind: .footnote, index: 0, utf16Offset: 3)],
+        ])
+        defer { window.isHidden = true }
+        let range = try XCTUnwrap(coordinator.verseTextRanges[tagged.ref])
+        let attributed = try XCTUnwrap(textView.attributedText)
+        XCTAssertEqual((attributed.string as NSString).substring(with: NSRange(location: range.location, length: 8)), "Ble1ssed")
+        for half in [range.location + 1, range.location + 5] {
+            var run = NSRange()
+            let word = try XCTUnwrap(attributed.attributes(at: half, effectiveRange: &run)[.strongsWord] as? AnnotatedWord)
+            XCTAssertEqual(
+                ChapterTextView.Coordinator.wholeWord(word, around: run, in: attributed),
+                NSRange(location: range.location, length: 8)
+            )
+        }
+    }
+
+    /// A poetry verse's lines are drawn as without markers: the same words,
+    /// the same paragraph styles, and a marker at a line's end before the
+    /// newline that ends it.
+    func testPoetryLinesStayPut() async throws {
+        let two = "who walks not in the counsel of the wicked, nor stands in the way of sinners,"
+        let line = (two as NSString).range(of: "nor stands").location
+        let poetry = #"{"indent":1,"lines":[{"offset":0,"indent":1},{"offset":\#(line),"indent":2}]}"#
+        let lined = verse(1, two, book: 19, chapter: 1, poetry: poetry)
+        let markers = [lined.ref: [
+            // At the first line's end: before the space drawn as its newline
+            ReaderMarker(kind: .footnote, index: 0, utf16Offset: line - 1),
+            ReaderMarker(kind: .crossReference, index: 0, utf16Offset: (two as NSString).length, label: "c"),
+        ]]
+        let (window, textView, coordinator) = try await host([lined], markers: markers)
+        defer { window.isHidden = true }
+        let (plainWindow, plainView, plainCoordinator) = try await host([lined], markers: [:])
+        defer { plainWindow.isHidden = true }
+
+        let range = try XCTUnwrap(coordinator.verseTextRanges[lined.ref])
+        let plainRange = try XCTUnwrap(plainCoordinator.verseTextRanges[lined.ref])
+        let body = ReaderVerseBody(textView.attributedText, range: range)
+        let plain = (plainView.attributedText.string as NSString).substring(with: plainRange)
+        XCTAssertEqual(body.text, plain)
+        XCTAssertTrue(plain.contains("wicked,\nnor stands"))
+        let string = textView.attributedText.string as NSString
+        XCTAssertEqual(string.substring(with: NSRange(location: range.location + line - 1, length: 2)), "1\n")
+        XCTAssertTrue(string.substring(with: range).hasSuffix("sinners,c"))
+
+        // Every word's paragraph style as without markers
+        for offset in 0..<(plain as NSString).length {
+            let drawn = body.drawnOffset(text: offset, afterMarkers: true)
+            let style = textView.attributedText.attribute(.paragraphStyle, at: range.location + drawn, effectiveRange: nil) as? NSParagraphStyle
+            let plainStyle = plainView.attributedText.attribute(.paragraphStyle, at: plainRange.location + offset, effectiveRange: nil) as? NSParagraphStyle
+            XCTAssertEqual(style, plainStyle, "at \(offset)")
+        }
+        // The line-end marker takes its line's style, and stays on it
+        let markerStyle = textView.attributedText.attribute(.paragraphStyle, at: range.location + line - 1, effectiveRange: nil) as? NSParagraphStyle
+        let lineStyle = plainView.attributedText.attribute(.paragraphStyle, at: plainRange.location + line - 2, effectiveRange: nil) as? NSParagraphStyle
+        XCTAssertEqual(markerStyle, lineStyle)
+        // and the one at the verse's end the second line's
+        let endStyle = textView.attributedText.attribute(.paragraphStyle, at: NSMaxRange(range) - 1, effectiveRange: nil) as? NSParagraphStyle
+        let secondLineStyle = plainView.attributedText.attribute(.paragraphStyle, at: NSMaxRange(plainRange) - 1, effectiveRange: nil) as? NSParagraphStyle
+        XCTAssertEqual(endStyle, secondLineStyle)
+        XCTAssertNotEqual(endStyle, lineStyle)
+        func glyphRect(_ location: Int) -> CGRect {
+            let glyphs = textView.layoutManager.glyphRange(forCharacterRange: NSRange(location: location, length: 1), actualCharacterRange: nil)
+            return textView.layoutManager.boundingRect(forGlyphRange: glyphs, in: textView.textContainer)
+        }
+        let markerRect = glyphRect(range.location + line - 1)
+        let lastWordRect = glyphRect(range.location + line - 2)
+        XCTAssertEqual(markerRect.midY, lastWordRect.midY, accuracy: lastWordRect.height / 2)
+    }
+}
+
+/// The chapter view redraws when its markers, or whether cross-references
+/// are drawn, change.
+@MainActor
+final class ChapterTextViewMarkerKeyTests: XCTestCase {
+    private func key(_ markers: [Int: [ReaderMarker]], hides: Bool = true) -> String {
+        let reader = ChapterTextView(
+            verses: [TranslationVerse(translationId: "test", ref: 43_011_035, book: 43, chapter: 11, verse: 35, text: "Jesus wept.")],
+            headings: [], fontSize: 17, bookName: "John", chapter: 11,
+            showBookTitle: false, showStrongsHints: false, highlightsByVerse: [:],
+            onAddNote: { _ in }, onShowStrongs: { _ in },
+            scrollToVerseId: .constant(nil), positionTracker: VersePositionTracker(),
+            onScrollToPosition: nil, onPositionsCalculated: nil, isUserScrolling: false,
+            markers: markers, hidesCrossReferenceMarkers: hides
+        )
+        return reader.makeCoordinator().buildKey()
+    }
+
+    func testMarkersAndTheHideFlagChangeTheKey() {
+        let one = [43_011_035: [ReaderMarker(kind: .footnote, index: 0, utf16Offset: 5)]]
+        XCTAssertNotEqual(key([:]), key(one), "markers redraw")
+        XCTAssertNotEqual(key(one), key([43_011_035: [ReaderMarker(kind: .footnote, index: 0, utf16Offset: 11)]]), "a moved marker redraws")
+        XCTAssertNotEqual(key(one), key(one, hides: false), "the hide flag redraws")
+        XCTAssertEqual(key(one), key(one))
+    }
+}
