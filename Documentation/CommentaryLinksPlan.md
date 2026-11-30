@@ -14,7 +14,10 @@ X's own numbering and opens unmapped in X (core-56).
   asks core's `LampVersification.readerOpens` of an installed translation: its
   declared scheme and departures (`TranslationDatabase.versification(of:)`),
   and for a verse 0 whether it holds the row (`verseExists`). nil where the
-  translation isn't installed or has no verse there: stay put.
+  translation isn't installed or has no verse there, by its numbering or by
+  its rows (an Old Testament verse in a New Testament alone): stay put. An
+  end on verse 900 or above (`43003999`, a whole chapter) is the English
+  chapter's last verse, not a mistyped verse to drop.
   `ReaderPlaces.shown` is the same for a preview, passing a reference in a
   translation's own numbering through unchanged.
 - The phone's own verse-0 rule (a title opens at verse 1) is gone from
@@ -27,13 +30,28 @@ X's own numbering and opens unmapped in X (core-56).
   item naming no translation it reads, off main, where the passage starts in
   the reader's translation; the arrow shows once that is known and passes it,
   and stays hidden when there is nowhere to go. Other items keep their own
-  verse.
+  verse. The reader's translation is the host's word for it, else the
+  window's reader's (`@SceneStorage("readerTranslationId")`, where a book's
+  or a writing's arrow opens the reader), else the preview's.
 - Hosts that set `namedByLamp`: the commentary panel (arrow in the window's
   reader translation), the book reader and its footnote sheet, and the
   writing view (its own references and the commentary links it holds, which
   lost the verse-0 rule with the copy). Search, cross-reference and lexicon
-  previews are unchanged.
-- Left for later: a deep link from outside to a psalm title's note
-  (`DeepLinkManager.handleURL`) now hands the reader verse 0 unmapped, until
-  item 7 routes it through `ReaderPlaces`. `StrongsAnalysisView`'s verse-0
-  copy stays until core's `readerOpens(_:through:from:in:holds:)` lands.
+  previews are unchanged. A writing's link picker, which saves a passage
+  naming no translation, offers the English scheme's chapters and verses.
+- Interim: a link from outside (`DeepLinkManager.handleURL`) naming no
+  translation and a verse 0 opens the reader at verse 1, the old rule kept
+  for that route alone (the reader never settles on a verse 0 it lacks),
+  until item 7 asks `ReaderPlaces` in the reader's translation. So from
+  outside, a psalm title's note lands on verse 1 even in a translation with
+  a title row.
+- Left: `StrongsAnalysisView`'s verse-0 copy stays until core's
+  `readerOpens(_:through:from:in:holds:)` lands.
+
+### Review (Codex, against eb47625)
+
+Six P2s, all fixed with a test each: a whole chapter's 999 end dropped; a
+start the translation's rows lack still opening; the outside link to a
+psalm's title sent to verse 0; the book's and the writing's arrows mapped in
+the default translation rather than the window reader's; the writing link
+picker numbering by the default translation while saving English.
