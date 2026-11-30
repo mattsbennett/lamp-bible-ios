@@ -8,21 +8,22 @@
 
 import SwiftUI
 import LampCore
+import LampModuleKit
 
 enum ReaderMarkerSettings {
     /// Whether the reader leaves cross-reference markers out, footnotes
     /// still drawn. On until turned off: a phone's line is short.
     static let hidesCrossReferencesKey = "reader.hidesCrossReferenceMarkers"
 
-    /// Whether View Options shows the cross-references toggle: not until
-    /// the reader decodes markers (the plan's item 4), so it never offers a
-    /// switch that changes nothing (found by Codex).
-    static let offersCrossReferenceToggle = false
+    /// Whether View Options shows the cross-references toggle: on now the
+    /// reader decodes markers (the plan's item 4). Off before it, so no
+    /// build offered a switch that changed nothing (found by Codex).
+    static let offersCrossReferenceToggle = true
 }
 
 /// What the reader holds of a reading's footnotes and cross-references:
 /// each verse's apparatus, by verse ref, and the markers drawn from it.
-/// Empty until the reader decodes them (the plan's item 4).
+/// Decoded with the reading's verses, off main, by `decoding(_:translationID:)`.
 struct ReaderChapterApparatus: Equatable {
     var apparatus: [Int: LampVerseApparatus] = [:]
     var markers: [Int: [ReaderMarker]] = [:]
@@ -32,6 +33,64 @@ struct ReaderChapterApparatus: Equatable {
     /// The note a marker tapped opens, or nil where none is held.
     func note(for id: ReaderNoteID) -> ReaderNote? {
         ReaderNote.lookUp(id, in: apparatus)
+    }
+
+    /// A reading's apparatus, from the columns its verses were read with:
+    /// the one place both of the reader's loads (a chapter, a plan reading)
+    /// decode them. Reads nothing; runs where the load does, off main.
+    ///
+    /// Each verse through core: `LampVerseApparatus.decode`, which reads a
+    /// missing or malformed column as none and places a footnote no
+    /// reference names at the verse's end; then its markers from
+    /// `LampVerseLayout.runs`, which holds each inside the line it belongs
+    /// to and moves one inside a Character to its end.
+    static func decoding(_ verses: [TranslationVerse], translationID: String) -> ReaderChapterApparatus {
+        var held = ReaderChapterApparatus()
+        for verse in verses {
+            guard let (apparatus, markers) = decoding(verse, translationID: translationID) else { continue }
+            held.apparatus[verse.ref] = apparatus
+            if !markers.isEmpty { held.markers[verse.ref] = markers }
+        }
+        return held
+    }
+
+    /// One verse's apparatus and the markers drawn from it; nil for a verse
+    /// with none.
+    static func decoding(_ verse: TranslationVerse, translationID: String) -> (LampVerseApparatus, [ReaderMarker])? {
+        // Most verses have no column at all: nothing to decode.
+        guard verse.footnotesJson != nil || verse.footnoteRefsJson != nil || verse.crossReferencesJson != nil
+        else { return nil }
+        let apparatus = LampVerseApparatus.decode(
+            footnotesJSON: verse.footnotesJson,
+            footnoteRefsJSON: verse.footnoteRefsJson,
+            // As stored as text, or nil (`TranslationVerse.storedCrossReferences`)
+            crossReferencesJSON: verse.crossReferencesJson,
+            verseText: verse.text,
+            translationID: translationID,
+            reference: verse.ref
+        )
+        guard !apparatus.isEmpty else { return nil }
+        let offsets = LampVerseOffsets(verse.text)
+        let poetry = verse.poetry
+        let runs = LampVerseLayout.runs(
+            offsets, lines: verse.poetryLines,
+            indent: poetry?.indent ?? 0, stanzaBreak: poetry?.stanzaBreak ?? false,
+            apparatus: apparatus
+        )
+        let markers = runs.flatMap(\.marks).compactMap { mark -> ReaderMarker? in
+            guard let utf16Offset = offsets.utf16Offset(ofScalar: mark.offset) else { return nil }
+            switch mark.kind {
+            case .footnote:
+                return ReaderMarker(kind: .footnote, index: mark.index, utf16Offset: utf16Offset)
+            case .crossReference:
+                guard apparatus.crossReferences.indices.contains(mark.index) else { return nil }
+                return ReaderMarker(
+                    kind: .crossReference, index: mark.index, utf16Offset: utf16Offset,
+                    label: apparatus.crossReferences[mark.index].label
+                )
+            }
+        }
+        return (apparatus, markers)
     }
 }
 

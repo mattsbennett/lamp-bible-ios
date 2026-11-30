@@ -82,8 +82,8 @@ final class ReaderNoteSheetTests: XCTestCase {
             onScrollToPosition: nil, onPositionsCalculated: nil, isUserScrolling: false
         )
         XCTAssertTrue(reader.hidesCrossReferenceMarkers)
-        // and View Options offers no switch until markers arrive (found by Codex)
-        XCTAssertFalse(ReaderMarkerSettings.offersCrossReferenceToggle)
+        // and View Options offers the switch, now markers arrive
+        XCTAssertTrue(ReaderMarkerSettings.offersCrossReferenceToggle)
     }
 
     /// The preview's arrow leaves a plan reading for a passage outside it,
