@@ -43,7 +43,7 @@ enum CommentaryLinkOpening {
 
 enum CommentaryLinkRead {
     /// A database's volume of a module for a Bible book, the module compared
-    /// by its bytes: `BundledModuleDatabase.commentaryBook(moduleID:bookNumber:in:)`
+    /// by its bytes, one statement: `BundledModuleDatabase.commentaryBook(moduleID:bookNumber:in:)`
     /// or `ModuleDatabase`'s, for the database read.
     typealias BookLookup = (_ moduleID: String, _ bookNumber: Int, _ db: Database) throws -> CommentaryBook?
 
@@ -214,18 +214,5 @@ final class CommentaryLinkOpener {
         } catch {
             return nil
         }
-    }
-}
-
-extension CommentaryBook {
-    /// A module's volume for a Bible book, the module matched by its id's
-    /// bytes (`COLLATE BINARY`, as core's `LampExactID`): one statement.
-    /// Both databases' `commentaryBook(moduleID:bookNumber:in:)`.
-    static func volume(moduleID: String, bookNumber: Int, in db: Database) throws -> CommentaryBook? {
-        try CommentaryBook.fetchOne(db, sql: """
-            SELECT * FROM commentary_books
-            WHERE (module_id = ? COLLATE BINARY) IS TRUE AND book_number = ?
-            LIMIT 1
-            """, arguments: [moduleID, bookNumber])
     }
 }
