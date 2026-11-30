@@ -61,12 +61,57 @@ Tests: `Lamp BibleTests/CommentaryFrontMatterPagesTests.swift`.
 
 ### ESVSB timings
 
-TBD
+Measured once by a throwaway test on this Mac (iPhone 17 Pro simulator, iOS
+27.2, Debug), the decompressed ESVSB series file opened read-only, under the
+build lock with the 1-minute load at 5.8. `CommentaryFrontMatterPages.load`
+whole; cold is a fresh connection's first read, warm the median of seven
+after it; the parts are medians of five.
 
-## Item 2: the pages (next)
+| Page | Cold | Warm | Contents | Section | Document + citations |
+|---|---|---|---|---|---|
+| Revelation's top (`sectionID: nil`, 22 sections) | 1.6 ms | 0.5 ms | 0.2 ms | 0.1 ms | 0.01 ms |
+| Chronicles Key Themes (78 KB, 10 blocks) | 30.9 ms | 32.0 ms | 0.3 ms | 7.1 ms | 23.0 ms |
 
-`Lamp Bible/View/CommentaryFrontMatterView.swift`: a destination page view,
-and an interim sheet that item 4 deletes.
+Styling the large section's text is most of it, all off the main thread;
+the book reader styles a section the same way. minitail gave the same shape
+(0.7/0.5 ms and 33.9/33.7 ms).
+
+## Item 2: the pages (done)
+
+`Lamp Bible/View/CommentaryFrontMatterView.swift`:
+
+- `CommentaryFrontMatterPageView(place:text:onOpen:onPreview:onStrongs:)`, a
+  destination with no stack or sheet of its own: loads by `.task(id:)` on
+  its request, awaiting `CommentaryFrontMatterPages.read` as a child, and
+  publishes only if the request is still the page's; skips the read when
+  it comes back on screen holding that request. It lands on
+  `place.anchor` once a load. Previous and Next step in place, as the book
+  reader's footer does; a section in the list or the trail is handed to
+  `onOpen`, which pushes it.
+- `CommentaryFrontMatterPageBody`: the trail (each title a link to its
+  section), the title, the blocks through `BookContentBlockView` at
+  `BookTextStyle.tool` in a `LazyVStack` with `.id(index)`, every section
+  below indented by how far below it is (`CommentaryFrontMatterList`), and
+  Previous/Next cards.
+- A passage opens the verse preview at its citation with the page's other
+  citations to step through, as the panel opens a unit's; one naming its
+  translation opens alone. A Strong's number opens the lexicon. Another
+  section or a book opens nothing until item 4.
+- `CommentaryFrontMatterSheet(root:translationID:onNavigateToVerse:)`, the
+  interim host item 4 deletes: a `NavigationStack` over a path of places,
+  Close, and the verse preview and lexicon sheets as the panel presents
+  them.
+- `BookContentBlockView` is no longer private, and the book reader's landing
+  scroll is lifted into `landOnBlock(_:child:with:landed:)`
+  (`BookModuleView.swift`), which the reader and the page both call.
+
+Seen rendered from ESVSB (`ImageRenderer`, the body unscrolled, at the
+smallest and largest tool sizes, light and dark): Genesis (empty root,
+eleven sections listed), Acts (lead paragraph, then the sections), Revelation
+(the depth-2 schools and millennial views indented under their parents),
+Chronicles Key Themes (its comparison table) and Numbers Outline ("Image
+unavailable"). One block of Key Themes at size 24 is over 20,000 points
+tall, past what `ImageRenderer` draws; it was seen at size 12.
 
 ## Items 3–5
 
