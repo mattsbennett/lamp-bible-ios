@@ -740,3 +740,30 @@ lays out the reader's Psalm 50, and a reading stopping at 50:10 is sent
 nothing for the English 51:10 (bit: with every verse taken as loaded, the
 list sent 19050012).
 
+### Round 3 (Codex, against 633126a, at a0c254d)
+
+Three P2s, each fixed with a test that bites; no round 4, as none changes
+a shared shape:
+- **A row was deduplicated by its start before it was resolved**: beside
+  Brenton's Joel 3, a note on 2:18–27 (nothing loaded) recorded 2:18, and
+  the next, on 2:18–32, was never sent to 3:1. The list now resolves each
+  row once as it reaches the reading line (by row id), records only a
+  verse it resolved to, and dedupes by that reader verse.
+  `CommentaryLandingListTests.testTheNextRowAtAVerseIsReportedWhereTheFirstWentNowhere`,
+  hosted (bit: deduping by the row's verse left the reader's verse stale).
+- **A malformed `ev` walked every book number up to it, on main**: the rule
+  bounds the passage to `sv`'s book (an `ev` in another book reads as `sv`
+  alone; one past the book's end, as its end) and walks at most
+  `ReaderVerseMapping.walkLimit` (400) verses.
+  `testARowTakesTheReaderToItsFirstCounterpartTheReaderHasLoaded` (bit:
+  unbounded, an `ev` of 30,000,000,000,000 took 3.7 s and reached 3:1 from
+  2:18; with no limit, Psalm 1:1–150:6 reached 150:1).
+- **A numbering read before a same-ID replacement could be kept**:
+  `CommentaryReaderNumbering` carries the generation it was read in;
+  `isCurrent` compares it with the kept numberings' (`forgetAll` moves it
+  on). The panel drops a stale read as it lands, and never uses a stale
+  copy it holds.
+  `CommentaryPanelCoveringTests.testTheReadersNumberingIsReadAgainWhenTranslationsChange`
+  (bit: with `isCurrent` always true, a read from before the change was
+  current).
+
