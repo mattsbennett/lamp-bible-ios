@@ -87,43 +87,123 @@ enum BookPlaces {
     /// Where `place` lands in a book whose sections are `sections`, or nil
     /// for a book that isn't installed. A section is found by the ID the
     /// book declares, never by its row ID.
+    /// Its id is compared by its bytes (`LampExactID`), as SQLite stores
+    /// it: two sections whose ids differ only in their Unicode form are two.
     static func resolve(_ place: BookPlaceLink, in sections: [BookSectionKey]?) -> BookPlaceResolution {
         guard let sections else { return .missingBook }
         guard let sectionID = place.sectionID else { return .book }
-        guard let row = sections.first(where: { $0.sectionId == sectionID }) else { return .missingSection }
+        guard let row = sections.first(where: { LampExactID.same($0.sectionId, sectionID) }) else { return .missingSection }
         return .section(rowID: row.id, blockID: place.blockID)
     }
 
-    /// Each block id in a section, by where the reader lands for it: its
-    /// block, or for a block inside a figure, the figure and which of its
-    /// children it is. Where two blocks share an id, the first.
-    static func anchorByID(_ blocks: [BookContentBlock]) -> [String: BookBlockAnchor] {
-        var anchorByID: [String: BookBlockAnchor] = [:]
-        for (index, block) in blocks.enumerated() {
-            if let id = block.id, anchorByID[id] == nil {
-                anchorByID[id] = BookBlockAnchor(block: index, child: nil)
-            }
-            for (child, inner) in block.children.enumerated() {
-                guard let id = inner.id, anchorByID[id] == nil else { continue }
-                anchorByID[id] = BookBlockAnchor(block: index, child: child)
-            }
+    /// Where a link to `blockID` lands among a section's blocks: core's one
+    /// walk over block ids (`LampBlockAnchor.find`), by their bytes; the
+    /// section's heading for none, or for a block that isn't there.
+    static func anchor(of blockID: String?, in blocks: [BookContentBlock]) -> LampBlockAnchor {
+        blockID.flatMap { LampBlockAnchor.find($0, in: blocks) } ?? .top
+    }
+
+    /// The book a place names, where it names one other than the book
+    /// `moduleID`, compared by bytes; nil for a place in that book.
+    static func otherBook(of place: BookPlaceLink, from moduleID: String) -> String? {
+        guard let other = place.moduleID, !LampExactID.same(other, moduleID) else { return nil }
+        return other
+    }
+
+    /// Another book's title and its sections' IDs, without their text, or
+    /// nil if it isn't installed: looked up where the reader reads a book,
+    /// the user's library first. Reads, so off the main actor; awaited from
+    /// a view's task, cancelling it stops the read between its steps.
+    @concurrent nonisolated static func readPlaceBook(
+        moduleID: String, user: ModuleDatabase = .shared, bundled: BundledModuleDatabase = .shared
+    ) async throws -> BookPlaceBook? {
+        if let book = try? user.getBookModule(id: moduleID) {
+            try Task.checkCancellation()
+            return BookPlaceBook(title: book.title, sections: (try? user.getBookSectionKeys(moduleId: moduleID)) ?? [])
         }
-        return anchorByID
+        try Task.checkCancellation()
+        if let book = try? bundled.getBookModule(id: moduleID) {
+            try Task.checkCancellation()
+            return BookPlaceBook(title: book.title, sections: (try? bundled.getBookSectionKeys(moduleId: moduleID)) ?? [])
+        }
+        return nil
+    }
+
+    /// What a link to `place` in the book `moduleID`, read as `found`,
+    /// opens: the book at the place, or P1's alert for a book or section
+    /// that isn't here.
+    static func opening(of place: BookPlaceLink, moduleID: String, in found: BookPlaceBook?) -> BookPlaceOpening {
+        switch resolve(place, in: found?.sections) {
+        case .missingBook:
+            return .alert(.missingBook)
+        case .missingSection:
+            return .alert(.missingSection(in: found?.title ?? ""))
+        case .book, .section:
+            return .book(BookLinkedBook(moduleID: moduleID, place: place))
+        }
     }
 }
 
-/// Where a link lands in a section: a block, and for one of a figure's
-/// children, which. The reader's place is kept by `block`, the figure being
-/// one of the section's blocks; the scroll goes on to the child, so that a
-/// link to a tall figure's last part doesn't leave it off screen. Landing at
-/// the figure alone did. Found by Codex.
-struct BookBlockAnchor: Hashable, Sendable {
-    /// The section's block, or -1 for its heading.
-    let block: Int
-    /// Which of the block's children, for a figure's.
-    let child: Int?
+/// Another book's title and its sections' keys, as a link checks its place.
+struct BookPlaceBook: Sendable {
+    let title: String
+    let sections: [BookSectionKey]
+}
 
-    static let top = BookBlockAnchor(block: -1, child: nil)
+/// Another book a link opens, over the view it was tapped in, as the
+/// library opens a book.
+struct BookLinkedBook: Identifiable, Equatable {
+    let moduleID: String
+    let place: BookPlaceLink
+    var id: String { moduleID }
+}
+
+/// What a link to a place in another book opens.
+enum BookPlaceOpening: Equatable {
+    case book(BookLinkedBook)
+    case alert(BookPlaceAlert)
+}
+
+/// Opens a place in another book a view was tapped on: reads the book off
+/// the main actor and hands what it opens back here. A later tap, or
+/// `cancel()`, supersedes a read still running, which then hands nothing
+/// back.
+@MainActor
+final class BookPlaceOpener {
+    private var request = 0
+    private var task: Task<Void, Never>?
+
+    /// Reads the book `place` names and gives what it opens to `present`,
+    /// unless asked again first. A place naming no book names none here.
+    func open(_ place: BookPlaceLink, present: @escaping @MainActor (BookPlaceOpening) -> Void) {
+        request += 1
+        let request = request
+        task?.cancel()
+        guard let moduleID = place.moduleID else {
+            task = nil
+            present(.alert(.missingBook))
+            return
+        }
+        task = Task { [weak self] in
+            // Throws only when cancelled, which is never "not installed".
+            let found: BookPlaceBook?
+            do { found = try await BookPlaces.readPlaceBook(moduleID: moduleID) } catch { return }
+            guard let self, !Task.isCancelled, request == self.request else { return }
+            self.task = nil
+            present(BookPlaces.opening(of: place, moduleID: moduleID, in: found))
+        }
+    }
+
+    func cancel() {
+        request += 1
+        task?.cancel()
+        task = nil
+    }
+}
+
+extension LampBlockAnchor {
+    /// A section's heading, above its blocks.
+    static let top = LampBlockAnchor(block: -1)
 }
 
 /// The id a figure's child is drawn with, for the reader to scroll on to it.

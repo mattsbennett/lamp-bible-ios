@@ -378,7 +378,6 @@ final class BookFigurePartsTests: XCTestCase {
         XCTAssertEqual(fromJSON.headings, fromBlocks.headings)
         XCTAssertEqual(fromJSON.references, fromBlocks.references)
         XCTAssertEqual(fromJSON.references.count, 3)
-        XCTAssertEqual(fromJSON.anchorByID, fromBlocks.anchorByID)
         XCTAssertEqual(fromJSON.styler.containingKind, "book")
         XCTAssertEqual(fromBlocks.styler.containingKind, "book")
 
