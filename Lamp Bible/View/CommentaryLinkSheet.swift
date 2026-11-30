@@ -42,12 +42,19 @@ struct CommentaryNotePage: Hashable {
 
 extension CommentaryLinkOpening {
     /// The sheet's page it opens; nil for a passage, which opens in the
-    /// host's verse preview, and for nothing.
+    /// host's verse preview, for a missing section, and for nothing.
     var page: CommentaryLinkPage? {
         switch self {
         case .note(let note): .note(CommentaryNotePage(note))
-        case .passage, .nothing: nil
+        case .frontMatter(let place): .frontMatter(place)
+        case .passage, .missingSection, .nothing: nil
         }
+    }
+
+    /// P1's alert, for a front-matter section the installed volume lacks.
+    var alert: BookPlaceAlert? {
+        guard case .missingSection(let name) = self else { return nil }
+        return .missingSection(in: name)
     }
 
     /// A passage a commentary place opened, as a verse preview shows it:
@@ -172,7 +179,9 @@ struct CommentaryLinkSheet: View {
                     text: text,
                     onOpen: { path.append(.frontMatter($0)) },
                     onPreview: { preview = $0 },
-                    onStrongs: { strongsKey = $0 }
+                    onStrongs: { strongsKey = $0 },
+                    onCommentaryPlace: open,
+                    onBookPlace: openBook
                 )
                 .id(place)
             }
@@ -195,12 +204,15 @@ struct CommentaryLinkSheet: View {
         }
     }
 
-    /// A commentary place tapped in a page: its note over the page, its
-    /// passage in the preview.
+    /// A commentary place tapped in a page: its note or front-matter section
+    /// over the page, its passage in the preview, a section not there said
+    /// to be missing.
     private func open(_ link: LampApplicationLink) {
         links.open(link, fontSize: Double(text.size)) { opening in
             if let page = opening.page {
                 path.append(page)
+            } else if let alert = opening.alert {
+                placeAlert = alert
             } else if case .passage(let reference, let endReference) = opening {
                 preview = CommentaryLinkOpening.passagePreview(reference, through: endReference)
             }

@@ -112,6 +112,11 @@ final class CommentaryLinkReadTests: XCTestCase {
             return "nothing"
         case .passage(let reference, let endReference)?:
             return "passage \(reference)" + (endReference.map { "-\($0)" } ?? "")
+        case .frontMatter(let place)?:
+            let anchor = place.anchor.map { " @ \($0.block)" + ($0.child.map { ".\($0)" } ?? "") } ?? ""
+            return "front matter \(place.moduleID) \(place.bookNumber) \(place.sectionID ?? "∅")\(anchor)"
+        case .missingSection(let name)?:
+            return "missing section in \(name)"
         case .note(let note)?:
             let words = note.unit.title ?? note.unit.commentary ?? "∅"
             let anchor = note.anchor.map { " @ \($0.block)" + ($0.child.map { ".\($0)" } ?? "") } ?? ""
@@ -223,15 +228,29 @@ final class CommentaryLinkReadTests: XCTestCase {
         }
     }
 
-    /// Front matter, which core finds, opens nothing until the phone reads
-    /// it (P3).
-    func testFrontMatterOpensNothing() async throws {
+    /// Front matter opens the section core finds, by the id its author gave
+    /// it, landed on the anchor's block; a section the installed volume
+    /// lacks is said to be missing, in the commentary's name; front matter
+    /// of a commentary not installed opens nothing.
+    func testFrontMatterOpensItsSectionOrIsMissing() async throws {
         for id in try await installBoth("LNKF") {
             let link = LampApplicationLink.commentaryFrontMatter(moduleID: id, book: 43, sectionID: "intro", anchor: "intro-open")
-            let found = try ModuleDatabase.shared.read { db in try LampCommentaryReader.resolve(link, in: db) }
-            guard case .frontMatter? = found else { return XCTFail("core found no front matter in \(id): \(String(describing: found))") }
-            XCTAssertEqual(Self.describe(try Self.read(link)), "nothing", id)
+            XCTAssertEqual(Self.describe(try Self.read(link)), "front matter \(id) 43 intro @ 0", id)
+            let top = LampApplicationLink.commentaryFrontMatter(moduleID: id, book: 43, sectionID: "intro", anchor: nil)
+            let fromTop = try await CommentaryLinkOpener.read(top, fontSize: 17)
+            XCTAssertEqual(Self.describe(fromTop), "front matter \(id) 43 intro", id)
+
+            let absent = LampApplicationLink.commentaryFrontMatter(moduleID: id, book: 43, sectionID: "nowhere", anchor: nil)
+            XCTAssertEqual(Self.describe(try Self.read(absent)), "missing section in Link Notes \(id)", id)
+            let opened = try await CommentaryLinkOpener.read(absent, fontSize: 17)
+            XCTAssertEqual(Self.describe(opened), "missing section in Link Notes \(id)", id)
+            XCTAssertEqual(opened.alert, .missingSection(in: "Link Notes \(id)"))
         }
+        let elsewhere = LampApplicationLink.commentaryFrontMatter(
+            moduleID: "LNKX\(UUID().uuidString.prefix(6))", book: 43, sectionID: "intro", anchor: nil
+        )
+        let nowhere = try await CommentaryLinkOpener.read(elsewhere, fontSize: 17)
+        XCTAssertEqual(Self.describe(nowhere), "nothing")
     }
 
     /// A passage a commentary place opens is previewed in Lamp's numbering:
@@ -244,6 +263,30 @@ final class CommentaryLinkReadTests: XCTestCase {
         XCTAssertNil(state.currentItem.translationId)
         XCTAssertTrue(PreviewSheet.isNamedByLamp(state.currentItem, hostNamesByLamp: true))
         XCTAssertEqual(state.allItems, [state.currentItem])
+    }
+
+    /// The bundle's opening stands where it holds the module; where it says
+    /// a section is missing, the user's database is asked, as a module
+    /// installed under a bundled module's id has its front matter only
+    /// there; where neither holds it, nothing is found here.
+    func testTheBundleGivesWayWhereItHasNoSuchSection() {
+        let place = CommentaryFrontMatterPlace(moduleID: "M", bookNumber: 43, sectionID: "intro")
+        var asked = 0
+        func user(_ opening: CommentaryLinkOpening?) -> () -> CommentaryLinkOpening? {
+            { asked += 1; return opening }
+        }
+        func preferring(_ bundled: CommentaryLinkOpening?, _ user: () -> CommentaryLinkOpening?) -> CommentaryLinkOpening? {
+            CommentaryLinkOpener.preferring(bundled, else: user)
+        }
+        XCTAssertEqual(Self.describe(preferring(.missingSection(in: "M"), user(.frontMatter(place)))), "front matter M 43 intro")
+        XCTAssertEqual(Self.describe(preferring(.missingSection(in: "M"), user(nil))), "missing section in M")
+        XCTAssertEqual(asked, 2)
+        asked = 0
+        XCTAssertEqual(Self.describe(preferring(.passage(reference: 43_001_001, endReference: nil), user(.nothing))), "passage 43001001")
+        XCTAssertEqual(Self.describe(preferring(.nothing, user(.frontMatter(place)))), "nothing")
+        XCTAssertEqual(asked, 0, "the user's database isn't asked")
+        XCTAssertEqual(Self.describe(preferring(nil, user(.frontMatter(place)))), "front matter M 43 intro")
+        XCTAssertEqual(Self.describe(preferring(nil, user(nil))), "not here")
     }
 
     /// A read whose task is cancelled stops, rather than reading on while

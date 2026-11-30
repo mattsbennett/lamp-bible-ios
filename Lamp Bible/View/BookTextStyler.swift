@@ -59,19 +59,20 @@ struct BookTextStyler: Sendable {
             content, footnoteNumbers: footnoteNumbers, containingKind: containingKind
         )
 
-        // A link to a place in a book, or to a commentary's note, opens it
-        // here, in place of its address (`placeURL(for:)`). A target the
-        // phone can't open yet, or none, leaves the address: front matter
-        // until the phone opens it (P3). A scripture annotation's note
-        // (`bookScriptureTarget`) takes its passage's place below.
+        // A link to a place in a book, or to a commentary's note or front
+        // matter, opens it here, in place of its address (`placeURL(for:)`).
+        // A target naming no single place, or none, leaves the address. A
+        // scripture annotation's note (`bookScriptureTarget`) takes its
+        // passage's place below.
         let places = value.runs[LampBookTextAttributes.LinkTarget.self]
             .compactMap { run in run.0.flatMap(placeURL(for:)).map { ($0, run.1) } }
 
         // Before the book's own links are added: only a link to the web
-        // leaves the app, so only it is underlined; not a place in a book
-        // written as its address, which opens here as a target does.
+        // leaves the app, so only it is underlined; not one of Lamp's own
+        // written as its address, a place in a book or a commentary's note,
+        // which opens here as a target does (`ModuleTextLink`).
         let webLinks = value.runs[AttributeScopes.FoundationAttributes.LinkAttribute.self]
-            .compactMap { run in run.0.flatMap { BookPlaceLink(url: $0) == nil ? run.1 : nil } }
+            .compactMap { run in run.0.flatMap { LampApplicationLink.isLampLink($0) ? nil : run.1 } }
         for range in webLinks { value[range].underlineStyle = .single }
         for (url, range) in places {
             value[range].link = url
@@ -122,22 +123,14 @@ struct BookTextStyler: Sendable {
     }
 
     /// The link a target opens: `lampbible://book?…` for a section of a
-    /// book, `lampbible://commentary?…` for a commentary's note, as core
-    /// writes them (`LampApplicationLink.placeURL`). Nil for front matter,
-    /// which the phone opens nowhere yet (P3), and for a target naming no
-    /// single place. Read in a module of `containingKind`, so in a
-    /// commentary a target must name its book, and a bare passage is one of
-    /// its own notes.
+    /// book, `lampbible://commentary?…` for a commentary's note or a section
+    /// of its front matter, as core writes them
+    /// (`LampApplicationLink.placeURL`). Nil for a target naming no single
+    /// place. Read in a module of `containingKind`, so in a commentary a
+    /// target must name its book, and a bare passage is one of its own
+    /// notes.
     func placeURL(for target: LampLinkTarget) -> URL? {
-        guard let link = LampApplicationLink(
-            target: target, containingKind: containingKind, containingModuleID: moduleID
-        ) else { return nil }
-        switch link {
-        case .book, .commentaryPassage:
-            return link.placeURL
-        default:
-            return nil
-        }
+        LampApplicationLink(target: target, containingKind: containingKind, containingModuleID: moduleID)?.placeURL
     }
 
     /// The text with each small-capital run (`bookSmallCaps`) set in small
