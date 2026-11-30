@@ -76,6 +76,11 @@ struct CommentaryLinkSheet: View {
     @State private var strongsKey: String?
     @State private var footnote: CommentaryFootnote?
     @State private var links = CommentaryLinkOpener()
+    @State private var bookPlaces = BookPlaceOpener()
+    /// A book a link opened, over the sheet.
+    @State private var linkedBook: BookLinkedBook?
+    /// A link's place that isn't here.
+    @State private var placeAlert: BookPlaceAlert?
     /// Read once: the settings can't be changed under a sheet.
     private let text = LampToolText.current
 
@@ -130,7 +135,16 @@ struct CommentaryLinkSheet: View {
                 strongsKey = key
             }
         }
-        .onDisappear { links.cancel() }
+        // As the library opens a book: full screen, so pulling a section's
+        // top down doesn't close it.
+        .fullScreenCover(item: $linkedBook) { linked in
+            BookModuleView(moduleId: linked.moduleID, initialPlace: linked.place)
+        }
+        .bookPlaceAlert($placeAlert)
+        .onDisappear {
+            links.cancel()
+            bookPlaces.cancel()
+        }
     }
 
     @ViewBuilder
@@ -145,13 +159,24 @@ struct CommentaryLinkSheet: View {
                     onStrongs: { strongsKey = $0 },
                     onFootnote: { footnote = $0 },
                     onCommentaryPlace: open,
-                    onBookPlace: { _ in }
+                    onBookPlace: openBook
                 )
             }
         }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button("Close") { dismiss() }
+            }
+        }
+    }
+
+    /// A place in a book tapped in a page: the book over the sheet, or the
+    /// alert saying what isn't there.
+    private func openBook(_ place: BookPlaceLink) {
+        bookPlaces.open(place) { opening in
+            switch opening {
+            case .book(let linked): linkedBook = linked
+            case .alert(let alert): placeAlert = alert
             }
         }
     }
@@ -308,5 +333,21 @@ struct CommentaryFootnoteSheet: View {
         .presentationDetents([.fraction(0.325), .medium, .large])
         .presentationDragIndicator(.visible)
         .presentationContentInteraction(.scrolls)
+    }
+}
+
+extension View {
+    /// P1's alert for a link's place that isn't here: its book, or its
+    /// section.
+    func bookPlaceAlert(_ alert: Binding<BookPlaceAlert?>) -> some View {
+        self.alert(
+            alert.wrappedValue?.title ?? "",
+            isPresented: Binding(get: { alert.wrappedValue != nil }, set: { if !$0 { alert.wrappedValue = nil } }),
+            presenting: alert.wrappedValue
+        ) { _ in
+            Button("OK", role: .cancel) {}
+        } message: { shown in
+            Text(shown.message)
+        }
     }
 }

@@ -244,13 +244,54 @@ final class BookPlaceLinkTests: XCTestCase {
             BookContentBlock(type: "heading", id: "intro"),
             BookContentBlock(type: "paragraph", id: "end"),
         ]
-        let anchorByID = BookPlaces.anchorByID(blocks)
-        XCTAssertEqual(anchorByID["intro"], BookBlockAnchor(block: 0, child: nil))
-        XCTAssertEqual(anchorByID["fig1"], BookBlockAnchor(block: 2, child: nil))
-        XCTAssertEqual(anchorByID["map1"], BookBlockAnchor(block: 2, child: 0))
-        XCTAssertEqual(anchorByID["key"], BookBlockAnchor(block: 2, child: 1))
-        XCTAssertEqual(anchorByID["end"], BookBlockAnchor(block: 4, child: nil))
-        XCTAssertNil(anchorByID["missing"])
+        XCTAssertEqual(BookPlaces.anchor(of: "intro", in: blocks), LampBlockAnchor(block: 0))
+        XCTAssertEqual(BookPlaces.anchor(of: "fig1", in: blocks), LampBlockAnchor(block: 2))
+        XCTAssertEqual(BookPlaces.anchor(of: "map1", in: blocks), LampBlockAnchor(block: 2, child: 0))
+        XCTAssertEqual(BookPlaces.anchor(of: "key", in: blocks), LampBlockAnchor(block: 2, child: 1))
+        XCTAssertEqual(BookPlaces.anchor(of: "end", in: blocks), LampBlockAnchor(block: 4))
+        // A block that isn't there, or none, is the section's heading.
+        XCTAssertEqual(BookPlaces.anchor(of: "missing", in: blocks), .top)
+        XCTAssertEqual(BookPlaces.anchor(of: nil, in: blocks), LampBlockAnchor(block: -1))
+    }
+
+    /// Two sections, two blocks and two books whose ids differ only in
+    /// their Unicode form (`café` composed and decomposed) are two each, as
+    /// SQLite stores them: a link to the second lands on the second.
+    func testIDsThatDifferOnlyInUnicodeFormAreTwo() {
+        let composed = "caf\u{E9}", decomposed = "cafe\u{301}"
+        XCTAssertEqual(composed, decomposed, "Swift takes them for one")
+        let sections = [
+            BookSectionKey(id: "guide:first", sectionId: composed),
+            BookSectionKey(id: "guide:second", sectionId: decomposed),
+        ]
+        XCTAssertEqual(BookPlaces.resolve(place(decomposed), in: sections), .section(rowID: "guide:second", blockID: nil))
+        XCTAssertEqual(BookPlaces.resolve(place(composed), in: sections), .section(rowID: "guide:first", blockID: nil))
+
+        let blocks = [
+            BookContentBlock(type: "paragraph", id: composed),
+            BookContentBlock(type: "figure", children: [BookContentBlock(type: "image", id: decomposed)]),
+        ]
+        XCTAssertEqual(BookPlaces.anchor(of: decomposed, in: blocks), LampBlockAnchor(block: 1, child: 0))
+        XCTAssertEqual(BookPlaces.anchor(of: composed, in: blocks), LampBlockAnchor(block: 0))
+
+        let other = BookPlaceLink(moduleID: decomposed, sectionID: "maps", blockID: nil)
+        XCTAssertEqual(BookPlaces.otherBook(of: other, from: composed), decomposed)
+        XCTAssertNil(BookPlaces.otherBook(of: other, from: decomposed))
+        XCTAssertNil(BookPlaces.otherBook(of: BookPlaceLink(moduleID: nil, sectionID: "maps", blockID: nil), from: composed))
+    }
+
+    /// What a link to another book opens: the book at the place, or P1's
+    /// alert for a book or section that isn't here.
+    func testALinkToAnotherBookOpensItOrSaysWhatIsMissing() {
+        let atlas = BookPlaceBook(title: "The Atlas", sections: [BookSectionKey(id: "atlas:one", sectionId: "one")])
+        let one = BookPlaceLink(moduleID: "atlas", sectionID: "one", blockID: "fig")
+        XCTAssertEqual(
+            BookPlaces.opening(of: one, moduleID: "atlas", in: atlas),
+            .book(BookLinkedBook(moduleID: "atlas", place: one))
+        )
+        let two = BookPlaceLink(moduleID: "atlas", sectionID: "two", blockID: nil)
+        XCTAssertEqual(BookPlaces.opening(of: two, moduleID: "atlas", in: atlas), .alert(.missingSection(in: "The Atlas")))
+        XCTAssertEqual(BookPlaces.opening(of: one, moduleID: "atlas", in: nil), .alert(.missingBook))
     }
 
     private func place(_ sectionID: String?, _ blockID: String? = nil) -> BookPlaceLink {
@@ -318,6 +359,12 @@ final class BookPlaceLinkTests: XCTestCase {
         XCTAssertEqual(keys.map(\.sectionId).sorted(), ["one", "three", "two"])
         XCTAssertFalse(keys.contains { $0.id == $0.sectionId }, "a row ID is the module's and the section's together")
         XCTAssertEqual(try ModuleDatabase.shared.getBookSectionKeys(moduleId: "no-such-book"), [])
+        // As a link from another book or a commentary reads it, off main.
+        let found = try await BookPlaces.readPlaceBook(moduleID: book)
+        XCTAssertEqual(found?.title, "Keys")
+        XCTAssertEqual(found?.sections, keys)
+        let missing = try await BookPlaces.readPlaceBook(moduleID: "no-such-book")
+        XCTAssertNil(missing)
         // The bundle's books, where it has any, read the same way.
         for bundled in try BundledModuleDatabase.shared.getBookModules().prefix(2) {
             XCTAssertEqual(

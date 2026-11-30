@@ -962,6 +962,8 @@ struct CommentaryUnitCell: View {
     /// A commentary place tapped in the unit's blocks: a note, or front
     /// matter, as core's link names it.
     var onCommentaryPlace: ((LampApplicationLink) -> Void)? = nil
+    /// A place in a book tapped in the unit's blocks.
+    var onBookPlace: ((BookPlaceLink) -> Void)? = nil
 
     var body: some View {
         if row.outlineTrail.isEmpty {
@@ -1002,7 +1004,8 @@ struct CommentaryUnitCell: View {
                 }
             },
             onPassageTap: onPassageTap,
-            onCommentaryPlace: onCommentaryPlace
+            onCommentaryPlace: onCommentaryPlace,
+            onBookPlace: onBookPlace
         )
     }
 }
@@ -1502,6 +1505,12 @@ struct ToolPanelView: View {
     @State private var commentaryLinkPage: CommentaryLinkPage? = nil
     /// Reads where a commentary link tapped in the panel goes, off main.
     @State private var commentaryLinks = CommentaryLinkOpener()
+    /// Reads another book a commentary's link names.
+    @State private var commentaryBookPlaces = BookPlaceOpener()
+    /// A book a commentary's link opened, over the panel.
+    @State private var commentaryLinkedBook: BookLinkedBook? = nil
+    /// A commentary link's place that isn't here.
+    @State private var commentaryPlaceAlert: BookPlaceAlert? = nil
 
     // Commentary Data State
     @State private var commentaryRows: [CommentaryPanelRow] = []
@@ -2455,6 +2464,11 @@ struct ToolPanelView: View {
                 onNavigateToVerse: onNavigateToVerse
             )
         }
+        // As the library opens a book.
+        .fullScreenCover(item: $commentaryLinkedBook) { linked in
+            BookModuleView(moduleId: linked.moduleID, initialPlace: linked.place)
+        }
+        .bookPlaceAlert($commentaryPlaceAlert)
     }
 
     @ViewBuilder
@@ -2480,7 +2494,8 @@ struct ToolPanelView: View {
                     onPassageTap: { sv, ev, translationID in
                         openCommentaryReference(sv: sv, ev: ev, at: nil, translationID: translationID)
                     },
-                    onCommentaryPlace: openCommentaryPlace
+                    onCommentaryPlace: openCommentaryPlace,
+                    onBookPlace: openCommentaryBookPlace
                 )
                 .padding(.horizontal, 20)
                 // A heading with nothing under it sits close to the next, so
@@ -2586,6 +2601,17 @@ struct ToolPanelView: View {
                 commentaryLinkPage = page
             } else if case .passage(let reference, let endReference) = opening {
                 openCommentaryReference(sv: reference, ev: endReference, at: nil)
+            }
+        }
+    }
+
+    /// A place in a book a commentary links to: the book over the panel, or
+    /// the alert saying what isn't there.
+    private func openCommentaryBookPlace(_ place: BookPlaceLink) {
+        commentaryBookPlaces.open(place) { opening in
+            switch opening {
+            case .book(let linked): commentaryLinkedBook = linked
+            case .alert(let alert): commentaryPlaceAlert = alert
             }
         }
     }

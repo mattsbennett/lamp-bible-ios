@@ -93,3 +93,66 @@ Review (Codex, two P2s fixed as above). Left:
   the reader's, tagged. Impact: the row's words are its source verse's,
   opening the neighbour. Stays: rare, and core's
   `LampSeptuagintSection.english` would take the destination to fix it.
+
+## Item 4: the note sheet, and addresses for commentary targets
+
+`Lamp Bible/View/CommentaryLinkSheet.swift`:
+
+- `CommentaryLinkSheet(root:translationID:readerTranslationID:onNavigateToVerse:)`:
+  a `NavigationStack(path:)` over `CommentaryLinkPage` (`.note`, and P3's
+  `.frontMatter`), one `navigationDestination` switch, Close, and the verse
+  preview (`namedByLamp`, the host's reader translation), lexicon and a
+  unit's footnote over it. A link in a page reads where it goes through the
+  sheet's own `CommentaryLinkOpener` and pushes the page it opens, so Back
+  returns to the page that linked. It knows nothing of its host.
+- `CommentaryNotePage` wraps `CommentaryLinkedNote` with a serial, so the
+  same note linked twice is two pages, and decodes the volume's
+  abbreviations once.
+- `CommentaryNotePageView`: the outline trail, then `CommentaryUnitView` as
+  the panel draws it, in a `ScrollViewReader`; lands once on the anchor's
+  block and child through `landOnBlock` (each block in `CommentaryUnitView`
+  is now `.id(index)`). Titled by the series, subtitled by the volume and
+  chapter ("John 2"); the unit's own label is drawn in the page. (The plan
+  said "label by `unit.label`": core's label is "v. 5" for a verse note,
+  which names no book or chapter, so it stays in the page.)
+- `CommentaryLinkOpening.page` / `.alert` / `passagePreview(_:through:)`:
+  what a host does with an opening. A passage opens in the host's own
+  preview, naming no translation, so every host shows it in Lamp's
+  numbering: the panel (`openCommentaryReference`, stepping through the
+  chapter's citations), the book reader (`showPassage`, through the
+  section's), its footnote sheet, and the sheet.
+- `CommentaryUnitView` takes `onCommentaryPlace` and `onBookPlace`; without
+  the first (the search sheet), a note's passage opens as before.
+- `BookTextStyler.placeURL(for:)` gives a commentary target core's address
+  (`LampApplicationLink.placeURL`), and a scripture run with a note ("see
+  note on…", `bookScriptureTarget`) takes the note's address in place of
+  its verse. So a see-note run is no longer one of the passages a unit's
+  previews step through (`CommentaryBlockCitation.citations` reads verse
+  links only). ESVSB's John 1:7 note: "vv. 4–5" opens the note on 1:4–5.
+
+Tests: `BookPlaceLinkTests` (a note's address, a see-note run, a bare
+passage in a commentary, see-note runs out of the citations),
+`CommentaryLinkReadTests.testAPlacesPassageIsPreviewedInLampsNumbering`.
+
+## Item 5: books from the panel, notes from the book reader, ids by bytes
+
+- `BookPlaces.readPlaceBook(moduleID:)`, P1's lookup lifted to a
+  `@concurrent nonisolated static` read (cancellation checked between its
+  reads), with `BookPlaces.opening(of:moduleID:in:)` mapping it to the book
+  or P1's alert, and `BookPlaceOpener`, the `@MainActor` request-counted
+  caller (a later tap or `cancel()` supersedes a read in flight). The book
+  reader uses it in place of its detached read and `placeRequest`; the
+  panel and the sheet open the book as a full-screen cover, or the alert
+  (`View.bookPlaceAlert`).
+- The book reader and its footnote sheet present the note sheet for a
+  commentary link in book text (ESVSB-Library's see-note links), its
+  passage in their previews.
+- `LampBlockAnchor.find` (through `BookPlaces.anchor(of:in:)`) replaces
+  `BookPlaces.anchorByID`, `BookBlockAnchor` and
+  `BookSectionDocument.anchorByID`; `BookPlaces.resolve` and
+  `BookPlaces.otherBook(of:from:)` compare ids with `LampExactID.same`.
+
+Tests: `BookPlaceLinkTests.testIDsThatDifferOnlyInUnicodeFormAreTwo` (two
+sections, two blocks and two books differing only in Unicode form),
+`testALinkToAnotherBookOpensItOrSaysWhatIsMissing`, and `readPlaceBook` in
+`testTheSectionKeysAreTheBooksSections`.

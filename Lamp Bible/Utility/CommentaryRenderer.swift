@@ -1505,7 +1505,10 @@ struct CommentaryUnitView: View {
                     .foregroundColor(.secondary)
             }
 
-            ForEach(Array(unit.parts.enumerated()), id: \.offset) { _, part in
+            // Keyed apart from the blocks' `Int` ids, which a host scrolls
+            // to (`landOnBlock`), so no part is taken for a block: a
+            // ForEach's ids are scroll targets too.
+            ForEach(Array(unit.parts.enumerated()), id: \.offset.description) { _, part in
                 switch part {
                 case .text(.translation, let translation):
                     translationView(translation)

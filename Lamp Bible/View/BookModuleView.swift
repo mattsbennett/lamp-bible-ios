@@ -633,10 +633,14 @@ struct BookModuleView: View {
     @State private var linkedBook: BookLinkedBook?
     /// A link's place that isn't here: its book, or its section.
     @State private var placeAlert: BookPlaceAlert?
-    /// Counts place links followed and sections picked, so another book's
-    /// lookup that a later tap overtook opens nothing over where the reader
-    /// went since.
-    @State private var placeRequest = 0
+    /// Reads another book a link names. A later link or a section picked
+    /// cancels it, so a lookup a later tap overtook opens nothing over where
+    /// the reader went since.
+    @State private var bookPlaces = BookPlaceOpener()
+    /// Reads where a commentary link goes ("see note on…").
+    @State private var commentaryLinks = CommentaryLinkOpener()
+    /// The note sheet a commentary link opened.
+    @State private var linkPage: CommentaryLinkPage?
     /// The first block on screen, or -1 for the section's heading.
     @State private var topBlock = -1
     @State private var scrollRequest: BookScrollRequest?
@@ -749,6 +753,9 @@ struct BookModuleView: View {
                     selectedFootnote = nil
                 }
             )
+        }
+        .sheet(item: $linkPage) { page in
+            CommentaryLinkSheet(root: page, translationID: translationID) { openReader(at: $0) }
         }
         // As the library opens a book, so closing it comes back here.
         .fullScreenCover(item: $linkedBook) { linked in
@@ -989,7 +996,7 @@ struct BookModuleView: View {
     private func select(sectionID: String, block: Int = -1, child: Int? = nil) {
         // Going somewhere outruns another book's lookup still pending, from
         // Contents or the footer as from a link. Found by Codex.
-        placeRequest += 1
+        bookPlaces.cancel()
         resumedPosition = nil
         pendingBlock = nil
         if sectionID == selectedSectionId {
@@ -1043,12 +1050,8 @@ struct BookModuleView: View {
             openPlace(place)
         case .passage(let reference, let endReference, let translationID):
             showPassage(reference, through: endReference, translationID: translationID.map(TranslationDatabase.shared.held))
-        case .commentaryPlace:
-            // Its passage, until the reader presents the note
-            // (`CommentaryLinkRead`); front matter, nothing until P3.
-            if let passage = link.commentaryPassage {
-                showPassage(passage.reference, through: passage.endReference, translationID: nil)
-            }
+        case .commentaryPlace(let place):
+            openCommentaryPlace(place)
         case .strongs(let key):
             selectedStrongs = BookStrongsDestination(key: key)
         case .writing, .nothing:
@@ -1066,29 +1069,20 @@ struct BookModuleView: View {
     /// book, over this one. A book or section that isn't here is said to be
     /// missing, rather than the link opening somewhere else or nothing.
     private func openPlace(_ place: BookPlaceLink) {
-        placeRequest += 1
-        if let other = place.moduleID, other != moduleId {
-            let request = placeRequest
-            Task {
-                let found = await Task.detached(priority: .userInitiated) {
-                    Self.readPlaceBook(moduleId: other)
-                }.value
-                guard request == placeRequest else { return }
-                switch BookPlaces.resolve(place, in: found?.sections) {
-                case .missingBook:
-                    placeAlert = .missingBook
-                case .missingSection:
-                    placeAlert = .missingSection(in: found?.title ?? "")
-                case .book, .section:
-                    linkedBook = BookLinkedBook(moduleID: other, place: place)
+        if BookPlaces.otherBook(of: place, from: moduleId) != nil {
+            bookPlaces.open(place) { opening in
+                switch opening {
+                case .book(let linked): linkedBook = linked
+                case .alert(let alert): placeAlert = alert
                 }
             }
             return
         }
+        bookPlaces.cancel()
         switch BookPlaces.resolve(place, in: sections.map(BookSectionKey.init)) {
         case .section(let rowID, let blockID):
             if let document, document.sectionID == rowID {
-                let anchor = blockID.flatMap { document.anchorByID[$0] } ?? .top
+                let anchor = BookPlaces.anchor(of: blockID, in: document.blocks)
                 select(sectionID: rowID, block: anchor.block, child: anchor.child)
             } else {
                 select(sectionID: rowID)
@@ -1101,16 +1095,18 @@ struct BookModuleView: View {
         }
     }
 
-    /// Another book's title and its sections' IDs, without their text, or
-    /// nil if it isn't installed: looked up where `readBook` looks.
-    private nonisolated static func readPlaceBook(moduleId: String) -> (title: String, sections: [BookSectionKey])? {
-        if let book = try? ModuleDatabase.shared.getBookModule(id: moduleId) {
-            return (book.title, (try? ModuleDatabase.shared.getBookSectionKeys(moduleId: moduleId)) ?? [])
+    /// Opens a commentary place a link names ("see note on…"): its note in
+    /// the note sheet over the book; its passage, where the commentary has
+    /// no unit there or isn't installed, in the verse preview, in Lamp's
+    /// numbering, as the book's own citations open.
+    private func openCommentaryPlace(_ link: LampApplicationLink) {
+        commentaryLinks.open(link, fontSize: Double(LampToolText.current.size)) { opening in
+            if let page = opening.page {
+                linkPage = page
+            } else if case .passage(let reference, let endReference) = opening {
+                showPassage(reference, through: endReference, translationID: nil)
+            }
         }
-        if let book = try? BundledModuleDatabase.shared.getBookModule(id: moduleId) {
-            return (book.title, (try? BundledModuleDatabase.shared.getBookSectionKeys(moduleId: moduleId)) ?? [])
-        }
-        return nil
     }
 
     /// Opens a cited passage in the verse preview, stepping from it through
@@ -1264,7 +1260,7 @@ struct BookModuleView: View {
         }
         var landsOnLinkedBlock = false
         if !keepsPlace, let pending = pendingBlock, pending.sectionID == sectionID {
-            let anchor = prepared.anchorByID[pending.blockID] ?? .top
+            let anchor = BookPlaces.anchor(of: pending.blockID, in: prepared.blocks)
             landingBlock = anchor.block
             landingChild = anchor.child
             topBlock = landingBlock
@@ -1289,12 +1285,6 @@ private struct BookPendingBlock: Equatable {
     /// The section's row ID.
     let sectionID: String
     let blockID: String
-}
-
-private struct BookLinkedBook: Identifiable {
-    let moduleID: String
-    let place: BookPlaceLink
-    var id: String { moduleID }
 }
 
 private struct BookStrongsDestination: Identifiable {
@@ -1356,8 +1346,6 @@ final class BookSectionDocument: Sendable {
     let references: [PreviewItem]
     /// The footnotes it cites, in the order first cited.
     let footnoteIDs: [String]
-    /// Each block id a link can open the section at, by where it lands.
-    let anchorByID: [String: BookBlockAnchor]
     let styler: BookTextStyler
     private let texts: [BookAnnotatedText: AttributedString]
 
@@ -1403,7 +1391,6 @@ final class BookSectionDocument: Sendable {
         )
         self.styler = styler
         self.blocks = blocks
-        anchorByID = BookPlaces.anchorByID(blocks)
 
         let index = LampBookSectionIndex(blocks: blocks)
         headings = index.headings.filter { $0.level <= 3 }
@@ -2401,6 +2388,9 @@ private struct BookFootnoteSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var preview: PreviewSheetState?
     @State private var strongs: BookStrongsDestination?
+    @State private var commentaryLinks = CommentaryLinkOpener()
+    /// The note sheet a commentary link in the footnote opened, over it.
+    @State private var linkPage: CommentaryLinkPage?
 
     var body: some View {
         NavigationStack {
@@ -2428,9 +2418,15 @@ private struct BookFootnoteSheet: View {
                 openPlace(place)
             case .passage(let reference, let endReference, let translationID):
                 showPassage(reference, through: endReference, translationID: translationID.map(TranslationDatabase.shared.held))
-            case .commentaryPlace:
-                if let passage = link.commentaryPassage {
-                    showPassage(passage.reference, through: passage.endReference, translationID: nil)
+            case .commentaryPlace(let place):
+                // Its note over the footnote; its passage in the footnote's
+                // preview, in Lamp's numbering.
+                commentaryLinks.open(place, fontSize: Double(LampToolText.current.size)) { opening in
+                    if let page = opening.page {
+                        linkPage = page
+                    } else if case .passage(let reference, let endReference) = opening {
+                        showPassage(reference, through: endReference, translationID: nil)
+                    }
                 }
             case .strongs(let key):
                 strongs = BookStrongsDestination(key: key)
@@ -2444,6 +2440,9 @@ private struct BookFootnoteSheet: View {
         })
         .sheet(item: $preview) { _ in
             PreviewSheet(state: $preview, translationId: translationID, onNavigateToVerse: openReader, namedByLamp: true)
+        }
+        .sheet(item: $linkPage) { page in
+            CommentaryLinkSheet(root: page, translationID: translationID, onNavigateToVerse: openReader)
         }
         .sheet(item: $strongs) { destination in
             LexiconSheetView(
