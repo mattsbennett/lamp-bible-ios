@@ -461,22 +461,12 @@ struct PresentationRemoteView: View {
     }
 
     private func slideMenu(_ state: LampPresentationRemoteState) -> some View {
-        Menu {
-            ForEach(state.slideReferences) { slide in
-                Button {
-                    client.send(.init(action: .goTo, slideIndex: slide.index))
-                } label: {
-                    if slide.index == state.currentSlideIndex {
-                        Label("\(slide.index + 1). \(slide.title)", systemImage: "checkmark")
-                    } else {
-                        Text("\(slide.index + 1). \(slide.title)")
-                    }
-                }
-            }
-        } label: {
-            Image(systemName: "list.number")
-        }
-        .accessibilityLabel("Choose slide")
+        RemoteSlideMenu(
+            slides: state.slideReferences,
+            current: state.currentSlideIndex,
+            goTo: { [client] index in client.send(.init(action: .goTo, slideIndex: index)) }
+        )
+        .equatable()
     }
 
     /// The handle between slide and notes: dragged, it moves the split, and
@@ -522,7 +512,15 @@ struct PresentationRemoteView: View {
 
     private func slideColumn(_ state: LampPresentationRemoteState, showsNext: Bool, compact: Bool) -> some View {
         // The same renderer the Mac presents with, so what the remote shows is
-        // what the room sees rather than an approximation of it.
+        // what the room sees rather than an approximation of it. The Mac
+        // sends no pictures, so they're this device's synced copies, by the
+        // path the slide names: there when the deck has synced here, and
+        // then the words' scrims are judged on the picture, as on the Mac.
+        // Left as it is: a picture the Mac has replaced under the same name
+        // shows here as it was until the change syncs. Only the presenter's
+        // preview is affected, never the room, and knowing would take the
+        // Mac sending each picture's fingerprint.
+        let pictures = PresentationDeckStorage.shared.syncedStore
         let style = LampPresentationSlideStyle(
             theme: state.theme,
             aspectRatio: state.aspectRatio
@@ -532,7 +530,7 @@ struct PresentationRemoteView: View {
             // `currentSlide` is then the arrangement's projection, for a
             // phone that draws no composition.
             if let slide = state.shownSlide {
-                LampPresentationSlideCanvas(slide: slide, style: style, compact: compact)
+                LampPresentationSlideCanvas(slide: slide, style: style, compact: compact, assetURL: { pictures.assetURL(for: $0) })
                     // As far into its reveal as the room has seen; the next
                     // slide, below, is drawn whole.
                     .revealed(atStep: state.shownRevealStep)
@@ -553,7 +551,7 @@ struct PresentationRemoteView: View {
 
             if showsNext, let next = state.shownNextSlide {
                 HStack(spacing: 12) {
-                    LampPresentationSlideCanvas(slide: next, style: style, compact: true)
+                    LampPresentationSlideCanvas(slide: next, style: style, compact: true, assetURL: { pictures.assetURL(for: $0) })
                         .aspectRatio(state.aspectRatio.ratio, contentMode: .fit)
                         .clipShape(RoundedRectangle(cornerRadius: 7))
                         .frame(width: PresenterLayout.nextThumbnailWidth)
@@ -702,5 +700,38 @@ struct PresentationRemoteView: View {
             return String(format: "%d:%02d:%02d", hours, minutes, remainingSeconds)
         }
         return String(format: "%02d:%02d", minutes, remainingSeconds)
+    }
+}
+
+/// The remote's list of slides to go to. Drawn again only when the slides or
+/// the current one change: the Mac's state arrives every second with the
+/// time elapsed, and a menu drawn again while open goes back to its top, so
+/// a slide further down couldn't be reached.
+private struct RemoteSlideMenu: View, Equatable {
+    let slides: [LampPresentationRemoteSlideReference]
+    let current: Int
+    let goTo: (Int) -> Void
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.slides == rhs.slides && lhs.current == rhs.current
+    }
+
+    var body: some View {
+        Menu {
+            ForEach(slides) { slide in
+                Button {
+                    goTo(slide.index)
+                } label: {
+                    if slide.index == current {
+                        Label("\(slide.index + 1). \(slide.title)", systemImage: "checkmark")
+                    } else {
+                        Text("\(slide.index + 1). \(slide.title)")
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: "list.number")
+        }
+        .accessibilityLabel("Choose slide")
     }
 }
