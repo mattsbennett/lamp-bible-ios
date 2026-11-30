@@ -2433,7 +2433,7 @@ struct ToolPanelView: View {
                 // A commentary cites in the English scheme; its arrow moves
                 // this window's reader, in the translation it shows.
                 namedByLamp: true,
-                readerTranslationId: readerTranslationId.flatMap { $0.isEmpty ? nil : $0 }
+                readerTranslationId: readerTranslationId
             )
         }
         .sheet(item: $commentaryFootnote) { footnote in
@@ -5361,9 +5361,13 @@ struct PreviewSheet: View {
     /// opens as it is (core-56). Off for references already in a
     /// translation's numbering, as search hits are.
     var namedByLamp = false
-    /// The translation the arrow opens the reader in, where it isn't
-    /// `translationId`: the one the window's reader shows.
+    /// The translation the arrow opens the reader in, where the host knows
+    /// it: the one the window's reader shows.
     var readerTranslationId: String? = nil
+    /// The translation this window's reader shows, as the reader keeps it:
+    /// where an arrow lands when the host doesn't say, as from a book or a
+    /// writing, whose reader opens in it.
+    @SceneStorage("readerTranslationId") private var sceneReaderTranslationId: String = ""
 
     private var item: PreviewItem? { state?.currentItem }
 
@@ -5392,8 +5396,16 @@ struct PreviewSheet: View {
 
     private var departureKey: DepartureKey? {
         guard let item, isNamedByLamp(item), let verseId = item.verseId,
-              let translation = readerTranslationId ?? translationId else { return nil }
+              let translation = Self.departureTranslation(
+                  host: readerTranslationId, window: sceneReaderTranslationId, preview: translationId
+              ) else { return nil }
         return DepartureKey(verseId: verseId, endVerseId: item.endVerseId, translationId: translation)
+    }
+
+    /// The translation the arrow's reader shows: the host's word for it,
+    /// else the window's reader's, else the preview's own. Empty is unset.
+    static func departureTranslation(host: String?, window: String, preview: String?) -> String? {
+        [host, window, preview].lazy.compactMap { $0 }.first { !$0.isEmpty }
     }
 
     /// The verse the arrow opens the reader at: the item's own, or for a

@@ -64,6 +64,7 @@ final class ReaderPlacesTests: XCTestCase {
             books: #"""
                 [{"id": "Rom", "name": "Romans", "number": 45, "testament": "NT",
                   "chapters": [{"chapter": 14, "verses": [
+                    {"v": 10, "ref": 45014010, "content": {"text": "Why do you pass judgment"}},
                     {"v": 24, "ref": 45014024, "content": {"text": "Now to him"}},
                     {"v": 25, "ref": 45014025, "content": {"text": "according to"}},
                     {"v": 26, "ref": 45014026, "content": {"text": "to the only wise God"}}]}]}]
@@ -94,6 +95,24 @@ final class ReaderPlacesTests: XCTestCase {
             ReaderPlaces.shown(19_003_000, through: nil, in: without, namedByLamp: false),
             LampVersification.ReaderPlace(start: 19_003_000, end: nil)
         )
+    }
+
+    /// A link to a whole chapter ends on 999, the chapter's end: it opens the
+    /// chapter, not its first verse alone.
+    func testAWholeChapterKeepsItsEnd() async throws {
+        let id = try await installTranslation("untitled", books: Self.psalm3(withTitleRow: false))
+        XCTAssertEqual(
+            ReaderPlaces.opens(19_003_001, through: 19_003_999, in: id),
+            LampVersification.ReaderPlace(start: 19_003_001, end: 19_003_008)
+        )
+    }
+
+    /// A verse the translation's numbering has but its rows don't, as a
+    /// psalm in a translation of one chapter, has nowhere to open.
+    func testAVerseWithNoRowOpensNothing() async throws {
+        let id = try await installTranslation("untitled", books: Self.psalm3(withTitleRow: false))
+        XCTAssertNotNil(ReaderPlaces.opens(19_003_001, in: id))
+        XCTAssertNil(ReaderPlaces.opens(19_004_001, in: id))
     }
 
     /// A translation numbered by another scheme opens the English verse at
@@ -128,5 +147,39 @@ final class ReaderPlacesTests: XCTestCase {
         XCTAssertFalse(PreviewSheet.isNamedByLamp(translated, hostNamesByLamp: true))
         XCTAssertFalse(PreviewSheet.isNamedByLamp(english, hostNamesByLamp: false))
         XCTAssertFalse(PreviewSheet.isNamedByLamp(strongs, hostNamesByLamp: true))
+    }
+
+    /// A link from outside to a psalm title's note opens the reader at the
+    /// psalm's verse 1, not at a verse 0 it would never find, until that
+    /// route asks `ReaderPlaces`.
+    @MainActor
+    func testALinkFromOutsideToAPsalmsTitleOpensItsVerseOne() throws {
+        let manager = DeepLinkManager.shared
+        defer { manager.clearPending() }
+        manager.handleURL(try XCTUnwrap(URL(string: "lampbible://commentary?module=esvsb&sv=19003000")))
+        XCTAssertEqual(manager.pendingVerseId, 19_003_001)
+        manager.handleURL(try XCTUnwrap(URL(string: "lampbible://commentary?module=esvsb&sv=19003002")))
+        XCTAssertEqual(manager.pendingVerseId, 19_003_002)
+    }
+
+    /// A writing's link picker saves a passage naming no translation, so it
+    /// offers the English scheme's chapters and verses, whatever the default
+    /// translation numbers: Malachi has four chapters, Psalm 51 nineteen
+    /// verses, Joel 2 thirty-two.
+    func testTheLinkPickerOffersTheEnglishSchemesVerses() {
+        XCTAssertEqual(LinkEditorSheet.chapterNumbers(book: 39), Array(1...4))
+        XCTAssertEqual(LinkEditorSheet.verseNumbers(book: 19, chapter: 51), Array(1...19))
+        XCTAssertEqual(LinkEditorSheet.verseNumbers(book: 29, chapter: 2), Array(1...32))
+    }
+
+    /// The arrow maps into the translation the reader it moves shows: the
+    /// host's, else the window's reader's (a book's or a writing's arrow
+    /// opens the reader in it), else the preview's.
+    func testTheArrowMapsInTheReadersTranslation() {
+        XCTAssertEqual(PreviewSheet.departureTranslation(host: "KJV", window: "LXX", preview: "ESV"), "KJV")
+        XCTAssertEqual(PreviewSheet.departureTranslation(host: nil, window: "LXX", preview: "ESV"), "LXX")
+        XCTAssertEqual(PreviewSheet.departureTranslation(host: "", window: "LXX", preview: "ESV"), "LXX")
+        XCTAssertEqual(PreviewSheet.departureTranslation(host: nil, window: "", preview: "ESV"), "ESV")
+        XCTAssertNil(PreviewSheet.departureTranslation(host: nil, window: "", preview: nil))
     }
 }

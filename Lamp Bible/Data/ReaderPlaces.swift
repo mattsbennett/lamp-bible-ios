@@ -18,7 +18,12 @@ enum ReaderPlaces {
     /// translation `translationID`. Reads the database, so never on main.
     ///
     /// nil where the translation isn't installed, or has no verse there:
-    /// the reader stays where it is rather than opening something else.
+    /// the reader stays where it is rather than opening something else. A
+    /// verse its numbering has but its rows don't, as an Old Testament verse
+    /// in a New Testament alone, is no verse there.
+    ///
+    /// An end on verse 900 or above is the chapter's end, as a link to a
+    /// whole chapter names it (`43003999`), not a verse to map.
     nonisolated static func opens(
         _ reference: Int,
         through end: Int? = nil,
@@ -27,13 +32,25 @@ enum ReaderPlaces {
     ) -> LampVersification.ReaderPlace? {
         let id = database.held(translationID)
         guard let translation = try? database.getTranslation(id: id) else { return nil }
-        return LampVersification.readerOpens(
+        // One question: is there a row. A failed read is no row.
+        let holds = { (try? database.verseExists(translationId: translation.id, ref: $0)) ?? false }
+        guard let place = LampVersification.readerOpens(
             reference,
-            through: end,
+            through: end.map(chapterEnd),
             in: database.versification(of: translation),
-            // One question: is there a row. A failed read is no row.
-            holds: { (try? database.verseExists(translationId: translation.id, ref: $0)) ?? false }
-        )
+            holds: holds
+        ), holds(place.start) else {
+            return nil
+        }
+        return place
+    }
+
+    /// `end`, or for a chapter's-end sentinel the English chapter's last
+    /// verse, where the English scheme has the chapter.
+    nonisolated static func chapterEnd(_ end: Int) -> Int {
+        guard end % 1_000 >= 900,
+              let last = LampVersification.standard(.english).lastVerse(ofChapterOf: end) else { return end }
+        return end - end % 1_000 + last
     }
 
     /// The verses a preview reads for a passage: where `opens` puts it when

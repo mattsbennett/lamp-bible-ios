@@ -2651,15 +2651,23 @@ struct LinkEditorSheet: View {
 
     private var books: [(id: Int, name: String)] { shape.books }
 
-    private var chapters: [Int] {
-        // Use a default translation to get chapter count
-        let translationId = UserDatabase.shared.getSettings().readerTranslation
-        return shape.chapters(translationId: translationId, book: selectedBook)
+    private var chapters: [Int] { Self.chapterNumbers(book: selectedBook) }
+
+    private var verses: [Int] { Self.verseNumbers(book: selectedBook, chapter: selectedChapter) }
+
+    /// A picked passage is saved naming no translation, so in the English
+    /// scheme, as Lamp names passages and as a preview reads it: the
+    /// pickers offer that scheme's chapters and verses, not those of the
+    /// default translation, whose Psalm 50 may be the English Psalm 51.
+    static func chapterNumbers(book: Int) -> [Int] {
+        let last = LampVersification.standard(.english).verseCounts[book]?.keys.max() ?? 1
+        return Array(1...max(1, last))
     }
 
-    private var verses: [Int] {
-        let translationId = UserDatabase.shared.getSettings().readerTranslation
-        return shape.verses(translationId: translationId, book: selectedBook, chapter: selectedChapter)
+    static func verseNumbers(book: Int, chapter: Int) -> [Int] {
+        let last = LampVersification.standard(.english)
+            .lastVerse(ofChapterOf: book * 1_000_000 + chapter * 1_000) ?? 1
+        return Array(1...max(1, last))
     }
 
     var body: some View {
