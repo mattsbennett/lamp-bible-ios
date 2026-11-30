@@ -1001,13 +1001,31 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
 struct CommentaryPanelRequest: Equatable {
     let series: String
     let book: Int
-    let firstChapter: Int
-    let lastChapter: Int
+    /// The reader's chapters, or the page of a note the arrow landed on
+    /// away from them (`CommentaryPanelAway`).
+    let chapters: CommentaryPanelChapters
     /// The panel's text size, which a unit's blocks are set at as they are
     /// read; its typeface and spacing are the view's, and change no read.
     let fontSize: Double
 
-    var chapters: ClosedRange<Int> { firstChapter...max(firstChapter, lastChapter) }
+    /// What the panel shows of `series` beside a reader at `reader`: the
+    /// away page while `away` applies, else the reader's chapters.
+    static func shown(
+        series: String, reader: CommentaryReaderPlace, away: CommentaryPanelAway?, fontSize: Double
+    ) -> CommentaryPanelRequest {
+        if let away, away.applies(series: series, reader: reader) {
+            return CommentaryPanelRequest(series: series, book: away.book, chapters: away.chapters, fontSize: fontSize)
+        }
+        return CommentaryPanelRequest(series: series, book: reader.book, chapters: .numbered(reader.chapters), fontSize: fontSize)
+    }
+
+    /// The page in an id: "43_1_3", or "43_unfiled".
+    var pageKey: String {
+        switch chapters {
+        case .numbered(let range): return "\(book)_\(range.lowerBound)_\(range.upperBound)"
+        case .unfiled: return "\(book)_unfiled"
+        }
+    }
 }
 
 /// The front matter the commentary panel's entry opens: a series' volume of
@@ -2701,14 +2719,16 @@ struct ToolPanelView: View {
         return VerseListLanding(index: index, serial: landing.serial)
     }
 
+    /// The reader's book and chapters, which the panel follows.
+    private var commentaryReaderPlace: CommentaryReaderPlace {
+        let first = startChapter ?? chapter
+        return CommentaryReaderPlace(book: book, chapters: first...max(first, endChapter ?? chapter))
+    }
+
     /// The series, book and chapters the commentary panel is showing.
     private var commentaryRequest: CommentaryPanelRequest {
-        CommentaryPanelRequest(
-            series: selectedCommentarySeries,
-            book: book,
-            firstChapter: startChapter ?? chapter,
-            lastChapter: endChapter ?? chapter,
-            fontSize: Double(toolFontSize)
+        CommentaryPanelRequest.shown(
+            series: selectedCommentarySeries, reader: commentaryReaderPlace, away: nil, fontSize: Double(toolFontSize)
         )
     }
 

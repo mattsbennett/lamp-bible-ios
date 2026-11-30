@@ -202,6 +202,36 @@ final class CommentaryLinkReadTests: XCTestCase {
         }
     }
 
+    /// A unit filed under no chapter is on the commentary panel's unfiled
+    /// page, core's page of no chapter, where the arrow opens it, and on no
+    /// numbered page.
+    func testAUnitFiledUnderNoChapterIsOnThePanelsUnfiledPage() async throws {
+        for id in try await installBoth("LNKP") {
+            try ModuleDatabase.shared.write { db in
+                try db.execute(
+                    sql: "UPDATE commentary_units SET chapter = NULL WHERE substr(id, 1, ?) = ? AND title = 'The First Sign'",
+                    arguments: [id.count + 1, "\(id):"]
+                )
+                XCTAssertEqual(db.changesCount, 1, id)
+            }
+            guard case .note(let note)? = try Self.read(Self.link(id, unit: "prologue", anchor: "sign-jars")) else {
+                return XCTFail(id)
+            }
+            XCTAssertNil(note.unit.chapterNumber, id)
+            let series = try XCTUnwrap(note.book.seriesFull, id)
+            func rows(_ chapters: CommentaryPanelChapters) throws -> [CommentaryPanelRow] {
+                let content = try XCTUnwrap(
+                    try ModuleDatabase.shared.commentaryPanelPages(seriesFull: series, bookNumber: 43, chapters: chapters), id
+                )
+                return try CommentaryPanelPages.rows(content, fontSize: 17)
+            }
+            XCTAssertNotNil(CommentaryPanelPages.rowIndex(holding: note.unit.unitID, in: try rows(.unfiled)), id)
+            XCTAssertNotNil(CommentaryPanelPages.rowIndex(holding: note.unit.unitID, in: try rows(CommentaryPanelChapters(filedUnder: nil))), id)
+            XCTAssertNil(CommentaryPanelPages.rowIndex(holding: note.unit.unitID, in: try rows(.numbered(1...1))), id)
+            XCTAssertNil(CommentaryPanelPages.rowIndex(holding: note.unit.unitID, in: try rows(.numbered(2...2))), id)
+        }
+    }
+
     /// The note sheet drawn, with its arrow once the note's passage is found
     /// in the reader's translation: kept under `/tmp/p4y-landing` to look
     /// at, as no assertion can see a toolbar.

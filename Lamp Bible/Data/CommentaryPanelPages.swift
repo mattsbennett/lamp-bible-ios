@@ -119,15 +119,43 @@ extension CommentaryPanelPages {
     }
 }
 
-/// What the panel reads for one series, book and chapter range: the pages
+/// What the panel reads for one series, book and pages: the pages
 /// core gives, whose units carry the stored columns the cell draws.
 struct CommentaryPanelContent {
     /// The series' volume for the book, for its abbreviations.
     let book: CommentaryBook
-    /// One per chapter of the range, in order.
+    /// One per page asked for, in order.
     let pages: [LampCommentaryPage]
     /// The pictures the book's blocks name, read once for the range.
     var media: CommentaryMedia = .none
+}
+
+/// Which of a book's pages the commentary panel shows: a run of numbered
+/// chapters (the reader's chapter, or a plan reading's run), or the page of
+/// the units filed under no chapter, which only a note's arrow opens.
+enum CommentaryPanelChapters: Equatable, Hashable, Sendable {
+    case numbered(ClosedRange<Int>)
+    /// Core's page with no chapter (`page(chapterNumber: nil)`).
+    case unfiled
+
+    /// The one page a unit filed under `chapter` is on: that chapter's, or
+    /// the unfiled page for none.
+    init(filedUnder chapter: Int?) {
+        if let chapter {
+            self = .numbered(chapter...chapter)
+        } else {
+            self = .unfiled
+        }
+    }
+
+    /// The chapter numbers core's page is asked for, in order: nil is the
+    /// page of no chapter.
+    var pageNumbers: [Int?] {
+        switch self {
+        case .numbered(let chapters): return chapters.map { $0 }
+        case .unfiled: return [nil]
+        }
+    }
 }
 
 extension CommentaryPanelPages {
@@ -136,14 +164,15 @@ extension CommentaryPanelPages {
     /// for the range (`CommentaryMedia.read`).
     ///
     /// Each chapter is its own page, without the passages an earlier chapter
-    /// starts: over a range those would list a unit twice.
+    /// starts: over a range those would list a unit twice. The unfiled page
+    /// is core's page of no chapter.
     ///
     /// Opens no read of its own, so it runs inside the caller's.
     static func load(
         in db: Database,
         book: CommentaryBook,
         series: String,
-        chapters: ClosedRange<Int>
+        chapters: CommentaryPanelChapters
     ) throws -> CommentaryPanelContent {
         let module = LampCommentaryReader.Module(
             id: book.moduleId,
@@ -153,7 +182,7 @@ extension CommentaryPanelPages {
         // Checked between chapters: a load the reader has moved on from
         // stops holding the database's queue rather than reading the rest of
         // its range (found by Codex).
-        let pages = try chapters.map { chapter in
+        let pages = try chapters.pageNumbers.map { chapter in
             try Task.checkCancellation()
             return try LampCommentaryReader.page(
                 in: db, module: module, bookNumber: book.bookNumber, chapterNumber: chapter,
@@ -164,6 +193,16 @@ extension CommentaryPanelPages {
         return CommentaryPanelContent(
             book: book, pages: pages, media: try CommentaryMedia.read(in: db, module: module, bookNumber: book.bookNumber)
         )
+    }
+
+    /// The pages of a run of numbered chapters (`load(in:book:series:chapters:)`).
+    static func load(
+        in db: Database,
+        book: CommentaryBook,
+        series: String,
+        chapters: ClosedRange<Int>
+    ) throws -> CommentaryPanelContent {
+        try load(in: db, book: book, series: series, chapters: .numbered(chapters))
     }
 }
 
