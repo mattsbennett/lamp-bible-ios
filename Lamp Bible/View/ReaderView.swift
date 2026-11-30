@@ -102,6 +102,17 @@ class CompactBackgroundLayoutManager: NSLayoutManager {
 /// body text (which has lineSpacing) gets trimmed while headings (which don't) keep full height.
 class CompactSelectionTextView: UITextView {
 
+    /// Copies the words without the footnote and cross-reference markers
+    /// drawn among them; a selection holding none copies as UIKit does.
+    override func copy(_ sender: Any?) {
+        let range = selectedRange
+        guard range.length > 0, ReaderVerseBody.containsMarker(attributedText, range: range) else {
+            super.copy(sender)
+            return
+        }
+        ReaderVerseBody.copyWords(of: attributedText, range: range, to: .general)
+    }
+
     override func selectionRects(for range: UITextRange) -> [UITextSelectionRect] {
         let originalRects = super.selectionRects(for: range)
         let renderedRects = originalRects.map(\.rect).filter { !$0.isNull && !$0.isEmpty }
@@ -401,6 +412,14 @@ struct ChapterTextView: UIViewRepresentable {
     /// Verse currently being read aloud, highlighted so you can follow along.
     /// Deliberately absent from `buildKey()` — see `applySpokenVerse`.
     var spokenVerseId: Int? = nil
+    /// Each verse's footnote and cross-reference markers, by verse ref
+    /// (`ReaderMarker`). None draws the verses as before.
+    var markers: [Int: [ReaderMarker]] = [:]
+    /// Leaves cross-reference markers out, footnotes still drawn.
+    var hidesCrossReferenceMarkers = true
+    /// A marker tapped: true when its note opened, which marks the marker
+    /// until `.lampLookedUpWordDismissed`.
+    var onShowNote: ((ReaderNoteID) -> Bool)? = nil
 
     // Debug/perf toggle: render as simplified plain text to isolate TextKit/interaction overhead.
     // Enable by setting: UserDefaults.standard.set(true, forKey: "readerSimplifiedText")
@@ -1017,6 +1036,19 @@ struct ChapterTextView: UIViewRepresentable {
                 }
             }
 
+            // Its footnote and cross-reference markers, after the lines, which
+            // count the verse's own text: only where the verse is drawn
+            // character for character as stored.
+            if let verseMarkers = markers[verse.ref], !verseMarkers.isEmpty,
+               !((verse.annotations ?? []).isEmpty && hasStrongsAnnotations(verse.text)),
+               result.length - verseTextStart == verse.text.utf16.count {
+                ReaderMarkerLayout.insert(
+                    ReaderMarkerLayout.drawn(verseMarkers, in: verse.text, hidesCrossReferences: hidesCrossReferenceMarkers),
+                    into: result, verseStart: verseTextStart, ref: verse.ref, fallbackStyle: verseParagraphStyle,
+                    attributes: markerAttributes
+                )
+            }
+
             // Store verse text range (for highlight positioning - text content only, no verse number)
             let verseTextLength = result.length - verseTextStart
             coordinator.verseTextRanges[verse.ref] = NSRange(location: verseTextStart, length: verseTextLength)
@@ -1057,44 +1089,72 @@ struct ChapterTextView: UIViewRepresentable {
         return result
     }
 
+    /// A marker's look: a footnote's numeral raised in the link colour, as
+    /// it opens the note; a cross-reference's label raised, italic, in the
+    /// caption colour, quieter than the words.
+    private func markerAttributes(_ marker: ReaderMarkerLayout.Drawn) -> [NSAttributedString.Key: Any] {
+        let size = max(fontSize * 0.64, 11)
+        switch marker.kind {
+        case .footnote:
+            return [
+                .font: UIFont.systemFont(ofSize: size, weight: .semibold),
+                .foregroundColor: UIColor.lampLink,
+                .baselineOffset: max(fontSize * 0.32, 5),
+            ]
+        case .crossReference:
+            return [
+                .font: bodyFont(size, italic: true),
+                .foregroundColor: UIColor.lampCaption,
+                .baselineOffset: max(fontSize * 0.32, 5),
+            ]
+        }
+    }
+
     /// Apply highlights to the attributed string based on passed-in highlights
     private func applyHighlights(to result: NSMutableAttributedString, coordinator: Coordinator) {
-        let string = result.mutableString
         // Get highlights for each verse from the passed-in dictionary
         for verse in verses {
             guard let highlights = highlightsByVerse[verse.ref], !highlights.isEmpty else { continue }
 
             // Get the text range for this verse
             guard let verseTextRange = coordinator.verseTextRanges[verse.ref],
-                  NSMaxRange(verseTextRange) <= string.length else { continue }
-            let verseText = string.substring(with: verseTextRange)
+                  NSMaxRange(verseTextRange) <= result.length else { continue }
+            // Counted in the verse's words, its markers left out
+            let body = ReaderVerseBody(result, range: verseTextRange)
 
             for highlight in highlights {
                 // highlight.sc and highlight.ec count Characters into the verse text
-                guard let inVerse = VerseTextOffsets.utf16Range(characters: highlight.sc, highlight.ec, in: verseText) else { continue }
-                let highlightRange = NSRange(location: verseTextRange.location + inVerse.location, length: inVerse.length)
+                guard let inVerse = VerseTextOffsets.utf16Range(characters: highlight.sc, highlight.ec, in: body.text) else { continue }
+                let drawn = body.drawnRange(text: inVerse)
+                let highlightRange = NSRange(location: verseTextRange.location + drawn.location, length: drawn.length)
+                // An underline under the words only, not a raised marker among them
+                let wordRanges = body.drawnWordRanges(text: inVerse).map {
+                    NSRange(location: verseTextRange.location + $0.location, length: $0.length)
+                }
+                func underline(_ style: Int) {
+                    for range in wordRanges {
+                        result.addAttribute(.underlineStyle, value: style, range: range)
+                        result.addAttribute(.underlineColor, value: highlight.highlightColor.uiColor, range: range)
+                    }
+                }
 
                 // Apply styling based on highlight style
                 switch highlight.highlightStyle {
                 case .highlight:
-                    // Background color fill with alpha
+                    // Background color fill with alpha: one band, over a
+                    // marker inside it too
                     let backgroundColor = UIColor.lampHighlightFill(highlight.highlightColor.uiColor)
                     result.addAttribute(.backgroundColor, value: backgroundColor, range: highlightRange)
 
                 // Thick, as the Mac draws them: a thin one read as a link.
                 case .underlineSolid:
-                    result.addAttribute(.underlineStyle, value: NSUnderlineStyle.thick.rawValue, range: highlightRange)
-                    result.addAttribute(.underlineColor, value: highlight.highlightColor.uiColor, range: highlightRange)
+                    underline(NSUnderlineStyle.thick.rawValue)
 
                 case .underlineDashed:
-                    let style = NSUnderlineStyle.thick.rawValue | NSUnderlineStyle.patternDash.rawValue
-                    result.addAttribute(.underlineStyle, value: style, range: highlightRange)
-                    result.addAttribute(.underlineColor, value: highlight.highlightColor.uiColor, range: highlightRange)
+                    underline(NSUnderlineStyle.thick.rawValue | NSUnderlineStyle.patternDash.rawValue)
 
                 case .underlineDotted:
-                    let style = NSUnderlineStyle.thick.rawValue | NSUnderlineStyle.patternDot.rawValue
-                    result.addAttribute(.underlineStyle, value: style, range: highlightRange)
-                    result.addAttribute(.underlineColor, value: highlight.highlightColor.uiColor, range: highlightRange)
+                    underline(NSUnderlineStyle.thick.rawValue | NSUnderlineStyle.patternDot.rawValue)
                 }
             }
         }
@@ -1283,7 +1343,14 @@ struct ChapterTextView: UIViewRepresentable {
                 headings.combine(heading.text)
                 headings.combine(heading.rawKind)
             }
-            return "\(verseIds)-\(parent.fontSize)-\(parent.lineSpacingChoice ?? -1)-\(parent.typeface.rawValue)-\(parent.chapter)-\(parent.showStrongsHints)-\(highlights.finalize())-\(headings.finalize())"
+            // Every marker drawn, and whether cross-references are
+            var markers = Hasher()
+            markers.combine(parent.hidesCrossReferenceMarkers)
+            for ref in parent.markers.keys.sorted() {
+                markers.combine(ref)
+                markers.combine(parent.markers[ref] ?? [])
+            }
+            return "\(verseIds)-\(parent.fontSize)-\(parent.lineSpacingChoice ?? -1)-\(parent.typeface.rawValue)-\(parent.chapter)-\(parent.showStrongsHints)-\(highlights.finalize())-\(headings.finalize())-\(markers.finalize())"
         }
 
         func markVersePositionsDirty() {
@@ -1394,6 +1461,15 @@ struct ChapterTextView: UIViewRepresentable {
             var wordRange = NSRange(location: NSNotFound, length: 0)
             let attributes = textView.attributedText.attributes(at: characterIndex, effectiveRange: &wordRange)
 
+            // A footnote's or cross-reference's marker opens its note, over a
+            // highlight too
+            if let note = attributes[.readerMarker] as? ReaderNoteID {
+                if parent.onShowNote?(note) == true {
+                    markLookedUpWord(wordRange)
+                }
+                return
+            }
+
             // A highlight tapped opens its panel, which can still look the
             // word up (More)
             if let highlight = highlight(at: characterIndex) {
@@ -1403,7 +1479,7 @@ struct ChapterTextView: UIViewRepresentable {
 
             // Check if tapped on a Strong's annotated word
             if let annotatedWord = attributes[.strongsWord] as? AnnotatedWord {
-                markLookedUpWord(wordRange)
+                markLookedUpWord(Self.wholeWord(annotatedWord, around: wordRange, in: textView.attributedText))
                 parent.onShowStrongs(annotatedWord)
                 return
             }
@@ -1424,6 +1500,33 @@ struct ChapterTextView: UIViewRepresentable {
                     }
                 }
             }
+        }
+
+        /// A tagged word's whole drawn range: a marker inside it parts it
+        /// into two runs of the same word, joined again by the word's id.
+        static func wholeWord(_ word: AnnotatedWord, around range: NSRange, in text: NSAttributedString) -> NSRange {
+            let all = NSRange(location: 0, length: text.length)
+            func run(of key: NSAttributedString.Key, at index: Int) -> (value: Any, range: NSRange)? {
+                guard index >= 0, index < text.length else { return nil }
+                var range = NSRange()
+                guard let value = text.attribute(key, at: index, longestEffectiveRange: &range, in: all) else { return nil }
+                return (value, range)
+            }
+            func sameWord(at index: Int) -> NSRange? {
+                guard let found = run(of: .strongsWord, at: index),
+                      (found.value as? AnnotatedWord)?.id == word.id else { return nil }
+                return found.range
+            }
+            var whole = sameWord(at: range.location).map { NSUnionRange($0, range) } ?? range
+            while let marker = run(of: .readerMarker, at: NSMaxRange(whole)),
+                  let after = sameWord(at: NSMaxRange(marker.range)) {
+                whole = NSUnionRange(whole, after)
+            }
+            while let marker = run(of: .readerMarker, at: whole.location - 1),
+                  let before = sameWord(at: marker.range.location - 1) {
+                whole = NSUnionRange(whole, before)
+            }
+            return whole
         }
 
         /// Close the selection's menu where it stands, then clear the
@@ -1533,7 +1636,7 @@ struct ChapterTextView: UIViewRepresentable {
 
             // Add Search action
             if let onSearch = parent.onSearchText {
-                let selectedText = (textView.text as NSString).substring(with: range)
+                let selectedText = searchText(for: range)
                 let searchAction = UIAction(title: "Search", image: UIImage(systemName: "magnifyingglass")) { _ in
                     onSearch(selectedText)
                 }
@@ -1544,22 +1647,31 @@ struct ChapterTextView: UIViewRepresentable {
             return UIMenu(children: actions)
         }
 
+        /// What Search looks for from a selection: its words alone, without
+        /// a marker's numeral or label.
+        func searchText(for range: NSRange) -> String {
+            guard let text = textView?.attributedText else { return "" }
+            return ReaderVerseBody.words(in: text, range: range)
+        }
+
         /// The part of each verse a text range covers, in verse order, as
         /// Characters into the verse's text: what highlights count, where the
         /// text view counts UTF-16 (see `VerseTextOffsets`).
         func verseSelections(_ range: NSRange) -> [(ref: Int, text: [Character], sc: Int, ec: Int)] {
-            guard let string = textView?.textStorage.string as NSString? else { return [] }
+            guard let storage = textView?.textStorage else { return [] }
             var selections: [(ref: Int, text: [Character], sc: Int, ec: Int)] = []
             for (ref, verseRange) in verseTextRanges.sorted(by: { $0.key < $1.key }) {
                 let start = max(range.location, verseRange.location)
                 let end = min(NSMaxRange(range), NSMaxRange(verseRange))
-                guard start < end, NSMaxRange(verseRange) <= string.length else { continue }
-                let text = string.substring(with: verseRange)
+                guard start < end, NSMaxRange(verseRange) <= storage.length else { continue }
+                // The verse's words, its markers left out (`ReaderVerseBody`)
+                let body = ReaderVerseBody(storage, range: verseRange)
+                let text = body.text
                 selections.append((
                     ref: ref,
                     text: Array(text),
-                    sc: VerseTextOffsets.characterOffset(utf16: start - verseRange.location, in: text),
-                    ec: VerseTextOffsets.characterOffset(utf16: end - verseRange.location, in: text, roundingUp: true)
+                    sc: VerseTextOffsets.characterOffset(utf16: body.textOffset(drawn: start - verseRange.location), in: text),
+                    ec: VerseTextOffsets.characterOffset(utf16: body.textOffset(drawn: end - verseRange.location), in: text, roundingUp: true)
                 ))
             }
             return selections
@@ -1663,11 +1775,13 @@ struct ChapterTextView: UIViewRepresentable {
 
         /// The highlight drawn at a character of the text: the last made,
         /// which is drawn on top.
-        private func highlight(at index: Int) -> HighlightEntry? {
+        func highlight(at index: Int) -> HighlightEntry? {
             guard let (ref, range) = verseTextRanges.first(where: { NSLocationInRange(index, $0.value) }),
                   let highlights = parent.highlightsByVerse[ref], !highlights.isEmpty,
-                  let selection = verseSelections(range).first else { return nil }
-            let offset = VerseTextOffsets.characterOffset(utf16: index - range.location, in: String(selection.text))
+                  let storage = textView?.textStorage, NSMaxRange(range) <= storage.length else { return nil }
+            // In the verse's words, past the markers before the index
+            let body = ReaderVerseBody(storage, range: range)
+            let offset = VerseTextOffsets.characterOffset(utf16: body.textOffset(drawn: index - range.location), in: body.text)
             return highlights.last { $0.sc <= offset && offset < $0.ec }
         }
 
@@ -1692,9 +1806,12 @@ struct ChapterTextView: UIViewRepresentable {
         /// Opens the panel on a highlight tapped: its mark ticked, and Remove.
         private func showHighlightPanel(on highlight: HighlightEntry, lookUp word: AnnotatedWord?) {
             guard let verseRange = verseTextRanges[highlight.ref],
-                  let verse = verseSelections(verseRange).first,
-                  let inVerse = VerseTextOffsets.utf16Range(characters: highlight.sc, highlight.ec, in: String(verse.text))
+                  let storage = textView?.textStorage, NSMaxRange(verseRange) <= storage.length,
+                  let verse = verseSelections(verseRange).first
             else { return }
+            let body = ReaderVerseBody(storage, range: verseRange)
+            guard let words = VerseTextOffsets.utf16Range(characters: highlight.sc, highlight.ec, in: body.text) else { return }
+            let inVerse = body.drawnRange(text: words)
             let manager = HighlightManager.shared
             showHighlightPanel(
                 spans: [HighlightSpan(ref: highlight.ref, sc: highlight.sc, ec: highlight.ec)],
