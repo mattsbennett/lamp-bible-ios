@@ -114,16 +114,17 @@ enum CommentaryLinkRead {
     }
 
     /// The unit `row` is, and the page it was read from: core's page of the
-    /// row's chapter, narrowed to the units covering the row's first verse
-    /// (`LinkedRow.startReference`), the unit picked by its `unitID` (the
-    /// stored id, which a row's id is), never its `id`, which adds the module
-    /// again.
+    /// row's chapter, the unit picked by its `unitID` (the stored id, which a
+    /// row's id is), never its `id`, which adds the module again.
     ///
-    /// Core's page is read by chapter (`u.chapter = ?`), and no core read
-    /// gives a unit by its id, so a unit filed under no chapter is on no
-    /// page: nil here sends the link to its passage. Narrowed, the page holds
-    /// the units the unit sits in, as its ancestors, but not a heading before
-    /// it that covers another verse, which the trail then lacks.
+    /// The whole chapter, not only the units at the row's verse
+    /// (`LinkedRow.startReference`): the trail names the heading before the
+    /// unit by its siblings' order, not by the verses they cover, so a page
+    /// narrowed to the verse named an earlier heading spanning it in place
+    /// of a later one that doesn't (found by Codex). Core's page is read by
+    /// chapter (`u.chapter = ?`) and no core read gives a unit by its id, so
+    /// a unit filed under no chapter is on no page: nil here sends the link
+    /// to its passage.
     private static func pagedUnit(
         _ row: LampCommentaryReader.LinkedRow, of book: CommentaryBook, in db: Database
     ) throws -> (unit: LampCommentaryUnit, page: LampCommentaryPage)? {
@@ -133,7 +134,7 @@ enum CommentaryLinkRead {
         )
         let page = try LampCommentaryReader.page(
             in: db, module: module, bookNumber: row.bookNumber, chapterNumber: chapter,
-            reference: row.startReference, includingEarlierPassages: false
+            reference: nil, includingEarlierPassages: false
         )
         let wanted = LampExactID(row.id)
         guard let unit = page.units.first(where: { LampExactID($0.unitID) == wanted }) else { return nil }
