@@ -133,6 +133,10 @@ final class ReaderPlacesTests: XCTestCase {
         XCTAssertEqual(ReaderPlaces.opens(19_003_000, from: titled, in: titled)?.start, 19_003_000)
         XCTAssertEqual(ReaderPlaces.opens(19_051_003, from: hebrew, in: english)?.start, 19_051_001)
         XCTAssertNil(ReaderPlaces.opens(19_051_003, from: "not-installed", in: english))
+        // A whole chapter named in the Hebrew's numbering ends at its last
+        // verse there, Psalm 3:9, which is the English 3:8.
+        XCTAssertEqual(ReaderPlaces.chapterEnd(19_003_999, in: .standard(.original)), 19_003_009)
+        XCTAssertEqual(ReaderPlaces.chapterEnd(19_003_999), 19_003_008)
     }
 
     /// A translation that isn't installed has nowhere to open anything.

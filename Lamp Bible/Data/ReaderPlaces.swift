@@ -47,7 +47,7 @@ enum ReaderPlaces {
         let holds = { (try? database.verseExists(translationId: translation.id, ref: $0)) ?? false }
         guard let place = LampVersification.readerOpens(
             reference,
-            through: end.map(chapterEnd),
+            through: end.map { chapterEnd($0, in: source) },
             from: source,
             in: database.versification(of: translation),
             holds: holds
@@ -57,11 +57,13 @@ enum ReaderPlaces {
         return place
     }
 
-    /// `end`, or for a chapter's-end sentinel the English chapter's last
-    /// verse, where the English scheme has the chapter.
-    nonisolated static func chapterEnd(_ end: Int) -> Int {
-        guard end % 1_000 >= 900,
-              let last = LampVersification.standard(.english).lastVerse(ofChapterOf: end) else { return end }
+    /// `end`, or for a chapter's-end sentinel the chapter's last verse in
+    /// `scheme`, the numbering the passage is named in, where it has the
+    /// chapter.
+    nonisolated static func chapterEnd(
+        _ end: Int, in scheme: LampVersification = .standard(.english)
+    ) -> Int {
+        guard end % 1_000 >= 900, let last = scheme.lastVerse(ofChapterOf: end) else { return end }
         return end - end % 1_000 + last
     }
 
