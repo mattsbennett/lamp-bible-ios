@@ -127,9 +127,6 @@ struct StrongsAnalysisView: View {
     var initialBookRange: ClosedRange<Int>? = nil
     var onNavigateToVerse: ((Int) -> Void)? = nil
 
-    /// The translation the window's reader shows, which a verse opened from
-    /// here goes to.
-    @SceneStorage("readerTranslationId") private var sceneReaderTranslationId: String = ""
     @State private var analysis: LampStrongsAnalysis?
     @State private var isLoading = true
     @State private var loadError: String?
@@ -283,7 +280,7 @@ struct StrongsAnalysisView: View {
                 translationId: translationId,
                 highlightQuery: key,
                 highlightMode: .strongs,
-                onOpen: onNavigateToVerse.map { navigate in { openInReader(preview.id, navigate) } }
+                onOpen: onNavigateToVerse.map { navigate in { navigate(preview.id) } }
             )
         }
         .sheet(item: $septuagintPreview) { preview in
@@ -293,27 +290,9 @@ struct StrongsAnalysisView: View {
                 translationId: translationId,
                 highlightQuery: preview.key,
                 highlightMode: .strongs,
-                onOpen: onNavigateToVerse.map { navigate in { openInReader(preview.id, navigate) } }
+                onOpen: onNavigateToVerse.map { navigate in { navigate(preview.id) } }
             )
         }
-    }
-
-    /// Opens `verse`, in this analysis's translation's numbering, in the
-    /// window's reader: as it is where that reader shows this translation,
-    /// else where core says its own translation shows it (a psalm's title the
-    /// reader keeps only as a heading opens at verse 1). Read off main; a
-    /// verse with nowhere to open leaves the reader where it is.
-    private func openInReader(_ verse: Int, _ navigate: @escaping (Int) -> Void) {
-        let source = translationId
-        let reader = sceneReaderTranslationId
-        guard !reader.isEmpty, reader != source else { return navigate(verse) }
-        Task {
-            if let start = await Self.readerStart(verse, from: source, in: reader) { navigate(start) }
-        }
-    }
-
-    @concurrent nonisolated private static func readerStart(_ verse: Int, from source: String, in reader: String) async -> Int? {
-        ReaderPlaces.opens(verse, from: source, in: reader)?.start
     }
 
     private func load() async {

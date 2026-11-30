@@ -75,6 +75,17 @@ from an analysis in another translation goes through
 `ReaderPlaces.opens(_:from:in:)` into the window reader's translation: a
 title the reader keeps only as a heading opens at verse 1.
 
+Taken back after a second review: the arrow into the reader from an
+analysis in another translation. The view can't know the reader's
+translation (standalone Search opens its own reader in the search's), so it
+mapped into the wrong one, and mapped a Septuagint row's verse twice. Two
+rounds finding the same class means the navigation itself must carry the
+numbering it's in, for the host to map; that goes with item 7 (every jump
+into the reader through `ReaderPlaces`). Until then, opening in the reader
+from an analysis in another translation passes the verse as numbered
+there, as before this change; for a psalm's title that translation keeps
+as verse 0, a reader keeping it as a heading finds no verse 0.
+
 Review (Codex, two P2s fixed as above). Left:
 - **A row's marked snippet and the verse it opens can differ** where the
   reader's own tagged text numbers a verse's counterparts out of reading
