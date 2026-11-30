@@ -5579,21 +5579,16 @@ struct VerseSheetContent: View {
     private func highlightedStrongsAttributedText(_ text: String, annotationsJson: String?, strongsNum: String) -> AttributedString {
         var result = AttributedString(" ")
 
-        // The words tagged with the key, each key a tag lists on its own, as
-        // a search finds them
-        var tagged: [VerseAnnotation] = []
+        var annotations: [VerseAnnotation] = []
         if let json = annotationsJson,
            let data = json.data(using: .utf8),
-           let annotations = try? JSONDecoder().decode([VerseAnnotation].self, from: data) {
-            tagged = annotations.filter { annotation in
-                annotation.data?.strongs?
-                    .split(whereSeparator: { $0 == "," || $0 == ";" || $0 == "|" || $0.isWhitespace })
-                    .contains(where: { LampStrongsKey.matches(String($0), strongsNum) }) == true
-            }
+           let decoded = try? JSONDecoder().decode([VerseAnnotation].self, from: data) {
+            annotations = decoded
         }
 
-        // Sliced by code point, as a tag's offsets count
-        for piece in TranslationVerseText.pieces(of: text, marking: tagged) {
+        // The words tagged with the key, each key a tag lists on its own, as
+        // a search finds them; sliced by code point, as a tag's offsets count
+        for piece in TranslationVerseText.pieces(of: text, annotations: annotations, markingStrongs: strongsNum) {
             var part = AttributedString(piece.text)
             if piece.isMarked {
                 part.font = bodyFont.bold()
