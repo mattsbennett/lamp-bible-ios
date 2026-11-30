@@ -112,6 +112,27 @@ extension LampVerseOffsets {
         return lower..<upper
     }
 
+    /// The UTF-16 range of every Character a stored range of code points
+    /// touches (`scalarsCoveringCharacters`), for an attributed string.
+    func utf16RangeCoveringCharacters(from start: Int, to end: Int) -> NSRange? {
+        guard let scalars = scalarsCoveringCharacters(from: start, to: end),
+              let lower = utf16Offset(ofScalar: scalars.lowerBound),
+              let upper = utf16Offset(ofScalar: scalars.upperBound)
+        else { return nil }
+        return NSRange(location: lower, length: upper - lower)
+    }
+
+    /// The UTF-16 place of an insertion point at `offset` code points: after
+    /// the whole letter where it falls inside one, never between a letter
+    /// and its marks. Nil outside the text.
+    func utf16InsertionPoint(atScalar offset: Int) -> Int? {
+        guard offset >= 0, offset <= scalarCount else { return nil }
+        if isCharacterBoundary(scalar: offset) { return utf16Offset(ofScalar: offset) }
+        guard let character = characterOffset(ofScalar: offset),
+              let after = scalarOffset(ofCharacter: character + 1) else { return nil }
+        return utf16Offset(ofScalar: after)
+    }
+
     /// The text of a range of code points.
     func string(_ scalars: Range<Int>) -> String {
         substring(fromScalar: scalars.lowerBound, to: scalars.upperBound) ?? ""

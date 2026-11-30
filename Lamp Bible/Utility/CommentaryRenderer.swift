@@ -395,10 +395,9 @@ struct CommentaryRenderer {
         if let footnoteRefs = annotatedText.footnoteRefs {
             let sortedRefs = footnoteRefs.sorted { $0.offset > $1.offset }
             for ref in sortedRefs {
-                let scalars = text.unicodeScalars
-                guard ref.offset >= 0, ref.offset <= scalars.count else { continue }
-                let idx = scalars.index(scalars.startIndex, offsetBy: ref.offset)
-                let nsRange = NSRange(idx..<idx, in: text)
+                // After the whole letter where it falls inside one
+                guard let at = LampVerseOffsets(text).utf16InsertionPoint(atScalar: ref.offset) else { continue }
+                let nsRange = NSRange(location: at, length: 0)
 
                 // Create Marker
                 let marker = NSMutableAttributedString(string: "[\(ref.id)]")
@@ -475,27 +474,18 @@ struct CommentaryRenderer {
         result.addAttribute(.foregroundColor, value: UIColor.label, range: fullRange)
 
         // Helper to convert indices
+        // Code points, a range inside a letter taking the whole letter, for
+        // its attributes and its words alike
+        let offsets = LampVerseOffsets(text)
         func getRange(_ start: Int, _ end: Int) -> NSRange? {
-            let scalars = text.unicodeScalars
-            guard start >= 0, end > start, start < scalars.count, end <= scalars.count else { return nil }
-
-            let startIdx = scalars.index(scalars.startIndex, offsetBy: start)
-            let endIdx = scalars.index(scalars.startIndex, offsetBy: end)
-
-            return NSRange(startIdx..<endIdx, in: text)
+            guard start >= 0, end > start, end <= offsets.scalarCount else { return nil }
+            return offsets.utf16RangeCoveringCharacters(from: start, to: end)
         }
 
         // Helper to get display text from range
         func getDisplayText(_ start: Int, _ end: Int) -> String {
-            let scalars = text.unicodeScalars
-            guard start >= 0, end > start, start < scalars.count, end <= scalars.count else { return "" }
-
-            let startIdx = scalars.index(scalars.startIndex, offsetBy: start)
-            let endIdx = scalars.index(scalars.startIndex, offsetBy: end)
-            let startStringIdx = startIdx.samePosition(in: text) ?? text.startIndex
-            let endStringIdx = endIdx.samePosition(in: text) ?? text.endIndex
-
-            return String(text[startStringIdx..<endStringIdx])
+            guard let range = getRange(start, end) else { return "" }
+            return (text as NSString).substring(with: range)
         }
 
         if let annotations = annotatedText.annotations {
@@ -635,10 +625,9 @@ struct CommentaryRenderer {
         if let footnoteRefs = annotatedText.footnoteRefs {
             let sortedRefs = footnoteRefs.sorted { $0.offset > $1.offset }
             for ref in sortedRefs {
-                let scalars = text.unicodeScalars
-                guard ref.offset >= 0, ref.offset <= scalars.count else { continue }
-                let idx = scalars.index(scalars.startIndex, offsetBy: ref.offset)
-                let nsRange = NSRange(idx..<idx, in: text)
+                // After the whole letter where it falls inside one
+                guard let at = LampVerseOffsets(text).utf16InsertionPoint(atScalar: ref.offset) else { continue }
+                let nsRange = NSRange(location: at, length: 0)
 
                 // Create Marker
                 let marker = NSMutableAttributedString(string: "[\(ref.id)]")
