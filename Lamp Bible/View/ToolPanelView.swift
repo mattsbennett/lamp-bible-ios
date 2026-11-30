@@ -689,6 +689,9 @@ struct UIKitVerseList<ItemData, CellContent: View>: UIViewControllerRepresentabl
     var landing: VerseListLanding? = nil
     /// Told a landing's serial once it is made, a turn later.
     var onLanded: ((Int) -> Void)? = nil
+    /// Whether the list follows the reader's verse and the reader follows
+    /// its (`UIKitVerseListController.syncsWithReader`).
+    var syncsWithReader: Bool = true
 
     class Coordinator {
         var lastListId: String?
@@ -711,6 +714,8 @@ struct UIKitVerseList<ItemData, CellContent: View>: UIViewControllerRepresentabl
         uiViewController.topInset = topInset
         uiViewController.onToolbarCollapseChange = onToolbarCollapseChange
         uiViewController.syncToolbarCollapsed(toolbarsCollapsed)
+        // Before the list-change scroll below, which it may make nothing of.
+        uiViewController.syncsWithReader = syncsWithReader
 
         // Ensure this controller is registered for scroll sync (re-register on every update
         // in case SwiftUI recreated the view or another panel was active)
@@ -793,6 +798,15 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
     /// the landing (found by Codex).
     var landingHold: CFTimeInterval = 1.5
     private var holdsLandingUntil: CFTimeInterval = 0
+
+    /// Whether the list follows the reader and leads it: off while the
+    /// commentary panel shows a note's own page away from the reader's
+    /// chapters. Verse ids can't be compared across numberings there: a
+    /// Hebrew-numbered Joel 4:1 sent to English Joel 3 rows would drag the
+    /// list to its last row as the closest preceding verse. Off, the
+    /// reader's verse moves nothing, and the list reports no verse and
+    /// claims no scroll of the coordinator's.
+    var syncsWithReader = true
 
     /// A drag in either pane is the reader's own move: a landing's hold,
     /// which keeps the reader's jump from undoing it, ends there, so the
@@ -901,6 +915,7 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
     }
 
     func scrollToVerse(_ verse: Int, animated: Bool = false) {
+        guard syncsWithReader else { return }
         // The row being read already starts at the verse: nothing to do. So
         // the reader settling on a verse leaves a row landed on there, the
         // second of two at the verse, rather than pull back to the first.
@@ -968,7 +983,7 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
             onToolbarCollapseChange(collapsed)
         }
 
-        if let index = indexAtReadingLine() {
+        if syncsWithReader, let index = indexAtReadingLine() {
             let verse = items[index].verse
             if verse != lastReportedVerse && verse > 0 {
                 lastReportedVerse = verse
@@ -980,16 +995,20 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         holdsLandingUntil = 0
+        guard syncsWithReader else { return }
         scrollCoordinator.toolPanelBeganScrolling()
     }
 
+    // Apart from the reader, the list never claimed the scroll, so it
+    // leaves the reader's claim alone.
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
-        if !decelerate {
+        if !decelerate, syncsWithReader {
             scrollCoordinator.scrollEnded(from: .toolPanel)
         }
     }
 
     func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        guard syncsWithReader else { return }
         scrollCoordinator.scrollEnded(from: .toolPanel)
     }
 }

@@ -365,6 +365,71 @@ final class CommentaryLandingListTests: XCTestCase {
         XCTAssertEqual(controller.indexAtReadingLine(), 4, "the reader's own drag was held off")
     }
 
+    /// A list apart from its reader, as the commentary panel's is on a
+    /// note's own page, neither follows the reader's verse nor reports its
+    /// own; back with the reader, it does both again.
+    @MainActor
+    func testAListApartFromItsReaderNeitherFollowsNorLeads() throws {
+        let defaults = UserDefaults.standard
+        let linked = defaults.object(forKey: "toolPanelScrollLinked")
+        defaults.set(true, forKey: "toolPanelScrollLinked")
+        defer {
+            if let linked { defaults.set(linked, forKey: "toolPanelScrollLinked") } else { defaults.removeObject(forKey: "toolPanelScrollLinked") }
+        }
+        let verses = [43_001_001, 43_001_005, 43_001_009, 43_001_012, 43_001_014, 43_001_018]
+        let controller = UIKitVerseListController<Int, AnyView>()
+        controller.cellContent = { index in
+            AnyView(
+                Text("Row \(index), verse \(verses[index] % 1_000)")
+                    .frame(maxWidth: .infinity, minHeight: 240, alignment: .topLeading)
+                    .padding()
+            )
+        }
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 700))
+        window.windowScene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        window.windowLevel = .alert + 1
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        controller.view.layoutIfNeeded()
+        controller.updateItems(
+            verses.enumerated().map { VerseItem(verse: $1, id: "apart_\($0)_\($1)") },
+            rawData: Array(verses.indices)
+        )
+        func settle() { RunLoop.main.run(until: Date().addingTimeInterval(0.6)) }
+        settle()
+        let list = try XCTUnwrap(controller.view.subviews.compactMap { $0 as? UICollectionView }.first)
+        /// Drags the list by hand, as far as to put row `index` on the
+        /// reading line.
+        func move(to index: Int) throws {
+            let frame = try XCTUnwrap(list.layoutAttributesForItem(at: IndexPath(item: index, section: 0))).frame
+            list.setContentOffset(CGPoint(x: 0, y: frame.minY - list.adjustedContentInset.top), animated: false)
+            settle()
+        }
+        let coordinator = ScrollSyncCoordinator.shared
+        coordinator.scrollEnded(from: .reader)
+        XCTAssertEqual(controller.indexAtReadingLine(), 0)
+        try move(to: 1)
+        XCTAssertEqual(coordinator.currentVerse, 43_001_005, "the list with its reader reports its verse")
+
+        controller.syncsWithReader = false
+        controller.scrollToVerse(43_001_012)
+        settle()
+        XCTAssertEqual(controller.indexAtReadingLine(), 1, "the reader's verse moved a list apart from it")
+        try move(to: 3)
+        XCTAssertEqual(controller.indexAtReadingLine(), 3)
+        XCTAssertEqual(coordinator.currentVerse, 43_001_005, "a list apart from its reader reported its verse")
+
+        // With its reader again: both again.
+        controller.syncsWithReader = true
+        controller.scrollToVerse(43_001_018)
+        settle()
+        XCTAssertEqual(controller.indexAtReadingLine(), 5)
+        try move(to: 2)
+        XCTAssertEqual(coordinator.currentVerse, 43_001_009)
+        coordinator.scrollEnded(from: .toolPanel)
+    }
+
     /// The window drawn, kept as an attachment and, where the host allows,
     /// as a file under `/tmp/p4y-landing`.
     @MainActor
