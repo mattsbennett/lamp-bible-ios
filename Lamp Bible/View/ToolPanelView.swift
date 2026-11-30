@@ -944,6 +944,18 @@ struct CommentaryFrontMatterEntry {
     let request: CommentaryFrontMatterEntryRequest
     let contents: CommentaryFrontMatterContents?
 
+    /// The bundle's contents where it has front matter, else the user's
+    /// database's where it has the book, else the bundle's: the bundle
+    /// holds no front matter, so a volume installed under a bundled series'
+    /// name has its sections only there, as
+    /// `CommentaryFrontMatterPages.preferring` has it for a page.
+    static func preferring(
+        _ bundled: CommentaryFrontMatterContents?, else user: () throws -> CommentaryFrontMatterContents?
+    ) rethrows -> CommentaryFrontMatterContents? {
+        if let bundled, !bundled.sections.isEmpty { return bundled }
+        return try user() ?? bundled
+    }
+
     /// What a tap opens: the volume's only top-level section, or the list
     /// of them all where it has several.
     var place: CommentaryFrontMatterPlace? {
@@ -2655,7 +2667,11 @@ struct ToolPanelView: View {
     ) async -> CommentaryFrontMatterEntry? {
         let fromBundle = try? bundled.commentaryFrontMatterContents(seriesFull: request.series, bookNumber: request.book)
         if Task.isCancelled { return nil }
-        let contents = fromBundle ?? (try? user.commentaryFrontMatterContents(seriesFull: request.series, bookNumber: request.book))
+        // The bundle holds no front matter: a volume installed under its
+        // series' name may (found by Codex).
+        let contents = try? CommentaryFrontMatterEntry.preferring(fromBundle) {
+            try user.commentaryFrontMatterContents(seriesFull: request.series, bookNumber: request.book)
+        }
         if Task.isCancelled { return nil }
         return CommentaryFrontMatterEntry(request: request, contents: contents)
     }

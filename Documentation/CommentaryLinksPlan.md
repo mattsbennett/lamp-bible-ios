@@ -156,3 +156,33 @@ Tests: `BookPlaceLinkTests.testIDsThatDifferOnlyInUnicodeFormAreTwo` (two
 sections, two blocks and two books differing only in Unicode form),
 `testALinkToAnotherBookOpensItOrSaysWhatIsMissing`, and `readPlaceBook` in
 `testTheSectionKeysAreTheBooksSections`.
+
+### Review of items 4–5 and P3 items 3–4 (Codex, against 2d0c6de)
+
+Fixed, each with a test that bites: a link tapped on a sheet page whose
+read finished after the reader went Back pushed over the previous page
+(`CommentaryLinkSheet.isStill(on:_:)`); the panel's front-matter entry
+skipped a volume installed under a bundled series' name
+(`CommentaryFrontMatterEntry.preferring`); the front-matter tests' imports
+could publish to a synced library (now skipped when sync is on, as the
+links tests are). No second round: none of the fixes was a P0/P1, a P2
+ordinary use hits, data loss or a shared shape.
+
+Left:
+- **Book selection compares row ids as Swift strings.** Trigger: a book
+  whose sections' row ids (`module:section`) differ only in Unicode form.
+  Impact: `BookPlaces.resolve` finds the right row, but `BookModuleView`'s
+  `selectedSection` and `select` match by `String ==`, so the reader can
+  show the first of the two. Stays: the reader's selection is P1's, by row
+  id throughout; no book is known to do this. Carry `LampExactID` through
+  the reader's selection when it is next changed.
+- **The styled-text cache takes Unicode-equivalent targets for one.**
+  Trigger: two identical labels in one section linking to places whose ids
+  differ only in Unicode form. Impact: `BookSectionDocument`'s cache, keyed
+  by `BookAnnotatedText` (Swift equality), styles the second with the first's
+  address. Stays: the cache is the book reader's, shared by every module;
+  keying it by bytes is its own change.
+- **Commentary reads in the book reader and footnote sheet aren't
+  cancelled when the reader moves on.** Trigger: a section change during
+  the few milliseconds a link's read takes. Impact: the note sheet opens
+  over the new section. Stays: the user tapped it, and the read is short.

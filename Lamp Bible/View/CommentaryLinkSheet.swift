@@ -193,6 +193,13 @@ struct CommentaryLinkSheet: View {
         }
     }
 
+    /// Whether the sheet still shows the page a link was tapped on, `origin`
+    /// being its path then: what the link opens is pushed over that page or
+    /// not at all (found by Codex).
+    static func isStill(on origin: [CommentaryLinkPage], _ path: [CommentaryLinkPage]) -> Bool {
+        origin == path
+    }
+
     /// A place in a book tapped in a page: the book over the sheet, or the
     /// alert saying what isn't there.
     private func openBook(_ place: BookPlaceLink) {
@@ -208,7 +215,10 @@ struct CommentaryLinkSheet: View {
     /// over the page, its passage in the preview, a section not there said
     /// to be missing.
     private func open(_ link: LampApplicationLink) {
+        let origin = path
         links.open(link, fontSize: Double(text.size)) { opening in
+            // Read off main: the reader may have gone Back, or on, since.
+            guard Self.isStill(on: origin, path) else { return }
             if let page = opening.page {
                 path.append(page)
             } else if let alert = opening.alert {

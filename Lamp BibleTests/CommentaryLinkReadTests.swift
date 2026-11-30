@@ -289,6 +289,19 @@ final class CommentaryLinkReadTests: XCTestCase {
         XCTAssertEqual(Self.describe(preferring(nil, user(nil))), "not here")
     }
 
+    /// What a link in the sheet opens is pushed only over the page it was
+    /// tapped on: gone Back from, or on from, it opens nothing.
+    @MainActor
+    func testTheSheetOpensALinkOnlyOverThePageItWasTappedOn() {
+        let first = CommentaryLinkPage.frontMatter(CommentaryFrontMatterPlace(moduleID: "M", bookNumber: 43, sectionID: "a"))
+        let second = CommentaryLinkPage.frontMatter(CommentaryFrontMatterPlace(moduleID: "M", bookNumber: 43, sectionID: "b"))
+        XCTAssertTrue(CommentaryLinkSheet.isStill(on: [first], [first]))
+        XCTAssertTrue(CommentaryLinkSheet.isStill(on: [], []))
+        XCTAssertFalse(CommentaryLinkSheet.isStill(on: [first], []), "gone Back")
+        XCTAssertFalse(CommentaryLinkSheet.isStill(on: [first], [first, second]), "gone on")
+        XCTAssertFalse(CommentaryLinkSheet.isStill(on: [first], [second]))
+    }
+
     /// A read whose task is cancelled stops, rather than reading on while
     /// holding the database's queue.
     func testACancelledReadThrows() async throws {
