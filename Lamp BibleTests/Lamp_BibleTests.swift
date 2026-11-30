@@ -12084,6 +12084,19 @@ final class TappedCharacterTests: XCTestCase {
 /// written with separate marks have far more code points than Characters,
 /// so a tag counted in Characters lands on the wrong word.
 final class TranslationVerseOffsetTests: XCTestCase {
+    /// A slice of code points is cut by its UTF-16 places, so a character
+    /// outside the Basic Multilingual Plane (two UTF-16 units, one code
+    /// point) is cut whole, and every slice of a verse reads back its words.
+    func testASliceOfCodePointsReadsItsWords() {
+        let text = "a\u{1F600}b \u{05D1}\u{05BC}\u{05B0}c"
+        let offsets = LampVerseOffsets(text)
+        XCTAssertEqual(offsets.string(1..<2), "\u{1F600}")
+        XCTAssertEqual(offsets.string(2..<3), "b")
+        XCTAssertEqual(offsets.string(4..<7), "\u{05D1}\u{05BC}\u{05B0}")
+        XCTAssertEqual(offsets.string(0..<offsets.scalarCount), text)
+        XCTAssertEqual(offsets.string(3..<3), "")
+    }
+
     /// Genesis 1:1's first three words as TAHOT writes them: 12, 7 and 9
     /// code points, 6, 3 and 5 Characters.
     private let bereshit = "\u{05D1}\u{05BC}\u{05B0}\u{05E8}\u{05B5}\u{05D0}\u{05E9}\u{05C1}\u{05B4}\u{0596}\u{05D9}\u{05EA}"
