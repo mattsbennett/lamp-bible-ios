@@ -81,14 +81,30 @@ final class BookPlaceLinkTests: XCTestCase {
         XCTAssertEqual(link.underlineStyle, .single)
     }
 
-    /// A target the phone can't open falls back to the address: a
-    /// commentary's note, until core reads one (step 6.7), and a target
-    /// naming no module in a styler that knows no book.
-    func testAnUnusableTargetLeavesTheAddress() throws {
-        let note = LampLinkTarget(kind: "commentary", module: "esvsb", startReference: 45_005_020)
+    /// A commentary's note opens here by its address, in place of the
+    /// link's own, as a place in a book does: core's `commentary?…` link.
+    func testACommentarysNoteOpensByItsAddress() throws {
+        let note = LampLinkTarget(kind: "commentary", module: "esvsb", startReference: 45_005_020, unit: "grace", anchor: "p2")
         let styled = styler.text(linked(url: "https://example.com/note", target: note))
         let link = try XCTUnwrap(attributes(of: "the map", in: styled))
-        XCTAssertEqual(link.link, URL(string: "https://example.com/note"))
+        XCTAssertEqual(link.link, URL(string: "lampbible://commentary?module=esvsb&sv=45005020&unit=grace&anchor=p2"))
+        XCTAssertNil(link.underlineStyle)
+        XCTAssertEqual(
+            link.link.map(ModuleTextLink.init),
+            .commentaryPlace(.commentaryPassage(
+                moduleID: "esvsb", reference: 45_005_020, endReference: nil, suffix: nil, unit: "grace", anchor: "p2"
+            ))
+        )
+    }
+
+    /// A target the phone can't open falls back to the address: a
+    /// commentary's front matter, until the phone opens it (P3), and a
+    /// target naming no module in a styler that knows no book.
+    func testAnUnusableTargetLeavesTheAddress() throws {
+        let front = LampLinkTarget(kind: "commentary", module: "esvsb", book: 45, section: "intro")
+        let styled = styler.text(linked(url: "https://example.com/intro", target: front))
+        let link = try XCTUnwrap(attributes(of: "the map", in: styled))
+        XCTAssertEqual(link.link, URL(string: "https://example.com/intro"))
         XCTAssertEqual(link.underlineStyle, .single)
 
         let bookless = BookTextStyler(footnoteNumbers: [:], fontSize: 17, moduleID: "")
@@ -98,15 +114,23 @@ final class BookPlaceLinkTests: XCTestCase {
         XCTAssertEqual(fallback.underlineStyle, .single)
 
         // With no address either, the words link nowhere, as before.
-        let nowhere = styler.text(linked(target: note))
+        let nowhere = styler.text(linked(target: front))
         XCTAssertNil(try XCTUnwrap(attributes(of: "the map", in: nowhere)).link)
     }
 
-    /// A scripture annotation's note waits on core (step 6.7): it opens its
-    /// passage, as it always has.
-    func testAScriptureTargetStillOpensItsPassage() throws {
+    /// A front-matter target gets no address of its own: it opens nowhere
+    /// until the phone reads front matter (P3).
+    func testAFrontMatterTargetHasNoLink() {
+        for styler in [styler, BookTextStyler(footnoteNumbers: [:], fontSize: 16, moduleID: "esvsb", containingKind: "commentary")] {
+            XCTAssertNil(styler.placeURL(for: LampLinkTarget(kind: "commentary", module: "esvsb", book: 45, section: "intro")))
+        }
+    }
+
+    /// A scripture annotation's note ("see note on…") opens the note, by
+    /// its address in place of the verse's; one without a note, its verses.
+    func testAScriptureTargetOpensItsNote() throws {
         let text = BookAnnotatedText(
-            text: "Read Rom 5:20 now.",
+            text: "Read Rom 5:20 now, and Rom 6:1.",
             annotations: [
                 LampBookAnnotation(
                     type: "scripture", start: 5, end: 13,
@@ -115,12 +139,37 @@ final class BookPlaceLinkTests: XCTestCase {
                         target: LampLinkTarget(kind: "commentary", module: "esvsb", startReference: 45_005_020)
                     )
                 ),
+                LampBookAnnotation(type: "scripture", start: 23, end: 30, data: LampBookAnnotationData(startReference: 45_006_001)),
             ]
         )
         let styled = styler.text(text)
-        let passage = try XCTUnwrap(attributes(of: "Rom 5:20", in: styled))
-        XCTAssertEqual(passage.link, URL(string: "lampbible://verse/45005020"))
-        XCTAssertNil(passage.underlineStyle)
+        let note = try XCTUnwrap(attributes(of: "Rom 5:20", in: styled))
+        XCTAssertEqual(note.link, URL(string: "lampbible://commentary?module=esvsb&sv=45005020"))
+        XCTAssertNil(note.underlineStyle)
+        XCTAssertEqual(try XCTUnwrap(attributes(of: "Rom 6:1", in: styled)).link, URL(string: "lampbible://verse/45006001"))
+    }
+
+    /// A "see note" passage in a commentary's blocks opens its note, so it
+    /// isn't one of the passages its previews step through; a passage
+    /// without one still is.
+    func testASeeNotePassageIsNoCitation() throws {
+        let content = BookAnnotatedText(
+            text: "See note on Rom 5:20; compare Rom 6:1.",
+            annotations: [
+                LampBookAnnotation(
+                    type: "scripture", start: 12, end: 20,
+                    data: LampBookAnnotationData(startReference: 45_005_020, target: LampLinkTarget(startReference: 45_005_020))
+                ),
+                LampBookAnnotation(type: "scripture", start: 30, end: 37, data: LampBookAnnotationData(startReference: 45_006_001)),
+            ]
+        )
+        let document = commentaryDocument(content)
+        let note = try XCTUnwrap(attributes(of: "Rom 5:20", in: document.text(for: content)))
+        XCTAssertEqual(note.link, URL(string: "lampbible://commentary?module=esvsb&sv=45005020"))
+        XCTAssertEqual(
+            CommentaryBlockCitation.citations(in: document),
+            [CommentaryBlockCitation(reference: 45_006_001, endReference: nil, text: "Rom 6:1")]
+        )
     }
 
     func testOnlyABookLinkIsAPlace() throws {
@@ -141,9 +190,8 @@ final class BookPlaceLinkTests: XCTestCase {
         )
     }
 
-    /// A bare passage is a note in the commentary the text is in, and names
-    /// nowhere in a book. Until core reads a note (step 6.7) it opens
-    /// nothing; but it is kept, where in a book it is dropped.
+    /// A bare passage is a note in the commentary the text is in, opened by
+    /// its address, and names nowhere in a book, where it is dropped.
     func testABarePassageIsATargetInACommentaryOnly() throws {
         let note = LampLinkTarget(startReference: 45_005_020)
         let content = linked(target: note)
@@ -152,7 +200,7 @@ final class BookPlaceLinkTests: XCTestCase {
         XCTAssertTrue(inCommentary.isStyledAhead(content))
         let kept = try XCTUnwrap(attributes(of: "the map", in: inCommentary.text(for: content)))
         XCTAssertEqual(kept[LampBookTextAttributes.LinkTarget.self], note)
-        XCTAssertNil(kept.link)
+        XCTAssertEqual(kept.link, URL(string: "lampbible://commentary?module=esvsb&sv=45005020"))
 
         let inBook = try XCTUnwrap(attributes(of: "the map", in: styler.text(content)))
         XCTAssertNil(inBook[LampBookTextAttributes.LinkTarget.self])

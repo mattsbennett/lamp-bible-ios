@@ -959,6 +959,9 @@ struct CommentaryUnitCell: View {
     /// A passage tapped in the unit's blocks, with the translation its link
     /// names.
     var onPassageTap: ((Int, Int?, String?) -> Void)? = nil
+    /// A commentary place tapped in the unit's blocks: a note, or front
+    /// matter, as core's link names it.
+    var onCommentaryPlace: ((LampApplicationLink) -> Void)? = nil
 
     var body: some View {
         if row.outlineTrail.isEmpty {
@@ -998,7 +1001,8 @@ struct CommentaryUnitCell: View {
                     tap(sv, ev, CommentaryItemOccurrence(unit: unitIndex, occurrence: occurrence))
                 }
             },
-            onPassageTap: onPassageTap
+            onPassageTap: onPassageTap,
+            onCommentaryPlace: onCommentaryPlace
         )
     }
 }
@@ -1494,6 +1498,10 @@ struct ToolPanelView: View {
     @State private var commentaryStrongsKey: String? = nil
     @State private var commentaryPreviewState: PreviewSheetState? = nil
     @State private var commentaryFootnote: CommentaryFootnote? = nil
+    /// The note sheet a commentary link in the panel opened.
+    @State private var commentaryLinkPage: CommentaryLinkPage? = nil
+    /// Reads where a commentary link tapped in the panel goes, off main.
+    @State private var commentaryLinks = CommentaryLinkOpener()
 
     // Commentary Data State
     @State private var commentaryRows: [CommentaryPanelRow] = []
@@ -2439,6 +2447,14 @@ struct ToolPanelView: View {
         .sheet(item: $commentaryFootnote) { footnote in
             commentaryFootnoteSheetContent(footnote: footnote)
         }
+        .sheet(item: $commentaryLinkPage) { page in
+            CommentaryLinkSheet(
+                root: page,
+                translationID: userSettings.readerTranslation,
+                readerTranslationID: readerTranslationId,
+                onNavigateToVerse: onNavigateToVerse
+            )
+        }
     }
 
     @ViewBuilder
@@ -2463,7 +2479,8 @@ struct ToolPanelView: View {
                     },
                     onPassageTap: { sv, ev, translationID in
                         openCommentaryReference(sv: sv, ev: ev, at: nil, translationID: translationID)
-                    }
+                    },
+                    onCommentaryPlace: openCommentaryPlace
                 )
                 .padding(.horizontal, 20)
                 // A heading with nothing under it sits close to the next, so
@@ -2557,6 +2574,20 @@ struct ToolPanelView: View {
         allCommentaryItems = parsed.items
         commentaryItemByOccurrence = parsed.byOccurrence
         isCommentaryLoading = false
+    }
+
+    /// A commentary place tapped in the panel: its note in the note sheet;
+    /// its passage, where no unit is there or the commentary isn't
+    /// installed, in the panel's preview, stepping through the chapter's
+    /// citations, in Lamp's numbering (the preview's `namedByLamp`).
+    private func openCommentaryPlace(_ link: LampApplicationLink) {
+        commentaryLinks.open(link, fontSize: Double(toolFontSize)) { opening in
+            if let page = opening.page {
+                commentaryLinkPage = page
+            } else if case .passage(let reference, let endReference) = opening {
+                openCommentaryReference(sv: reference, ev: endReference, at: nil)
+            }
+        }
     }
 
     /// Parse all tappable items (verse refs, strongs) from commentary units for prev/next navigation

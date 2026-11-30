@@ -1,0 +1,312 @@
+//
+//  CommentaryLinkSheet.swift
+//  Lamp Bible
+//
+//  What a commentary link opens over the screen it was tapped on (P4 of
+//  core's RichModulesPlan step 6.7; Documentation/CommentaryLinksPlan.md):
+//  the note, in a stack a link inside it pushes onto, so Back returns to
+//  the page that linked.
+//
+
+import LampCore
+import LampModuleKit
+import SwiftUI
+
+/// A page of the link sheet: what a commentary link opened.
+enum CommentaryLinkPage: Hashable, Identifiable {
+    case note(CommentaryNotePage)
+
+    var id: Self { self }
+}
+
+/// A note a link opened, as a page of the sheet. Each opening is a page of
+/// its own, so a note linked twice is two pages to go Back through.
+struct CommentaryNotePage: Hashable {
+    let note: CommentaryLinkedNote
+    /// The volume's abbreviations, decoded once rather than on each draw.
+    let abbreviations: [CommentaryAbbreviation]?
+    private let serial = UUID()
+
+    init(_ note: CommentaryLinkedNote) {
+        self.note = note
+        abbreviations = note.book.abbreviations
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.serial == rhs.serial }
+    func hash(into hasher: inout Hasher) { hasher.combine(serial) }
+}
+
+extension CommentaryLinkOpening {
+    /// The sheet's page it opens; nil for a passage, which opens in the
+    /// host's verse preview, and for nothing.
+    var page: CommentaryLinkPage? {
+        switch self {
+        case .note(let note): .note(CommentaryNotePage(note))
+        case .passage, .nothing: nil
+        }
+    }
+
+    /// A passage a commentary place opened, as a verse preview shows it:
+    /// naming no translation, so a host whose previews take Lamp's numbering
+    /// (`PreviewSheet.namedByLamp`) shows it where the reader's translation
+    /// has it, a psalm's title at its verse 0 where there is one.
+    static func passagePreview(_ reference: Int, through endReference: Int?) -> PreviewSheetState {
+        let item = PreviewItem.verse(index: 0, verseId: reference, endVerseId: endReference, displayText: "")
+        return PreviewSheetState(currentItem: item, allItems: [item])
+    }
+}
+
+/// The sheet a commentary link opens: a stack from `root`, each link in a
+/// page opening over it as a page of its own, and the verse preview and
+/// lexicon over it all. Presented by the panel, the book reader and its
+/// footnote sheet alike; it knows nothing of which.
+struct CommentaryLinkSheet: View {
+    let root: CommentaryLinkPage
+    /// The translation previews show.
+    let translationID: String
+    /// The translation the window's reader shows, where a preview's arrow
+    /// opens it, where the host knows it.
+    var readerTranslationID: String? = nil
+    /// Opens the reader at a verse, once the sheet is closed.
+    var onNavigateToVerse: ((Int) -> Void)? = nil
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var path: [CommentaryLinkPage] = []
+    @State private var preview: PreviewSheetState?
+    @State private var strongsKey: String?
+    @State private var footnote: CommentaryFootnote?
+    @State private var links = CommentaryLinkOpener()
+    /// Read once: the settings can't be changed under a sheet.
+    private let text = LampToolText.current
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            page(root)
+                .navigationDestination(for: CommentaryLinkPage.self) { page($0) }
+        }
+        .sheet(item: $preview) { _ in
+            PreviewSheet(
+                state: $preview,
+                translationId: translationID,
+                onNavigateToVerse: onNavigateToVerse.map { navigate in
+                    { verse in
+                        preview = nil
+                        dismiss()
+                        navigate(verse)
+                    }
+                },
+                // A commentary names its passages in the English scheme.
+                namedByLamp: true,
+                readerTranslationId: readerTranslationID
+            )
+        }
+        .sheet(item: Binding(
+            get: { strongsKey.map { CommentaryStrongsSheetItem(key: $0) } },
+            set: { strongsKey = $0?.key }
+        )) { item in
+            LexiconSheetView(
+                word: "",
+                strongs: [item.key],
+                morphology: nil,
+                translationId: translationID,
+                onNavigateToVerse: onNavigateToVerse.map { navigate in
+                    { verse in
+                        strongsKey = nil
+                        dismiss()
+                        navigate(verse)
+                    }
+                }
+            )
+            .presentationDetents([.fraction(0.325), .medium, .large])
+            .presentationDragIndicator(.visible)
+            .presentationContentInteraction(.scrolls)
+        }
+        .sheet(item: $footnote) { footnote in
+            CommentaryFootnoteSheet(footnote: footnote, text: text) { sv, ev in
+                self.footnote = nil
+                preview = CommentaryLinkOpening.passagePreview(sv, through: ev)
+            } onStrongs: { key in
+                self.footnote = nil
+                strongsKey = key
+            }
+        }
+        .onDisappear { links.cancel() }
+    }
+
+    @ViewBuilder
+    private func page(_ page: CommentaryLinkPage) -> some View {
+        Group {
+            switch page {
+            case .note(let note):
+                CommentaryNotePageView(
+                    page: note,
+                    text: text,
+                    onPreview: { preview = $0 },
+                    onStrongs: { strongsKey = $0 },
+                    onFootnote: { footnote = $0 },
+                    onCommentaryPlace: open,
+                    onBookPlace: { _ in }
+                )
+            }
+        }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Close") { dismiss() }
+            }
+        }
+    }
+
+    /// A commentary place tapped in a page: its note over the page, its
+    /// passage in the preview.
+    private func open(_ link: LampApplicationLink) {
+        links.open(link, fontSize: Double(text.size)) { opening in
+            if let page = opening.page {
+                path.append(page)
+            } else if case .passage(let reference, let endReference) = opening {
+                preview = CommentaryLinkOpening.passagePreview(reference, through: endReference)
+            }
+        }
+    }
+}
+
+/// A note as a page: the outline above it, then the unit as the panel draws
+/// it, landed once on the block the link's anchor names.
+struct CommentaryNotePageView: View {
+    let page: CommentaryNotePage
+    let text: LampToolText
+    /// A passage tapped, with the note's others to step through.
+    let onPreview: (PreviewSheetState) -> Void
+    let onStrongs: (String) -> Void
+    let onFootnote: (CommentaryFootnote) -> Void
+    let onCommentaryPlace: (LampApplicationLink) -> Void
+    let onBookPlace: (BookPlaceLink) -> Void
+
+    @State private var landed = false
+
+    private var note: CommentaryLinkedNote { page.note }
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                CommentaryNoteBody(
+                    page: page,
+                    text: text,
+                    onPreview: onPreview,
+                    onStrongs: onStrongs,
+                    onFootnote: onFootnote,
+                    onCommentaryPlace: onCommentaryPlace,
+                    onBookPlace: onBookPlace
+                )
+                .padding(.horizontal, 20)
+                .padding(.top, 16)
+                .padding(.bottom, 32)
+                .textSelection(.enabled)
+            }
+            .task {
+                // Once: coming back on screen from a page over it leaves the
+                // reader where they had scrolled since.
+                guard !landed, let anchor = note.anchor else { return }
+                await landOnBlock(anchor.block, child: anchor.child, with: proxy) { landed = true }
+            }
+        }
+        .navigationTitle(note.book.seriesFull ?? note.book.title ?? note.book.moduleId)
+        .navigationBarTitleDisplayMode(.inline)
+        .lampNavigationSubtitle(subtitle)
+    }
+
+    /// The volume and the chapter the note is filed under: "John 2".
+    private var subtitle: String {
+        [note.book.title, note.unit.chapterNumber.map(String.init)].compactMap { $0 }.joined(separator: " ")
+    }
+}
+
+/// What a note's page draws, without its scroll view: the outline trail,
+/// then the unit.
+struct CommentaryNoteBody: View {
+    let page: CommentaryNotePage
+    let text: LampToolText
+    let onPreview: (PreviewSheetState) -> Void
+    let onStrongs: (String) -> Void
+    let onFootnote: (CommentaryFootnote) -> Void
+    let onCommentaryPlace: (LampApplicationLink) -> Void
+    let onBookPlace: (BookPlaceLink) -> Void
+
+    private var note: CommentaryLinkedNote { page.note }
+
+    /// The passages the note's blocks cite, in the order drawn.
+    private var citations: [CommentaryBlockCitation] {
+        note.drawn.parts.flatMap { part -> [CommentaryBlockCitation] in
+            if case .blocks(_, let citations) = part { return citations }
+            return []
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !note.trail.isEmpty {
+                Text(note.trail.joined(separator: "  ›  ").uppercased())
+                    .font(.system(size: max(11, text.size - 5), weight: .semibold))
+                    .tracking(0.5)
+                    .foregroundStyle(LampTheme.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityLabel(note.trail.joined(separator: ", "))
+                    .accessibilityAddTraits(.isHeader)
+            }
+            CommentaryUnitView(
+                unit: note.drawn,
+                abbreviations: page.abbreviations,
+                style: .tool(text),
+                blockStyle: .tool(text),
+                onScriptureTap: { sv, ev in
+                    onPreview(CommentaryLinkOpening.passagePreview(sv, through: ev))
+                },
+                onStrongsTap: onStrongs,
+                onFootnoteTap: { _, footnote in onFootnote(footnote) },
+                onPassageTap: { sv, ev, translationID in
+                    onPreview(CommentaryFrontMatterPageView.preview(
+                        sv: sv, ev: ev, translationID: translationID, citations: citations
+                    ))
+                },
+                onCommentaryPlace: onCommentaryPlace,
+                onBookPlace: onBookPlace
+            )
+        }
+    }
+}
+
+/// One of a commentary unit's notes, over the note sheet.
+struct CommentaryFootnoteSheet: View {
+    let footnote: CommentaryFootnote
+    let text: LampToolText
+    let onPassage: (Int, Int?) -> Void
+    let onStrongs: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                AnnotatedTextView(
+                    footnote.content,
+                    style: .tool(text),
+                    onScriptureTap: onPassage,
+                    onStrongsTap: onStrongs
+                )
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding()
+            }
+            .navigationTitle("Footnote \(footnote.id)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close", systemImage: "xmark") { dismiss() }
+                        .labelStyle(.iconOnly)
+                }
+            }
+        }
+        .presentationDetents([.fraction(0.325), .medium, .large])
+        .presentationDragIndicator(.visible)
+        .presentationContentInteraction(.scrolls)
+    }
+}

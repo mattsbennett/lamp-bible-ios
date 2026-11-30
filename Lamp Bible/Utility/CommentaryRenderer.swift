@@ -1417,6 +1417,13 @@ struct CommentaryUnitView: View {
     /// translation its link names, in place of `onScriptureTap`.
     var onPassageTap: ((Int, Int?, String?) -> Void)? = nil
 
+    /// Called for a commentary place tapped in the unit's blocks: a note, or
+    /// a section of front matter, as core's link names it. Without it, a
+    /// note's passage opens as a passage tapped does.
+    var onCommentaryPlace: ((LampApplicationLink) -> Void)? = nil
+    /// Called for a place in a book tapped in the unit's blocks.
+    var onBookPlace: ((BookPlaceLink) -> Void)? = nil
+
     // Display options
     var hideVerseReference: Bool = false  // Hide "v. X" when context already shows it
     /// How `.blocks` parts are set: the book reader's style at the panel's
@@ -1437,6 +1444,8 @@ struct CommentaryUnitView: View {
         onFootnoteTap: ((String, CommentaryFootnote) -> Void)? = nil,
         onScriptureOccurrenceTap: ((Int, Int?, CommentaryScriptureOccurrence) -> Void)? = nil,
         onPassageTap: ((Int, Int?, String?) -> Void)? = nil,
+        onCommentaryPlace: ((LampApplicationLink) -> Void)? = nil,
+        onBookPlace: ((BookPlaceLink) -> Void)? = nil,
         hideVerseReference: Bool = false,
         shouldReportMatchOffset: Bool = false,
         scrollCoordinateSpace: String = "commentaryScroll"
@@ -1444,6 +1453,8 @@ struct CommentaryUnitView: View {
         self.unit = unit
         self.blockStyle = blockStyle
         self.onPassageTap = onPassageTap
+        self.onCommentaryPlace = onCommentaryPlace
+        self.onBookPlace = onBookPlace
         self.onScriptureOccurrenceTap = onScriptureOccurrenceTap
         self.abbreviations = abbreviations
         self.style = style
@@ -1521,7 +1532,11 @@ struct CommentaryUnitView: View {
     /// each link taken here, since the environment set on the panel doesn't
     /// reach a cell's hosted view. A link is read as the book reader reads
     /// its own (`ModuleTextLink`): a marker opens its note, a passage its
-    /// preview, a Strong's number the lexicon; only a web link leaves the app.
+    /// preview, a Strong's number the lexicon, a commentary or book place
+    /// whatever the host opens for it; only a web link leaves the app.
+    ///
+    /// Each block is `.id(index)`, as a book section's are, so a host
+    /// scrolling the unit can land on a link's anchor (`landOnBlock`).
     private func blocksView(_ document: BookSectionDocument) -> some View {
         let style = blockStyle ?? .tool(.current)
         return VStack(alignment: .leading, spacing: style.paragraphSpacing) {
@@ -1534,6 +1549,7 @@ struct CommentaryUnitView: View {
                     style: style,
                     blockIndex: index
                 )
+                .id(index)
             }
         }
         .environment(\.openURL, OpenURLAction { url in
@@ -1543,17 +1559,19 @@ struct CommentaryUnitView: View {
                 handleFootnoteTap(id)
             case .passage(let sv, let ev, let translationID):
                 openPassage(sv, ev, translationID.map(TranslationDatabase.shared.held))
-            case .commentaryPlace:
-                // Its passage, as before the note could be read
-                // (`CommentaryLinkRead`), until the panel presents the note;
-                // front matter, nothing until P3.
-                if let passage = link.commentaryPassage {
+            case .commentaryPlace(let place):
+                if let onCommentaryPlace {
+                    onCommentaryPlace(place)
+                } else if let passage = link.commentaryPassage {
+                    // A host that opens no note: its passage, as before the
+                    // note could be read.
                     openPassage(passage.reference, passage.endReference, nil)
                 }
             case .strongs(let key):
                 onStrongsTap?(key)
-            case .bookPlace, .writing, .nothing:
-                // A place in a book: the panel can't open one yet.
+            case .bookPlace(let place):
+                onBookPlace?(place)
+            case .writing, .nothing:
                 break
             case .web:
                 return .systemAction

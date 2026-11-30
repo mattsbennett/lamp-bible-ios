@@ -234,6 +234,18 @@ final class CommentaryLinkReadTests: XCTestCase {
         }
     }
 
+    /// A passage a commentary place opens is previewed in Lamp's numbering:
+    /// it names no translation, so a host whose previews take Lamp's
+    /// (`namedByLamp`) shows a psalm title's verse 0 where the reader's
+    /// translation has one. The note sheet's previews are such a host.
+    func testAPlacesPassageIsPreviewedInLampsNumbering() {
+        let state = CommentaryLinkOpening.passagePreview(19_003_000, through: 19_003_001)
+        XCTAssertEqual(state.currentItem.verseId, 19_003_000)
+        XCTAssertNil(state.currentItem.translationId)
+        XCTAssertTrue(PreviewSheet.isNamedByLamp(state.currentItem, hostNamesByLamp: true))
+        XCTAssertEqual(state.allItems, [state.currentItem])
+    }
+
     /// A read whose task is cancelled stops, rather than reading on while
     /// holding the database's queue.
     func testACancelledReadThrows() async throws {
