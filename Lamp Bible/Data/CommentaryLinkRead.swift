@@ -140,10 +140,10 @@ enum CommentaryLinkRead {
     /// (`LinkedRow.startReference`): the trail names the heading before the
     /// unit by its siblings' order, not by the verses they cover, so a page
     /// narrowed to the verse named an earlier heading spanning it in place
-    /// of a later one that doesn't (found by Codex). Core's page is read by
-    /// chapter (`u.chapter = ?`) and no core read gives a unit by its id, so
-    /// a unit filed under no chapter is on no page: nil here sends the link
-    /// to its passage.
+    /// of a later one that doesn't (found by Codex). A row filed under no
+    /// whole chapter has none (`chapterNumber` nil), and core's page with no
+    /// chapter is the book's units filed so, with their missing parents
+    /// (core 5a20973): the row is always on the page its chapter names.
     /// The module core reads `book`'s volume as.
     private static func module(of book: CommentaryBook) -> LampCommentaryReader.Module {
         LampCommentaryReader.Module(id: book.moduleId, name: book.seriesFull ?? book.moduleId, abbreviation: book.seriesAbbrev)
@@ -152,9 +152,8 @@ enum CommentaryLinkRead {
     private static func pagedUnit(
         _ row: LampCommentaryReader.LinkedRow, of book: CommentaryBook, in db: Database
     ) throws -> (unit: LampCommentaryUnit, page: LampCommentaryPage)? {
-        guard let chapter = row.chapterNumber else { return nil }
         let page = try LampCommentaryReader.page(
-            in: db, module: module(of: book), bookNumber: row.bookNumber, chapterNumber: chapter,
+            in: db, module: module(of: book), bookNumber: row.bookNumber, chapterNumber: row.chapterNumber,
             reference: nil, includingEarlierPassages: false
         )
         let wanted = LampExactID(row.id)
