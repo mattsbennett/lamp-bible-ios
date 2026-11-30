@@ -1026,8 +1026,8 @@ final class CommentaryPanelCoveringTests: XCTestCase {
 
     /// A translation numbered by `versification`, with one row; written
     /// straight to the database, not imported, as `ReaderPlacesTests` does.
-    private func installTranslation(_ name: String, versification: String) throws -> String {
-        let id = "covering-\(name)-\(UUID().uuidString.prefix(8).lowercased())"
+    private func installTranslation(_ name: String, versification: String, id given: String? = nil) throws -> String {
+        let id = given ?? "covering-\(name)-\(UUID().uuidString.prefix(8).lowercased())"
         installedTranslations.append(id)
         try ModuleDatabase.shared.write { db in
             try db.execute(
@@ -1183,6 +1183,23 @@ final class CommentaryPanelCoveringTests: XCTestCase {
         let romans = Self.request(series: series, translation: russian, book: 45, chapters: 14...14)
         XCTAssertEqual(romans.chapters, .covering([CommentaryChapter(book: 45, chapter: 14), CommentaryChapter(book: 45, chapter: 16)]))
         XCTAssertEqual(try Self.notes(romans), ["Rom 14:1", "Rom 15:30-16:2", "Rom 16:25"])
+    }
+
+    /// The reader's numbering is kept only for an installed translation,
+    /// and forgotten when translations change: one installed after the
+    /// setting naming it arrived, as on a first sync, is read in its own
+    /// numbering, not kept as English (found by Codex).
+    func testTheReadersNumberingIsReadAgainWhenTranslationsChange() throws {
+        let id = "covering-late-\(UUID().uuidString.prefix(8).lowercased())"
+        XCTAssertEqual(CommentaryReaderNumbering.read(translationID: id).place(book: 19, chapters: 50...50).shown,
+                       [CommentaryChapter(book: 19, chapter: 50)])
+        XCTAssertNil(CommentaryReaderNumbering.known(id), "a translation not yet installed was kept as English")
+        _ = try installTranslation("late", versification: "lxx", id: id)
+        XCTAssertEqual(CommentaryReaderNumbering.read(translationID: id).place(book: 19, chapters: 50...50).shown,
+                       [CommentaryChapter(book: 19, chapter: 51)])
+        XCTAssertNotNil(CommentaryReaderNumbering.known(id))
+        TranslationDatabase.shared.forgetCoverage()
+        XCTAssertNil(CommentaryReaderNumbering.known(id), "a translation's change left its numbering kept")
     }
 
     /// An English-numbered reader reads as the panel always did: its own
