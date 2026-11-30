@@ -2016,6 +2016,8 @@ struct ReaderView: View {
     /// Serif or sans for scripture, under the key the Mac reader uses.
     @AppStorage("reader.typeface") private var readerTypeface = LampProseTypeface.serif.rawValue
     @AppStorage(LampTextScale.readerLineSpacingKey) private var readerLineSpacing = LampTextScale.readerLineSpacing.defaultValue
+    /// Cross-reference markers left out of the text, footnotes still drawn.
+    @AppStorage(ReaderMarkerSettings.hidesCrossReferencesKey) private var hidesCrossReferenceMarkers = true
     @Environment(\.dismiss) var dismiss
     @State private var userSettings: UserSettings = UserDatabase.shared.getSettings()
     @ObservedObject private var highlightManager = HighlightManager.shared
@@ -2065,6 +2067,12 @@ struct ReaderView: View {
     @State private var isScrolling: Bool = false // True during drag AND deceleration
 
     @State private var selectedStrongsWord: AnnotatedWord? = nil  // For Strong's popover
+    /// The reading's footnotes and cross-references, and the markers drawn
+    /// from them: empty until the reader decodes them with its verses
+    /// (Documentation/TranslationApparatusPlan.md, item 4).
+    @State private var chapterApparatus = ReaderChapterApparatus.none
+    /// The note a tapped marker opened.
+    @State private var shownNote: ReaderNote?
     @Binding var toolbarsHidden: Bool  // Hide/show toolbars on tap
     @State private var toolbarMode: BottomToolbarMode = .search
     @State private var plansWithReadings: [PlanWithReadings] = []  // Plans with their readings for plan mode
@@ -3164,7 +3172,14 @@ struct ReaderView: View {
                                     positionsVersion += 1
                                 },
                                 isUserScrolling: isScrolling,
-                                spokenVerseId: spokenVerseId
+                                spokenVerseId: spokenVerseId,
+                                markers: chapterApparatus.markers,
+                                hidesCrossReferenceMarkers: hidesCrossReferenceMarkers,
+                                onShowNote: { (id: ReaderNoteID) -> Bool in
+                                    guard let note = chapterApparatus.note(for: id) else { return false }
+                                    shownNote = note
+                                    return true
+                                }
                             )
                             .id("chapter_\(chapterNumber)_\(translationId)")
 
@@ -3575,6 +3590,22 @@ struct ReaderView: View {
                 .presentationDetents([.medium, .large])
                 // Opaque at every height: at medium a glass sheet let the
                 // highlighted verses behind show through the definition.
+                .presentationBackground(LampTheme.sheetBackground)
+            }
+            // A footnote's or cross-reference's note, as the lexicon is
+            .sheet(item: $shownNote, onDismiss: {
+                NotificationCenter.default.post(name: .lampLookedUpWordDismissed, object: nil)
+            }) { note in
+                ReaderNoteSheet(
+                    note: note,
+                    translationId: translationId,
+                    onNavigateToVerse: { verseId in
+                        shownNote = nil
+                        requestScrollAnimated = false
+                        requestScrollToVerseId = verseId
+                    }
+                )
+                .presentationDetents([.medium, .large])
                 .presentationBackground(LampTheme.sheetBackground)
             }
             .sheet(isPresented: $showingQuizSheet, onDismiss: {
