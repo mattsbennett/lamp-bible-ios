@@ -197,6 +197,18 @@ struct CommentaryPanelAway: Equatable {
         return away
     }
 
+    /// The landings given up as the panel's away goes from `held` to
+    /// `settled`: one just taken, which the away holds from here (its unit
+    /// and serial are all the list needs), so a panel made anew before its
+    /// rows arrive doesn't take it again (found by Codex); and one ended,
+    /// so coming back within its patience doesn't take it either.
+    static func landingsGivenUp(held: CommentaryPanelAway?, settled: CommentaryPanelAway?) -> [Int] {
+        var serials: [Int] = []
+        if let held, held.serial != settled?.serial { serials.append(held.serial) }
+        if let settled, settled.serial != held?.serial { serials.append(settled.serial) }
+        return serials
+    }
+
     /// The page's name on the bar: "Malachi 4", or the book alone for the
     /// page of no chapter, as the note sheet's subtitle names it.
     static func pageName(book: String, chapter: Int?) -> String {
@@ -214,6 +226,14 @@ struct CommentaryPanelAway: Equatable {
     /// What the bar says: "Malachi 4 · Back to Malachi 3".
     static func barTitle(page: String, reader: String) -> String {
         "\(page) · Back to \(reader)"
+    }
+
+    /// What the bar says of this away, books named by `name`.
+    func barTitle(name: (Int) -> String) -> String {
+        Self.barTitle(
+            page: Self.pageName(book: name(book), chapter: chapter),
+            reader: Self.readerName(book: name(reader.book), chapters: reader.chapters)
+        )
     }
 }
 

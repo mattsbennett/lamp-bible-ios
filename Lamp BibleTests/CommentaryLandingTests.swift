@@ -261,6 +261,22 @@ final class CommentaryLandingTests: XCTestCase {
         )
     }
 
+    /// A landing taken away is given up as it is taken, the away holding
+    /// it, so a panel made anew before its rows arrive doesn't take it
+    /// again; an away ended or replaced gives its own up; one kept gives up
+    /// nothing.
+    func testAnAwayGivesUpTheLandingsItTakesAndEnds() {
+        let reader = Self.reader(39, 3...3)
+        func away(_ serial: Int) -> CommentaryPanelAway {
+            CommentaryPanelAway(series: "Notes", book: 39, chapter: 4, reader: reader, unitID: "u\(serial)", serial: serial)
+        }
+        XCTAssertEqual(CommentaryPanelAway.landingsGivenUp(held: nil, settled: away(1)), [1], "a taken landing stayed pending")
+        XCTAssertEqual(CommentaryPanelAway.landingsGivenUp(held: away(1), settled: away(1)), [])
+        XCTAssertEqual(CommentaryPanelAway.landingsGivenUp(held: away(1), settled: nil), [1])
+        XCTAssertEqual(CommentaryPanelAway.landingsGivenUp(held: away(1), settled: away(2)), [1, 2])
+        XCTAssertEqual(CommentaryPanelAway.landingsGivenUp(held: nil, settled: nil), [])
+    }
+
     /// The request the panel reads: the away page while the away applies,
     /// the reader's chapters otherwise.
     @MainActor
@@ -288,6 +304,78 @@ final class CommentaryLandingTests: XCTestCase {
         XCTAssertEqual(unfiledShown.chapters.pageNumbers, [nil])
         XCTAssertEqual(CommentaryPanelChapters.numbered(1...3).pageNumbers, [1, 2, 3])
         XCTAssertNotEqual(unfiledShown, shown)
+    }
+}
+
+/// The bar over the commentary panel while it shows a note's own page.
+final class CommentaryAwayBarTests: XCTestCase {
+    private static let names = [39: "Malachi", 1: "Genesis"]
+    private static func name(_ book: Int) -> String { names[book] ?? "?" }
+
+    /// The page by its book and chapter, the book alone for the page of no
+    /// chapter, and the reader's place, a plan reading's run of chapters
+    /// with a dash.
+    func testTheBarNamesThePageAndTheReadersPlace() {
+        let malachi3 = CommentaryReaderPlace(book: 39, chapters: 3...3)
+        func away(_ chapter: Int?, reader: CommentaryReaderPlace = malachi3) -> CommentaryPanelAway {
+            CommentaryPanelAway(series: "Notes", book: 39, chapter: chapter, reader: reader, unitID: "u", serial: 1)
+        }
+        XCTAssertEqual(away(4).barTitle(name: Self.name), "Malachi 4 · Back to Malachi 3")
+        XCTAssertEqual(away(nil).barTitle(name: Self.name), "Malachi · Back to Malachi 3")
+        XCTAssertEqual(
+            away(4, reader: CommentaryReaderPlace(book: 1, chapters: 1...3)).barTitle(name: Self.name),
+            "Malachi 4 · Back to Genesis 1–3"
+        )
+        XCTAssertEqual(CommentaryPanelAway.pageName(book: "Malachi", chapter: 4), "Malachi 4")
+        XCTAssertEqual(CommentaryPanelAway.pageName(book: "Malachi", chapter: nil), "Malachi")
+        XCTAssertEqual(CommentaryPanelAway.readerName(book: "Genesis", chapters: 1...3), "Genesis 1–3")
+        XCTAssertEqual(CommentaryPanelAway.readerName(book: "Malachi", chapters: 3...3), "Malachi 3")
+    }
+
+    /// The bar drawn, light and dark, over rows as the panel's list draws
+    /// them: kept under `/tmp/pc-away` to look at.
+    @MainActor
+    func testTheBarIsDrawn() async throws {
+        let bar = VStack(spacing: 0) {
+            ForEach(0..<4) { index in
+                Text("Malachi 4:\(index + 1) The day comes, burning like an oven, when all the arrogant and every evildoer will be stubble.")
+                    .font(.system(size: 17, design: .serif))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 10)
+            }
+            Spacer()
+        }
+        .padding(.top, CommentaryAwayBar.height)
+        .overlay(alignment: .top) {
+            CommentaryAwayBar(title: "Malachi 4 · Back to Malachi 3") {}
+        }
+        .background(Color(uiColor: .lampPanelBackground))
+        for (style, name) in [(UIUserInterfaceStyle.light, "light"), (.dark, "dark")] {
+            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 360))
+            window.windowScene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+            window.windowLevel = .alert + 1
+            window.overrideUserInterfaceStyle = style
+            window.rootViewController = UIHostingController(rootView: bar)
+            window.makeKeyAndVisible()
+            try await Task.sleep(for: .seconds(1))
+            CommentaryPanelShots.keep(window, as: "bar-\(name)")
+            window.isHidden = true
+        }
+    }
+}
+
+/// Windows drawn by the commentary panel's tests, kept as files under
+/// `/tmp/pc-away` to look at, as no assertion can see them.
+enum CommentaryPanelShots {
+    @MainActor
+    static func keep(_ window: UIWindow, as name: String) {
+        let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        }
+        let folder = URL(fileURLWithPath: "/tmp/pc-away", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try? image.pngData()?.write(to: folder.appendingPathComponent("\(name).png"))
     }
 }
 
