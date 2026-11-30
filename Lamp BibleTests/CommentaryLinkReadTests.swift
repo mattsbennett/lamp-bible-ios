@@ -1,0 +1,254 @@
+import XCTest
+import GRDB
+import LampCore
+import LampModuleKit
+@testable import Lamp_Bible
+
+/// The read a tap on a commentary link makes: a 2.3 volume of John installed
+/// here as itself and in a series file, read from the user's database.
+final class CommentaryLinkReadTests: XCTestCase {
+    private var installed: [String] = []
+
+    override func tearDown() {
+        let database = ModuleDatabase.shared
+        for id in installed {
+            try? database.deleteAllEntriesForModule(moduleId: id)
+            try? database.deleteModule(id: id)
+            try? database.write { db in
+                try db.execute(sql: "DELETE FROM commentary_series WHERE id = ?", arguments: [id])
+            }
+        }
+        installed = []
+        super.tearDown()
+    }
+
+    /// A section on John 1:1 declaring the id `prologue`, sharing its verse
+    /// with a note on 1:1; the section's subsection starts in chapter 2 and
+    /// holds a figure whose table is `sign-jars`; front matter `intro`.
+    private static func volume(id: String, seriesFull: String) -> String {
+        #"""
+        {"meta":{"schemaVersion":"2.3","id":"\#(id)","type":"commentary","seriesAbbrev":"LINK","seriesFull":"\#(seriesFull)","title":"John"},
+         "book":"John","bookNumber":43,
+         "frontMatter":{"sections":[{"id":"intro","title":"Introduction",
+           "blocks":[{"type":"paragraph","id":"intro-open","content":{"text":"About John."}}]}]},
+         "chapters":[{"chapter":1,
+           "sections":[{"id":"prologue","title":"Prologue","sv":43001001,
+             "blocks":[{"type":"paragraph","id":"pro-open","content":{"text":"The prologue opens the Gospel."}}],
+             "subsections":[{"title":"The First Sign","sv":43002001,
+               "blocks":[{"type":"paragraph","content":{"text":"Water becomes wine."}},
+                 {"type":"figure","id":"sign-figure","title":"The sign","children":[
+                   {"type":"table","id":"sign-jars","columnCount":1,"rows":[{"cells":[{"column":0,"content":{"text":"Six jars"}}]}]}]}]}]}],
+           "verses":[{"sv":43001001,"commentary":{"text":"In the beginning was the Word."}}]}]}
+        """#
+    }
+
+    /// Installs the volume as itself, or in a series file of that id, whose
+    /// units the phone names `<module>:<id>`.
+    private func install(id: String, series: Bool) async throws {
+        let seriesFull = "Link Notes \(id)"
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let volumes = folder.appendingPathComponent("volumes", isDirectory: true)
+        try FileManager.default.createDirectory(at: volumes, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let compiled = folder.appendingPathComponent("\(id).lamp")
+        if series {
+            let manifest = #"""
+                {"meta": {"schemaVersion": "1.0", "id": "\#(id)", "type": "commentary-series", "name": "\#(seriesFull)", "abbreviation": "LINK"},
+                 "volumes": [{"id": "\#(id)_John", "book": "John", "bookNumber": 43, "title": "John"}]}
+                """#
+            try Data(manifest.utf8).write(to: folder.appendingPathComponent("series.json"))
+            try Data(Self.volume(id: "\(id)_John", seriesFull: seriesFull).utf8)
+                .write(to: volumes.appendingPathComponent("\(id)_John.json"))
+            _ = try LampModuleCompiler().compileSeries(
+                seriesURL: folder.appendingPathComponent("series.json"), volumesDirectory: volumes, destinationURL: compiled
+            )
+        } else {
+            _ = try LampModuleCompiler().compile(
+                data: Data(Self.volume(id: id, seriesFull: seriesFull).utf8),
+                sourceFilename: "\(id).json", destinationURL: compiled
+            )
+        }
+        installed.append(id)
+        try await ModuleSyncManager.shared.importModuleFromFile(url: compiled, moduleType: .commentary)
+    }
+
+    /// Both installs, each under a fresh id.
+    private func installBoth(_ tag: String) async throws -> [String] {
+        let suffix = UUID().uuidString.prefix(6).uppercased()
+        let ids = ["\(tag)V\(suffix)", "\(tag)S\(suffix)"]
+        try await install(id: ids[0], series: false)
+        try await install(id: ids[1], series: true)
+        return ids
+    }
+
+    private static func link(
+        _ module: String, _ reference: Int = 43_001_001, unit: String? = nil, anchor: String? = nil
+    ) -> LampApplicationLink {
+        .commentaryPassage(moduleID: module, reference: reference, endReference: nil, suffix: nil, unit: unit, anchor: anchor)
+    }
+
+    /// The read in the user's database, inside a read of it.
+    private static func read(_ link: LampApplicationLink, in db: Database) throws -> CommentaryLinkOpening? {
+        try CommentaryLinkRead.read(link, fontSize: 17, in: db, books: ModuleDatabase.commentaryBook(moduleID:bookNumber:in:))
+    }
+
+    private static func read(_ link: LampApplicationLink) throws -> CommentaryLinkOpening? {
+        try ModuleDatabase.shared.read { db in try Self.read(link, in: db) }
+    }
+
+    /// Where an opening goes, as a test names it: a note by its title or
+    /// words, its chapter, anchor and trail.
+    private static func describe(_ opening: CommentaryLinkOpening?) -> String {
+        switch opening {
+        case nil:
+            return "not here"
+        case .nothing?:
+            return "nothing"
+        case .passage(let reference, let endReference)?:
+            return "passage \(reference)" + (endReference.map { "-\($0)" } ?? "")
+        case .note(let note)?:
+            let words = note.unit.title ?? note.unit.commentary ?? "∅"
+            let anchor = note.anchor.map { " @ \($0.block)" + ($0.child.map { ".\($0)" } ?? "") } ?? ""
+            return "note \(words) (\(note.unit.chapterNumber.map(String.init) ?? "∅"))\(anchor) \(note.trail)"
+        }
+    }
+
+    /// The statements `body` makes in `db`.
+    private static func statements(in db: Database, _ body: () throws -> Void) rethrows -> [String] {
+        var made: [String] = []
+        db.trace { made.append($0.expandedDescription) }
+        defer { db.trace() }
+        try body()
+        return made
+    }
+
+    /// A link naming a unit's declared id opens that unit, not the note at
+    /// its verse that a link naming none opens.
+    func testALinkByDeclaredIDOpensThatUnit() async throws {
+        for id in try await installBoth("LNKD") {
+            XCTAssertEqual(Self.describe(try Self.read(Self.link(id, unit: "prologue"))), "note Prologue (1) []", id)
+            XCTAssertEqual(Self.describe(try Self.read(Self.link(id))), "note In the beginning was the Word. (1) []", id)
+            guard case .note(let note)? = try Self.read(Self.link(id, unit: "prologue")) else { return XCTFail(id) }
+            XCTAssertTrue(note.unit.unitID.hasPrefix("\(id):"), note.unit.unitID)
+            XCTAssertEqual(note.book.moduleId, id)
+            XCTAssertEqual(note.book.bookNumber, 43)
+        }
+    }
+
+    /// An anchor in a row below, filed in another chapter, lands on that row,
+    /// at its block and the figure's child, under the section above it; the
+    /// index is the block's in what is drawn.
+    func testAnAnchorInARowBelowLandsOnThatRow() async throws {
+        for id in try await installBoth("LNKA") {
+            let opening = try Self.read(Self.link(id, unit: "prologue", anchor: "sign-jars"))
+            XCTAssertEqual(Self.describe(opening), "note The First Sign (2) @ 1.0 [\"Prologue\"]", id)
+            guard case .note(let note)? = opening, let anchor = note.anchor else { return XCTFail(id) }
+            let documents = note.drawn.parts.compactMap { part -> BookSectionDocument? in
+                if case .blocks(let document, _) = part { return document }
+                return nil
+            }
+            let blocks = try XCTUnwrap(documents.first, id).blocks
+            guard blocks.indices.contains(anchor.block) else { return XCTFail("\(id): no block \(anchor.block)") }
+            XCTAssertEqual(blocks[anchor.block].type, "figure", id)
+            let children = blocks[anchor.block].children
+            let child = try XCTUnwrap(anchor.child, id)
+            guard children.indices.contains(child) else { return XCTFail("\(id): no child \(child)") }
+            XCTAssertEqual(children[child].id, "sign-jars", id)
+
+            XCTAssertEqual(
+                Self.describe(try Self.read(Self.link(id, unit: "prologue", anchor: "pro-open"))),
+                "note Prologue (1) @ 0 []", id
+            )
+            XCTAssertEqual(
+                Self.describe(try Self.read(Self.link(id, unit: "prologue", anchor: "nowhere"))),
+                "note Prologue (1) []", id
+            )
+        }
+    }
+
+    /// A module this database doesn't hold is left to the next, with only
+    /// the book lookup made: core's resolver would answer its passage here.
+    /// Held by neither database, the link opens its passage.
+    func testAModuleNotInstalledGivesThePassageWithoutResolving() async throws {
+        let id = "LNKN\(UUID().uuidString.prefix(6).uppercased())"
+        let link = Self.link(id, 43_003_016, unit: "prologue", anchor: "pro-open")
+        let made = try ModuleDatabase.shared.read { db -> [String] in
+            var opening: CommentaryLinkOpening?
+            let made = try Self.statements(in: db) { opening = try Self.read(link, in: db) }
+            XCTAssertEqual(Self.describe(opening), "not here")
+            return made
+        }
+        XCTAssertEqual(made.count, 1, "\(made)")
+        XCTAssertTrue(made.allSatisfy { $0.contains("commentary_books") }, "\(made)")
+        XCTAssertFalse(made.contains { $0.contains("commentary_units") }, "\(made)")
+
+        let opened = try await CommentaryLinkOpener.read(link, fontSize: 17)
+        XCTAssertEqual(Self.describe(opened), "passage 43003016")
+    }
+
+    /// The opener's read finds a module the user installed, past the bundled
+    /// database, which doesn't hold it.
+    func testTheOpenerReadsTheDatabaseHoldingTheModule() async throws {
+        for id in try await installBoth("LNKO") {
+            let opened = try await CommentaryLinkOpener.read(Self.link(id, unit: "prologue", anchor: "sign-jars"), fontSize: 17)
+            XCTAssertEqual(Self.describe(opened), "note The First Sign (2) @ 1.0 [\"Prologue\"]", id)
+        }
+    }
+
+    /// Front matter, which core finds, opens nothing until the phone reads
+    /// it (P3).
+    func testFrontMatterOpensNothing() async throws {
+        for id in try await installBoth("LNKF") {
+            let link = LampApplicationLink.commentaryFrontMatter(moduleID: id, book: 43, sectionID: "intro", anchor: "intro-open")
+            let found = try ModuleDatabase.shared.read { db in try LampCommentaryReader.resolve(link, in: db) }
+            guard case .frontMatter? = found else { return XCTFail("core found no front matter in \(id): \(String(describing: found))") }
+            XCTAssertEqual(Self.describe(try Self.read(link)), "nothing", id)
+        }
+    }
+
+    /// A read whose task is cancelled stops, rather than reading on while
+    /// holding the database's queue.
+    func testACancelledReadThrows() async throws {
+        let id = try await installBoth("LNKC")[0]
+        let read = Task { () throws -> CommentaryLinkOpening? in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try Self.read(Self.link(id, unit: "prologue", anchor: "sign-jars"))
+        }
+        switch await read.result {
+        case .success(let opening): XCTFail("a cancelled read went on: \(Self.describe(opening))")
+        case .failure(let error): XCTAssertTrue(error is CancellationError, "\(error)")
+        }
+    }
+
+    /// The read makes core's statements, for the link and for the landing
+    /// row's page at its first verse, and one of its own, the book lookup.
+    func testTheReadMakesCoresStatementsAndTheBookLookup() async throws {
+        for id in try await installBoth("LNKQ") {
+            let link = Self.link(id, unit: "prologue", anchor: "sign-jars")
+            try ModuleDatabase.shared.read { db in
+                let book = try XCTUnwrap(try CommentaryBook.filter(Column("module_id") == id).fetchOne(db))
+                func core() throws {
+                    guard case .unit(_, let block?)? = try LampCommentaryReader.resolve(link, in: db) else {
+                        return XCTFail("core found no block in \(id)")
+                    }
+                    _ = try LampCommentaryReader.page(
+                        in: db,
+                        module: LampCommentaryReader.Module(id: id, name: book.seriesFull ?? id, abbreviation: book.seriesAbbrev),
+                        bookNumber: 43, chapterNumber: try XCTUnwrap(block.row.chapterNumber),
+                        reference: try XCTUnwrap(block.row.startReference), includingEarlierPassages: false
+                    )
+                }
+                // Once untraced, so neither traced read pays for a cache the
+                // other filled.
+                _ = try Self.read(link, in: db)
+                try core()
+                let read = try Self.statements(in: db) { _ = try Self.read(link, in: db) }
+                let cores = try Self.statements(in: db, core)
+                XCTAssertFalse(cores.isEmpty, id)
+                XCTAssertEqual(read.count, cores.count + 1, "\(id) \(read)")
+                XCTAssertTrue(read.first?.contains("FROM commentary_books") == true, "\(id) \(read.first ?? "")")
+                XCTAssertEqual(Array(read.dropFirst()), cores, id)
+            }
+        }
+    }
+}
