@@ -2077,13 +2077,31 @@ class ModuleSyncManager: ObservableObject {
 
     // MARK: - Book Media Sync
 
+    /// A fetch by name with a folder where one of its pictures goes: that
+    /// picture isn't fetched, and the folder, which the reader may have
+    /// made in Files, is left as it is (core's
+    /// `LampSyncReferencedMedia.DownloadError.placeIsAFolder`). The rest
+    /// arrive, and the module's install stands, as for a picture not on the
+    /// server yet; the sync pass says so for that picture each time.
+    private static func keepingFoldersInTheWay(_ fetch: () async throws -> Void) async throws {
+        do {
+            try await fetch()
+        } catch let LampSyncReferencedMedia.DownloadError.placeIsAFolder(path) {
+            logFolderInTheWay(path)
+        }
+    }
+
+    private static func logFolderInTheWay(_ path: String) {
+        print("[ModuleSync] \(path) not fetched: a folder on this device is where it would go.")
+    }
+
     func downloadBookMedia(moduleId: String, from storage: ModuleStorage) async throws {
         guard await storage.isAvailable() else { throw ModuleStorageError.notAvailable }
         let pictures = try bookMediaItems(moduleId: moduleId)
         let earlier = Dictionary(
             pictures.map { ($0.item.remotePath, $0.earlierPath) }, uniquingKeysWith: { first, _ in first }
         )
-        try await LampSyncReferencedMedia.downloadMissing(pictures.map(\.item)) { path in
+        try await Self.keepingFoldersInTheWay { try await LampSyncReferencedMedia.downloadMissing(pictures.map(\.item)) { path in
             do {
                 return try await storage.readFile(path: path)
             } catch ModuleStorageError.fileNotFound {
@@ -2096,7 +2114,7 @@ class ModuleSyncManager: ObservableObject {
                 }
                 return try await storage.readFile(path: earlierPath)
             }
-        }
+        } }
     }
 
     /// Each picture a book names: where a pass publishes it, as core names
@@ -2161,6 +2179,8 @@ class ModuleSyncManager: ObservableObject {
                 }
             } catch ModuleStorageError.fileNotFound {
                 continue
+            } catch let LampSyncReferencedMedia.DownloadError.placeIsAFolder(path) {
+                Self.logFolderInTheWay(path)
             } catch {
                 if firstFailure == nil { firstFailure = error }
             }
@@ -2197,9 +2217,9 @@ class ModuleSyncManager: ObservableObject {
             throw ModuleStorageError.notAvailable
         }
         let items = try devotionalMediaItems(moduleId: moduleId, forExport: false)
-        try await LampSyncReferencedMedia.downloadMissing(items) { path in
+        try await Self.keepingFoldersInTheWay { try await LampSyncReferencedMedia.downloadMissing(items) { path in
             try await storage.readFile(path: path)
-        }
+        } }
     }
 
     func devotionalMediaItems(
@@ -2254,9 +2274,9 @@ class ModuleSyncManager: ObservableObject {
     /// on another device brings its pictures with it.
     func downloadNoteMedia(moduleId: String, from storage: ModuleStorage) async throws {
         let items = try noteMediaItems(moduleId: moduleId)
-        try await LampSyncReferencedMedia.downloadMissing(items) { path in
+        try await Self.keepingFoldersInTheWay { try await LampSyncReferencedMedia.downloadMissing(items) { path in
             try await storage.readFile(path: path)
-        }
+        } }
     }
 
     /// Each picture a notes module's notes name, where it syncs and where it
