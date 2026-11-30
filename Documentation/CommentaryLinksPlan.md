@@ -573,8 +573,10 @@ of core.
   verse-0 rows it holds, read off main once per translation
   (`ToolPanelView.loadCommentaryNumbering`, a task on the panel's body,
   keyed on `readerTranslationId ?? userSettings.readerTranslation`), and
-  kept for the run (`CommentaryReaderNumbering.known`), so a panel made
-  anew has it on its first frame. The panel maps by it in memory.
+  kept (`CommentaryReaderNumbering.known`) for an installed translation
+  until translations change (`TranslationDatabase.forgetCoverage`, and
+  the panel's `.translationsDidChange`), so a panel made anew has it on
+  its first frame. The panel maps by it in memory.
 - **The chapters shown.** `CommentaryReaderNumbering.place(book:chapters:)`
   gives `CommentaryReaderPlace.shown`: each reader chapter's
   `englishChapters(covering:of:in:)`, joined in order, each once (a plan
@@ -623,8 +625,7 @@ of core.
 Recorded edges: a covered chapter is read whole (core-97's Joel 3 shows
 all of English Joel 2); covered pages carry the passages an earlier
 chapter starts and runs into them, which a reader's own chapter, read as
-before, does not; a translation's numbering is read once per run and
-not again if the translation is re-installed with another.
+before, does not.
 
 Tests (each bit; the smallest undoing edit, seen failing, then restored
 from a kept copy and checked with `git diff`):
@@ -660,4 +661,35 @@ hosted (an LXX reader's 50:12 and 50:3 bring the English 51:10 and 51:1
 rows; the English 51:6 row moves the reader to 50:8; bit: unmapped,
 the reader's verse left the list at its first row, and the list reported
 19051006).
+
+### Review (Codex, against 61197b6, at cd2e6a3)
+
+Fixed, each with a test that bites:
+- **A numbering read before its translation arrived was kept as
+  English**, and one replaced under its ID kept its old mapping: only an
+  installed translation's is kept, and `forgetCoverage` forgets them all
+  (`forgetAll`, a generation guarding a read in flight); the panel reads
+  again on `.translationsDidChange`.
+  `CommentaryPanelCoveringTests.testTheReadersNumberingIsReadAgainWhenTranslationsChange`
+  (bit: caching the failed read kept it; without `forgetAll` the change
+  left it kept).
+- **A row whose verse opens outside the reader's chapters moved the
+  reader** to the closest preceding verse it has: beside the Septuagint's
+  Ezra 13, the English Nehemiah 4:10 is its Ezra 14:4.
+  `ReaderVerseMapping.readerVerse(forRow:)` gives nil outside the reader's
+  book and chapters.
+  `CommentaryLandingTests.testARowsVerseMovesTheReaderOnlyWhereItOpensInItsChapters`
+  (bit: 15014004).
+- **Raw ids were used where the reader lacks an English verse**: the
+  Septuagint's Genesis 35 has no 35:21, and its English note moved the
+  reader to 35:20. `verseMapping` checks both directions. Same test (bit:
+  no mapping for Genesis 35).
+- **The closest preceding row was found by row order**, which joined
+  covered chapters needn't keep (a Russian Romans 14–16 is English 14, 16,
+  15): `scrollToVerse` takes the greatest preceding verse, its last row.
+  `CommentaryLandingListTests.testTheClosestPrecedingRowIsFoundByVerse`,
+  hosted (bit: landed on 15:1's row for the reader's 14:25).
+
+A second round ran: the first is a P2 in ordinary use (a first sync, the
+reader's translation arriving after its setting).
 
