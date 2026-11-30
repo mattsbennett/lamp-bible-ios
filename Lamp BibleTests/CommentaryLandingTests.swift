@@ -229,6 +229,25 @@ final class CommentaryLandingTests: XCTestCase {
         XCTAssertEqual(malachi2.take(series: "Notes", reader: reader), .away)
     }
 
+    /// A row's verse moves the reader only within the chapters it has
+    /// loaded: beside the Septuagint's Ezra 13, the English Nehemiah 3:1
+    /// is its 13:1, but Nehemiah 4:10 is its Ezra 14:4, which would land on
+    /// the end of Ezra 13 (found by Codex). And verse ids are compared raw
+    /// only where both numberings have the same verses: the Septuagint's
+    /// Genesis 35 lacks the English 35:21, whose note moves the reader
+    /// nowhere rather than to 35:20 (found by Codex).
+    func testARowsVerseMovesTheReaderOnlyWhereItOpensInItsChapters() throws {
+        let lxx = CommentaryReaderNumbering(translationID: "lxx", versification: .standard(.septuagint), titleRows: [])
+        let ezra = try XCTUnwrap(lxx.verseMapping(book: 15, chapters: 13...13))
+        XCTAssertEqual(ezra.readerVerse(forRow: 16_003_001), 15_013_001)
+        XCTAssertNil(ezra.readerVerse(forRow: 16_004_010), "a note opening in Ezra 14 moved a reader at Ezra 13")
+
+        let genesis = try XCTUnwrap(lxx.verseMapping(book: 1, chapters: 35...35), "raw ids beside a chapter lacking a verse")
+        XCTAssertNil(genesis.readerVerse(forRow: 1_035_021))
+        XCTAssertEqual(genesis.readerVerse(forRow: 1_035_020), 1_035_020)
+        XCTAssertEqual(lxx.place(book: 1, chapters: 35...35).panelChapters.chapters, .numbered(35...35))
+    }
+
     /// An away lasts while its reader and series stay, and ends for good
     /// when either moves, or a newer landing lands here.
     @MainActor
@@ -541,6 +560,45 @@ final class CommentaryLandingListTests: XCTestCase {
         try move(to: 2)
         XCTAssertEqual(coordinator.currentVerse, 19_050_008, "the English 51:6 opens at the reader's 50:8")
         coordinator.scrollEnded(from: .toolPanel)
+    }
+
+    /// Where no row is at the reader's verse, the list goes to the row at
+    /// the closest preceding verse by verse, not by row order: a Russian
+    /// reading of Romans 14–16 shows the English 14, 16 and 15, and its
+    /// 14:25, the English 16:26, belongs at 16:25's note, not 15:1's
+    /// (found by Codex).
+    @MainActor
+    func testTheClosestPrecedingRowIsFoundByVerse() throws {
+        let russian = CommentaryReaderNumbering(translationID: "rso", versification: .standard(.russianOrthodox), titleRows: [])
+        let place = russian.place(book: 45, chapters: 14...16)
+        XCTAssertEqual(place.shown.map(\.chapter), [14, 16, 15])
+        let verses = [45_014_001, 45_016_025, 45_015_001]
+        let controller = UIKitVerseListController<Int, AnyView>()
+        controller.verseMapping = try XCTUnwrap(russian.verseMapping(book: 45, chapters: 14...16))
+        controller.cellContent = { index in
+            AnyView(
+                Text("Row \(index), verse \(verses[index] % 1_000)")
+                    .frame(maxWidth: .infinity, minHeight: 240, alignment: .topLeading)
+                    .padding()
+            )
+        }
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 700))
+        window.windowScene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        window.windowLevel = .alert + 1
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        controller.view.layoutIfNeeded()
+        controller.updateItems(
+            verses.enumerated().map { VerseItem(verse: $1, id: "unordered_\($0)_\($1)") },
+            rawData: Array(verses.indices)
+        )
+        RunLoop.main.run(until: Date().addingTimeInterval(0.6))
+        XCTAssertEqual(controller.indexAtReadingLine(), 0)
+        controller.scrollToVerse(45_014_025)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.6))
+        XCTAssertEqual(controller.indexAtReadingLine(), 1, "the last row before the verse, not the row at the closest verse")
+        ScrollSyncCoordinator.shared.scrollEnded(from: .toolPanel)
     }
 
     /// A list apart from its reader, as the commentary panel's is on a

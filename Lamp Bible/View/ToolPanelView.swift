@@ -944,9 +944,17 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
         // Just landed: the row asked for stands through the reader's jump.
         if CACurrentMediaTime() < holdsLandingUntil { return }
         guard let index = items.firstIndex(where: { wanted.contains($0.verse) }) else {
-            // Try to find closest preceding verse
-            if let index = items.lastIndex(where: { $0.verse < first }) {
-                scrollToIndex(index, animated: animated)
+            // The closest preceding verse, the last row at it: by verse, not
+            // row order, since covered chapters joined over a reading need
+            // not run in order (Russian Romans 14–16 is English 14, 16, 15;
+            // found by Codex).
+            var closest: Int?
+            for index in items.indices where items[index].verse < first {
+                if let best = closest, items[best].verse > items[index].verse { continue }
+                closest = index
+            }
+            if let closest {
+                scrollToIndex(closest, animated: animated)
             }
             return
         }
@@ -1798,6 +1806,8 @@ struct ToolPanelView: View {
     /// panel shows the English chapters the reader's cover, and syncs
     /// verses across, by it (core-97).
     @State private var commentaryNumbering: CommentaryReaderNumbering?
+    /// Bumped when translations change, so the numbering is read again.
+    @State private var commentaryNumberingGeneration = 0
     @State private var commentarySeriesHasCoverage: Bool = false
     @State private var isCommentaryLoading: Bool = false
     @State private var allCommentaryItems: [PreviewItem] = []  // All tappable items for prev/next navigation
@@ -2231,7 +2241,15 @@ struct ToolPanelView: View {
             ),
             initial: true
         ) { settleCommentaryAway() }
-        .task(id: commentaryReaderTranslationID) { await loadCommentaryNumbering(commentaryReaderTranslationID) }
+        .task(id: "\(commentaryNumberingGeneration)|\(commentaryReaderTranslationID)") {
+            await loadCommentaryNumbering(commentaryReaderTranslationID)
+        }
+        // A translation installed, replaced or removed: its numbering may
+        // have changed, or arrived after the setting naming it.
+        .onReceive(NotificationCenter.default.publisher(for: .translationsDidChange)) { _ in
+            commentaryNumbering = nil
+            commentaryNumberingGeneration += 1
+        }
         .sheet(isPresented: $isMaximized) {
             maximizedNotesSheet
         }

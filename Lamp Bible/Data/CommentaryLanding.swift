@@ -84,28 +84,45 @@ struct CommentaryReaderNumbering: Sendable {
     /// keeps the title as a heading (`readerOpens`'s `holds`).
     let titleRows: Set<Int>
 
-    /// Each translation's numbering read so far in this run, by the ID it
-    /// was asked by: a panel made anew (a switch of tool, another reader)
-    /// has its reader's on its first frame, rather than waiting a read with
-    /// no rows and no landing taken.
-    private static let known = OSAllocatedUnfairLock(initialState: [String: CommentaryReaderNumbering]())
+    /// Each installed translation's numbering read since translations last
+    /// changed, by the ID it was asked by: a panel made anew (a switch of
+    /// tool, another reader) has its reader's on its first frame, rather
+    /// than waiting a read with no rows and no landing taken.
+    private struct Known {
+        var byID: [String: CommentaryReaderNumbering] = [:]
+        /// Bumped by `forgetAll`, so a read begun before is not kept.
+        var generation = 0
+    }
+    private static let known = OSAllocatedUnfairLock(initialState: Known())
 
-    /// The numbering read for `translationID` in this run, if any.
+    /// The numbering read for `translationID` since translations last
+    /// changed, if any.
     nonisolated static func known(_ translationID: String) -> CommentaryReaderNumbering? {
-        known.withLock { $0[translationID] }
+        known.withLock { $0.byID[translationID] }
+    }
+
+    /// Forgets every numbering read, when a translation is installed,
+    /// replaced or removed (`TranslationDatabase.forgetCoverage`): one
+    /// installed after its reader's setting arrived, or under the ID of
+    /// another, is read again (found by Codex).
+    nonisolated static func forgetAll() {
+        known.withLock {
+            $0.byID.removeAll()
+            $0.generation &+= 1
+        }
     }
 
     /// The translation's numbering, read from its database; the English
     /// scheme where it isn't installed, as `versification(of:)` gives.
-    /// Kept for `known` for the rest of the run.
+    /// Kept for `known` where the translation is installed; one not yet
+    /// installed is read again.
     nonisolated static func read(
         translationID: String, database: TranslationDatabase = .shared
     ) -> CommentaryReaderNumbering {
+        let generation = known.withLock { $0.generation }
         let id = database.held(translationID)
         guard let translation = try? database.getTranslation(id: id) else {
-            let english = CommentaryReaderNumbering(translationID: translationID, versification: .standard(.english), titleRows: [])
-            known.withLock { $0[translationID] = english }
-            return english
+            return CommentaryReaderNumbering(translationID: translationID, versification: .standard(.english), titleRows: [])
         }
         let titles = (try? database.verseSource(for: translation.id).read { db in
             try Int.fetchAll(db, sql: """
@@ -117,7 +134,9 @@ struct CommentaryReaderNumbering: Sendable {
             versification: database.versification(of: translation),
             titleRows: Set(titles)
         )
-        known.withLock { $0[translationID] = numbering }
+        known.withLock {
+            if $0.generation == generation { $0.byID[translationID] = numbering }
+        }
         return numbering
     }
 
@@ -144,15 +163,22 @@ struct CommentaryReaderNumbering: Sendable {
 
     /// How the panel's verse sync crosses between the reader's numbering
     /// and the commentary's at `chapters` of `book`; nil where every verse
-    /// there is its own English counterpart, so the list syncs by verse ids
-    /// as it always has.
+    /// there is its own English counterpart both ways, so the list syncs by
+    /// verse ids as it always has. Both ways: the Septuagint's Genesis 35
+    /// lacks 35:21, and an English note on it would move the reader to 35:20
+    /// by raw ids (found by Codex).
     func verseMapping(book: Int, chapters: ClosedRange<Int>) -> ReaderVerseMapping? {
         let english = LampVersification.standard(.english)
+        let mapping = ReaderVerseMapping(reader: versification, titleRows: titleRows, book: book, chapters: chapters)
         for chapter in chapters {
             let head = book * 1_000_000 + chapter * 1_000
             for verse in versification.verses(from: head, through: head + 999)
             where versification.counterparts(of: verse, in: english) != [verse] {
-                return ReaderVerseMapping(reader: versification, titleRows: titleRows)
+                return mapping
+            }
+            for verse in english.verses(from: head, through: head + 999)
+            where english.counterparts(of: verse, in: versification) != [verse] {
+                return mapping
             }
         }
         return nil
@@ -167,6 +193,10 @@ struct ReaderVerseMapping: Sendable {
     let reader: LampVersification
     /// The verse-0 rows the reader's translation holds.
     let titleRows: Set<Int>
+    /// The reader's book and chapters, in its numbering: the passage it has
+    /// loaded.
+    let book: Int
+    let chapters: ClosedRange<Int>
 
     /// The English verses the reader's `verse` is: every one of its
     /// counterparts, as a title can be two; none where English has none.
@@ -177,10 +207,16 @@ struct ReaderVerseMapping: Sendable {
     /// The reader's verse a row at English `verse` takes it to: where the
     /// reader opens it (`readerOpens`, the one rule for opening a passage),
     /// so a title kept as a heading opens at verse 1; nil where the reader
-    /// has nowhere to open it.
+    /// has nowhere to open it, or opens it outside the chapters it has
+    /// loaded. A covered chapter is shown whole, and some of its notes are
+    /// elsewhere in the reader: beside the Septuagint's Ezra 13, the English
+    /// Nehemiah 4:10 is its Ezra 14:4, which the reader's closest preceding
+    /// verse would turn into the end of Ezra 13 (found by Codex).
     func readerVerse(forRow verse: Int) -> Int? {
         let titles = titleRows
-        return LampVersification.readerOpens(verse, in: reader, holds: { titles.contains($0) })?.start
+        guard let start = LampVersification.readerOpens(verse, in: reader, holds: { titles.contains($0) })?.start,
+              start / 1_000_000 == book, chapters.contains(start / 1_000 % 1_000) else { return nil }
+        return start
     }
 }
 

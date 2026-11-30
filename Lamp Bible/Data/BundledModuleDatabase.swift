@@ -1505,6 +1505,9 @@ class TranslationDatabase {
         ownNames.removeAll()
         coverageGeneration &+= 1
         coverageLock.unlock()
+        // Read with a translation's rows: the commentary panel's reader
+        // numbering is read again too.
+        CommentaryReaderNumbering.forgetAll()
     }
 
     // MARK: - Renamed Translations
