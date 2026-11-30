@@ -911,6 +911,16 @@ class BundledModuleDatabase {
             .fetchOne(db)
     }
 
+    /// A module's volume for a book, inside a read, which it opens none of:
+    /// the module compared by its bytes, as a link names it.
+    static func commentaryBook(moduleID: String, bookNumber: Int, in db: Database) throws -> CommentaryBook? {
+        // Bound, an id holding a NUL would end at it.
+        guard !moduleID.utf8.contains(0) else { return nil }
+        return try CommentaryBook.fetchOne(db, sql: """
+            SELECT * FROM commentary_books WHERE module_id = ? COLLATE BINARY AND book_number = ?
+            """, arguments: [moduleID, bookNumber])
+    }
+
     /// The commentary panel's pages of a series for a chapter range, in one
     /// read; none if the series lacks the book.
     func commentaryPanelPages(seriesFull: String, bookNumber: Int, chapters: ClosedRange<Int>) throws -> CommentaryPanelContent? {
@@ -918,6 +928,27 @@ class BundledModuleDatabase {
         return try read { db in
             guard let book = try Self.commentaryBook(seriesFull: seriesFull, bookNumber: bookNumber, in: db) else { return nil }
             return try CommentaryPanelPages.load(in: db, book: book, series: seriesFull, chapters: chapters)
+        }
+    }
+
+    /// What a front-matter place opens, in one read; nil where the bundle
+    /// has no volume of its module for the book. The bundle holds no front
+    /// matter, so a volume of it opens as having none.
+    func commentaryFrontMatter(_ place: CommentaryFrontMatterPlace, fontSize: Double) throws -> CommentaryFrontMatterLoad? {
+        guard isAvailable else { return nil }
+        return try read { db in
+            guard let book = try Self.commentaryBook(moduleID: place.moduleID, bookNumber: place.bookNumber, in: db) else { return nil }
+            return try CommentaryFrontMatterPages.load(in: db, book: book, place: place, fontSize: fontSize)
+        }
+    }
+
+    /// A series' front-matter sections for a book, in one read; nil if the
+    /// series lacks the book.
+    func commentaryFrontMatterContents(seriesFull: String, bookNumber: Int) throws -> CommentaryFrontMatterContents? {
+        guard isAvailable else { return nil }
+        return try read { db in
+            guard let book = try Self.commentaryBook(seriesFull: seriesFull, bookNumber: bookNumber, in: db) else { return nil }
+            return try CommentaryFrontMatterPages.contents(in: db, book: book, series: seriesFull)
         }
     }
 
