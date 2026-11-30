@@ -2485,7 +2485,7 @@ struct ReaderView: View {
 
     /// What to read for a given navigation. Resolving this is cheap; running it
     /// is not, so the read happens off the main thread.
-    private enum VerseFetch {
+    enum VerseFetch {
         case chapter(translationId: String, book: Int, chapter: Int)
         case range(translationId: String, startRef: Int, endRef: Int)
 
@@ -2497,19 +2497,72 @@ struct ReaderView: View {
             }
         }
 
-        func run() throws -> (verses: [TranslationVerse], headings: [TranslationHeading]) {
+        /// The verses and headings, and the verses' footnotes and
+        /// cross-references decoded from the columns read with them.
+        func run() throws -> LoadedVerses {
             switch self {
             case let .chapter(translationId, book, chapter):
                 let content = try TranslationDatabase.shared.getChapter(
                     translationId: translationId, book: book, chapter: chapter
                 )
-                return (content.verses, content.headings)
+                return LoadedVerses(content.verses, headings: content.headings, translationId: translationId)
             case let .range(translationId, startRef, endRef):
                 let verses = try TranslationDatabase.shared.getVerseRange(
                     translationId: translationId, startRef: startRef, endRef: endRef
                 )
-                return (verses, [])  // No headings for verse ranges
+                return LoadedVerses(verses, headings: [], translationId: translationId)  // No headings for verse ranges
             }
+        }
+    }
+
+    /// What a background load read: the verses, their headings, and their
+    /// apparatus, decoded there too (`ReaderChapterApparatus.decoding`), so
+    /// the main thread only assigns it.
+    struct LoadedVerses {
+        var verses: [TranslationVerse]
+        var headings: [TranslationHeading]
+        var apparatus: ReaderChapterApparatus
+
+        static let empty = LoadedVerses(verses: [], headings: [], apparatus: .none)
+
+        init(verses: [TranslationVerse], headings: [TranslationHeading], apparatus: ReaderChapterApparatus) {
+            self.verses = verses
+            self.headings = headings
+            self.apparatus = apparatus
+        }
+
+        init(_ verses: [TranslationVerse], headings: [TranslationHeading], translationId: String) {
+            self.init(
+                verses: verses, headings: headings,
+                apparatus: ReaderChapterApparatus.decoding(verses, translationID: translationId)
+            )
+        }
+
+        /// A plan reading's verses, the headings of each chapter it takes
+        /// in, and their apparatus. Reads, so off main.
+        static func planReading(translationId: String, startRef: Int, endRef: Int) -> LoadedVerses {
+            let fetchedVerses = (try? TranslationDatabase.shared.getVerseRange(
+                translationId: translationId,
+                startRef: startRef,
+                endRef: endRef
+            )) ?? []
+
+            // Headings for exactly the chapters the reading covers. Deriving them
+            // from the fetched verses avoids probing chapters that don't exist.
+            var seen = Set<Int>()
+            var allHeadings: [TranslationHeading] = []
+            for verse in fetchedVerses {
+                let key = verse.book * 1000 + verse.chapter
+                guard seen.insert(key).inserted else { continue }
+                if let chapterHeadings = try? TranslationDatabase.shared.getHeadingsForChapter(
+                    translationId: translationId,
+                    book: verse.book,
+                    chapter: verse.chapter
+                ) {
+                    allHeadings.append(contentsOf: chapterHeadings)
+                }
+            }
+            return LoadedVerses(fetchedVerses, headings: allHeadings, translationId: translationId)
         }
     }
 
@@ -2595,12 +2648,12 @@ struct ReaderView: View {
         isFetchingContent = true
 
         DispatchQueue.global(qos: .userInitiated).async {
-            let loaded: (verses: [TranslationVerse], headings: [TranslationHeading])
+            let loaded: LoadedVerses
             do {
                 loaded = try fetch.run()
             } catch {
                 print("ReaderView: Error loading verses: \(error)")
-                loaded = ([], [])
+                loaded = .empty
             }
 
             DispatchQueue.main.async {
@@ -2620,13 +2673,14 @@ struct ReaderView: View {
     /// Main-thread tail of `loadVerses`: publish the content and run the
     /// navigation side effects in the same order as before.
     private func applyLoadedVerses(
-        _ loaded: (verses: [TranslationVerse], headings: [TranslationHeading])?,
+        _ loaded: LoadedVerses?,
         loadingCase: String,
         targetVerseId: Int?
     ) {
         if let loaded {
             verses = loaded.verses
             headings = loaded.headings
+            chapterApparatus = loaded.apparatus
         }
 
         // For history navigation, use the target verse (preserving scroll position)
@@ -4035,27 +4089,8 @@ struct ReaderView: View {
         isFetchingContent = true
 
         DispatchQueue.global(qos: .userInitiated).async {
-            let fetchedVerses = (try? TranslationDatabase.shared.getVerseRange(
-                translationId: translationId,
-                startRef: reading.sv,
-                endRef: reading.ev
-            )) ?? []
-
-            // Headings for exactly the chapters the reading covers. Deriving them
-            // from the fetched verses avoids probing chapters that don't exist.
-            var seen = Set<Int>()
-            var allHeadings: [TranslationHeading] = []
-            for verse in fetchedVerses {
-                let key = verse.book * 1000 + verse.chapter
-                guard seen.insert(key).inserted else { continue }
-                if let chapterHeadings = try? TranslationDatabase.shared.getHeadingsForChapter(
-                    translationId: translationId,
-                    book: verse.book,
-                    chapter: verse.chapter
-                ) {
-                    allHeadings.append(contentsOf: chapterHeadings)
-                }
-            }
+            let loaded = LoadedVerses.planReading(translationId: translationId, startRef: reading.sv, endRef: reading.ev)
+            let fetchedVerses = loaded.verses
 
             DispatchQueue.main.async {
                 // A newer load owns the flag, so leave it set when superseded
@@ -4080,8 +4115,9 @@ struct ReaderView: View {
                 }
                 HighlightManager.shared.loadHighlights(forChapters: chapters)
 
-                verses = fetchedVerses
-                headings = allHeadings
+                verses = loaded.verses
+                headings = loaded.headings
+                chapterApparatus = loaded.apparatus
 
                 if scrollToEnd, let lastVerse = fetchedVerses.last {
                     currentVerseId = lastVerse.ref

@@ -17,10 +17,9 @@ core's translation track (T6, its decoder, T7).
 - Unreferenced footnotes are placed by core's decoder, at the verse's end.
   The phone synthesises no places.
 - `reader.hidesCrossReferenceMarkers`, default true, hides cross-reference
-  markers only. One toggle row on the reader's View Options page, shown
-  once `ReaderMarkerSettings.offersCrossReferenceToggle` is true: item 4
-  turns it on (and its test with it), so no build offers a switch that
-  changes nothing.
+  markers only. One toggle row on the reader's View Options page, behind
+  `ReaderMarkerSettings.offersCrossReferenceToggle`, which item 4 turned
+  on with the markers, so no build offered a switch that changed nothing.
 - A cross-reference's passage row opens the verse preview, with its arrow to
   the reader, each passage named by its translation and shown unmapped.
 
@@ -30,11 +29,11 @@ core's translation track (T6, its decoder, T7).
 |---|---|---|
 | 1 | `.readerMarker`, insertion, `ReaderVerseBody` at every offset site | done |
 | 2 | `TranslationVerse.crossReferencesJson`, read as text only | done |
-| 3 | Note sheet, `(ref, kind, index)` lookup, hide toggle | done; no markers arrive yet |
-| 4 | Decode through core and place markers from its runs | waits on core T6 + decoder |
+| 3 | Note sheet, `(ref, kind, index)` lookup, hide toggle | done |
+| 4 | Decode through core and place markers from its runs | done (core bb031a3) |
 | 5 | Footnote styles and links (`resolvedContent`) | waits on core T7 |
 
-## The seam item 4 plugs into
+## Where markers come from
 
 `ChapterTextView` takes:
 
@@ -49,24 +48,24 @@ core's translation track (T6, its decoder, T7).
   marks the tapped marker until `.lampLookedUpWordDismissed`.
 
 `ReaderView` holds `chapterApparatus: ReaderChapterApparatus` (`apparatus`
-by verse ref, and `markers` from it), empty for now. Item 4 fills it in both
-background loads (`VerseFetch.run()` and `loadPlanReading`) through one
-function:
+by verse ref, and `markers` from it). Both background loads
+(`VerseFetch.run()` and `LoadedVerses.planReading`) build it through one
+function, `ReaderChapterApparatus.decoding(_:translationID:)`, from the
+columns already read, off main; it is assigned on main beside the verses,
+under the load's generation guard. Per verse:
 
-1. `LampVerseApparatus.decode(footnotesJSON: verse.footnotesJson,
-   footnoteRefsJSON: verse.footnoteRefsJson, crossReferencesJSON:
-   verse.crossReferencesJson, verseText: verse.text, translationID:,
-   reference: verse.ref)`.
-2. `LampVerseLayout.runs(LampVerseOffsets(verse.text), lines:
-   verse.poetryLines, indent:, stanzaBreak:, apparatus:)`, flattened over
-   `Run.marks`. For each mark, `ReaderMarker(kind:, index: mark.index,
-   utf16Offset: offsets.utf16Offset(ofScalar: mark.offset), label:
-   apparatus.crossReferences[mark.index].label` for a cross-reference`)`.
-3. Assign on main, for the reading it was read for.
-4. Set `ReaderMarkerSettings.offersCrossReferenceToggle` to true.
+1. `LampVerseApparatus.decode(footnotesJSON:footnoteRefsJSON:crossReferencesJSON:verseText:translationID:reference:)`,
+   `cross_references_json` as stored text only (item 2). A missing or
+   malformed column is none; a footnote no reference names is core's to
+   place, at the verse's end.
+2. `LampVerseLayout.runs(_:lines:indent:stanzaBreak:apparatus:)` with the
+   verse's usable poetry lines, flattened over `Run.marks`: a mark at a
+   line's start is drawn at the end of the line before, one inside a
+   Character at its end. Each becomes `ReaderMarker(kind:, index:,
+   utf16Offset: offsets.utf16Offset(ofScalar: mark.offset), label:)`.
 
-The tap, sheet and toggle are wired; `ReaderChapterApparatus.note(for:)`
-resolves a tapped marker from what the app holds.
+`ReaderChapterApparatus.note(for:)` resolves a tapped marker from what the
+app holds.
 
 ## Rules the map keeps
 
