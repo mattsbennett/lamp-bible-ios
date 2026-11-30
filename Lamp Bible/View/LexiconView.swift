@@ -3414,6 +3414,9 @@ struct LexiconSearchSheet: View {
     let translationId: String
     let fontSize: Int
     let onNavigateToVerse: (Int) -> Void
+    /// The translation the reader `onNavigateToVerse` moves shows, where it
+    /// isn't `translationId`.
+    var readerTranslationId: String? = nil
 
     @State private var isPresented: Bool = true
     @State private var requestScrollToVerseId: Int? = nil
@@ -3429,7 +3432,8 @@ struct LexiconSearchSheet: View {
             initialSearchText: strongsNum,
             initialSearchMode: .strongs,
             initialSearchScope: .bible,  // Always use Bible search for Strong's lookup
-            fontSize: fontSize
+            fontSize: fontSize,
+            readerTranslationId: readerTranslationId
         )
         .onChange(of: isPresented) {
             if !isPresented {
@@ -3867,7 +3871,8 @@ struct LexiconSheetView: View {
                     strongsNum: item.strongsNum,
                     translationId: translationId,
                     fontSize: Int(LampToolText.current.size),
-                    onNavigateToVerse: handleNavigateToVerse
+                    onNavigateToVerse: handleNavigateToVerse,
+                    readerTranslationId: readerTranslationId
                 )
             }
             .sheet(item: $analysisItem) { item in

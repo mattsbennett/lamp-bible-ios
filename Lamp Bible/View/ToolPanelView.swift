@@ -782,6 +782,13 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
     private var items: [VerseItem] = []
     /// A row asked for before the list was laid out, made once it is.
     private var pendingLanding: Int?
+    /// How long after a landing the reader's verse isn't followed: the
+    /// jump that comes with a landing reports its verse in the reader's
+    /// numbering, which can differ from the rows' (a Hebrew-numbered
+    /// reader's Psalm 3:3 is the English 3:2), and following it would undo
+    /// the landing (found by Codex).
+    var landingHold: CFTimeInterval = 1.5
+    private var holdsLandingUntil: CFTimeInterval = 0
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -816,6 +823,7 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
         collectionView.layoutIfNeeded()
         scrollToIndex(index, animated: false)
         lastReportedVerse = items[index].verse
+        holdsLandingUntil = CACurrentMediaTime() + landingHold
         // Rows size themselves as they come on screen, so the first offset
         // was worked out from estimates for those above: once more, laid out.
         DispatchQueue.main.async { [weak self] in
@@ -886,6 +894,8 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
         // the reader settling on a verse leaves a row landed on there, the
         // second of two at the verse, rather than pull back to the first.
         if let reading = indexAtReadingLine(), items[reading].verse == verse { return }
+        // Just landed: the row asked for stands through the reader's jump.
+        if CACurrentMediaTime() < holdsLandingUntil { return }
         guard let index = items.firstIndex(where: { $0.verse == verse }) else {
             // Try to find closest preceding verse
             if let index = items.lastIndex(where: { $0.verse < verse }) {

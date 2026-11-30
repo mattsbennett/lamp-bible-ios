@@ -85,6 +85,9 @@ class DeepLinkManager: ObservableObject {
     /// `readerTranslationID`: the translation a reader opened from here
     /// shows, the scene's last reader's; nil for the reader's default.
     func handleURL(_ url: URL, readerTranslationID: String? = nil) {
+        // Whatever this link opens, a commentary link still being read
+        // before it opens nothing after it (found by Codex).
+        cancelCommentaryRead()
         // A deck is read, not installed, so it takes its own route rather than
         // the module importer's.
         if url.isFileURL && url.pathExtension.lowercased() == "lampdeck" {
@@ -151,6 +154,12 @@ class DeepLinkManager: ObservableObject {
         pendingVerseId = verse
         pendingTranslationId = translationID
         pendingPlanMode = false
+    }
+
+    private func cancelCommentaryRead() {
+        commentaryRequest += 1
+        commentaryTask?.cancel()
+        commentaryTask = nil
     }
 
     /// Reads where a commentary link from outside goes, off the main actor,
