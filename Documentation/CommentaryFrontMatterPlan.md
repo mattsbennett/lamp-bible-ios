@@ -191,3 +191,21 @@ link").
 
 The docs and stale comments (see the P3 plan). The comments items 3 and 4
 touched no longer say front matter opens nothing.
+
+### Review (Codex, items 3–4, against 2d0c6de)
+
+Fixed: the entry now takes an installed volume's front matter where the
+bundle's volume of the same series has none (`CommentaryFrontMatterEntry.preferring`),
+and the tests' imports are skipped when sync is on.
+
+Left:
+- **The entry isn't read again when the volume changes under it.** Trigger:
+  library sync replacing the open series' volume with one that has front
+  matter (or none) while the panel stays on the same book. Impact: the entry
+  stays as read until the series or book changes or the panel is rebuilt.
+  Stays: keyed by series and book by design, so a chapter change reads
+  nothing; the rows read again on a chapter change, and a module
+  notification could drop the held entry if this shows up.
+- **A front-matter link into a module installed without that book's volume
+  opens nothing** rather than the missing-section alert: no volume of the
+  module for the book is the same answer as no module.

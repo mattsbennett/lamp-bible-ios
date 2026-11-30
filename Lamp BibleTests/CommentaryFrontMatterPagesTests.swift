@@ -69,6 +69,7 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
     /// phone names for the module; gives the series name it's read by.
     @discardableResult
     private func install(id: String, series: Bool, oneRoot: Bool = false) async throws -> String {
+        try await Self.skipIfSyncing()
         let seriesFull = "Front Matter Notes \(id)"
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let volumes = folder.appendingPathComponent("volumes", isDirectory: true)
@@ -95,6 +96,13 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
         installed.append(id)
         try await ModuleSyncManager.shared.importModuleFromFile(url: compiled, moduleType: .commentary)
         return seriesFull
+    }
+
+    /// An import publishes to a synced library, which a fixture must not
+    /// reach (found by Codex).
+    private static func skipIfSyncing() async throws {
+        let syncing = await MainActor.run { ModuleSyncManager.shared.getStorage() != nil }
+        guard !syncing else { throw XCTSkip("Sync is on: an import would publish to the library") }
     }
 
     private struct NotAPage: Error {}
@@ -394,6 +402,26 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
 
     // MARK: 7. The panel's entry
 
+    /// The entry takes the bundle's contents where they have front matter;
+    /// where the bundle's volume has none, a volume installed under its
+    /// series' name supplies its own, or the bundle's empty contents stand.
+    func testTheEntryTakesAnInstalledVolumesFrontMatterOverTheBundles() {
+        let empty = CommentaryFrontMatterContents(moduleID: "B", bookNumber: 43, seriesName: "S", volumeTitle: nil, sections: [])
+        let full = Self.fixtureSections
+        var asked = 0
+        func user(_ contents: CommentaryFrontMatterContents?) -> () -> CommentaryFrontMatterContents? {
+            { asked += 1; return contents }
+        }
+        XCTAssertEqual(CommentaryFrontMatterEntry.preferring(empty, else: user(full))?.moduleID, full.moduleID)
+        XCTAssertEqual(CommentaryFrontMatterEntry.preferring(empty, else: user(nil))?.moduleID, "B")
+        XCTAssertEqual(CommentaryFrontMatterEntry.preferring(nil, else: user(full))?.moduleID, full.moduleID)
+        XCTAssertEqual(asked, 3)
+        asked = 0
+        let bundledFull = CommentaryFrontMatterContents(moduleID: "B", bookNumber: 43, seriesName: "S", volumeTitle: nil, sections: full.sections)
+        XCTAssertEqual(CommentaryFrontMatterEntry.preferring(bundledFull, else: user(full))?.moduleID, "B")
+        XCTAssertEqual(asked, 0, "the user's database isn't asked")
+    }
+
     /// The panel's entry reads a series' volume of a book by the series'
     /// name, as a volume and in a series file: its module and its sections,
     /// and what a tap opens. A book the series lacks gives none; a 2.2
@@ -435,6 +463,7 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
                 """#.utf8),
             sourceFilename: "\(older).json", destinationURL: compiled
         )
+        try await Self.skipIfSyncing()
         installed.append(older)
         try await ModuleSyncManager.shared.importModuleFromFile(url: compiled, moduleType: .commentary)
         let none = try XCTUnwrap(try user.commentaryFrontMatterContents(seriesFull: olderName, bookNumber: 43))
