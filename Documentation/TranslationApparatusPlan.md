@@ -16,8 +16,12 @@ core's translation track (T6, its decoder, T7).
   raised and italic in the caption colour, or a dagger (†) where it has none.
 - Unreferenced footnotes are placed by core's decoder, at the verse's end.
   The phone synthesises no places.
-- `reader.hidesCrossReferenceMarkers`, default true, hides cross-reference
-  markers only. One toggle row on the reader's View Options page, behind
+- `reader.showsCrossReferenceMarkers`, default true
+  (`ReaderMarkerSettings.showsCrossReferencesByDefault`), shows
+  cross-reference markers; footnote markers always show. The owner's call:
+  shown by default, which the reader can turn off (items 1–3 shipped a
+  hide key defaulting to hidden; corrected in item 4). One toggle row,
+  "Cross-Reference Markers", on the reader's View Options page, behind
   `ReaderMarkerSettings.offersCrossReferenceToggle`, which item 4 turned
   on with the markers, so no build offered a switch that changed nothing.
 - A cross-reference's passage row opens the verse preview, with its arrow to
@@ -43,7 +47,7 @@ core's translation track (T6, its decoder, T7).
   `LampVerseLayout.Mark.index`), `utf16Offset` (UTF-16 into `verse.text`)
   and `label` (a cross-reference's printed label, nil for a dagger; not read
   for a footnote).
-- `hidesCrossReferenceMarkers: Bool`.
+- `showsCrossReferenceMarkers: Bool`, default true.
 - `onShowNote: (ReaderNoteID) -> Bool`: true when a note opened, which
   marks the tapped marker until `.lampLookedUpWordDismissed`.
 

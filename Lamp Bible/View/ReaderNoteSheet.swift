@@ -11,9 +11,11 @@ import LampCore
 import LampModuleKit
 
 enum ReaderMarkerSettings {
-    /// Whether the reader leaves cross-reference markers out, footnotes
-    /// still drawn. On until turned off: a phone's line is short.
-    static let hidesCrossReferencesKey = "reader.hidesCrossReferenceMarkers"
+    /// Whether the reader draws cross-reference markers among the words.
+    /// Footnote markers are always drawn.
+    static let showsCrossReferencesKey = "reader.showsCrossReferenceMarkers"
+    /// Shown until turned off: the owner's call, both apps alike.
+    static let showsCrossReferencesByDefault = true
 
     /// Whether View Options shows the cross-references toggle: on now the
     /// reader decodes markers (the plan's item 4). Off before it, so no

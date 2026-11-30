@@ -415,8 +415,8 @@ struct ChapterTextView: UIViewRepresentable {
     /// Each verse's footnote and cross-reference markers, by verse ref
     /// (`ReaderMarker`). None draws the verses as before.
     var markers: [Int: [ReaderMarker]] = [:]
-    /// Leaves cross-reference markers out, footnotes still drawn.
-    var hidesCrossReferenceMarkers = true
+    /// Draws cross-reference markers; footnotes are drawn either way.
+    var showsCrossReferenceMarkers = ReaderMarkerSettings.showsCrossReferencesByDefault
     /// A marker tapped: true when its note opened, which marks the marker
     /// until `.lampLookedUpWordDismissed`.
     var onShowNote: ((ReaderNoteID) -> Bool)? = nil
@@ -1053,7 +1053,7 @@ struct ChapterTextView: UIViewRepresentable {
                !((verse.annotations ?? []).isEmpty && hasStrongsAnnotations(verse.text)),
                result.length - verseTextStart == verse.text.utf16.count {
                 ReaderMarkerLayout.insert(
-                    ReaderMarkerLayout.drawn(verseMarkers, in: verse.text, hidesCrossReferences: hidesCrossReferenceMarkers),
+                    ReaderMarkerLayout.drawn(verseMarkers, in: verse.text, showsCrossReferences: showsCrossReferenceMarkers),
                     into: result, verseStart: verseTextStart, ref: verse.ref, fallbackStyle: verseParagraphStyle,
                     attributes: markerAttributes
                 )
@@ -1355,7 +1355,7 @@ struct ChapterTextView: UIViewRepresentable {
             }
             // Every marker drawn, and whether cross-references are
             var markers = Hasher()
-            markers.combine(parent.hidesCrossReferenceMarkers)
+            markers.combine(parent.showsCrossReferenceMarkers)
             for ref in parent.markers.keys.sorted() {
                 markers.combine(ref)
                 markers.combine(parent.markers[ref] ?? [])
@@ -2039,8 +2039,9 @@ struct ReaderView: View {
     /// Serif or sans for scripture, under the key the Mac reader uses.
     @AppStorage("reader.typeface") private var readerTypeface = LampProseTypeface.serif.rawValue
     @AppStorage(LampTextScale.readerLineSpacingKey) private var readerLineSpacing = LampTextScale.readerLineSpacing.defaultValue
-    /// Cross-reference markers left out of the text, footnotes still drawn.
-    @AppStorage(ReaderMarkerSettings.hidesCrossReferencesKey) private var hidesCrossReferenceMarkers = true
+    /// Cross-reference markers drawn in the text; footnotes always are.
+    @AppStorage(ReaderMarkerSettings.showsCrossReferencesKey)
+    private var showsCrossReferenceMarkers = ReaderMarkerSettings.showsCrossReferencesByDefault
     @Environment(\.dismiss) var dismiss
     @State private var userSettings: UserSettings = UserDatabase.shared.getSettings()
     @ObservedObject private var highlightManager = HighlightManager.shared
@@ -3251,7 +3252,7 @@ struct ReaderView: View {
                                 isUserScrolling: isScrolling,
                                 spokenVerseId: spokenVerseId,
                                 markers: chapterApparatus.markers,
-                                hidesCrossReferenceMarkers: hidesCrossReferenceMarkers,
+                                showsCrossReferenceMarkers: showsCrossReferenceMarkers,
                                 onShowNote: { (id: ReaderNoteID) -> Bool in
                                     guard let note = chapterApparatus.note(for: id) else { return false }
                                     shownNote = note
