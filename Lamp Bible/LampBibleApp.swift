@@ -85,11 +85,14 @@ class DeepLinkManager: ObservableObject {
                 ((try? TranslationDatabase.shared.getTranslation(id: id)) ?? nil) == nil ? nil : id
             }
             print("DeepLinkManager: Navigating to verse \(verseId), translation: \(availableTranslationId ?? "default")")
-            // A psalm's title, verse 0 of a link naming no translation, opens
-            // at verse 1 below it: the reader finds no verse 0 in most
-            // translations and would never settle. Until this route asks
-            // `ReaderPlaces` in the reader's translation (P4 item 7).
-            pendingVerseId = translationId == nil && verseId % 1_000 == 0 ? verseId + 1 : verseId
+            // A commentary's note on a psalm's title, verse 0 in the English
+            // scheme, opens at verse 1 below it: the reader finds no verse 0
+            // in most translations and would never settle. Until this route
+            // asks `ReaderPlaces` in the reader's translation (P4 item 7). A
+            // verse link is left as it is: a preview's arrow sends one it has
+            // already resolved in the reader's translation, a held title too.
+            let unresolvedTitle = url.host?.lowercased() == "commentary" && verseId % 1_000 == 0
+            pendingVerseId = unresolvedTitle ? verseId + 1 : verseId
             pendingTranslationId = availableTranslationId
             pendingPlanMode = false
         case .reading(let verseId, let endVerseId, let openExternal):
