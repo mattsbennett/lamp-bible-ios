@@ -654,6 +654,33 @@ final class CommentaryPanelReadTests: XCTestCase {
         }
     }
 
+    /// A picture kept under another spelling of its name, an old `Plate.png`
+    /// where the commentary now names `plate.png`, is not taken for it,
+    /// though a volume that ignores case finds it by that name: drawn as one
+    /// not here, as sync won't install the new one beside it.
+    func testAPictureKeptUnderAnotherSpellingIsNotFound() async throws {
+        let id = "LATEC\(UUID().uuidString.prefix(6).uppercased())"
+        let seriesFull = try await installLateVolume(id: id, series: false, pictures: true)
+        let plate = try CommentaryPictureFixture.keep(for: id)
+        let other = plate.deletingLastPathComponent().appendingPathComponent("Plate.png")
+        try FileManager.default.moveItem(at: plate, to: other)
+        let content = try XCTUnwrap(
+            try ModuleDatabase.shared.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: 1...1)
+        )
+        let after = try XCTUnwrap(try CommentaryPanelPages.rows(content, fontSize: 17).first { $0.unit.startReference == 43_001_022 }).drawn
+        let named = try XCTUnwrap(after.media.byID["plate"])
+        // A volume that ignores case, whatever the simulator's does.
+        let folding = CaseFoldingFileManager()
+        XCTAssertTrue(folding.fileExists(atPath: plate.path), "the stand-in finds Plate.png as plate.png")
+        XCTAssertNil(after.media.lookup.url(for: named, moduleId: id, fileManager: folding))
+        // Its own spelling is still found there.
+        try FileManager.default.moveItem(at: other, to: plate)
+        XCTAssertEqual(
+            after.media.lookup.url(for: named, moduleId: id, fileManager: folding)?.standardizedFileURL.path,
+            plate.standardizedFileURL.path
+        )
+    }
+
     /// The cell draws a unit's picture from the commentary's own folder, and
     /// not the book cache's picture of the same name.
     @MainActor
@@ -849,6 +876,31 @@ final class CommentaryPanelTimingTests: XCTestCase {
         print(line)
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("lamp-commentary-panel-timing.txt")
         try? Data((line + "\n").utf8).write(to: file)
+    }
+}
+
+/// A file manager that reads paths as a volume that ignores case does: a
+/// name is found under any spelling of it, and a listing gives each name as
+/// it was written.
+final class CaseFoldingFileManager: FileManager {
+    private func onDisk(_ path: String) -> String {
+        let url = URL(fileURLWithPath: path)
+        let parent = url.deletingLastPathComponent().path
+        let names = (try? super.contentsOfDirectory(atPath: parent)) ?? []
+        guard let match = names.first(where: { $0.lowercased() == url.lastPathComponent.lowercased() }) else { return path }
+        return (parent as NSString).appendingPathComponent(match)
+    }
+
+    override func fileExists(atPath path: String) -> Bool {
+        super.fileExists(atPath: onDisk(path))
+    }
+
+    override func fileExists(atPath path: String, isDirectory: UnsafeMutablePointer<ObjCBool>?) -> Bool {
+        super.fileExists(atPath: onDisk(path), isDirectory: isDirectory)
+    }
+
+    override func attributesOfItem(atPath path: String) throws -> [FileAttributeKey: Any] {
+        try super.attributesOfItem(atPath: onDisk(path))
     }
 }
 
