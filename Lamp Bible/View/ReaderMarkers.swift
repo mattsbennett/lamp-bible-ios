@@ -136,7 +136,17 @@ enum ReaderMarkerLayout {
             var markerAttributes = attributes(marker)
             markerAttributes[.paragraphStyle] = style
             markerAttributes[.readerMarker] = ReaderNoteID(ref: ref, kind: marker.kind, index: marker.index)
-            result.insert(NSAttributedString(string: marker.label, attributes: markerAttributes), at: location)
+            let label = NSMutableAttributedString(string: marker.label, attributes: markerAttributes)
+            // Markers at one place drawn apart, so footnotes 1 and 2 don't
+            // read as a 12: a kern after this one's last letter, which adds
+            // no character (found by Codex).
+            if location < result.length, result.attribute(.readerMarker, at: location, effectiveRange: nil) != nil,
+               label.length > 0 {
+                let size = (markerAttributes[.font] as? UIFont)?.pointSize ?? 10
+                let last = (marker.label as NSString).rangeOfComposedCharacterSequence(at: label.length - 1)
+                label.addAttribute(.kern, value: size * 0.3, range: last)
+            }
+            result.insert(label, at: location)
         }
     }
 }
@@ -262,8 +272,11 @@ struct ReaderVerseBody: Equatable {
 
     /// `range` of `text` on `pasteboard`, without its markers: as plain
     /// text, and as rich text where it can be written.
+    /// A selection of markers alone leaves the pasteboard as it was (found
+    /// by Codex).
     static func copyWords(of text: NSAttributedString, range: NSRange, to pasteboard: UIPasteboard) {
         let words = stripped(text, range: range)
+        guard words.length > 0 else { return }
         var item: [String: Any] = [UTType.utf8PlainText.identifier: words.string]
         if let rtf = try? words.data(
             from: NSRange(location: 0, length: words.length),
