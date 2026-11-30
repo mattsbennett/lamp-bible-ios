@@ -91,6 +91,8 @@ final class ReaderMarkerLayoutTests: XCTestCase {
         XCTAssertTrue(ReaderMarkerLayout.isRightToLeft(verse))
         XCTAssertTrue(ReaderMarkerLayout.isRightToLeft("1 " + verse))
         XCTAssertFalse(ReaderMarkerLayout.isRightToLeft("In the beginning"))
+        XCTAssertFalse(ReaderMarkerLayout.isRightToLeft("\u{200E}" + verse))
+        XCTAssertTrue(ReaderMarkerLayout.isRightToLeft("\u{200F}In"))
         let place = (verse as NSString).range(of: " ").location
         let result = NSMutableAttributedString(string: verse, attributes: [.font: UIFont.systemFont(ofSize: 20)])
         let drawn = [
@@ -103,7 +105,6 @@ final class ReaderMarkerLayoutTests: XCTestCase {
         let body = ReaderVerseBody(result, range: NSRange(location: 0, length: result.length))
         XCTAssertEqual(body.text, verse)
         XCTAssertEqual(body.markers.map(\.length), [3, 3])
-        XCTAssertNotNil(result.attribute(.kern, at: place + 1, effectiveRange: nil), "the kern sits on the label 1, inside its isolate")
 
         // Where each numeral is drawn, laid out as the reader lays out text
         let storage = NSTextStorage(attributedString: result)
@@ -112,13 +113,18 @@ final class ReaderMarkerLayoutTests: XCTestCase {
         container.lineFragmentPadding = 0
         layout.addTextContainer(container)
         storage.addLayoutManager(layout)
+        // Glyph origins: a single glyph's bounding rect in right-to-left
+        // text spans its neighbours
         func x(_ character: Int) -> CGFloat {
-            let glyphs = layout.glyphRange(forCharacterRange: NSRange(location: character, length: 1), actualCharacterRange: nil)
-            return layout.boundingRect(forGlyphRange: glyphs, in: container).midX
+            layout.location(forGlyphAt: layout.glyphIndexForCharacter(at: character)).x
         }
-        let one = (result.string as NSString).range(of: "1").location
-        let two = (result.string as NSString).range(of: "2").location
-        XCTAssertGreaterThan(x(one), x(two), "1 reads first, to the right of 2")
+        let one = x((result.string as NSString).range(of: "1").location)
+        let two = x((result.string as NSString).range(of: "2").location)
+        XCTAssertGreaterThan(one, two, "1 reads first, to the right of 2")
+        // Drawn apart, so they don't read as 21: the kern's space falls
+        // between them, not on 1's far side
+        let digit = ("2" as NSString).size(withAttributes: [.font: UIFont.systemFont(ofSize: 12)]).width
+        XCTAssertGreaterThan(one - (two + digit), 2, "a gap between 2 and 1")
     }
 
     /// Markers at one place are drawn apart by a kern after each whole
