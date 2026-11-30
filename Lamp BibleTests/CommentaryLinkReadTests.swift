@@ -178,6 +178,28 @@ final class CommentaryLinkReadTests: XCTestCase {
         }
     }
 
+    /// A unit filed under no chapter (a NULL `chapter`) opens its note, with
+    /// the section above it in its trail and the anchor's block: core's
+    /// page with no chapter holds it, where before it sent the link to its
+    /// passage.
+    func testAUnitFiledUnderNoChapterOpensItsNote() async throws {
+        for id in try await installBoth("LNKU") {
+            try ModuleDatabase.shared.write { db in
+                try db.execute(
+                    sql: "UPDATE commentary_units SET chapter = NULL WHERE substr(id, 1, ?) = ? AND title = 'The First Sign'",
+                    arguments: [id.count + 1, "\(id):"]
+                )
+                XCTAssertEqual(db.changesCount, 1, id)
+            }
+            XCTAssertEqual(
+                Self.describe(try Self.read(Self.link(id, unit: "prologue", anchor: "sign-jars"))),
+                "note The First Sign (∅) @ 1.0 [\"Prologue\"]", id
+            )
+            let opened = try await CommentaryLinkOpener.read(Self.link(id, unit: "prologue", anchor: "sign-jars"), fontSize: 17)
+            XCTAssertEqual(Self.describe(opened), "note The First Sign (∅) @ 1.0 [\"Prologue\"]", id)
+        }
+    }
+
     /// A module this database doesn't hold is left to the next, with only
     /// the book lookup made: core's resolver would answer its passage here.
     /// Held by neither database, the link opens its passage.
