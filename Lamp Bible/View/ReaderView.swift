@@ -866,7 +866,7 @@ struct ChapterTextView: UIViewRepresentable {
 
             // Poetry indentation: the first line's, where the verse has lines
             // and its first words start one
-            let poetryIndent = lineLayout?.indent ?? verse.poetry?.indent ?? 0
+            let poetryIndent = lineLayout?.indent ?? TranslationVerseLineLayout.drawnIndent(verse.poetry?.indent ?? 0)
             let indentString = poetryIndent > 0 ? String(repeating: "    ", count: poetryIndent) : ""
 
             // Verse number: small sans figures raised above the line, firm

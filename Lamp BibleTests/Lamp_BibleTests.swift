@@ -12158,12 +12158,30 @@ final class TranslationVerseOffsetTests: XCTestCase {
         XCTAssertEqual(tagged(TranslationVerseText.runs(of: hebrew, annotations: byCodePoint)), expected)
     }
 
+    /// A key search over a Bible imported with Character offsets: its whole
+    /// list says so, though the one tag for the key, read as code points,
+    /// lands on the same word earlier in the verse.
+    func testAKeySearchReadsCharacterOffsetsByTheWholeVerse() {
+        func tag(_ start: Int, _ end: Int, _ text: String, _ strongs: String) -> VerseAnnotation {
+            VerseAnnotation(type: .strongs, start: start, end: end, text: text, data: VerseAnnotationData(strongs: strongs))
+        }
+        let pointed = "\u{05D1}\u{05B0}\u{05BC}\u{05E8}\u{05B5}\u{05D0}"   // 3 Characters, 6 code points
+        let word = "\u{05D0}\u{05D1}"
+        let text = "\(pointed) \(word) \(word)"
+        let byCharacter = [tag(0, 3, pointed, "H1"), tag(4, 6, word, "H2"), tag(7, 9, word, "H3")]
+        let pieces = TranslationVerseText.pieces(of: text, annotations: byCharacter, markingStrongs: "H3")
+        XCTAssertEqual(pieces.map(\.text), ["\(pointed) \(word) ", word])
+        XCTAssertEqual(pieces.map(\.isMarked), [false, true])
+    }
+
     /// Two tags an outside module set meeting inside a letter: rounded, the
     /// first takes the letter, and the second keeps the rest of its word.
     func testTagsMeetingInsideALetterBothStayTappable() {
         let line = "e\u{0301}ν λόγος"
         let runs = TranslationVerseText.runs(of: line, annotations: [tag(0, 1, "G1"), tag(1, 3, "G2")])
         XCTAssertEqual(tagged(runs), ["e\u{0301}=G1", "ν=G2"])
+        // Listed the other way round, the same
+        XCTAssertEqual(tagged(TranslationVerseText.runs(of: line, annotations: [tag(1, 3, "G2"), tag(0, 1, "G1")])), ["e\u{0301}=G1", "ν=G2"])
         XCTAssertEqual(runs.map(\.text).joined(), line)
         // The analysis rows mark both as one, nothing of the second lost.
         let spans = [LampSeptuagintSection.Span(start: 0, end: 1), LampSeptuagintSection.Span(start: 1, end: 3)]
@@ -12287,6 +12305,29 @@ final class TranslationVersePoetryLinesTests: XCTestCase {
         XCTAssertEqual(lined.poetry?.indent, 1)
         XCTAssertEqual(lined.poetry?.stanzaBreak, true)
         XCTAssertNil(verse("Blessed is the man", poetry: #"{"indent":1}"#).poetryLines)
+    }
+
+    /// The space before each line is what is drawn as its break: a soft
+    /// line break too, so the line gets a paragraph of its own; not a "\n"
+    /// already there, or what follows a "\r", which would join it.
+    func testEachLineBreaksAtTheCharacterBeforeIt() throws {
+        func layout(_ text: String, _ line: Int) throws -> TranslationVerseLineLayout {
+            try XCTUnwrap(TranslationVerseLineLayout(
+                text: text, poetry: VersePoetry(indent: 1),
+                lines: [LampVerseLine(offset: 0, indent: 1), LampVerseLine(offset: line, indent: 2)]
+            ))
+        }
+        let space = try layout("Blessed is the man who walks", 19)
+        XCTAssertEqual(space.breaks, [.init(lineStart: 19, replacesJoiningSpace: true, indent: 2, stanzaBreak: false)])
+        XCTAssertTrue(try layout("Blessed is the man\u{2028}who walks", 19).breaks[0].replacesJoiningSpace)
+        XCTAssertFalse(try layout("Blessed is the man\nwho walks", 19).breaks[0].replacesJoiningSpace)
+        XCTAssertFalse(try layout("Blessed is the man\r who walks", 20).breaks[0].replacesJoiningSpace)
+        // Words meeting with no space between: no character to break at,
+        // so the line carries on and the verse is drawn as before lines.
+        XCTAssertNil(TranslationVerseLineLayout(
+            text: "Blessed is the man", poetry: VersePoetry(indent: 1),
+            lines: [LampVerseLine(offset: 0, indent: 1), LampVerseLine(offset: 9, indent: 2)]
+        ))
     }
 
     func testLinesThatCannotBeDrawnAreNone() {
@@ -12431,6 +12472,31 @@ final class ReaderPoetryLinesTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(style(textView, at: range1.location + flush)).firstLineHeadIndent, 0)
     }
 
+    /// An indent from a broken module is drawn at the deepest the reader
+    /// draws, not as a page of spaces.
+    func testAnIndentTooDeepIsDrawnAtTheDeepest() async throws {
+        let one = "Blessed is the man who walks not"
+        let line = try scalarOffset(of: "who walks", in: one)
+        let (window, textView, coordinator) = try await host([
+            verse(1, one, poetry: #"{"indent":100000,"lines":[{"offset":0,"indent":100000},{"offset":\#(line),"indent":100000}]}"#),
+            verse(2, "but his delight is in the law.", poetry: #"{"indent":100000}"#),
+        ])
+        defer { window.isHidden = true }
+        let deepest = TranslationVerseLineLayout.deepestIndent
+        let string = textView.attributedText.string as NSString
+        for ref in [19_001_001, 19_001_002] {
+            // The indent's spaces before the verse's number, from the line's start
+            let number = try XCTUnwrap(coordinator.verseNumberRanges[ref])
+            let lineStart = string.lineRange(for: NSRange(location: number.location, length: 0)).location
+            XCTAssertEqual(string.substring(with: NSRange(location: lineStart, length: number.location - lineStart)),
+                           String(repeating: " ", count: deepest * 4), "before verse \(ref)'s number")
+        }
+        let range = try XCTUnwrap(coordinator.verseTextRanges[19_001_001])
+        let font = try XCTUnwrap(textView.attributedText.attribute(.font, at: range.location, effectiveRange: nil) as? UIFont)
+        let indentWidth = ("    " as NSString).size(withAttributes: [.font: font]).width
+        XCTAssertEqual(try XCTUnwrap(style(textView, at: range.location + line)).firstLineHeadIndent, indentWidth * CGFloat(deepest), accuracy: 0.01)
+    }
+
     func testAVerseWhoseLinesCannotBeDrawnIsDrawnAsBefore() async throws {
         let two = "who walks not in the counsel of the wicked"
         func chapter(_ poetry: String) -> [TranslationVerse] {
@@ -12455,6 +12521,7 @@ final class ReaderPoetryLinesTests: XCTestCase {
     /// A real pointed Hebrew psalm verse from the bundle, set in lines: every
     /// Strong's tag and a highlight still on its own words.
     func testTagsAndHighlightsLandOnTheirWordsInAHebrewPoetryVerse() async throws {
+        try XCTSkipUnless(BundledModuleDatabase.shared.available, "No bundled database in this build")
         var verse = try XCTUnwrap(TranslationDatabase.shared.getVerse(translationId: "TAHOT", ref: 19_001_001))
         let annotations = try XCTUnwrap(verse.annotations)
         let offsets = LampVerseOffsets(verse.text)

@@ -157,11 +157,15 @@ enum TranslationVerseText {
             offsets.scalarsCoveringCharacters(from: offsets.clamped(annotation.start), to: offsets.clamped(annotation.end))
         }
 
-        // By where they start; at the same place a Strong's tag first, which
-        // can be tapped, before a styling one.
+        // By where they start; rounded onto the same letter, by where they
+        // start as stored, so the list's order never decides which keeps the
+        // letter (found by Codex); at the same place a Strong's tag first,
+        // which can be tapped, before a styling one.
         let placed = annotations.compactMap { annotation in covering(annotation).map { (annotation, $0) } }
             .sorted { a, b in
                 if a.1.lowerBound != b.1.lowerBound { return a.1.lowerBound < b.1.lowerBound }
+                let storedA = offsets.clamped(a.0.start), storedB = offsets.clamped(b.0.start)
+                if storedA != storedB { return storedA < storedB }
                 return (a.0.type == .strongs ? 0 : 1) < (b.0.type == .strongs ? 0 : 1)
             }
 
@@ -266,8 +270,29 @@ enum TranslationVerseText {
     /// A verse's text in pieces, the words of `annotations` marked: a Strong's
     /// search's hits. Overlapping ones are marked as one.
     static func pieces(of text: String, marking annotations: [VerseAnnotation]) -> [(text: String, isMarked: Bool)] {
+        pieces(of: text, annotations: annotations, marking: { _ in true })
+    }
+
+    /// A verse's text in pieces, the words of its Strong's tags for `key`
+    /// marked, each number a tag lists on its own: a Strong's search's hits.
+    static func pieces(of text: String, annotations: [VerseAnnotation], markingStrongs key: String) -> [(text: String, isMarked: Bool)] {
+        pieces(of: text, annotations: annotations, marking: { annotation in
+            annotation.data?.strongs?
+                .split(whereSeparator: { $0 == "," || $0 == ";" || $0 == "|" || $0.isWhitespace })
+                .contains(where: { LampStrongsKey.matches(String($0), key) }) == true
+        })
+    }
+
+    /// A verse's text in pieces, the words of the annotations `isMarked`
+    /// picks marked. Their offsets are read in the unit the verse's whole
+    /// list says (`inCodePoints`), before any is picked: a few tags alone
+    /// can read as code points at another word's place in a Bible imported
+    /// with Character offsets (found by Codex).
+    static func pieces(of text: String, annotations: [VerseAnnotation], marking isMarked: (VerseAnnotation) -> Bool) -> [(text: String, isMarked: Bool)] {
         let offsets = LampVerseOffsets(text)
-        let ranges = inCodePoints(annotations, of: offsets)
+        let ranges = zip(annotations, inCodePoints(annotations, of: offsets))
+            .filter { isMarked($0.0) }
+            .map(\.1)
             .compactMap { offsets.scalarsCoveringCharacters(from: offsets.clamped($0.start), to: offsets.clamped($0.end)) }
             .sorted { $0.lowerBound < $1.lowerBound }
         var pieces: [(text: String, isMarked: Bool)] = []
@@ -316,8 +341,8 @@ struct TranslationVerseLineLayout: Equatable {
         /// character.
         let lineStart: Int
         /// Whether the UTF-16 unit before it, the space that joins it to the
-        /// line before, is drawn as a newline. Not where the text breaks
-        /// there already.
+        /// line before, is drawn as a newline. Not where it is one already,
+        /// or follows a "\r", which ends the paragraph.
         let replacesJoiningSpace: Bool
         let indent: Int
         let stanzaBreak: Bool
@@ -361,23 +386,35 @@ struct TranslationVerseLineLayout: Equatable {
             // there is no character to draw as the break.
             guard !gap.isEmpty, let lineStart = offsets.utf16Offset(ofScalar: run.scalarRange.lowerBound) else { continue }
             // Its last code point, just before the line, is a Character of
-            // its own and one UTF-16 unit, unless the gap already breaks the
-            // line ("\r\n" is one Character): drawn as "\n" it keeps every
-            // count.
-            let breaksAlready = scalars[gap].contains { Self.lineBreaks.contains($0) }
+            // its own and one UTF-16 unit, as whitespace is: drawn as "\n"
+            // it keeps every count. Not where it is "\n" already, nor after
+            // a "\r", which would join it into one Character "\r\n" and
+            // which ends the paragraph already. A soft line break (U+2028)
+            // is drawn as "\n" too, so the line has a paragraph of its own
+            // (found by Codex).
+            let last = scalars[gap.upperBound - 1]
+            let afterReturn = gap.count > 1 && scalars[gap.upperBound - 2] == "\r"
             breaks.append(Break(
-                lineStart: lineStart, replacesJoiningSpace: !breaksAlready,
-                indent: run.indent, stanzaBreak: run.stanzaBreak
+                lineStart: lineStart, replacesJoiningSpace: last != "\n" && !afterReturn,
+                indent: Self.drawnIndent(run.indent), stanzaBreak: run.stanzaBreak
             ))
         }
         guard !breaks.isEmpty else { return nil }
         beginsLine = first.beginsLine
-        indent = first.beginsLine ? first.indent : 0
+        indent = first.beginsLine ? Self.drawnIndent(first.indent) : 0
         stanzaBreak = first.stanzaBreak
         self.breaks = breaks
         endsInPoetryLine = (breaks.last?.indent ?? 0) > 0
     }
 
-    /// The code points a text view takes as the end of a paragraph or line.
-    private static let lineBreaks: Set<Unicode.Scalar> = ["\n", "\r", "\u{0B}", "\u{0C}", "\u{85}", "\u{2028}", "\u{2029}"]
+    /// The deepest indent drawn. Core keeps any indent from 0 up; one
+    /// deeper than a phone has room for is drawn at this one, and one from
+    /// a broken module never asks the reader for a page of spaces (found by
+    /// Codex).
+    static let deepestIndent = 4
+
+    /// `indent` as the reader draws it: from 0 to `deepestIndent`.
+    static func drawnIndent(_ indent: Int) -> Int {
+        min(max(indent, 0), deepestIndent)
+    }
 }
