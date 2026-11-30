@@ -4,8 +4,9 @@
 //
 //  What a commentary link opens over the screen it was tapped on (P4 of
 //  core's RichModulesPlan step 6.7; Documentation/CommentaryLinksPlan.md):
-//  the note, in a stack a link inside it pushes onto, so Back returns to
-//  the page that linked.
+//  the note, or a section of a volume's front matter (P3,
+//  Documentation/CommentaryFrontMatterPlan.md), in a stack a link inside
+//  it pushes onto, so Back returns to the page that linked.
 //
 
 import LampCore
@@ -15,6 +16,9 @@ import SwiftUI
 /// A page of the link sheet: what a commentary link opened.
 enum CommentaryLinkPage: Hashable, Identifiable {
     case note(CommentaryNotePage)
+    /// A section of a volume's front matter, or from its top: the panel's
+    /// entry opens one.
+    case frontMatter(CommentaryFrontMatterPlace)
 
     var id: Self { self }
 }
@@ -58,8 +62,9 @@ extension CommentaryLinkOpening {
 
 /// The sheet a commentary link opens: a stack from `root`, each link in a
 /// page opening over it as a page of its own, and the verse preview and
-/// lexicon over it all. Presented by the panel, the book reader and its
-/// footnote sheet alike; it knows nothing of which.
+/// lexicon over it all. Presented by the panel (for a link, and for its
+/// front-matter entry), the book reader and its footnote sheet alike; it
+/// knows nothing of which.
 struct CommentaryLinkSheet: View {
     let root: CommentaryLinkPage
     /// The translation previews show.
@@ -161,6 +166,15 @@ struct CommentaryLinkSheet: View {
                     onCommentaryPlace: open,
                     onBookPlace: openBook
                 )
+            case .frontMatter(let place):
+                CommentaryFrontMatterPageView(
+                    place: place,
+                    text: text,
+                    onOpen: { path.append(.frontMatter($0)) },
+                    onPreview: { preview = $0 },
+                    onStrongs: { strongsKey = $0 }
+                )
+                .id(place)
             }
         }
         .toolbar {

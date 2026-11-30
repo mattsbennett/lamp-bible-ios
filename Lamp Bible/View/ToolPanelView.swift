@@ -931,6 +931,27 @@ struct CommentaryPanelRequest: Equatable {
     var chapters: ClosedRange<Int> { firstChapter...max(firstChapter, lastChapter) }
 }
 
+/// The front matter the commentary panel's entry opens: a series' volume of
+/// a book, on every chapter of the book.
+struct CommentaryFrontMatterEntryRequest: Equatable {
+    let series: String
+    let book: Int
+}
+
+/// The panel's front-matter entry as read, for the request it answers: nil
+/// contents where the series lacks the book.
+struct CommentaryFrontMatterEntry {
+    let request: CommentaryFrontMatterEntryRequest
+    let contents: CommentaryFrontMatterContents?
+
+    /// What a tap opens: the volume's only top-level section, or the list
+    /// of them all where it has several.
+    var place: CommentaryFrontMatterPlace? {
+        guard let contents, contents.entryTitle != nil else { return nil }
+        return CommentaryFrontMatterPlace(moduleID: contents.moduleID, bookNumber: contents.bookNumber, sectionID: contents.top)
+    }
+}
+
 /// The notes status button: glass like its neighbours when it reports sync,
 /// plain text when it only says sync is off.
 private struct StatusButtonStyle: ViewModifier {
@@ -964,8 +985,24 @@ struct CommentaryUnitCell: View {
     var onCommentaryPlace: ((LampApplicationLink) -> Void)? = nil
     /// A place in a book tapped in the unit's blocks.
     var onBookPlace: ((BookPlaceLink) -> Void)? = nil
+    /// The volume's front matter, as its entry names it: given only to the
+    /// panel's first row, above its trail.
+    var frontMatterTitle: String? = nil
+    var onFrontMatterTap: (() -> Void)? = nil
 
     var body: some View {
+        if let frontMatterTitle, let onFrontMatterTap {
+            VStack(alignment: .leading, spacing: 10) {
+                CommentaryFrontMatterEntryButton(title: frontMatterTitle, text: text, action: onFrontMatterTap)
+                trailAndUnit
+            }
+        } else {
+            trailAndUnit
+        }
+    }
+
+    @ViewBuilder
+    private var trailAndUnit: some View {
         if row.outlineTrail.isEmpty {
             unitView
         } else {
@@ -1007,6 +1044,34 @@ struct CommentaryUnitCell: View {
             onCommentaryPlace: onCommentaryPlace,
             onBookPlace: onBookPlace
         )
+    }
+}
+
+/// The one line that opens a volume's front matter: "Introduction to
+/// Genesis", or "Front Matter" where it has several top-level sections.
+struct CommentaryFrontMatterEntryButton: View {
+    let title: String
+    let text: LampToolText
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: "book.pages")
+                    .imageScale(.small)
+                Text(title)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                Image(systemName: "chevron.forward")
+                    .imageScale(.small)
+                    .foregroundStyle(.tertiary)
+            }
+            .font(.system(size: max(12, text.size - 3), weight: .semibold))
+            .foregroundStyle(.tint)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Opens the volume's front matter")
     }
 }
 
@@ -1511,6 +1576,9 @@ struct ToolPanelView: View {
     @State private var commentaryLinkedBook: BookLinkedBook? = nil
     /// A commentary link's place that isn't here.
     @State private var commentaryPlaceAlert: BookPlaceAlert? = nil
+    /// The front matter the panel's entry opens, for the series and book it
+    /// was read for.
+    @State private var commentaryFrontMatterEntry: CommentaryFrontMatterEntry? = nil
 
     // Commentary Data State
     @State private var commentaryRows: [CommentaryPanelRow] = []
@@ -2415,6 +2483,9 @@ struct ToolPanelView: View {
                     Text("No commentary for this chapter")
                         .font(toolText.font())
                         .foregroundStyle(.tertiary)
+                    if let entry = currentFrontMatterEntry, let title = entry.contents?.entryTitle {
+                        CommentaryFrontMatterEntryButton(title: title, text: toolText) { openFrontMatter(entry) }
+                    }
                 }
                 .centeredInVisibleSpace()
             } else {
@@ -2424,6 +2495,7 @@ struct ToolPanelView: View {
         }
         .id("commentary_\(book)_\(startChapter ?? chapter)_\(endChapter ?? chapter)_\(selectedCommentarySeries)")
         .task(id: commentaryRequest) { await loadCommentaryContent(commentaryRequest) }
+        .task(id: commentaryFrontMatterEntryRequest) { await loadCommentaryFrontMatterEntry(commentaryFrontMatterEntryRequest) }
         .sheet(item: Binding(
             get: { commentaryStrongsKey.map { CommentaryStrongsSheetItem(key: $0) } },
             set: { commentaryStrongsKey = $0?.key }
@@ -2495,7 +2567,9 @@ struct ToolPanelView: View {
                         openCommentaryReference(sv: sv, ev: ev, at: nil, translationID: translationID)
                     },
                     onCommentaryPlace: openCommentaryPlace,
-                    onBookPlace: openCommentaryBookPlace
+                    onBookPlace: openCommentaryBookPlace,
+                    frontMatterTitle: row.index == 0 ? currentFrontMatterEntry?.contents?.entryTitle : nil,
+                    onFrontMatterTap: row.index == 0 ? currentFrontMatterEntry.map { entry in { openFrontMatter(entry) } } : nil
                 )
                 .padding(.horizontal, 20)
                 // A heading with nothing under it sits close to the next, so
@@ -2558,6 +2632,53 @@ struct ToolPanelView: View {
             return nil
         }
         return (true, rows)
+    }
+
+    /// The series and book the panel's front-matter entry is for.
+    private var commentaryFrontMatterEntryRequest: CommentaryFrontMatterEntryRequest {
+        CommentaryFrontMatterEntryRequest(series: selectedCommentarySeries, book: book)
+    }
+
+    /// The entry read for what the panel shows now; nil while another
+    /// series' or book's is the one held.
+    private var currentFrontMatterEntry: CommentaryFrontMatterEntry? {
+        commentaryFrontMatterEntry.flatMap { $0.request == commentaryFrontMatterEntryRequest ? $0 : nil }
+    }
+
+    /// A volume's front-matter sections for the entry, bundled series
+    /// first, as the rows are read (`readCommentaryRows`); nil only when
+    /// cancelled. Off the main actor.
+    @concurrent nonisolated private static func readCommentaryFrontMatterEntry(
+        _ request: CommentaryFrontMatterEntryRequest,
+        bundled: BundledModuleDatabase,
+        user: ModuleDatabase
+    ) async -> CommentaryFrontMatterEntry? {
+        let fromBundle = try? bundled.commentaryFrontMatterContents(seriesFull: request.series, bookNumber: request.book)
+        if Task.isCancelled { return nil }
+        let contents = fromBundle ?? (try? user.commentaryFrontMatterContents(seriesFull: request.series, bookNumber: request.book))
+        if Task.isCancelled { return nil }
+        return CommentaryFrontMatterEntry(request: request, contents: contents)
+    }
+
+    /// Reads the entry for `request` as a child of the view's task, so a
+    /// book changed under it cancels the read, and applies it only if the
+    /// panel still asks for it. A chapter change in the same book reads
+    /// nothing: the entry is the book's.
+    private func loadCommentaryFrontMatterEntry(_ request: CommentaryFrontMatterEntryRequest) async {
+        guard commentaryFrontMatterEntry?.request != request else { return }
+        guard !request.series.isEmpty else { return }
+        guard let entry = await Self.readCommentaryFrontMatterEntry(
+            request, bundled: BundledModuleDatabase.shared, user: moduleDatabase
+        ) else { return }
+        guard !Task.isCancelled, request == commentaryFrontMatterEntryRequest else { return }
+        commentaryFrontMatterEntry = entry
+    }
+
+    /// The entry tapped: the front matter in the link sheet, where its
+    /// pages' links push onto it.
+    private func openFrontMatter(_ entry: CommentaryFrontMatterEntry) {
+        guard let place = entry.place else { return }
+        commentaryLinkPage = .frontMatter(place)
     }
 
     private func loadCommentaryContent(_ request: CommentaryPanelRequest) async {
