@@ -12029,7 +12029,7 @@ final class ChapterTextViewKeyTests: XCTestCase {
 /// so a tag counted in Characters lands on the wrong word.
 final class TranslationVerseOffsetTests: XCTestCase {
     /// Genesis 1:1's first three words as TAHOT writes them: 12, 7 and 9
-    /// code points, 6, 3 and 4 Characters.
+    /// code points, 6, 3 and 5 Characters.
     private let bereshit = "\u{05D1}\u{05BC}\u{05B0}\u{05E8}\u{05B5}\u{05D0}\u{05E9}\u{05C1}\u{05B4}\u{0596}\u{05D9}\u{05EA}"
     private let bara = "\u{05D1}\u{05BC}\u{05B8}\u{05E8}\u{05B8}\u{05A3}\u{05D0}"
     private let elohim = "\u{05D0}\u{05B1}\u{05DC}\u{05B9}\u{05D4}\u{05B4}\u{0591}\u{05D9}\u{05DD}"
@@ -12140,6 +12140,36 @@ final class TranslationVerseOffsetTests: XCTestCase {
             ),
             [.plain("\(hebrew) "), .match("light")]
         )
+    }
+
+    /// A Bible imported before core's collector counted code points keeps
+    /// its offsets in Characters until it is imported again; its tags' own
+    /// text says so, and the reader still sets each on its word.
+    func testABibleImportedWithCharacterOffsetsStillFindsItsWords() {
+        func tag(_ start: Int, _ end: Int, _ text: String, _ strongs: String) -> VerseAnnotation {
+            VerseAnnotation(type: .strongs, start: start, end: end, text: text, data: VerseAnnotationData(strongs: strongs))
+        }
+        let byCharacter = [tag(0, 6, bereshit, "H7225"), tag(7, 10, bara, "H1254"), tag(11, 16, elohim, "H430")]
+        let expected = ["\(bereshit)=H7225", "\(bara)=H1254", "\(elohim)=H430"]
+        XCTAssertEqual(tagged(TranslationVerseText.runs(of: hebrew, annotations: byCharacter)), expected)
+        XCTAssertEqual(TranslationVerseText.pieces(of: hebrew, marking: [byCharacter[2]]).map(\.text), ["\(bereshit) \(bara) ", elohim])
+        // The same tags in code points, as an import writes them now, are read as written.
+        let byCodePoint = [tag(0, 12, bereshit, "H7225"), tag(13, 20, bara, "H1254"), tag(21, 30, elohim, "H430")]
+        XCTAssertEqual(tagged(TranslationVerseText.runs(of: hebrew, annotations: byCodePoint)), expected)
+    }
+
+    /// Two tags an outside module set meeting inside a letter: rounded, the
+    /// first takes the letter, and the second keeps the rest of its word.
+    func testTagsMeetingInsideALetterBothStayTappable() {
+        let line = "e\u{0301}ν λόγος"
+        let runs = TranslationVerseText.runs(of: line, annotations: [tag(0, 1, "G1"), tag(1, 3, "G2")])
+        XCTAssertEqual(tagged(runs), ["e\u{0301}=G1", "ν=G2"])
+        XCTAssertEqual(runs.map(\.text).joined(), line)
+        // The analysis rows mark both as one, nothing of the second lost.
+        let spans = [LampSeptuagintSection.Span(start: 0, end: 1), LampSeptuagintSection.Span(start: 1, end: 3)]
+        XCTAssertEqual(StrongsSeptuagint.marked(line, at: spans), "<mark>e\u{0301}ν</mark> λόγος")
+        XCTAssertEqual(StrongsSeptuagint.englishPieces(line, marks: spans, isInterlinear: false),
+                       [.match("e\u{0301}ν"), .plain(" λόγος")])
     }
 
     /// From the bundle: TAHOT's Genesis 1:1, whose seven tags the reader

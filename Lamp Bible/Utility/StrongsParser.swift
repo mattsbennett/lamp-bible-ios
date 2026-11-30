@@ -152,6 +152,7 @@ enum TranslationVerseText {
     /// The pieces read as the verse's text, every code point once.
     static func runs(of text: String, annotations: [VerseAnnotation]) -> [TranslationVerseRun] {
         let offsets = LampVerseOffsets(text)
+        let annotations = inCodePoints(annotations, of: offsets)
         func covering(_ annotation: VerseAnnotation) -> Range<Int>? {
             offsets.scalarsCoveringCharacters(from: offsets.clamped(annotation.start), to: offsets.clamped(annotation.end))
         }
@@ -169,14 +170,16 @@ enum TranslationVerseText {
             redLetter.contains { $0.contains(offset) }
         }
 
-        // Every Strong's number tagged on the words starting at one place
+        // Every Strong's number tagged on the words starting at one place,
+        // as stored: two tags that only meet inside a letter keep their own.
         var strongsByStart: [Int: (strongs: [String], morphology: String?)] = [:]
-        for (annotation, range) in placed where annotation.type == .strongs {
-            if var existing = strongsByStart[range.lowerBound] {
+        for (annotation, _) in placed where annotation.type == .strongs {
+            let start = offsets.clamped(annotation.start)
+            if var existing = strongsByStart[start] {
                 if let strongs = annotation.data?.strongs { existing.strongs.append(strongs) }
-                strongsByStart[range.lowerBound] = existing
+                strongsByStart[start] = existing
             } else {
-                strongsByStart[range.lowerBound] = (
+                strongsByStart[start] = (
                     annotation.data?.strongs.map { [$0] } ?? [],
                     annotation.data?.morphology
                 )
@@ -199,14 +202,22 @@ enum TranslationVerseText {
         }
 
         var current = 0
-        for (annotation, range) in placed where annotation.type != .redLetter {
-            // One overlapping words already drawn is passed over.
-            guard range.lowerBound >= current else { continue }
+        // Where the last annotation drawn ends as stored, before rounding
+        var storedEnd = 0
+        for (annotation, covered) in placed where annotation.type != .redLetter {
+            var range = covered
+            if range.lowerBound < current {
+                // One overlapping words already drawn is passed over. One
+                // that only meets them inside a letter, rounded onto it,
+                // keeps the rest of its words.
+                guard offsets.clamped(annotation.start) >= storedEnd, range.upperBound > current else { continue }
+                range = current..<range.upperBound
+            }
             appendPlain(current..<range.lowerBound)
             let kind: TranslationVerseRun.Kind
             switch annotation.type {
             case .strongs:
-                let grouped = strongsByStart[range.lowerBound]
+                let grouped = strongsByStart[offsets.clamped(annotation.start)]
                 kind = .strongs(grouped?.strongs ?? [], morphology: grouped?.morphology)
             case .added: kind = .added
             case .divineName: kind = .divineName
@@ -216,16 +227,47 @@ enum TranslationVerseText {
                 runs.append(TranslationVerseRun(text: offsets.string(range), kind: kind, isRedLetter: isRedLetter(range.lowerBound)))
             }
             current = range.upperBound
+            storedEnd = offsets.clamped(annotation.end)
         }
         appendPlain(current..<offsets.scalarCount)
         return runs
+    }
+
+    /// The annotations with offsets that count code points. A Bible imported
+    /// before core's collector counted them (decision 0090) keeps offsets in
+    /// Characters until it is imported again, and its tags' own `text` says
+    /// so: cut by Characters it reads as each tag's words, cut by code points
+    /// it doesn't. Such a verse's offsets are moved to code points; any
+    /// other verse is read as written.
+    static func inCodePoints(_ annotations: [VerseAnnotation], of offsets: LampVerseOffsets) -> [VerseAnnotation] {
+        guard offsets.characterCount != offsets.scalarCount else { return annotations }
+        func byCharacters(_ offset: Int) -> Int? {
+            offsets.scalarOffset(ofCharacter: offset)
+        }
+        let texted = annotations.filter { !($0.text ?? "").isEmpty }
+        guard !texted.isEmpty,
+              !texted.allSatisfy({ offsets.substring(fromScalar: $0.start, to: $0.end) == $0.text }),
+              texted.allSatisfy({ annotation in
+                  guard let start = byCharacters(annotation.start), let end = byCharacters(annotation.end) else { return false }
+                  return offsets.substring(fromScalar: start, to: end) == annotation.text
+              })
+        else { return annotations }
+        func inScalars(_ offset: Int) -> Int {
+            byCharacters(min(max(offset, 0), offsets.characterCount)) ?? offset
+        }
+        return annotations.map { annotation in
+            var moved = annotation
+            moved.start = inScalars(annotation.start)
+            moved.end = inScalars(annotation.end)
+            return moved
+        }
     }
 
     /// A verse's text in pieces, the words of `annotations` marked: a Strong's
     /// search's hits. Overlapping ones are marked as one.
     static func pieces(of text: String, marking annotations: [VerseAnnotation]) -> [(text: String, isMarked: Bool)] {
         let offsets = LampVerseOffsets(text)
-        let ranges = annotations
+        let ranges = inCodePoints(annotations, of: offsets)
             .compactMap { offsets.scalarsCoveringCharacters(from: offsets.clamped($0.start), to: offsets.clamped($0.end)) }
             .sorted { $0.lowerBound < $1.lowerBound }
         var pieces: [(text: String, isMarked: Bool)] = []

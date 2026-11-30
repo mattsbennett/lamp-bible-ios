@@ -3270,9 +3270,19 @@ enum StrongsSeptuagint {
             .filter { $0.start >= 0 && $0.end > $0.start && $0.end <= offsets.scalarCount }
             .compactMap { offsets.scalarsCoveringCharacters(from: $0.start, to: $0.end) }
             .sorted { $0.lowerBound < $1.lowerBound }
+        // Spans that overlap, as two meeting inside a letter do once
+        // rounded, are marked as one.
+        var merged: [Range<Int>] = []
+        for span in wanted {
+            if let last = merged.last, span.lowerBound < last.upperBound {
+                merged[merged.count - 1] = last.lowerBound..<max(last.upperBound, span.upperBound)
+            } else {
+                merged.append(span)
+            }
+        }
         var marked = ""
         var cursor = 0
-        for span in wanted where span.lowerBound >= cursor {
+        for span in merged {
             marked += offsets.string(cursor..<span.lowerBound) + "<mark>" + offsets.string(span) + "</mark>"
             cursor = span.upperBound
         }
@@ -3309,8 +3319,14 @@ enum StrongsSeptuagint {
             guard let scalars = offsets.scalarsCoveringCharacters(from: span.start, to: span.end),
                   let lower = offsets.characterOffset(ofScalar: scalars.lowerBound),
                   let upper = offsets.characterOffset(ofScalar: scalars.upperBound),
-                  upper > lower, lower >= (ranges.last?.upperBound ?? 0) else { continue }
-            ranges.append(lower..<upper)
+                  upper > lower else { continue }
+            // One overlapping the last, as two meeting inside a letter do
+            // once rounded, is marked with it.
+            if let last = ranges.last, lower < last.upperBound {
+                ranges[ranges.count - 1] = last.lowerBound..<max(last.upperBound, upper)
+            } else {
+                ranges.append(lower..<upper)
+            }
         }
         let runs = isInterlinear
             ? LampSeptuagintSection.interlinearRuns(in: text)
