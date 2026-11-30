@@ -157,20 +157,104 @@ final class ReaderPlacesTests: XCTestCase {
         XCTAssertFalse(PreviewSheet.isNamedByLamp(strongs, hostNamesByLamp: true))
     }
 
-    /// A link from outside to a psalm title's note opens the reader at the
-    /// psalm's verse 1, not at a verse 0 it would never find, until that
-    /// route asks `ReaderPlaces`. A verse link to a title keeps it: a
-    /// preview's arrow sends one already resolved, held where it opens.
+    /// A commentary link from outside whose commentary isn't installed
+    /// opens its passage where `ReaderPlaces` says, in the reader's
+    /// translation: a psalm's title at its verse 0 where that translation
+    /// holds one, at verse 1 where it doesn't. A verse link to a title keeps
+    /// it: a preview's arrow sends one already resolved.
     @MainActor
-    func testALinkFromOutsideToAPsalmsTitleOpensItsVerseOne() throws {
+    func testALinkFromOutsideOpensItsPassageWhereTheReadersTranslationShowsIt() async throws {
+        let titled = try installTranslation("titled", verses: Self.psalm3(withTitleRow: true))
+        let untitled = try installTranslation("untitled", verses: Self.psalm3(withTitleRow: false))
+        let module = "places-absent-\(UUID().uuidString.prefix(8).lowercased())"
+        let url = try XCTUnwrap(URL(string: "lampbible://commentary?module=\(module)&sv=19003000"))
+        let link = try XCTUnwrap(DeepLinkManager.commentaryLink(in: url))
+        for (translation, verse) in [(titled, 19_003_000), (untitled, 19_003_001)] {
+            guard case .reader(let start, let shown) = try await DeepLinkManager.commentaryRoute(
+                link, readerTranslationID: translation, fontSize: 17
+            ) else { return XCTFail(translation) }
+            XCTAssertEqual(start, verse, translation)
+            XCTAssertEqual(shown, translation)
+        }
+        // Nowhere in a translation without the psalm: nothing opens.
+        let gospel = try installTranslation("gospel", verses: [43_003_016])
+        guard case .nowhere = try await DeepLinkManager.commentaryRoute(link, readerTranslationID: gospel, fontSize: 17) else {
+            return XCTFail("a passage the reader can't show opened")
+        }
+
         let manager = DeepLinkManager.shared
         defer { manager.clearPending() }
-        manager.handleURL(try XCTUnwrap(URL(string: "lampbible://commentary?module=esvsb&sv=19003000")))
-        XCTAssertEqual(manager.pendingVerseId, 19_003_001)
-        manager.handleURL(try XCTUnwrap(URL(string: "lampbible://commentary?module=esvsb&sv=19003002")))
-        XCTAssertEqual(manager.pendingVerseId, 19_003_002)
         manager.handleURL(try XCTUnwrap(URL(string: "lampbible://verse/19003000")))
         XCTAssertEqual(manager.pendingVerseId, 19_003_000)
+    }
+
+    /// A verse from a Strong's analysis in one translation opens in a reader
+    /// showing another where core says: a psalm's title kept as verse 0 at
+    /// verse 1 in a reader keeping it as a heading. In the same translation
+    /// it opens where it is, even numbered otherwise than English.
+    func testAnAnalysisVerseOpensWhereTheHostsReaderShowsIt() async throws {
+        let titled = try installTranslation("titled", verses: Self.psalm3(withTitleRow: true))
+        let untitled = try installTranslation("untitled", verses: Self.psalm3(withTitleRow: false))
+        let hebrew = try installTranslation("hebrew", versification: "org", verses: [19_051_003])
+        let source = ReaderSource(reference: 19_003_000, translationID: titled)
+        let toUntitled = await ReaderDestination.start(of: source, in: untitled)
+        let toTitled = await ReaderDestination.start(of: source, in: titled)
+        let hebrewInItself = await ReaderDestination.start(
+            of: ReaderSource(reference: 19_051_003, translationID: hebrew), in: hebrew
+        )
+        XCTAssertEqual(toUntitled, 19_003_001)
+        XCTAssertEqual(toTitled, 19_003_000)
+        XCTAssertEqual(hebrewInItself, 19_051_003)
+    }
+
+    /// A Septuagint row opens from its Hebrew reference, not the verse it
+    /// previews. Hebrew Psalm 3:1 is the title; in a translation keeping the
+    /// title as a heading the row previews 3:1 there. Opened in a reader
+    /// numbered as the Hebrew, the row lands on the title at 3:1; mapped
+    /// again from the preview, it would land on 3:2 (found by Codex).
+    func testASeptuagintRowOpensFromItsHebrewReference() async throws {
+        let untitled = try installTranslation("untitled", verses: Self.psalm3(withTitleRow: false))
+        let hebrew = try installTranslation("hebrew", versification: "org", verses: [19_003_001, 19_003_002])
+        let row = SeptuagintLoader.Verse(
+            reference: 19_003_001, opensAt: 19_003_001, isTitle: true, hebrewTranslationID: hebrew
+        )
+        let source = row.readerSource(shownIn: untitled)
+        XCTAssertEqual(source, ReaderSource(reference: 19_003_001, translationID: hebrew))
+        let fromRow = await ReaderDestination.start(of: source, in: hebrew)
+        let fromPreview = await ReaderDestination.start(
+            of: ReaderSource(reference: row.shownReference, translationID: untitled), in: hebrew
+        )
+        XCTAssertEqual(fromRow, 19_003_001)
+        XCTAssertEqual(fromPreview, 19_003_002, "the case the Hebrew reference avoids")
+        // Before the Hebrew is read, the verse shown.
+        XCTAssertEqual(
+            SeptuagintLoader.Verse(reference: 19_003_001).readerSource(shownIn: untitled),
+            ReaderSource(reference: 19_003_001, translationID: untitled)
+        )
+    }
+
+    /// Open in Reader is offered only once the verse is found in the host's
+    /// reader: not while that is read, and not where the reader has nowhere
+    /// to show it (an Old Testament verse in a New Testament alone), so the
+    /// preview stays open to read.
+    func testOpenInReaderIsHiddenWhereThereIsNowhereToGo() async throws {
+        let titled = try installTranslation("titled", verses: Self.psalm3(withTitleRow: true))
+        let gospel = try installTranslation("gospel", verses: [43_003_016])
+        let key = VersePreviewSheet.StartKey(
+            source: ReaderSource(reference: 19_003_001, translationID: titled), readerTranslationID: gospel
+        )
+        let nowhere = await ReaderDestination.start(of: key.source, in: gospel)
+        XCTAssertNil(nowhere)
+        XCTAssertNil(VersePreviewSheet.openStart(nil, for: key), "offered before it was read")
+        XCTAssertNil(VersePreviewSheet.openStart((key, nowhere), for: key), "offered with nowhere to go")
+
+        let there = VersePreviewSheet.StartKey(
+            source: ReaderSource(reference: 19_003_001, translationID: titled), readerTranslationID: titled
+        )
+        let start = await ReaderDestination.start(of: there.source, in: titled)
+        XCTAssertEqual(VersePreviewSheet.openStart((there, start), for: there), 19_003_001)
+        // Read for another verse or reader: not this one's.
+        XCTAssertNil(VersePreviewSheet.openStart((there, start), for: key))
     }
 
     /// A writing's link picker saves a passage naming no translation, so it

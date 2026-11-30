@@ -232,6 +232,32 @@ final class CommentaryLinkReadTests: XCTestCase {
         try? image.pngData()?.write(to: folder.appendingPathComponent("note-sheet.png"))
     }
 
+    /// A commentary link from outside the app, handed to the deep-link
+    /// manager as the system hands it, opens its note in the link sheet at
+    /// the root, at the anchor's block, and moves no reader.
+    @MainActor
+    func testACommentaryLinkFromOutsideOpensItsNote() async throws {
+        let id = try await installBoth("LNKX")[1]
+        let manager = DeepLinkManager.shared
+        manager.pendingCommentaryPage = nil
+        manager.clearPending()
+        defer {
+            manager.pendingCommentaryPage = nil
+            manager.clearPending()
+        }
+        let url = try XCTUnwrap(URL(string: "lampbible://commentary?module=\(id)&sv=43001001&unit=prologue&anchor=sign-jars"))
+        manager.handleURL(url, readerTranslationID: bundledID("KJV"))
+        let deadline = Date().addingTimeInterval(10)
+        while manager.pendingCommentaryPage == nil, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        guard case .note(let page)? = manager.pendingCommentaryPage else {
+            return XCTFail("no note sheet: \(String(describing: manager.pendingCommentaryPage))")
+        }
+        XCTAssertEqual(Self.describe(.note(page.note)), "note The First Sign (2) @ 1.0 [\"Prologue\"]")
+        XCTAssertNil(manager.pendingVerseId)
+    }
+
     /// A module this database doesn't hold is left to the next, with only
     /// the book lookup made: core's resolver would answer its passage here.
     /// Held by neither database, the link opens its passage.

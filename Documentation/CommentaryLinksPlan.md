@@ -3,6 +3,48 @@
 What the phone does with a link a module, a writing or a commentary names,
 item by item, with what each left open.
 
+## Decisions
+
+Taken with the plan (the lead's recommended options):
+
+- A linked commentary unit opens in a **note sheet**; the sheet's arrow goes
+  to the reader at the unit's passage with the panel on that commentary,
+  landed on the **row** (not the block inside it).
+- A note link to a commentary not installed opens its **passage**, in the
+  host's preview, in Lamp's numbering.
+- Front matter opens P3's pages in the same sheet (it drew no link until P3).
+- No `lampbible` link in module text goes to the system.
+- A verse link naming a translation is in that translation's numbering and
+  opens unmapped; one naming none is English and goes through `readerOpens`
+  (core-56). A jump into the reader from a translation's own text carries
+  that translation, and the host, which knows its reader's, maps it.
+
+| Link | Opens |
+|---|---|
+| Citation with no target; verse link | Verse preview, shown and left by `readerOpens` |
+| "See note on…" scripture run | Note sheet |
+| Commentary place resolving to a unit | Note sheet, at its block and child |
+| The same resolving to a passage, or commentary not installed | Verse preview |
+| Front matter | P3's page in the sheet, or "missing section" |
+| Book place, from the panel or note sheet | `BookModuleView` as a full-screen cover, or P1's alert |
+| Commentary link in a writing | Note sheet over the writing (item 7) |
+| Commentary link from outside the app | Note sheet over the current screen; a passage in a reader (item 7) |
+
+## Items 2–3: one reading of a link, one read of where it goes
+
+`ModuleTextLink` (`Lamp Bible/Data/ModuleTextLink.swift`) reads every link
+a module's text holds; `CommentaryLinkRead` / `CommentaryLinkOpener`
+(`Lamp Bible/Data/CommentaryLinkRead.swift`) find which database holds the
+module (bundled first, by bytes), ask core's `resolve` there, and read the
+landing row's page to pick the unit by `unitID` and its trail.
+
+Core 5a20973 (`LampCommentaryReader.page(…, chapterNumber: Int?, …)`, nil
+reading the book's units filed under no whole chapter with their missing
+parents) is taken: `pagedUnit` passes the row's chapter straight through, so
+a unit filed under no chapter opens its note with its trail where it fell
+back to its passage. Test: `CommentaryLinkReadTests.testAUnitFiledUnderNoChapterOpensItsNote`
+(bit: with the old `guard let chapter` both installs gave "passage 43001001").
+
 ## Item 1: a passage Lamp names opens where `readerOpens` says
 
 Lamp names a passage in the English scheme: a commentary's citations and
@@ -39,15 +81,10 @@ X's own numbering and opens unmapped in X (core-56).
   lost the verse-0 rule with the copy). Search, cross-reference and lexicon
   previews are unchanged. A writing's link picker, which saves a passage
   naming no translation, offers the English scheme's chapters and verses.
-- Interim: a commentary link from outside (`DeepLinkManager.handleURL`) to
-  a verse 0 opens the reader at verse 1, the old rule kept for that route
-  alone (the reader never settles on a verse 0 it lacks), until item 7 asks
-  `ReaderPlaces` in the reader's translation. So from outside, a psalm
-  title's note lands on verse 1 even in a translation with a title row. A
-  verse link keeps its verse 0: a writing's preview arrow sends one it has
-  already resolved in the reader's translation.
-- Left: `StrongsAnalysisView`'s verse-0 copy stays until core's
-  `readerOpens(_:through:from:in:holds:)` lands.
+- A commentary link from outside (`DeepLinkManager.handleURL`) no longer
+  takes the old verse-1 rule: item 7 sends it through the opener, its
+  passage through `ReaderPlaces` in the reader's translation.
+- `StrongsAnalysisView`'s verse-0 copy went with core d48d565 (below).
 
 ### Review (Codex, against eb47625)
 
@@ -75,16 +112,13 @@ from an analysis in another translation goes through
 `ReaderPlaces.opens(_:from:in:)` into the window reader's translation: a
 title the reader keeps only as a heading opens at verse 1.
 
-Taken back after a second review: the arrow into the reader from an
-analysis in another translation. The view can't know the reader's
-translation (standalone Search opens its own reader in the search's), so it
-mapped into the wrong one, and mapped a Septuagint row's verse twice. Two
-rounds finding the same class means the navigation itself must carry the
-numbering it's in, for the host to map; that goes with item 7 (every jump
-into the reader through `ReaderPlaces`). Until then, opening in the reader
-from an analysis in another translation passes the verse as numbered
-there, as before this change; for a psalm's title that translation keeps
-as verse 0, a reader keeping it as a heading finds no verse 0.
+Taken back after a second review, and redone with item 7: the arrow into
+the reader from an analysis in another translation. The view can't know
+the reader's translation (standalone Search opens its own reader in the
+search's), so it mapped into the wrong one, and mapped a Septuagint row's
+verse twice. Two rounds finding the same class meant the navigation itself
+must carry the numbering it's in, for the host to map: see "Navigation
+carries its numbering" under item 7.
 
 Review (Codex, two P2s fixed as above). Left:
 - **A row's marked snippet and the verse it opens can differ** where the
@@ -186,3 +220,120 @@ Left:
   cancelled when the reader moves on.** Trigger: a section change during
   the few milliseconds a link's read takes. Impact: the note sheet opens
   over the new section. Stays: the user tapped it, and the read is short.
+
+## Item 6: from the note sheet to the reader and the panel's row
+
+- The note page's arrow (`CommentaryNotePageView`, "Open in Reader") shows
+  once the note's passage is found, off main (`readReaderStart`, a child of
+  the page's task, kept for its key), by `ReaderPlaces` in the reader's
+  translation: the host's word, else the window's, else the previews'
+  (`PreviewSheet.departureTranslation`). Hidden where the host gives no
+  reader, the volume names no series (the panel couldn't show it), or the
+  passage has nowhere to open.
+- Tapped, it sets `selectedCommentarySeries`, `toolPanelMode = .commentary`
+  and `notesPanelVisible`, asks `CommentaryLandings.shared.land(series:bookNumber:unitID:)`
+  (`Lamp Bible/Data/CommentaryLanding.swift`), closes the sheet and moves
+  the reader to the start.
+- The panel computes `commentaryLanding(in:)` only on rows published for
+  the request it shows (`commentaryRowsRequest == commentaryRequest`) and
+  for the landing's series and book; `UIKitVerseList(landing:onLanded:)`
+  scrolls to the index once per serial, after its own list-change verse
+  scroll, and once laid out (a second pass after self-sizing). Made, the
+  landing is cleared; one not made within 15 s (`CommentaryLanding.patience`)
+  is dropped, so coming to that chapter later doesn't jump.
+- `CommentaryPanelPages.rowIndex(holding:in:)`: the row whose unit, or one of
+  whose folded units (`CommentaryPanelRow.foldedUnitIDs`, core's `Row.trail`),
+  has the id, by `LampExactID`. Printed order, labels and the list's items
+  are untouched.
+- `UIKitVerseListController.scrollToVerse` does nothing when the row at the
+  reading line (`indexAtReadingLine`) already starts at that verse.
+
+Tests (each bit): `CommentaryLandingTests` — the second of two rows at one
+verse (bit: landing on the first row at the unit's verse gave 0), a
+title-only unit on the row whose trail holds it (bit: without the folded
+ids, nil), ids by bytes (bit: Swift `==` gave 0), a landing's series, book
+and staleness. `CommentaryLandingListTests` hosts the real list in a window:
+it lands on row 2, the second at 1:5, and `scrollToVerse(1:5)` leaves it
+there (bit: without the no-op, it pulled back to row 1).
+
+Seen: the hosted list's frame after landing (row 2, "verse 5", at the top
+under the inset), and the note sheet rendered with its arrow beside Close
+(`CommentaryLinkReadTests.testTheNoteSheetDrawsItsArrow`, drawn to
+`/tmp/p4y-landing` on the test host). Not seen: the whole trip in the app
+(sheet → reader → panel scrolled), which needs a commentary installed in a
+running app on a simulator; the parts are each seen or pinned above.
+
+## Item 7: links from outside, links in writings, and navigation that carries its numbering
+
+- `DeepLinkManager.handleURL(_:readerTranslationID:)` (`Lamp Bible/LampBibleApp.swift`)
+  takes a commentary place (`DeepLinkManager.commentaryLink(in:)`, by
+  `ModuleTextLink`) before the verse parser, and reads it off main
+  (`commentaryRoute`, request-counted, a later link cancelling the last):
+  a note or front-matter page is `pendingCommentaryPage`, presented by
+  `ContentView` as `pendingReaderChat` is; a missing section is
+  `pendingCommentaryAlert`; a passage opens a reader where `ReaderPlaces`
+  puts it in the reader's translation (the scene's last, passed from
+  `ContentBootstrapView`, else the default), with that translation, so a
+  psalm's title opens at its verse 0 where that translation holds one, and
+  at verse 1 where it doesn't. Item 1's verse-1 rule for this route is gone.
+  The root sheet's arrows open a reader the same way (`openReader(at:translationID:)`).
+- `DevotionalView` opens a commentary link in a writing through the opener:
+  the note sheet over the writing, its passage in the writing's preview.
+- `LampbibleURL` has no commentary case: a commentary URL parses to nil.
+
+### Navigation carries its numbering
+
+- `ReaderSource(reference:translationID:)`: a verse as the translation it was
+  shown in numbers it. `ReaderDestination(translationID:open:)`: the host's
+  reader, the translation it shows and how to go there;
+  `ReaderDestination.start(of:in:)` maps through
+  `ReaderPlaces.opens(_:from:in:)` off main.
+- `StrongsAnalysisSheet` / `StrongsAnalysisView` take `reader:` in place of
+  `onNavigateToVerse`. `VersePreviewSheet` takes `reader:` and `source:` in
+  place of `onOpen`, resolves the start before offering Open in Reader
+  (`openStart(_:for:)`), so the preview stays open when there is nowhere to
+  go.
+- A Septuagint row passes its Hebrew reference and the Hebrew text
+  (`SeptuagintLoader.Verse.readerSource(shownIn:)`, `hebrewTranslationID`
+  filled as the rows are read), not the verse it previews.
+- Hosts name their reader: standalone Search its own reader in the search's
+  translation (or, for results shown from another translation, that one);
+  Search as a sheet the reader it was opened over (its translation is the
+  search's); the lexicon sheet `readerTranslationId ?? translationId`, the
+  panel passing the window's reader translation and the note sheet its
+  arrow's. A lexicon entry's own references still go to the reader as
+  numbered (Lamp's), as before.
+
+Answers Codex's round 2 on the earlier attempt: the destination translation
+comes from each host (standalone Search maps into the search's); a
+Septuagint row maps from its Hebrew reference; Open in Reader appears only
+once a destination is found.
+
+Tests (each bit): `CommentaryLinkReadTests.testACommentaryLinkFromOutsideOpensItsNote`
+(a URL through `handleURL` gives the note sheet; bit: without the commentary
+branch no sheet came); `Lamp_BibleTests.testCommentaryLinksAreNotVerseLinks`
+(bit: with the old case the parser gave a verse); `ReaderPlacesTests`:
+`testALinkFromOutsideOpensItsPassageWhereTheReadersTranslationShowsIt`
+(bit: an unmapped passage gave 19003000 in a translation without the title
+row), `testAnAnalysisVerseOpensWhereTheHostsReaderShowsIt` (bit: mapping
+from English lost Hebrew 51:3 in its own translation: nil), `testASeptuagintRowOpensFromItsHebrewReference`
+(bit: the shown verse gave 3:2), `testOpenInReaderIsHiddenWhereThereIsNowhereToGo`
+(bit: offering the raw verse at once showed the button before the read and
+with nowhere to go).
+
+## Measurement
+
+Item 3's open question, an anchor absent under a top-level section (core
+reads the rows below one at a time), measured once on ESVSB's module file
+with core's `resolve` (core 5a20973, release build, on the Mac, load ~3.9,
+no other build running; 5 timed runs after one traced):
+
+| Link | Statements | Median |
+|---|---|---|
+| Genesis 1:1–11:26 section, anchor absent | 20 | 2.0 ms |
+| Psalm 2 section, anchor absent | 9 | 0.3 ms |
+| Either section, no anchor | 3 | 0.1 ms |
+
+Genesis's opening section, ESVSB's largest kind, costs 20 statements and
+2 ms: no index is wanted. A phone runs Debug builds of the app but core's
+statements are SQLite's, so the count, not the Swift, is what scales.

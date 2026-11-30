@@ -30,6 +30,14 @@ struct ContentView: View {
     /// A writing a link opened from anywhere but another writing.
     @State private var linkedWriting: LinkedWriting?
     @Environment(\.scenePhase) private var scenePhase
+    /// The translation this scene's reader last showed: a commentary link
+    /// from outside opens the reader in it.
+    @SceneStorage("readerTranslationId") private var sceneReaderTranslationID: String = ""
+
+    /// The translation a reader opened from the link sheet shows.
+    private var linkReaderTranslationID: String {
+        sceneReaderTranslationID.isEmpty ? UserDatabase.shared.getSettings().readerTranslation : sceneReaderTranslationID
+    }
 
     var body: some View {
         PlanView()
@@ -96,6 +104,20 @@ struct ContentView: View {
             .sheet(item: $deepLinkManager.pendingReaderChat) { _ in
                 ReaderChatSheet()
             }
+            // A commentary link from outside: its note over whatever screen
+            // Lamp is on, as a reader chat is; a verse, or the note's arrow,
+            // opens a reader as a verse link does, in the scene's
+            // translation, which the sheet maps the note's passage into.
+            .sheet(item: $deepLinkManager.pendingCommentaryPage) { page in
+                let reader = linkReaderTranslationID
+                CommentaryLinkSheet(
+                    root: page,
+                    translationID: reader,
+                    readerTranslationID: reader,
+                    onNavigateToVerse: { verse in deepLinkManager.openReader(at: verse, translationID: reader) }
+                )
+            }
+            .bookPlaceAlert($deepLinkManager.pendingCommentaryAlert)
             .sheet(item: $linkedWriting) { linked in
                 LinkedWritingSheet(linked: linked)
             }

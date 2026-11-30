@@ -5,6 +5,7 @@
 //  Created by Matthew Bennett on 2023-10-14.
 //
 
+import LampCore
 import SwiftUI
 import UserNotifications
 import UIKit
@@ -44,6 +45,27 @@ class DeepLinkManager: ObservableObject {
         let id: String
     }
 
+    /// The link sheet a commentary link from outside opened, over whatever
+    /// screen Lamp is on: the note, or a section of front matter.
+    @Published var pendingCommentaryPage: CommentaryLinkPage? = nil
+    /// A commentary link's front-matter section the installed volume lacks.
+    @Published var pendingCommentaryAlert: BookPlaceAlert? = nil
+    /// Which commentary link's read is the latest: a later link supersedes
+    /// one still being read.
+    private var commentaryRequest = 0
+    private var commentaryTask: Task<Void, Never>?
+
+    /// What a commentary link from outside opens.
+    enum CommentaryRoute {
+        /// The note or front-matter page, or the missing section's alert.
+        case opening(CommentaryLinkOpening)
+        /// Its passage, in a reader showing `translationID`, at the verse
+        /// where `ReaderPlaces` opens it there.
+        case reader(verse: Int, translationID: String)
+        /// A passage the reader's translation has nowhere to show: nothing.
+        case nowhere
+    }
+
     /// Where a tapped notification of a finished turn leads: a writing's
     /// assistant, over the writing; or a reader chat, in a sheet. Nothing,
     /// with the AI features turned off since.
@@ -60,7 +82,9 @@ class DeepLinkManager: ObservableObject {
 
     private init() {}
 
-    func handleURL(_ url: URL) {
+    /// `readerTranslationID`: the translation a reader opened from here
+    /// shows, the scene's last reader's; nil for the reader's default.
+    func handleURL(_ url: URL, readerTranslationID: String? = nil) {
         // A deck is read, not installed, so it takes its own route rather than
         // the module importer's.
         if url.isFileURL && url.pathExtension.lowercased() == "lampdeck" {
@@ -71,6 +95,15 @@ class DeepLinkManager: ObservableObject {
         // Handle .lamp file imports from external sources
         if url.isFileURL && ["lamp", "json"].contains(url.pathExtension.lowercased()) {
             pendingFileImportURL = url
+            return
+        }
+
+        // A commentary's place: its note, through the opener, in the sheet
+        // at the root; its passage where the reader's translation shows it.
+        if let link = Self.commentaryLink(in: url) {
+            let translation = readerTranslationID.flatMap { $0.isEmpty ? nil : $0 }
+                ?? UserDatabase.shared.getSettings().readerTranslation
+            openCommentary(link, readerTranslationID: translation)
             return
         }
 
@@ -85,16 +118,7 @@ class DeepLinkManager: ObservableObject {
                 ((try? TranslationDatabase.shared.getTranslation(id: id)) ?? nil) == nil ? nil : id
             }
             print("DeepLinkManager: Navigating to verse \(verseId), translation: \(availableTranslationId ?? "default")")
-            // A commentary's note on a psalm's title, verse 0 in the English
-            // scheme, opens at verse 1 below it: the reader finds no verse 0
-            // in most translations and would never settle. Until this route
-            // asks `ReaderPlaces` in the reader's translation (P4 item 7). A
-            // verse link is left as it is: a preview's arrow sends one it has
-            // already resolved in the reader's translation, a held title too.
-            let unresolvedTitle = url.host?.lowercased() == "commentary" && verseId % 1_000 == 0
-            pendingVerseId = unresolvedTitle ? verseId + 1 : verseId
-            pendingTranslationId = availableTranslationId
-            pendingPlanMode = false
+            openReader(at: verseId, translationID: availableTranslationId)
         case .reading(let verseId, let endVerseId, let openExternal):
             if openExternal {
                 print("DeepLinkManager: Opening reading in external app sv=\(verseId)")
@@ -112,6 +136,65 @@ class DeepLinkManager: ObservableObject {
         case .external(let externalUrl):
             print("DeepLinkManager: External URL not handled: \(externalUrl)")
         }
+    }
+
+    /// The commentary place `url` names, as module text reads a link
+    /// (`ModuleTextLink`); nil for any other.
+    nonisolated static func commentaryLink(in url: URL) -> LampApplicationLink? {
+        guard case .commentaryPlace(let link) = ModuleTextLink(url) else { return nil }
+        return link
+    }
+
+    /// Opens a reader at `verse`, in `translationID` (nil: the reader's
+    /// default), as a verse link does.
+    func openReader(at verse: Int, translationID: String?) {
+        pendingVerseId = verse
+        pendingTranslationId = translationID
+        pendingPlanMode = false
+    }
+
+    /// Reads where a commentary link from outside goes, off the main actor,
+    /// and opens it, unless another link came meanwhile.
+    private func openCommentary(_ link: LampApplicationLink, readerTranslationID: String) {
+        commentaryRequest += 1
+        let request = commentaryRequest
+        commentaryTask?.cancel()
+        let fontSize = Double(LampToolText.current.size)
+        commentaryTask = Task { [weak self] in
+            guard let route = try? await Self.commentaryRoute(link, readerTranslationID: readerTranslationID, fontSize: fontSize),
+                  let self, !Task.isCancelled, request == self.commentaryRequest else { return }
+            self.commentaryTask = nil
+            switch route {
+            case .opening(let opening):
+                if let page = opening.page {
+                    pendingCommentaryPage = page
+                } else if let alert = opening.alert {
+                    pendingCommentaryAlert = alert
+                }
+            case .reader(let verse, let translationID):
+                openReader(at: verse, translationID: translationID)
+            case .nowhere:
+                break
+            }
+        }
+    }
+
+    /// Where a commentary link from outside goes: what the link sheet's
+    /// opener reads (`CommentaryLinkOpener.read`); for a passage, the verse
+    /// where `ReaderPlaces` opens it in the reader's translation, a psalm's
+    /// title at its verse 0 where that translation holds one, at verse 1
+    /// where it doesn't. Reads, off the main actor; throws only when
+    /// cancelled.
+    @concurrent nonisolated static func commentaryRoute(
+        _ link: LampApplicationLink, readerTranslationID: String, fontSize: Double
+    ) async throws -> CommentaryRoute {
+        let opening = try await CommentaryLinkOpener.read(link, fontSize: fontSize)
+        guard case .passage(let reference, let endReference) = opening else { return .opening(opening) }
+        try Task.checkCancellation()
+        guard let start = ReaderPlaces.opens(reference, through: endReference, in: readerTranslationID)?.start else {
+            return .nowhere
+        }
+        return .reader(verse: start, translationID: readerTranslationID)
     }
 
     func clearPending() {
@@ -210,6 +293,9 @@ private struct ContentBootstrapView: View {
     /// act on them only hear of a change, so set before those screens exist
     /// they would be lost. Handed on once the content has appeared.
     @State private var heldURLs: [URL] = []
+    /// The translation this scene's reader last showed, which a reader a
+    /// link opens shows.
+    @SceneStorage("readerTranslationId") private var sceneReaderTranslationID: String = ""
 
     var body: some View {
         ZStack {
@@ -230,7 +316,7 @@ private struct ContentBootstrapView: View {
                         // two handed over at once would leave only the last.
                         for (index, url) in urls.enumerated() {
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05 + 0.6 * Double(index)) {
-                                DeepLinkManager.shared.handleURL(url)
+                                DeepLinkManager.shared.handleURL(url, readerTranslationID: sceneReaderTranslationID)
                             }
                         }
                     }
@@ -243,7 +329,7 @@ private struct ContentBootstrapView: View {
         }
         .onOpenURL { url in
             if isReady {
-                DeepLinkManager.shared.handleURL(url)
+                DeepLinkManager.shared.handleURL(url, readerTranslationID: sceneReaderTranslationID)
             } else {
                 heldURLs.append(url)
             }

@@ -42,13 +42,9 @@ enum LampbibleURL {
             return .writing(id: id)
         case .reader(let reference?, let translationID):
             return .verse(verseId: reference, endVerseId: nil, translationId: installed(translationID))
-        case .commentaryPassage(_, let reference, let endReference, _, _, _):
-            // Until the reader can open a commentary's note, its passage, as
-            // a scripture link between notes opens: in the English scheme,
-            // so where it opens in a translation (a psalm's title, verse 0,
-            // included) is `ReaderPlaces`' to say, once it knows which.
-            return .verse(verseId: reference, endVerseId: endReference, translationId: nil)
-        case .reader, .book, .commentaryFrontMatter, .section, .moduleFile, .dataFile:
+        case .reader, .book, .commentaryPassage, .commentaryFrontMatter, .section, .moduleFile, .dataFile:
+            // A commentary place opens its note through `CommentaryLinkOpener`
+            // (`ModuleTextLink.commentaryPlace`), asked before this.
             return nil
         }
     }

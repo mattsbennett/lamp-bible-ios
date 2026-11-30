@@ -181,6 +181,12 @@ struct DevotionalView: View {
     @State private var previewState: PreviewSheetState? = nil
     /// Another writing a link in this one opened.
     @State private var linkedWriting: LinkedWriting? = nil
+    /// Reads where a commentary link in the writing goes, off main.
+    @State private var commentaryLinks = CommentaryLinkOpener()
+    /// The link sheet a commentary link opened: its note, or front matter.
+    @State private var commentaryLinkPage: CommentaryLinkPage? = nil
+    /// A commentary link's front-matter section the volume lacks.
+    @State private var commentaryPlaceAlert: BookPlaceAlert? = nil
     @State private var allDevotionalItems: [PreviewItem] = []
 
     // Link editor state
@@ -410,6 +416,20 @@ struct DevotionalView: View {
         .sheet(item: $linkedWriting) { linked in
             LinkedWritingSheet(linked: linked, onNavigateToVerse: onNavigateToVerse)
         }
+        .sheet(item: $commentaryLinkPage) { page in
+            CommentaryLinkSheet(
+                root: page,
+                translationID: UserDatabase.shared.getSettings().readerTranslation,
+                onNavigateToVerse: onNavigateToVerse ?? { verseId in
+                    // As the preview's arrow: a verse link, naming no
+                    // translation, opens the reader in its own.
+                    if let url = buildVerseURL(verseId: verseId, translationId: nil) {
+                        openURL(url)
+                    }
+                }
+            )
+        }
+        .bookPlaceAlert($commentaryPlaceAlert)
         .sheet(item: $previewState) { state in
             let itemTranslationId = state.currentItem.translationId
             let effectiveTranslationId = itemTranslationId ?? UserDatabase.shared.getSettings().readerTranslation
@@ -2218,6 +2238,11 @@ struct DevotionalView: View {
 
     /// Handle link tap by parsing lampbible:// URLs and showing preview sheet
     private func handleLinkTap(url: URL) {
+        // A commentary's place: its note in the link sheet, read off main.
+        if case .commentaryPlace(let link) = ModuleTextLink(url) {
+            openCommentaryPlace(link)
+            return
+        }
         // Parse the URL to determine type
         guard let lampbibleUrl = LampbibleURL.parse(url) else {
             // Unknown format - try to open as external URL
@@ -2236,6 +2261,22 @@ struct DevotionalView: View {
             openLinkedWriting(id: id)
         case .external(let externalUrl):
             UIApplication.shared.open(externalUrl)
+        }
+    }
+
+    /// A commentary place a writing links to: its note, or a section of front
+    /// matter, in the link sheet; a section not there said to be missing;
+    /// its passage, where the commentary has no unit there or isn't
+    /// installed, in the writing's preview, in Lamp's numbering.
+    private func openCommentaryPlace(_ link: LampApplicationLink) {
+        commentaryLinks.open(link, fontSize: Double(LampToolText.current.size)) { opening in
+            if let page = opening.page {
+                commentaryLinkPage = page
+            } else if let alert = opening.alert {
+                commentaryPlaceAlert = alert
+            } else if case .passage(let reference, let endReference) = opening {
+                handleScriptureTap(sv: reference, ev: endReference, translationId: nil)
+            }
         }
     }
 
