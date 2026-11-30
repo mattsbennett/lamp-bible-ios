@@ -1,5 +1,6 @@
 import XCTest
 import LampCore
+import LampModuleKit
 import SwiftUI
 import UIKit
 @testable import Lamp_Bible
@@ -210,7 +211,7 @@ final class CommentaryLandingTests: XCTestCase {
     /// 2 is still away.
     @MainActor
     func testALandingOnACoveredChapterIsAtHome() throws {
-        let hebrew = CommentaryReaderNumbering(translationID: "hebrew", versification: .standard(.original), titleRows: [])
+        let hebrew = CommentaryReaderNumbering(translationID: "hebrew", versification: .standard(.original))
         let reader = hebrew.place(book: 39, chapters: 3...3)
         XCTAssertEqual(reader.shown, [CommentaryChapter(book: 39, chapter: 3), CommentaryChapter(book: 39, chapter: 4)])
         let malachi4 = try Self.landing(Self.note(book: 39, chapter: 4), start: 39_003_019)
@@ -229,23 +230,75 @@ final class CommentaryLandingTests: XCTestCase {
         XCTAssertEqual(malachi2.take(series: "Notes", reader: reader), .away)
     }
 
-    /// A row's verse moves the reader only within the chapters it has
-    /// loaded: beside the Septuagint's Ezra 13, the English Nehemiah 3:1
-    /// is its 13:1, but Nehemiah 4:10 is its Ezra 14:4, which would land on
-    /// the end of Ezra 13 (found by Codex). And verse ids are compared raw
-    /// only where both numberings have the same verses: the Septuagint's
-    /// Genesis 35 lacks the English 35:21, whose note moves the reader
-    /// nowhere rather than to 35:20 (found by Codex).
-    func testARowsVerseMovesTheReaderOnlyWhereItOpensInItsChapters() throws {
-        let lxx = CommentaryReaderNumbering(translationID: "lxx", versification: .standard(.septuagint), titleRows: [])
+    /// One rule takes a row to the reader: the first counterpart, in the
+    /// row's passage order, of any of its verses, that the reader has laid
+    /// out; else nowhere. Each case Codex found choosing one place first and
+    /// checking it after:
+    /// - the English Isaiah 63:19 is the Russian 63:19 and 64:1: beside
+    ///   Isaiah 64, it goes to 64:1;
+    /// - a note on Joel 2:18–32 beside Brenton's Joel 3 goes to 3:1, the
+    ///   English 2:28, though it starts outside the chapter;
+    /// - a reading of Romans 14:1–23 in a text whose 14:24–26 is the English
+    ///   16:25–27 is shown the English 16, whose 16:25 goes nowhere, not to
+    ///   the unloaded 14:24;
+    /// - beside the Septuagint's Ezra 13, Nehemiah 4:10 (its Ezra 14:4) goes
+    ///   nowhere, and Nehemiah 3:1 to its 13:1;
+    /// - the Septuagint's Genesis 35 lacks 35:21: its verses are compared by
+    ///   the map, not raw ids, and the note on 35:21 goes nowhere.
+    func testARowTakesTheReaderToItsFirstCounterpartTheReaderHasLoaded() throws {
+        func loaded(_ numbering: LampVersification, _ first: Int, _ last: Int) -> (Int) -> Bool {
+            let verses = Set(numbering.verses(from: first, through: last))
+            return { verses.contains($0) }
+        }
+        let russianScheme = LampVersification.standard(.russianOrthodox)
+        let russian = CommentaryReaderNumbering(translationID: "rso", versification: russianScheme)
+        let isaiah = try XCTUnwrap(russian.verseMapping(book: 23, chapters: 64...64))
+        XCTAssertEqual(
+            isaiah.readerVerse(forRow: 23_063_019, loaded: loaded(russianScheme, 23_064_000, 23_064_999)), 23_064_001,
+            "the first counterpart alone was outside the chapter loaded"
+        )
+
+        let septuagint = LampVersification.standard(.septuagint)
+        let lxx = CommentaryReaderNumbering(translationID: "lxx", versification: septuagint)
+        let joel = try XCTUnwrap(lxx.verseMapping(book: 29, chapters: 3...3))
+        let joel3 = loaded(septuagint, 29_003_000, 29_003_999)
+        XCTAssertEqual(joel.readerVerse(forRow: 29_002_018, through: 29_002_032, loaded: joel3), 29_003_001,
+                       "a note starting before the chapter moved nothing")
+        XCTAssertNil(joel.readerVerse(forRow: 29_002_018, loaded: joel3))
+
+        let doxology = LampVersification.standard(.english).departing(by: ["ROM 14:24-26 = ROM 16:25-27"])
+        let web = CommentaryReaderNumbering(translationID: "web", versification: doxology)
+        XCTAssertEqual(web.place(book: 45, chapters: 14...14).shown.map(\.chapter), [14, 16])
+        let romans = try XCTUnwrap(web.verseMapping(book: 45, chapters: 14...14))
+        let reading = loaded(doxology, 45_014_001, 45_014_023)
+        XCTAssertNil(romans.readerVerse(forRow: 45_016_025, loaded: reading), "a verse the reading didn't load")
+        XCTAssertEqual(romans.readerVerse(forRow: 45_014_005, loaded: reading), 45_014_005)
+
         let ezra = try XCTUnwrap(lxx.verseMapping(book: 15, chapters: 13...13))
-        XCTAssertEqual(ezra.readerVerse(forRow: 16_003_001), 15_013_001)
-        XCTAssertNil(ezra.readerVerse(forRow: 16_004_010), "a note opening in Ezra 14 moved a reader at Ezra 13")
+        let ezra13 = loaded(septuagint, 15_013_000, 15_013_999)
+        XCTAssertEqual(ezra.readerVerse(forRow: 16_003_001, loaded: ezra13), 15_013_001)
+        XCTAssertNil(ezra.readerVerse(forRow: 16_004_010, loaded: ezra13), "a note opening in Ezra 14 moved a reader at Ezra 13")
 
         let genesis = try XCTUnwrap(lxx.verseMapping(book: 1, chapters: 35...35), "raw ids beside a chapter lacking a verse")
-        XCTAssertNil(genesis.readerVerse(forRow: 1_035_021))
-        XCTAssertEqual(genesis.readerVerse(forRow: 1_035_020), 1_035_020)
+        let genesis35 = loaded(septuagint, 1_035_000, 1_035_999)
+        XCTAssertNil(genesis.readerVerse(forRow: 1_035_021, loaded: genesis35))
+        XCTAssertEqual(genesis.readerVerse(forRow: 1_035_020, loaded: genesis35), 1_035_020)
         XCTAssertEqual(lxx.place(book: 1, chapters: 35...35).panelChapters.chapters, .numbered(35...35))
+
+        // A title the reader keeps as a row is loaded like a verse: the
+        // English Psalm 147:12 is the Septuagint's 147:0.
+        let psalms = try XCTUnwrap(lxx.verseMapping(book: 19, chapters: 147...147))
+        XCTAssertEqual(psalms.readerVerse(forRow: 19_147_012, loaded: { $0 == 19_147_000 || $0 == 19_147_001 }), 19_147_000)
+        // A chapter's head, as an introduction is filed, stands for its
+        // first verse: the English Malachi 4's is the original's 3:19.
+        let original = LampVersification.standard(.original)
+        let hebrew = CommentaryReaderNumbering(translationID: "org", versification: original)
+        let malachi = try XCTUnwrap(hebrew.verseMapping(book: 39, chapters: 3...3))
+        XCTAssertEqual(malachi.readerVerse(forRow: 39_004_000, loaded: loaded(original, 39_003_000, 39_003_999)), 39_003_019)
+        // The rule itself is the shape core is to take.
+        XCTAssertEqual(
+            ReaderVerseMapping.readerVerse(forEnglish: 29_002_018, through: 29_002_032, in: septuagint, loaded: joel3), 29_003_001
+        )
     }
 
     /// An away lasts while its reader and series stay, and ends for good
@@ -514,7 +567,7 @@ final class CommentaryLandingListTests: XCTestCase {
         defer {
             if let linked { defaults.set(linked, forKey: "toolPanelScrollLinked") } else { defaults.removeObject(forKey: "toolPanelScrollLinked") }
         }
-        let lxx = CommentaryReaderNumbering(translationID: "lxx", versification: .standard(.septuagint), titleRows: [])
+        let lxx = CommentaryReaderNumbering(translationID: "lxx", versification: .standard(.septuagint))
         let mapping = try XCTUnwrap(lxx.verseMapping(book: 19, chapters: 50...50))
         let verses = [19_051_001, 19_051_003, 19_051_006, 19_051_010, 19_051_014, 19_051_018]
         let controller = UIKitVerseListController<Int, AnyView>()
@@ -547,6 +600,9 @@ final class CommentaryLandingListTests: XCTestCase {
         }
         let coordinator = ScrollSyncCoordinator.shared
         coordinator.scrollEnded(from: .reader)
+        // The reader's Psalm 50, as its text lays it out.
+        coordinator.updateReaderVersePositions(Dictionary(uniqueKeysWithValues: (1...21).map { (19_050_000 + $0, CGFloat($0 * 40)) }))
+        defer { coordinator.updateReaderVersePositions([:]) }
 
         // The reader to the list.
         controller.scrollToVerse(19_050_012)
@@ -559,6 +615,11 @@ final class CommentaryLandingListTests: XCTestCase {
         // The list to the reader.
         try move(to: 2)
         XCTAssertEqual(coordinator.currentVerse, 19_050_008, "the English 51:6 opens at the reader's 50:8")
+        // A reading that stops at 50:10: the English 51:10, its 50:12, is
+        // not laid out, and moves the reader nowhere.
+        coordinator.updateReaderVersePositions(Dictionary(uniqueKeysWithValues: (1...10).map { (19_050_000 + $0, CGFloat($0 * 40)) }))
+        try move(to: 3)
+        XCTAssertEqual(coordinator.currentVerse, 19_050_008, "a verse the reader hadn't laid out was sent to it")
         coordinator.scrollEnded(from: .toolPanel)
     }
 
@@ -569,7 +630,7 @@ final class CommentaryLandingListTests: XCTestCase {
     /// (found by Codex).
     @MainActor
     func testTheClosestPrecedingRowIsFoundByVerse() throws {
-        let russian = CommentaryReaderNumbering(translationID: "rso", versification: .standard(.russianOrthodox), titleRows: [])
+        let russian = CommentaryReaderNumbering(translationID: "rso", versification: .standard(.russianOrthodox))
         let place = russian.place(book: 45, chapters: 14...16)
         XCTAssertEqual(place.shown.map(\.chapter), [14, 16, 15])
         let verses = [45_014_001, 45_016_025, 45_015_001]
