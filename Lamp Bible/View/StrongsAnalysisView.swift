@@ -3263,20 +3263,20 @@ enum StrongsSeptuagint {
     /// point, the unit a tag's offsets count; a span that doesn't fit the
     /// text read here leaves the verse unmarked rather than cut wrongly.
     static func marked(_ greek: String, at spans: [LampSeptuagintSection.Span]) -> String {
-        let scalars = Array(greek.unicodeScalars)
+        let offsets = LampVerseOffsets(greek)
+        // A span inside a Character takes in the whole of it: a mark
+        // between a letter and its accent would part them.
         let wanted = spans
-            .filter { $0.start >= 0 && $0.end > $0.start && $0.end <= scalars.count }
-            .sorted { $0.start < $1.start }
-        func text(_ range: Range<Int>) -> String {
-            String(String.UnicodeScalarView(scalars[range]))
-        }
+            .filter { $0.start >= 0 && $0.end > $0.start && $0.end <= offsets.scalarCount }
+            .compactMap { offsets.scalarsCoveringCharacters(from: $0.start, to: $0.end) }
+            .sorted { $0.lowerBound < $1.lowerBound }
         var marked = ""
         var cursor = 0
-        for span in wanted where span.start >= cursor {
-            marked += text(cursor..<span.start) + "<mark>" + text(span.start..<span.end) + "</mark>"
-            cursor = span.end
+        for span in wanted where span.lowerBound >= cursor {
+            marked += offsets.string(cursor..<span.lowerBound) + "<mark>" + offsets.string(span) + "</mark>"
+            cursor = span.upperBound
         }
-        return marked + text(cursor..<scalars.count)
+        return marked + offsets.string(cursor..<offsets.scalarCount)
     }
 
     /// A piece of an English row: plain, the word marked, or a word-order
@@ -3301,13 +3301,15 @@ enum StrongsSeptuagint {
         marks: [LampSeptuagintSection.Span],
         isInterlinear: Bool
     ) -> [EnglishPiece] {
-        let scalars = text.unicodeScalars
+        let offsets = LampVerseOffsets(text)
         var ranges: [Range<Int>] = []
         for span in marks.sorted(by: { $0.start < $1.start })
-        where span.start >= 0 && span.end > span.start && span.end <= scalars.count {
-            let lower = text.distance(from: text.startIndex, to: scalars.index(scalars.startIndex, offsetBy: span.start))
-            let upper = text.distance(from: text.startIndex, to: scalars.index(scalars.startIndex, offsetBy: span.end))
-            guard upper > lower, lower >= (ranges.last?.upperBound ?? 0) else { continue }
+        where span.start >= 0 && span.end > span.start && span.end <= offsets.scalarCount {
+            // The Characters the span touches, every one of them whole
+            guard let scalars = offsets.scalarsCoveringCharacters(from: span.start, to: span.end),
+                  let lower = offsets.characterOffset(ofScalar: scalars.lowerBound),
+                  let upper = offsets.characterOffset(ofScalar: scalars.upperBound),
+                  upper > lower, lower >= (ranges.last?.upperBound ?? 0) else { continue }
             ranges.append(lower..<upper)
         }
         let runs = isInterlinear

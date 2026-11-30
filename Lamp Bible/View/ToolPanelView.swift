@@ -5579,69 +5579,31 @@ struct VerseSheetContent: View {
     private func highlightedStrongsAttributedText(_ text: String, annotationsJson: String?, strongsNum: String) -> AttributedString {
         var result = AttributedString(" ")
 
-        // Parse annotations to find matching Strong's number ranges
-        var highlightRanges: [(start: Int, end: Int)] = []
+        // The words tagged with the key, each key a tag lists on its own, as
+        // a search finds them
+        var tagged: [VerseAnnotation] = []
         if let json = annotationsJson,
            let data = json.data(using: .utf8),
            let annotations = try? JSONDecoder().decode([VerseAnnotation].self, from: data) {
-            for annotation in annotations {
-                // Each key a tag lists on its own, as a search finds them.
-                if let strongs = annotation.data?.strongs,
-                   strongs.split(whereSeparator: { $0 == "," || $0 == ";" || $0 == "|" || $0.isWhitespace })
-                    .contains(where: { LampStrongsKey.matches(String($0), strongsNum) }) {
-                    highlightRanges.append((annotation.start, annotation.end))
-                }
+            tagged = annotations.filter { annotation in
+                annotation.data?.strongs?
+                    .split(whereSeparator: { $0 == "," || $0 == ";" || $0 == "|" || $0.isWhitespace })
+                    .contains(where: { LampStrongsKey.matches(String($0), strongsNum) }) == true
             }
         }
 
-        // If no highlights found, return plain text
-        guard !highlightRanges.isEmpty else {
-            var plain = AttributedString(text)
-            plain.font = bodyFont
-            result.append(plain)
-            return result
-        }
-
-        // Sort ranges by start position
-        let sortedRanges = highlightRanges.sorted { $0.start < $1.start }
-
-        // Build attributed string with highlights
-        var currentIndex = 0
-        for range in sortedRanges {
-            let start = max(0, min(range.start, text.count))
-            let end = max(start, min(range.end, text.count))
-
-            // Add text before highlight
-            if currentIndex < start {
-                let startIdx = text.index(text.startIndex, offsetBy: currentIndex)
-                let endIdx = text.index(text.startIndex, offsetBy: start)
-                var before = AttributedString(String(text[startIdx..<endIdx]))
-                before.font = bodyFont
-                result.append(before)
+        // Sliced by code point, as a tag's offsets count
+        for piece in TranslationVerseText.pieces(of: text, marking: tagged) {
+            var part = AttributedString(piece.text)
+            if piece.isMarked {
+                part.font = bodyFont.bold()
+                part.backgroundColor = .lampFindMatch
+                part.foregroundColor = .lampOnFindMatch
+            } else {
+                part.font = bodyFont
             }
-
-            // Add highlighted text
-            if start < end {
-                let startIdx = text.index(text.startIndex, offsetBy: start)
-                let endIdx = text.index(text.startIndex, offsetBy: end)
-                var highlight = AttributedString(String(text[startIdx..<endIdx]))
-                highlight.font = bodyFont.bold()
-                highlight.backgroundColor = .lampFindMatch
-                highlight.foregroundColor = .lampOnFindMatch
-                result.append(highlight)
-            }
-
-            currentIndex = end
+            result.append(part)
         }
-
-        // Add remaining text after last highlight
-        if currentIndex < text.count {
-            let startIdx = text.index(text.startIndex, offsetBy: currentIndex)
-            var remaining = AttributedString(String(text[startIdx...]))
-            remaining.font = bodyFont
-            result.append(remaining)
-        }
-
         return result
     }
 
