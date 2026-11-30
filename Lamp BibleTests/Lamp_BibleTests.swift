@@ -9166,6 +9166,31 @@ extension LibrarySyncPassTests {
         XCTAssertNotNil(ModuleMediaStorage.shared.commentaryMediaURL(filename: "plate.jpg", moduleId: study, among: [study]))
     }
 
+    /// A folder where a picture goes, made in Files, is left as it is: that
+    /// picture isn't fetched, the rest arrive, and the install's fetch
+    /// stands, as for one the server hasn't got.
+    func testACommentaryPicturesPlaceHoldingAFolderIsLeftAndTheRestArrive() async throws {
+        let study = "\(moduleId!)-study"
+        defer { removeCommentary(study) }
+        try saveCommentary(study, volumes: [["chart.jpg", "plate.jpg"]])
+        let chart = try LampSyncFolderLayout.commentaryMediaPath(moduleID: study, filename: "chart.jpg")
+        let plate = try LampSyncFolderLayout.commentaryMediaPath(moduleID: study, filename: "plate.jpg")
+        _ = await server.seed(chart, Data("the chart".utf8))
+        _ = await server.seed(plate, Data("the plate".utf8))
+        let folder = commentaryFolder(study).appendingPathComponent("chart.jpg", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let kept = folder.appendingPathComponent("mine.txt")
+        try Data("the reader's".utf8).write(to: kept)
+
+        try await ModuleSyncManager.shared.downloadCommentaryMedia(moduleId: study, from: storage)
+
+        XCTAssertEqual(try Data(contentsOf: kept), Data("the reader's".utf8), "the folder and what is in it stay")
+        let fetches = await server.fetches
+        XCTAssertFalse(fetches.contains(chart), "not fetched")
+        let found = ModuleMediaStorage.shared.commentaryMediaURL(filename: "plate.jpg", moduleId: study, among: [study])
+        XCTAssertEqual(try found.map { try Data(contentsOf: $0) }, Data("the plate".utf8))
+    }
+
     /// One published elsewhere arrives where the book's reader looks.
     func testABooksPictureFromElsewhereArrivesWhereTheReaderLooks() async throws {
         let book = "\(moduleId!)-book"

@@ -195,3 +195,15 @@ core follow-up); pictures beside a local `.lamp`; the notes-import writers.
 
 No third round: the one fix guards a rare loss, with a test that bites,
 and changes no shape.
+
+### On core 7.1's final (f30292e)
+
+- The case-alias fetch by name left above is closed by core:
+  `referencedMedia` skips a name the server holds only under another
+  spelling.
+- Core's `downloadMissing` now reports a folder at a picture's place as
+  `DownloadError.placeIsAFolder` without fetching or touching it. The phone
+  takes that, for every kind of module, as it takes a picture not on the
+  server yet: the picture isn't kept, the rest arrive and the install
+  stands. The pass's own `mediaPlaceIsAFolder` stays: it guards the pass's
+  copy of a download, which core's fetch by name doesn't make.
