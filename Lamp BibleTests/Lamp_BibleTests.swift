@@ -12606,3 +12606,53 @@ final class ReaderPoetryLinesTests: XCTestCase {
         XCTAssertEqual(opened?.strongs, expected.strongs)
     }
 }
+
+/// A commentary's and a quiz's annotated text counts code points, as the
+/// reader's does: a range or marker inside a letter takes the whole letter,
+/// never splitting it from its marks.
+final class CommentaryTextOffsetTests: XCTestCase {
+    /// "Résumé" spelt with combining accents: 8 code points, 6 Characters,
+    /// then a reference.
+    private static let text = "Re\u{0301}sume\u{0301} John 3:16."
+    private static var reference: (start: Int, end: Int) {
+        let scalars = text.unicodeScalars
+        let start = scalars.distance(from: scalars.startIndex, to: text.range(of: "John")!.lowerBound)
+        return (start, start + "John 3:16".unicodeScalars.count)
+    }
+
+    private func annotation(start: Int, end: Int) throws -> CommentaryAnnotation {
+        let json = #"{"type":"scripture","start":\#(start),"end":\#(end),"data":{"sv":43003016}}"#
+        return try JSONDecoder().decode(CommentaryAnnotation.self, from: Data(json.utf8))
+    }
+
+    func testAQuizReferenceIsFoundByItsCodePoints() throws {
+        let reference = try annotation(start: Self.reference.start, end: Self.reference.end)
+        let range = try XCTUnwrap(QuizText.range(of: reference, in: Self.text))
+        XCTAssertEqual(String(Self.text[range]), "John 3:16")
+        // A range ending inside a letter takes the letter whole
+        let accented = try XCTUnwrap(QuizText.range(of: try annotation(start: 0, end: 1), in: Self.text))
+        XCTAssertEqual(String(Self.text[accented]), "R")
+        let inside = try XCTUnwrap(QuizText.range(of: try annotation(start: 0, end: 2), in: Self.text))
+        XCTAssertEqual(String(Self.text[inside]), "Re\u{0301}")
+    }
+
+    func testAQuizReferenceKeepsItsSpacesTogetherByCodePoints() throws {
+        let reference = try annotation(start: Self.reference.start, end: Self.reference.end)
+        let kept = QuizSheetView.keepingReferencesTogether(Self.text, annotations: [reference])
+        XCTAssertTrue(kept.contains("John\u{00A0}3:16"), kept)
+        XCTAssertEqual(kept.unicodeScalars.count, Self.text.unicodeScalars.count)
+    }
+
+    /// A commentary's annotation ending inside a letter, and a footnote
+    /// marker inside one, go after the whole letter.
+    func testAnOffsetInsideALetterRoundsUpForAnEndOrAMarker() {
+        let text = AttributedString("e\u{0301}x")
+        let down = text.index(text.startIndex, offsetByUnicodeScalars: 1)
+        let up = text.index(text.startIndex, offsetByUnicodeScalars: 1, roundingUp: true)
+        XCTAssertEqual(text.characters.distance(from: text.startIndex, to: down), 0)
+        XCTAssertEqual(text.characters.distance(from: text.startIndex, to: up), 1)
+        // On a boundary both agree
+        let boundary = text.index(text.startIndex, offsetByUnicodeScalars: 2, roundingUp: true)
+        XCTAssertEqual(text.characters.distance(from: text.startIndex, to: boundary), 1)
+    }
+}

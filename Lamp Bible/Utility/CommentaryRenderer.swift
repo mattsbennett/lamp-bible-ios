@@ -164,7 +164,7 @@ struct CommentaryRenderer {
             }
 
             let startIndex = result.index(result.startIndex, offsetByUnicodeScalars: annotation.start)
-            let endIndex = result.index(result.startIndex, offsetByUnicodeScalars: annotation.end)
+            let endIndex = result.index(result.startIndex, offsetByUnicodeScalars: annotation.end, roundingUp: true)
 
             guard startIndex < endIndex, startIndex < result.endIndex else { continue }
             let range = startIndex..<endIndex
@@ -264,7 +264,7 @@ struct CommentaryRenderer {
             let sortedRefs = footnoteRefs.sorted { $0.offset > $1.offset }
             for ref in sortedRefs {
                 guard ref.offset >= 0 else { continue }
-                let insertIndex = result.index(result.startIndex, offsetByUnicodeScalars: ref.offset)
+                let insertIndex = result.index(result.startIndex, offsetByUnicodeScalars: ref.offset, roundingUp: true)
                 var marker = AttributedString("[\(ref.id)]")
                 marker.foregroundColor = style.footnoteColor
                 marker.font = style.footnoteFont
@@ -1683,7 +1683,11 @@ struct CommentaryUnitView: View {
 // MARK: - Helper Extensions
 
 extension AttributedString {
-    func index(_ index: AttributedString.Index, offsetByUnicodeScalars offset: Int) -> AttributedString.Index {
+    /// The Character boundary at `offset` code points from `index`. One
+    /// that falls inside a letter rounds down to the letter's start, or
+    /// with `roundingUp` to its end: a range's end and an insertion point
+    /// go after the whole letter, never splitting it from its marks.
+    func index(_ index: AttributedString.Index, offsetByUnicodeScalars offset: Int, roundingUp: Bool = false) -> AttributedString.Index {
         var result = index
         var remaining = offset
         let chars = self.characters
@@ -1700,8 +1704,8 @@ extension AttributedString {
         for char in string {
             let charScalarCount = char.unicodeScalars.count
             if scalarCount + charScalarCount > offset {
-                // Target is within this character - but we can only index by whole characters
-                // in AttributedString, so return the character containing this scalar
+                // Inside this character: its start, or past it rounding up
+                if roundingUp && scalarCount < offset { charOffset += 1 }
                 break
             }
             scalarCount += charScalarCount

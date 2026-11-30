@@ -5236,10 +5236,8 @@ struct QuizSheetView: View {
                 // A passage cited twice is set out once.
                 guard seen.insert([sv, ev]).inserted else { return nil }
                 var label = ""
-                if annotation.start >= 0, annotation.end <= text.count, annotation.start < annotation.end {
-                    let start = text.index(text.startIndex, offsetBy: annotation.start)
-                    let end = text.index(text.startIndex, offsetBy: annotation.end)
-                    label = String(text[start..<end])
+                if let range = QuizText.range(of: annotation, in: text) {
+                    label = String(text[range])
                 }
                 return (sv, ev, label)
             }
@@ -5353,15 +5351,12 @@ struct QuizSheetView: View {
         guard let annotations = annotatedText.annotations else { return result }
 
         for annotation in annotations {
-            guard annotation.start >= 0, annotation.end <= text.count, annotation.start < annotation.end else { continue }
+            guard let range = QuizText.range(of: annotation, in: text) else { continue }
             guard annotation.type == .scripture || annotation.type == .crossref,
                   let sv = annotation.data?.sv,
                   let url = URL(string: "lampbible://quiz-ref/\(sv)/\(annotation.data?.ev ?? sv)") else { continue }
 
-            // Annotation offsets are in Characters; NSAttributedString wants UTF-16
-            let startIdx = text.index(text.startIndex, offsetBy: annotation.start)
-            let endIdx = text.index(text.startIndex, offsetBy: annotation.end)
-            let nsRange = NSRange(startIdx..<endIdx, in: text)
+            let nsRange = NSRange(range, in: text)
 
             result.addAttributes([
                 .link: url,
@@ -5376,16 +5371,21 @@ struct QuizSheetView: View {
     /// so "Hosea 3:1" never breaks between book and verse. One character for
     /// one, so the annotations' offsets still hold.
     static func keepingReferencesTogether(_ text: String, annotations: [CommentaryAnnotation]) -> String {
-        var characters = Array(text)
+        // Offsets count code points, as commentary text's do everywhere; a
+        // space is one, and so is the no-break space put in its place.
+        let offsets = LampVerseOffsets(text)
+        var scalars = Array(text.unicodeScalars)
         var changed = false
         for annotation in annotations where annotation.type == .scripture || annotation.type == .crossref {
-            guard annotation.start >= 0, annotation.end <= characters.count, annotation.start < annotation.end else { continue }
-            for index in annotation.start..<annotation.end where characters[index] == " " {
-                characters[index] = "\u{00A0}"
+            guard annotation.start >= 0, annotation.start < annotation.end,
+                  let range = offsets.scalarsCoveringCharacters(from: annotation.start, to: min(annotation.end, offsets.scalarCount))
+            else { continue }
+            for index in range where scalars[index] == " " {
+                scalars[index] = "\u{00A0}"
                 changed = true
             }
         }
-        return changed ? String(characters) : text
+        return changed ? String(String.UnicodeScalarView(scalars)) : text
     }
 
     /// `text` with the space after every second sentence made a line break,
@@ -5481,10 +5481,8 @@ struct QuizSheetView: View {
                let sv = annotation.data?.sv {
                 let ev = annotation.data?.ev ?? sv
                 let displayText: String
-                if annotation.start >= 0, annotation.end <= text.count, annotation.start < annotation.end {
-                    let s = text.index(text.startIndex, offsetBy: annotation.start)
-                    let e = text.index(text.startIndex, offsetBy: annotation.end)
-                    displayText = String(text[s..<e])
+                if let range = QuizText.range(of: annotation, in: text) {
+                    displayText = String(text[range])
                 } else {
                     displayText = ""
                 }
@@ -5689,4 +5687,21 @@ struct ReaderViewPreview: View {
 
 #Preview {
     ReaderViewPreview()
+}
+
+
+/// Where a quiz's annotation falls in its text. Its offsets count code
+/// points, as a commentary's annotated text does everywhere; a range that
+/// falls inside a letter covers the whole letter, as the reader's do
+/// (`LampVerseOffsets.scalarsCoveringCharacters`).
+enum QuizText {
+    static func range(of annotation: CommentaryAnnotation, in text: String) -> Range<String.Index>? {
+        let offsets = LampVerseOffsets(text)
+        guard annotation.start >= 0, annotation.start < annotation.end, annotation.end <= offsets.scalarCount,
+              let scalars = offsets.scalarsCoveringCharacters(from: annotation.start, to: annotation.end),
+              let lower = offsets.index(ofScalar: scalars.lowerBound),
+              let upper = offsets.index(ofScalar: scalars.upperBound)
+        else { return nil }
+        return lower..<upper
+    }
 }
