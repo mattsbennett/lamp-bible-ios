@@ -9,7 +9,12 @@ Taken with the plan (the lead's recommended options):
 
 - A linked commentary unit opens in a **note sheet**; the sheet's arrow goes
   to the reader at the unit's passage with the panel on that commentary,
-  landed on the **row** (not the block inside it).
+  landed on the **row** (not the block inside it). Where the note is filed
+  under a chapter the reader isn't showing (another numbering's, as
+  Malachi 4 beside a Hebrew-numbered Malachi 3, or no chapter at all), the
+  panel opens the note's own chapter, marked as away from the reader's,
+  with a way back (owner, via core-56; "The panel opens the note's own
+  chapter" below).
 - A note link to a commentary not installed opens its **passage**, in the
   host's preview, in Lamp's numbering.
 - Front matter opens P3's pages in the same sheet (it drew no link until P3).
@@ -231,12 +236,14 @@ Left:
   reader, the volume names no series (the panel couldn't show it), or the
   passage has nowhere to open.
 - Tapped, it sets `selectedCommentarySeries`, `toolPanelMode = .commentary`
-  and `notesPanelVisible`, asks `CommentaryLandings.shared.land(series:bookNumber:unitID:)`
+  and `notesPanelVisible`, asks `CommentaryLandings.shared.land(_:readerStart:)`
   (`Lamp Bible/Data/CommentaryLanding.swift`), closes the sheet and moves
   the reader to the start.
 - The panel computes `commentaryLanding(in:)` only on rows published for
-  the request it shows (`commentaryRowsRequest == commentaryRequest`) and
-  for the landing's series and book; `UIKitVerseList(landing:onLanded:)`
+  the request it shows (`commentaryRowsRequest == commentaryRequest`), and
+  only once its reader has arrived at the start, in its chapters or on the
+  note's own page (`CommentaryLanding.rowToLand`; "The panel opens the
+  note's own chapter" below); `UIKitVerseList(landing:onLanded:)`
   scrolls to the index once per serial, after its own list-change verse
   scroll, and once laid out (a second pass after self-sizing). Made, the
   landing is cleared; one not made within 15 s (`CommentaryLanding.patience`)
@@ -363,15 +370,15 @@ Fixed, each with a test that bites:
   (bit: the superseded note opened after the verse).
 
 Left:
-- **The panel shows the reader's chapter, not the note's.** Trigger: a
-  reader whose chapters differ from English where the note sits (Malachi
-  4:1 is the Hebrew 3:19; the Septuagint's Psalms), or a note filed under
-  no chapter. Impact: the reader moves and the panel shows that chapter's
-  commentary, but the landing finds no row and is dropped after 15 s.
-  Stays: the panel reads commentary by the reader's chapter number in every
-  case, not only after a landing; loading the note's own chapter is a
-  change to what the panel shows, for core's verse mapping to answer
-  (which commentary chapter a reader's chapter shows).
+- **A reader numbered differently gets commentary by its own chapter
+  number.** (Was "The panel shows the reader's chapter, not the note's";
+  the arrow's case is answered by "The panel opens the note's own chapter"
+  below.) Trigger: a reader whose chapters differ from English (a
+  Hebrew-numbered Malachi 3, the Septuagint's Psalms), reading on with no
+  arrow. Impact: the panel shows the commentary's chapter of that number,
+  which may not cover the verses in view (Malachi 3 without the English
+  4:1–6). Stays: which commentary chapter a reader's chapter shows is for
+  core's verse mapping to answer, for every reader, not the arrow's alone.
 - **An outside link's sheet can't show over another root sheet.** Trigger:
   a commentary link arriving while a writing or reader-chat sheet is up.
   Impact: the note appears once that sheet is closed. Stays: the same holds
@@ -383,9 +390,12 @@ Left:
   landing finds no row. Stays: the panel itself has no way to choose a
   module under one series name; none is known to collide.
 - **Landings are one for the app.** Trigger: two windows (iPad) each with a
-  panel, the arrow tapped in one. Impact: the other window's panel could
-  take the landing if its rows for that series and book publish first.
-  Stays: rare, harmless (a scroll), and it expires in 15 s.
+  panel, the arrow tapped in one, the other window's reader already at the
+  chapter the arrow sends its own reader to. Impact: that other panel
+  takes the landing first: a scroll, or the note's own page under the
+  away bar, whose way back undoes it. A panel whose reader is elsewhere
+  waits for it to arrive, and the landing expires there unused. Stays:
+  rare, harmless, and it expires in 15 s.
 
 A second round ran because the writing-sheet fix answers a P2 in ordinary
 use.
@@ -407,13 +417,17 @@ Fixed, each with a test that bites:
 Stopped here: both rounds found the same class, a landing that doesn't
 reach the row it was made for (round 1, the reader's jump undoing it;
 round 2, the next two below). Left, for the lead:
-- **The panel shows the reader's chapter, not the note's** (again; above).
+- **The panel shows the reader's chapter, not the note's** (again; above):
+  the arrow's case is now answered ("The panel opens the note's own
+  chapter").
 - **An outside note's landing can be taken by the panel already open.**
   Trigger: a commentary link from outside, its note's arrow tapped while
-  the scene's reader under the plan screen shows that series, book and
-  chapter. Impact: that panel lands and clears the landing during the
-  0.1 s before `PlanView` pushes the new reader, whose panel then scrolls
-  by verse: the first row at the verse where several share it. Stays: the
+  the scene's reader under the plan screen shows that series and is
+  already at the chapter the arrow opens. Impact: that panel lands, or
+  opens the note's page, and clears the landing during the 0.1 s before
+  `PlanView` pushes the new reader, whose panel then shows the reader's
+  chapter, scrolled by verse: the first row at the verse where several
+  share it, or no row of a note filed elsewhere. Stays: the
   landing would need an owner (the reader the arrow opens), which the
   root sheet can't name before `PlanView` makes it; the same design
   question as one landing for the app.
@@ -422,3 +436,124 @@ round 2, the next two below). Left, for the lead:
   linked from a writing already in a sheet. Impact: the outer writing's
   sheet covers the reader. Stays: the dismissal would need to run up the
   chain of linked-writing sheets; one level, the usual case, is fixed.
+
+## The panel opens the note's own chapter (owner, via core-56)
+
+When the note sheet's arrow lands on a note filed under a chapter the
+reader isn't showing (Malachi 4 beside a Hebrew-numbered Malachi 3, the
+Septuagint's Psalms) or under none, the panel opens the note's chapter
+(core's `page(…chapterNumber: unit.chapterNumber…)`, the page of no
+chapter included), marks that it is away from the reader's chapter, and
+offers a way back. The reader still moves by `readerOpens`.
+
+- **Pages.** `CommentaryPanelChapters` (`.numbered(range)` or `.unfiled`,
+  `Lamp Bible/Data/CommentaryPanelPages.swift`) is what
+  `CommentaryPanelPages.load` and both databases' `commentaryPanelPages`
+  read, page by page (`pageNumbers`); the `ClosedRange` overloads forward.
+  `CommentaryPanelRequest` holds it in place of its first and last chapter,
+  and `CommentaryPanelRequest.shown(series:reader:away:fontSize:)` gives the
+  away page while the away applies, else the reader's chapters.
+- **When it goes away.** The landing carries the note's `chapterNumber` and
+  `readerStart`, the arrow's verse in the reader's numbering
+  (`CommentaryLandings.land(_:readerStart:)`). `CommentaryLanding.take`
+  waits until the reader holds `readerStart` (`CommentaryReaderPlace.holds`),
+  then is `.here` where the note's book and chapter are among those the
+  panel shows beside the reader (`CommentaryReaderPlace.shown`), else
+  `.away`, a nil chapter included. Here, there is no bar and verse sync
+  stays on. The shown list is the reader's book and chapter numbers for
+  now; once core's `LampVersification.englishChapters(covering:of:in:)`
+  lands, a follow-up builds it from that (Hebrew Malachi 3 shows the
+  English 3 and 4, LXX Psalm 50 shows Psalm 51), and the panel's own
+  request with it, changing nothing here. Waiting is
+  load-bearing: decided before the reader moved, the reader's own jump
+  would end it; and the list's landing waits too
+  (`CommentaryLanding.rowToLand`), so an LXX reader on Psalm 51 sent to its
+  Psalm 50 doesn't land on the English Psalm 51's note and lose it.
+- **When it ends.** `CommentaryPanelAway.settled` from one
+  `onChange(initial: true)` on the panel's body, whichever tool shows,
+  keyed on the pending serial, the series and the reader's place
+  (`CommentaryAwayInputs`): the way back, the reader's book or chapters
+  changing (not a verse within them), the series changing, a newer landing
+  here, or the panel being made anew. A landing taken away is given up as
+  it is taken, the away holding its unit and serial
+  (`CommentaryPanelAway.landingsGivenUp`), and an away ended gives its own
+  up, so neither a panel made anew nor coming back within 15 s takes it
+  again. It survives a switch to Notes or Chat and back,
+  and a change of text size: the list is made anew and lands on the
+  away's unit again (a list change now clears its landed serial).
+- **Sync while away** is off both ways, at the list
+  (`UIKitVerseListController.syncsWithReader`): the reader's verse moves
+  nothing, the list reports none, and it claims and ends no scroll of the
+  coordinator's. Verse ids can't be compared across numberings: a
+  Hebrew-numbered Joel 4:1 sent to English Joel 3 rows would drag the list
+  to its last row. `ScrollSyncCoordinator` is untouched.
+- **The bar.** `CommentaryAwayBar`, the collapsed header's pill
+  (`HeaderGlass`, caption, 30 pt), an overlay at the top of the commentary
+  content, over its loading and empty states too; the whole capsule is the
+  button: "Malachi 4 · Back to Malachi 3", "Malachi · …" for the page of no
+  chapter, "… · Back to Genesis 1–3" for a plan reading
+  (`CommentaryPanelAway.barTitle`). The list's top inset grows by its
+  height. Beside the reader it sits under the shared header
+  (`sharedHeaderHeight + windowSafeArea.top`, as the Chat panel's top is).
+  The front-matter entry and "does not include" name the book shown.
+
+Tests (each bit; the smallest undoing edit, seen failing, then restored):
+`CommentaryLandingTests` —
+`testALandingWaitsForItsReaderThenOpensTheNotesChapter` (Malachi 4 beside
+Malachi 3 away, nil chapter away to the unfiled page, John 3 waiting at
+John 1 then here, chapter 4 here in a reading of 3–5, another book away,
+and home by the shown list: Hebrew Malachi 3 shown as 3 and 4 holds the
+note on 4, LXX Psalm 50 shown as 51 holds 51's note and not 50's; bit:
+without the arrival guard the waits came back away; judged by the
+reader's own numbers, the shown-list cases failed; with the shown list
+the first chapter alone, the reading's chapter 4 went away),
+`testAnAwayLastsWhileItsReaderAndSeriesStay` (bit: an away kept without
+`applies` outlived the reader's move, the return and another series),
+`testARowOnThePageBeingLeftIsNotLandedOn` (bit: landing a waiting
+landing, or deciding without the arrival guard, landed on the LXX reader's
+Psalm 51 row before it moved), `testTheRequestShownIsTheAwayPageWhileItApplies`
+(bit: a request ignoring the away kept the reader's chapter);
+`testALandingIsForItsSeriesAndBookAndGoesStale` updated for `land(_:readerStart:)`.
+`CommentaryLinkReadTests.testAUnitFiledUnderNoChapterIsOnThePanelsUnfiledPage`
+(bit: the unfiled page asked as chapter 0 held no row).
+`CommentaryLandingListTests.testAListApartFromItsReaderNeitherFollowsNorLeads`,
+hosted (bit: without the `scrollToVerse` guard the reader's verse moved
+the list to row 3; without the report gate the coordinator took 1:12).
+`CommentaryAwayBarTests.testTheBarNamesThePageAndTheReadersPlace` (bit: a
+nil chapter printed "Malachi 0").
+
+Seen: the bar alone over rows, light and dark
+(`CommentaryAwayBarTests.testTheBarIsDrawn`), and the panel's list on a
+note's own page (an installed John volume's chapter 2 beside a reader at
+John 1, landed, "John 2 · Back to John 1" over its first row), light and
+dark (`CommentaryLinkReadTests.testTheNotesOwnPageIsDrawnUnderTheAwayBar`),
+drawn to `/tmp/pc-away` on the test host. `ToolPanelView` itself, hosted
+in a test window, loads its rows and takes the away (traced) but never
+redraws after its first frame, as the notes harness found before, so its
+parts are hosted as it lays them out. Not seen: the trip in a running app
+(Septuagint Psalm 51's note, the reader scroll leaving the panel still,
+the way back, sync resuming), and the bar beside the reader in a
+horizontal split on an iPad, where its top is taken from the Chat panel's
+(`sharedHeaderHeight + windowSafeArea.top`) and not checked.
+
+### Review (Codex, against 2deb3ac)
+
+Fixed, each with a test that bites:
+- **A reader that left its chapter while Notes or Chat showed, and came
+  back, found the away page again** with sync off: the away's observer
+  lived in the commentary's content. It is on the panel's body now.
+  `CommentaryLinkReadTests.testThePanelSettlesTheAwayWhileNotesShow` hosts
+  the panel in Notes (bit: with the observer back in the commentary's
+  content, the landing was never settled).
+- **A panel made anew before its away page's rows arrived took the same
+  landing again**, the landing still pending: a landing taken away is now
+  given up as it is taken. `CommentaryLandingTests.testAnAwayGivesUpTheLandingsItTakesAndEnds`
+  (bit: without it, a taken landing stayed pending).
+
+No second round: neither is a P0 or P1, data loss or a change of a shared
+shape, and the P2 needs a round trip through another tool.
+
+Left: none from the review. From the design, as above: a reader numbered
+differently, reading on with no arrow, gets commentary by its own chapter
+number (the left entry under items 6–7) until the shown list is built from
+core's `englishChapters`; the bar in a horizontal split is not seen.
