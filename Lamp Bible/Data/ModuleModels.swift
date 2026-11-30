@@ -2735,11 +2735,20 @@ struct TranslationHeading: Codable, FetchableRecord, PersistableRecord, Identifi
     var beforeVerse: Int                // Heading appears before this verse
     var level: Int                      // 1 = major, 2 = minor
     var text: String
+    /// The kind as stored (`translation_headings.kind`), kept as written, a
+    /// later Lamp's among them. Nil for a section, in a translation written
+    /// before kinds, and in a bundled database whose rows have no kind.
+    var rawKind: String?
+
+    /// What the heading is: none, and a kind this build doesn't know, read
+    /// as a section, as core reads them.
+    var kind: LampHeadingKind { LampHeadingKind(stored: rawKind) }
 
     enum CodingKeys: String, CodingKey {
         case id, book, chapter, level, text
         case translationId = "translation_id"
         case beforeVerse = "before_verse"
+        case rawKind = "kind"
     }
 
     init(
@@ -2749,7 +2758,8 @@ struct TranslationHeading: Codable, FetchableRecord, PersistableRecord, Identifi
         chapter: Int,
         beforeVerse: Int,
         level: Int = 1,
-        text: String
+        text: String,
+        rawKind: String? = nil
     ) {
         self.id = id
         self.translationId = translationId
@@ -2758,6 +2768,7 @@ struct TranslationHeading: Codable, FetchableRecord, PersistableRecord, Identifi
         self.beforeVerse = beforeVerse
         self.level = level
         self.text = text
+        self.rawKind = rawKind
     }
 
     init(row: Row) throws {
@@ -2768,6 +2779,18 @@ struct TranslationHeading: Codable, FetchableRecord, PersistableRecord, Identifi
         beforeVerse = row["before_verse"]
         level = row["level"]
         text = row["text"]
+        rawKind = Self.storedKind(row)
+    }
+
+    /// The row's kind only where it is stored as text, as core's
+    /// `LampLibrary.storedHeadingKind` reads it: a typed `String?` read
+    /// traps on an integer and decodes a BLOB. A row without the column, as
+    /// the bundled database's are until its bundler writes one, has none.
+    static func storedKind(_ row: Row) -> String? {
+        guard let value = row["kind"] as DatabaseValue?,
+              case .string(let text) = value.storage
+        else { return nil }
+        return text
     }
 }
 

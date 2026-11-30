@@ -7,6 +7,7 @@
 
 import SwiftUI
 import GRDB
+import LampModuleKit
 
 /// A book's chapters as a grid of numbers, as the Mac's passage picker has
 /// them, with the chapter being read tinted. A tap opens a chapter at its
@@ -159,7 +160,10 @@ struct ChapterListView: View {
                 let headings = (try? TranslationDatabase.shared.getHeadingsForChapter(
                     translationId: translationId, book: bookId, chapter: chapter
                 )) ?? []
-                if let first = headings.min(by: { $0.beforeVerse < $1.beforeVerse }) {
+                // A section's heading names a subject; a psalm's title, a
+                // book's division, an acrostic letter, a speaker or a note
+                // doesn't.
+                if let first = headings.filter({ $0.kind == .section }).min(by: { $0.beforeVerse < $1.beforeVerse }) {
                     result[chapter] = first.text
                 }
             }

@@ -2797,6 +2797,130 @@ final class QuizModulesMigrationTests: XCTestCase {
     }
 }
 
+final class TranslationTrackMigrationTests: XCTestCase {
+    /// A database as v46 left it, a heading and a verse in it, takes v47's
+    /// two columns: empty on the rows already there, which it keeps, and
+    /// open to NULL, as a section and a verse without cross-references are.
+    /// Run again over columns already there, it leaves them be.
+    func testV47GivesAV46DatabaseHeadingKindsAndCrossReferences() throws {
+        let queue = try DatabaseQueue()
+        var migrator = DatabaseMigrator()
+        migrator.registerMigration("v46") { db in
+            try db.execute(sql: """
+                CREATE TABLE translation_verses (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, translation_id TEXT NOT NULL, ref INTEGER NOT NULL,
+                    book INTEGER NOT NULL, chapter INTEGER NOT NULL, verse INTEGER NOT NULL, text TEXT NOT NULL,
+                    annotations_json TEXT, footnotes_json TEXT, footnote_refs_json TEXT,
+                    paragraph INTEGER DEFAULT 0, poetry_json TEXT);
+                CREATE TABLE translation_headings (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, translation_id TEXT NOT NULL,
+                    book INTEGER NOT NULL, chapter INTEGER NOT NULL, before_verse INTEGER NOT NULL,
+                    level INTEGER NOT NULL DEFAULT 1, text TEXT NOT NULL);
+                INSERT INTO translation_verses (translation_id, ref, book, chapter, verse, text)
+                    VALUES ('T', 19003001, 19, 3, 1, 'O LORD, how many are my foes!');
+                INSERT INTO translation_headings (translation_id, book, chapter, before_verse, text)
+                    VALUES ('T', 19, 3, 1, 'A Psalm of David');
+                """)
+        }
+        try migrator.migrate(queue)
+        migrator.registerMigration("v47") { try ModuleDatabase.addHeadingKindsAndCrossReferences(in: $0) }
+        try migrator.migrate(queue)
+
+        try queue.write { db in
+            for (table, column) in [("translation_headings", "kind"), ("translation_verses", "cross_references_json")] {
+                let added = try db.columns(in: table).first { $0.name == column }
+                XCTAssertEqual(added?.type, "TEXT", "\(table).\(column)")
+                XCTAssertEqual(added?.isNotNull, false, "\(table).\(column)")
+            }
+            let heading = try XCTUnwrap(TranslationHeading.fetchOne(db))
+            XCTAssertEqual(heading.text, "A Psalm of David")
+            XCTAssertNil(heading.rawKind)
+            XCTAssertEqual(heading.kind, .section)
+            XCTAssertEqual(try String.fetchOne(db, sql: "SELECT coalesce(cross_references_json, 'none') FROM translation_verses"), "none")
+
+            try db.execute(sql: "UPDATE translation_headings SET kind = 'superscription'")
+            XCTAssertEqual(try TranslationHeading.fetchOne(db)?.kind, .superscription)
+            try db.execute(sql: #"UPDATE translation_verses SET cross_references_json = '[{"offset":0,"refs":[{"sv":19003002}]}]'"#)
+
+            try ModuleDatabase.addHeadingKindsAndCrossReferences(in: db)
+            XCTAssertEqual(try TranslationHeading.fetchOne(db)?.kind, .superscription, "a second run keeps what's there")
+        }
+    }
+
+    /// This device's own database has been through v47.
+    func testTheLibrarysDatabaseHasBothColumns() throws {
+        try ModuleDatabase.shared.read { db in
+            XCTAssertTrue(try db.columns(in: "translation_headings").contains { $0.name == "kind" })
+            XCTAssertTrue(try db.columns(in: "translation_verses").contains { $0.name == "cross_references_json" })
+        }
+    }
+}
+
+/// How a heading's kind reads, from the library's rows and from the bundled
+/// database's, which have no kind until its bundler writes one.
+final class TranslationHeadingKindReadTests: XCTestCase {
+    /// Each kind core knows reads as itself. None, a kind this build doesn't
+    /// know, and anything not stored as text, an integer or UTF-8 in a BLOB,
+    /// read as a section, as core reads them.
+    func testEachKindReadsAsStoredAndAnythingElseAsASection() throws {
+        let queue = try DatabaseQueue()
+        // An untyped `kind`, so an integer and a BLOB stay what they are.
+        try queue.write { db in
+            try db.execute(sql: """
+                CREATE TABLE translation_headings (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, translation_id TEXT NOT NULL,
+                    book INTEGER NOT NULL, chapter INTEGER NOT NULL, before_verse INTEGER NOT NULL,
+                    level INTEGER NOT NULL DEFAULT 1, text TEXT NOT NULL, kind)
+                """)
+            let stored: [(any DatabaseValueConvertible)?] = [
+                "division", "superscription", "acrostic", "speaker", "note", "section",
+                nil, "refrain", 3, Data("speaker".utf8),
+            ]
+            for (index, kind) in stored.enumerated() {
+                try db.execute(
+                    sql: "INSERT INTO translation_headings (translation_id, book, chapter, before_verse, text, kind) VALUES ('T', 19, 119, ?, ?, ?)",
+                    arguments: [index + 1, "Heading \(index)", kind]
+                )
+            }
+        }
+        let headings = try queue.read { try TranslationHeading.order(Column("id")).fetchAll($0) }
+        XCTAssertEqual(headings.map(\.kind), [
+            .division, .superscription, .acrostic, .speaker, .note, .section,
+            .section, .section, .section, .section,
+        ])
+        XCTAssertEqual(headings.map(\.rawKind), [
+            "division", "superscription", "acrostic", "speaker", "note", "section",
+            nil, "refrain", nil, nil,
+        ])
+    }
+
+    /// A table without the column, as the bundled database's is: its
+    /// headings read, each a section, and its verses with them.
+    func testHeadingsWithoutAKindColumnReadAsSections() throws {
+        let queue = try DatabaseQueue()
+        try queue.write { db in
+            try db.execute(sql: """
+                CREATE TABLE translation_headings (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, translation_id TEXT NOT NULL,
+                    book INTEGER NOT NULL, chapter INTEGER NOT NULL, before_verse INTEGER NOT NULL,
+                    level INTEGER NOT NULL DEFAULT 1, text TEXT NOT NULL);
+                INSERT INTO translation_headings (translation_id, book, chapter, before_verse, text)
+                    VALUES ('T', 1, 1, 1, 'The Creation');
+                """)
+        }
+        let headings = try queue.read { try TranslationHeading.fetchAll($0) }
+        XCTAssertEqual(headings.map(\.text), ["The Creation"])
+        XCTAssertEqual(headings.map(\.rawKind), [nil])
+        XCTAssertEqual(headings.map(\.kind), [.section])
+
+        // And the bundled database's own, read as the reader reads them.
+        let bundled = try BundledModuleDatabase.shared.getChapter(translationId: "BSB", book: 1, chapter: 1)
+        XCTAssertFalse(bundled.headings.isEmpty, "BSB's Genesis 1 has its headings")
+        XCTAssertFalse(bundled.verses.isEmpty)
+        XCTAssertEqual(Set(bundled.headings.map(\.kind)), [.section])
+    }
+}
+
 /// Whether this database keeps what a compiled module holds, held to core's
 /// `LampModuleCompiledSchema` through `CompiledModuleLanding`. Core compiles
 /// each kind to check its declaration; this checks the other half, that
@@ -3161,6 +3285,74 @@ final class CompiledModuleLandingTests: XCTestCase {
             try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM commentary_units WHERE module_id = ?", arguments: [older]) ?? 0
         }
         XCTAssertGreaterThan(units, 0, "a module from before step 4 still installs")
+    }
+
+    /// A translation compiled by core whose headings name their kinds, every
+    /// one core knows, a section named and unnamed, and one a later Lamp
+    /// might add; and whose first verse carries cross-references.
+    private func installKindedTranslation(id: String) async throws {
+        try await install(#"""
+            {"meta": {"schemaVersion": "1.0", "id": "\#(id)", "type": "translation",
+                      "name": "K", "abbreviation": "TKD", "language": "en"},
+             "books": [{"id": "Psa", "name": "Psalms", "number": 19, "testament": "OT",
+               "chapters": [{"chapter": 119, "headings": [
+                   {"beforeVerse": 1, "level": 1, "text": "Book Five", "kind": "division"},
+                   {"beforeVerse": 1, "level": 2, "text": "Aleph", "kind": "acrostic"},
+                   {"beforeVerse": 2, "level": 1, "text": "Named section", "kind": "section"},
+                   {"beforeVerse": 2, "level": 2, "text": "Unnamed section"},
+                   {"beforeVerse": 3, "level": 1, "text": "A Psalm of David", "kind": "superscription"},
+                   {"beforeVerse": 3, "level": 2, "text": "She", "kind": "speaker"},
+                   {"beforeVerse": 4, "level": 1, "text": "Some manuscripts", "kind": "note"},
+                   {"beforeVerse": 4, "level": 2, "text": "Later", "kind": "refrain"}],
+                 "verses": [{"v": 1, "ref": 19119001, "content": {"text": "Blessed are the blameless"},
+                             "crossReferences": [{"label": "a", "offset": 8, "refs": [{"sv": 19001001, "ev": 19001002}]}]},
+                            {"v": 2, "ref": 19119002, "content": {"text": "Blessed are they"}},
+                            {"v": 3, "ref": 19119003, "content": {"text": "They do no wrong"}},
+                            {"v": 4, "ref": 19119004, "content": {"text": "You have commanded"}}]}]}]}
+            """#, kind: .translation, id: id)
+    }
+
+    /// A heading's kind arrives as core stores it, NULL for a section, a
+    /// later Lamp's kept by name, and reads back as each kind, the later one
+    /// and none as sections. A verse's cross-references arrive as given.
+    func testAHeadingsKindAndAVersesCrossReferencesArrive() async throws {
+        let id = "landing-kinds-\(UUID().uuidString.prefix(8).lowercased())"
+        defer { remove(.translation, id: id) }
+        try await installKindedTranslation(id: id)
+
+        let stored = try database.read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT text, kind FROM translation_headings WHERE translation_id = ? ORDER BY before_verse, level
+                """, arguments: [id]).map { ($0["text"] as String, $0["kind"] as String?) }
+        }
+        XCTAssertEqual(stored.map(\.0), [
+            "Book Five", "Aleph", "Named section", "Unnamed section", "A Psalm of David", "She", "Some manuscripts", "Later",
+        ])
+        XCTAssertEqual(stored.map(\.1), ["division", "acrostic", nil, nil, "superscription", "speaker", "note", "refrain"])
+
+        let read = try TranslationDatabase.shared.getHeadingsForChapter(translationId: id, book: 19, chapter: 119)
+        let kinds = Dictionary(uniqueKeysWithValues: read.map { ($0.text, $0.kind) })
+        XCTAssertEqual(kinds, [
+            "Book Five": .division, "Aleph": .acrostic, "Named section": .section, "Unnamed section": .section,
+            "A Psalm of David": .superscription, "She": .speaker, "Some manuscripts": .note, "Later": .section,
+        ])
+        XCTAssertEqual(read.first { $0.text == "Later" }?.rawKind, "refrain", "a later Lamp's kind is kept by name")
+
+        // As core's compiler wrote them, NULL for a verse without.
+        let crossReferences = try database.read { db in
+            try String?.fetchAll(db, sql: """
+                SELECT cross_references_json FROM translation_verses WHERE translation_id = ? ORDER BY ref
+                """, arguments: [id])
+        }
+        XCTAssertEqual(crossReferences.count, 4)
+        XCTAssertEqual(crossReferences.dropFirst().map { $0 == nil }, [true, true, true])
+        let first = try XCTUnwrap(crossReferences.first ?? nil, "the first verse's cross-references arrive")
+        let decoded = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(first.utf8)) as? [[String: Any]])
+        XCTAssertEqual(decoded.count, 1)
+        XCTAssertEqual(decoded.first?["label"] as? String, "a")
+        XCTAssertEqual(decoded.first?["offset"] as? Int, 8)
+        let refs = decoded.first?["refs"] as? [[String: Int]]
+        XCTAssertEqual(refs, [["sv": 19001001, "ev": 19001002]])
     }
 }
 
