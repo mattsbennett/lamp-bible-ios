@@ -257,8 +257,9 @@ Second round (against da55333, after those fixes):
 - **[P2] A top-level picture's caption loses its links** while the picture
   is missing. Left. Trigger: an image or audio block outside a figure with
   an annotated caption. Impact: its links and markers draw as plain text.
-  No commentary today has one (ESVSB's 192 pictures are all in figures,
-  whose captions keep theirs), and it is P1's rule for the book reader
+  No commentary today has one (ESVSB's units' pictures are all in figures,
+  whose captions keep theirs; its front matter's 10 top-level pictures have
+  no captions), and it is P1's rule for the book reader
   too; it goes with drawing commentary pictures, after core 7.1.
 - **[P2] Leaving a preview opened in a named translation** jumps to the
   same verse number in the reader's, which can be another passage where

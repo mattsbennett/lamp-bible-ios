@@ -2908,7 +2908,7 @@ final class TranslationHeadingKindReadTests: XCTestCase {
         XCTAssertEqual(headings.map(\.kind), [.section])
 
         // And the bundled database's own, read as the reader reads them.
-        let bundled = try BundledModuleDatabase.shared.getChapter(translationId: "BSB", book: 1, chapter: 1)
+        let bundled = try BundledModuleDatabase.shared.getChapter(translationId: bundledID("BSB"), book: 1, chapter: 1)
         XCTAssertFalse(bundled.headings.isEmpty, "BSB's Genesis 1 has its headings")
         XCTAssertFalse(bundled.verses.isEmpty)
         XCTAssertEqual(Set(bundled.headings.map(\.kind)), [.section])
@@ -12007,5 +12007,35 @@ final class TappedCharacterTests: XCTestCase {
         let tap = CGPoint(x: rect.midX, y: baseline - body.descender * 0.9)
         let tapped = manager.characterIndex(tappedAt: tap, in: container)
         XCTAssertLessThan(tapped, 11, "\(tapped)")
+    }
+}
+
+
+/// The chapter view redraws when what it draws changes: its key takes in
+/// every heading's place, words and kind, not only the verses.
+@MainActor
+final class ChapterTextViewKeyTests: XCTestCase {
+    private func key(_ headings: [TranslationHeading]) -> String {
+        let reader = ChapterTextView(
+            verses: [TranslationVerse(translationId: "test", ref: 19_119_001, book: 19, chapter: 119, verse: 1, text: "Blessed")],
+            headings: headings, fontSize: 17, bookName: "Psalms", chapter: 119,
+            showBookTitle: false, showStrongsHints: false, highlightsByVerse: [:],
+            onAddNote: { _ in }, onShowStrongs: { _ in },
+            scrollToVerseId: .constant(nil), positionTracker: VersePositionTracker(),
+            onScrollToPosition: nil, onPositionsCalculated: nil, isUserScrolling: false
+        )
+        return reader.makeCoordinator().buildKey()
+    }
+
+    func testAHeadingsKindOrWordsChangeTheKey() {
+        func heading(_ text: String, _ kind: String?) -> TranslationHeading {
+            var heading = TranslationHeading(translationId: "test", book: 19, chapter: 119, beforeVerse: 1, text: text)
+            heading.rawKind = kind
+            return heading
+        }
+        let section = key([heading("Aleph", nil)])
+        XCTAssertNotEqual(section, key([heading("Aleph", "acrostic")]), "a new kind redraws")
+        XCTAssertNotEqual(section, key([heading("Alef", nil)]), "new words redraw")
+        XCTAssertEqual(section, key([heading("Aleph", nil)]))
     }
 }
