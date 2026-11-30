@@ -1362,6 +1362,10 @@ struct ChapterTextView: UIViewRepresentable {
             // (found by Codex).
             var headings = Hasher()
             for heading in parent.headings {
+                // Its whole place: a reading of several chapters places a
+                // heading by book and chapter as well (found by Codex).
+                headings.combine(heading.book)
+                headings.combine(heading.chapter)
                 headings.combine(heading.beforeVerse)
                 headings.combine(heading.text)
                 headings.combine(heading.rawKind)
