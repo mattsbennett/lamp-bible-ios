@@ -614,18 +614,17 @@ of core.
   `counterparts(of:in: .standard(.english))`, the closest preceding the
   first where none, by verse rather than row order. A row moves the
   reader by one rule,
-  `ReaderVerseMapping.readerVerse(forEnglish:through:in:loaded:)`, a pure
-  static in the shape core is to take for both apps
-  (`LampVersification.readerVerse(forEnglish:through:in:loaded:)`; the
-  swap is one line): walk the row's English `sv…ev` in order, take every
+  core's `LampVersification.readerVerse(forEnglish:through:in:loaded:)`
+  (core 76e8e13/db20e77, for both apps; the phone's interim static of the
+  same shape is gone): walk the row's English `sv…ev` in order, take every
   counterpart of each in the reader's numbering, in its order, and
   return the first the reader has laid out (`loaded`:
   `ScrollSyncCoordinator.readerHolds`, the verses its text measured, a plan
   reading's and no more); none, and nothing is reported. A row on a
   chapter's head (a verse 0 English doesn't title) stands for the
-  chapter's first verse (`readerVerse(forRow:through:loaded:)`); a title
-  the reader keeps as a row is loaded like a verse, and one kept only as a
-  heading goes nowhere. The rows carry their end
+  chapter's first verse; a title the reader keeps as a row is loaded like
+  a verse, and one kept only as a heading lands on its chapter's verse 1,
+  as `readerOpens` did (both core's). The rows carry their end
   (`VerseItem.endVerse`, `UIKitVerseList.endVerse`).
   `verseMapping(book:chapters:)` is nil where every verse of the reader's
   chapters is its own English counterpart both ways, and the list compares
@@ -753,8 +752,9 @@ a shared shape:
   hosted (bit: deduping by the row's verse left the reader's verse stale).
 - **A malformed `ev` walked every book number up to it, on main**: the rule
   bounds the passage to `sv`'s book (an `ev` in another book reads as `sv`
-  alone; one past the book's end, as its end) and walks at most
-  `ReaderVerseMapping.walkLimit` (400) verses.
+  alone; one past the book's end, as its end). Core now owns the walk and
+  bounds it to a scheme's books, so the phone's 400-verse cap went with
+  its interim rule.
   `testARowTakesTheReaderToItsFirstCounterpartTheReaderHasLoaded` (bit:
   unbounded, an `ev` of 30,000,000,000,000 took 3.7 s and reached 3:1 from
   2:18; with no limit, Psalm 1:1–150:6 reached 150:1).

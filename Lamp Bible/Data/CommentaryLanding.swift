@@ -195,61 +195,19 @@ struct ReaderVerseMapping: Sendable {
     }
 
     /// The reader's verse a row covering English `start` through `end` (or
-    /// `start` alone) takes the reader to
-    /// (`readerVerse(forEnglish:through:in:loaded:)`). A row on a chapter's
-    /// head, a verse 0 the English scheme doesn't title, as an introduction
-    /// is filed, stands for the chapter's first verse.
+    /// `start` alone) takes the reader to, among the verses `loaded`
+    /// accepts (the verses the reader's text lays out: a plan reading's,
+    /// not its whole chapters): core's one rule for both apps
+    /// (`LampVersification.readerVerse(forEnglish:through:in:loaded:)`,
+    /// record 0097). It walks the row's verses in order and takes the first
+    /// counterpart loaded, so the English Isaiah 63:19 beside the Russian
+    /// Isaiah 64 is its 64:1, and a note on Joel 2:18–32 beside Brenton's
+    /// Joel 3 is 3:1; a chapter's head, and a title kept only as a heading,
+    /// stand for the chapter's verse 1; an end in another book is the start
+    /// alone. The list dedupes by the verse this gives, not by the row's.
     func readerVerse(forRow start: Int, through end: Int? = nil, loaded: (Int) -> Bool) -> Int? {
-        let english = LampVersification.standard(.english)
-        if start % 1_000 == 0, !english.has(start), end.map({ $0 <= start }) ?? true,
-           let first = english.verses(from: start, through: start + 999).first {
-            return Self.readerVerse(forEnglish: first, through: nil, in: reader, loaded: loaded)
-        }
-        return Self.readerVerse(forEnglish: start, through: end, in: reader, loaded: loaded)
+        LampVersification.readerVerse(forEnglish: start, through: end, in: reader, loaded: loaded)
     }
-
-    /// Where a passage Lamp names, English `sv` through `ev` (or `sv`
-    /// alone), takes a reader numbered by `source` that has laid out the
-    /// verses `loaded` accepts: the first counterpart in `source`
-    /// (`counterparts(of:in:)`, all of them, in the reader's order) of the
-    /// passage's verses, in the passage's order, that is loaded; nil where
-    /// none is, and the reader stays. `loaded` is the verses the reader's
-    /// text lays out: a plan reading's verses, not its whole chapters.
-    ///
-    /// The shape core is to take for both apps
-    /// (`LampVersification.readerVerse(forEnglish:through:in:loaded:)`);
-    /// until it lands, the phone's.
-    ///
-    /// One rule for every destination, where choosing one place and then
-    /// checking it lost the rest (found by Codex, two rounds): the English
-    /// Isaiah 63:19 is the Russian 63:19 and 64:1, and beside Isaiah 64 the
-    /// reader goes to 64:1; a note on Joel 2:18–32 beside Brenton's Joel 3
-    /// takes the reader to 3:1, the English 2:28; a reading of Romans
-    /// 14:1–23 is shown the English 16, whose 16:25 is the reader's 14:24,
-    /// not loaded, so it moves nothing rather than to 14:23; beside the
-    /// Septuagint's Ezra 13, Nehemiah 4:10 is its Ezra 14:4, likewise. A
-    /// title the reader keeps as a row of its own is loaded like a verse;
-    /// one kept only as a heading has no row, and goes nowhere.
-    ///
-    /// A passage is walked within `sv`'s book, as far as `walkLimit` verses:
-    /// an `ev` in another book reads as `sv` alone, and one past the book's
-    /// end as its end. A legacy module's whole-number `ev` outside the
-    /// English scheme otherwise had the walk go through every book number
-    /// up to it, on main, as the list scrolled (found by Codex).
-    static func readerVerse(forEnglish sv: Int, through ev: Int?, in source: LampVersification, loaded: (Int) -> Bool) -> Int? {
-        let english = LampVersification.standard(.english)
-        let last = ev.flatMap { $0 > sv && $0 / 1_000_000 == sv / 1_000_000 ? $0 : nil } ?? sv
-        for verse in english.verses(from: sv, through: last).prefix(walkLimit) {
-            for there in english.counterparts(of: verse, in: source).sorted() where loaded(there) {
-                return there
-            }
-        }
-        return nil
-    }
-
-    /// The most verses of a row's passage walked for the reader's verse: a
-    /// backstop, far past any note's passage, short of a whole Psalter.
-    static let walkLimit = 400
 }
 
 /// A row of the commentary panel the note sheet's arrow asked it to scroll
