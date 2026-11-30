@@ -661,6 +661,14 @@ struct VerseItem: Hashable {
     let id: String // Unique identifier for diffable data source
 }
 
+/// A row a list is asked to scroll to once: the note sheet's arrow lands the
+/// commentary panel on the row drawing its note (`CommentaryLanding`).
+struct VerseListLanding: Equatable {
+    let index: Int
+    /// Each landing is made once, however often the list is updated.
+    let serial: Int
+}
+
 /// SwiftUI wrapper for UIKit collection view - scroll sync handled by coordinator
 struct UIKitVerseList<ItemData, CellContent: View>: UIViewControllerRepresentable {
     let items: [(verse: Int, data: ItemData)]
@@ -673,9 +681,14 @@ struct UIKitVerseList<ItemData, CellContent: View>: UIViewControllerRepresentabl
     var topInset: CGFloat = 0
     var onToolbarCollapseChange: ((Bool) -> Void)? = nil
     var toolbarsCollapsed: Bool = false
+    /// A row to scroll to, once per serial, after the items are applied.
+    var landing: VerseListLanding? = nil
+    /// Told a landing's serial once it is made, a turn later.
+    var onLanded: ((Int) -> Void)? = nil
 
     class Coordinator {
         var lastListId: String?
+        var landedSerial: Int?
     }
 
     func makeCoordinator() -> Coordinator {
@@ -712,6 +725,15 @@ struct UIKitVerseList<ItemData, CellContent: View>: UIViewControllerRepresentabl
         if listChanged {
             let currentVerse = ScrollSyncCoordinator.shared.currentVerse
             uiViewController.scrollToVerse(currentVerse)
+        }
+
+        // After the verse: the landing is the row asked for, which may be
+        // the second of two at that verse.
+        if let landing, landing.serial != context.coordinator.landedSerial, landing.index < verseItems.count {
+            context.coordinator.landedSerial = landing.serial
+            uiViewController.land(at: landing.index)
+            let onLanded = onLanded
+            DispatchQueue.main.async { onLanded?(landing.serial) }
         }
     }
 }
@@ -758,6 +780,8 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
     private var lastReportedVerse: Int = 0
     private var isProgrammaticScroll: Bool = false
     private var items: [VerseItem] = []
+    /// A row asked for before the list was laid out, made once it is.
+    private var pendingLanding: Int?
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -773,6 +797,31 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
         let bottomInset = max(0, collectionView.bounds.height - 150)
         if collectionView.contentInset.bottom != bottomInset {
             collectionView.contentInset.bottom = bottomInset
+        }
+        landIfLaidOut()
+    }
+
+    /// Scrolls the row at `index` to the reading line, as a verse is: now
+    /// if the list is laid out, else once it is.
+    func land(at index: Int) {
+        pendingLanding = index
+        landIfLaidOut()
+        if pendingLanding != nil { view.setNeedsLayout() }
+    }
+
+    private func landIfLaidOut() {
+        guard let index = pendingLanding, collectionView.bounds.height > 0 else { return }
+        pendingLanding = nil
+        guard index < items.count else { return }
+        collectionView.layoutIfNeeded()
+        scrollToIndex(index, animated: false)
+        lastReportedVerse = items[index].verse
+        // Rows size themselves as they come on screen, so the first offset
+        // was worked out from estimates for those above: once more, laid out.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, index < self.items.count else { return }
+            self.collectionView.layoutIfNeeded()
+            self.scrollToIndex(index, animated: false)
         }
     }
 
@@ -833,6 +882,10 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
     }
 
     func scrollToVerse(_ verse: Int, animated: Bool = false) {
+        // The row being read already starts at the verse: nothing to do. So
+        // the reader settling on a verse leaves a row landed on there, the
+        // second of two at the verse, rather than pull back to the first.
+        if let reading = indexAtReadingLine(), items[reading].verse == verse { return }
         guard let index = items.firstIndex(where: { $0.verse == verse }) else {
             // Try to find closest preceding verse
             if let index = items.lastIndex(where: { $0.verse < verse }) {
@@ -842,6 +895,17 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
         }
 
         scrollToIndex(index, animated: animated)
+    }
+
+    /// The row under the reading line, just below the top of the visible
+    /// list, where `scrollToIndex` puts a row: the verse being read.
+    func indexAtReadingLine() -> Int? {
+        guard let collectionView else { return nil }
+        let readingLine = collectionView.contentOffset.y + collectionView.adjustedContentInset.top
+            + additionalTopOffset + ScrollSyncCoordinator.readingLineInset
+        let point = CGPoint(x: collectionView.bounds.midX, y: readingLine)
+        guard let indexPath = collectionView.indexPathForItem(at: point), indexPath.item < items.count else { return nil }
+        return indexPath.item
     }
 
     private func isIndexVisibleNearTop(_ index: Int) -> Bool {
@@ -883,15 +947,8 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
             onToolbarCollapseChange(collapsed)
         }
 
-        // The verse being read is the one under the reading line, just below the
-        // top of the visible list — where `scrollToIndex` puts a verse.
-        let readingLine = scrollView.contentOffset.y + scrollView.adjustedContentInset.top
-            + additionalTopOffset + ScrollSyncCoordinator.readingLineInset
-        let visiblePoint = CGPoint(x: scrollView.bounds.midX, y: readingLine)
-
-        if let indexPath = collectionView.indexPathForItem(at: visiblePoint),
-           indexPath.item < items.count {
-            let verse = items[indexPath.item].verse
+        if let index = indexAtReadingLine() {
+            let verse = items[index].verse
             if verse != lastReportedVerse && verse > 0 {
                 lastReportedVerse = verse
                 // Direct coordinator call - no SwiftUI state involved
@@ -1594,6 +1651,11 @@ struct ToolPanelView: View {
 
     // Commentary Data State
     @State private var commentaryRows: [CommentaryPanelRow] = []
+    /// The request `commentaryRows` were read for: a landing is made only
+    /// on the rows of the request the panel shows.
+    @State private var commentaryRowsRequest: CommentaryPanelRequest?
+    /// A row the note sheet's arrow asked the panel to scroll to.
+    @ObservedObject private var commentaryLandings = CommentaryLandings.shared
     @State private var commentarySeriesHasCoverage: Bool = false
     @State private var isCommentaryLoading: Bool = false
     @State private var allCommentaryItems: [PreviewItem] = []  // All tappable items for prev/next navigation
@@ -2597,10 +2659,22 @@ struct ToolPanelView: View {
                                 toolbarsCollapsed = collapsed
                             }
                         },
-                        toolbarsCollapsed: toolbarsCollapsed
+                        toolbarsCollapsed: toolbarsCollapsed,
+            landing: commentaryLanding(in: rows),
+            onLanded: { commentaryLandings.done($0) }
         )
         // Under the panel's header bar, which its automatic inset then clears.
         .ignoresSafeArea(.container, edges: hideHeader ? [] : .top)
+    }
+
+    /// The row the note sheet's arrow asked for, among `rows`, once they are
+    /// the rows of the request shown and of the landing's series and book.
+    private func commentaryLanding(in rows: [CommentaryPanelRow]) -> VerseListLanding? {
+        guard let landing = commentaryLandings.pending, !landing.isStale(at: Date()),
+              commentaryRowsRequest == commentaryRequest,
+              landing.isFor(series: commentaryRequest.series, book: commentaryRequest.book),
+              let index = CommentaryPanelPages.rowIndex(holding: landing.unitID, in: rows) else { return nil }
+        return VerseListLanding(index: index, serial: landing.serial)
     }
 
     /// The series, book and chapters the commentary panel is showing.
@@ -2718,6 +2792,11 @@ struct ToolPanelView: View {
         guard !Task.isCancelled, request == commentaryRequest else { return }
         commentarySeriesHasCoverage = coverage
         commentaryRows = rows
+        commentaryRowsRequest = request
+        // One the panel couldn't make in time is given up.
+        if let landing = commentaryLandings.pending, landing.isStale(at: Date()) {
+            commentaryLandings.done(landing.serial)
+        }
 
         // Parse all tappable items for prev/next navigation
         let parsed = parseCommentaryItems(from: rows)

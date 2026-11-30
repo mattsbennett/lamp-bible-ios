@@ -33,7 +33,9 @@
 		C0A3F0022FE8000000000001 /* CommentaryFrontMatterPages.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A3F0012FE8000000000001 /* CommentaryFrontMatterPages.swift */; };
 		C0A2C0042FE7000000000001 /* CommentaryPanelPagesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A2C0032FE7000000000001 /* CommentaryPanelPagesTests.swift */; };
 		D4A1C0022FE7000000000001 /* ReaderPlaces.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4A1C0012FE7000000000001 /* ReaderPlaces.swift */; };
+		D4A1C0122FE7000000000001 /* CommentaryLanding.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4A1C0112FE7000000000001 /* CommentaryLanding.swift */; };
 		D4A1C0042FE7000000000001 /* ReaderPlacesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4A1C0032FE7000000000001 /* ReaderPlacesTests.swift */; };
+		D4A1C0142FE7000000000001 /* CommentaryLandingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4A1C0132FE7000000000001 /* CommentaryLandingTests.swift */; };
 		C0A3F0042FE8000000000001 /* CommentaryFrontMatterPagesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A3F0032FE8000000000001 /* CommentaryFrontMatterPagesTests.swift */; };
 		C0A4B0222FE8000000000001 /* CommentaryLinkRead.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A4B0212FE8000000000001 /* CommentaryLinkRead.swift */; };
 		C0A4B0242FE8000000000001 /* CommentaryLinkReadTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A4B0232FE8000000000001 /* CommentaryLinkReadTests.swift */; };
@@ -249,7 +251,9 @@
 		C0A3F0012FE8000000000001 /* CommentaryFrontMatterPages.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommentaryFrontMatterPages.swift; sourceTree = "<group>"; };
 		C0A2C0032FE7000000000001 /* CommentaryPanelPagesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommentaryPanelPagesTests.swift; sourceTree = "<group>"; };
 		D4A1C0012FE7000000000001 /* ReaderPlaces.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderPlaces.swift; sourceTree = "<group>"; };
+		D4A1C0112FE7000000000001 /* CommentaryLanding.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommentaryLanding.swift; sourceTree = "<group>"; };
 		D4A1C0032FE7000000000001 /* ReaderPlacesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderPlacesTests.swift; sourceTree = "<group>"; };
+		D4A1C0132FE7000000000001 /* CommentaryLandingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommentaryLandingTests.swift; sourceTree = "<group>"; };
 		C0A3F0032FE8000000000001 /* CommentaryFrontMatterPagesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommentaryFrontMatterPagesTests.swift; sourceTree = "<group>"; };
 		C0A4B0212FE8000000000001 /* CommentaryLinkRead.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommentaryLinkRead.swift; sourceTree = "<group>"; };
 		C0A4B0232FE8000000000001 /* CommentaryLinkReadTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommentaryLinkReadTests.swift; sourceTree = "<group>"; };
@@ -462,6 +466,7 @@
 				B85B895F2F14BE73004B4F61 /* BundledModuleDatabase.swift */,
 				C0A2C0012FE7000000000001 /* CommentaryPanelPages.swift */,
 				D4A1C0012FE7000000000001 /* ReaderPlaces.swift */,
+				D4A1C0112FE7000000000001 /* CommentaryLanding.swift */,
 				C0A3F0012FE8000000000001 /* CommentaryFrontMatterPages.swift */,
 				C0A4B0212FE8000000000001 /* CommentaryLinkRead.swift */,
 				C0A4B0112FE8000000000001 /* ModuleTextLink.swift */,
@@ -701,6 +706,7 @@
 				E17C00032FE6000000000001 /* BookPlaceLinkTests.swift */,
 				C0A2C0032FE7000000000001 /* CommentaryPanelPagesTests.swift */,
 				D4A1C0032FE7000000000001 /* ReaderPlacesTests.swift */,
+				D4A1C0132FE7000000000001 /* CommentaryLandingTests.swift */,
 				C0A3F0032FE8000000000001 /* CommentaryFrontMatterPagesTests.swift */,
 				C0A4B0232FE8000000000001 /* CommentaryLinkReadTests.swift */,
 				C0A4B0132FE8000000000001 /* ModuleTextLinkTests.swift */,
@@ -962,6 +968,7 @@
 				B85B89602F14BE73004B4F61 /* BundledModuleDatabase.swift in Sources */,
 				C0A2C0022FE7000000000001 /* CommentaryPanelPages.swift in Sources */,
 				D4A1C0022FE7000000000001 /* ReaderPlaces.swift in Sources */,
+				D4A1C0122FE7000000000001 /* CommentaryLanding.swift in Sources */,
 				C0A3F0022FE8000000000001 /* CommentaryFrontMatterPages.swift in Sources */,
 				C0A4B0222FE8000000000001 /* CommentaryLinkRead.swift in Sources */,
 				C0A4B0122FE8000000000001 /* ModuleTextLink.swift in Sources */,
@@ -1059,6 +1066,7 @@
 				E17C00042FE6000000000001 /* BookPlaceLinkTests.swift in Sources */,
 				C0A2C0042FE7000000000001 /* CommentaryPanelPagesTests.swift in Sources */,
 				D4A1C0042FE7000000000001 /* ReaderPlacesTests.swift in Sources */,
+				D4A1C0142FE7000000000001 /* CommentaryLandingTests.swift in Sources */,
 				C0A3F0042FE8000000000001 /* CommentaryFrontMatterPagesTests.swift in Sources */,
 				C0A4B0242FE8000000000001 /* CommentaryLinkReadTests.swift in Sources */,
 				C0A4B0142FE8000000000001 /* ModuleTextLinkTests.swift in Sources */,

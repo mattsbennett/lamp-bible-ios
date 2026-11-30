@@ -2,6 +2,8 @@ import XCTest
 import GRDB
 import LampCore
 import LampModuleKit
+import SwiftUI
+import UIKit
 @testable import Lamp_Bible
 
 /// The read a tap on a commentary link makes: a 2.3 volume of John installed
@@ -198,6 +200,36 @@ final class CommentaryLinkReadTests: XCTestCase {
             let opened = try await CommentaryLinkOpener.read(Self.link(id, unit: "prologue", anchor: "sign-jars"), fontSize: 17)
             XCTAssertEqual(Self.describe(opened), "note The First Sign (∅) @ 1.0 [\"Prologue\"]", id)
         }
+    }
+
+    /// The note sheet drawn, with its arrow once the note's passage is found
+    /// in the reader's translation: kept under `/tmp/p4y-landing` to look
+    /// at, as no assertion can see a toolbar.
+    @MainActor
+    func testTheNoteSheetDrawsItsArrow() async throws {
+        let id = try await installBoth("LNKR")[0]
+        guard case .note(let note)? = try Self.read(Self.link(id, 43_002_001)) else { return XCTFail(id) }
+        let reader = bundledID("KJV")
+        let start = await Task.detached { ReaderPlaces.opens(43_002_001, in: reader)?.start }.value
+        XCTAssertEqual(start, 43_002_001, "the arrow's verse in \(reader)")
+        XCTAssertNotNil(note.book.seriesFull)
+        let sheet = CommentaryLinkSheet(
+            root: .note(CommentaryNotePage(note)), translationID: reader, readerTranslationID: reader,
+            onNavigateToVerse: { _ in }
+        )
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 700))
+        window.windowScene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        window.windowLevel = .alert + 1
+        window.rootViewController = UIHostingController(rootView: sheet)
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        try await Task.sleep(for: .seconds(4))
+        let image = UIGraphicsImageRenderer(bounds: window.bounds).image { context in
+            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        }
+        let folder = URL(fileURLWithPath: "/tmp/p4y-landing", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try? image.pngData()?.write(to: folder.appendingPathComponent("note-sheet.png"))
     }
 
     /// A module this database doesn't hold is left to the next, with only
