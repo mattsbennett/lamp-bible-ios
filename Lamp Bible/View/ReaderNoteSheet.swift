@@ -13,6 +13,11 @@ enum ReaderMarkerSettings {
     /// Whether the reader leaves cross-reference markers out, footnotes
     /// still drawn. On until turned off: a phone's line is short.
     static let hidesCrossReferencesKey = "reader.hidesCrossReferenceMarkers"
+
+    /// Whether View Options shows the cross-references toggle: not until
+    /// the reader decodes markers (the plan's item 4), so it never offers a
+    /// switch that changes nothing (found by Codex).
+    static let offersCrossReferenceToggle = false
 }
 
 /// What the reader holds of a reading's footnotes and cross-references:
@@ -78,6 +83,19 @@ struct ReaderNoteSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var previewState: PreviewSheetState?
+
+    /// Where the preview's arrow takes the reader.
+    enum Destination: Equatable {
+        /// Scrolled to, or its chapter loaded.
+        case scroll
+        /// Out of the plan reading on screen: the reader leaves plan mode
+        /// for it, as a passage picked there does (found by Codex).
+        case leavePlan
+    }
+
+    static func destination(inPlanReading: Bool, withinReading: Bool) -> Destination {
+        inPlanReading && !withinReading ? .leavePlan : .scroll
+    }
 
     /// The preview a passage row opens: every passage of the entry, the one
     /// tapped shown, each named by its own translation.

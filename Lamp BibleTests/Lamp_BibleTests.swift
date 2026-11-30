@@ -2945,13 +2945,13 @@ final class TranslationVerseCrossReferenceReadTests: XCTestCase {
         XCTAssertEqual(verses.map(\.crossReferencesJson), [json, nil, nil, nil])
     }
 
-    /// A table without the column: its verses read, with none, and a verse
-    /// without any saves into it.
-    func testAVerseReadsAndSavesWithoutTheColumn() throws {
+    /// A table without the column: its verses read, with none. One with it
+    /// keeps a verse's, and a save without them clears them (found by Codex).
+    func testAVerseReadsWithoutTheColumnAndASaveClearsThem() throws {
         let queue = try DatabaseQueue()
         try queue.write { db in
             try db.execute(sql: "CREATE TABLE translation_verses (\(Self.verseColumns))")
-            try TranslationVerse(translationId: "T", ref: 1_001_001, book: 1, chapter: 1, verse: 1, text: "In the beginning").insert(db)
+            try db.execute(sql: "INSERT INTO translation_verses (translation_id, ref, book, chapter, verse, text) VALUES ('T', 1001001, 1, 1, 1, 'In the beginning')")
         }
         let verses = try queue.read { try TranslationVerse.fetchAll($0) }
         XCTAssertEqual(verses.map(\.text), ["In the beginning"])
@@ -2966,8 +2966,13 @@ final class TranslationVerseCrossReferenceReadTests: XCTestCase {
                 crossReferencesJson: json
             ).insert(db)
         }
-        let saved = try queue.read { try TranslationVerse.filter(Column("ref") == 1_001_002).fetchOne($0) }
-        XCTAssertEqual(saved?.crossReferencesJson, json)
+        var saved = try XCTUnwrap(try queue.read { try TranslationVerse.filter(Column("ref") == 1_001_002).fetchOne($0) })
+        XCTAssertEqual(saved.crossReferencesJson, json)
+        saved.crossReferencesJson = nil
+        try queue.write { try saved.save($0) }
+        let cleared = try queue.read { try TranslationVerse.filter(Column("ref") == 1_001_002).fetchOne($0) }
+        XCTAssertNotNil(cleared)
+        XCTAssertNil(cleared?.crossReferencesJson)
 
         // And the bundled database's own, as the reader reads them
         let bundled = try BundledModuleDatabase.shared.getChapter(translationId: bundledID("BSB"), book: 1, chapter: 1)

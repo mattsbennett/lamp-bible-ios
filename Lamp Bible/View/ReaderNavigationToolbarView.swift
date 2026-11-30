@@ -521,21 +521,23 @@ struct ReaderNavigationToolbarView: View {
 
             // A translation's cross-reference markers among the words, one
             // flat row; its footnotes always show.
-            Toggle(isOn: Binding(
-                get: { !hidesCrossReferenceMarkers },
-                set: { hidesCrossReferenceMarkers = !$0 }
-            )) {
-                HStack(spacing: 14) {
-                    Image(systemName: "arrow.turn.down.right")
-                        .font(.system(size: 17))
-                        .frame(width: 24)
-                        .foregroundStyle(Color.primary)
-                    Text("Cross-References")
+            if ReaderMarkerSettings.offersCrossReferenceToggle {
+                Toggle(isOn: Binding(
+                    get: { !hidesCrossReferenceMarkers },
+                    set: { hidesCrossReferenceMarkers = !$0 }
+                )) {
+                    HStack(spacing: 14) {
+                        Image(systemName: "arrow.turn.down.right")
+                            .font(.system(size: 17))
+                            .frame(width: 24)
+                            .foregroundStyle(Color.primary)
+                        Text("Cross-References")
+                    }
                 }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(LampTheme.menuCard, in: RoundedRectangle(cornerRadius: LampTheme.Radius.card, style: .continuous))
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .background(LampTheme.menuCard, in: RoundedRectangle(cornerRadius: LampTheme.Radius.card, style: .continuous))
 
             // Tool options section (only in horizontal split mode)
             if isHorizontalSplit {

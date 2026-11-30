@@ -2716,11 +2716,9 @@ struct TranslationVerse: Codable, FetchableRecord, PersistableRecord, Identifiab
         container["footnote_refs_json"] = footnoteRefsJson
         container["paragraph"] = paragraph ? 1 : 0
         container["poetry_json"] = poetryJson
-        // Only where it has some: a table from before the column (v47), as
-        // a test's or the bundle's, takes a verse without them.
-        if let crossReferencesJson {
-            container["cross_references_json"] = crossReferencesJson
-        }
+        // NULL too, so a save clears ones the verse no longer has (found by
+        // Codex): every table written here has the column (v47).
+        container["cross_references_json"] = crossReferencesJson
     }
 
     init(row: Row) throws {
