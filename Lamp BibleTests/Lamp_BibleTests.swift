@@ -12437,6 +12437,8 @@ final class ReaderPoetryLinesTests: XCTestCase {
             let location = range2.location + line
             let lineStyle = try XCTUnwrap(style(textView, at: location))
             XCTAssertEqual(lineStyle.firstLineHeadIndent, indentWidth * CGFloat(indent), accuracy: 0.01)
+            // Wrapped, a line goes on under itself a step in, as poetry is set.
+            XCTAssertEqual(lineStyle.headIndent, indentWidth * CGFloat(indent + 1), accuracy: 0.01)
             XCTAssertEqual(lineStyle.paragraphSpacingBefore > 0, stanza, "stanza spacing at \(line)")
             // Drawn at the start of a line of its own, at its indent
             let rect = glyphRect(textView, at: location)
@@ -12447,6 +12449,8 @@ final class ReaderPoetryLinesTests: XCTestCase {
         // number, and the number's range is the number's
         let number = try XCTUnwrap(coordinator.verseNumberRanges[19_001_002])
         XCTAssertEqual(glyphRect(textView, at: number.location).minX, indentWidth, accuracy: 1.5)
+        // and it too wraps under itself, a step past its indent
+        XCTAssertEqual(try XCTUnwrap(style(textView, at: range2.location)).headIndent, indentWidth * 2, accuracy: 0.01)
         // A stanza's spacing: more air above the line than between two lines
         let stanzaGap = glyphRect(textView, at: range2.location + twoLines[2]).minY - glyphRect(textView, at: range2.location + twoLines[2] - 2).maxY
         let lineGap = glyphRect(textView, at: range2.location + twoLines[1]).minY - glyphRect(textView, at: range2.location + twoLines[1] - 2).maxY
