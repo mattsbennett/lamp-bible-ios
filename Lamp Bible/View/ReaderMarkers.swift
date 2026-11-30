@@ -71,9 +71,14 @@ enum ReaderMarkerLayout {
 
     /// Whether `text` runs right to left: its first letter is Hebrew, Arabic
     /// or Syriac, as Unicode's first-strong rule takes it (numerals and
-    /// punctuation before it are passed over).
+    /// punctuation before it are passed over), unless a direction mark
+    /// comes first.
     static func isRightToLeft(_ text: String) -> Bool {
-        for scalar in text.unicodeScalars where scalar.properties.isAlphabetic {
+        for scalar in text.unicodeScalars {
+            // The marks that set a paragraph's direction (found by Codex)
+            if scalar.value == 0x200E { return false }
+            if scalar.value == 0x200F || scalar.value == 0x061C { return true }
+            guard scalar.properties.isAlphabetic else { continue }
             switch scalar.value {
             case 0x0590...0x08FF, 0xFB1D...0xFDFF, 0xFE70...0xFEFF, 0x10800...0x10FFF, 0x1E800...0x1EFFF:
                 return true
@@ -177,10 +182,14 @@ enum ReaderMarkerLayout {
                     .unicodeScalars.allSatisfy(CharacterSet.whitespacesAndNewlines.contains)
             if beforeMarker || beforeFirstWord, label.length > 0 {
                 let size = (markerAttributes[.font] as? UIFont)?.pointSize ?? 10
-                // On the label's own last letter, inside any isolate
-                let labelLength = (marker.label as NSString).length
-                var last = (marker.label as NSString).rangeOfComposedCharacterSequence(at: labelLength - 1)
-                if isolate { last.location += (firstStrongIsolate as NSString).length }
+                // On the label's own last letter; in an isolate on its
+                // closing PDI, which takes the verse's direction, so the
+                // space falls on the side facing what follows (on a digit
+                // inside the left-to-right isolate it fell on the far side,
+                // found by Codex)
+                let last = isolate
+                    ? NSRange(location: label.length - (popDirectionalIsolate as NSString).length, length: (popDirectionalIsolate as NSString).length)
+                    : (marker.label as NSString).rangeOfComposedCharacterSequence(at: label.length - 1)
                 label.addAttribute(.kern, value: size * 0.3, range: last)
             }
             result.insert(label, at: location)
