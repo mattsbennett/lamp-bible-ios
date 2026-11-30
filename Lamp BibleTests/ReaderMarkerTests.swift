@@ -83,6 +83,34 @@ final class ReaderVerseBodyTests: XCTestCase {
 
 /// Which markers are drawn, where and as what.
 final class ReaderMarkerLayoutTests: XCTestCase {
+    /// A note after a Latin word in a Hebrew verse stays at that word's end,
+    /// to its right: it isn't isolated, which would draw it at the word's
+    /// start.
+    func testAMarkerAfterLatinWordsInARightToLeftVerseStaysAtTheirEnd() {
+        let verse = "\u{05E9}\u{05DC}\u{05D5}\u{05DD} LORD \u{05E2}\u{05D5}\u{05DC}\u{05DD}"
+        XCTAssertTrue(ReaderMarkerLayout.isRightToLeft(verse))
+        let place = (verse as NSString).range(of: "LORD").location + 4
+        let result = NSMutableAttributedString(string: verse, attributes: [.font: UIFont.systemFont(ofSize: 20)])
+        ReaderMarkerLayout.insert(
+            [ReaderMarkerLayout.Drawn(kind: .footnote, index: 0, utf16Offset: place, label: "1")],
+            into: result, verseStart: 0, ref: 9_009_001, fallbackStyle: NSParagraphStyle(), rightToLeft: true
+        ) { _ in [.font: UIFont.systemFont(ofSize: 12)] }
+        XCTAssertEqual(result.string, "\u{05E9}\u{05DC}\u{05D5}\u{05DD} LORD1 \u{05E2}\u{05D5}\u{05DC}\u{05DD}")
+
+        let storage = NSTextStorage(attributedString: result)
+        let layout = NSLayoutManager()
+        let container = NSTextContainer(size: CGSize(width: 2000, height: 200))
+        container.lineFragmentPadding = 0
+        layout.addTextContainer(container)
+        storage.addLayoutManager(layout)
+        func x(_ character: Int) -> CGFloat {
+            layout.location(forGlyphAt: layout.glyphIndexForCharacter(at: character)).x
+        }
+        let d = (result.string as NSString).range(of: "D").location
+        let one = (result.string as NSString).range(of: "1").location
+        XCTAssertGreaterThan(x(one), x(d), "the note follows LORD, to its right")
+    }
+
     /// In a right-to-left verse two markers at one place read 1 then 2 in
     /// the line's direction: 1 to the right of 2, each held in an isolate
     /// that the verse's body leaves out with its label.
@@ -93,6 +121,7 @@ final class ReaderMarkerLayoutTests: XCTestCase {
         XCTAssertFalse(ReaderMarkerLayout.isRightToLeft("In the beginning"))
         XCTAssertFalse(ReaderMarkerLayout.isRightToLeft("\u{200E}" + verse))
         XCTAssertTrue(ReaderMarkerLayout.isRightToLeft("\u{200F}In"))
+        XCTAssertTrue(ReaderMarkerLayout.isRightToLeft("\u{2066}ESV\u{2069} " + verse), "a gloss held in an isolate is passed over")
         let place = (verse as NSString).range(of: " ").location
         let result = NSMutableAttributedString(string: verse, attributes: [.font: UIFont.systemFont(ofSize: 20)])
         let drawn = [

@@ -69,24 +69,58 @@ enum ReaderMarkerLayout {
     static let firstStrongIsolate = "\u{2068}"
     static let popDirectionalIsolate = "\u{2069}"
 
-    /// Whether `text` runs right to left: its first letter is Hebrew, Arabic
-    /// or Syriac, as Unicode's first-strong rule takes it (numerals and
-    /// punctuation before it are passed over), unless a direction mark
-    /// comes first.
+    /// Whether `text` runs right to left, by Unicode's first-strong rule:
+    /// its first letter, or a direction mark before it, is right to left.
+    /// Numerals, punctuation and text already held in an isolate are passed
+    /// over (found by Codex).
     static func isRightToLeft(_ text: String) -> Bool {
+        var depth = 0
         for scalar in text.unicodeScalars {
-            // The marks that set a paragraph's direction (found by Codex)
-            if scalar.value == 0x200E { return false }
-            if scalar.value == 0x200F || scalar.value == 0x061C { return true }
-            guard scalar.properties.isAlphabetic else { continue }
             switch scalar.value {
-            case 0x0590...0x08FF, 0xFB1D...0xFDFF, 0xFE70...0xFEFF, 0x10800...0x10FFF, 0x1E800...0x1EFFF:
-                return true
-            default:
-                return false
+            case 0x2066...0x2068: depth += 1; continue
+            case 0x2069: depth = max(0, depth - 1); continue
+            default: break
             }
+            if depth == 0, let rightToLeft = strongDirection(scalar) { return rightToLeft }
         }
         return false
+    }
+
+    /// Whether the last strong letter of `text` (the words before a marker)
+    /// runs right to left; nil with none. Text held in an isolate is passed
+    /// over.
+    static func endsRightToLeft(_ text: String) -> Bool? {
+        var depth = 0
+        for scalar in text.unicodeScalars.reversed() {
+            switch scalar.value {
+            case 0x2069: depth += 1; continue
+            case 0x2066...0x2068: depth = max(0, depth - 1); continue
+            default: break
+            }
+            if depth == 0, let rightToLeft = strongDirection(scalar) { return rightToLeft }
+        }
+        return nil
+    }
+
+    /// true for a right-to-left letter or mark, false for a left-to-right
+    /// one, nil for numerals, punctuation, spaces and combining marks.
+    private static func strongDirection(_ scalar: Unicode.Scalar) -> Bool? {
+        switch scalar.value {
+        case 0x200E: return false
+        case 0x200F, 0x061C: return true
+        default: break
+        }
+        guard scalar.properties.isAlphabetic,
+              scalar.properties.generalCategory != .nonspacingMark,
+              scalar.properties.generalCategory != .spacingMark,
+              scalar.properties.generalCategory != .enclosingMark
+        else { return nil }
+        switch scalar.value {
+        case 0x0590...0x08FF, 0xFB1D...0xFDFF, 0xFE70...0xFEFF, 0x10800...0x10FFF, 0x1E800...0x1EFFF:
+            return true
+        default:
+            return false
+        }
     }
 
     struct Drawn: Equatable {
@@ -143,7 +177,8 @@ enum ReaderMarkerLayout {
     /// a highlight.
     ///
     /// In a verse whose text runs right to left (`rightToLeft`), each label
-    /// is held in a bidi isolate (FSI … PDI), which take its attributes: two
+    /// after right-to-left words is held in a bidi isolate (FSI … PDI),
+    /// which take its attributes: two
     /// markers at one place otherwise join one left-to-right run of
     /// numerals, and 2 drew to the right of 1, read first (core's rule for
     /// both apps; TAHOT 1 Sam 9:1).
@@ -166,7 +201,12 @@ enum ReaderMarkerLayout {
             var markerAttributes = attributes(marker)
             markerAttributes[.paragraphStyle] = style
             markerAttributes[.readerMarker] = ReaderNoteID(ref: ref, kind: marker.kind, index: marker.index)
+            // Isolated only after right-to-left words (or at the start of
+            // the verse): after a Latin word in a Hebrew verse the label
+            // joins that word's run, which keeps it at the word's end
+            // ("LORD¹"), where an isolate drew it at the start (Codex)
             let isolate = rightToLeft && !marker.label.isEmpty
+                && endsRightToLeft((result.string as NSString).substring(with: NSRange(location: verseStart, length: location - verseStart))) != false
             let label = NSMutableAttributedString(
                 string: isolate ? firstStrongIsolate + marker.label + popDirectionalIsolate : marker.label,
                 attributes: markerAttributes
