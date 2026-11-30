@@ -239,3 +239,20 @@ commentary's pictures from `CommentaryMediaCache/<module>/`, never from
   no pictures; it is one call (`CommentaryDrawnUnit(_:fontSize:media:)`
   with `CommentaryMedia.read` in the same read), left to the note sheet's
   work, which owns that file. The search sheet's units have no blocks.
+
+### Review of the drawing (Codex, gpt-6.2-sol, xhigh, against 2d0c6de)
+
+- **[P2] A picture kept under another spelling was drawn,** an old
+  `Plate.png` for a commentary now naming `plate.png`, on a volume that
+  ignores case, though sync won't install the new one beside it. Fixed: a
+  commentary's lookup takes a file only under the exact name asked for, and
+  otherwise draws it as not here, by core's `names(_:itselfAmong:)`. The
+  simulator's volume tells case apart, so the test reads through a file
+  manager that ignores case; it saw the old file found without the fix. No second round: one small guard, no shared shape.
+- **[P3] A picture block naming an audio entry** (the compiler warns but
+  keeps it) draws the audio player. Left: the book reader does the same
+  for a book's blocks, and the check belongs in `BookBlockView` for both.
+- **[P3] A recording not here yet** shows a Play button that does nothing,
+  where "Audio unavailable" stood before. Left: the same as a book's
+  recording not here; ESVSB has none. Belongs in `ModuleAudioPlayerView`
+  for both kinds.

@@ -19,13 +19,24 @@ enum ModuleMediaLookup: Sendable {
     case commentary(LampBookMediaFiles.Folders?)
 
     /// Where `mediaRef` is, or nil where it isn't here yet.
-    func url(for mediaRef: MediaReference, moduleId: String) -> URL? {
+    func url(for mediaRef: MediaReference, moduleId: String, fileManager: FileManager = .default) -> URL? {
         switch self {
         case .book:
             ModuleMediaStorage.shared.bookMediaURL(for: mediaRef, moduleId: moduleId)
         case .commentary(let folders):
-            folders.flatMap { LampBookMediaFiles.url(for: mediaRef.filename, in: $0) }
+            folders.flatMap { LampBookMediaFiles.url(for: mediaRef.filename, in: $0, fileManager: fileManager) }
+                .flatMap { Self.isSpelledAsNamed($0, fileManager: fileManager) ? $0 : nil }
         }
+    }
+
+    /// Whether the file at `url` is there under the name it was asked for,
+    /// as core compares a folder's (`names(_:itselfAmong:)`): on a volume
+    /// that ignores case, `Plate.png` answers for `plate.png`, and a
+    /// commentary's old picture would stand in for the one sync won't
+    /// install beside it (found by Codex).
+    private static func isSpelledAsNamed(_ url: URL, fileManager: FileManager) -> Bool {
+        let entries = (try? fileManager.contentsOfDirectory(atPath: url.deletingLastPathComponent().path)) ?? []
+        return !entries.isEmpty && LampBookMediaFiles.names(url.lastPathComponent, itselfAmong: entries)
     }
 }
 
