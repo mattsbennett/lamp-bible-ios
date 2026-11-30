@@ -446,6 +446,45 @@ struct ChapterTextView: UIViewRepresentable {
         return UIFont(descriptor: descriptor, size: font.pointSize)
     }
 
+    /// How a heading of each kind is set, all in the grey of the book's
+    /// name over each chapter, so none competes with the text. A section's
+    /// is the body face, semibold and a touch larger: their weight and size
+    /// keep them clear of the verse numbers. A division of a book, as a
+    /// book of the Psalms, is larger and centred in small capitals; a
+    /// psalm's title italic at the body's size, as a verse 0 title is; an
+    /// acrostic letter and a speaker small capitals, the letter firmer; an
+    /// editors' note small. Small capitals without tracking, as the owner
+    /// wants caps labels. The ones that belong to the verse below them, a
+    /// title, a speaker and a note, sit closer to it than a section does.
+    private func headingAttributes(for kind: LampHeadingKind) -> [NSAttributedString.Key: Any] {
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = 2
+        style.paragraphSpacingBefore = scripture.headingSpacingBefore
+        style.paragraphSpacing = scripture.headingSpacingAfter
+        let font: UIFont
+        switch kind {
+        case .section:
+            font = bodyFont(scripture.headingSize, weight: .semibold)
+        case .division:
+            font = smallCapitals(bodyFont(fontSize * 1.2, weight: .semibold))
+            style.alignment = .center
+            style.paragraphSpacingBefore = scripture.headingSpacingBefore * 1.5
+            style.paragraphSpacing = scripture.headingSpacingAfter + fontSize * 0.3
+        case .superscription:
+            font = bodyFont(fontSize, italic: true)
+            style.paragraphSpacingBefore = scripture.paragraphSpacing
+        case .acrostic:
+            font = smallCapitals(bodyFont(fontSize * 0.95, weight: .semibold))
+        case .speaker:
+            font = smallCapitals(bodyFont(fontSize * 0.9))
+            style.paragraphSpacingBefore = scripture.paragraphSpacing
+        case .note:
+            font = bodyFont(fontSize * 0.85)
+            style.paragraphSpacingBefore = scripture.paragraphSpacing
+        }
+        return [.font: font, .paragraphStyle: style, .foregroundColor: UIColor.lampCaption]
+    }
+
     /// Fit highlight backgrounds to the text rather than the whole line pitch,
     /// leaving a small gap between the bands of consecutive lines.
     private func configureHighlightBands(_ layoutManager: CompactBackgroundLayoutManager) {
@@ -732,20 +771,10 @@ struct ChapterTextView: UIViewRepresentable {
 
         result.append(chapterOpening(bookName: bookName, chapter: chapter, showsBookTitle: showBookTitle && chapter == 1))
 
-        // Section headings: the body face, semibold and a touch larger, in the
-        // grey of the book's name over each chapter, so they mark the text
-        // without competing with it; their weight and size keep them clear of
-        // the verse numbers.
-        let sectionHeadingParagraphStyle = NSMutableParagraphStyle()
-        sectionHeadingParagraphStyle.paragraphSpacingBefore = scripture.headingSpacingBefore
-        sectionHeadingParagraphStyle.paragraphSpacing = scripture.headingSpacingAfter
-        sectionHeadingParagraphStyle.lineSpacing = 2
-
-        let sectionHeadingAttributes: [NSAttributedString.Key: Any] = [
-            .font: bodyFont(scripture.headingSize, weight: .semibold),
-            .paragraphStyle: sectionHeadingParagraphStyle,
-            .foregroundColor: UIColor.lampCaption
-        ]
+        // Headings, each as its kind is set (`headingAttributes(for:)`).
+        let headingAttributesByKind = Dictionary(uniqueKeysWithValues: LampHeadingKind.allCases.map {
+            ($0, headingAttributes(for: $0))
+        })
 
         // Build heading lookup by full verse reference (book*1000000 + chapter*1000 + verse)
         var headingsByRef: [Int: [TranslationHeading]] = [:]
@@ -806,7 +835,9 @@ struct ChapterTextView: UIViewRepresentable {
             if let verseHeadings = headingsByRef[verseRef] {
                 hadHeadingsBeforeVerse = true
                 for heading in verseHeadings {
-                    let headingText = NSAttributedString(string: "\(heading.text)\n", attributes: sectionHeadingAttributes)
+                    let headingText = NSAttributedString(
+                        string: "\(heading.text)\n", attributes: headingAttributesByKind[heading.kind] ?? [:]
+                    )
                     result.append(headingText)
                 }
             }

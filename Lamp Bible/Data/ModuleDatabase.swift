@@ -1722,7 +1722,28 @@ class ModuleDatabase {
             try Self.createCommentaryFrontMatter(in: db)
         }
 
+        // The translation track's steps 4a and 4b, as core's compiled schema
+        // has them: what a heading is, and a verse's cross-references.
+        migrator.registerMigration("v47_translation_heading_kinds_and_cross_references") { db in
+            try Self.addHeadingKindsAndCrossReferences(in: db)
+        }
+
         return migrator
+    }
+
+    /// A heading's kind (`translation_headings.kind`, core's
+    /// `LampHeadingKind` by name, NULL for a section) and a verse's
+    /// cross-references (`translation_verses.cross_references_json`, NULL for
+    /// none), each empty until a module that has them is installed again.
+    /// A column already there is left as it is.
+    static func addHeadingKindsAndCrossReferences(in db: Database) throws {
+        let added = [("translation_headings", "kind"), ("translation_verses", "cross_references_json")]
+        for (table, column) in added {
+            guard try db.tableExists(table),
+                  try !db.columns(in: table).contains(where: { $0.name == column })
+            else { continue }
+            try db.execute(sql: "ALTER TABLE \(table) ADD COLUMN \(column) TEXT")
+        }
     }
 
     /// A commentary volume's front-matter sections, one row each, as core
