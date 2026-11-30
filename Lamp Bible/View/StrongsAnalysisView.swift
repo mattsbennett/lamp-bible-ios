@@ -3409,6 +3409,18 @@ final class SeptuagintLoader {
 
         var id: Int { reference }
 
+        /// Where a row in the Hebrew text's numbering opens in the reader's
+        /// text, by core's rule for going somewhere
+        /// (`LampVersification.readerOpens`): a psalm's title opens as its
+        /// title where the reader's Bible holds one, else at its verse 1
+        /// under the heading; nil where it has nowhere to open.
+        static func readerVerse(
+            _ reference: Int, hebrewNumbering: LampVersification, readerNumbering: LampVersification,
+            holds: (Int) -> Bool
+        ) -> Int? {
+            LampVersification.readerOpens(reference, from: hebrewNumbering, in: readerNumbering, holds: holds)?.start
+        }
+
         /// The number the row names, which is also the one it opens at:
         /// naming one verse and opening another would be worse than either.
         var shownReference: Int {
@@ -3948,7 +3960,10 @@ final class SeptuagintLoader {
         if let reading = translations.first(where: { $0.id == translationId }) {
             let readerNumbering = reading.id == hebrew.id ? hebrewNumbering : database.versification(of: reading)
             for reference in shown {
-                opensAt[reference] = hebrewNumbering.opens(reference, in: readerNumbering)
+                opensAt[reference] = SeptuagintLoader.Verse.readerVerse(
+                    reference, hebrewNumbering: hebrewNumbering, readerNumbering: readerNumbering,
+                    holds: { (try? database.verseExists(translationId: reading.id, ref: $0)) ?? false }
+                )
             }
         }
 
@@ -4197,17 +4212,19 @@ private struct SeptuagintWordGroup: View {
     /// where there is one. A row with nothing under it is the strong case.
     private func row(_ verse: SeptuagintLoader.Verse) -> some View {
         let reference = verse.shownReference
-        // A psalm's title is verse 0 in the Hebrew's English numbering, and
-        // a Bible that prints titles as headings has no verse 0 to open: the
-        // row says it is the title and opens the psalm at its first verse.
-        let isTitle = reference % 1_000 == 0
+        // A psalm's title is verse 0 in the Hebrew's numbering: the row says
+        // it is the title, and opens where core says the reader's Bible shows
+        // it (`readerVerse`), its title or its verse 1 under the heading.
+        let isTitle = verse.reference % 1_000 == 0
         // Not before its English is read: until then the number may be the
         // Hebrew one. Refused in the action rather than disabled, which would
         // dim every row while the page loads.
         let isKnown = verse.english != .pending
         let open = {
-            guard isKnown else { return }
-            onPreview(isTitle ? reference + 1 : reference, word.hebrew.strongs ?? "")
+            // A title with nowhere found to open stays put rather than
+            // opening a verse 0 the reader's Bible may not hold.
+            guard isKnown, let target = verse.opensAt ?? (isTitle ? nil : reference) else { return }
+            onPreview(target, word.hebrew.strongs ?? "")
         }
         // Tapped for the verse, not a Button: a row's doubt is a button of
         // its own, and a button inside a button's label never gets the tap.

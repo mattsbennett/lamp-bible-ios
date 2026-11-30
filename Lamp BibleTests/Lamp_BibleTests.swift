@@ -8223,6 +8223,28 @@ final class BundledLexiconTests: XCTestCase {
 /// notes, and the Hebrew word's verses with the Septuagint's Greek beside them.
 final class StrongsSeptuagintTests: XCTestCase {
 
+    /// A row in the Hebrew text's numbering opens where core says the
+    /// reader's Bible shows it: a psalm's title as its title where that
+    /// Bible holds one, else at verse 1 under the heading, and a verse the
+    /// Hebrew numbers differently at its counterpart.
+    func testARowOpensWhereCoreSaysTheReadersBibleShowsIt() {
+        let english = LampVersification.standard(.english)
+        XCTAssertEqual(
+            SeptuagintLoader.Verse.readerVerse(19_003_000, hebrewNumbering: english, readerNumbering: english, holds: { _ in true }),
+            19_003_000, "a Bible with a title row opens the title"
+        )
+        XCTAssertEqual(
+            SeptuagintLoader.Verse.readerVerse(19_003_000, hebrewNumbering: english, readerNumbering: english, holds: { _ in false }),
+            19_003_001, "one printing titles as headings opens verse 1"
+        )
+        XCTAssertEqual(
+            SeptuagintLoader.Verse.readerVerse(
+                19_051_003, hebrewNumbering: .standard(.original), readerNumbering: english, holds: { _ in false }
+            ),
+            19_051_001, "the Hebrew's 51:3 is the English 51:1"
+        )
+    }
+
     /// From the bundle: love's Hebrew, where that Hebrew stands in TAHOT, and
     /// the Septuagint's Greek for a psalm the two number differently.
     func testLovesHebrewIsFoundWithItsVersesAndTheGreekBesideThem() async throws {
