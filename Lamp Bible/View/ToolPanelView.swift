@@ -807,7 +807,13 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
     private let scrollCoordinator = ScrollSyncCoordinator.shared
 
     // Scroll state
+    /// The last verse reported to the reader, in the reader's numbering.
     private var lastReportedVerse: Int = 0
+    /// The row last resolved to a reader verse, by its id: a row is
+    /// resolved once as it comes to the reading line, and two rows at one
+    /// verse are resolved apart, as their passages may end apart (found by
+    /// Codex).
+    private var lastResolvedRowID: String?
     private var isProgrammaticScroll: Bool = false
     private var items: [VerseItem] = []
     /// A row asked for before the list was laid out, made once it is.
@@ -878,7 +884,8 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
         guard index < items.count else { return }
         collectionView.layoutIfNeeded()
         scrollToIndex(index, animated: false)
-        lastReportedVerse = items[index].verse
+        // The landed row isn't reported back: the reader went where it is.
+        lastResolvedRowID = items[index].id
         holdsLandingUntil = CACurrentMediaTime() + landingHold
         // Rows size themselves as they come on screen, so the first offset
         // was worked out from estimates for those above: once more, laid out.
@@ -1026,20 +1033,22 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
             onToolbarCollapseChange(collapsed)
         }
 
-        if syncsWithReader, let index = indexAtReadingLine() {
-            let verse = items[index].verse
-            if verse != lastReportedVerse && verse > 0 {
-                lastReportedVerse = verse
-                // In the reader's numbering, among the verses it has laid
-                // out; a row with none there moves it nowhere.
-                let coordinator = scrollCoordinator
-                let readerVerse = verseMapping == nil
-                    ? verse
-                    : verseMapping?.readerVerse(forRow: verse, through: items[index].endVerse, loaded: coordinator.readerHolds)
-                if let readerVerse {
-                    // Direct coordinator call - no SwiftUI state involved
-                    scrollCoordinator.toolPanelDidScrollToVerse(readerVerse)
-                }
+        if syncsWithReader, let index = indexAtReadingLine(), items[index].id != lastResolvedRowID {
+            let item = items[index]
+            lastResolvedRowID = item.id
+            // In the reader's numbering, among the verses it has laid out; a
+            // row with none there moves it nowhere, and is not recorded, so
+            // the next row at its verse that resolves is reported (2:18–27
+            // beside Brenton's Joel 3 goes nowhere, 2:18–32 to its 3:1;
+            // found by Codex).
+            let coordinator = scrollCoordinator
+            let readerVerse = verseMapping == nil
+                ? item.verse
+                : verseMapping?.readerVerse(forRow: item.verse, through: item.endVerse, loaded: coordinator.readerHolds)
+            if let readerVerse, readerVerse != lastReportedVerse, readerVerse > 0 {
+                lastReportedVerse = readerVerse
+                // Direct coordinator call - no SwiftUI state involved
+                scrollCoordinator.toolPanelDidScrollToVerse(readerVerse)
             }
         }
     }
@@ -2959,9 +2968,9 @@ struct ToolPanelView: View {
     }
 
     /// The reader's numbering, once read for the translation it shows, by
-    /// this panel or an earlier one.
+    /// this panel or an earlier one, since translations last changed.
     private var currentCommentaryNumbering: CommentaryReaderNumbering? {
-        commentaryNumbering.flatMap { $0.translationID == commentaryReaderTranslationID ? $0 : nil }
+        commentaryNumbering.flatMap { $0.translationID == commentaryReaderTranslationID && $0.isCurrent ? $0 : nil }
             ?? CommentaryReaderNumbering.known(commentaryReaderTranslationID)
     }
 
@@ -2974,13 +2983,16 @@ struct ToolPanelView: View {
     /// Reads the reader translation's numbering off main, and keeps it if
     /// the reader still shows that translation.
     private func loadCommentaryNumbering(_ translationID: String) async {
-        guard commentaryNumbering?.translationID != translationID else { return }
+        guard commentaryNumbering?.translationID != translationID || commentaryNumbering?.isCurrent == false else { return }
         if let known = CommentaryReaderNumbering.known(translationID) {
             commentaryNumbering = known
             return
         }
         let numbering = await Self.readCommentaryNumbering(translationID)
-        guard !Task.isCancelled, translationID == commentaryReaderTranslationID else { return }
+        // A read that began before a translation changed is not kept, though
+        // its ID matches: the replacement's task would take it as read and
+        // skip its own (found by Codex).
+        guard !Task.isCancelled, translationID == commentaryReaderTranslationID, numbering.isCurrent else { return }
         commentaryNumbering = numbering
     }
 

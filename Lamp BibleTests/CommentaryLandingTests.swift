@@ -295,6 +295,19 @@ final class CommentaryLandingTests: XCTestCase {
         let hebrew = CommentaryReaderNumbering(translationID: "org", versification: original)
         let malachi = try XCTUnwrap(hebrew.verseMapping(book: 39, chapters: 3...3))
         XCTAssertEqual(malachi.readerVerse(forRow: 39_004_000, loaded: loaded(original, 39_003_000, 39_003_999)), 39_003_019)
+        // A legacy module's `ev` outside the English scheme is bounded
+        // before the walk, which returns at once: one in another book reads
+        // as `sv` alone (2:18, not loaded), one past `sv`'s book as its end.
+        // And the walk stops at `walkLimit` verses (found by Codex).
+        let started = Date()
+        XCTAssertNil(joel.readerVerse(forRow: 29_002_018, through: 30_000_000_000_000, loaded: joel3))
+        XCTAssertEqual(joel.readerVerse(forRow: 29_002_018, through: 29_999_999, loaded: joel3), 29_003_001)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 0.2, "a malformed end walked on")
+        let psalm150 = loaded(septuagint, 19_150_000, 19_150_999)
+        XCTAssertNil(ReaderVerseMapping.readerVerse(forEnglish: 19_001_001, through: 19_150_006, in: septuagint, loaded: psalm150),
+                     "a passage past the walk's limit was walked")
+        XCTAssertEqual(ReaderVerseMapping.readerVerse(forEnglish: 19_148_001, through: 19_150_006, in: septuagint, loaded: psalm150),
+                       19_150_001)
         // The rule itself is the shape core is to take.
         XCTAssertEqual(
             ReaderVerseMapping.readerVerse(forEnglish: 29_002_018, through: 29_002_032, in: septuagint, loaded: joel3), 29_003_001
@@ -620,6 +633,62 @@ final class CommentaryLandingListTests: XCTestCase {
         coordinator.updateReaderVersePositions(Dictionary(uniqueKeysWithValues: (1...10).map { (19_050_000 + $0, CGFloat($0 * 40)) }))
         try move(to: 3)
         XCTAssertEqual(coordinator.currentVerse, 19_050_008, "a verse the reader hadn't laid out was sent to it")
+        coordinator.scrollEnded(from: .toolPanel)
+    }
+
+    /// Rows are resolved to the reader's verse as they reach the reading
+    /// line, and one resolving to nothing records nothing: beside Brenton's
+    /// Joel 3, a note on 2:18–27 moves the reader nowhere, and the next, on
+    /// 2:18–32, to its 3:1, though both start at 2:18 (found by Codex).
+    @MainActor
+    func testTheNextRowAtAVerseIsReportedWhereTheFirstWentNowhere() throws {
+        let defaults = UserDefaults.standard
+        let linked = defaults.object(forKey: "toolPanelScrollLinked")
+        defaults.set(true, forKey: "toolPanelScrollLinked")
+        defer {
+            if let linked { defaults.set(linked, forKey: "toolPanelScrollLinked") } else { defaults.removeObject(forKey: "toolPanelScrollLinked") }
+        }
+        let lxx = CommentaryReaderNumbering(translationID: "lxx", versification: .standard(.septuagint))
+        let rows: [(verse: Int, end: Int?)] = [(29_002_001, nil), (29_002_018, 29_002_027), (29_002_018, 29_002_032), (29_002_030, nil)]
+        let controller = UIKitVerseListController<Int, AnyView>()
+        controller.verseMapping = try XCTUnwrap(lxx.verseMapping(book: 29, chapters: 3...3))
+        controller.cellContent = { index in
+            AnyView(
+                Text("Row \(index)")
+                    .frame(maxWidth: .infinity, minHeight: 240, alignment: .topLeading)
+                    .padding()
+            )
+        }
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 700))
+        window.windowScene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        window.windowLevel = .alert + 1
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        controller.view.layoutIfNeeded()
+        controller.updateItems(
+            rows.enumerated().map { VerseItem(verse: $1.verse, id: "ranged_\($0)", endVerse: $1.end) },
+            rawData: Array(rows.indices)
+        )
+        func settle() { RunLoop.main.run(until: Date().addingTimeInterval(0.6)) }
+        settle()
+        let list = try XCTUnwrap(controller.view.subviews.compactMap { $0 as? UICollectionView }.first)
+        func move(to index: Int) throws {
+            let frame = try XCTUnwrap(list.layoutAttributesForItem(at: IndexPath(item: index, section: 0))).frame
+            list.setContentOffset(CGPoint(x: 0, y: frame.minY - list.adjustedContentInset.top), animated: false)
+            settle()
+        }
+        let coordinator = ScrollSyncCoordinator.shared
+        coordinator.scrollEnded(from: .reader)
+        // Brenton's Joel 3, 3:1–5, as its text lays it out.
+        coordinator.updateReaderVersePositions(Dictionary(uniqueKeysWithValues: (1...5).map { (29_003_000 + $0, CGFloat($0 * 40)) }))
+        defer { coordinator.updateReaderVersePositions([:]) }
+
+        try move(to: 1)
+        let before = coordinator.currentVerse
+        XCTAssertNotEqual(before, 29_003_001)
+        try move(to: 2)
+        XCTAssertEqual(coordinator.currentVerse, 29_003_001, "the second row at 2:18 was taken for the first")
         coordinator.scrollEnded(from: .toolPanel)
     }
 

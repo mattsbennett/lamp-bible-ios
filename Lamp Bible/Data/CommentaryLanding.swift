@@ -78,6 +78,9 @@ struct CommentaryReaderNumbering: Sendable {
     /// The translation it was read for, as asked.
     let translationID: String
     let versification: LampVersification
+    /// The translations' generation it was read in (`forgetAll` moves it
+    /// on); one read before a change is stale (`isCurrent`).
+    var generation: Int = 0
 
     /// Each installed translation's numbering read since translations last
     /// changed, by the ID it was asked by: a panel made anew (a switch of
@@ -89,6 +92,12 @@ struct CommentaryReaderNumbering: Sendable {
         var generation = 0
     }
     private static let known = OSAllocatedUnfairLock(initialState: Known())
+
+    /// Whether it was read since translations last changed: a read begun
+    /// before a translation was installed or replaced under its ID is stale.
+    nonisolated var isCurrent: Bool {
+        Self.known.withLock { $0.generation } == generation
+    }
 
     /// The numbering read for `translationID` since translations last
     /// changed, if any.
@@ -117,10 +126,10 @@ struct CommentaryReaderNumbering: Sendable {
         let generation = known.withLock { $0.generation }
         let id = database.held(translationID)
         guard let translation = try? database.getTranslation(id: id) else {
-            return CommentaryReaderNumbering(translationID: translationID, versification: .standard(.english))
+            return CommentaryReaderNumbering(translationID: translationID, versification: .standard(.english), generation: generation)
         }
         let numbering = CommentaryReaderNumbering(
-            translationID: translationID, versification: database.versification(of: translation)
+            translationID: translationID, versification: database.versification(of: translation), generation: generation
         )
         known.withLock {
             if $0.generation == generation { $0.byID[translationID] = numbering }
@@ -221,15 +230,26 @@ struct ReaderVerseMapping: Sendable {
     /// Septuagint's Ezra 13, Nehemiah 4:10 is its Ezra 14:4, likewise. A
     /// title the reader keeps as a row of its own is loaded like a verse;
     /// one kept only as a heading has no row, and goes nowhere.
+    ///
+    /// A passage is walked within `sv`'s book, as far as `walkLimit` verses:
+    /// an `ev` in another book reads as `sv` alone, and one past the book's
+    /// end as its end. A legacy module's whole-number `ev` outside the
+    /// English scheme otherwise had the walk go through every book number
+    /// up to it, on main, as the list scrolled (found by Codex).
     static func readerVerse(forEnglish sv: Int, through ev: Int?, in source: LampVersification, loaded: (Int) -> Bool) -> Int? {
         let english = LampVersification.standard(.english)
-        for verse in english.verses(from: sv, through: max(ev ?? sv, sv)) {
+        let last = ev.flatMap { $0 > sv && $0 / 1_000_000 == sv / 1_000_000 ? $0 : nil } ?? sv
+        for verse in english.verses(from: sv, through: last).prefix(walkLimit) {
             for there in english.counterparts(of: verse, in: source).sorted() where loaded(there) {
                 return there
             }
         }
         return nil
     }
+
+    /// The most verses of a row's passage walked for the reader's verse: a
+    /// backstop, far past any note's passage, short of a whole Psalter.
+    static let walkLimit = 400
 }
 
 /// A row of the commentary panel the note sheet's arrow asked it to scroll
