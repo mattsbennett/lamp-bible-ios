@@ -83,6 +83,44 @@ final class ReaderVerseBodyTests: XCTestCase {
 
 /// Which markers are drawn, where and as what.
 final class ReaderMarkerLayoutTests: XCTestCase {
+    /// In a right-to-left verse two markers at one place read 1 then 2 in
+    /// the line's direction: 1 to the right of 2, each held in an isolate
+    /// that the verse's body leaves out with its label.
+    func testMarkersInARightToLeftVerseReadInItsDirection() {
+        let verse = "\u{05D5}\u{05B7}\u{05D9}\u{05B0}\u{05D4}\u{05B4}\u{05D9} \u{05D0}\u{05B4}\u{05D9}\u{05E9}\u{05C1}"
+        XCTAssertTrue(ReaderMarkerLayout.isRightToLeft(verse))
+        XCTAssertTrue(ReaderMarkerLayout.isRightToLeft("1 " + verse))
+        XCTAssertFalse(ReaderMarkerLayout.isRightToLeft("In the beginning"))
+        let place = (verse as NSString).range(of: " ").location
+        let result = NSMutableAttributedString(string: verse, attributes: [.font: UIFont.systemFont(ofSize: 20)])
+        let drawn = [
+            ReaderMarkerLayout.Drawn(kind: .footnote, index: 0, utf16Offset: place, label: "1"),
+            ReaderMarkerLayout.Drawn(kind: .footnote, index: 1, utf16Offset: place, label: "2"),
+        ]
+        ReaderMarkerLayout.insert(drawn, into: result, verseStart: 0, ref: 9_009_001, fallbackStyle: NSParagraphStyle(), rightToLeft: true) { _ in
+            [.font: UIFont.systemFont(ofSize: 12)]
+        }
+        let body = ReaderVerseBody(result, range: NSRange(location: 0, length: result.length))
+        XCTAssertEqual(body.text, verse)
+        XCTAssertEqual(body.markers.map(\.length), [3, 3])
+        XCTAssertNotNil(result.attribute(.kern, at: place + 1, effectiveRange: nil), "the kern sits on the label 1, inside its isolate")
+
+        // Where each numeral is drawn, laid out as the reader lays out text
+        let storage = NSTextStorage(attributedString: result)
+        let layout = NSLayoutManager()
+        let container = NSTextContainer(size: CGSize(width: 2000, height: 200))
+        container.lineFragmentPadding = 0
+        layout.addTextContainer(container)
+        storage.addLayoutManager(layout)
+        func x(_ character: Int) -> CGFloat {
+            let glyphs = layout.glyphRange(forCharacterRange: NSRange(location: character, length: 1), actualCharacterRange: nil)
+            return layout.boundingRect(forGlyphRange: glyphs, in: container).midX
+        }
+        let one = (result.string as NSString).range(of: "1").location
+        let two = (result.string as NSString).range(of: "2").location
+        XCTAssertGreaterThan(x(one), x(two), "1 reads first, to the right of 2")
+    }
+
     /// Markers at one place are drawn apart by a kern after each whole
     /// label, so footnote 10 reads as one label and stays clear of 11; the
     /// kern never falls between a label's own digits.

@@ -65,6 +65,24 @@ struct ReaderNoteID: Hashable, Identifiable, Sendable {
 enum ReaderMarkerLayout {
     /// The dagger a cross-reference with no label of its own shows.
     static let dagger = "\u{2020}"
+    /// The bidi isolate a right-to-left verse holds each label in.
+    static let firstStrongIsolate = "\u{2068}"
+    static let popDirectionalIsolate = "\u{2069}"
+
+    /// Whether `text` runs right to left: its first letter is Hebrew, Arabic
+    /// or Syriac, as Unicode's first-strong rule takes it (numerals and
+    /// punctuation before it are passed over).
+    static func isRightToLeft(_ text: String) -> Bool {
+        for scalar in text.unicodeScalars where scalar.properties.isAlphabetic {
+            switch scalar.value {
+            case 0x0590...0x08FF, 0xFB1D...0xFDFF, 0xFE70...0xFEFF, 0x10800...0x10FFF, 0x1E800...0x1EFFF:
+                return true
+            default:
+                return false
+            }
+        }
+        return false
+    }
 
     struct Drawn: Equatable {
         let kind: ReaderMarker.Kind
@@ -118,12 +136,19 @@ enum ReaderMarkerLayout {
     /// (the one at its place when it is first in the verse), then
     /// `attributes` and its `.readerMarker`: never a word's tag, its hint or
     /// a highlight.
+    ///
+    /// In a verse whose text runs right to left (`rightToLeft`), each label
+    /// is held in a bidi isolate (FSI … PDI), which take its attributes: two
+    /// markers at one place otherwise join one left-to-right run of
+    /// numerals, and 2 drew to the right of 1, read first (core's rule for
+    /// both apps; TAHOT 1 Sam 9:1).
     static func insert(
         _ drawn: [Drawn],
         into result: NSMutableAttributedString,
         verseStart: Int,
         ref: Int,
         fallbackStyle: NSParagraphStyle,
+        rightToLeft: Bool = false,
         attributes: (Drawn) -> [NSAttributedString.Key: Any]
     ) {
         for marker in drawn.reversed() {
@@ -136,7 +161,11 @@ enum ReaderMarkerLayout {
             var markerAttributes = attributes(marker)
             markerAttributes[.paragraphStyle] = style
             markerAttributes[.readerMarker] = ReaderNoteID(ref: ref, kind: marker.kind, index: marker.index)
-            let label = NSMutableAttributedString(string: marker.label, attributes: markerAttributes)
+            let isolate = rightToLeft && !marker.label.isEmpty
+            let label = NSMutableAttributedString(
+                string: isolate ? firstStrongIsolate + marker.label + popDirectionalIsolate : marker.label,
+                attributes: markerAttributes
+            )
             // Markers at one place drawn apart, so footnotes 1 and 2 don't
             // read as a 12: a kern after this one's last letter, which adds
             // no character (found by Codex). So too the last marker before a
@@ -148,7 +177,10 @@ enum ReaderMarkerLayout {
                     .unicodeScalars.allSatisfy(CharacterSet.whitespacesAndNewlines.contains)
             if beforeMarker || beforeFirstWord, label.length > 0 {
                 let size = (markerAttributes[.font] as? UIFont)?.pointSize ?? 10
-                let last = (marker.label as NSString).rangeOfComposedCharacterSequence(at: label.length - 1)
+                // On the label's own last letter, inside any isolate
+                let labelLength = (marker.label as NSString).length
+                var last = (marker.label as NSString).rangeOfComposedCharacterSequence(at: labelLength - 1)
+                if isolate { last.location += (firstStrongIsolate as NSString).length }
                 label.addAttribute(.kern, value: size * 0.3, range: last)
             }
             result.insert(label, at: location)
