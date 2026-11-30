@@ -83,6 +83,18 @@ final class ReaderVerseBodyTests: XCTestCase {
 
 /// Which markers are drawn, where and as what.
 final class ReaderMarkerLayoutTests: XCTestCase {
+    /// A lone marker in a right-to-left verse draws as it always has, with
+    /// no isolate: only markers sharing a place are held apart.
+    func testALoneMarkerInARightToLeftVerseIsNotIsolated() {
+        let verse = "\u{05E9}\u{05DC}\u{05D5}\u{05DD} \u{05E2}\u{05D5}\u{05DC}\u{05DD}"
+        let result = NSMutableAttributedString(string: verse)
+        ReaderMarkerLayout.insert(
+            [ReaderMarkerLayout.Drawn(kind: .footnote, index: 0, utf16Offset: 4, label: "1")],
+            into: result, verseStart: 0, ref: 9_009_001, fallbackStyle: NSParagraphStyle(), rightToLeft: true
+        ) { _ in [:] }
+        XCTAssertEqual(result.string, "\u{05E9}\u{05DC}\u{05D5}\u{05DD}1 \u{05E2}\u{05D5}\u{05DC}\u{05DD}")
+    }
+
     /// A note after a Latin word in a Hebrew verse stays at that word's end,
     /// to its right: it isn't isolated, which would draw it at the word's
     /// start.
