@@ -782,3 +782,8 @@ a shared shape:
   asks); the phone reads each translation's title rows once with its
   numbering (`TranslationDatabase.titleVerses`, off main) and answers it
   from that set as the list scrolls.
+  Codex on that: the title rows are read by `ref % 1000 = 0`, which the
+  unique (translation_id, ref) key covers (TAHOT's 116 titles: 9.5 ms by
+  `verse`, 0.5 ms by `ref`); a failed read isn't kept, so the next panel
+  reads the titles again (untested: the read can't be made to fail in the
+  test host).

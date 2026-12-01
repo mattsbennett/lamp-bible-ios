@@ -132,13 +132,18 @@ struct CommentaryReaderNumbering: Sendable {
         guard let translation = try? database.getTranslation(id: id) else {
             return CommentaryReaderNumbering(translationID: translationID, versification: .standard(.english), generation: generation)
         }
+        // A failed read of its titles is no titles for now, and isn't kept,
+        // so the next panel reads them again (found by Codex)
+        let titles = try? database.titleVerses(translationId: translation.id)
         let numbering = CommentaryReaderNumbering(
             translationID: translationID, versification: database.versification(of: translation),
-            titleVerses: (try? database.titleVerses(translationId: translation.id)) ?? [],
+            titleVerses: titles ?? [],
             generation: generation
         )
-        known.withLock {
-            if $0.generation == generation { $0.byID[translationID] = numbering }
+        if titles != nil {
+            known.withLock {
+                if $0.generation == generation { $0.byID[translationID] = numbering }
+            }
         }
         return numbering
     }
