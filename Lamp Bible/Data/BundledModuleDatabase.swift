@@ -401,6 +401,17 @@ class BundledModuleDatabase {
 
     /// The numbers of a chapter's verses, in order. A translation can leave
     /// a verse out, so these are not always 1 through the count.
+    /// The titles the translation keeps as verse rows: its verse-0 refs.
+    func titleVerses(translationId: String) throws -> Set<Int> {
+        guard isAvailable else { return [] }
+        return try read { db in
+            Set(try Int.fetchAll(db, TranslationVerse
+                .select(Column("ref"))
+                .filter(Column("translation_id") == translationId)
+                .filter(Column("verse") == 0)))
+        }
+    }
+
     func getVerseNumbers(translationId: String, book: Int, chapter: Int) throws -> [Int] {
         guard isAvailable else { return [] }
         return try read { db in
@@ -1873,6 +1884,17 @@ class TranslationDatabase {
             return try bundledDb.getVerseNumbers(translationId: translationId, book: book, chapter: chapter)
         } else {
             return try userDb.getVerseNumbers(translationId: translationId, book: book, chapter: chapter)
+        }
+    }
+
+    /// The titles the translation keeps as verse rows (its verse-0 refs),
+    /// as `readerVerse`'s and `readerOpens`'s `holds` ask of a title.
+    func titleVerses(translationId: String) throws -> Set<Int> {
+        let translationId = held(translationId)
+        if try bundledDb.isTranslationBundled(id: translationId) {
+            return try bundledDb.titleVerses(translationId: translationId)
+        } else {
+            return try userDb.titleVerses(translationId: translationId)
         }
     }
 

@@ -770,7 +770,7 @@ a shared shape:
 
 ### Core's readerVerse (Codex, one round)
 
-- P2, left as it is and passed to core: `loaded` can't tell a title the
+- P2, settled by core (0f1c899) and passed by the phone: `loaded` can't tell a title the
   reader keeps only as a heading from a title verse a plan reading left
   out, so core's verse-1 fallback takes the second for the first.
   Trigger: a plan reading from verse 1 of a psalm whose title the reader
@@ -778,3 +778,7 @@ a shared shape:
   title. Impact: the reader moves to the reading's first verse, beside the
   title, where it used to stay. The fix is core's (telling the rule which
   titles are stored as verses); the phone calls it as given.
+  Core's `readerVerse` took `holds` (the verse-0 question `readerOpens`
+  asks); the phone reads each translation's title rows once with its
+  numbering (`TranslationDatabase.titleVerses`, off main) and answers it
+  from that set as the list scrolls.
