@@ -405,10 +405,13 @@ class BundledModuleDatabase {
     func titleVerses(translationId: String) throws -> Set<Int> {
         guard isAvailable else { return [] }
         return try read { db in
-            Set(try Int.fetchAll(db, TranslationVerse
-                .select(Column("ref"))
-                .filter(Column("translation_id") == translationId)
-                .filter(Column("verse") == 0)))
+            // By `ref`, which the (translation_id, ref) index covers: on
+            // `verse` it read every row of the translation (Codex: BSB,
+            // 20,387 page misses against 138)
+            Set(try Int.fetchAll(db, sql: """
+                SELECT ref FROM translation_verses
+                WHERE translation_id = ? AND ref % 1000 = 0
+                """, arguments: [translationId]))
         }
     }
 
