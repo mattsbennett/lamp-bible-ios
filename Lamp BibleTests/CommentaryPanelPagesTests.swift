@@ -1221,6 +1221,23 @@ final class CommentaryPanelCoveringTests: XCTestCase {
         XCTAssertTrue(CommentaryReaderNumbering.read(translationID: id).isCurrent)
     }
 
+    /// The numbering is read with the titles the translation keeps as
+    /// verse rows, which `readerVerse` asks of a title as `holds`.
+    func testTheReadersNumberingKnowsTheTitlesItKeepsAsVerses() throws {
+        let id = try installTranslation("titles", versification: "lxx")
+        XCTAssertEqual(CommentaryReaderNumbering.read(translationID: id).titleVerses, [])
+        try ModuleDatabase.shared.write { db in
+            try db.execute(
+                sql: "INSERT INTO translation_verses (translation_id, ref, book, chapter, verse, text) VALUES (?, 19050000, 19, 50, 0, 'For the end')",
+                arguments: [id]
+            )
+        }
+        TranslationDatabase.shared.forgetCoverage()
+        let numbering = CommentaryReaderNumbering.read(translationID: id)
+        XCTAssertEqual(numbering.titleVerses, [19_050_000])
+        XCTAssertEqual(numbering.verseMapping(book: 19, chapters: 50...50)?.titleVerses, [19_050_000])
+    }
+
     /// An English-numbered reader reads as the panel always did: its own
     /// chapter, without the passages an earlier chapter starts, and verse
     /// sync by the ids as they are. So does a reader numbered otherwise at

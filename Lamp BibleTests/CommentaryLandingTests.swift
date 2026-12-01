@@ -292,6 +292,21 @@ final class CommentaryLandingTests: XCTestCase {
         // One kept only as a heading, with no row, lands on its verse 1
         // (core's rule, as `readerOpens` did).
         XCTAssertEqual(psalms.readerVerse(forRow: 19_147_012, loaded: { $0 == 19_147_001 }), 19_147_001)
+        // But one the translation keeps as a verse, which a reading left
+        // out, stays left out: the reader doesn't move to the verse after
+        // it (core's `holds`; found by Codex, Russian Orthodox Psalm 115:0).
+        let orthodox = LampVersification.standard(.russianOrthodox)
+        XCTAssertEqual(LampVersification.standard(.english).counterparts(of: 19_116_010, in: orthodox), [19_115_000])
+        func psalm115Reading(_ verse: Int) -> Bool { verse >= 19_115_001 && verse <= 19_115_009 }
+        let headingOnly = try XCTUnwrap(
+            CommentaryReaderNumbering(translationID: "rso", versification: orthodox).verseMapping(book: 19, chapters: 115...115)
+        )
+        XCTAssertEqual(headingOnly.readerVerse(forRow: 19_116_010, loaded: psalm115Reading), 19_115_001)
+        let keepsTitle = try XCTUnwrap(
+            CommentaryReaderNumbering(translationID: "rso", versification: orthodox, titleVerses: [19_115_000])
+                .verseMapping(book: 19, chapters: 115...115)
+        )
+        XCTAssertNil(keepsTitle.readerVerse(forRow: 19_116_010, loaded: psalm115Reading), "a title a reading left out moved the reader")
         // A chapter's head, as an introduction is filed, stands for its
         // first verse: the English Malachi 4's is the original's 3:19.
         let original = LampVersification.standard(.original)

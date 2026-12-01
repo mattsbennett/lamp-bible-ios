@@ -78,6 +78,10 @@ struct CommentaryReaderNumbering: Sendable {
     /// The translation it was read for, as asked.
     let translationID: String
     let versification: LampVersification
+    /// The titles the translation keeps as verse rows (its verse-0 refs),
+    /// read with its numbering: what core's `readerVerse` asks as `holds`,
+    /// answered in memory as the list scrolls.
+    var titleVerses: Set<Int> = []
     /// The translations' generation it was read in (`forgetAll` moves it
     /// on); one read before a change is stale (`isCurrent`).
     var generation: Int = 0
@@ -129,7 +133,9 @@ struct CommentaryReaderNumbering: Sendable {
             return CommentaryReaderNumbering(translationID: translationID, versification: .standard(.english), generation: generation)
         }
         let numbering = CommentaryReaderNumbering(
-            translationID: translationID, versification: database.versification(of: translation), generation: generation
+            translationID: translationID, versification: database.versification(of: translation),
+            titleVerses: (try? database.titleVerses(translationId: translation.id)) ?? [],
+            generation: generation
         )
         known.withLock {
             if $0.generation == generation { $0.byID[translationID] = numbering }
@@ -166,7 +172,7 @@ struct CommentaryReaderNumbering: Sendable {
     /// by raw ids (found by Codex).
     func verseMapping(book: Int, chapters: ClosedRange<Int>) -> ReaderVerseMapping? {
         let english = LampVersification.standard(.english)
-        let mapping = ReaderVerseMapping(reader: versification)
+        let mapping = ReaderVerseMapping(reader: versification, titleVerses: titleVerses)
         for chapter in chapters {
             let head = book * 1_000_000 + chapter * 1_000
             for verse in versification.verses(from: head, through: head + 999)
@@ -187,6 +193,10 @@ struct CommentaryReaderNumbering: Sendable {
 struct ReaderVerseMapping: Sendable {
     /// The reader's numbering.
     let reader: LampVersification
+    /// The titles the reader's translation keeps as verse rows: one of
+    /// these a reading left out stays left out, where a title kept only as
+    /// a heading lands on its verse 1 (core's `holds`).
+    var titleVerses: Set<Int> = []
 
     /// The English verses the reader's `verse` is: every one of its
     /// counterparts, as a title can be two; none where English has none.
@@ -206,7 +216,9 @@ struct ReaderVerseMapping: Sendable {
     /// stand for the chapter's verse 1; an end in another book is the start
     /// alone. The list dedupes by the verse this gives, not by the row's.
     func readerVerse(forRow start: Int, through end: Int? = nil, loaded: (Int) -> Bool) -> Int? {
-        LampVersification.readerVerse(forEnglish: start, through: end, in: reader, loaded: loaded)
+        LampVersification.readerVerse(
+            forEnglish: start, through: end, in: reader, loaded: loaded, holds: { titleVerses.contains($0) }
+        )
     }
 }
 
