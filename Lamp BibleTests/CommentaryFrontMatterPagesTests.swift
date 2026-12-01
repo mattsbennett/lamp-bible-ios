@@ -211,7 +211,7 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
         XCTAssertNil(contents.neighbours(of: "outline").next)
         XCTAssertNil(contents.neighbours(of: "intro").previous)
         XCTAssertEqual(contents.entryTitle, "Front Matter")
-        XCTAssertNil(contents.top)
+        XCTAssertNil(contents.entrySectionID)
     }
 
     /// Two ids differing only in their Unicode form are two sections, each
@@ -242,13 +242,50 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
     func testTheEntryNamesTheOnlyTopSectionOrTheFrontMatter() {
         let one = Self.contents([Self.section("intro", title: "Introduction to John", order: 0), Self.section("a", parent: "intro", depth: 1, order: 1)])
         XCTAssertEqual(one.entryTitle, "Introduction to John")
-        XCTAssertEqual(one.top, "intro")
+        XCTAssertEqual(one.entrySectionID, "intro")
         let two = Self.contents([Self.section("intro", order: 0), Self.section("outline", order: 1)])
         XCTAssertEqual(two.entryTitle, "Front Matter")
-        XCTAssertNil(two.top)
+        XCTAssertNil(two.entrySectionID)
         let none = Self.contents([])
         XCTAssertNil(none.entryTitle)
-        XCTAssertNil(none.top)
+        XCTAssertNil(none.entrySectionID)
+    }
+
+    /// Search finds a front-matter section with the units, as on the Mac,
+    /// and the hit opens by its place: its id names no unit.
+    func testSearchFindsASectionThatOpensByItsPlace() async throws {
+        let id = "FMQ\(UUID().uuidString.prefix(6).uppercased())"
+        try await install(id: id, series: false)
+        var filter = ModuleSearchFilter()
+        filter.types = [.commentary]
+        filter.moduleIds = [id]
+        let page = try ModuleSearch.shared.searchByKind(query: "\(id) belief", filter: filter, limit: 10)
+        let hit = try XCTUnwrap(page.results.first { $0.title == "Themes" }, "\(page.results.map(\.title))")
+        XCTAssertEqual(hit.frontMatterPlace, Self.place(id, "themes"))
+        XCTAssertNil(hit.verseId)
+        XCTAssertTrue(hit.snippet.contains("belief"), hit.snippet)
+        let opened = try Self.page(try ModuleDatabase.shared.commentaryFrontMatter(XCTUnwrap(hit.frontMatterPlace), fontSize: 17))
+        XCTAssertEqual(opened.section.sectionID, "themes")
+    }
+
+    /// The outline is core's (0108): a section under one the module lacks is
+    /// a top too, so the entry lists both rather than opening the first, and
+    /// a second row of an id sits under its own parent.
+    func testTheOutlineIsCores() {
+        let orphaned = Self.contents([
+            Self.section("intro", title: "Introduction to John", order: 0),
+            Self.section("stray", parent: "gone", depth: 1, order: 1),
+        ])
+        XCTAssertEqual(orphaned.entryTitle, "Front Matter")
+        XCTAssertNil(orphaned.entrySectionID)
+
+        let twice = Self.contents([
+            Self.section("a", title: "A", order: 0),
+            Self.section("b", title: "B", order: 1),
+            Self.section("n", parent: "a", title: "First", depth: 1, order: 2),
+            Self.section("n", parent: "b", title: "Second", depth: 1, order: 3),
+        ])
+        XCTAssertEqual(twice.below("b").map(\.title), ["Second"])
     }
 
     // MARK: 3. A commentary's document
@@ -383,7 +420,7 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
         guard case .top(let tops)? = await CommentaryFrontMatterPages.read(
             CommentaryFrontMatterRequest(place: Self.place(two, nil), fontSize: 17), bundled: bundled, user: user
         ) else { return XCTFail("two roots open as a list") }
-        XCTAssertEqual(tops.topSections.map(\.sectionID), ["intro", "outline"])
+        XCTAssertEqual(tops.outline.topSections.map(\.sectionID), ["intro", "outline"])
 
         // Cancelled before it starts.
         let read = Task { () -> CommentaryFrontMatterLoad? in

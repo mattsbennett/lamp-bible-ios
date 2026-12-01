@@ -489,6 +489,8 @@ struct SearchView: View {
     @State private var selectedDevotional: ModuleSearchResult? = nil
     @State private var selectedNote: ModuleSearchResult? = nil
     @State private var selectedCommentary: ModuleSearchResult? = nil
+    /// A commentary's front-matter section a result opens, in the link sheet.
+    @State private var selectedCommentaryPage: CommentaryLinkPage? = nil
     @State private var selectedBookSection: ModuleSearchResult? = nil
     @State private var analysisItem: StrongsAnalysisItem? = nil
     @State private var selectedPlan: ModuleSearchResult? = nil
@@ -1582,6 +1584,21 @@ struct SearchView: View {
         .sheet(item: $selectedCommentary) { result in
             CommentaryEntrySheet(moduleId: result.moduleId, entryId: result.id, verseId: result.verseId, searchQuery: currentSearchText, translationId: translationId)
         }
+        .sheet(item: $selectedCommentaryPage) { page in
+            // Its passages open in the reader a result opens, mapped into
+            // that reader's numbering.
+            let reader = resultsReader(shown: nil)
+            CommentaryLinkSheet(
+                root: page,
+                translationID: translationId,
+                readerTranslationID: reader.translationID,
+                onNavigateToVerse: { verseId in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                        reader.open(verseId)
+                    }
+                }
+            )
+        }
         .sheet(item: $selectedPlan) { result in
             PlanSearchResultSheet(planId: result.moduleId)
         }
@@ -1681,7 +1698,11 @@ struct SearchView: View {
         case .notes:
             selectedNote = result
         case .commentary:
-            selectedCommentary = result
+            if let place = result.frontMatterPlace {
+                selectedCommentaryPage = .frontMatter(place)
+            } else {
+                selectedCommentary = result
+            }
         case .book:
             selectedBookSection = result
         case .plan:
@@ -2710,8 +2731,9 @@ struct ModuleSearchResultRow: View {
                     .font(.system(size: 17 * scaleFactor, weight: .semibold))
                     .foregroundColor(.primary)
 
-                // Verse reference if applicable
-                if let ref = verseReference {
+                // Verse reference if applicable; a front-matter section's
+                // book, named by core, which needs no bundled database
+                if let ref = verseReference ?? result.frontMatterPlace.map({ LampBibleReferenceFormatter.bookName($0.bookNumber) }) {
                     Text(ref)
                         .font(.system(size: 12 * scaleFactor))
                         .foregroundStyle(.secondary)

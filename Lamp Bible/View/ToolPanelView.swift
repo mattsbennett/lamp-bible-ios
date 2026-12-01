@@ -1186,7 +1186,7 @@ struct CommentaryFrontMatterEntry {
     /// of them all where it has several.
     var place: CommentaryFrontMatterPlace? {
         guard let contents, contents.entryTitle != nil else { return nil }
-        return CommentaryFrontMatterPlace(moduleID: contents.moduleID, bookNumber: contents.bookNumber, sectionID: contents.top)
+        return CommentaryFrontMatterPlace(moduleID: contents.moduleID, bookNumber: contents.bookNumber, sectionID: contents.entrySectionID)
     }
 }
 
