@@ -224,14 +224,13 @@ the link sheet at its place.
 Review (Codex, two rounds against 23cff53). Fixed: a test still named the
 removed `topSections`; the link sheet's passages now open in the reader a
 result opens (`resultsReader`); the row names the book by core's
-`LampBibleReferenceFormatter`, which needs no bundled database.
+`LampBibleReferenceFormatter`, which needs no bundled database. Fixed in
+core: front matter ranked after every one of a commentary's units on a
+tie (ESV Study Bible "covenant" put the first section at result 838): its
+merge gives front matter its own turns beside the units (core 119a2be,
+record 0109), which the phone takes through `rankedByKind`.
 
 Left:
-- **Front matter ranks after a commentary's units on a tie.** Core's
-  `gather` appends a module's front-matter hits after its units, and the
-  merge breaks equal scores by position, so a common word (ESV Study Bible,
-  "covenant") puts the first section hundreds of results down. Core's merge,
-  shared with the Mac: passed to core.
 - **A hit opens the bundle's copy where both databases hold the section.**
   The result doesn't carry its database, and the read prefers the bundle.
   Unreachable today: the bundled database has no `commentary_front_matter`
