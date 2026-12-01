@@ -48,6 +48,9 @@ struct ModuleSearchResult: Identifiable {
     /// (`ModuleSearch.snippets`), and whether it came from the bundled
     /// database. A search of every kind has core cut them.
     var unsnipped: (hit: LampModuleSearchResult, bundled: Bool)? = nil
+    /// A commentary's front-matter section, which opens by its place: its
+    /// id names no unit.
+    var frontMatterPlace: CommentaryFrontMatterPlace? = nil
 
     // For navigation
     var book: Int? { verseId.map { $0 / 1000000 } }
@@ -461,7 +464,10 @@ class ModuleSearch {
                 categories: filter.categories
             ),
             // The translations named are searched together.
-            preferredTranslationID: filter.translationIds == nil ? filter.preferredTranslationId : nil
+            preferredTranslationID: filter.translationIds == nil ? filter.preferredTranslationId : nil,
+            // A commentary's front matter is found with its units, as on the
+            // Mac, and opens by its place.
+            includesCommentaryFrontMatter: true
         )
     }
 
@@ -926,7 +932,24 @@ class ModuleSearch {
     }
 
     static func commentaryResult(_ hit: LampModuleSearchResult) -> ModuleSearchResult {
-        ModuleSearchResult(
+        // A front-matter section: by its place, under core's id, which no
+        // unit shares.
+        if case .commentaryFrontMatter(let moduleID, let book, let sectionID, _) = hit.place {
+            var result = ModuleSearchResult(
+                id: hit.id,
+                moduleId: hit.moduleID,
+                moduleName: hit.moduleName,
+                moduleType: .commentary,
+                title: hit.title,
+                snippet: hit.snippet,
+                verseId: nil,
+                rank: 0,
+                holdsPhrase: hit.holdsPhrase
+            )
+            result.frontMatterPlace = CommentaryFrontMatterPlace(moduleID: moduleID, bookNumber: book, sectionID: sectionID)
+            return result
+        }
+        return ModuleSearchResult(
             // The unit, as the commentary sheet opens it.
             id: String(hit.id.dropFirst("commentary:\(hit.moduleID):".count)),
             moduleId: hit.moduleID,

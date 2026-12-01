@@ -36,10 +36,13 @@ The code is the authority; this file records what was decided and why.
 
 - `CommentaryFrontMatterPlace` (module, book, author's section id or nil for
   the top, an optional `LampBlockAnchor`), `==` and hash by bytes.
-- `CommentaryFrontMatterContents`: a book's sections without blocks in
-  core's order, with `entryTitle`, `top`, `ancestors(of:)`,
-  `trail(above:)`, `below(_:)`, `neighbours(of:)` and `place(of:)`, all by
-  bytes; a parent chain that loops ends.
+- `CommentaryFrontMatterContents`: a book's module, number, series and
+  volume names, `place(of:)` and `trail(above:)` (titles), over core's
+  outline `LampCommentaryFrontMatterContents` (0108), which gives
+  `entryTitle`, `entrySectionID`, `section`, `ancestors(of:)`, `below(_:)`
+  and `neighbours(of:)`, all by bytes: a section under one not listed is a
+  top, two rows of one id aren't a loop, and each row sits under its own
+  parent.
 - `CommentaryFrontMatterPage`: the contents, the section, its blocks as a
   `BookSectionDocument` of kind `commentary` (a bare passage target is a
   note; a bare section names nowhere), the passages it cites in drawn
@@ -209,3 +212,27 @@ Left:
 - **A front-matter link into a module installed without that book's volume
   opens nothing** rather than the missing-section alert: no volume of the
   module for the book is the same answer as no module.
+
+## Search
+
+The phone's search asks core for front matter with the units
+(`includesCommentaryFrontMatter`), as the Mac does. A section's hit carries
+`frontMatterPlace`, read from core's `.commentaryFrontMatter` place, keeps
+core's id (it names no unit), shows its book under the title, and opens in
+the link sheet at its place.
+
+Review (Codex, two rounds against 23cff53). Fixed: a test still named the
+removed `topSections`; the link sheet's passages now open in the reader a
+result opens (`resultsReader`); the row names the book by core's
+`LampBibleReferenceFormatter`, which needs no bundled database.
+
+Left:
+- **Front matter ranks after a commentary's units on a tie.** Core's
+  `gather` appends a module's front-matter hits after its units, and the
+  merge breaks equal scores by position, so a common word (ESV Study Bible,
+  "covenant") puts the first section hundreds of results down. Core's merge,
+  shared with the Mac: passed to core.
+- **A hit opens the bundle's copy where both databases hold the section.**
+  The result doesn't carry its database, and the read prefers the bundle.
+  Unreachable today: the bundled database has no `commentary_front_matter`
+  table.

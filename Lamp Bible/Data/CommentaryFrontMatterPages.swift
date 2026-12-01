@@ -46,16 +46,15 @@ struct CommentaryFrontMatterPlace: Hashable, Identifiable, Sendable {
 /// One book's front-matter sections, without their blocks, in core's order:
 /// what a page lists above and below its section, and steps through.
 ///
-/// Sections are found by their ids' bytes, as core and SQLite compare them.
+/// The outline's rules are core's (`LampCommentaryFrontMatterContents`,
+/// 0108), the one copy for both apps; the phone adds where a section opens
+/// and the names it is shown by.
 struct CommentaryFrontMatterContents: Sendable {
     let moduleID: String
     let bookNumber: Int
     let seriesName: String
     let volumeTitle: String?
-    let sections: [LampCommentaryFrontMatterSection]
-    /// Each section's place in `sections`, by its id's bytes; the first of
-    /// an id given twice.
-    private let indexByID: [LampExactID: Int]
+    let outline: LampCommentaryFrontMatterContents
 
     init(
         moduleID: String, bookNumber: Int, seriesName: String, volumeTitle: String?,
@@ -65,50 +64,23 @@ struct CommentaryFrontMatterContents: Sendable {
         self.bookNumber = bookNumber
         self.seriesName = seriesName
         self.volumeTitle = volumeTitle
-        self.sections = sections
-        var indexByID: [LampExactID: Int] = [:]
-        for (index, section) in sections.enumerated() where indexByID[LampExactID(section.sectionID)] == nil {
-            indexByID[LampExactID(section.sectionID)] = index
-        }
-        self.indexByID = indexByID
+        outline = LampCommentaryFrontMatterContents(sections: sections)
     }
 
-    /// The sections at the top: under none, or under one the module lacks.
-    var topSections: [LampCommentaryFrontMatterSection] {
-        sections.filter { $0.parentSectionID == nil }
-    }
+    var sections: [LampCommentaryFrontMatterSection] { outline.sections }
 
     /// What the panel's entry reads: nil with no sections, the only
     /// top-level section's title, or "Front Matter" where there are several.
-    var entryTitle: String? {
-        guard !sections.isEmpty else { return nil }
-        let tops = topSections
-        return tops.count == 1 ? tops[0].title : "Front Matter"
-    }
+    var entryTitle: String? { outline.entryTitle }
 
     /// The only top-level section's id, which the entry opens; nil where
     /// there are none or several, which open as a list.
-    var top: String? {
-        let tops = topSections
-        return tops.count == 1 ? tops[0].sectionID : nil
-    }
+    var entrySectionID: String? { outline.entrySectionID }
 
-    func section(_ sectionID: String) -> LampCommentaryFrontMatterSection? {
-        indexByID[LampExactID(sectionID)].map { sections[$0] }
-    }
+    func section(_ sectionID: String) -> LampCommentaryFrontMatterSection? { outline.section(sectionID) }
 
-    /// The sections `sectionID` sits under, outermost first. A parent chain
-    /// that comes back on itself ends where it would.
-    func ancestors(of sectionID: String) -> [LampCommentaryFrontMatterSection] {
-        var chain: [LampCommentaryFrontMatterSection] = []
-        var seen: Set<LampExactID> = [LampExactID(sectionID)]
-        var parent = section(sectionID)?.parentSectionID
-        while let id = parent, seen.insert(LampExactID(id)).inserted, let found = section(id) {
-            chain.append(found)
-            parent = found.parentSectionID
-        }
-        return chain.reversed()
-    }
+    /// The sections `sectionID` sits under, outermost first.
+    func ancestors(of sectionID: String) -> [LampCommentaryFrontMatterSection] { outline.ancestors(of: sectionID) }
 
     /// The titles of the sections above `sectionID`, outermost first.
     func trail(above sectionID: String) -> [String] {
@@ -117,23 +89,13 @@ struct CommentaryFrontMatterContents: Sendable {
 
     /// Every section under `sectionID`, nested ones too, in core's order;
     /// with nil, all of them.
-    func below(_ sectionID: String?) -> [LampCommentaryFrontMatterSection] {
-        guard let sectionID else { return sections }
-        let parent = LampExactID(sectionID)
-        return sections.filter { section in
-            ancestors(of: section.sectionID).contains { LampExactID($0.sectionID) == parent }
-        }
-    }
+    func below(_ sectionID: String?) -> [LampCommentaryFrontMatterSection] { outline.below(sectionID) }
 
     /// The sections before and after `sectionID` in core's order.
     func neighbours(
         of sectionID: String
     ) -> (previous: LampCommentaryFrontMatterSection?, next: LampCommentaryFrontMatterSection?) {
-        guard let index = indexByID[LampExactID(sectionID)] else { return (nil, nil) }
-        return (
-            index > sections.startIndex ? sections[index - 1] : nil,
-            index + 1 < sections.endIndex ? sections[index + 1] : nil
-        )
+        outline.neighbours(of: sectionID)
     }
 
     /// Where `section` opens.
@@ -253,7 +215,7 @@ enum CommentaryFrontMatterPages {
         try Task.checkCancellation()
         let contents = try contents(in: db, book: book)
         try Task.checkCancellation()
-        guard let sectionID = place.sectionID ?? contents.top else {
+        guard let sectionID = place.sectionID ?? contents.entrySectionID else {
             return contents.sections.isEmpty ? .missing(contents) : .top(contents)
         }
         guard let page = try page(in: db, book: book, contents: contents, sectionID: sectionID, fontSize: fontSize) else {
