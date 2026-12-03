@@ -748,6 +748,8 @@ final class ReaderApparatusDecodingTests: XCTestCase {
 extension ReaderMarkerDrawingTests {
     /// A real bundled verse's footnotes drawn through the load: BSB Psalm
     /// 34:1's two at its start, numbered 1 and 2, each opening its note.
+    /// The verse is poetry where the bundle gives it lines (a rebuilt BSB
+    /// does), each line's space before it drawn as a break.
     func testABundledVerseDrawsItsFootnoteMarkers() async throws {
         try XCTSkipUnless(BundledModuleDatabase.shared.available, "No bundled database in this build")
         let ref = 19_034_001
@@ -759,7 +761,8 @@ extension ReaderMarkerDrawingTests {
         defer { window.isHidden = true }
         let range = try XCTUnwrap(coordinator.verseTextRanges[ref])
         let string = textView.attributedText.string as NSString
-        XCTAssertEqual(string.substring(with: range), "12" + one.text)
+        let words = Self.drawn(one.text, linesAt: one.poetryLines?.map(\.offset) ?? [])
+        XCTAssertEqual(string.substring(with: range), "12" + words)
         let ids = (0..<2).map {
             textView.attributedText.attribute(.readerMarker, at: range.location + $0, effectiveRange: nil) as? ReaderNoteID
         }
@@ -769,6 +772,16 @@ extension ReaderMarkerDrawingTests {
         let note = try XCTUnwrap(loaded.apparatus.note(for: ReaderNoteID(ref: ref, kind: .footnote, index: 1)))
         guard case .footnote(let footnote) = note.content else { return XCTFail("not a footnote") }
         XCTAssertTrue(footnote.content.hasPrefix("This psalm is an acrostic"))
-        XCTAssertEqual(ReaderVerseBody(textView.attributedText, range: range).text, one.text)
+        XCTAssertEqual(ReaderVerseBody(textView.attributedText, range: range).text, words)
+    }
+
+    /// `text` with the space before each line's offset (in code points) a
+    /// break, as a poetry verse is drawn.
+    private static func drawn(_ text: String, linesAt offsets: [Int]) -> String {
+        var scalars = Array(text.unicodeScalars)
+        for offset in offsets where offset > 0 { scalars[offset - 1] = "\n" }
+        var string = ""
+        string.unicodeScalars.append(contentsOf: scalars)
+        return string
     }
 }
