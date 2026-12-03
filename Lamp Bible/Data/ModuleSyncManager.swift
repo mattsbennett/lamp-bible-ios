@@ -12,6 +12,61 @@ import Combine
 import LampCore
 import LampModuleKit
 
+/// A module file picked to import, read once (`ModuleSyncManager.readDocument`):
+/// a book's JSON, or a `.lamp` streamed to a temporary database that lives as
+/// long as this does. The type, the duplicate check and the import read it.
+final class ModuleDocument: @unchecked Sendable {
+    enum Body {
+        /// A book's JSON, compiled when it is imported: `snapshot` is the
+        /// file as picked, copied once.
+        case bookJSON(snapshot: URL)
+        /// A `.lamp`: `snapshot` is the file as picked, copied once, which
+        /// `databaseURL` was unpacked from and `digest` is of.
+        /// `inspected`: core's identity rules read it, `quick_check` with them.
+        case lamp(snapshot: URL, databaseURL: URL, digest: String, inspected: Bool)
+    }
+
+    /// The file as picked, under the name it was given.
+    let source: URL
+    /// The module's ID, as the file's contents give it.
+    let id: String
+    let type: ModuleType
+    let body: Body
+    /// The temporary folder holding the unpacked database.
+    private let folder: URL?
+
+    /// The most a picked `.lamp` may expand to: the media-carrying lamp
+    /// plan's 6 GiB (its D4).
+    static let maximumExpandedBytes: Int64 = 6 << 30
+
+    init(source: URL, id: String, type: ModuleType, body: Body, folder: URL?) {
+        self.source = source
+        self.id = id
+        self.type = type
+        self.body = body
+        self.folder = folder
+    }
+
+    deinit {
+        if let folder { try? FileManager.default.removeItem(at: folder) }
+    }
+}
+
+/// Why a picked file isn't read as a module.
+enum ModuleDocumentError: LocalizedError, Equatable {
+    /// Not a module's `.lamp`: a shared writing, say, which opens elsewhere.
+    case notAModule(String)
+    /// It would expand past `ModuleDocument.maximumExpandedBytes`.
+    case tooLarge(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .notAModule(let name): "\(name) isn't a Lamp module."
+        case .tooLarge(let name): "\(name) is larger than Lamp Bible can take in."
+        }
+    }
+}
+
 class ModuleSyncManager: ObservableObject {
     static let shared = ModuleSyncManager()
 
@@ -96,70 +151,137 @@ class ModuleSyncManager: ObservableObject {
 
     static let portableArchiveImportStateKey = "ModuleSyncManager.portableArchiveImportState.v2"
 
-    func moduleType(forDocumentAt url: URL) throws -> ModuleType {
+    /// The file at `url` read for an import, once: a book's JSON decoded, a
+    /// `.lamp` streamed to a temporary database (core's
+    /// `LampZlib.decompress(fileAt:)`, never whole in memory) and named by
+    /// what it holds, not by its file name, so a shared file renamed
+    /// "ESVSB 2.lamp" still imports. The type, the duplicate check and the
+    /// import all read the document; nothing unpacks the file again. Off the
+    /// main actor.
+    ///
+    /// Throws `ModuleDocumentError.notAModule` for a `.lamp` that isn't a
+    /// module's (a shared writing, which is JSON or a ZIP).
+    @concurrent nonisolated static func readDocument(at url: URL) async throws -> ModuleDocument {
         let accessing = url.startAccessingSecurityScopedResource()
         defer { if accessing { url.stopAccessingSecurityScopedResource() } }
 
-        let data = try Data(contentsOf: url)
-        if url.pathExtension.lowercased() == "json" {
-            // Lamp is offered for any JSON file; only a book module opens.
-            do {
-                _ = try BookJSONImportDescriptor.decode(from: data)
-            } catch {
-                throw ModuleSyncError.importFailed(
-                    "\(url.lastPathComponent) isn't a book module, the only JSON file Lamp Bible opens."
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lamp-module-import-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        do {
+            // One copy of the file as picked, a plain file whatever a link
+            // pointed at, which everything reads: the ID, the unpack, the
+            // digest, the import and the publish, so a file changed in Files
+            // while the overwrite question is open can't be installed or
+            // published in place of the one asked about.
+            let isJSON = url.pathExtension.lowercased() == "json"
+            let snapshot = folder.appendingPathComponent(isJSON ? "picked.json" : "picked.lamp")
+            try FileManager.default.copyItem(at: url.resolvingSymlinksInPath(), to: snapshot)
+
+            if isJSON {
+                // Lamp is offered for any JSON file; only a book module opens.
+                let descriptor: BookJSONImportDescriptor
+                do {
+                    descriptor = try BookJSONImportDescriptor.decode(from: Data(contentsOf: snapshot, options: .mappedIfSafe))
+                } catch {
+                    throw ModuleSyncError.importFailed(
+                        "\(url.lastPathComponent) isn't a book module, the only JSON file Lamp Bible opens."
+                    )
+                }
+                return ModuleDocument(
+                    source: url, id: descriptor.id, type: .book, body: .bookJSON(snapshot: snapshot), folder: folder
                 )
             }
-            return .book
-        }
 
-        let tempURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent(UUID().uuidString)
-            .appendingPathExtension("db")
-        defer { try? FileManager.default.removeItem(at: tempURL) }
-        do {
-            try LampZlib.decompress(data, to: tempURL)
-        } catch {
-            throw ModuleSyncError.importFailed("Failed to decompress the .lamp module.")
-        }
-
-        let queue = try DatabaseQueue(path: tempURL.path)
-        let tables = try queue.read { db in
-            Set(try String.fetchAll(db, sql: "SELECT name FROM sqlite_master WHERE type='table'"))
-        }
-        guard let type = ModuleType.detected(fromTableNames: tables) else {
-            throw ModuleSyncError.importFailed("Could not determine the module type.")
-        }
-        return type
-    }
-
-    func existingModuleName(forDocumentAt url: URL) throws -> String? {
-        if url.pathExtension.lowercased() == "json" {
-            let accessing = url.startAccessingSecurityScopedResource()
-            defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-            let descriptor = try BookJSONImportDescriptor.decode(from: Data(contentsOf: url))
-            return try database.getModule(id: descriptor.id)?.name
-                ?? database.getBookModule(id: descriptor.id)?.title
-        }
-        return existingModuleName(for: url)
-    }
-
-    func importModuleDocumentFromFile(url: URL, moduleType: ModuleType) async throws {
-        if url.pathExtension.lowercased() == "json" {
-            guard moduleType == .book else {
-                throw ModuleSyncError.importFailed("Only book modules can currently be imported directly from JSON.")
+            let databaseURL = folder.appendingPathComponent("module.sqlite")
+            do {
+                try LampZlib.decompress(
+                    fileAt: snapshot, to: databaseURL, maximumBytes: ModuleDocument.maximumExpandedBytes
+                )
+            } catch LampZlib.DecompressionError.invalidData {
+                throw ModuleDocumentError.notAModule(url.lastPathComponent)
+            } catch LampZlib.DecompressionError.tooLarge {
+                throw ModuleDocumentError.tooLarge(url.lastPathComponent)
             }
-            try await importBookJSONFromFile(url: url)
-        } else {
-            try await importModuleFromFile(url: url, moduleType: moduleType)
+            try Task.checkCancellation()
+            let (id, type, inspected) = try identity(of: databaseURL, pickedAs: url)
+            try Task.checkCancellation()
+            return ModuleDocument(
+                source: url, id: id, type: type,
+                body: .lamp(
+                    snapshot: snapshot, databaseURL: databaseURL,
+                    digest: try LampSyncContentRevision.digest(forFileAt: snapshot), inspected: inspected
+                ),
+                folder: folder
+            )
+        } catch {
+            try? FileManager.default.removeItem(at: folder)
+            throw error
         }
     }
 
-    private func importBookJSONFromFile(url: URL) async throws {
+    /// The module an unpacked `.lamp` holds, by core's identity rules
+    /// (`inspected`: they ran `quick_check` too), its tables agreeing on
+    /// the kind, so a file declaring one kind with another's tables, or none,
+    /// is refused before anything is replaced.
+    ///
+    /// Only highlights with no identity go by the file's name: an older
+    /// phone's export names its set, not its module. That is core's rule for
+    /// a `.lamp` that arrives by sync (`inspectRemote`), and
+    /// `validateOwnership` still holds the rows to the name.
+    nonisolated private static func identity(
+        of databaseURL: URL, pickedAs url: URL
+    ) throws -> (id: String, type: ModuleType, inspected: Bool) {
+        var configuration = Configuration()
+        configuration.readonly = true
+        let tables = try DatabaseQueue(path: databaseURL.path, configuration: configuration).read { db in
+            Set(try String.fetchAll(db, sql: "SELECT name FROM sqlite_master WHERE type = 'table'"))
+        }
+        let detected = ModuleType.detected(fromTableNames: tables)
+        do {
+            let descriptor = try LampPortableModuleInspector.inspect(databaseAt: databaseURL)
+            guard detected == descriptor.kind else {
+                throw ModuleSyncError.importFailed(
+                    "\(url.lastPathComponent) says it is a \(descriptor.kind.displayName) module but doesn't hold one."
+                )
+            }
+            return (descriptor.id, descriptor.kind, true)
+        } catch LampPortableModuleInspector.InspectionError.missingIdentity where detected == .highlights {
+            return (url.deletingPathExtension().lastPathComponent, .highlights, false)
+        } catch let error as ModuleSyncError {
+            throw error
+        } catch {
+            throw ModuleSyncError.importFailed(
+                "\(url.lastPathComponent) isn't a module Lamp Bible can read: \(error.localizedDescription)"
+            )
+        }
+    }
+
+    /// The name of the module already installed under the document's ID, if any.
+    func existingModuleName(of document: ModuleDocument) -> String? {
+        existingModuleName(id: document.id)
+    }
+
+    /// Takes the document in: a book's JSON compiled, a `.lamp` from the
+    /// database it was read into.
+    func importDocument(_ document: ModuleDocument) async throws {
+        switch document.body {
+        case .bookJSON(let snapshot):
+            try await importBookJSONFromFile(snapshot: snapshot, pickedAs: document.source)
+        case .lamp(let snapshot, let databaseURL, let digest, let inspected):
+            try await importLamp(
+                document, snapshot: snapshot, databaseURL: databaseURL, digest: digest, inspected: inspected
+            )
+        }
+    }
+
+    /// A book's JSON, its copy at `snapshot` compiled, its pictures taken
+    /// from beside the file as it was picked (`url`).
+    private func importBookJSONFromFile(snapshot: URL, pickedAs url: URL) async throws {
         let accessing = url.startAccessingSecurityScopedResource()
         defer { if accessing { url.stopAccessingSecurityScopedResource() } }
 
-        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        let data = try Data(contentsOf: snapshot, options: .mappedIfSafe)
         let descriptor = try BookJSONImportDescriptor.decode(from: data)
         let temporaryDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("lamp-book-import-\(UUID().uuidString)", isDirectory: true)
@@ -346,9 +468,31 @@ class ModuleSyncManager: ObservableObject {
         } else {
             try data.write(to: tempURL)
         }
+        try await importModule(
+            fromDatabaseAt: tempURL, fileInfo: fileInfo, type: type, mediaStorage: mediaStorage,
+            mergingHighlights: mergingHighlights, forSync: forSync, libraryPaths: libraryPaths,
+            removesDatabase: true
+        )
+    }
 
+    /// The module unpacked at `tempURL`, taken in as `importModuleFromSQLite`
+    /// says. With `removesDatabase`, the file is this import's, removed once
+    /// its rows are copied; otherwise its owner's (a `ModuleDocument`).
+    /// `integrityChecked`: core's inspection already ran `quick_check` on
+    /// this same file.
+    private func importModule(
+        fromDatabaseAt tempURL: URL,
+        fileInfo: ModuleFileInfo,
+        type: ModuleType,
+        mediaStorage: ModuleStorage?,
+        mergingHighlights: Bool = true,
+        forSync: Bool = false,
+        libraryPaths: [String] = [],
+        removesDatabase: Bool,
+        integrityChecked: Bool = false
+    ) async throws {
         defer {
-            try? FileManager.default.removeItem(at: tempURL)
+            if removesDatabase { try? FileManager.default.removeItem(at: tempURL) }
             // The reader's highlights are cached by chapter: what this
             // wrote isn't in them.
             if type == .highlights {
@@ -363,7 +507,8 @@ class ModuleSyncManager: ObservableObject {
 
         let portableKind = type
         try LampPortableModuleInspector.validateOwnership(
-            databaseURL: tempURL, expectedID: fileInfo.id, kind: portableKind
+            databaseURL: tempURL, expectedID: fileInfo.id, kind: portableKind,
+            verifyIntegrity: !integrityChecked
         )
 
         // Editable modules need reconciliation before any local rows are removed.
@@ -440,8 +585,6 @@ class ModuleSyncManager: ObservableObject {
             try? database.writeWithoutTransaction { db in
                 try? db.execute(sql: "DETACH DATABASE \(dbAlias)")
             }
-            // Clean up temp file before rethrowing
-            try? FileManager.default.removeItem(at: tempURL)
             throw error
         }
 
@@ -449,8 +592,9 @@ class ModuleSyncManager: ObservableObject {
             PlanMetaDataCache.shared.invalidate()
         }
 
-        // Clean up temp file only after all database operations complete
-        try? FileManager.default.removeItem(at: tempURL)
+        // Clean up temp file only after all database operations complete,
+        // before the pictures are fetched.
+        if removesDatabase { try? FileManager.default.removeItem(at: tempURL) }
 
         print("Imported \(type.rawValue) module \(fileInfo.id) from SQLite")
 
@@ -1701,57 +1845,69 @@ class ModuleSyncManager: ObservableObject {
 
     // MARK: - Export to Cloud (for editable modules)
 
-    /// Check if a module already exists for a given .lamp file URL
-    func existingModuleName(for url: URL) -> String? {
-        let moduleId = url.lastPathComponent.replacingOccurrences(of: ".lamp", with: "")
+    /// The name of the module installed under `moduleId`, if any: books,
+    /// plans and quizzes are kept in tables of their own.
+    func existingModuleName(id moduleId: String) -> String? {
         if let existing = try? database.getModule(id: moduleId) {
             return existing.name ?? moduleId
         }
         if let existing = try? database.getTranslation(id: moduleId) {
             return existing.name
         }
+        if let existing = try? database.getBookModule(id: moduleId) {
+            return existing.title
+        }
+        if let existing = try? database.getPlan(id: moduleId) {
+            return existing.name
+        }
+        if let existing = try? database.getQuizModule(id: moduleId) {
+            return existing.name
+        }
         return nil
     }
 
-    /// Import a .lamp module from a local file URL
-    /// If cloud storage is available, also writes to cloud for sync
+    /// Imports the `.lamp` at `url`, which must hold a module of
+    /// `moduleType`, read once (`readDocument`). If cloud storage is
+    /// available, also writes it to the library for sync.
     func importModuleFromFile(url: URL, moduleType: ModuleType) async throws {
-        let hasSecurityScope = url.startAccessingSecurityScopedResource()
-        defer {
-            if hasSecurityScope {
-                url.stopAccessingSecurityScopedResource()
-            }
+        let document = try await Self.readDocument(at: url)
+        guard document.type == moduleType else {
+            throw ModuleSyncError.importFailed(
+                "\(url.lastPathComponent) holds a \(document.type.displayName) module, not a \(moduleType.displayName) module."
+            )
         }
+        try await importDocument(document)
+    }
 
-        let compressedData = try Data(contentsOf: url)
-        let fileName = url.lastPathComponent
-        let moduleId = fileName.replacingOccurrences(of: ".lamp", with: "")
-        let hash = LampSyncContentRevision.digest(for: compressedData)
+    /// A `.lamp` read into `databaseURL`, taken in under the ID it holds,
+    /// then published under that ID's file name.
+    private func importLamp(
+        _ document: ModuleDocument, snapshot: URL, databaseURL: URL, digest: String, inspected: Bool
+    ) async throws {
+        let fileName = "\(document.id).lamp"
         let fileInfo = ModuleFileInfo(
-            id: moduleId,
-            type: moduleType,
+            id: document.id,
+            type: document.type,
             filePath: fileName,
-            fileHash: hash,
+            fileHash: digest,
             modificationDate: Date()
         )
-
-        try await importModuleFromSQLite(
-            fileInfo: fileInfo,
-            type: moduleType,
-            compressedData: compressedData,
-            mediaStorage: nil
+        try await importModule(
+            fromDatabaseAt: databaseURL, fileInfo: fileInfo, type: document.type, mediaStorage: nil,
+            removesDatabase: false, integrityChecked: inspected
         )
 
-        // Into the library, while its bytes are in hand: an installed module
-        // keeps no file of its own to send later.
+        // Into the library: an installed module keeps no file of its own to
+        // send later. The copy it was installed from, mapped, never unpacked.
         let storage = await MainActor.run { getStorage() }
         if let storage, let endpoint = libraryEndpoint(for: storage), await LibrarySyncPass.isInUse(at: endpoint) {
+            let compressedData = try Data(contentsOf: snapshot, options: .mappedIfSafe)
             try await publishImportedFile(
-                compressedData, type: moduleType, moduleId: moduleId, fileName: fileName, to: endpoint
+                compressedData, type: document.type, moduleId: document.id, fileName: fileName, to: endpoint
             )
         }
 
-        print("[ModuleSyncManager] Imported module from file: \(moduleId)")
+        print("[ModuleSyncManager] Imported module from file: \(document.id)")
         await SearchIndexMaintenance.refreshWordLists()
     }
 

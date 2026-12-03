@@ -15,8 +15,9 @@ struct ContentView: View {
     @State private var showingImportAlert = false
     @State private var showingDuplicateAlert = false
     @State private var duplicateModuleName = ""
-    @State private var pendingImportURL: URL?
-    @State private var pendingImportType: ModuleType?
+    /// A module file read and waiting on the overwrite question; its
+    /// unpacked copy goes when this lets it go.
+    @State private var pendingImport: ModuleDocument?
     @State private var pendingImportHasSecurityScope = false
     @State private var devotionalImportPreview: LampFilePreview?
     @State private var stagedDevotionalURL: URL?
@@ -56,8 +57,9 @@ struct ContentView: View {
             }
             .alert("Module Already Exists", isPresented: $showingDuplicateAlert) {
                 Button("Overwrite") {
-                    if let url = pendingImportURL, let type = pendingImportType {
+                    if let document = pendingImport {
                         Task {
+                            let url = document.source
                             let hasSecurityScope = pendingImportHasSecurityScope
                             pendingImportHasSecurityScope = false
                             let accessing = hasSecurityScope ? false : url.startAccessingSecurityScopedResource()
@@ -67,23 +69,21 @@ struct ContentView: View {
                                 }
                             }
                             do {
-                                try await ModuleSyncManager.shared.importModuleDocumentFromFile(url: url, moduleType: type)
-                                announceImport(name: duplicateModuleName, type: type, replaced: true)
+                                try await ModuleSyncManager.shared.importDocument(document)
+                                announceImport(name: duplicateModuleName, type: document.type, replaced: true)
                             } catch {
                                 importAlertMessage = "Import failed: \(error.localizedDescription)"
                                 showingImportAlert = true
                             }
-                            pendingImportURL = nil
-                            pendingImportType = nil
+                            pendingImport = nil
                         }
                     }
                 }
                 Button("Cancel", role: .cancel) {
                     if pendingImportHasSecurityScope {
-                        pendingImportURL?.stopAccessingSecurityScopedResource()
+                        pendingImport?.source.stopAccessingSecurityScopedResource()
                     }
-                    pendingImportURL = nil
-                    pendingImportType = nil
+                    pendingImport = nil
                     pendingImportHasSecurityScope = false
                 }
             } message: {
@@ -172,62 +172,44 @@ struct ContentView: View {
         defer { if shouldReleaseAccess { url.stopAccessingSecurityScopedResource() } }
 
         do {
-            let data = try Data(contentsOf: url)
-
-            if url.pathExtension.lowercased() == "json" {
-                let moduleType = try ModuleSyncManager.shared.moduleType(forDocumentAt: url)
-                if let existingName = try ModuleSyncManager.shared.existingModuleName(forDocumentAt: url) {
-                    pendingImportURL = url
-                    pendingImportType = moduleType
-                    pendingImportHasSecurityScope = accessing
-                    duplicateModuleName = existingName
-                    showingDuplicateAlert = true
-                    shouldReleaseAccess = false
+            // Read once: streamed to a temporary database and named by what
+            // it holds. A .lamp that isn't a module's is a shared writing.
+            let document: ModuleDocument
+            do {
+                document = try await ModuleSyncManager.readDocument(at: url)
+            } catch ModuleDocumentError.notAModule {
+                // Try as devotional or devotional collection (JSON or ZIP bundle)
+                let preview = try DevotionalSharingManager.shared.previewFile(url)
+                if preview.devotionalCount > 0 {
+                    // Stage a copy while the security scope is still held, so the import can
+                    // run after the user has chosen a destination module.
+                    let staged = try DevotionalSharingManager.shared.stageForImport(url)
+                    await presentDevotionalImport(preview: preview, stagedURL: staged)
                     return
                 }
-                try await ModuleSyncManager.shared.importModuleDocumentFromFile(
-                    url: url,
-                    moduleType: moduleType
-                )
-                announceImport(
-                    name: try? ModuleSyncManager.shared.existingModuleName(forDocumentAt: url),
-                    type: moduleType
-                )
+                importAlertMessage = "Could not read .lamp file."
+                showingImportAlert = true
                 return
             }
 
-            // Try decompressing as zlib (module format: notes, highlights, commentary, etc.)
-            if (try? (data as NSData).decompressed(using: .zlib)) != nil {
-                let moduleType = try ModuleSyncManager.shared.moduleType(forDocumentAt: url)
-
-                // Check for duplicate
-                if let existingName = ModuleSyncManager.shared.existingModuleName(for: url) {
-                    pendingImportURL = url
-                    pendingImportType = moduleType
-                    pendingImportHasSecurityScope = accessing
-                    duplicateModuleName = existingName
-                    showingDuplicateAlert = true
-                    shouldReleaseAccess = false
+            // Check for duplicate. One question at a time: a file that
+            // arrives while another waits on it is let go.
+            if let existingName = ModuleSyncManager.shared.existingModuleName(of: document) {
+                guard pendingImport == nil else {
+                    importAlertMessage = "Answer the question about the module already being imported first."
+                    showingImportAlert = true
                     return
                 }
-
-                try await ModuleSyncManager.shared.importModuleDocumentFromFile(url: url, moduleType: moduleType)
-                announceImport(name: ModuleSyncManager.shared.existingModuleName(for: url), type: moduleType)
+                pendingImport = document
+                pendingImportHasSecurityScope = accessing
+                duplicateModuleName = existingName
+                showingDuplicateAlert = true
+                shouldReleaseAccess = false
                 return
             }
 
-            // Try as devotional or devotional collection (JSON or ZIP bundle)
-            let preview = try DevotionalSharingManager.shared.previewFile(url)
-            if preview.devotionalCount > 0 {
-                // Stage a copy while the security scope is still held, so the import can
-                // run after the user has chosen a destination module.
-                let staged = try DevotionalSharingManager.shared.stageForImport(url)
-                await presentDevotionalImport(preview: preview, stagedURL: staged)
-                return
-            }
-
-            importAlertMessage = "Could not read .lamp file."
-            showingImportAlert = true
+            try await ModuleSyncManager.shared.importDocument(document)
+            announceImport(name: ModuleSyncManager.shared.existingModuleName(of: document), type: document.type)
         } catch {
             importAlertMessage = "Import failed: \(error.localizedDescription)"
             showingImportAlert = true

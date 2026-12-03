@@ -201,8 +201,8 @@ struct ModuleManagerView: View {
     @State private var alertMessage: String = ""
     @State private var showingAlert: Bool = false
     @State private var showingDuplicateAlert: Bool = false
-    @State private var pendingImportURL: URL? = nil
-    @State private var pendingImportType: ModuleType? = nil
+    /// A module file read and waiting on the overwrite question.
+    @State private var pendingImport: ModuleDocument? = nil
     @State private var duplicateModuleName: String = ""
     @State private var selectedCommentarySeries: CommentarySeriesGroup? = nil
     @State private var selectedDictionarySeries: DictionarySeriesGroup? = nil
@@ -388,14 +388,13 @@ struct ModuleManagerView: View {
             }
             .alert("Module Already Exists", isPresented: $showingDuplicateAlert) {
                 Button("Overwrite") {
-                    if let url = pendingImportURL, let type = pendingImportType {
-                        performImport(url: url, moduleType: type)
+                    if let document = pendingImport {
+                        performImport(document)
                     }
                 }
                 Button("Cancel", role: .cancel) {
-                    pendingImportURL?.stopAccessingSecurityScopedResource()
-                    pendingImportURL = nil
-                    pendingImportType = nil
+                    pendingImport?.source.stopAccessingSecurityScopedResource()
+                    pendingImport = nil
                 }
             } message: {
                 Text("\"\(duplicateModuleName)\" is already installed. Overwrite it?")
@@ -525,23 +524,30 @@ struct ModuleManagerView: View {
                         return
                     }
 
-                    let moduleType = try syncManager.moduleType(forDocumentAt: url)
+                    // Read once, named by what it holds.
+                    let document = try await ModuleSyncManager.readDocument(at: url)
 
-                    // Check for duplicate
-                    if let existingName = try syncManager.existingModuleName(forDocumentAt: url) {
-                        pendingImportURL = url
-                        pendingImportType = moduleType
+                    // Check for duplicate. One question at a time: a pick
+                    // that finishes while another waits on it is let go.
+                    if let existingName = syncManager.existingModuleName(of: document) {
+                        guard pendingImport == nil else {
+                            url.stopAccessingSecurityScopedResource()
+                            alertMessage = "Answer the question about the module already being imported first."
+                            showingAlert = true
+                            return
+                        }
+                        pendingImport = document
                         duplicateModuleName = existingName
                         showingDuplicateAlert = true
                         // Don't stop accessing — performImport will handle it
                         return
                     }
 
-                    try await syncManager.importModuleDocumentFromFile(url: url, moduleType: moduleType)
-                    let name = try? syncManager.existingModuleName(forDocumentAt: url)
+                    try await syncManager.importDocument(document)
+                    let name = syncManager.existingModuleName(of: document)
                     url.stopAccessingSecurityScopedResource()
                     await loadModules()
-                    announceImport(name: name, type: moduleType)
+                    announceImport(name: name, type: document.type)
                 } catch {
                     url.stopAccessingSecurityScopedResource()
                     print("[ModuleManagerView] Failed to import .lamp module: \(error)")
@@ -620,20 +626,19 @@ struct ModuleManagerView: View {
         }
     }
 
-    private func performImport(url: URL, moduleType: ModuleType) {
+    private func performImport(_ document: ModuleDocument) {
         Task {
             do {
-                try await syncManager.importModuleDocumentFromFile(url: url, moduleType: moduleType)
-                let name = try? syncManager.existingModuleName(forDocumentAt: url)
+                try await syncManager.importDocument(document)
+                let name = syncManager.existingModuleName(of: document)
                 await loadModules()
-                announceImport(name: name, type: moduleType, replaced: true)
+                announceImport(name: name, type: document.type, replaced: true)
             } catch {
                 alertMessage = "Failed to import module: \(error.localizedDescription)"
                 showingAlert = true
             }
-            url.stopAccessingSecurityScopedResource()
-            pendingImportURL = nil
-            pendingImportType = nil
+            document.source.stopAccessingSecurityScopedResource()
+            pendingImport = nil
         }
     }
 

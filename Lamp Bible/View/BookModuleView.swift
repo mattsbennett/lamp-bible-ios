@@ -22,7 +22,8 @@ struct BookLibraryView: View {
     @State private var alertMessage: String?
     @State private var showingDuplicateAlert = false
     @State private var duplicateBookName = ""
-    @State private var pendingImportURL: URL?
+    /// A book file read and waiting on the overwrite question.
+    @State private var pendingImport: ModuleDocument?
     @State private var pendingImportHasSecurityScope = false
     @State private var toast: LampToast?
     @State private var hasLoaded = false
@@ -143,9 +144,9 @@ struct BookLibraryView: View {
         }
         .alert("Book Already Exists", isPresented: $showingDuplicateAlert) {
             Button("Overwrite") {
-                guard let url = pendingImportURL else { return }
+                guard let document = pendingImport else { return }
                 performBookImport(
-                    from: url,
+                    document,
                     hasSecurityScope: pendingImportHasSecurityScope
                 )
             }
@@ -328,29 +329,25 @@ struct BookLibraryView: View {
         Task {
             let accessing = url.startAccessingSecurityScopedResource()
             do {
-                let type = try ModuleSyncManager.shared.moduleType(forDocumentAt: url)
-                guard type == .book else {
+                // Read once, named by what it holds.
+                let document = try await ModuleSyncManager.readDocument(at: url)
+                guard document.type == .book else {
                     throw BookJSONImportError.notABook
                 }
-                if let existingName = try ModuleSyncManager.shared.existingModuleName(
-                    forDocumentAt: url
-                ) {
-                    pendingImportURL = url
+                if let existingName = ModuleSyncManager.shared.existingModuleName(of: document) {
+                    pendingImport = document
                     pendingImportHasSecurityScope = accessing
                     duplicateBookName = existingName
                     showingDuplicateAlert = true
                     isImporting = false
                     return
                 }
-                try await ModuleSyncManager.shared.importModuleDocumentFromFile(
-                    url: url,
-                    moduleType: .book
-                )
-                let name = try? ModuleSyncManager.shared.existingModuleName(forDocumentAt: url)
+                try await ModuleSyncManager.shared.importDocument(document)
+                let name = ModuleSyncManager.shared.existingModuleName(of: document)
                 if accessing { url.stopAccessingSecurityScopedResource() }
                 await loadBooks()
                 isImporting = false
-                announceImport(name: name ?? nil, replaced: false)
+                announceImport(name: name, replaced: false)
             } catch {
                 if accessing { url.stopAccessingSecurityScopedResource() }
                 isImporting = false
@@ -359,11 +356,12 @@ struct BookLibraryView: View {
         }
     }
 
-    private func performBookImport(from url: URL, hasSecurityScope: Bool) {
-        pendingImportURL = nil
+    private func performBookImport(_ document: ModuleDocument, hasSecurityScope: Bool) {
+        pendingImport = nil
         pendingImportHasSecurityScope = false
         isImporting = true
         Task {
+            let url = document.source
             let accessing = hasSecurityScope ? false : url.startAccessingSecurityScopedResource()
             defer {
                 if hasSecurityScope || accessing {
@@ -371,14 +369,11 @@ struct BookLibraryView: View {
                 }
             }
             do {
-                try await ModuleSyncManager.shared.importModuleDocumentFromFile(
-                    url: url,
-                    moduleType: .book
-                )
-                let name = try? ModuleSyncManager.shared.existingModuleName(forDocumentAt: url)
+                try await ModuleSyncManager.shared.importDocument(document)
+                let name = ModuleSyncManager.shared.existingModuleName(of: document)
                 await loadBooks()
                 isImporting = false
-                announceImport(name: name ?? nil, replaced: true)
+                announceImport(name: name, replaced: true)
             } catch {
                 isImporting = false
                 alertMessage = "Import failed: \(error.localizedDescription)"
@@ -398,9 +393,9 @@ struct BookLibraryView: View {
 
     private func releasePendingImport() {
         if pendingImportHasSecurityScope {
-            pendingImportURL?.stopAccessingSecurityScopedResource()
+            pendingImport?.source.stopAccessingSecurityScopedResource()
         }
-        pendingImportURL = nil
+        pendingImport = nil
         pendingImportHasSecurityScope = false
     }
 }
