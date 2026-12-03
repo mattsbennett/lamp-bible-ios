@@ -8,6 +8,7 @@
 import XCTest
 import SwiftUI
 import WebKit
+import Security
 import GRDB
 import LampCore
 import LampModuleKit
@@ -972,9 +973,8 @@ final class Lamp_BibleTests: XCTestCase {
             try? ModuleMediaStorage.shared.deleteAllMedia(for: moduleID)
         }
 
-        try await ModuleSyncManager.shared.importModuleDocumentFromFile(
-            url: jsonURL,
-            moduleType: .book
+        try await ModuleSyncManager.shared.importDocument(
+            ModuleSyncManager.readDocument(at: jsonURL)
         )
 
         XCTAssertEqual(try ModuleDatabase.shared.getBookModule(id: moduleID)?.title, "Imported Book")
@@ -2508,6 +2508,9 @@ final class TemporaryFileSweeperTests: XCTestCase {
         let leftovers = [
             "\(id).db", "\(id).db-wal", "\(id).db-shm", "\(id).db-journal",
             "lamp-archive-install-\(UUID().uuidString)",
+            // A picked module's copy and its unpacked database, left by an
+            // import the app was killed during (ModuleDocument).
+            "lamp-module-import-\(UUID().uuidString)",
             "lamp-settings-\(UUID().uuidString)",
             UUID().uuidString,
             "NSIRD_Lamp Bible_Mn4EJg",
@@ -3125,6 +3128,191 @@ final class CompiledModuleLandingTests: XCTestCase {
                 XCTAssertGreaterThan(rows, 0, "\(kind.rawValue) left \(table) empty")
             }
         }
+    }
+
+    /// A shared file renamed on the way ("B 2.lamp", as AirDrop and Files
+    /// name a second copy) imports under the ID it holds, and is then found
+    /// as installed by that ID.
+    func testARenamedModuleFileImportsUnderTheIDItHolds() async throws {
+        let syncing = await MainActor.run { ModuleSyncManager.shared.getStorage() != nil }
+        try XCTSkipIf(syncing, "Sync is on: an import would publish to the library")
+        let id = "landing-renamed-\(UUID().uuidString.prefix(8).lowercased())"
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        defer { remove(.book, id: id) }
+        let compiled = folder.appendingPathComponent(id).appendingPathExtension("lamp")
+        _ = try LampModuleCompiler().compile(
+            data: Data(try XCTUnwrap(Self.minimalSource(.book, id: id)).utf8),
+            sourceFilename: "\(id).json", destinationURL: compiled
+        )
+        let renamed = folder.appendingPathComponent("\(id) 2.lamp")
+        try FileManager.default.moveItem(at: compiled, to: renamed)
+
+        let document = try await ModuleSyncManager.readDocument(at: renamed)
+        XCTAssertEqual(document.id, id)
+        XCTAssertEqual(document.type, .book)
+        XCTAssertNil(ModuleSyncManager.shared.existingModuleName(of: document))
+
+        try await ModuleSyncManager.shared.importModuleFromFile(url: renamed, moduleType: .book)
+        XCTAssertEqual(try database.getBookModule(id: id)?.title, "B")
+        XCTAssertNil(try database.getBookModule(id: "\(id) 2"))
+        let again = try await ModuleSyncManager.readDocument(at: renamed)
+        XCTAssertEqual(ModuleSyncManager.shared.existingModuleName(of: again), "B")
+    }
+
+    /// An installed plan is found by the ID a picked file holds, so the
+    /// overwrite question is asked rather than the plan replaced unasked.
+    func testAnInstalledPlanIsFoundAsInstalled() async throws {
+        let syncing = await MainActor.run { ModuleSyncManager.shared.getStorage() != nil }
+        try XCTSkipIf(syncing, "Sync is on: an import would publish to the library")
+        let id = "landing-plan-\(UUID().uuidString.prefix(8).lowercased())"
+        defer { remove(.plan, id: id) }
+        try await install(try XCTUnwrap(Self.minimalSource(.plan, id: id)), kind: .plan, id: id)
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let compiled = folder.appendingPathComponent(id).appendingPathExtension("lamp")
+        _ = try LampModuleCompiler().compile(
+            data: Data(try XCTUnwrap(Self.minimalSource(.plan, id: id)).utf8),
+            sourceFilename: "\(id).json", destinationURL: compiled
+        )
+        let document = try await ModuleSyncManager.readDocument(at: compiled)
+        XCTAssertEqual(ModuleSyncManager.shared.existingModuleName(of: document), "P")
+    }
+
+    /// A file whose declared kind its tables don't hold is refused before
+    /// anything is replaced: a commentary header over no commentary.
+    func testAFileDeclaringAKindItDoesntHoldIsRefused() async throws {
+        let url = try Self.lamp(named: "landing-hollow") { db in
+            try db.execute(sql: "CREATE TABLE module_format (module_id TEXT, module_type TEXT)")
+            try db.execute(sql: "INSERT INTO module_format VALUES ('landing-hollow', 'commentary')")
+            try db.execute(sql: "CREATE TABLE series_meta (id TEXT)")
+        }
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        do {
+            _ = try await ModuleSyncManager.readDocument(at: url)
+            XCTFail("a hollow commentary was read as one")
+        } catch let error as ModuleSyncError {
+            guard case .importFailed = error else { return XCTFail("\(error)") }
+        }
+    }
+
+    /// An older phone's highlight export names no module, only its set: it
+    /// goes by its file's name, as it always has.
+    func testAnOlderHighlightExportGoesByItsFileName() async throws {
+        let url = try Self.lamp(named: "landing-old-highlights") { db in
+            try db.execute(sql: "CREATE TABLE highlight_meta (id TEXT, name TEXT)")
+            try db.execute(sql: "INSERT INTO highlight_meta VALUES ('set-1', 'Mine')")
+            try db.execute(sql: "CREATE TABLE highlights (ref INTEGER, sc INTEGER, ec INTEGER)")
+        }
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let document = try await ModuleSyncManager.readDocument(at: url)
+        XCTAssertEqual(document.id, "landing-old-highlights")
+        XCTAssertEqual(document.type, .highlights)
+    }
+
+    /// What is installed and published is a copy taken when the file was
+    /// read: the file changed after that changes neither.
+    func testADocumentKeepsTheFileAsItWasRead() async throws {
+        let id = "landing-snapshot-\(UUID().uuidString.prefix(8).lowercased())"
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let compiled = folder.appendingPathComponent(id).appendingPathExtension("lamp")
+        _ = try LampModuleCompiler().compile(
+            data: Data(try XCTUnwrap(Self.minimalSource(.book, id: id)).utf8),
+            sourceFilename: "\(id).json", destinationURL: compiled
+        )
+        let picked = try Data(contentsOf: compiled)
+        let document = try await ModuleSyncManager.readDocument(at: compiled)
+        try Data("changed".utf8).write(to: compiled)
+        guard case .lamp(let snapshot, _, let digest, _) = document.body else { return XCTFail("not a .lamp") }
+        XCTAssertNotEqual(snapshot, compiled)
+        XCTAssertEqual(try Data(contentsOf: snapshot), picked)
+        XCTAssertEqual(digest, LampSyncContentRevision.digest(for: picked))
+    }
+
+    /// A book's JSON replaced in Files after it was read, while the
+    /// overwrite question is open, doesn't change which book goes in.
+    func testABookJSONKeepsTheFileAsItWasRead() async throws {
+        let syncing = await MainActor.run { ModuleSyncManager.shared.getStorage() != nil }
+        try XCTSkipIf(syncing, "Sync is on: an import would publish to the library")
+        let suffix = UUID().uuidString.prefix(8).lowercased()
+        let first = "landing-json-a-\(suffix)", second = "landing-json-b-\(suffix)"
+        defer { remove(.book, id: first); remove(.book, id: second) }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let json = folder.appendingPathComponent("book.json")
+        try Data(try XCTUnwrap(Self.minimalSource(.book, id: first)).utf8).write(to: json)
+        let document = try await ModuleSyncManager.readDocument(at: json)
+        try Data(try XCTUnwrap(Self.minimalSource(.book, id: second)).utf8).write(to: json)
+
+        try await ModuleSyncManager.shared.importDocument(document)
+        XCTAssertNotNil(try database.getBookModule(id: first))
+        XCTAssertNil(try database.getBookModule(id: second))
+    }
+
+    /// A `.lamp` of a database `build` makes, named `name`, in a folder of
+    /// its own.
+    private static func lamp(named name: String, _ build: (Database) throws -> Void) throws -> URL {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let database = folder.appendingPathComponent("db.sqlite")
+        let queue = try DatabaseQueue(path: database.path)
+        try queue.inDatabase(build)
+        try queue.close()
+        let url = folder.appendingPathComponent(name).appendingPathExtension("lamp")
+        try LampZlib.compress(fileAt: database, to: url)
+        return url
+    }
+
+    /// A picked module is streamed to disk, never held whole: reading one
+    /// whose 64 MiB don't compress grows the footprint by under 16 MiB.
+    func testReadingAModuleFileKeepsItsBytesOutOfMemory() async throws {
+        let id = "landing-large-\(UUID().uuidString.prefix(8).lowercased())"
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let small = folder.appendingPathComponent("small", isDirectory: true)
+        try FileManager.default.createDirectory(at: small, withIntermediateDirectories: true)
+        let compiled = small.appendingPathComponent(id).appendingPathExtension("lamp")
+        _ = try LampModuleCompiler().compile(
+            data: Data(try XCTUnwrap(Self.minimalSource(.book, id: id)).utf8),
+            sourceFilename: "\(id).json", destinationURL: compiled
+        )
+        // The module, padded with bytes no codec can shrink.
+        let expanded = folder.appendingPathComponent("large.sqlite")
+        try LampZlib.decompress(fileAt: compiled, to: expanded)
+        let queue = try DatabaseQueue(path: expanded.path)
+        try await queue.write { db in
+            try db.execute(sql: "CREATE TABLE padding (bytes BLOB NOT NULL)")
+            for _ in 0..<64 {
+                var chunk = Data(count: 1 << 20)
+                let status = chunk.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 1 << 20, $0.baseAddress!) }
+                XCTAssertEqual(status, errSecSuccess)
+                try db.execute(sql: "INSERT INTO padding (bytes) VALUES (?)", arguments: [chunk])
+            }
+        }
+        try queue.close()
+        let large = folder.appendingPathComponent("\(id).lamp")
+        try LampZlib.compress(fileAt: expanded, to: large)
+        try FileManager.default.removeItem(at: expanded)
+        let size = try XCTUnwrap(try large.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+        XCTAssertGreaterThan(size, 64 << 20, "the padding compressed")
+
+        let sampler = FootprintSampler()
+        let document: ModuleDocument
+        do {
+            document = try await ModuleSyncManager.readDocument(at: large)
+        } catch {
+            _ = sampler.stop()
+            throw error
+        }
+        let growth = sampler.stop()
+        XCTAssertEqual(document.id, id)
+        XCTAssertLessThan(growth, 16 << 20, "grew \(growth >> 20) MiB reading a \(size >> 20) MiB file")
     }
 
     /// What an author writes beside the text arrives: a translation's
@@ -8965,7 +9153,7 @@ extension LibrarySyncPassTests {
           ]
         }
         """.utf8).write(to: json)
-        try await ModuleSyncManager.shared.importModuleDocumentFromFile(url: json, moduleType: .book)
+        try await ModuleSyncManager.shared.importDocument(ModuleSyncManager.readDocument(at: json))
         return cleanUp
     }
 
@@ -12757,5 +12945,52 @@ final class ChapterTextViewKeyTests: XCTestCase {
         moved.chapter = 120
         XCTAssertNotEqual(section, key([moved]), "a heading moved to another chapter redraws")
         XCTAssertEqual(section, key([heading("Aleph", nil)]))
+    }
+}
+
+/// The process's footprint sampled every millisecond on a thread of its
+/// own, from when it is made: how far above that it rose.
+private final class FootprintSampler: @unchecked Sendable {
+    private let lock = NSLock()
+    private var peak: UInt64
+    private var running = true
+    private let start: UInt64
+    private let thread: Thread
+    private let finished = DispatchSemaphore(value: 0)
+
+    init() {
+        let now = Self.footprint()
+        start = now
+        peak = now
+        var sample: (() -> Void)!
+        thread = Thread { sample() }
+        sample = { [unowned self] in
+            while self.lock.withLock({ self.running }) {
+                let now = Self.footprint()
+                self.lock.withLock { self.peak = max(self.peak, now) }
+                usleep(1000)
+            }
+            self.finished.signal()
+        }
+        thread.start()
+    }
+
+    /// Stops sampling and gives the rise above the footprint at the start.
+    func stop() -> UInt64 {
+        lock.withLock { running = false }
+        finished.wait()
+        let now = Self.footprint()
+        return lock.withLock { max(peak, now) } - start
+    }
+
+    static func footprint() -> UInt64 {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        return result == KERN_SUCCESS ? info.phys_footprint : 0
     }
 }

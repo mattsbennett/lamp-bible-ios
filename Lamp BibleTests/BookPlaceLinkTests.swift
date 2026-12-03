@@ -372,7 +372,7 @@ final class BookPlaceLinkTests: XCTestCase {
           ]
         }
         """.utf8).write(to: json)
-        try await ModuleSyncManager.shared.importModuleDocumentFromFile(url: json, moduleType: .book)
+        try await ModuleSyncManager.shared.importDocument(ModuleSyncManager.readDocument(at: json))
 
         let sections = try ModuleDatabase.shared.getBookSections(moduleId: book)
         let keys = try ModuleDatabase.shared.getBookSectionKeys(moduleId: book)
