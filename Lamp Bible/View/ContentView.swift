@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import LampCore
 
 struct ContentView: View {
     @State private var showingPicker = false
@@ -69,8 +70,8 @@ struct ContentView: View {
                                 }
                             }
                             do {
-                                try await ModuleSyncManager.shared.importDocument(document)
-                                announceImport(name: duplicateModuleName, type: document.type, replaced: true)
+                                let media = try await ModuleSyncManager.shared.importDocument(document)
+                                announceImport(name: duplicateModuleName, type: document.type, replaced: true, media: media)
                             } catch {
                                 importAlertMessage = "Import failed: \(error.localizedDescription)"
                                 showingImportAlert = true
@@ -208,8 +209,8 @@ struct ContentView: View {
                 return
             }
 
-            try await ModuleSyncManager.shared.importDocument(document)
-            announceImport(name: ModuleSyncManager.shared.existingModuleName(of: document), type: document.type)
+            let media = try await ModuleSyncManager.shared.importDocument(document)
+            announceImport(name: ModuleSyncManager.shared.existingModuleName(of: document), type: document.type, media: media)
         } catch {
             importAlertMessage = "Import failed: \(error.localizedDescription)"
             showingImportAlert = true
@@ -284,10 +285,12 @@ struct ContentView: View {
         }
     }
 
-    private func announceImport(name: String?, type: ModuleType, replaced: Bool = false) {
+    private func announceImport(
+        name: String?, type: ModuleType, replaced: Bool = false, media: LampModuleMediaReport = .init()
+    ) {
         let verb = replaced ? "Updated" : "Imported"
         let title = name.flatMap { $0.isEmpty ? nil : "\(verb) “\($0)”" } ?? "\(type.displayName) \(verb)"
-        importToast = LampToast(title: title, message: "\(type.displayName) · ready to use")
+        importToast = .imported(title: title, message: "\(type.displayName) · ready to use", media: media)
     }
 
     private func cleanupStagedDevotional() {
@@ -314,6 +317,52 @@ struct LampToast: Equatable, Identifiable {
     var message: String? = nil
     var systemImage: String = "checkmark.circle.fill"
     var isError = false
+    /// How long it stays: longer for a message with more to read.
+    var seconds: Double = 3.5
+
+    /// An import's confirmation, `message` followed by what became of the
+    /// media the module carried. Anything not added is said, and the
+    /// confirmation is marked and stays longer, so it is seen.
+    static func imported(title: String, message: String, media: LampModuleMediaReport) -> LampToast {
+        let account = media.account
+        var toast = LampToast(title: title, message: ([message] + account.lines).joined(separator: "\n"))
+        if account.keptOut {
+            toast.systemImage = "exclamationmark.circle.fill"
+            toast.isError = true
+            toast.seconds = 8
+        }
+        return toast
+    }
+}
+
+extension LampModuleMediaReport {
+    /// What an import did with the media a module carried, a sentence for
+    /// each outcome that happened, in the Mac's words (core record 0146):
+    /// "media files", since a report names each by its path alone. None
+    /// when it carried none. `keptOut`: any of it was not added.
+    var account: (lines: [String], keptOut: Bool) {
+        func count(_ outcome: Outcome) -> Int { files.filter { $0.outcome == outcome }.count }
+        func mediaFiles(_ n: Int) -> String { n == 1 ? "1 media file" : "\(n) media files" }
+        let added = count(.placed), here = count(.alreadyHere)
+        let kept = count(.leftAlone(.otherBytes)), blocked = count(.leftAlone(.notAFile))
+        let placeless = count(.leftAlone(.noPlaceHere))
+        var lines: [String] = []
+        if added > 0 { lines.append("\(mediaFiles(added)) added.") }
+        if here > 0 { lines.append("\(mediaFiles(here)) already here.") }
+        if kept > 0 {
+            lines.append("\(mediaFiles(kept)) kept as \(kept == 1 ? "it was" : "they were") (a different file with the same name was already here).")
+        }
+        if blocked > 0 {
+            lines.append("\(mediaFiles(blocked)) couldn't be put in place: something else is already at that path.")
+        }
+        if placeless > 0 {
+            lines.append("\(mediaFiles(placeless)) couldn't be put in place: \(placeless == 1 ? "its path isn't" : "their paths aren't") one Lamp writes this module's media to on this device.")
+        }
+        if skippedForKind > 0 {
+            lines.append("\(mediaFiles(skippedForKind)) skipped: this kind of module doesn't carry media files in this version.")
+        }
+        return (lines, kept + blocked + placeless + skippedForKind > 0)
+    }
 }
 
 private struct LampToastModifier: ViewModifier {
@@ -329,7 +378,7 @@ private struct LampToastModifier: ViewModifier {
                     .task(id: toast.id) {
                         let spoken = [toast.title, toast.message].compactMap { $0 }.joined(separator: ". ")
                         UIAccessibility.post(notification: .announcement, argument: spoken)
-                        try? await Task.sleep(for: .seconds(3.5))
+                        try? await Task.sleep(for: .seconds(toast.seconds))
                         withAnimation(.easeInOut(duration: 0.3)) {
                             if self.toast?.id == toast.id { self.toast = nil }
                         }

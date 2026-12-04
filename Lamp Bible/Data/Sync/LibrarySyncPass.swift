@@ -1510,7 +1510,7 @@ final class PhonePassLibrary: LampSyncPassLibrary {
     /// The name in `url`'s folder that the volume takes for `url`'s own but
     /// that isn't it byte for byte, if one is there. A commentary's names
     /// are ASCII, so case is the only way two can differ and be one file.
-    private static func otherSpelling(of url: URL) -> String? {
+    nonisolated static func otherSpelling(of url: URL) -> String? {
         let name = url.lastPathComponent
         let entries = (try? FileManager.default.contentsOfDirectory(atPath: url.deletingLastPathComponent().path)) ?? []
         return entries.first { $0.lowercased() == name.lowercased() && !$0.utf8.elementsEqual(name.utf8) }

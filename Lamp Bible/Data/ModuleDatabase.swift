@@ -1877,6 +1877,25 @@ class ModuleDatabase {
     /// Whether a module of a kind other than `type` holds `id` here, in any
     /// registry: the modules, or the books or quizzes, which are kept apart
     /// from them but share their IDs.
+    /// Every module ID held here as a kind other than `type`: the IDs whose
+    /// media folder in the shared cache a `type` module mustn't write into
+    /// (`LampBookMediaFiles.installURL(forRemotePath:folders:otherModules:)`).
+    /// The sync pass names the same modules, and this takes the bundled
+    /// translations too, which only ever keeps more out.
+    func moduleIDs(otherThan type: ModuleType) throws -> Set<String> {
+        try read { db in
+            var ids = Set(try String.fetchAll(db, sql: "SELECT id FROM modules WHERE type != ?", arguments: [type.rawValue]))
+            for (table, kind) in [
+                ("translations", ModuleType.translation), ("plans", .plan),
+                ("book_modules", .book), ("quiz_modules", .quiz),
+            ] where kind != type {
+                guard try db.tableExists(table) else { continue }
+                ids.formUnion(try String.fetchAll(db, sql: "SELECT id FROM \(table)"))
+            }
+            return ids
+        }
+    }
+
     func holdsAnotherKindOfModule(id: String, than type: ModuleType) -> Bool {
         (try? read { db in
             if let held = try String.fetchOne(db, sql: "SELECT type FROM modules WHERE id = ?", arguments: [id]),

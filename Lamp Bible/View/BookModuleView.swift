@@ -342,12 +342,12 @@ struct BookLibraryView: View {
                     isImporting = false
                     return
                 }
-                try await ModuleSyncManager.shared.importDocument(document)
+                let media = try await ModuleSyncManager.shared.importDocument(document)
                 let name = ModuleSyncManager.shared.existingModuleName(of: document)
                 if accessing { url.stopAccessingSecurityScopedResource() }
                 await loadBooks()
                 isImporting = false
-                announceImport(name: name, replaced: false)
+                announceImport(name: name, replaced: false, media: media)
             } catch {
                 if accessing { url.stopAccessingSecurityScopedResource() }
                 isImporting = false
@@ -369,11 +369,11 @@ struct BookLibraryView: View {
                 }
             }
             do {
-                try await ModuleSyncManager.shared.importDocument(document)
+                let media = try await ModuleSyncManager.shared.importDocument(document)
                 let name = ModuleSyncManager.shared.existingModuleName(of: document)
                 await loadBooks()
                 isImporting = false
-                announceImport(name: name, replaced: true)
+                announceImport(name: name, replaced: true, media: media)
             } catch {
                 isImporting = false
                 alertMessage = "Import failed: \(error.localizedDescription)"
@@ -382,11 +382,12 @@ struct BookLibraryView: View {
     }
 
     /// Says the import finished, without an alert to dismiss.
-    private func announceImport(name: String?, replaced: Bool) {
+    private func announceImport(name: String?, replaced: Bool, media: LampModuleMediaReport = .init()) {
         let verb = replaced ? "Updated" : "Imported"
-        toast = LampToast(
+        toast = .imported(
             title: name.map { "\(verb) “\($0)”" } ?? "Book \(verb)",
-            message: "Book · now on your shelf"
+            message: "Book · now on your shelf",
+            media: media
         )
         UINotificationFeedbackGenerator().notificationOccurred(.success)
     }
