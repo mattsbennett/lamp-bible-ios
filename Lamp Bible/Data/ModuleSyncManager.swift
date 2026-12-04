@@ -385,14 +385,20 @@ class ModuleSyncManager: ObservableObject {
         try await importModuleFromFile(url: compiled.outputURL, moduleType: .translation)
     }
 
+    /// `replacingUnchangedSince`: a highlight set taken in without merging
+    /// is replaced only while its change count is still this, read in the
+    /// replacement's own transaction; one edited since is merged instead,
+    /// and the result says so (true).
+    @discardableResult
     func importRemoteModuleSnapshot(
         fileInfo: ModuleFileInfo,
         type: ModuleType,
         snapshot: LampSyncRemoteFile,
         storage: ModuleStorage,
         mergingHighlights: Bool = true,
+        replacingUnchangedSince: Int64? = nil,
         libraryPaths: [String] = []
-    ) async throws {
+    ) async throws -> Bool {
         let pairedInfo = ModuleFileInfo(
             id: fileInfo.id,
             type: type,
@@ -414,15 +420,16 @@ class ModuleSyncManager: ObservableObject {
         try validateRemoteSQLiteIdentity(
             fileInfo: pairedInfo, type: type, data: snapshot.data
         )
-        try await importModuleFromSQLite(
+        return try await importModuleFromSQLite(
             fileInfo: pairedInfo,
             type: type,
             compressedData: snapshot.data,
             mediaStorage: storage,
             mergingHighlights: mergingHighlights,
+            replacingUnchangedSince: replacingUnchangedSince,
             forSync: true,
             libraryPaths: libraryPaths
-        )
+        ).mergedEditsMadeMeanwhile
     }
 
     private func validateRemoteSQLiteIdentity(
@@ -454,15 +461,17 @@ class ModuleSyncManager: ObservableObject {
     /// edits to keep, and is replaced. `forSync` is off for a file taken in
     /// by hand. `libraryPaths` are the paths the library names, which a
     /// commentary's pictures are fetched in view of (`downloadCommentaryMedia`).
+    @discardableResult
     private func importModuleFromSQLite(
         fileInfo: ModuleFileInfo,
         type: ModuleType,
         compressedData data: Data,
         mediaStorage: ModuleStorage?,
         mergingHighlights: Bool = true,
+        replacingUnchangedSince: Int64? = nil,
         forSync: Bool = false,
         libraryPaths: [String] = []
-    ) async throws {
+    ) async throws -> CarriedMediaImport {
         // A folder of its own, named for the launch sweep
         // (`TemporaryFileSweeper`): the unpacked module, and any media it
         // carries, staged.
@@ -479,10 +488,10 @@ class ModuleSyncManager: ObservableObject {
         } else {
             try data.write(to: tempURL)
         }
-        try await importModule(
+        return try await importModule(
             fromDatabaseAt: tempURL, fileInfo: fileInfo, type: type, mediaStorage: mediaStorage,
-            mergingHighlights: mergingHighlights, forSync: forSync, libraryPaths: libraryPaths,
-            workFolder: folder
+            mergingHighlights: mergingHighlights, replacingUnchangedSince: replacingUnchangedSince,
+            forSync: forSync, libraryPaths: libraryPaths, workFolder: folder
         )
     }
 
@@ -492,6 +501,9 @@ class ModuleSyncManager: ObservableObject {
     struct CarriedMediaImport {
         var report = LampModuleMediaReport()
         var strippedDatabaseURL: URL?
+        /// A highlight set to be replaced was edited meanwhile, and merged
+        /// instead (`replacingUnchangedSince`).
+        var mergedEditsMadeMeanwhile = false
     }
 
     /// The module unpacked at `tempURL`, taken in as `importModuleFromSQLite`
@@ -513,6 +525,7 @@ class ModuleSyncManager: ObservableObject {
         type: ModuleType,
         mediaStorage: ModuleStorage?,
         mergingHighlights: Bool = true,
+        replacingUnchangedSince: Int64? = nil,
         forSync: Bool = false,
         libraryPaths: [String] = [],
         workFolder: URL,
@@ -549,9 +562,10 @@ class ModuleSyncManager: ObservableObject {
                 prepared, of: fileInfo.id, type: type, libraryPaths: libraryPaths,
                 stagingFolder: workFolder.appendingPathComponent("placing", isDirectory: true), placed: &placed
             )
-            try await copyModuleRows(
+            carried.mergedEditsMadeMeanwhile = try await copyModuleRows(
                 fromDatabaseAt: tempURL, fileInfo: fileInfo, type: type,
-                mergingHighlights: mergingHighlights, forSync: forSync
+                mergingHighlights: mergingHighlights, replacingUnchangedSince: replacingUnchangedSince,
+                forSync: forSync
             )
         } catch {
             placed.forEach { $0.removeIfStillHere() }
@@ -581,33 +595,40 @@ class ModuleSyncManager: ObservableObject {
     /// The module's rows, from the database at `tempURL`, into this
     /// device's: an editable module reconciled with the copy here, any other
     /// replacing it in one transaction.
+    ///
+    /// Returns true when a highlight set to be replaced had changed since
+    /// `replacingUnchangedSince` and was merged instead: an edit made here
+    /// while the pass looked at it, which replacing would erase.
+    @discardableResult
     private func copyModuleRows(
         fromDatabaseAt tempURL: URL,
         fileInfo: ModuleFileInfo,
         type: ModuleType,
         mergingHighlights: Bool,
+        replacingUnchangedSince: Int64? = nil,
         forSync: Bool
-    ) async throws {
+    ) async throws -> Bool {
         // Editable modules need reconciliation before any local rows are removed.
         if type == .notes {
             try await importNoteModuleFromSQLite(
                 fileInfo: fileInfo,
                 tempURL: tempURL
             )
-            return
+            return false
         }
         if type == .devotional {
             try await importDevotionalModuleFromSQLite(
                 fileInfo: fileInfo,
                 tempURL: tempURL
             )
-            return
+            return false
         }
         if type == .highlights, mergingHighlights,
            let local = try database.getHighlightSets(forModule: fileInfo.id).first {
             try mergeHighlightSet(local, from: tempURL, forSync: forSync)
-            return
+            return false
         }
+        let expectedChanges = type == .highlights ? replacingUnchangedSince : nil
 
         // Use ATTACH DATABASE for fast bulk import
         // Use a unique alias to avoid conflicts with concurrent imports
@@ -623,6 +644,16 @@ class ModuleSyncManager: ObservableObject {
                 do {
                     // Wrap the actual inserts in a transaction for performance
                     try db.execute(sql: "BEGIN IMMEDIATE TRANSACTION")
+
+                    // Asked inside the transaction, so no edit lands between
+                    // the check and the rows it would erase.
+                    if let expectedChanges {
+                        let now = try Int64.fetchOne(
+                            db, sql: "SELECT changes FROM devotional_collection_changes WHERE module_id = ?",
+                            arguments: [fileInfo.id]
+                        ) ?? 0
+                        guard now == expectedChanges else { throw EditedBeforeReplacement() }
+                    }
 
                     // Retire the previous module inside the same transaction
                     // as the replacement. A failed source copy rolls back both.
@@ -656,13 +687,22 @@ class ModuleSyncManager: ObservableObject {
             try? database.writeWithoutTransaction { db in
                 try? db.execute(sql: "DETACH DATABASE \(dbAlias)")
             }
+            if error is EditedBeforeReplacement,
+               let local = try database.getHighlightSets(forModule: fileInfo.id).first {
+                try mergeHighlightSet(local, from: tempURL, forSync: forSync)
+                return true
+            }
             throw error
         }
 
         if type == .translation {
             PlanMetaDataCache.shared.invalidate()
         }
+        return false
     }
+
+    /// A highlight set changed here after the pass found it as last agreed.
+    private struct EditedBeforeReplacement: Error {}
 
     /// The file a module taken in from `snapshot` goes into the library as:
     /// the very file, when it carried no media, or the module without its

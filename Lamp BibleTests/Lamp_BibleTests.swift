@@ -5489,6 +5489,75 @@ final class LibrarySyncPassTests: XCTestCase {
         XCTAssertNotEqual(published?.revision, rebuilt, "the set here goes up next pass")
     }
 
+    /// A highlight added after the pass found the set as last agreed, but
+    /// before the set is replaced: the pass looks off the main thread, so
+    /// the reader can highlight in between. The replacement asks, in its own
+    /// transaction, whether the set is still as found, and merges instead.
+    func testASetEditedBeforeItsReplacementIsMergedNotReplaced() async throws {
+        let path = "Highlights/\(moduleId!).lamp"
+        _ = try await pass().run()
+        let first = try await publishCompiledElsewhere(highlightsJSON([(43_003_016, 0, 3)]), at: path)
+        _ = try await pass().run()
+        let agreedAt = try database.devotionalCollectionChanges(moduleID: moduleId)
+        try database.saveHighlight(HighlightEntry(setId: moduleId, ref: 43_003_018, sc: 0, ec: 4))
+        try database.updateHighlightSetModified(id: moduleId)
+        _ = try await publishCompiledElsewhere(
+            highlightsJSON([(43_003_016, 0, 3), (43_003_017, 0, 5)]), at: path, replacing: first
+        )
+        let published = await server.file(path)
+        let rebuilt = try XCTUnwrap(published)
+        let info = ModuleFileInfo(
+            id: moduleId, type: .highlights, filePath: "\(moduleId!).lamp", fileHash: nil, modificationDate: nil
+        )
+
+        let merged = try await ModuleSyncManager.shared.importRemoteModuleSnapshot(
+            fileInfo: info, type: .highlights,
+            snapshot: LampSyncRemoteFile(data: rebuilt.data, revision: nil), storage: storage,
+            mergingHighlights: false, replacingUnchangedSince: agreedAt
+        )
+
+        XCTAssertTrue(merged, "said so, so the pass sends the set rather than recording it as sent")
+        XCTAssertEqual(
+            try storedHighlightRefs(), [43_003_016, 43_003_017, 43_003_018],
+            "the highlight made here is kept beside the one from elsewhere"
+        )
+    }
+
+    /// A set made here under the same name as one another device has, while
+    /// the pass that first brings that one down is under way: a new device
+    /// highlighting before its first pass ends. The set here wasn't there
+    /// when the pass gathered, so the pass would take the download for a
+    /// first install and replace it; it is merged, and goes up next pass.
+    func testASetMadeHereDuringItsFirstDownloadIsMergedNotReplaced() async throws {
+        let path = "Highlights/\(moduleId!).lamp"
+        _ = try await pass().run()
+        let elsewhere = try await publishCompiledElsewhere(highlightsJSON([(43_003_016, 0, 3)]), at: path)
+        let id = moduleId!
+        await server.whileFetching(path) {
+            let now = Int(Date().timeIntervalSince1970)
+            try? ModuleDatabase.shared.saveModule(Module(
+                id: id, type: .highlights, name: "My KJV Highlights", description: nil, author: nil,
+                version: nil, filePath: "\(id).lamp", fileHash: nil, lastSynced: nil, isEditable: true,
+                keyType: nil, seriesFull: nil, seriesAbbrev: nil, seriesId: nil, createdAt: now, updatedAt: now
+            ))
+            try? ModuleDatabase.shared.saveHighlightSet(HighlightSet(
+                id: id, moduleId: id, name: "My KJV Highlights", description: nil,
+                translationId: "KJV", created: now, lastModified: now
+            ))
+            _ = try? ModuleDatabase.shared.saveHighlight(HighlightEntry(setId: id, ref: 43_003_018, sc: 0, ec: 4))
+        }
+
+        _ = try await pass().run()
+        XCTAssertEqual(
+            try storedHighlightRefs(), [43_003_016, 43_003_018],
+            "the highlight made here is kept beside the one from elsewhere"
+        )
+
+        _ = try await pass().run()
+        let published = await server.file(path)
+        XCTAssertNotEqual(published?.revision, elsewhere, "the set here goes up next pass")
+    }
+
     /// Highlighted here and elsewhere between passes: each device's new
     /// highlight is kept, as the Mac keeps them, rather than whichever copy
     /// of the set was newer, which lost the other's. The set goes back up.
