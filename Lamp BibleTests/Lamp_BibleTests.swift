@@ -9,6 +9,7 @@ import XCTest
 import SwiftUI
 import WebKit
 import Security
+import CryptoKit
 import GRDB
 import LampCore
 import LampModuleKit
@@ -3252,6 +3253,269 @@ final class CompiledModuleLandingTests: XCTestCase {
         try await ModuleSyncManager.shared.importDocument(document)
         XCTAssertNotNil(try database.getBookModule(id: first))
         XCTAssertNil(try database.getBookModule(id: second))
+    }
+
+    // MARK: Media a module carries (P2 of the media-carrying lamp plan)
+
+    /// A book naming two pictures, one in a folder.
+    private static func bookNamingPictures(id: String) -> String {
+        #"""
+        {"meta": {"schemaVersion": "1.0", "id": "\#(id)", "type": "book", "title": "B", "language": "en"},
+         "sections": [{"id": "one", "type": "chapter", "title": "One",
+           "content": [{"type": "paragraph", "content": {"text": "T."}}]}],
+         "media": [
+           {"id": "one", "type": "image", "filename": "figures/one.png", "mimeType": "image/png"},
+           {"id": "two", "type": "image", "filename": "two.png", "mimeType": "image/png"}]}
+        """#
+    }
+
+    private static let firstPicture = Data("the first picture".utf8)
+    private static let secondPicture = Data("the second picture".utf8)
+
+    /// `json` compiled as `<id>.lamp` in `folder`, carrying `files` in a
+    /// `module_media` table, with `alter` run on its database last.
+    private static func carrying(
+        _ json: String, id: String, files: [(String, Data)], in folder: URL,
+        alter: ((Database) throws -> Void)? = nil
+    ) throws -> URL {
+        let plain = folder.appendingPathComponent("plain", isDirectory: true)
+        try FileManager.default.createDirectory(at: plain, withIntermediateDirectories: true)
+        let compiled = plain.appendingPathComponent(id).appendingPathExtension("lamp")
+        _ = try LampModuleCompiler().compile(data: Data(json.utf8), sourceFilename: "\(id).json", destinationURL: compiled)
+        let database = folder.appendingPathComponent("carrying.sqlite")
+        try LampZlib.decompress(fileAt: compiled, to: database)
+        // Foreign keys off, so `alter` can rebuild a table without a drop
+        // taking every row that references it.
+        var configuration = Configuration()
+        configuration.foreignKeysEnabled = false
+        let queue = try DatabaseQueue(path: database.path, configuration: configuration)
+        try queue.write { db in
+            try db.execute(sql: """
+                CREATE TABLE module_media (path TEXT NOT NULL PRIMARY KEY, size INTEGER NOT NULL,
+                    sha256 TEXT NOT NULL, bytes BLOB NOT NULL)
+                """)
+            for (path, bytes) in files {
+                let sha = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+                try db.execute(sql: "INSERT INTO module_media VALUES (?, ?, ?, ?)", arguments: [path, bytes.count, sha, bytes])
+            }
+            try alter?(db)
+        }
+        try queue.close()
+        let url = folder.appendingPathComponent(id).appendingPathExtension("lamp")
+        try LampZlib.compress(fileAt: database, to: url)
+        return url
+    }
+
+    /// Where the reader finds a book's picture, as it looks.
+    private static func bookPicture(_ filename: String, of id: String) -> URL? {
+        LampBookMediaFiles.url(for: filename, in: ModuleMediaStorage.shared.bookFolders(for: id))
+    }
+
+    /// A book carrying its pictures has them placed where the reader looks
+    /// and the next sync pass gathers them, as the book's own, and the
+    /// confirmation says so.
+    func testABookCarryingItsPicturesPlacesThemWhereTheReaderAndThePassLook() async throws {
+        let syncing = await MainActor.run { ModuleSyncManager.shared.getStorage() != nil }
+        try XCTSkipIf(syncing, "Sync is on: an import would publish to the library")
+        let id = "landing-pictures-\(UUID().uuidString.prefix(8).lowercased())"
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        defer { remove(.book, id: id) }
+        defer { try? FileManager.default.removeItem(at: ModuleMediaStorage.shared.mediaDirectory(for: id)) }
+        let source = try Self.carrying(
+            Self.bookNamingPictures(id: id), id: id,
+            files: [("figures/one.png", Self.firstPicture), ("two.png", Self.secondPicture)], in: folder
+        )
+
+        let report = try await ModuleSyncManager.shared.importDocument(ModuleSyncManager.readDocument(at: source))
+
+        XCTAssertEqual(report.files.map(\.path), ["figures/one.png", "two.png"])
+        XCTAssertEqual(report.files.map(\.outcome), [.placed, .placed])
+        XCTAssertEqual(try Self.bookPicture("figures/one.png", of: id).map { try Data(contentsOf: $0) }, Self.firstPicture)
+        XCTAssertEqual(try Self.bookPicture("two.png", of: id).map { try Data(contentsOf: $0) }, Self.secondPicture)
+        XCTAssertEqual(try database.getBookModule(id: id)?.title, "B")
+        let gathered = LampBookMediaFiles.outgoing(
+            books: [id], otherModules: try database.moduleIDs(otherThan: .book), remotePaths: [],
+            folders: ModuleMediaStorage.shared.bookFolders(for:)
+        )
+        XCTAssertEqual(Set(gathered.files.map(\.remotePath)), [
+            try LampSyncFolderLayout.bookMediaPath(moduleID: id, path: "figures/one.png"),
+            try LampSyncFolderLayout.bookMediaPath(moduleID: id, path: "two.png"),
+        ])
+        XCTAssertEqual(LampToast.imported(title: "T", message: "Book", media: report).message, "Book\n2 media files added.")
+    }
+
+    /// A picture of that name already here, with other bytes, is kept, the
+    /// book still goes in, and the confirmation says what wasn't added.
+    func testAPictureAlreadyHereIsKeptAndTheBookStillGoesIn() async throws {
+        let syncing = await MainActor.run { ModuleSyncManager.shared.getStorage() != nil }
+        try XCTSkipIf(syncing, "Sync is on: an import would publish to the library")
+        let id = "landing-kept-\(UUID().uuidString.prefix(8).lowercased())"
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        defer { remove(.book, id: id) }
+        defer { try? FileManager.default.removeItem(at: ModuleMediaStorage.shared.mediaDirectory(for: id)) }
+        let theirs = Data("a picture of their own".utf8)
+        let place = try XCTUnwrap(LampBookMediaFiles.installURL(
+            forFilename: "two.png", in: ModuleMediaStorage.shared.bookFolders(for: id)
+        ))
+        try FileManager.default.createDirectory(at: place.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try theirs.write(to: place)
+        let source = try Self.carrying(
+            Self.bookNamingPictures(id: id), id: id,
+            files: [("figures/one.png", Self.firstPicture), ("two.png", Self.secondPicture)], in: folder
+        )
+
+        let report = try await ModuleSyncManager.shared.importDocument(ModuleSyncManager.readDocument(at: source))
+
+        XCTAssertEqual(report.files.map(\.outcome), [.placed, .leftAlone(.otherBytes)])
+        XCTAssertEqual(try Data(contentsOf: place), theirs)
+        XCTAssertEqual(try database.getBookModule(id: id)?.title, "B")
+        let toast = LampToast.imported(title: "T", message: "Book", media: report)
+        XCTAssertEqual(toast.message, """
+            Book
+            1 media file added.
+            1 media file kept as it was (a different file with the same name was already here).
+            """)
+        XCTAssertTrue(toast.isError)
+    }
+
+    /// A book whose rows fail to go in leaves none of the pictures it
+    /// placed: they are nobody's.
+    func testABookThatFailsToGoInTakesItsPicturesWithIt() async throws {
+        let syncing = await MainActor.run { ModuleSyncManager.shared.getStorage() != nil }
+        try XCTSkipIf(syncing, "Sync is on: an import would publish to the library")
+        let id = "landing-failed-\(UUID().uuidString.prefix(8).lowercased())"
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        defer { remove(.book, id: id) }
+        defer { try? FileManager.default.removeItem(at: ModuleMediaStorage.shared.mediaDirectory(for: id)) }
+        let source = try Self.carrying(
+            Self.bookNamingPictures(id: id), id: id,
+            files: [("figures/one.png", Self.firstPicture), ("two.png", Self.secondPicture)], in: folder,
+            // A title the compiler never leaves out, which this device's
+            // book table refuses to be without: the table rebuilt loose.
+            alter: { db in
+                try db.execute(sql: """
+                    CREATE TABLE loose AS SELECT * FROM book_modules;
+                    DROP TABLE book_modules;
+                    ALTER TABLE loose RENAME TO book_modules;
+                    UPDATE book_modules SET title = NULL;
+                    """)
+            }
+        )
+        let document = try await ModuleSyncManager.readDocument(at: source)
+
+        do {
+            try await ModuleSyncManager.shared.importDocument(document)
+            XCTFail("a book with no title went in")
+        } catch {}
+
+        XCTAssertNil(Self.bookPicture("figures/one.png", of: id))
+        XCTAssertNil(Self.bookPicture("two.png", of: id))
+        XCTAssertNil(try database.getBookModule(id: id))
+    }
+
+    /// The rich commentary example, under an ID of this test's own.
+    private static func richCommentary(id: String) throws -> String {
+        let example = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../lamp-bible-core/Schemas/commentary_rich_example.json").standardizedFileURL
+        try XCTSkipUnless(FileManager.default.fileExists(atPath: example.path), "core's rich commentary example isn't here")
+        return try String(contentsOf: example, encoding: .utf8)
+            .replacingOccurrences(of: #""id": "EXR_John""#, with: #""id": "\#(id)""#)
+    }
+
+    /// A commentary's own media folder here, to remove after: never the
+    /// folder all commentaries share, which an ID with none would give.
+    private func commentaryFolder(_ id: String) throws -> (folder: URL, commentaries: [String]) {
+        let commentaries = try database.getAllModules().filter { $0.type == .commentary }.map(\.id) + [id]
+        let folder = ModuleMediaStorage.shared.commentaryFolders(for: id, among: commentaries).install
+        try XCTSkipUnless(folder.lastPathComponent == id, "\(id) has no folder of its own here")
+        return (folder, commentaries)
+    }
+
+    /// A commentary's picture and recording go in its own folder, where
+    /// its reader looks.
+    func testACommentaryCarryingItsMediaPlacesItInItsOwnFolder() async throws {
+        let syncing = await MainActor.run { ModuleSyncManager.shared.getStorage() != nil }
+        try XCTSkipIf(syncing, "Sync is on: an import would publish to the library")
+        let id = "EXR_landing\(UUID().uuidString.prefix(8).lowercased())"
+        let json = try Self.richCommentary(id: id)
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        defer { remove(.commentary, id: id) }
+        let (mediaFolder, commentaries) = try commentaryFolder(id)
+        defer { try? FileManager.default.removeItem(at: mediaFolder) }
+        let talk = Data("a recording".utf8)
+        let source = try Self.carrying(
+            json, id: id, files: [("prologue-map.png", Self.firstPicture), ("talk.m4a", talk)], in: folder
+        )
+
+        let report = try await ModuleSyncManager.shared.importDocument(ModuleSyncManager.readDocument(at: source))
+
+        XCTAssertEqual(report.files.map(\.outcome), [.placed, .placed])
+        let map = try XCTUnwrap(ModuleMediaStorage.shared.commentaryMediaURL(
+            filename: "prologue-map.png", moduleId: id, among: commentaries
+        ))
+        XCTAssertEqual(try Data(contentsOf: map), Self.firstPicture)
+        XCTAssertEqual(LampToast.imported(title: "T", message: "C", media: report).message, "C\n2 media files added.")
+    }
+
+    /// A commentary's picture whose name its folder already holds in
+    /// another case is not added, even with the same bytes: its pass
+    /// refuses the same, and its reader shows neither as the other.
+    func testACommentaryPictureNamedInAnotherCaseHereIsNotAdded() async throws {
+        let syncing = await MainActor.run { ModuleSyncManager.shared.getStorage() != nil }
+        try XCTSkipIf(syncing, "Sync is on: an import would publish to the library")
+        let id = "EXR_landing\(UUID().uuidString.prefix(8).lowercased())"
+        let json = try Self.richCommentary(id: id)
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        defer { remove(.commentary, id: id) }
+        let (mediaFolder, _) = try commentaryFolder(id)
+        defer { try? FileManager.default.removeItem(at: mediaFolder) }
+        try FileManager.default.createDirectory(at: mediaFolder, withIntermediateDirectories: true)
+        try Self.firstPicture.write(to: mediaFolder.appendingPathComponent("Prologue-Map.png"))
+        let source = try Self.carrying(json, id: id, files: [("prologue-map.png", Self.firstPicture)], in: folder)
+
+        let report = try await ModuleSyncManager.shared.importDocument(ModuleSyncManager.readDocument(at: source))
+
+        XCTAssertEqual(report.files.map(\.outcome), [.leftAlone(.otherBytes)])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: mediaFolder.path), ["Prologue-Map.png"])
+    }
+
+    /// What goes into the library is the module without its table, packed
+    /// again; a module that carried none goes as the very file.
+    func testTheLibraryTakesAModuleWithoutTheMediaItCarried() async throws {
+        let id = "landing-copy-\(UUID().uuidString.prefix(8).lowercased())"
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let source = try Self.carrying(Self.bookNamingPictures(id: id), id: id, files: [("two.png", Self.secondPicture)], in: folder)
+        let database = folder.appendingPathComponent("unpacked.sqlite")
+        try LampZlib.decompress(fileAt: source, to: database)
+        let prepared = try LampModuleMedia.prepare(
+            databaseAt: database, moduleID: id, kind: .book, stagingFolder: folder.appendingPathComponent("staging")
+        )
+
+        let copy = try ModuleSyncManager.libraryCopy(
+            of: source, carried: .init(strippedDatabaseURL: prepared.strippedDatabaseURL), in: folder
+        )
+
+        XCTAssertNotEqual(copy, source)
+        let unpacked = folder.appendingPathComponent("copy.sqlite")
+        try LampZlib.decompress(fileAt: copy, to: unpacked)
+        let queue = try DatabaseQueue(path: unpacked.path)
+        let tables = try await queue.read { try String.fetchAll($0, sql: "SELECT name FROM sqlite_master WHERE type = 'table'") }
+        try queue.close()
+        XCTAssertFalse(tables.contains("module_media"))
+        XCTAssertTrue(tables.contains("book_modules"))
+        XCTAssertEqual(try ModuleSyncManager.libraryCopy(of: source, carried: .init(), in: folder), source)
     }
 
     /// A `.lamp` of a database `build` makes, named `name`, in a folder of

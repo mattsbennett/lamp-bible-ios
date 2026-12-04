@@ -264,12 +264,16 @@ class ModuleSyncManager: ObservableObject {
 
     /// Takes the document in: a book's JSON compiled, a `.lamp` from the
     /// database it was read into.
-    func importDocument(_ document: ModuleDocument) async throws {
+    /// Takes in a document read by `readDocument`, and says what became of
+    /// the media a `.lamp` carried (`LampModuleMedia`).
+    @discardableResult
+    func importDocument(_ document: ModuleDocument) async throws -> LampModuleMediaReport {
         switch document.body {
         case .bookJSON(let snapshot):
             try await importBookJSONFromFile(snapshot: snapshot, pickedAs: document.source)
+            return LampModuleMediaReport()
         case .lamp(let snapshot, let databaseURL, let digest, let inspected):
-            try await importLamp(
+            return try await importLamp(
                 document, snapshot: snapshot, databaseURL: databaseURL, digest: digest, inspected: inspected
             )
         }
@@ -459,7 +463,14 @@ class ModuleSyncManager: ObservableObject {
         forSync: Bool = false,
         libraryPaths: [String] = []
     ) async throws {
-        let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".db")
+        // A folder of its own, named for the launch sweep
+        // (`TemporaryFileSweeper`): the unpacked module, and any media it
+        // carries, staged.
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lamp-module-import-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let tempURL = folder.appendingPathComponent("module.sqlite")
 
         // Decompress if it's a compressed file (.lamp or .db.zlib)
         let lowercasedPath = fileInfo.filePath.lowercased()
@@ -471,15 +482,31 @@ class ModuleSyncManager: ObservableObject {
         try await importModule(
             fromDatabaseAt: tempURL, fileInfo: fileInfo, type: type, mediaStorage: mediaStorage,
             mergingHighlights: mergingHighlights, forSync: forSync, libraryPaths: libraryPaths,
-            removesDatabase: true
+            workFolder: folder
         )
     }
 
+    /// What taking in a module did with the media it carried
+    /// (`LampModuleMedia`): what became of each file, and the module
+    /// without its table, in the import's work folder, when it carried one.
+    struct CarriedMediaImport {
+        var report = LampModuleMediaReport()
+        var strippedDatabaseURL: URL?
+    }
+
     /// The module unpacked at `tempURL`, taken in as `importModuleFromSQLite`
-    /// says. With `removesDatabase`, the file is this import's, removed once
-    /// its rows are copied; otherwise its owner's (a `ModuleDocument`).
-    /// `integrityChecked`: core's inspection already ran `quick_check` on
-    /// this same file.
+    /// says. `tempURL` and `workFolder` are the caller's, who removes them:
+    /// the media a module carries is staged in `workFolder`, and its table
+    /// is dropped from `tempURL`. `integrityChecked`: core's inspection
+    /// already ran `quick_check` on this same file.
+    ///
+    /// A book's or commentary's carried pictures are placed where this
+    /// device's sync pass would put the same files, never over anything,
+    /// before the rows go in, so the next pass sends them as the module's.
+    /// If the rows then fail, what was placed is removed, each file only
+    /// while it is still the one placed. Once the rows are in, the pictures
+    /// are theirs.
+    @discardableResult
     private func importModule(
         fromDatabaseAt tempURL: URL,
         fileInfo: ModuleFileInfo,
@@ -488,11 +515,10 @@ class ModuleSyncManager: ObservableObject {
         mergingHighlights: Bool = true,
         forSync: Bool = false,
         libraryPaths: [String] = [],
-        removesDatabase: Bool,
+        workFolder: URL,
         integrityChecked: Bool = false
-    ) async throws {
+    ) async throws -> CarriedMediaImport {
         defer {
-            if removesDatabase { try? FileManager.default.removeItem(at: tempURL) }
             // The reader's highlights are cached by chapter: what this
             // wrote isn't in them.
             if type == .highlights {
@@ -511,15 +537,63 @@ class ModuleSyncManager: ObservableObject {
             verifyIntegrity: !integrityChecked
         )
 
+        let prepared = try LampModuleMedia.prepare(
+            databaseAt: tempURL, moduleID: fileInfo.id, kind: type,
+            stagingFolder: workFolder.appendingPathComponent("media", isDirectory: true),
+            beforeStaging: { try Self.requireFreeSpace($0, at: workFolder) }
+        )
+        var carried = CarriedMediaImport(strippedDatabaseURL: prepared.strippedDatabaseURL)
+        var placed: [LampModuleMedia.Placed] = []
+        do {
+            carried.report = try placeCarriedMedia(
+                prepared, of: fileInfo.id, type: type, libraryPaths: libraryPaths,
+                stagingFolder: workFolder.appendingPathComponent("placing", isDirectory: true), placed: &placed
+            )
+            try await copyModuleRows(
+                fromDatabaseAt: tempURL, fileInfo: fileInfo, type: type,
+                mergingHighlights: mergingHighlights, forSync: forSync
+            )
+        } catch {
+            placed.forEach { $0.removeIfStillHere() }
+            throw error
+        }
+
+        print("Imported \(type.rawValue) module \(fileInfo.id) from SQLite")
+
+        // Download media files the library holds for the module
+        if let mediaStorage {
+            switch type {
+            case .notes:
+                try await downloadNoteMedia(moduleId: fileInfo.id, from: mediaStorage)
+            case .devotional:
+                try await downloadDevotionalMedia(moduleId: fileInfo.id, from: mediaStorage)
+            case .book:
+                try await downloadBookMedia(moduleId: fileInfo.id, from: mediaStorage)
+            case .commentary:
+                try await downloadCommentaryMedia(moduleId: fileInfo.id, from: mediaStorage, libraryPaths: libraryPaths)
+            default:
+                break
+            }
+        }
+        return carried
+    }
+
+    /// The module's rows, from the database at `tempURL`, into this
+    /// device's: an editable module reconciled with the copy here, any other
+    /// replacing it in one transaction.
+    private func copyModuleRows(
+        fromDatabaseAt tempURL: URL,
+        fileInfo: ModuleFileInfo,
+        type: ModuleType,
+        mergingHighlights: Bool,
+        forSync: Bool
+    ) async throws {
         // Editable modules need reconciliation before any local rows are removed.
         if type == .notes {
             try await importNoteModuleFromSQLite(
                 fileInfo: fileInfo,
                 tempURL: tempURL
             )
-            if let mediaStorage {
-                try await downloadNoteMedia(moduleId: fileInfo.id, from: mediaStorage)
-            }
             return
         }
         if type == .devotional {
@@ -527,9 +601,6 @@ class ModuleSyncManager: ObservableObject {
                 fileInfo: fileInfo,
                 tempURL: tempURL
             )
-            if let mediaStorage {
-                try await downloadDevotionalMedia(moduleId: fileInfo.id, from: mediaStorage)
-            }
             return
         }
         if type == .highlights, mergingHighlights,
@@ -591,20 +662,80 @@ class ModuleSyncManager: ObservableObject {
         if type == .translation {
             PlanMetaDataCache.shared.invalidate()
         }
+    }
 
-        // Clean up temp file only after all database operations complete,
-        // before the pictures are fetched.
-        if removesDatabase { try? FileManager.default.removeItem(at: tempURL) }
+    /// The file a module taken in from `snapshot` goes into the library as:
+    /// the very file, when it carried no media, or the module without its
+    /// table, packed again in `folder`, so the library never holds the
+    /// table and each picture goes up once, as itself.
+    nonisolated static func libraryCopy(of snapshot: URL, carried: CarriedMediaImport, in folder: URL) throws -> URL {
+        guard let stripped = carried.strippedDatabaseURL else { return snapshot }
+        let packed = folder.appendingPathComponent("stripped-\(UUID().uuidString).lamp")
+        try LampZlib.compress(fileAt: stripped, to: packed)
+        return packed
+    }
 
-        print("Imported \(type.rawValue) module \(fileInfo.id) from SQLite")
+    /// Places the media a module carried where this device's sync pass
+    /// would put the same files (`localURL(forMedia:)`), asking core's
+    /// functions the pass asks: a book's in its cache folder, refused where
+    /// its folder is another kind of module's here; a commentary's in its
+    /// own, told apart from the commentaries here and those the library
+    /// names (`libraryPaths`). Never over anything (`LampExclusivePlacement`).
+    private func placeCarriedMedia(
+        _ prepared: LampModuleMedia.Prepared,
+        of id: String,
+        type: ModuleType,
+        libraryPaths: [String],
+        stagingFolder: URL,
+        placed: inout [LampModuleMedia.Placed]
+    ) throws -> LampModuleMediaReport {
+        let destination: (String) -> URL?
+        // A commentary's picture whose name another file in its folder holds
+        // in another case is refused, as its pass refuses to fetch it there
+        // (`mediaNameTaken`): its reader shows neither as the other.
+        let isNameTaken: (URL) -> Bool = type == .commentary
+            ? { PhonePassLibrary.otherSpelling(of: $0) != nil } : { _ in false }
+        switch type {
+        case .book:
+            let otherModules = try database.moduleIDs(otherThan: .book)
+            destination = { path in
+                guard let remotePath = try? LampSyncFolderLayout.bookMediaPath(moduleID: id, path: path) else { return nil }
+                return LampBookMediaFiles.installURL(
+                    forRemotePath: remotePath, folders: ModuleMediaStorage.shared.bookFolders(for:),
+                    otherModules: otherModules
+                )
+            }
+        case .commentary:
+            let commentaries = try database.getAllModules().filter { $0.type == .commentary }.map(\.id)
+            let ids = LampBookMediaFiles.CommentaryIDs(
+                commentaries: commentaries.contains(where: { $0.utf8.elementsEqual(id.utf8) }) ? commentaries : commentaries + [id],
+                remotePaths: libraryPaths
+            )
+            destination = { path in
+                guard let remotePath = try? LampSyncFolderLayout.commentaryMediaPath(moduleID: id, filename: path)
+                else { return nil }
+                return LampBookMediaFiles.installURL(
+                    forCommentaryRemotePath: remotePath, ids: ids,
+                    folders: ModuleMediaStorage.shared.commentaryFolders(for:among:)
+                )
+            }
+        default:
+            destination = { _ in nil }
+        }
+        return try LampModuleMedia.place(
+            prepared, destination: destination, isNameTaken: isNameTaken,
+            placement: LampExclusivePlacement(stagingFolder: stagingFolder), placed: &placed
+        )
+    }
 
-        // Download media files for devotional modules
-        if type == .devotional, let mediaStorage {
-            try await downloadDevotionalMedia(moduleId: fileInfo.id, from: mediaStorage)
-        } else if type == .book, let mediaStorage {
-            try await downloadBookMedia(moduleId: fileInfo.id, from: mediaStorage)
-        } else if type == .commentary, let mediaStorage {
-            try await downloadCommentaryMedia(moduleId: fileInfo.id, from: mediaStorage, libraryPaths: libraryPaths)
+    /// Refuses an import this device hasn't `bytes` free for, beside
+    /// `folder`, with room to spare, where the volume says how much it has.
+    nonisolated static func requireFreeSpace(_ bytes: Int64, at folder: URL) throws {
+        let values = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        if let available = values?.volumeAvailableCapacityForImportantUsage, available < bytes + (64 << 20) {
+            throw ModuleSyncError.importFailed(
+                "There isn't enough free space on this device to take in this module and its pictures."
+            )
         }
     }
 
@@ -1880,10 +2011,13 @@ class ModuleSyncManager: ObservableObject {
     }
 
     /// A `.lamp` read into `databaseURL`, taken in under the ID it holds,
-    /// then published under that ID's file name.
+    /// then published under that ID's file name, without any media it
+    /// carried: the pictures go up from where they were placed, in the pass.
     private func importLamp(
         _ document: ModuleDocument, snapshot: URL, databaseURL: URL, digest: String, inspected: Bool
-    ) async throws {
+    ) async throws -> LampModuleMediaReport {
+        // The document's own folder, which it removes when it is let go.
+        let folder = snapshot.deletingLastPathComponent()
         let fileName = "\(document.id).lamp"
         let fileInfo = ModuleFileInfo(
             id: document.id,
@@ -1892,16 +2026,19 @@ class ModuleSyncManager: ObservableObject {
             fileHash: digest,
             modificationDate: Date()
         )
-        try await importModule(
+        let carried = try await importModule(
             fromDatabaseAt: databaseURL, fileInfo: fileInfo, type: document.type, mediaStorage: nil,
-            removesDatabase: false, integrityChecked: inspected
+            workFolder: folder, integrityChecked: inspected
         )
 
         // Into the library: an installed module keeps no file of its own to
-        // send later. The copy it was installed from, mapped, never unpacked.
+        // send later. The copy it was installed from, mapped, never unpacked;
+        // one that carried media, packed again without it, so the library
+        // never holds the table (the plan's invariant).
         let storage = await MainActor.run { getStorage() }
         if let storage, let endpoint = libraryEndpoint(for: storage), await LibrarySyncPass.isInUse(at: endpoint) {
-            let compressedData = try Data(contentsOf: snapshot, options: .mappedIfSafe)
+            let published = try Self.libraryCopy(of: snapshot, carried: carried, in: folder)
+            let compressedData = try Data(contentsOf: published, options: .mappedIfSafe)
             try await publishImportedFile(
                 compressedData, type: document.type, moduleId: document.id, fileName: fileName, to: endpoint
             )
@@ -1909,6 +2046,7 @@ class ModuleSyncManager: ObservableObject {
 
         print("[ModuleSyncManager] Imported module from file: \(document.id)")
         await SearchIndexMaintenance.refreshWordLists()
+        return carried.report
     }
 
     /// A pass soon, for a change kept outside the modules (a writing's review

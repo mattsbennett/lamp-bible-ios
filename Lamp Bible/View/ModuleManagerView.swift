@@ -9,6 +9,7 @@ import SwiftUI
 import GRDB
 import UniformTypeIdentifiers
 import LampModuleKit
+import LampCore
 
 // MARK: - Module Source
 
@@ -543,11 +544,11 @@ struct ModuleManagerView: View {
                         return
                     }
 
-                    try await syncManager.importDocument(document)
+                    let media = try await syncManager.importDocument(document)
                     let name = syncManager.existingModuleName(of: document)
                     url.stopAccessingSecurityScopedResource()
                     await loadModules()
-                    announceImport(name: name, type: document.type)
+                    announceImport(name: name, type: document.type, media: media)
                 } catch {
                     url.stopAccessingSecurityScopedResource()
                     print("[ModuleManagerView] Failed to import .lamp module: \(error)")
@@ -629,10 +630,10 @@ struct ModuleManagerView: View {
     private func performImport(_ document: ModuleDocument) {
         Task {
             do {
-                try await syncManager.importDocument(document)
+                let media = try await syncManager.importDocument(document)
                 let name = syncManager.existingModuleName(of: document)
                 await loadModules()
-                announceImport(name: name, type: document.type, replaced: true)
+                announceImport(name: name, type: document.type, replaced: true, media: media)
             } catch {
                 alertMessage = "Failed to import module: \(error.localizedDescription)"
                 showingAlert = true
@@ -643,7 +644,9 @@ struct ModuleManagerView: View {
     }
 
     /// The confirmation an import finished: what came in, and where it went.
-    private func announceImport(name: String??, type: ModuleType, replaced: Bool = false) {
+    private func announceImport(
+        name: String??, type: ModuleType, replaced: Bool = false, media: LampModuleMediaReport = .init()
+    ) {
         let title: String
         if let name = name ?? nil, !name.isEmpty {
             title = replaced ? "Updated “\(name)”" : "Imported “\(name)”"
@@ -653,7 +656,7 @@ struct ModuleManagerView: View {
         let message = type == .book
             ? "Book · open it from Books"
             : "\(type.displayName) · ready to use"
-        toast = LampToast(title: title, message: message)
+        toast = .imported(title: title, message: message, media: media)
         UINotificationFeedbackGenerator().notificationOccurred(.success)
     }
 
