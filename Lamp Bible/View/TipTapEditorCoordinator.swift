@@ -26,6 +26,13 @@ class TipTapEditorCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDel
     /// The header padding the page last took, so a host update that measures
     /// the same header again costs no script.
     private var appliedReadPadding: Int?
+    /// The view mode, theme and font size the page last took. The host sends
+    /// all three on every SwiftUI update, and setting the mode again restyles
+    /// the page and has the editor redraw, so a redraw of the screen around it
+    /// (a sync's notification, a toolbar change) relaid the writing out.
+    private var appliedViewMode: String?
+    private var appliedTheme: Bool?
+    private var appliedFontSize: Int?
 
     /// Called when editor content changes (debounced from JS)
     var onContentChanged: ((String) -> Void)?
@@ -132,6 +139,9 @@ class TipTapEditorCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDel
             isReady = true
             // A page that has just loaded holds none of what was sent before.
             appliedReadPadding = nil
+            appliedViewMode = nil
+            appliedTheme = nil
+            appliedFontSize = nil
             // Apply any pending state
             if let content = pendingContent {
                 pendingContent = nil
@@ -468,6 +478,8 @@ class TipTapEditorCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDel
             pendingViewMode = mode
             return
         }
+        guard appliedViewMode != mode else { return }
+        appliedViewMode = mode
         let escaped = mode.jsEscaped()
         evaluateJS("window.editorAPI.setMode(\"\(escaped)\")")
     }
@@ -505,6 +517,8 @@ class TipTapEditorCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDel
             pendingMode = "richtext"
             return
         }
+        // Already rich text: the page would do nothing with it.
+        guard inMarkdown else { return }
         let rebuilt = inMarkdown
         inMarkdown = false
         evaluateJS("window.editorAPI.switchToRichText()")
@@ -529,6 +543,8 @@ class TipTapEditorCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDel
             pendingTheme = isDark
             return
         }
+        guard appliedTheme != isDark else { return }
+        appliedTheme = isDark
         evaluateJS("window.editorAPI.setTheme(\(isDark))")
     }
 
@@ -537,6 +553,8 @@ class TipTapEditorCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDel
             pendingFontSize = size
             return
         }
+        guard appliedFontSize != Int(size) else { return }
+        appliedFontSize = Int(size)
         evaluateJS("window.editorAPI.setFontSize(\(Int(size)))")
     }
 

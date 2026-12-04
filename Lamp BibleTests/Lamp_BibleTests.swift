@@ -13497,3 +13497,68 @@ final class LexiconOutlineTests: XCTestCase {
         XCTAssertEqual(LexiconLookup.installedModuleID(namedBy: "user-bdb"), "bdb")
     }
 }
+
+/// The writing editor's host sends the view mode, theme and font size on
+/// every SwiftUI update. The page takes each only when it changes: setting
+/// the mode again restyled the page and had the editor redraw, so anything
+/// that redrew the screen around a presented writing relaid it out.
+@MainActor
+final class TipTapEditorCoordinatorTests: XCTestCase {
+    private final class CountingWebView: WKWebView {
+        var scripts: [String] = []
+        override func evaluateJavaScript(_ javaScriptString: String, completionHandler: (@MainActor (Any?, (any Error)?) -> Void)? = nil) {
+            scripts.append(javaScriptString)
+            completionHandler?(nil, nil)
+        }
+    }
+
+    private final class Message: WKScriptMessage {
+        private let sent: [String: Any]
+        init(_ sent: [String: Any]) { self.sent = sent }
+        override var body: Any { sent }
+        override var name: String { "tiptapBridge" }
+    }
+
+    private func loaded() -> (TipTapEditorCoordinator, CountingWebView) {
+        let coordinator = TipTapEditorCoordinator()
+        let webView = CountingWebView(frame: .zero)
+        coordinator.webView = webView
+        coordinator.userContentController(WKUserContentController(), didReceive: Message(["type": "ready"]))
+        webView.scripts = []
+        return (coordinator, webView)
+    }
+
+    func testAHostUpdateWithNothingChangedSendsNoScript() {
+        let (coordinator, webView) = loaded()
+        for _ in 0..<3 {
+            coordinator.setFontSize(36)
+            coordinator.setTheme(isDark: false)
+            coordinator.switchToRichText()
+            coordinator.setMode("present")
+        }
+        XCTAssertEqual(webView.scripts.count, 3, "font size, theme and mode, once each: \(webView.scripts)")
+
+        coordinator.setFontSize(45)
+        coordinator.setMode("read")
+        XCTAssertEqual(webView.scripts.count, 5, "a change is sent")
+    }
+
+    func testAPageLoadedAgainTakesEverythingAgain() {
+        let (coordinator, webView) = loaded()
+        coordinator.setMode("present")
+        coordinator.setTheme(isDark: true)
+        coordinator.userContentController(WKUserContentController(), didReceive: Message(["type": "ready"]))
+        webView.scripts = []
+
+        coordinator.setMode("present")
+        coordinator.setTheme(isDark: true)
+        XCTAssertEqual(webView.scripts.count, 2, "a new page holds none of what was sent before")
+    }
+
+    func testLeavingMarkdownStillRebuildsTheRichText() {
+        let (coordinator, webView) = loaded()
+        coordinator.switchToMarkdown()
+        coordinator.switchToRichText()
+        XCTAssertEqual(webView.scripts.filter { $0.contains("switchToRichText") }.count, 1)
+    }
+}
