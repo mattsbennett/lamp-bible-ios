@@ -676,15 +676,15 @@ class ModuleSearch {
         guard !dictionaries.isEmpty else { return [] }
         let names = Dictionary(dictionaries.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
         let searchTerms = query.terms.map { $0.text.lowercased() }
-        // The sense that holds a search term, else the first.
+        // The text at any level that holds a search term, else the first
+        // there is (an outline may open with a heading that says nothing):
+        // of the texts the entry's sheet draws, so what the hit shows is
+        // there to find when it is opened.
         func definition(_ sensesJSON: String?) -> String? {
-            guard let sensesJSON, let data = sensesJSON.data(using: .utf8),
-                  let senses = try? JSONDecoder().decode([DictionarySense].self, from: data) else { return nil }
-            for sense in senses {
-                let text = sense.definitionText ?? sense.shortDefinitionText ?? sense.gloss ?? ""
-                if searchTerms.contains(where: { text.lowercased().contains($0) }) { return text }
-            }
-            return senses.first.flatMap { $0.definitionText ?? $0.shortDefinitionText ?? $0.gloss }
+            let texts = DictionarySense.outline(DictionarySense.senses(fromJSON: sensesJSON))
+                .flatMap { [$0.leadText?.plainText, $0.gloss] }
+                .compactMap { $0 }.filter { !$0.isEmpty }
+            return texts.first { text in searchTerms.contains { text.lowercased().contains($0) } } ?? texts.first
         }
         return try LampModuleSearch.dictionaryEntries(
             in: db, dictionaries: dictionaries.map(\.id), query: query, limit: limit
@@ -700,7 +700,7 @@ class ModuleSearch {
                 rank: 0,
                 strongsKey: hit.key,
                 holdsPhrase: query.holdsPhrase(definition(hit.sensesJSON) ?? ""),
-                glosses: LampModuleSearch.glossNames(of: LampDictionarySense.senses(fromJSON: hit.sensesJSON)),
+                glosses: LampModuleSearch.glossNames(of: LampDictionarySense.everySense(fromJSON: hit.sensesJSON)),
                 transliteration: hit.transliteration
             )
         }
@@ -720,6 +720,14 @@ class ModuleSearch {
         return try database.read { db in
             var conditions = ["d.key = ?"]
             var arguments: [DatabaseValueConvertible] = [key]
+
+            // A headword dictionary isn't asked for a Strong's number.
+            let unasked = try Module.filter(Column("type") == ModuleType.dictionary.rawValue).fetchAll(db)
+                .filter { !DictionaryKeyRule.answers(key, keyType: $0.keyType) }.map(\.id)
+            if !unasked.isEmpty {
+                conditions.append("d.module_id NOT IN (\(unasked.map { _ in "?" }.joined(separator: ", ")))")
+                arguments.append(contentsOf: unasked)
+            }
 
             // Module filter
             if let moduleIds = filter.moduleIds {
@@ -745,10 +753,7 @@ class ModuleSearch {
 
             return try Row.fetchAll(db, sql: sql, arguments: StatementArguments(arguments)).map { row in
                 var shortDef: String? = nil
-                if let sensesJson: String = row["senses_json"],
-                   let data = sensesJson.data(using: .utf8),
-                   let senses = try? JSONDecoder().decode([DictionarySense].self, from: data),
-                   let first = senses.first {
+                if let first = DictionarySense.senses(fromJSON: row["senses_json"]).first {
                     shortDef = first.shortDefinitionText ?? first.gloss
                 }
 
@@ -783,6 +788,8 @@ class ModuleSearch {
         let searchAll = filter.moduleIds == nil
 
         for lexicon in bundledDb.lexicons() where searchAll || filter.moduleIds?.contains(lexicon.searchId) == true {
+            // A headword dictionary isn't asked for a Strong's number.
+            if let key = filter.strongsKey, !lexicon.answers(key) { continue }
             // Use LRM (Left-to-Right Mark) to prevent RTL reordering of a Hebrew key.
             let keyMark = lexicon.language == "hebrew" ? "\u{200E}" : ""
             do {
@@ -796,7 +803,7 @@ class ModuleSearch {
                                 lemma: entry.lemma,
                                 transliteration: entry.transliteration,
                                 text: DictionarySearchText.text(fromSensesJSON: entry.sensesJson),
-                                glosses: LampModuleSearch.glossNames(of: LampDictionarySense.senses(fromJSON: entry.sensesJson))
+                                glosses: LampModuleSearch.glossNames(of: LampDictionarySense.everySense(fromJSON: entry.sensesJson))
                             )]
                         } ?? []
                     } else {

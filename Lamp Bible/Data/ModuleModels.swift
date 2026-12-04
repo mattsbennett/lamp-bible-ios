@@ -598,9 +598,19 @@ struct DictionarySense: Codable, Identifiable {
     var references: [VerseRef]?  // Verse references with optional ranges
     var gloss: String?  // Brief gloss/translation
     var translationUsages: [TranslationUsage]?  // Word translation usage counts from Bible versions
+    /// The mark the lexicon prints for this sense ("1.", "a.", "Qal"), not
+    /// repeated in its text. Nil where it gives none, as a 2.x lexicon doesn't.
+    var label: String?
+    /// The senses printed under this one, in print order. Each holds only its
+    /// own level's text and links.
+    var senses: [DictionarySense]?
+    /// How deep in the entry's outline this sense is printed, 0 for a
+    /// top-level sense: set by `outline(_:)`, never read from a file.
+    var depth: Int = 0
 
     enum CodingKeys: String, CodingKey {
         case id, partOfSpeech, definition, shortDefinition, usage, derivation, references, gloss, translationUsages
+        case label, senses
     }
 
     // MARK: - Memberwise Init
@@ -653,6 +663,61 @@ struct DictionarySense: Codable, Identifiable {
 
         // Decode translation usages
         translationUsages = try container.decodeIfPresent([TranslationUsage].self, forKey: .translationUsages)
+
+        label = try container.decodeIfPresent(String.self, forKey: .label)
+        // The senses under this one, each read alone, so a malformed one is
+        // dropped and its siblings and this sense are kept. Read no deeper
+        // than a lexicon may nest, as core's reader is bounded.
+        let depth = decoder.codingPath.filter { $0.stringValue == CodingKeys.senses.stringValue }.count
+        senses = depth + 1 < LampLexiconOutline.deepestLevel
+            ? (try? container.decodeIfPresent([LossyDictionarySense].self, forKey: .senses))?.compactMap(\.sense)
+            : nil
+    }
+
+    /// An entry's senses from its `senses_json`, each read alone: one that
+    /// doesn't read is dropped, not the entry. None where the JSON isn't a
+    /// list.
+    static func senses(fromJSON json: String?) -> [DictionarySense] {
+        guard let json, let data = json.data(using: .utf8),
+              let senses = try? JSONDecoder().decode([LossyDictionarySense].self, from: data) else { return [] }
+        return senses.compactMap(\.sense)
+    }
+
+    /// Every sense at every level, in print order (a sense, then the senses
+    /// under it), each with its `depth`: the rows an entry is drawn, counted
+    /// and searched by.
+    static func outline(_ senses: [DictionarySense]) -> [DictionarySense] {
+        var rows: [DictionarySense] = []
+        func add(_ senses: [DictionarySense], depth: Int) {
+            for var sense in senses {
+                sense.depth = depth
+                rows.append(sense)
+                add(sense.senses ?? [], depth: depth + 1)
+            }
+        }
+        add(senses, depth: 0)
+        return rows
+    }
+
+    /// The mark drawn beside each row of `outline`: the lexicon's own labels
+    /// where it gives any, and an unlabelled sense among them none; else, as
+    /// a 2.x lexicon has always been drawn, the top-level senses numbered.
+    static func marks(for outline: [DictionarySense]) -> [String?] {
+        if outline.contains(where: { !($0.label ?? "").isEmpty }) {
+            return outline.map { ($0.label ?? "").isEmpty ? nil : $0.label }
+        }
+        var number = 0
+        return outline.map { row in
+            guard row.depth == 0 else { return nil }
+            number += 1
+            return String(number)
+        }
+    }
+
+    /// Whether this sense's own level says anything: a definition, a short
+    /// definition or a gloss.
+    var hasOwnText: Bool {
+        [definitionText, shortDefinitionText, gloss].contains { !($0 ?? "").isEmpty }
     }
 
     // MARK: - Convenience Accessors
@@ -670,6 +735,38 @@ struct DictionarySense: Codable, Identifiable {
     /// Plain text derivation
     var derivationText: String? {
         derivation?.plainText
+    }
+}
+
+/// A sense read on its own, nil where it doesn't read, so a list keeps the
+/// senses that do.
+private struct LossyDictionarySense: Decodable {
+    let sense: DictionarySense?
+
+    init(from decoder: Decoder) throws {
+        sense = try? DictionarySense(from: decoder)
+    }
+}
+
+extension LampDictionarySense {
+    /// An entry's senses at every level, in print order, for a reader that
+    /// gathers from all of them, as search's glosses do.
+    static func everySense(fromJSON json: String?) -> [LampDictionarySense] {
+        func every(_ senses: [LampDictionarySense]) -> [LampDictionarySense] {
+            senses.flatMap { [$0] + every($0.children) }
+        }
+        return every(senses(fromJSON: json))
+    }
+}
+
+/// Which keys a dictionary is asked for, by core's rule for its own lookups:
+/// a Bible dictionary keyed by headword never answers a key that reads as a
+/// Strong's number, padded forms too, so a lookup of G26 can't open an
+/// article that happens to be keyed so. Any other key opens one, and every
+/// other dictionary answers every key.
+enum DictionaryKeyRule {
+    static func answers(_ key: String, keyType: String?) -> Bool {
+        !(LampDictionaryKeyType.isHeadword(keyType) && LampStrongsKeyShape.typedKey(key) != nil)
     }
 }
 
@@ -750,9 +847,18 @@ struct DictionaryEntry: Codable, FetchableRecord, PersistableRecord, Identifiabl
         )
     }
 
+    /// A module's entry by its key in any case, the exact spelling first, as
+    /// a lexicon's keys match without regard to case.
+    static func matching(key: String, in moduleId: String) -> QueryInterfaceRequest<DictionaryEntry> {
+        DictionaryEntry
+            .filter(Column("module_id") == moduleId)
+            .filter(sql: "key = ? COLLATE NOCASE", arguments: [key])
+            .order(sql: "key = ? DESC", arguments: [key])
+    }
+
+    /// The top-level senses, each holding those printed under it.
     var senses: [DictionarySense] {
-        guard let json = sensesJson, let data = json.data(using: .utf8) else { return [] }
-        return (try? JSONDecoder().decode([DictionarySense].self, from: data)) ?? []
+        DictionarySense.senses(fromJSON: sensesJson)
     }
 
     var metadata: [String: String]? {
@@ -1489,6 +1595,7 @@ struct CommentaryAnnotationData: Codable {
     var expansion: String?          // Expanded form of abbreviation
     var pageNum: String?            // Page number
     var lexiconId: String?          // Lexicon entry ID for lexicon-ref annotations (e.g., "BDB123", "G1234")
+    var key: String?                // An entry's key, as a lexicon annotation may give it
     // Media annotation fields (v2.1)
     var mediaId: String?            // Reference to media item in top-level media array
     var mediaType: String?          // "image" or "audio"
@@ -1509,6 +1616,31 @@ struct CommentaryAnnotation: Codable {
     var text: String?               // The annotated text itself
     var implicit: Bool?             // True if implicit reference (e.g., 'v. 5') rather than explicit (e.g., 'Rom 10:5')
     var data: CommentaryAnnotationData?
+}
+
+extension CommentaryAnnotation {
+    /// The passages a lexicon's scripture annotation opens, each its own: its
+    /// own passage, then each of its list's (`data.refs`, as "7:21, 28" is
+    /// written), once each, as core reads a lexicon's.
+    var lexiconPassages: [(start: Int, end: Int?)] {
+        var passages: [(start: Int, end: Int?)] = []
+        if let start = data?.sv { passages.append((start, data?.ev)) }
+        for reference in data?.refs ?? [] where !passages.contains(where: {
+            $0.start == reference.sv && $0.end == reference.ev
+        }) {
+            passages.append((reference.sv, reference.ev))
+        }
+        return passages
+    }
+
+    /// The entry a lexicon reference opens: the first key it gives past a
+    /// blank, its Strong's number or key before `lexiconId`, as core reads
+    /// it, so an annotation's other key is still the one it opens.
+    var lexiconTarget: String? {
+        [data?.strongs, data?.key, data?.lexiconId, id].lazy
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+    }
 }
 
 /// Reference to a footnote, with position in clean text
