@@ -702,9 +702,11 @@ struct LampBibleApp: App {
         // Stop debounce + polling
         UserSettingsSyncManager.shared.stopSync()
         // Send what this device still has to send before suspension.
+        // The assertion is taken first: whether there is anything to send is
+        // asked off the main thread, and the app is held awake for the
+        // asking too.
         guard let endpoint = libraryEndpoint(for: SyncCoordinator.shared.activeStorage),
-              LibrarySyncPass.isInUse(at: endpoint),
-              LibrarySyncPass.hasLocalWork(at: endpoint) else { return }
+              LibrarySyncPass.isInUse(at: endpoint) else { return }
         let app = UIApplication.shared
         var bgTaskId: UIBackgroundTaskIdentifier = .invalid
         bgTaskId = app.beginBackgroundTask {
@@ -717,6 +719,7 @@ struct LampBibleApp: App {
                     app.endBackgroundTask(bgTaskId)
                 }
             }
+            guard await LibrarySyncPass.hasLocalWork(at: endpoint), isActiveLibraryEndpoint(endpoint) else { return }
             _ = try? await LibrarySyncPass.runIfMigrated(storage: endpoint)
         }
     }

@@ -1719,23 +1719,39 @@ extension LibrarySyncPass {
 
     /// Whether this device holds anything the server has not seen: settings,
     /// a module waiting to go up, or a membership change.
-    static func hasLocalWork(at storage: any LibraryEndpoint) -> Bool {
-        let database = ModuleDatabase.shared
+    ///
+    /// The database and every writing's documents and review marks are read
+    /// off the main thread: digesting them took about 20 ms on an iPhone 16
+    /// with a small library, which the poll every 30 seconds would take out
+    /// of scrolling anywhere in the app. The settings are asked here, where
+    /// they're cached, since a read elsewhere can fill that cache with a
+    /// copy older than an edit saved meanwhile.
+    static func hasLocalWork(at storage: any LibraryEndpoint) async -> Bool {
         if UserDatabase.shared.hasUnsyncedChanges { return true }
         if SharedPreferenceArchiveSync.hasLocalChanges(
             source: UserSettingsSyncManager.shared.bundleSource(for: storage)
         ) { return true }
+        let librarySource = storage.librarySource
+        return await Task.detached(priority: .utility) {
+            hasStoredWork(librarySource: librarySource)
+        }.value
+    }
+
+    /// A module waiting to go up, a membership change, or a writing's
+    /// document or marks unlike what was last sent.
+    nonisolated static func hasStoredWork(librarySource: String) -> Bool {
+        let database = ModuleDatabase.shared
         if ModuleType.allCases.contains(where: {
             !((try? database.pendingModulePublications(type: $0).isEmpty) ?? true)
         }) { return true }
-        if !((try? database.pendingManifestChanges(source: storage.librarySource).isEmpty) ?? true) { return true }
-        return hasUnsentReviews(source: storage.librarySource) || hasUnsentDocuments(source: storage.librarySource)
+        if !((try? database.pendingManifestChanges(source: librarySource).isEmpty) ?? true) { return true }
+        return hasUnsentReviews(source: librarySource) || hasUnsentDocuments(source: librarySource)
     }
 
     /// A writing's document unlike what this device last sent or took in for
     /// it, written here or kept as a copy beside a download, or sent but not
     /// yet in a bundle the other devices read.
-    static func hasUnsentDocuments(source: String) -> Bool {
+    nonisolated static func hasUnsentDocuments(source: String) -> Bool {
         guard let held = try? documentStore.held(), !held.isEmpty,
               let records = try? ModuleDatabase.shared.libraryRecords(source: source) else { return false }
         return held.contains { path, url in
@@ -1748,7 +1764,7 @@ extension LibrarySyncPass {
     /// A writing's review marks unlike what this device last sent or took in
     /// for them: a clear or a mark made here, or a merge of a download with
     /// marks the server lacked, which goes back up.
-    static func hasUnsentReviews(source: String) -> Bool {
+    nonisolated static func hasUnsentReviews(source: String) -> Bool {
         let reviews = reviewStore
         guard let paths = try? reviews.paths(), !paths.isEmpty,
               let records = try? ModuleDatabase.shared.libraryRecords(source: source) else { return false }

@@ -229,7 +229,12 @@ class UserSettingsSyncManager {
         if let endpoint = libraryEndpoint(for: storage),
            let revision = LibrarySyncPass.bundleRevision(for: endpoint.librarySource) {
             // Or deck files a pull couldn't fetch, on their own delays.
-            var due = LibrarySyncPass.hasLocalWork(at: endpoint) || PresentationDeckSync.claimRetry()
+            var due = await LibrarySyncPass.hasLocalWork(at: endpoint)
+            // Not once polling stopped, as the app left the foreground (its
+            // own flush sends what's waiting), nor for a server no longer
+            // synced with: either can happen while a check here waits.
+            guard !Task.isCancelled, isActiveLibraryEndpoint(endpoint) else { return }
+            due = due || PresentationDeckSync.claimRetry()
             if !due {
                 due = (try? await LampSyncSettingsStore.hasChanged(since: revision, in: endpoint)) ?? true
             }
@@ -237,7 +242,7 @@ class UserSettingsSyncManager {
                 // The bundle has not moved, but a module file can still have.
                 due = await listedFoldersHaveWork(at: endpoint)
             }
-            guard due else { return }
+            guard due, !Task.isCancelled, isActiveLibraryEndpoint(endpoint) else { return }
             do {
                 try await LibrarySyncPass.runIfMigrated(storage: endpoint)
             } catch {
@@ -737,6 +742,13 @@ enum SharedPreferenceArchiveSync {
             }
         }
     }
+}
+
+/// Whether `endpoint` is still the server this device syncs with: a check
+/// that waited may have outlasted a switch of server, or sync turned off.
+@MainActor
+func isActiveLibraryEndpoint(_ endpoint: any LibraryEndpoint) -> Bool {
+    libraryEndpoint(for: SyncCoordinator.shared.activeStorage)?.librarySource == endpoint.librarySource
 }
 
 // MARK: - Design B: settings in the bundle
