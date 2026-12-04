@@ -2436,15 +2436,32 @@ class ModuleDatabase {
 
     func deleteModule(id: String) throws {
         try dbQueue.write { db in
-            try db.execute(
-                sql: "DELETE FROM sync_pending_module_conflicts WHERE module_id = ?",
-                arguments: [id]
-            )
-            try db.execute(
-                sql: "DELETE FROM sync_pending_module_publications WHERE module_id = ?",
-                arguments: [id]
-            )
-            _ = try Module.deleteOne(db, key: id)
+            try Self.deleteModule(id: id, in: db)
+        }
+    }
+
+    private static func deleteModule(id: String, in db: Database) throws {
+        try db.execute(
+            sql: "DELETE FROM sync_pending_module_conflicts WHERE module_id = ?",
+            arguments: [id]
+        )
+        try db.execute(
+            sql: "DELETE FROM sync_pending_module_publications WHERE module_id = ?",
+            arguments: [id]
+        )
+        _ = try Module.deleteOne(db, key: id)
+    }
+
+    /// An editable collection deleted on another device, removed here as
+    /// `deleteAllEntriesForModule` and `deleteModule` remove it, in one
+    /// transaction, only while its change count is still `changes`: an edit
+    /// made here since the pass read the count survives, and false says so.
+    func deleteEditableModule(id: String, ifUnchangedSince changes: Int64) throws -> Bool {
+        try dbQueue.write { db in
+            guard try Self.collectionChanges(moduleID: id, in: db) == changes else { return false }
+            try Self.deleteAllEntriesForModule(moduleId: id, in: db)
+            try Self.deleteModule(id: id, in: db)
+            return true
         }
     }
 
@@ -4350,12 +4367,17 @@ extension ModuleDatabase {
     /// for any of the three editable collections, under the name the first
     /// of them gave the table.
     func devotionalCollectionChanges(moduleID: String) throws -> Int64 {
-        try read { db in
-            try Int64.fetchOne(
-                db, sql: "SELECT changes FROM devotional_collection_changes WHERE module_id = ?",
-                arguments: [moduleID]
-            ) ?? 0
-        }
+        try read { db in try Self.collectionChanges(moduleID: moduleID, in: db) }
+    }
+
+    /// `devotionalCollectionChanges`, asked inside a transaction, so a write
+    /// that would erase an edit checks for one where nothing can land
+    /// between the check and the write.
+    static func collectionChanges(moduleID: String, in db: Database) throws -> Int64 {
+        try Int64.fetchOne(
+            db, sql: "SELECT changes FROM devotional_collection_changes WHERE module_id = ?",
+            arguments: [moduleID]
+        ) ?? 0
     }
 
     func pendingManifestChanges(source: String) throws -> [SyncPendingManifestChange] {
