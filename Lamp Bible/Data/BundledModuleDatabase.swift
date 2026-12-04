@@ -520,6 +520,15 @@ class BundledModuleDatabase {
         }
     }
 
+    /// An entry by its key in any case, as a lexicon's own reference names
+    /// one: keys match without regard to case, the exact spelling first.
+    func getDictionaryEntry(moduleId: String, matchingKey key: String) throws -> DictionaryEntry? {
+        guard isAvailable else { return nil }
+        return try read { db in
+            try DictionaryEntry.matching(key: key, in: moduleId).fetchOne(db)
+        }
+    }
+
     /// Get a dictionary entry by exact key (any module matching keyType)
     func getDictionaryEntry(key: String, keyType: String) throws -> DictionaryEntry? {
         guard isAvailable else { return nil }
@@ -609,7 +618,7 @@ class BundledModuleDatabase {
                     transliteration: hit.transliteration,
                     text: hit.searchText.flatMap { $0.isEmpty ? nil : $0 }
                         ?? DictionarySearchText.text(fromSensesJSON: hit.sensesJSON),
-                    glosses: LampModuleSearch.glossNames(of: LampDictionarySense.senses(fromJSON: hit.sensesJSON))
+                    glosses: LampModuleSearch.glossNames(of: LampDictionarySense.everySense(fromJSON: hit.sensesJSON))
                 )
             }
         }
@@ -2232,6 +2241,9 @@ extension BundledModuleDatabase.Lexicon {
     /// Whether its entries are keyed by Strong's numbers in its language;
     /// one that isn't, as BDB, is reached through the bundle's mappings.
     var isKeyedByStrongs: Bool { keyType == "strongs-\(language)" }
+
+    /// Whether `key` is asked of it (`DictionaryKeyRule`).
+    func answers(_ key: String) -> Bool { DictionaryKeyRule.answers(key, keyType: keyType) }
 
     /// The language a Strong's number is in: "greek" for G, "hebrew" for H.
     static func language(ofStrongs key: String) -> String? {

@@ -7195,7 +7195,7 @@ final class DictionarySearchTextTests: XCTestCase {
     func testTheTextIsTheDefinitionsNotTheJSONTheyAreStoredIn() {
         let json = #"[{"definition":{"text":"love, benevolence"},"shortDefinition":"love","gloss":"charity"},{"definition":"a love feast"}]"#
         let text = DictionarySearchText.text(fromSensesJSON: json)
-        XCTAssertEqual(text, "love, benevolence love charity a love feast")
+        XCTAssertEqual(text, "love, benevolence • love • charity • a love feast")
         XCTAssertFalse(text.contains("definition"))
         XCTAssertEqual(DictionarySearchText.text(fromSensesJSON: "not json"), "")
         XCTAssertEqual(DictionarySearchText.text(fromSensesJSON: nil), "")
@@ -13256,5 +13256,175 @@ private final class FootprintSampler: @unchecked Sendable {
             }
         }
         return result == KERN_SUCCESS ? info.phys_footprint : 0
+    }
+}
+
+/// A 3.0 lexicon's sense outline, and the rule that keeps a Strong's number
+/// out of a headword dictionary, as the phone reads them.
+final class LexiconOutlineTests: XCTestCase {
+    private let nested = """
+    [
+      {"label": "1.", "definition": "to be", "senses": [
+        {"label": "a.", "definition": "to exist"},
+        {"label": "b.", "definition": "to happen", "senses": [
+          {"label": "(1)", "gloss": "come about"}
+        ]}
+      ]},
+      {"label": "2.", "definition": "to become"}
+    ]
+    """
+
+    func testANestedLexiconIsDrawnAsItsOutlineWithItsOwnLabels() {
+        let outline = DictionarySense.outline(DictionarySense.senses(fromJSON: nested))
+        XCTAssertEqual(outline.map(\.definitionText), ["to be", "to exist", "to happen", nil, "to become"])
+        XCTAssertEqual(outline.map(\.depth), [0, 1, 1, 2, 0])
+        XCTAssertEqual(DictionarySense.marks(for: outline), ["1.", "a.", "b.", "(1)", "2."])
+    }
+
+    func testALexiconWithoutLabelsIsNumberedAsBefore() {
+        let flat = DictionarySense.outline(DictionarySense.senses(fromJSON: """
+        [{"definition": "one"}, {"definition": "two"}, {"definition": "three"}]
+        """))
+        XCTAssertEqual(DictionarySense.marks(for: flat), ["1", "2", "3"])
+
+        let nestedUnlabelled = DictionarySense.outline(DictionarySense.senses(fromJSON: """
+        [{"definition": "one", "senses": [{"definition": "one a"}]}, {"definition": "two"}]
+        """))
+        XCTAssertEqual(DictionarySense.marks(for: nestedUnlabelled), ["1", nil, "2"])
+    }
+
+    func testAMalformedSenseIsDroppedAloneNotTheEntry() {
+        let senses = DictionarySense.senses(fromJSON: """
+        [
+          {"label": "1.", "definition": "kept", "senses": [
+            {"label": 5, "definition": "a child with a bad label"},
+            "not a sense",
+            {"label": "b.", "definition": "its sibling"}
+          ]},
+          {"definition": 7},
+          {"label": "2.", "definition": "the next"}
+        ]
+        """)
+        let outline = DictionarySense.outline(senses)
+        XCTAssertEqual(outline.map(\.definitionText), ["kept", "its sibling", "the next"])
+        XCTAssertEqual(outline.map(\.depth), [0, 1, 0])
+    }
+
+    func testAnOutlineIsReadNoDeeperThanALexiconMayNest() {
+        var json = #"{"label": "deepest", "definition": "level 11"}"#
+        for level in stride(from: 10, through: 1, by: -1) {
+            json = #"{"label": "\#(level)", "definition": "level \#(level)", "senses": [\#(json)]}"#
+        }
+        let outline = DictionarySense.outline(DictionarySense.senses(fromJSON: "[\(json)]"))
+        XCTAssertEqual(outline.count, LampLexiconOutline.deepestLevel)
+        XCTAssertEqual(outline.last?.depth, LampLexiconOutline.deepestLevel - 1)
+    }
+
+    func testAnEntryWhoseTextIsAllInItsChildrenIsNotBlank() {
+        let senses = parseUserSensesStatic("""
+        [{"label": "I.", "senses": [{"label": "1.", "definition": "only here"}]}]
+        """)
+        XCTAssertEqual(senses.map(\.depth), [0, 1])
+        XCTAssertEqual(senses.last?.definitionText, "only here")
+    }
+
+    func testASearchTextHoldsEveryLevelPartedAsCorePartsIt() {
+        XCTAssertEqual(
+            DictionarySearchText.text(fromSensesJSON: nested),
+            "to be • to exist • to happen • come about • to become"
+        )
+    }
+
+    func testGlossesAreGatheredFromEveryLevel() {
+        let glosses = LampModuleSearch.glossNames(of: LampDictionarySense.everySense(fromJSON: """
+        [{"gloss": "be", "senses": [{"gloss": "exist"}]}]
+        """))
+        XCTAssertEqual(glosses, ["be", "exist"])
+    }
+
+    func testAHeadwordDictionaryIsNeverAskedForAStrongsNumber() {
+        XCTAssertFalse(DictionaryKeyRule.answers("G26", keyType: "headword"))
+        XCTAssertFalse(DictionaryKeyRule.answers("h0430", keyType: " Headword\n"))
+        XCTAssertTrue(DictionaryKeyRule.answers("Aaron", keyType: "headword"))
+        XCTAssertTrue(DictionaryKeyRule.answers("G26", keyType: "strongs-greek"))
+        XCTAssertTrue(DictionaryKeyRule.answers("G26", keyType: nil))
+    }
+
+    private func annotation(_ json: String) throws -> CommentaryAnnotation {
+        try JSONDecoder().decode(CommentaryAnnotation.self, from: Data(json.utf8))
+    }
+
+    func testALexiconReferenceOpensItsFirstKeyPastABlank() throws {
+        XCTAssertEqual(try annotation("""
+        {"type": "lexicon-ref", "start": 0, "end": 3, "data": {"strongs": "  ", "lexiconId": "EX2"}}
+        """).lexiconTarget, "EX2")
+        XCTAssertEqual(try annotation("""
+        {"type": "lexicon-ref", "start": 0, "end": 3, "data": {"key": "G26", "lexiconId": "EX2"}}
+        """).lexiconTarget, "G26")
+        XCTAssertNil(try annotation("""
+        {"type": "lexicon-ref", "start": 0, "end": 3, "data": {"lexiconId": ""}}
+        """).lexiconTarget)
+    }
+
+    func testAPassageListIsOneLinkPerPassageCountedAsItIsLaidOn() throws {
+        let list = try annotation("""
+        {"type": "scripture", "start": 0, "end": 8,
+         "data": {"sv": 40007021, "refs": [{"sv": 40007021}, {"sv": 40007028}, {"sv": 40007030, "ev": 40007031}]}}
+        """)
+        XCTAssertEqual(list.lexiconPassages.map(\.start), [40007021, 40007028, 40007030])
+        XCTAssertEqual(list.lexiconPassages.map(\.end), [nil, nil, 40007031])
+
+        let sense = DictionarySense.senses(fromJSON: """
+        [{"definition": {"text": "7:21, 28, 30-31", "annotations": [
+          {"type": "scripture", "start": 0, "end": 15,
+           "data": {"refs": [{"sv": 40007021}, {"sv": 40007028}, {"sv": 40007030, "ev": 40007031}]}}
+        ]}}]
+        """)
+        XCTAssertEqual(sense.count, 1)
+        XCTAssertEqual(countPopoverItemsInSense(sense[0]), 3)
+    }
+
+    func testAPointThatIsOnlyAShortDefinitionCountsItsLinks() {
+        let senses = DictionarySense.senses(fromJSON: """
+        [{"label": "b.", "shortDefinition": {"text": "as in v. 28", "annotations": [
+          {"type": "scripture", "start": 6, "end": 11, "data": {"sv": 40007028}}
+        ]}, "derivation": {"text": "from G26", "annotations": [
+          {"type": "strongs", "start": 5, "end": 8, "data": {"strongs": "G26"}}
+        ]}}]
+        """)
+        XCTAssertEqual(senses.first?.leadText?.plainText, "as in v. 28")
+        XCTAssertEqual(countPopoverItemsInSense(senses[0]), 2)
+        XCTAssertEqual(countPopoverItemsInField(senses[0].leadText), 1)
+    }
+
+    func testALexiconsKeyIsFoundInAnyCaseTheExactSpellingFirst() throws {
+        let queue = try DatabaseQueue()
+        try queue.write { db in
+            try db.execute(sql: """
+                CREATE TABLE dictionary_entries (id TEXT PRIMARY KEY, module_id TEXT, key TEXT, lemma TEXT,
+                    transliteration TEXT, pronunciation TEXT, senses_json TEXT, metadata_json TEXT);
+                INSERT INTO dictionary_entries (id, module_id, key, lemma) VALUES
+                    ('a', 'lex', 'EX2', 'upper'), ('b', 'lex', 'ex2', 'lower'), ('c', 'other', 'Ex3', 'other');
+                """)
+        }
+        try queue.read { db in
+            XCTAssertEqual(try DictionaryEntry.matching(key: "ex2", in: "lex").fetchOne(db)?.lemma, "lower")
+            XCTAssertEqual(try DictionaryEntry.matching(key: "EX2", in: "lex").fetchOne(db)?.lemma, "upper")
+            XCTAssertEqual(try DictionaryEntry.matching(key: "eX2", in: "lex").fetchOne(db)?.key.uppercased(), "EX2")
+            XCTAssertNil(try DictionaryEntry.matching(key: "ex3", in: "lex").fetchOne(db))
+        }
+    }
+
+    func testEachPassageOfAListIsTitledByItsOwnReference() {
+        XCTAssertEqual(passageTitle(start: 40007028, end: nil), "Matt. 7:28")
+        XCTAssertEqual(passageTitle(start: 40007030, end: 40007031), "Matt. 7:30–31")
+        XCTAssertEqual(passageTitle(start: 40007029, end: 40008001), "Matt. 7:29–Matt. 8:1")
+    }
+
+    func testAReferenceIsLookedUpInItsOwnLexiconFirst() {
+        XCTAssertEqual(LexiconLookup.sourceFirst(["a", "b", "c"], source: "user-c"), ["c", "a", "b"])
+        XCTAssertEqual(LexiconLookup.sourceFirst(["a", "b", "c"], source: "b"), ["b", "a", "c"])
+        XCTAssertEqual(LexiconLookup.sourceFirst(["a", "b"], source: nil), ["a", "b"])
+        XCTAssertEqual(LexiconLookup.installedModuleID(namedBy: "user-bdb"), "bdb")
     }
 }

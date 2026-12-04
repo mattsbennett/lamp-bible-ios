@@ -2936,6 +2936,14 @@ class ModuleDatabase {
         }
     }
 
+    /// An entry by its key in any case, as a lexicon's own reference names
+    /// one: keys match without regard to case.
+    func getDictionaryEntry(moduleId: String, matchingKey key: String) throws -> DictionaryEntry? {
+        try dbQueue.read { db in
+            try DictionaryEntry.matching(key: key, in: moduleId).fetchOne(db)
+        }
+    }
+
     func getDictionaryEntry(id: String) throws -> DictionaryEntry? {
         try dbQueue.read { db in
             try DictionaryEntry
@@ -5006,16 +5014,16 @@ enum SearchWordLists {
 }
 
 /// A user dictionary entry's definitions as plain text, for its search index:
-/// each sense's definition, short definition and gloss, as core's dictionary
-/// compiler writes `search_text` into a module file.
+/// each sense's definition, short definition and gloss at every level, in
+/// print order, as core's dictionary compiler writes `search_text` into a
+/// module file, and parted as it parts them, so a quoted phrase is found
+/// within one text and not across two.
 enum DictionarySearchText {
     static func text(fromSensesJSON json: String?) -> String {
-        guard let json, let data = json.data(using: .utf8),
-              let senses = try? JSONDecoder().decode([DictionarySense].self, from: data) else { return "" }
-        return senses
+        DictionarySense.outline(DictionarySense.senses(fromJSON: json))
             .flatMap { [$0.definitionText, $0.shortDefinitionText, $0.gloss].compactMap { $0 } }
             .filter { !$0.isEmpty }
-            .joined(separator: " ")
+            .joined(separator: LampModuleCompiler.searchTextBoundary)
     }
 
     /// Writes the text of each entry without it, a module's or every one's.

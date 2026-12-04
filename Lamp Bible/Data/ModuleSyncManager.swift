@@ -1247,13 +1247,6 @@ class ModuleSyncManager: ObservableObject {
             } catch {
                 print("Could not read module metadata from source database for dictionary: \(error)")
             }
-            if keyType == nil,
-               let first = try DictionaryEntry
-                .filter(Column("module_id") == id)
-                .limit(1).fetchOne(db) {
-                keyType = first.key.hasPrefix("H") || first.key.hasPrefix("G")
-                    ? "strongs" : "word"
-            }
             try Module(
                 id: id, type: .dictionary, name: name,
                 description: description, author: author, version: version,
