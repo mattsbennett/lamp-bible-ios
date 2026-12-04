@@ -242,6 +242,11 @@ struct LibrarySyncPass {
     private func sync(_ library: PhonePassLibrary, touched: TouchedModuleTypes) async throws -> Outcome {
         var records = try database.libraryRecords(source: source)
         records = await library.seeded(records)
+        // The records as the pass began, for the modules it leaves though
+        // another device deleted them: core forgets a path it asked to have
+        // deleted, and forgotten, an edit made here would read as nothing
+        // this device held.
+        let recordsAtStart = records
         // A document made again here under a name deleted here, before the
         // deletion went up, replaces the copy the deletion took: planned as
         // changed since that copy, whatever its bytes, so it goes up over it
@@ -260,6 +265,15 @@ struct LibrarySyncPass {
         // date the deletion after an edit this device never saw.
         func settleDocumentRecords(_ deletedWhileTakenIn: Set<String>) {
             for path in deletedWhileTakenIn { records.sources[source]?.files[path] = nil }
+        }
+        // Edited here while the pass ran: as before it, so the next pass
+        // sees the module still held and weighs its edit against the
+        // deletion (`LampSyncFilePlan`, saved here after the deletion).
+        func restoreKeptRecords(_ kept: Set<String>) {
+            for path in kept {
+                records.sources[source, default: LampSyncFileRecords.Source()].files[path] =
+                    recordsAtStart.sources[source]?.files[path]
+            }
         }
         let carried = try database.pendingManifestWrites(source: source)
         var ledger = DeletionLedgerParticipant(source: source, contribution: .init(personal: .init()))
@@ -341,10 +355,13 @@ struct LibrarySyncPass {
         } catch {
             // What was written before it stopped is real; keep its records.
             settleDocumentRecords(await library.deletedWhileTakenIn)
+            restoreKeptRecords(await library.keptThoughDeletedElsewhere)
             try? database.saveLibraryRecords(records, source: source)
             throw error
         }
         settleDocumentRecords(await library.deletedWhileTakenIn)
+        let kept = await library.keptThoughDeletedElsewhere
+        restoreKeptRecords(kept)
         try database.saveLibraryRecords(records, source: source)
 
         guard let written = outcome.written else { throw LampSyncSettingsStore.StoreError.tooManyAttempts }
@@ -395,7 +412,14 @@ struct LibrarySyncPass {
         } catch {
             failures.append("mirroring decks: \(error.localizedDescription)")
         }
-        let report = Report(outcome)
+        var report = Report(outcome)
+        // Core counts as deleted what it asked to have deleted; one kept for
+        // an edit made while the pass ran is said as such.
+        let keptHere = report.deletedHere.filter(kept.contains)
+        if !keptHere.isEmpty {
+            report.deletedHere.removeAll(where: kept.contains)
+            report.changedDuringPass = Array(Set(report.changedDuringPass).union(keptHere)).sorted()
+        }
         print("[LibrarySync] \(report.line)")
         for failure in failures { print("[LibrarySync] \(failure)") }
         // A module marked for publishing is settled once what it exports is
@@ -692,9 +716,23 @@ actor PhonePassLibrary: LampSyncPassLibrary {
     /// What each editable module exported as when the pass gathered it,
     /// against which an install finds an edit made while the pass ran.
     private var gatheredDigests: [String: String] = [:]
+    /// Each editable module's change count (`devotionalCollectionChanges`),
+    /// read when the pass gathered it, before its export: a deletion from
+    /// elsewhere removes it only while the count is still this.
+    private(set) var gatheredChanges: [String: Int64] = [:]
+    /// The paths gathered as editable modules, counted or not; a read-only
+    /// module of the same kind is deleted as any other.
+    private var gatheredEditable: Set<String> = []
+    /// Editable modules another device deleted that this pass left here,
+    /// edited since it gathered them, or never counted. Their records are
+    /// put back, so the next pass weighs the edit against the deletion.
+    private(set) var keptThoughDeletedElsewhere: Set<String> = []
     /// Paths with a record before this pass: a first install is the only one
     /// that may be answered from the archive the device already installed.
     private var recordedPaths: Set<String> = []
+    /// The records as the pass began, which say what was last sent of each
+    /// path (`savedAt`).
+    private var seededRecords = LampSyncFileRecords()
     private let scratch: URL
 
     private var database: ModuleDatabase { .shared }
@@ -743,6 +781,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
     /// files without reading them.
     func seeded(_ records: LampSyncFileRecords) -> LampSyncFileRecords {
         var records = records
+        defer { seededRecords = records }
         recordedPaths = Set(records.sources[source]?.files.keys.map { $0 } ?? [])
         guard storage is ICloudLibraryStorage else { return records }
         let folderRevision: (String?) -> String? = { hash in
@@ -779,6 +818,8 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
         let manifest = opened?.manifest ?? LampSyncLibraryManifest()
         heldModules = [:]
+        gatheredChanges = [:]
+        gatheredEditable = []
 
         for module in try database.getAllModules() where module.isEditable
             && [.notes, .devotional, .highlights].contains(module.type) {
@@ -788,6 +829,12 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             }
             let path = remotePath(type: module.type, fileName: "\(module.id).lamp")
             guard case .module(let kind)? = LampSyncFolderLayout.kind(of: path) else { continue }
+            // Read before the export, so an edit landing while it runs moves
+            // the count past this and the module is kept, not deleted.
+            gatheredEditable.insert(path)
+            if let changes = try? database.devotionalCollectionChanges(moduleID: module.id) {
+                gatheredChanges[path] = changes
+            }
             // A conflict the person has not settled yet: held as it was last
             // agreed, so the other device's changes still arrive but neither
             // side's version goes up until they choose.
@@ -796,7 +843,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
                 heldModules[path] = (module.type, module.id)
                 // Still saved here when it was: an edit after another
                 // device's deletion survives it, held or not.
-                if let saved = try savedAt(module) { gathered.savedAt[path] = saved }
+                if let saved = try savedAt(module, changedSinceSent: false) { gathered.savedAt[path] = saved }
                 continue
             }
             let data: Data
@@ -815,7 +862,10 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             gathered.local.append(LampSyncLocalFile(
                 path: path, kind: .module(kind), url: url, digest: digest
             ))
-            if let saved = try savedAt(module) { gathered.savedAt[path] = saved }
+            // Known changed only against a digest sent: a record without one,
+            // as the first pass over iCloud seeds, says nothing either way.
+            let changed = seededRecords.record(path, in: source)?.uploadedDigest.map { $0 != digest } ?? false
+            if let saved = try savedAt(module, changedSinceSent: changed) { gathered.savedAt[path] = saved }
             heldModules[path] = (module.type, module.id)
         }
 
@@ -1302,6 +1352,19 @@ actor PhonePassLibrary: LampSyncPassLibrary {
                 throw LibrarySyncError.collectionKept(path)
             }
             guard let held = heldModules[path] else { return }
+            if gatheredEditable.contains(path) {
+                // Gathered, then edited here while the pass ran, which the
+                // plan couldn't see: kept, and its record put back, so the
+                // next pass weighs the edit's time against the deletion's.
+                guard let changes = gatheredChanges[path],
+                      try database.deleteEditableModule(id: held.id, ifUnchangedSince: changes)
+                else {
+                    keptThoughDeletedElsewhere.insert(path)
+                    return
+                }
+                changedModuleTypes.insert(held.type)
+                return
+            }
             changedModuleTypes.insert(held.type)
             if held.type == .translation {
                 try database.deleteTranslation(id: held.id)
@@ -1623,7 +1686,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         return ModuleMediaStorage.shared.commentaryFolders(for: id, among: ids).read.isEmpty
     }
 
-    private func savedAt(_ module: Module) throws -> Int64? {
+    private func savedAt(_ module: Module, changedSinceSent: Bool) throws -> Int64? {
         let seconds: Int? = try database.read { db in
             switch module.type {
             case .notes:
@@ -1636,7 +1699,14 @@ actor PhonePassLibrary: LampSyncPassLibrary {
                 return nil
             }
         }
-        return seconds.map { Int64($0) * 1_000 }
+        // Kept in whole seconds here, and weighed against a deletion's
+        // milliseconds. A copy changed since it was last sent is taken as
+        // saved at the end of its second, so an edit made in the same second
+        // as a deletion elsewhere, after it, survives rather than going with
+        // it: within one second the order can't be told, and keeping the
+        // edit loses nothing. A copy as last sent is what the deletion
+        // deleted, so it is taken at the start, and goes.
+        return seconds.map { Int64($0) * 1_000 + (changedSinceSent ? 999 : 0) }
     }
 }
 

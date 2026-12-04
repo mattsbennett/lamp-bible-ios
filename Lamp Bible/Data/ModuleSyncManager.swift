@@ -648,10 +648,7 @@ class ModuleSyncManager: ObservableObject {
                     // Asked inside the transaction, so no edit lands between
                     // the check and the rows it would erase.
                     if let expectedChanges {
-                        let now = try Int64.fetchOne(
-                            db, sql: "SELECT changes FROM devotional_collection_changes WHERE module_id = ?",
-                            arguments: [fileInfo.id]
-                        ) ?? 0
+                        let now = try ModuleDatabase.collectionChanges(moduleID: fileInfo.id, in: db)
                         guard now == expectedChanges else { throw EditedBeforeReplacement() }
                     }
 

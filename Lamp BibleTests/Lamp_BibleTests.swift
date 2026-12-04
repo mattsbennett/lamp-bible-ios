@@ -4058,7 +4058,15 @@ private actor LibraryServer {
     private var interloper: Data?
     func writeBundleDuringThePass(_ data: Data) { interloper = data }
 
+    /// What the person does on the device when the pass first lists
+    /// `directory`, once: after it gathered, before it acts on its plan.
+    private var whileListing: [String: @Sendable () -> Void] = [:]
+    func whileListing(_ directory: String, _ action: @escaping @Sendable () -> Void) {
+        whileListing[directory] = action
+    }
+
     func list(_ directory: String) -> [LampSyncRemoteEntry] {
+        whileListing.removeValue(forKey: directory.trimmingCharacters(in: CharacterSet(charactersIn: "/")))?()
         if let interloper, !directory.trimmingCharacters(in: CharacterSet(charactersIn: "/")).isEmpty {
             self.interloper = nil
             seed(LampSyncSettingsStore.path, interloper)
@@ -5521,6 +5529,107 @@ final class LibrarySyncPassTests: XCTestCase {
             try storedHighlightRefs(), [43_003_016, 43_003_017, 43_003_018],
             "the highlight made here is kept beside the one from elsewhere"
         )
+    }
+
+    /// A highlights module taken in here, last saved here well before, then
+    /// deleted on another device now. Returns its path.
+    private func takeASetThenDeleteItElsewhere() async throws -> String {
+        try await takeASetThenDeleteItElsewhere(sameSecond: false, sentInThatSecond: false).path
+    }
+
+    /// A highlights module taken in here, then deleted on another device.
+    /// `sameSecond`: deleted half a second into a whole second chosen once
+    /// setup is done, two ahead so the passes before it can't overtake it;
+    /// `sentInThatSecond`: last saved here in that second, and sent so.
+    private func takeASetThenDeleteItElsewhere(
+        sameSecond: Bool, sentInThatSecond: Bool
+    ) async throws -> (path: String, second: Int) {
+        let path = "Highlights/\(moduleId!).lamp"
+        _ = try await pass().run()
+        _ = try await publishCompiledElsewhere(highlightsJSON([(43_003_016, 0, 3)]), at: path)
+        _ = try await pass().run()
+        XCTAssertEqual(try storedHighlightRefs(), [43_003_016])
+        let now = Int(Date().timeIntervalSince1970)
+        let second = sameSecond ? now + 2 : now
+        let saved = sentInThatSecond ? second : now - 5
+        try database.write { db in
+            try db.execute(
+                sql: "UPDATE highlight_sets SET last_modified = ? WHERE module_id = ?", arguments: [saved, moduleId]
+            )
+        }
+        // A set carries its time, so a new one is sent with it: the copy
+        // here is then the one last sent.
+        if sentInThatSecond { _ = try await pass().run() }
+        let revision = await server.file(path)?.revision
+        let deletedAt = sameSecond ? Int64(second) * 1_000 + 500 : ModuleDatabase.nowMilliseconds()
+        if sameSecond {
+            XCTAssertLessThan(ModuleDatabase.nowMilliseconds(), deletedAt, "setup overran the deletion's time")
+        }
+        _ = try await LampSyncSettingsStore.update(in: storage) { bundle in
+            bundle.manifest = try bundle.manifest.removing(path, at: deletedAt, revision: revision)
+        }
+        return (path, second)
+    }
+
+    /// A highlight added after the pass gathered a set another device
+    /// deleted: the pass planned the deletion from the set as gathered, and
+    /// the reader can highlight before it is carried out, since the pass
+    /// runs off the main thread. The deletion asks, in its own transaction,
+    /// whether the set is still as gathered, and keeps it; the next pass
+    /// weighs the edit's time against the deletion's and sends it back up.
+    func testASetEditedAfterThePassGatheredItOutlivesItsDeletionElsewhere() async throws {
+        // Saved in the same second as the deletion, after it: the phone
+        // keeps whole seconds, the deletion is half a second in.
+        let (path, second) = try await takeASetThenDeleteItElsewhere(sameSecond: true, sentInThatSecond: false)
+        let setId = moduleId!
+        await server.whileListing("Highlights") {
+            _ = try? ModuleDatabase.shared.saveHighlight(HighlightEntry(setId: setId, ref: 43_003_018, sc: 0, ec: 4))
+            try? ModuleDatabase.shared.write { db in
+                try db.execute(
+                    sql: "UPDATE highlight_sets SET last_modified = ? WHERE id = ?", arguments: [second, setId]
+                )
+            }
+        }
+
+        let outcome = try await pass().run()
+
+        XCTAssertNotNil(try database.getModule(id: moduleId), "the set edited during the pass is kept")
+        XCTAssertEqual(try storedHighlightRefs(), [43_003_016, 43_003_018], "with the highlight made here")
+        guard case .synced(_, let report) = outcome else { return XCTFail("expected a synced pass") }
+        XCTAssertEqual(report.deletedHere, [], "not said to be deleted")
+        XCTAssertEqual(report.changedDuringPass, [path])
+
+        _ = try await pass().run()
+        let sent = await server.file(path)
+        XCTAssertNotNil(sent, "the set goes back up")
+        let entry = try await bundle().manifest.entry(at: path)
+        XCTAssertEqual(entry?.isMember, true, "the library holds it again")
+        XCTAssertEqual(try storedHighlightRefs(), [43_003_016, 43_003_018])
+    }
+
+    /// A copy as it was last sent, saved in the same second as its deletion
+    /// elsewhere: the deletion deleted that very copy, so it goes. Only a
+    /// copy changed since is taken as saved at the end of its second.
+    func testASetAsLastSentDeletedInItsOwnSecondIsRemovedHere() async throws {
+        _ = try await takeASetThenDeleteItElsewhere(sameSecond: true, sentInThatSecond: true)
+
+        _ = try await pass().run()
+
+        XCTAssertNil(try database.getModule(id: moduleId), "deleted, not put back")
+    }
+
+    /// The same deletion, with nothing done here since the pass gathered
+    /// the set: carried out.
+    func testAnUntouchedSetDeletedElsewhereIsRemovedHere() async throws {
+        let path = try await takeASetThenDeleteItElsewhere()
+
+        let outcome = try await pass().run()
+
+        XCTAssertNil(try database.getModule(id: moduleId))
+        XCTAssertEqual(try storedHighlightRefs(), [], "its highlights go with it")
+        guard case .synced(_, let report) = outcome else { return XCTFail("expected a synced pass") }
+        XCTAssertEqual(report.deletedHere, [path])
+        XCTAssertEqual(report.changedDuringPass, [])
     }
 
     /// A set made here under the same name as one another device has, while
