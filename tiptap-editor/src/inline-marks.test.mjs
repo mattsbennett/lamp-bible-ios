@@ -9,6 +9,7 @@ import { getSchemaByResolvedExtensions, resolveExtensions, getExtensionField } f
 import { StarterKit } from '@tiptap/starter-kit'
 import { Markdown } from 'tiptap-markdown'
 import { LampStrike, LampUnderline, UNDERLINE_OPEN, UNDERLINE_CLOSE } from './inline-marks.js'
+import { FallbackMarks, installMarkFallback } from './mark-fallback.js'
 import { traceDocument, placeByTrace, tidyKeeping } from './review-trace.js'
 
 // As editor.js configures them, less what needs a page.
@@ -23,12 +24,14 @@ const extensions = resolveExtensions([
   }),
   LampStrike,
   LampUnderline,
+  ...FallbackMarks,
   Markdown.configure({ html: true, tightLists: true }),
 ])
 const schema = getSchemaByResolvedExtensions(extensions)
 const editor = { schema, extensionManager: { extensions }, storage: {}, options: { content: null } }
 const markdown = extensions.find(extension => extension.name === 'markdown')
 markdown.config.onBeforeCreate.call({ editor, options: markdown.options })
+installMarkFallback(editor)
 const { serializer, parser } = editor.storage.markdown
 
 const text = (value, ...marks) => ({ type: 'text', text: value, marks: marks.map(type => ({ type })) })

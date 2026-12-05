@@ -136,6 +136,11 @@ final class WritingExcerptTests: XCTestCase {
             DevotionalListRow.excerpt(fromMarkdown: "One ~~two~~ <u>three</u> and <U>four</U> <ul>."),
             "One two three and four <ul>."
         )
+        // The tags the editor writes where Markdown's marks would not read back.
+        XCTAssertEqual(
+            DevotionalListRow.excerpt(fromMarkdown: "See <u>note<s>(old)</s></u><s>copy</s>, <em><s>word</s></em>s and <strong>(x)</strong>y."),
+            "See note(old)copy, words and (x)y."
+        )
     }
 
     func testNothingToShowIsNil() {

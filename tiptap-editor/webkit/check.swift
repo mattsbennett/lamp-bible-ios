@@ -2946,10 +2946,55 @@ func strikeAndUnderlineChecks(_ next: @escaping () -> Void) {
                     check(parts.first as? String == "two three", "review marks on struck and underlined words are drawn on those words (read: \(String(describing: parts.first)))")
                     check(parts.count > 2 && parts[1] as? Bool == true && parts[2] as? Int == 4, "marks on the styling alone are drawn as points at the words' edges (read: \(String(describing: r)))")
                     check(parts.count > 3 && parts[3] as? Bool == true, "and the marks change nothing written")
-                    next()
+                    markFallbackPageChecks(next)
                 }
             }
         }
+    }
+}
+
+// Where Markdown's marks would not read back, the page writes those runs as
+// tags (mark-fallback.js) and reads the tags back as the same marks; a
+// writing whose marks read back is written as the stock writer writes it;
+// and typing checks only the block typed in, and none without such marks.
+func markFallbackPageChecks(_ next: @escaping () -> Void) {
+    print("-- marks written as tags where Markdown's would not read back")
+    js("""
+    (() => { const a = window.editorAPI;
+      const struckWords = () => Array.from(document.querySelectorAll('.ProseMirror s')).map(e => e.textContent).join('|');
+      a.load('See <u>note</u>~~<u>(old)</u>copy~~');
+      const first = a.getContent(); const struck = struckWords();
+      a.load(first);
+      const again = a.getContent(); const struckAgain = struckWords();
+      a.load('One words.'); a.focus();
+      a.setSearch('word'); a.selectCurrentMatch(); a.setSearch('');
+      a.toggleItalic(); a.toggleStrike();
+      const slanted = a.getContent();
+      a.load(slanted);
+      const both = document.querySelector('.ProseMirror em s, .ProseMirror s em');
+      const slantedAgain = [a.getContent(), both ? both.textContent : null, document.querySelector('.ProseMirror p').textContent];
+      a.load('A **bold** word, *a slant* and ~~gone~~, with <u>under</u>.\\n\\n- an ~~item~~\\n\\n## A **title**');
+      const plain = [a.getContent(), a.stockMarkdown()];
+      a.load('Plain words.\\n\\nSome **bold** here.');
+      a.getContent();
+      const c0 = a.markFallbackChecks();
+      a.setSearch('Plain words', {}); a.replaceCurrent('Plainer words'); a.getContent();
+      const c1 = a.markFallbackChecks();
+      a.setSearch('Some', {}); a.replaceCurrent('Some more'); a.getContent();
+      const c2 = a.markFallbackChecks();
+      a.clearSearch();
+      return [first, struck, again, struckAgain, slanted, slantedAgain, plain, [c1 - c0, c2 - c1]] })()
+    """) { r in
+        let parts = r as? [Any] ?? []
+        guard parts.count == 8 else { check(false, "fallback read (read: \(String(describing: r)))"); return next() }
+        check(parts[0] as? String == "See <u>note<s>(old)</s></u><s>copy</s>" && parts[1] as? String == "(old)|copy", "a strike across an underline beside punctuation is written as <s>, and \"(old)\" stays struck (read: \(String(describing: parts[0])), \(String(describing: parts[1])))")
+        check(parts[2] as? String == parts[0] as? String && parts[3] as? String == "(old)|copy", "and the page reads the tags back as the same marks (read: \(String(describing: parts[2])), \(String(describing: parts[3])))")
+        let again = parts[5] as? [Any]
+        check(parts[4] as? String == "One <em><s>word</s></em>s." && again?.first as? String == "One <em><s>word</s></em>s." && again?[1] as? String == "word" && again?[2] as? String == "One words.", "italic and strike put on part of a word keep the word whole, and read back (read: \(String(describing: parts[4])), \(String(describing: again)))")
+        let plain = parts[6] as? [Any]
+        check(plain?.first as? String != nil && plain?.first as? String == plain?.last as? String && !((plain?.first as? String ?? "").contains("<s>") || (plain?.first as? String ?? "").contains("<strong>") || (plain?.first as? String ?? "").contains("<em>")), "a writing whose marks read back is written as the stock writer writes it, with no tags (read: \(String(describing: plain)))")
+        check((parts[7] as? [Int]) == [0, 1], "typing checks only the block typed in, and none in a block without those marks (read: \(String(describing: parts[7])))")
+        next()
     }
 }
 

@@ -34,6 +34,7 @@ import { traceDocument, placeByTrace, markdownRange, aroundLink, wholeLines, tid
 import { MARK_START, MARK_END, MARK_POINT, PLACE_END, placeDigit, readMarkers, withoutSpans, withoutTypedChanges, restorableByBlock, nextMark } from './review-marks.js'
 import { ImageBlock } from './extensions/image-caption.js'
 import { LampStrike, LampUnderline } from './inline-marks.js'
+import { FallbackMarks, installMarkFallback, fallbackChecks } from './mark-fallback.js'
 
 // Media map for resolving media/id to file URLs
 let mediaMap = {}
@@ -1790,6 +1791,9 @@ function initEditor() {
       TableHeader,
       LampStrike,
       LampUnderline,
+      // The writer's alone: bold, italic and strikethrough as tags where
+      // Markdown's marks would not read back (mark-fallback.js).
+      ...FallbackMarks,
       Markdown.configure({
         html: true,
         transformPastedText: true,
@@ -1891,6 +1895,7 @@ function initEditor() {
       postToSwift('focusChanged', { focused: false })
     },
   })
+  installMarkFallback(editor)
 
   // Markdown textarea events
   markdownTextarea.addEventListener('input', () => {
@@ -2152,6 +2157,20 @@ window.editorAPI = {
   // typing, one a draw or clear of a changed document. For the checks.
   reviewTraceBuilds() {
     return traceBuilds
+  },
+
+  // How many blocks have been written alone and read back to see whether
+  // their marks would (mark-fallback.js): one a block typed in, none for a
+  // block left as it was. For the checks.
+  markFallbackChecks() {
+    return fallbackChecks(editor)
+  },
+
+  // The document as the stock writer writes it, with no run written as
+  // tags: what a writing whose marks read back must be written as. For the
+  // checks.
+  stockMarkdown() {
+    return tidyMarkdown(editor.storage.markdown.serializer.stockSerialize(editor.state.doc))
   },
 
   // What typing's partial redraw holds that drawing the same marks whole
