@@ -922,7 +922,8 @@ struct DevotionalListRow: View {
     }
 
     /// Plain prose from the first paragraphs of some Markdown: headings,
-    /// quotation and list markers, emphasis, links and note markers removed.
+    /// quotation and list markers, emphasis, underline, links and note
+    /// markers removed.
     static func excerpt(fromMarkdown markdown: String, limit: Int = 180) -> String? {
         var pieces: [String] = []
         var length = 0
@@ -941,6 +942,8 @@ struct DevotionalListRow: View {
             line = line.replacingOccurrences(of: #"\[\^[^\]]*\]"#, with: "", options: .regularExpression)
             line = line.replacingOccurrences(of: #"\[([^\]]*)\]\([^)]*\)"#, with: "$1", options: .regularExpression)
             line = line.replacingOccurrences(of: #"[*_`~]+"#, with: "", options: .regularExpression)
+            // Underline, which a writing stores as `<u>` and `</u>`.
+            line = line.replacingOccurrences(of: #"(?i)</?u(\s[^>]*)?/?>"#, with: "", options: .regularExpression)
             line = line.trimmingCharacters(in: .whitespaces)
             guard !line.isEmpty else { continue }
             pieces.append(line)

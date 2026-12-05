@@ -383,6 +383,10 @@ class TipTapEditorCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDel
             evaluateJS("window.editorAPI.toggleBold()")
         case .italic:
             evaluateJS("window.editorAPI.toggleItalic()")
+        case .underline:
+            evaluateJS("window.editorAPI.toggleUnderline()")
+        case .strikethrough:
+            evaluateJS("window.editorAPI.toggleStrike()")
         case .quote:
             evaluateJS("window.editorAPI.toggleBlockquote()")
         case .bullet:
@@ -606,7 +610,7 @@ class TipTapEditorCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDel
 
 enum TipTapTextStyle {
     case paragraph, heading1, heading2, heading3
-    case bold, italic
+    case bold, italic, underline, strikethrough
     case quote, bullet, numberedList
     case indent, outdent
 }

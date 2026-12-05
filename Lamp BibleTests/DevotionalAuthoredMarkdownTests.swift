@@ -130,6 +130,14 @@ final class WritingExcerptTests: XCTestCase {
         XCTAssertEqual(DevotionalListRow.excerpt(fromMarkdown: markdown), "First point second point")
     }
 
+    /// Underline is stored as `<u>`, and a row showed the tags.
+    func testStrikethroughAndUnderlineGiveTheirTextOnly() {
+        XCTAssertEqual(
+            DevotionalListRow.excerpt(fromMarkdown: "One ~~two~~ <u>three</u> and <U>four</U> <ul>."),
+            "One two three and four <ul>."
+        )
+    }
+
     func testNothingToShowIsNil() {
         XCTAssertNil(DevotionalListRow.excerpt(fromMarkdown: "## Only a heading\n\n---\n"))
     }
