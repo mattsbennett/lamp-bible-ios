@@ -500,11 +500,29 @@ function traceNotes(note, raw, rawPm) {
     const place = written.get(note.label)
     if (!place) continue
     const words = raw.slice(out + place.words, out + place.end)
-    const map = characterAlignment(words, note.text)
+    const map = alignNote(words, note.text)
     for (let k = 0; k < words.length; k++) {
       if (map[k] >= 0 && note.at[map[k]] >= 0) rawPm[out + place.words + k] = note.at[map[k]]
     }
   }
+}
+
+// A note's written words lined up with its shown text, character by
+// character. A style's tag is no shown character, and is kept from being
+// matched as one: the `s` of `</s>` is not the `s` after it in
+// `<em><s>word</s></em>s`.
+export function alignNote(words, text) {
+  return characterAlignment(withoutStyleTags(words), text)
+}
+
+// The text with each style tag not escaped by a backslash written over with
+// a character no text holds, at the same length.
+export function withoutStyleTags(text) {
+  return text.replace(/<\/?(?:u|s|del|strike|strong|b|em|i)(?:\s[^<>]*)?>/gi, (tag, at) => {
+    let escapes = 0
+    while (at - 1 - escapes >= 0 && text[at - 1 - escapes] === '\\') escapes++
+    return escapes % 2 ? tag : '\uFFFF'.repeat(tag.length)
+  })
 }
 
 // The host's Markdown `source` lined up with the page's `text`: for each
@@ -709,9 +727,22 @@ export function markdownRange(trace, from, to, blockOf = null) {
 // `<` and `>`, so a clear takes in a change to where the link points.
 export function aroundLink(text, range) {
   let { from, to } = range
-  // Through any emphasis inside the link's brackets: `[**words**](…)`.
-  while (from > 0 && '*_~'.includes(text[from - 1])) from--
-  while (to < text.length && '*_~'.includes(text[to])) to++
+  // Through any emphasis inside the link's brackets: `[**words**](…)`, and
+  // any style's tags: `[<em><s>words</s></em>](…)`.
+  const opening = /<(?:u|s|del|strike|strong|b|em|i)(?:\s[^<>]*)?>$/i
+  const closing = /^<\/(?:u|s|del|strike|strong|b|em|i)\s*>/i
+  for (;;) {
+    if (from > 0 && '*_~'.includes(text[from - 1])) { from--; continue }
+    const tag = text[from - 1] === '>' && opening.exec(text.slice(Math.max(0, from - 64), from))
+    if (tag) { from -= tag[0].length; continue }
+    break
+  }
+  for (;;) {
+    if (to < text.length && '*_~'.includes(text[to])) { to++; continue }
+    const tag = text[to] === '<' && closing.exec(text.slice(to, to + 64))
+    if (tag) { to += tag[0].length; continue }
+    break
+  }
   if (text[from - 1] === '<' && text[to] === '>') return { from: from - 1, to: to + 1 }
   if (text[from - 1] === '[' && text[to] === ']' && text[to + 1] === '(') {
     let depth = 0

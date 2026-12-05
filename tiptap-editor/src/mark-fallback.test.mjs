@@ -8,7 +8,7 @@ import { StarterKit } from '@tiptap/starter-kit'
 import { Markdown } from 'tiptap-markdown'
 import { LampStrike, LampUnderline } from './inline-marks.js'
 import { FallbackMarks, installMarkFallback, readBack, fallbackChecks, writableDocument } from './mark-fallback.js'
-import { traceDocument, placeByTrace, tidyKeeping } from './review-trace.js'
+import { traceDocument, placeByTrace, tidyKeeping, alignNote, aroundLink } from './review-trace.js'
 
 const extensions = resolveExtensions([
   StarterKit.configure({ heading: { levels: [1, 2, 3] }, hardBreak: false, codeBlock: false, strike: false, underline: false }),
@@ -117,6 +117,25 @@ test('a block without bold, italic or strike is never checked; an unchanged bloc
   assert.equal(fallbackChecks(editor), once)
 })
 
+test('where even the tags would not read back, the block is written as before', () => {
+  // `&copy;` typed as words: the writer writes it as the entity either way.
+  const page = doc(paragraph(text('One '), text('&copy;', 'strike'), text(' s.')))
+  assert.equal(serializer.serialize(page), serializer.stockSerialize(page))
+})
+
+test('a block left as it was is not copied again', () => {
+  const tagged = schema.nodeFromJSON(paragraph(text('One '), text('word', 'italic', 'strike'), text('s.')))
+  const list = schema.nodeFromJSON({ type: 'bulletList', content: [{ type: 'listItem', content: [paragraph(text('A '), text('word.', 'strike'), text('s'))] }] })
+  const first = schema.node('doc', null, [tagged, list, schema.nodeFromJSON(paragraph(text('Plain.')))])
+  const second = schema.node('doc', null, [tagged, list, schema.nodeFromJSON(paragraph(text('Plain, typed.')))])
+  const a = writableDocument(editor, first)
+  const b = writableDocument(editor, second)
+  assert.notEqual(a.child(0), tagged)
+  assert.equal(b.child(0), a.child(0))
+  assert.equal(b.child(1), a.child(1))
+  assert.equal(written(second), 'One <em><s>word</s></em>s.\n\n- A <s>word.</s>s\n\nPlain, typed.')
+})
+
 test('review marks are placed over the tags as over `<u>`', () => {
   const page = doc(paragraph(text('See '), text('note', 'underline'), text('(old)', 'underline', 'strike'), text('copy', 'strike'), text(' end.')))
   const trace = traceDocument(editor, page, tidy => tidyKeeping(tidy).text)
@@ -136,6 +155,24 @@ test('review marks are placed over the tags as over `<u>`', () => {
   const tags = placeByTrace('See <u>note\uE000<s>\uE001(old)\uE000</s>\uE001</u><s>copy</s> end.', trace)
   assert.ok(tags && tags.ranges, `refused: ${JSON.stringify(tags)}`)
   assert.equal(tags.unshown ?? 0, 0)
+})
+
+test('a note\'s letters are not matched to the letters of its tags', () => {
+  // The `s` after `</em>` is the shown `s`, not the one in `</s>`.
+  const words = 'One <em><s>word</s></em>s.'
+  const map = alignNote(words, 'One words.')
+  assert.equal(map[words.lastIndexOf('s.')], 8)
+  assert.equal(map[words.indexOf('/s>') + 1], -1)
+  // An escaped tag is text, and is matched as text.
+  const escaped = 'A \\<s> b'
+  assert.equal(alignNote(escaped, 'A \\<s> b')[escaped.indexOf('s')], escaped.indexOf('s'))
+})
+
+test('a clear of a link\'s whole label takes in its address, through the label\'s tags', () => {
+  const line = 'Read [<em><s>word</s></em>s.](https://example.com) now.'
+  assert.deepEqual(aroundLink(line, { from: line.indexOf('word'), to: line.indexOf('](') }), { from: line.indexOf('['), to: line.indexOf(') now') + 1 })
+  const bold = 'Read [**word**](https://example.com) now.'
+  assert.deepEqual(aroundLink(bold, { from: bold.indexOf('word'), to: bold.indexOf('**]') }), { from: bold.indexOf('['), to: bold.indexOf(') now') + 1 })
 })
 
 console.log(failures === 0 ? 'mark-fallback: all passed' : `\n${failures} failed`)

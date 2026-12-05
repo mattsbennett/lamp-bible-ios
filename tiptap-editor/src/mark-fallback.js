@@ -20,11 +20,17 @@
 // the ordinary marks. The review trace writes the same copy
 // (review-trace.js), so its positions are the document's.
 //
-// Each block's answer is kept by the block's node, which the editor keeps
-// while the block is unchanged, so typing checks only the block typed in.
+// Each block's answer, and the copy of it with the tags' marks, is kept by
+// the block's node, which the editor keeps while the block is unchanged; so
+// is each container's copy. Typing checks and copies only the block typed
+// in and the containers around it.
+//
+// A table the writer writes as HTML (a cell of two paragraphs, say) is left
+// as it is: its marks are written as tags already.
 
 import { Mark } from '@tiptap/core'
 import { Transform } from '@tiptap/pm/transform'
+import { Fragment } from '@tiptap/pm/model'
 
 // The marks checked, and the tag each is written as where it must be.
 const TAGS = { bold: 'strong', italic: 'em', strike: 's' }
@@ -64,7 +70,7 @@ const prepared = new WeakSet()
 function keptFor(editor) {
   let entry = kept.get(editor)
   if (!entry) {
-    entry = { blocks: new WeakMap(), doc: null, copy: null, checks: 0 }
+    entry = { copies: new WeakMap(), doc: null, copy: null, checks: 0 }
     kept.set(editor, entry)
   }
   return entry
@@ -88,35 +94,61 @@ export function installMarkFallback(editor) {
 }
 
 // The document as the writer is given it: the same document, or a copy in
-// which the runs that would not read back carry the tag-writing marks.
+// which the runs that would not read back carry the tag-writing marks, at
+// the same positions.
 export function writableDocument(editor, doc) {
   if (prepared.has(doc)) return doc
   const entry = keptFor(editor)
   if (entry.doc === doc) return entry.copy
-  const schema = editor.schema
-  let tr = null
-  doc.descendants((node, pos) => {
-    if (!node.isTextblock) return true
-    if (node.type.spec.code) return false
-    let runs = entry.blocks.get(node)
-    if (runs === undefined) {
-      runs = runsToTag(editor, node)
-      entry.blocks.set(node, runs)
-    }
-    for (const run of runs) {
-      tr = tr ?? new Transform(doc)
-      const from = pos + 1 + run.from
-      const to = pos + 1 + run.to
-      tr.removeMark(from, to, schema.marks[run.mark])
-      tr.addMark(from, to, schema.marks[FALLBACK[run.mark]].create())
-    }
-    return false
-  })
-  const copy = tr ? tr.doc : doc
+  const copy = writableNode(editor, entry, doc)
   if (copy !== doc) prepared.add(copy)
   entry.doc = doc
   entry.copy = copy
   return copy
+}
+
+// A node as the writer is given it, kept by node: itself where nothing in
+// it is written as tags.
+function writableNode(editor, entry, node) {
+  let copy = entry.copies.get(node)
+  if (copy) return copy
+  if (node.isTextblock) {
+    copy = node.type.spec.code ? node : tagged(editor, node, runsToTag(editor, node))
+  } else if (node.childCount === 0 || (node.type.name === 'table' && writtenAsHTML(editor, node))) {
+    copy = node
+  } else {
+    const children = []
+    let changed = false
+    node.forEach(child => {
+      const written = writableNode(editor, entry, child)
+      if (written !== child) changed = true
+      children.push(written)
+    })
+    copy = changed ? node.copy(Fragment.fromArray(children)) : node
+  }
+  entry.copies.set(node, copy)
+  return copy
+}
+
+// Whether the writer writes a table as HTML, as it does one Markdown can't
+// hold.
+function writtenAsHTML(editor, table) {
+  const serializer = editor.storage.markdown.serializer
+  const write = serializer.stockSerialize ?? serializer.serialize.bind(serializer)
+  return write(editor.schema.nodes.doc.create(null, table)).trimStart().startsWith('<')
+}
+
+// A textblock with `runs` carrying the tag-writing marks in place of their
+// own.
+function tagged(editor, block, runs) {
+  if (!runs.length) return block
+  const schema = editor.schema
+  const tr = new Transform(schema.nodes.doc.create(null, schema.nodes.paragraph.create(null, block.content)))
+  for (const run of runs) {
+    tr.removeMark(run.from + 1, run.to + 1, schema.marks[run.mark])
+    tr.addMark(run.from + 1, run.to + 1, schema.marks[FALLBACK[run.mark]].create())
+  }
+  return block.copy(tr.doc.firstChild.content)
 }
 
 // The runs of a block to write as tags: [] where it reads back as it is,
@@ -136,7 +168,10 @@ export function runsToTag(editor, block) {
   // still does, every run in the block, which reads back as tags anywhere.
   const near = runs.filter(run => run.from <= differs.to + 1 && run.to >= differs.from - 1)
   if (near.length && near.length < runs.length && !difference(editor, probe, near)) return near
-  return runs
+  // Only where the tags read back: where even they don't (text the writer
+  // already writes otherwise, as `&copy;` typed as words), the block is
+  // written as before.
+  return difference(editor, probe, runs) ? [] : runs
 }
 
 // The block's inline content as a paragraph of text and breaks alone.
