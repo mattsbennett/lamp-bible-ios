@@ -4041,7 +4041,11 @@ class ModuleDatabase {
 
     // MARK: - Highlight Theme CRUD
 
-    /// Save a highlight theme
+    /// Save a highlight theme. It leaves its set's time alone, so a theme
+    /// renamed after another device deleted the set goes with the set: a
+    /// Mac's deletion takes each highlight with it, so a set kept for a
+    /// theme would be kept empty, and the set's time also decides whose name
+    /// wins when copies merge.
     func saveHighlightTheme(_ theme: HighlightTheme) throws {
         try dbQueue.write { db in
             try theme.save(db)

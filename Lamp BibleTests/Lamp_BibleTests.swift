@@ -5607,6 +5607,18 @@ final class LibrarySyncPassTests: XCTestCase {
         XCTAssertEqual(try storedHighlightRefs(), [43_003_016, 43_003_018])
     }
 
+    /// A theme renamed here after another device deleted its set: the set
+    /// still goes, theme and all. A theme edit doesn't date its set (see
+    /// `saveHighlightTheme`).
+    func testAThemeRenamedAfterItsSetWasDeletedElsewhereGoesWithIt() async throws {
+        _ = try await takeASetThenDeleteItElsewhere()
+        try database.saveHighlightTheme(HighlightTheme(setId: moduleId!, color: "FFD700", style: 0, name: "Promises"))
+
+        _ = try await pass().run()
+
+        XCTAssertNil(try database.getModule(id: moduleId), "deleted with its set")
+    }
+
     /// A copy as it was last sent, saved in the same second as its deletion
     /// elsewhere: the deletion deleted that very copy, so it goes. Only a
     /// copy changed since is taken as saved at the end of its second.
