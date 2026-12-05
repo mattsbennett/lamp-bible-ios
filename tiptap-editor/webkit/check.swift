@@ -27,6 +27,7 @@ final class Probe: NSObject, WKScriptMessageHandler {
     var reviewClearTexts: [String] = []
     var reviewRestores: [(id: String, plain: String)] = []
     var reviewStale = 0
+    var selections: [[String: Any]] = []
     func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) {
         guard let body = m.body as? [String: Any], let type = body["type"] as? String else { return }
         tokens[type, default: []].append(body["token"] as? String)
@@ -40,6 +41,7 @@ final class Probe: NSObject, WKScriptMessageHandler {
             reviewClearTexts.append(body["plain"] as? String ?? "")
         }
         if type == "reviewMarksStale" { reviewStale += 1 }
+        if type == "selectionChanged" { selections.append(body) }
         if type == "reviewRestore" {
             reviewRestores.append((body["id"] as? String ?? "", body["plain"] as? String ?? ""))
         }
@@ -2853,7 +2855,78 @@ func revealChecks(_ next: @escaping () -> Void) {
     }
 }
 
+// Strikethrough and underline: stored as `~~` and `<u>`, kept exactly
+// through the page and through its Markdown view, toggled by the host's
+// commands and by ⌘U and ⇧⌘X, reported in the selection's state, and
+// carrying review marks.
+func strikeAndUnderlineChecks(_ next: @escaping () -> Void) {
+    print("-- strikethrough and underline")
+    let source = "One ~~two~~ <u>three</u> four.\n\n## <u>Heading</u> and ~~<u>both</u>~~"
+    let quoted = source.replacingOccurrences(of: "\n", with: "\\n")
+    js("""
+    (() => { const a = window.editorAPI; a.load('\(quoted)');
+      const drawn = [document.querySelectorAll('.ProseMirror s').length, document.querySelectorAll('.ProseMirror u').length];
+      const kept = a.getContent();
+      a.switchToMarkdown(); const shown = document.getElementById('markdown-editor').value; a.switchToRichText();
+      return [drawn, kept, shown, a.getContent()] })()
+    """) { r in
+        let parts = r as? [Any] ?? []
+        check((parts.first as? [Int]) == [2, 3], "they are drawn as struck and underlined text, not as their tags (read: \(String(describing: parts.first)))")
+        check(parts.count > 1 && parts[1] as? String == source, "the page writes back exactly what it was given (read: \((parts.count > 1 ? parts[1] as? String : nil).debugDescription))")
+        check(parts.count > 2 && parts[2] as? String == source, "its Markdown view shows the same (read: \((parts.count > 2 ? parts[2] as? String : nil).debugDescription))")
+        check(parts.count > 3 && parts[3] as? String == source, "and coming back from it changes nothing (read: \((parts.count > 3 ? parts[3] as? String : nil).debugDescription))")
+        probe.selections = []
+        js("""
+        (() => { const a = window.editorAPI; a.load('One four five.'); a.focus();
+          a.setSearch('four'); a.selectCurrentMatch(); a.toggleUnderline(); const underlined = a.getContent();
+          a.setSearch('five'); a.selectCurrentMatch(); a.toggleStrike(); const struck = a.getContent();
+          a.setSearch('');
+          return [underlined, struck] })()
+        """) { r in
+            let parts = r as? [Any] ?? []
+            check(parts.first as? String == "One <u>four</u> five.", "toggleUnderline underlines the selection (read: \((parts.first as? String).debugDescription))")
+            check(parts.last as? String == "One <u>four</u> ~~five~~.", "toggleStrike strikes it through (read: \((parts.last as? String).debugDescription))")
+            let last = probe.selections.last ?? [:]
+            check(last["strike"] as? Bool == true && last["underline"] as? Bool == false, "and the selection's state says which it is in (read: \(last))")
+            let press = { (key: String, shift: Bool) in
+                "document.querySelector('.ProseMirror').dispatchEvent(new KeyboardEvent('keydown', {key: '\(key)', code: 'Key\(key.uppercased())', metaKey: true, shiftKey: \(shift), bubbles: true, cancelable: true}))"
+            }
+            js("""
+            (() => { const a = window.editorAPI; a.load('Keys here.'); a.focus();
+              a.setSearch('Keys'); a.selectCurrentMatch(); a.setSearch('');
+              const u = \(press("u", false)); const underlined = a.getContent();
+              const x = \(press("x", true)); const struck = a.getContent();
+              const s = \(press("s", true)); const saved = a.getContent();
+              return [underlined, struck, saved, u, x, s] })()
+            """) { r in
+                let parts = r as? [Any] ?? []
+                check(parts.first as? String == "<u>Keys</u> here.", "⌘U underlines (read: \((parts.first as? String).debugDescription))")
+                check(parts.count > 1 && parts[1] as? String == "~~<u>Keys</u>~~ here.", "⇧⌘X strikes through (read: \((parts.count > 1 ? parts[1] as? String : nil).debugDescription))")
+                check(parts.count > 5 && parts[2] as? String == "~~<u>Keys</u>~~ here." && parts[5] as? Bool == true, "and ⇧⌘S is left alone, for the app's menu (read: \(String(describing: r)))")
+                js("""
+                (() => { const a = window.editorAPI; const md = 'One ~~two~~ <u>three</u> four.'; a.load(md);
+                  const words = a.setReviewMarks('One ~~\\uE000two\\uE001~~ <u>\\uE000three\\uE001</u> four.') === true
+                    ? Array.from(document.querySelectorAll('.review-mark')).map(e => e.textContent).join('') : null;
+                  const tags = a.setReviewMarks('One \\uE000~~\\uE001two\\uE000~~\\uE001 \\uE000<u>\\uE001three\\uE000</u>\\uE001 four.');
+                  const points = document.querySelectorAll('.review-point').length;
+                  a.setReviewMarks(null);
+                  return [words, tags === true, points, a.getContent() === md] })()
+                """) { r in
+                    let parts = r as? [Any] ?? []
+                    // One passage: the space between is joined in, as it is
+                    // between any two marks with no letters between them.
+                    check(parts.first as? String == "two three", "review marks on struck and underlined words are drawn on those words (read: \(String(describing: parts.first)))")
+                    check(parts.count > 2 && parts[1] as? Bool == true && parts[2] as? Int == 4, "marks on the styling alone are drawn as points at the words' edges (read: \(String(describing: r)))")
+                    check(parts.count > 3 && parts[3] as? Bool == true, "and the marks change nothing written")
+                    next()
+                }
+            }
+        }
+    }
+}
+
 probe.onReady = {
+  strikeAndUnderlineChecks {
   revealChecks {
     js("typeof window.editorAPI.load") { kind in
         let hasLoad = (kind as? String) == "function"
@@ -2868,6 +2941,7 @@ probe.onReady = {
             }
         }
     }
+  }
   }
 }
 view.loadFileURL(bundle, allowingReadAccessTo: bundle.deletingLastPathComponent())

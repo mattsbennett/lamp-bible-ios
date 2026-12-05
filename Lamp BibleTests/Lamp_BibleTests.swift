@@ -6589,6 +6589,21 @@ final class NoteMarkdownTests: XCTestCase {
         NoteMarkdown.render(markdown, fontSize: 16).text
     }
 
+    /// Struck and underlined words as a writing stores them, `~~` and
+    /// `<u>`: drawn as strikethrough and underline, the tags left out.
+    func testStrikethroughAndUnderlineAreDrawnNotWritten() {
+        let text = render("One ~~two~~ <u>three</u> four.")
+        XCTAssertEqual(text.string, "One two three four.")
+        let string = text.string as NSString
+        func value(_ key: NSAttributedString.Key, at word: String) -> Int? {
+            text.attribute(key, at: string.range(of: word).location, effectiveRange: nil) as? Int
+        }
+        XCTAssertEqual(value(.strikethroughStyle, at: "two"), NSUnderlineStyle.single.rawValue)
+        XCTAssertEqual(value(.underlineStyle, at: "three"), NSUnderlineStyle.single.rawValue)
+        XCTAssertNil(value(.underlineStyle, at: "two"))
+        XCTAssertNil(value(.underlineStyle, at: "four"))
+    }
+
     /// A picture the editor put in a note is drawn as the picture, with its
     /// caption under it, and the text around it as text.
     func testAPictureInANoteIsDrawnAsThePicture() throws {

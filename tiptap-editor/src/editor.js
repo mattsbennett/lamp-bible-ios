@@ -33,6 +33,7 @@ import { searchPattern, findMatches } from './search.js'
 import { traceDocument, placeByTrace, markdownRange, aroundLink, wholeLines, tidyKeeping } from './review-trace.js'
 import { MARK_START, MARK_END, MARK_POINT, PLACE_END, placeDigit, readMarkers, withoutSpans, withoutTypedChanges, restorableByBlock, nextMark } from './review-marks.js'
 import { ImageBlock } from './extensions/image-caption.js'
+import { LampStrike, LampUnderline } from './inline-marks.js'
 
 // Media map for resolving media/id to file URLs
 let mediaMap = {}
@@ -1761,6 +1762,9 @@ function initEditor() {
         heading: { levels: [1, 2, 3] },
         hardBreak: false,
         codeBlock: false,
+        // inline-marks.js has both: the keys, and underline's `<u>`.
+        strike: false,
+        underline: false,
         link: {
           openOnClick: false,
           HTMLAttributes: { rel: null, target: null },
@@ -1779,6 +1783,8 @@ function initEditor() {
       TableRow,
       TableCell,
       TableHeader,
+      LampStrike,
+      LampUnderline,
       Markdown.configure({
         html: true,
         transformPastedText: true,
@@ -2079,6 +2085,8 @@ function reportSelectionState() {
   postToSwift('selectionChanged', {
     bold: editor.isActive('bold'),
     italic: editor.isActive('italic'),
+    underline: editor.isActive('underline'),
+    strike: editor.isActive('strike'),
     heading: editor.isActive('heading') ? editor.getAttributes('heading').level : 0,
     blockquote: editor.isActive('blockquote'),
     bulletList: editor.isActive('bulletList'),
@@ -2504,6 +2512,16 @@ window.editorAPI = {
 
   toggleItalic() {
     editor.chain().focus().toggleItalic().run()
+    reportSelectionState()
+  },
+
+  toggleUnderline() {
+    editor.chain().focus().toggleUnderline().run()
+    reportSelectionState()
+  },
+
+  toggleStrike() {
+    editor.chain().focus().toggleStrike().run()
     reportSelectionState()
   },
 

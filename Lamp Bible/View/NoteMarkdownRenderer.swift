@@ -443,6 +443,11 @@ enum NoteMarkdown {
             if intent.contains(.strikethrough) {
                 runAttributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
             }
+            // Underline, which a writing stores as `<u>`: core marks the
+            // words and leaves the tags out.
+            if run[LampUnderlineAttribute.self] == true {
+                runAttributes[.underlineStyle] = NSUnderlineStyle.single.rawValue
+            }
             if raisesFootnotes, let label = run[LampFootnoteReferenceAttribute.self] {
                 // A footnote's marker, `[^1]`, as the editor draws it: its
                 // number raised and small. Any review marker in it is kept.

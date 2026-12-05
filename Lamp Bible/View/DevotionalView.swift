@@ -933,6 +933,15 @@ struct DevotionalView: View {
                 Button("Heading 2") { tiptapCoordinator?.applyStyle(.heading2) }
                 Button("Heading 3") { tiptapCoordinator?.applyStyle(.heading3) }
                 Divider()
+                // Here rather than beside bold and italic, which keeps the
+                // bar to the phone's width.
+                Button(action: { tiptapCoordinator?.applyStyle(.underline) }) {
+                    Label("Underline", systemImage: "underline")
+                }
+                Button(action: { tiptapCoordinator?.applyStyle(.strikethrough) }) {
+                    Label("Strikethrough", systemImage: "strikethrough")
+                }
+                Divider()
                 Button(action: { tiptapCoordinator?.applyStyle(.indent) }) {
                     Label("Increase Indent", systemImage: "increase.indent")
                 }
