@@ -6602,6 +6602,17 @@ final class NoteMarkdownTests: XCTestCase {
         XCTAssertEqual(value(.underlineStyle, at: "three"), NSUnderlineStyle.single.rawValue)
         XCTAssertNil(value(.underlineStyle, at: "two"))
         XCTAssertNil(value(.underlineStyle, at: "four"))
+        // The tags the editor writes where Markdown's marks would not read back.
+        let tagged = render("See <u>note<s>(old)</s></u><s>copy</s>.")
+        XCTAssertEqual(tagged.string, "See note(old)copy.")
+        let taggedString = tagged.string as NSString
+        func tagValue(_ key: NSAttributedString.Key, at word: String) -> Int? {
+            tagged.attribute(key, at: taggedString.range(of: word).location, effectiveRange: nil) as? Int
+        }
+        XCTAssertEqual(tagValue(.strikethroughStyle, at: "(old)"), NSUnderlineStyle.single.rawValue)
+        XCTAssertEqual(tagValue(.underlineStyle, at: "(old)"), NSUnderlineStyle.single.rawValue)
+        XCTAssertEqual(tagValue(.strikethroughStyle, at: "copy"), NSUnderlineStyle.single.rawValue)
+        XCTAssertNil(tagValue(.strikethroughStyle, at: "note"))
     }
 
     /// A picture the editor put in a note is drawn as the picture, with its

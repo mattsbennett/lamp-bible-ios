@@ -298,7 +298,9 @@ struct DevotionalPreviewContent: View {
             } else {
                 // Show beginning of content if no summary: from its
                 // Markdown, as the writing list reads it, so its marks
-                // (`**`, `~~`, `<u>`) are not shown as written.
+                // (`**`, `~~`, `<u>`) are not shown as written. A writing
+                // with only the older structured content has no Markdown,
+                // and is previewed from that structure as before.
                 Text(
                     devotional.markdownContent.flatMap { DevotionalListRow.excerpt(fromMarkdown: $0) }
                         ?? extractContentPreview(devotional.content)

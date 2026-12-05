@@ -27,6 +27,7 @@ import markdownit from 'markdown-it'
 import { decodeLabels } from './footnote-numbering.js'
 import { marksInMarkdown, noteDefinitions, characterMap, characterAlignment } from './review-align.js'
 import { codeLines } from './code-fence.js'
+import { writableDocument } from './mark-fallback.js'
 
 const md = markdownit()
 function scanDelims(text, pos) {
@@ -325,6 +326,9 @@ class TracingState extends MarkdownSerializerState {
 // inline atom (a footnote reference, a hard break) whose writing holds i.
 // Null where the traced writing is not the stock writer's.
 export function traceDocument(editor, doc, tidy, written = null) {
+  // The copy the writer writes, with any runs it writes as tags: the same
+  // positions as the document's (mark-fallback.js).
+  doc = writableDocument(editor, doc)
   const serializer = editor.storage.markdown.serializer
   const state = new TracingState(serializer.nodes, serializer.marks, { hardBreakNodeName: 'hardBreak' }, doc)
   state.renderContent(doc)
