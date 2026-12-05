@@ -2983,10 +2983,14 @@ func markFallbackPageChecks(_ next: @escaping () -> Void) {
       a.setSearch('Some', {}); a.replaceCurrent('Some more'); a.getContent();
       const c2 = a.markFallbackChecks();
       a.clearSearch();
-      return [first, struck, again, struckAgain, slanted, slantedAgain, plain, [c1 - c0, c2 - c1]] })()
+      // A table the writer writes as HTML, as one with a cell of two
+      // paragraphs: its marks are written as tags already, and left so.
+      a.load('<table><tbody><tr><th><p>Head</p></th></tr><tr><td><p><strong><em>fine </em></strong><em>word.</em>r</p><p>two</p></td></tr></tbody></table>');
+      const table = [a.getContent(), a.stockMarkdown()];
+      return [first, struck, again, struckAgain, slanted, slantedAgain, plain, [c1 - c0, c2 - c1], table] })()
     """) { r in
         let parts = r as? [Any] ?? []
-        guard parts.count == 8 else { check(false, "fallback read (read: \(String(describing: r)))"); return next() }
+        guard parts.count == 9 else { check(false, "fallback read (read: \(String(describing: r)))"); return next() }
         check(parts[0] as? String == "See <u>note<s>(old)</s></u><s>copy</s>" && parts[1] as? String == "(old)|copy", "a strike across an underline beside punctuation is written as <s>, and \"(old)\" stays struck (read: \(String(describing: parts[0])), \(String(describing: parts[1])))")
         check(parts[2] as? String == parts[0] as? String && parts[3] as? String == "(old)|copy", "and the page reads the tags back as the same marks (read: \(String(describing: parts[2])), \(String(describing: parts[3])))")
         let again = parts[5] as? [Any]
@@ -2994,6 +2998,8 @@ func markFallbackPageChecks(_ next: @escaping () -> Void) {
         let plain = parts[6] as? [Any]
         check(plain?.first as? String != nil && plain?.first as? String == plain?.last as? String && !((plain?.first as? String ?? "").contains("<s>") || (plain?.first as? String ?? "").contains("<strong>") || (plain?.first as? String ?? "").contains("<em>")), "a writing whose marks read back is written as the stock writer writes it, with no tags (read: \(String(describing: plain)))")
         check((parts[7] as? [Int]) == [0, 1], "typing checks only the block typed in, and none in a block without those marks (read: \(String(describing: parts[7])))")
+        let table = parts[8] as? [String]
+        check(table?.first?.hasPrefix("<table") == true && table?.first == table?.last, "a table written as HTML is written as the stock writer writes it (read: \(String(describing: table)))")
         next()
     }
 }
