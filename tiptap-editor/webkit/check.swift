@@ -886,14 +886,30 @@ func notePopovers() {
         var edited = a.getContent();
         if (note) note.chain().selectAll().insertContent([{type: 'text', text: 'bold', marks: [{type: 'bold'}]}, {type: 'text', text: ' word'}]).run();
         var emphasised = a.getContent();
+        var keyed = null, saveAs = null, underlined = null;
+        if (note) {
+            note.chain().selectAll().insertContent([{type: 'text', text: 'struck'}]).run();
+            note.commands.selectAll();
+            note.view.dom.dispatchEvent(new KeyboardEvent('keydown', {key: 'x', shiftKey: true, metaKey: true, bubbles: true, cancelable: true}));
+            keyed = a.getContent();
+            var save = new KeyboardEvent('keydown', {key: 's', shiftKey: true, metaKey: true, bubbles: true, cancelable: true});
+            note.view.dom.dispatchEvent(save);
+            saveAs = save.defaultPrevented;
+            note.chain().selectAll().insertContent([{type: 'text', text: 'under', marks: [{type: 'underline'}]}, {type: 'text', text: 'line'}]).run();
+            underlined = a.getContent();
+            note.chain().selectAll().insertContent([{type: 'text', text: 'bold', marks: [{type: 'bold'}]}, {type: 'text', text: ' word'}]).run();
+        }
         if (note) note.view.dom.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true, cancelable: true}));
-        [opened, edited, emphasised]
+        [opened, edited, emphasised, keyed, saveAs, underlined]
         """) { r in
         let parts = r as? [Any] ?? []
-        guard parts.count == 3, let opened = parts[0] as? [Any] else { check(false, "note popover read (read: \(String(describing: r)))"); exit(1) }
+        guard parts.count == 6, let opened = parts[0] as? [Any] else { check(false, "note popover read (read: \(String(describing: r)))"); exit(1) }
         check(opened.first as? Bool == true && opened[1] as? String == "Note 3" && opened[2] as? String == "three", "a click on a marker opens its note by it, holding the note's text (read: \(opened))")
         check(parts[1] as? String == "A[^1].\n\n[^1]: one\n\nB[^2] and C[^3].\n\n[^2]: two\n[^3]: three, edited\n    and a second line\n\nEnd.", "what's written goes into the note, a later line set in (read: \(String(describing: parts[1]).debugDescription))")
         check(parts[2] as? String == "A[^1].\n\n[^1]: one\n\nB[^2] and C[^3].\n\n[^2]: two\n[^3]: **bold** word\n\nEnd.", "emphasis written there is the note's emphasis (read: \(String(describing: parts[2]).debugDescription))")
+        check(parts[3] as? String == "A[^1].\n\n[^1]: one\n\nB[^2] and C[^3].\n\n[^2]: two\n[^3]: ~~struck~~\n\nEnd.", "⇧⌘X strikes through in a note too (read: \(String(describing: parts[3]).debugDescription))")
+        check(parts[4] as? Bool == false, "and ⇧⌘S is left to Save As there")
+        check(parts[5] as? String == "A[^1].\n\n[^1]: one\n\nB[^2] and C[^3].\n\n[^2]: two\n[^3]: <u>under</u>line\n\nEnd.", "underline written in a note is the note's <u> (read: \(String(describing: parts[5]).debugDescription))")
         after(50) {
             js("""
                 var dismissed = !document.querySelector('.note-popover');
@@ -2861,20 +2877,28 @@ func revealChecks(_ next: @escaping () -> Void) {
 // carrying review marks.
 func strikeAndUnderlineChecks(_ next: @escaping () -> Void) {
     print("-- strikethrough and underline")
-    let source = "One ~~two~~ <u>three</u> four.\n\n## <u>Heading</u> and ~~<u>both</u>~~"
+    let source = "One ~~two~~ <u>three</u> four.\n\n## <u>Heading</u> and <u>~~both~~</u>"
     let quoted = source.replacingOccurrences(of: "\n", with: "\\n")
     js("""
     (() => { const a = window.editorAPI; a.load('\(quoted)');
       const drawn = [document.querySelectorAll('.ProseMirror s').length, document.querySelectorAll('.ProseMirror u').length];
       const kept = a.getContent();
       a.switchToMarkdown(); const shown = document.getElementById('markdown-editor').value; a.switchToRichText();
-      return [drawn, kept, shown, a.getContent()] })()
+      const after = a.getContent();
+      a.load('A ~~<u>both</u>~~ and **<u>bold</u>** end.');
+      const outer = [document.querySelectorAll('.ProseMirror s u, .ProseMirror u s').length, a.getContent()];
+      return [drawn, kept, shown, after, outer] })()
     """) { r in
         let parts = r as? [Any] ?? []
         check((parts.first as? [Int]) == [2, 3], "they are drawn as struck and underlined text, not as their tags (read: \(String(describing: parts.first)))")
         check(parts.count > 1 && parts[1] as? String == source, "the page writes back exactly what it was given (read: \((parts.count > 1 ? parts[1] as? String : nil).debugDescription))")
         check(parts.count > 2 && parts[2] as? String == source, "its Markdown view shows the same (read: \((parts.count > 2 ? parts[2] as? String : nil).debugDescription))")
         check(parts.count > 3 && parts[3] as? String == source, "and coming back from it changes nothing (read: \((parts.count > 3 ? parts[3] as? String : nil).debugDescription))")
+        // Underline is written outermost: a `~~` or `**` closing after
+        // `</u>` before a letter was moved into the tag, `</u~~>`. Marks
+        // stored the other way round are read, and written this way.
+        let outer = parts.count > 4 ? parts[4] as? [Any] : nil
+        check(outer?.first as? Int == 1 && outer?.last as? String == "A <u>~~both~~</u> and <u>**bold**</u> end.", "marks written in the other order are read, and written with underline outside (read: \(String(describing: outer)))")
         probe.selections = []
         js("""
         (() => { const a = window.editorAPI; a.load('One four five.'); a.focus();
@@ -2891,6 +2915,7 @@ func strikeAndUnderlineChecks(_ next: @escaping () -> Void) {
             let press = { (key: String, shift: Bool) in
                 "document.querySelector('.ProseMirror').dispatchEvent(new KeyboardEvent('keydown', {key: '\(key)', code: 'Key\(key.uppercased())', metaKey: true, shiftKey: \(shift), bubbles: true, cancelable: true}))"
             }
+            probe.selections = []
             js("""
             (() => { const a = window.editorAPI; a.load('Keys here.'); a.focus();
               a.setSearch('Keys'); a.selectCurrentMatch(); a.setSearch('');
@@ -2901,8 +2926,11 @@ func strikeAndUnderlineChecks(_ next: @escaping () -> Void) {
             """) { r in
                 let parts = r as? [Any] ?? []
                 check(parts.first as? String == "<u>Keys</u> here.", "⌘U underlines (read: \((parts.first as? String).debugDescription))")
-                check(parts.count > 1 && parts[1] as? String == "~~<u>Keys</u>~~ here.", "⇧⌘X strikes through (read: \((parts.count > 1 ? parts[1] as? String : nil).debugDescription))")
-                check(parts.count > 5 && parts[2] as? String == "~~<u>Keys</u>~~ here." && parts[5] as? Bool == true, "and ⇧⌘S is left alone, for the app's menu (read: \(String(describing: r)))")
+                check(parts.count > 1 && parts[1] as? String == "<u>~~Keys~~</u> here.", "⇧⌘X strikes through (read: \((parts.count > 1 ? parts[1] as? String : nil).debugDescription))")
+                check(parts.count > 5 && parts[2] as? String == "<u>~~Keys~~</u> here." && parts[5] as? Bool == true, "and ⇧⌘S is left alone, for the app's menu (read: \(String(describing: r)))")
+                // The selection didn't move, and the bar is still told.
+                let keyed = probe.selections.last ?? [:]
+                check(keyed["underline"] as? Bool == true && keyed["strike"] as? Bool == true, "a key's mark lights its button, the selection unmoved (read: \(keyed))")
                 js("""
                 (() => { const a = window.editorAPI; const md = 'One ~~two~~ <u>three</u> four.'; a.load(md);
                   const words = a.setReviewMarks('One ~~\\uE000two\\uE001~~ <u>\\uE000three\\uE001</u> four.') === true

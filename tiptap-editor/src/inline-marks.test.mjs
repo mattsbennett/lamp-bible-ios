@@ -58,14 +58,32 @@ test('underline is written as <u>', () => {
   assert.equal(UNDERLINE_CLOSE, '</u>')
 })
 
-test('each is written inside the other, and beside bold and italic', () => {
+test('underline is written outside the others, and strike beside italic', () => {
   assert.equal(
     written(doc(paragraph(text('A '), text('both', 'strike', 'underline'), text(' end')))),
-    'A ~~<u>both</u>~~ end'
+    'A <u>~~both~~</u> end'
   )
   assert.equal(
     written(doc(paragraph(text('bold', 'bold', 'underline'), text(' and '), text('slant', 'italic', 'strike')))),
-    '**<u>bold</u>** and *~~slant~~*'
+    '<u>**bold**</u> and *~~slant~~*'
+  )
+})
+
+// A `~~` or `**` closing after `</u>` before a letter can't close, and the
+// writer moved it back into the tag, `</u~~>`: underline outside keeps every
+// delimiter against a tag.
+test('underline ending inside a word keeps its tag whole', () => {
+  const cases = [
+    [[text('One '), text('word', 'underline', 'strike'), text('s.')], 'One <u>~~word~~</u>s.'],
+    [[text('One '), text('word', 'underline', 'bold'), text('s.')], 'One <u>**word**</u>s.'],
+    [[text('wo', 'strike'), text('rd', 'underline', 'strike'), text('s')], '~~wo~~<u>~~rd~~</u>s'],
+    [[text('rd', 'underline', 'strike'), text('s', 'strike')], '<u>~~rd~~</u>~~s~~'],
+  ]
+  for (const [content, expected] of cases) assert.equal(written(doc(paragraph(...content))), expected)
+  // And read back as the same marks.
+  assert.equal(
+    parser.md.render('One <u>~~word~~</u>s.').trim(),
+    '<p>One <u><s>word</s></u>s.</p>'
   )
 })
 

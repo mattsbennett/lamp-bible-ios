@@ -296,8 +296,13 @@ struct DevotionalPreviewContent: View {
                         .lineLimit(3)
                 }
             } else {
-                // Show beginning of content if no summary
-                Text(extractContentPreview(devotional.content))
+                // Show beginning of content if no summary: from its
+                // Markdown, as the writing list reads it, so its marks
+                // (`**`, `~~`, `<u>`) are not shown as written.
+                Text(
+                    devotional.markdownContent.flatMap { DevotionalListRow.excerpt(fromMarkdown: $0) }
+                        ?? extractContentPreview(devotional.content)
+                )
                     .font(.body)
                     .lineLimit(3)
                     .foregroundStyle(.secondary)

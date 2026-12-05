@@ -943,7 +943,7 @@ struct DevotionalListRow: View {
             line = line.replacingOccurrences(of: #"\[([^\]]*)\]\([^)]*\)"#, with: "$1", options: .regularExpression)
             line = line.replacingOccurrences(of: #"[*_`~]+"#, with: "", options: .regularExpression)
             // Underline, which a writing stores as `<u>` and `</u>`.
-            line = line.replacingOccurrences(of: #"(?i)</?u(\s[^>]*)?/?>"#, with: "", options: .regularExpression)
+            line = line.replacingOccurrences(of: #"(?i)</?u(\s[^<>]*)?/?>"#, with: "", options: .regularExpression)
             line = line.trimmingCharacters(in: .whitespaces)
             guard !line.isEmpty else { continue }
             pieces.append(line)
