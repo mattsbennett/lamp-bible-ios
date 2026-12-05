@@ -24,6 +24,8 @@ import { Underline } from '@tiptap/extension-underline'
 
 export const UNDERLINE_OPEN = '<u>'
 export const UNDERLINE_CLOSE = '</u>'
+// Above every other extension's default of 100.
+export const UNDERLINE_PRIORITY = 1000
 
 export const LampStrike = Strike.extend({
   addKeyboardShortcuts() {
@@ -34,6 +36,12 @@ export const LampStrike = Strike.extend({
 })
 
 export const LampUnderline = Underline.extend({
+  // Outermost of the marks, so bold, italic and strikethrough are written
+  // inside its tags. A `~~` or `**` that closes just after `</u>` and before
+  // a letter, as at `<u>word</u>s`, can't close by CommonMark's rules, and the
+  // writer moved it back into the tag, `</u~~>`. Inside, every delimiter
+  // stands against a tag, where it always opens or closes.
+  priority: UNDERLINE_PRIORITY,
   addStorage() {
     return {
       markdown: {

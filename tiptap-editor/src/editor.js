@@ -3,7 +3,7 @@ import { Editor, Extension, createDocument, getMarkRange } from '@tiptap/core'
 import { EditorState, Plugin, PluginKey, Selection, TextSelection } from '@tiptap/pm/state'
 import { Decoration, DecorationSet } from '@tiptap/pm/view'
 import { DOMSerializer, Fragment } from '@tiptap/pm/model'
-import { Transform } from '@tiptap/pm/transform'
+import { Transform, AddMarkStep, RemoveMarkStep } from '@tiptap/pm/transform'
 import { MarkdownSerializerState } from '@tiptap/pm/markdown'
 import { closeHistory } from '@tiptap/pm/history'
 import { StarterKit } from '@tiptap/starter-kit'
@@ -274,8 +274,13 @@ function openNotePopover(view, markerPos, shown) {
           horizontalRule: false,
           dropcursor: false,
           gapcursor: false,
+          // The writing's own, with its keys: ⇧⌘X, and ⇧⌘S left to Save As.
+          strike: false,
+          underline: false,
           link: { openOnClick: false, HTMLAttributes: { rel: null, target: null }, protocols: ['lampbible'] },
         }),
+        LampStrike,
+        LampUnderline,
         Extension.create({
           name: 'notePopoverKeys',
           addKeyboardShortcuts() {
@@ -1861,6 +1866,13 @@ function initEditor() {
     // can be put back: it's closed, to be opened again as it now stands.
     onTransaction({ transaction }) {
       if (transaction.docChanged && reviewPopover) closeReviewPopover()
+      // A mark put on or taken off where the selection stands, as ⌘B or ⌘U
+      // does, moves no selection, so the host's bar would not hear of it.
+      // Only then: typing is neither, and stays off this path.
+      if (currentMode === 'richtext' && !transaction.selectionSet
+          && (transaction.storedMarksSet || transaction.steps.some(step => step instanceof AddMarkStep || step instanceof RemoveMarkStep))) {
+        reportSelectionState()
+      }
       if (!transaction.docChanged || !transaction.getMeta('history$') || !reviewMarksShown) return
       postToSwift('reviewMarksStale', {})
     },
