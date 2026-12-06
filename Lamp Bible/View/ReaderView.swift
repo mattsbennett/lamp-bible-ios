@@ -961,13 +961,16 @@ struct ChapterTextView: UIViewRepresentable {
                         attributes[.foregroundColor] = UIColor.lampWordsOfChrist
                     }
                     switch run.kind {
-                    case .strongs(let strongs, let morphology):
-                        attributes[.strongsWord] = AnnotatedWord(
-                            text: run.text,
-                            strongs: strongs,
-                            morphology: morphology,
-                            isAnnotated: !strongs.isEmpty
-                        )
+                    case .strongs:
+                        // Each key apart, as the Mac's reader asks for them:
+                        // a tagged Hebrew word's "H9002,H1719" is two keys,
+                        // and was looked up as one that no lexicon has. A
+                        // word with none to look up (H853) is plain text.
+                        guard let word = run.readerWord else {
+                            result.append(NSAttributedString(string: run.text, attributes: attributes))
+                            break
+                        }
+                        attributes[.strongsWord] = word
                         if showStrongsHints {
                             attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue
                             attributes[.underlineColor] = UIColor.secondaryLabel.withAlphaComponent(0.4)
@@ -3660,6 +3663,8 @@ struct ReaderView: View {
                     word: word.text,
                     strongs: word.strongs,
                     morphology: word.morphology,
+                    gloss: word.gloss,
+                    subKeys: word.subKeys,
                     translationId: translationId,
                     onNavigateToVerse: { verseId in
                         requestScrollAnimated = false

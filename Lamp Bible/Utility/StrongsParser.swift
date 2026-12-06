@@ -16,6 +16,24 @@ struct AnnotatedWord: Identifiable {
     let strongs: [String]         // Strong's numbers (e.g., ["H853", "H1254"])
     let morphology: String?       // Morphology code (e.g., "TH8804")
     let isAnnotated: Bool         // true if has Strong's numbers
+    /// The word's English in this verse, where the text gives it (TAHOT, TAGNT).
+    var gloss: String? = nil
+    /// The word's lettered numbers (H1254A), one per key of `strongs` that
+    /// has one, the letter's case kept: where its lexicon opens.
+    var subKeys: [String] = []
+}
+
+/// A word's keys as the reader looks them up: each of a tagged word's
+/// numbers apart ("H9002,H1719" is two), split as core's
+/// `LampStrongsKey.readerLookupKeys` splits them and without the markers it
+/// leaves out (H853), but as written: a padded key still finds a dictionary
+/// that stores it padded.
+func readerWordKeys(_ strongs: String?) -> [String] {
+    guard let strongs else { return [] }
+    var seen = Set<String>()
+    return strongs.split { $0 == "," || $0 == ";" || $0 == "|" || $0.isWhitespace }
+        .map(String.init)
+        .filter { !LampStrongsKey.readerLookupKeys([$0]).isEmpty && seen.insert($0).inserted }
 }
 
 /// Parses verse text containing Strong's annotations
@@ -170,6 +188,26 @@ struct TranslationVerseRun: Equatable {
     let text: String
     let kind: Kind
     let isRedLetter: Bool
+    /// A Strong's run's English in this verse, where its tags give one
+    /// (TAHOT, TAGNT): the first tag's that does.
+    var gloss: String? = nil
+    /// A Strong's run's lettered numbers (H1254A), one per key of its tags
+    /// that has one (`LampSubMeaning.key`), the letter's case kept.
+    var subKeys: [String] = []
+
+    /// The word the reader opens when this run is tapped: its keys apart and
+    /// as written (`readerWordKeys`; "H9002,H1719" is two). Nil for a run
+    /// that isn't tagged, or whose only key is one the reader never looks up
+    /// (H853), as on the Mac: drawn as plain text, it opens no empty sheet.
+    var readerWord: AnnotatedWord? {
+        guard case .strongs(let strongs, let morphology) = kind else { return nil }
+        let keys = readerWordKeys(strongs.joined(separator: ","))
+        guard !keys.isEmpty else { return nil }
+        return AnnotatedWord(
+            text: text, strongs: keys, morphology: morphology, isAnnotated: true,
+            gloss: gloss, subKeys: subKeys
+        )
+    }
 }
 
 enum TranslationVerseText {
@@ -205,16 +243,24 @@ enum TranslationVerseText {
 
         // Every Strong's number tagged on the words starting at one place,
         // as stored: two tags that only meet inside a letter keep their own.
-        var strongsByStart: [Int: (strongs: [String], morphology: String?)] = [:]
+        var strongsByStart: [Int: (strongs: [String], morphology: String?, gloss: String?, subKeys: [String])] = [:]
         for (annotation, _) in placed where annotation.type == .strongs {
             let start = offsets.clamped(annotation.start)
+            let data = annotation.data
+            let subKeys = readerWordKeys(data?.strongs).compactMap {
+                LampSubMeaning.key(for: $0, strongs: data?.strongs, subKey: data?.subKey)
+            }
             if var existing = strongsByStart[start] {
-                if let strongs = annotation.data?.strongs { existing.strongs.append(strongs) }
+                if let strongs = data?.strongs { existing.strongs.append(strongs) }
+                existing.gloss = existing.gloss ?? data?.gloss
+                existing.subKeys += subKeys.filter { !existing.subKeys.contains($0) }
                 strongsByStart[start] = existing
             } else {
                 strongsByStart[start] = (
-                    annotation.data?.strongs.map { [$0] } ?? [],
-                    annotation.data?.morphology
+                    data?.strongs.map { [$0] } ?? [],
+                    data?.morphology,
+                    data?.gloss,
+                    subKeys
                 )
             }
         }
@@ -248,16 +294,20 @@ enum TranslationVerseText {
             }
             appendPlain(current..<range.lowerBound)
             let kind: TranslationVerseRun.Kind
+            var grouped: (strongs: [String], morphology: String?, gloss: String?, subKeys: [String])?
             switch annotation.type {
             case .strongs:
-                let grouped = strongsByStart[offsets.clamped(annotation.start)]
+                grouped = strongsByStart[offsets.clamped(annotation.start)]
                 kind = .strongs(grouped?.strongs ?? [], morphology: grouped?.morphology)
             case .added: kind = .added
             case .divineName: kind = .divineName
             default: kind = .other
             }
             if !range.isEmpty {
-                runs.append(TranslationVerseRun(text: offsets.string(range), kind: kind, isRedLetter: isRedLetter(range.lowerBound)))
+                runs.append(TranslationVerseRun(
+                    text: offsets.string(range), kind: kind, isRedLetter: isRedLetter(range.lowerBound),
+                    gloss: grouped?.gloss, subKeys: grouped?.subKeys ?? []
+                ))
             }
             current = range.upperBound
             storedEnd = offsets.clamped(annotation.end)

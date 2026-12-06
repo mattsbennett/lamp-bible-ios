@@ -3116,6 +3116,10 @@ struct LexiconPageView: View {
     let parsedEntries: [ParsedLexiconEntryData]
     let totalPopoverCount: Int
     let morphology: String?
+    /// The word's English in this verse, shown with its morphology.
+    var gloss: String? = nil
+    /// The entry, and sense, the word's lettered number opens this page at.
+    var subMeaningTarget: LexiconSubMeaningPick.Target? = nil
     var translationId: String? = nil
     var baseFontSize: CGFloat = 17
     var isCurrentPage: Bool = true  // True when swipe settles on this page (debounced)
@@ -3273,11 +3277,24 @@ struct LexiconPageView: View {
 
     // Simple scroll view for reader view (no search terms)
     private var simpleScrollView: some View {
-        ScrollView {
-            lexiconContent
-                .padding(.horizontal, 20)
-                .padding(.top, 4)
-                .padding(.bottom, 24)
+        ScrollViewReader { proxy in
+            ScrollView {
+                lexiconContent
+                    .padding(.horizontal, 20)
+                    .padding(.top, 4)
+                    .padding(.bottom, 24)
+            }
+            // The page is built anew each time it settles, at its top; it
+            // opens at the word's pick instead, where there is one. To the
+            // entry first, which a lazy stack may not have built, then to its
+            // sense once it is.
+            .task(id: subMeaningTarget) {
+                guard let target = subMeaningTarget else { return }
+                proxy.scrollTo(target.entryID, anchor: .top)
+                guard let sense = target.senseAnchor else { return }
+                do { try await Task.sleep(for: .milliseconds(30)) } catch { return }
+                proxy.scrollTo(sense, anchor: .top)
+            }
         }
         .sheet(item: $sheetState) { state in
             sheetContent(state: state)
@@ -3386,6 +3403,19 @@ struct LexiconPageView: View {
 
                 if data.id != parsedEntries.last?.id {
                     Divider()
+                }
+            }
+
+            if let gloss, !gloss.isEmpty {
+                Divider()
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("In This Verse")
+                        .font(captionFont)
+                        .foregroundStyle(.secondary)
+                    Text(gloss)
+                        .font(.system(size: baseFontSize, design: LampToolText.current.design))
+                        .textSelection(.enabled)
                 }
             }
 
@@ -3578,6 +3608,8 @@ class LexiconLoader: ObservableObject {
     @Published var cachedTotalCounts: [String: Int] = [:]
     @Published var isLoading: Bool = true
     @Published var strongsHitCounts: [String: Int] = [:]  // Hit counts per Strong's number
+    /// Where each lexicon's page opens, by the word's lettered numbers.
+    @Published var subMeaningTargets: [String: LexiconSubMeaningPick.Target] = [:]
     private var loadGeneration = 0
 
     func load(
@@ -3587,7 +3619,8 @@ class LexiconLoader: ObservableObject {
         greekLexiconOrder: String,
         hiddenHebrewLexicons: String = "",
         hiddenGreekLexicons: String = "",
-        translationId: String? = nil  // For counting hits (GRDB translation ID)
+        translationId: String? = nil,  // For counting hits (GRDB translation ID)
+        subKeys: [String] = []  // The word's lettered numbers, which say where each page opens
     ) {
         loadGeneration &+= 1
         let generation = loadGeneration
@@ -3612,6 +3645,14 @@ class LexiconLoader: ObservableObject {
 
             var parsedDataByLexicon: [String: [ParsedLexiconEntryData]] = [:]
             var totalCountsByLexicon: [String: Int] = [:]
+            var targetsByLexicon: [String: LexiconSubMeaningPick.Target] = [:]
+            var mappingsBySubKey: [String: [String]] = [:]
+            func letteredTargets(_ subKey: String) -> [String] {
+                if let known = mappingsBySubKey[subKey] { return known }
+                let targets = (try? BundledModuleDatabase.shared.getLexiconMappings(sourceKey: subKey)) ?? []
+                mappingsBySubKey[subKey] = targets
+                return targets
+            }
 
             for lexiconKey in lexicons {
                 var parsedData: [ParsedLexiconEntryData] = []
@@ -3628,6 +3669,9 @@ class LexiconLoader: ObservableObject {
                 }
                 parsedDataByLexicon[lexiconKey] = parsedData
                 totalCountsByLexicon[lexiconKey] = runningOffset
+                targetsByLexicon[lexiconKey] = LexiconSubMeaningPick.target(
+                    subKeys: subKeys, entries: parsedData, letteredTargets: letteredTargets
+                )
             }
 
             // Step 3: Update state on main thread, unless a later load began
@@ -3636,6 +3680,7 @@ class LexiconLoader: ObservableObject {
                 self.cachedLexicons = lexicons
                 self.cachedParsedData = parsedDataByLexicon
                 self.cachedTotalCounts = totalCountsByLexicon
+                self.subMeaningTargets = targetsByLexicon
                 self.isLoading = false
 
                 // Step 4: Load hit counts asynchronously (after UI update)
@@ -3716,6 +3761,59 @@ class LexiconLoader: ObservableObject {
             }
         }
         return result
+    }
+}
+
+/// Where a word's lexicon page opens, by its lettered numbers (`subKey`):
+/// core's rule (`LampSubMeaning.pick`), over a page's entries as this app
+/// reads them, whose senses are their outline's rows (`parseUserSensesStatic`),
+/// as core's `outline` is. A sense at any level that names the lettered number
+/// first (TBESG's Joshua of Luke 3:29, `G2424K`), else the entry the lettered
+/// number's own mapping row names (`H1254A` to BDB's "create", not "be fat"),
+/// else nowhere: the page opens at its top, as before. It never filters or
+/// reorders.
+enum LexiconSubMeaningPick {
+    struct Target: Equatable {
+        /// The entry's id, which its view is scrolled by.
+        let entryID: String
+        /// The sense's row in the entry's outline, where a sense names the
+        /// number: core's `Pick.outlineRow`.
+        let outlineRow: Int?
+
+        /// The scroll id of the sense's row (`LexiconEntryView`).
+        var senseAnchor: String? { outlineRow.map { "\(entryID)-sense-\($0)" } }
+    }
+
+    /// `letteredTargets` gives a lettered number's mapping row's targets,
+    /// as `getLexiconMappings(sourceKey:)` does.
+    static func target(
+        subKeys: [String],
+        entries: [ParsedLexiconEntryData],
+        letteredTargets: (String) -> [String]
+    ) -> Target? {
+        guard !subKeys.isEmpty else { return nil }
+        // The lettered number of the plain key the entry was found by: its
+        // own number and one letter, the letter's case kept.
+        func subKey(of entry: LexiconEntry) -> String? {
+            subKeys.lazy.compactMap {
+                LampSubMeaning.key(for: entry.strongsId, strongs: entry.strongsId, subKey: $0)
+            }.first
+        }
+        for data in entries {
+            guard let subKey = subKey(of: data.entry),
+                  let index = data.senses.firstIndex(where: { $0.subMeanings?.contains(subKey) == true })
+            else { continue }
+            return Target(entryID: data.id, outlineRow: index)
+        }
+        for data in entries {
+            // Only an entry reached through a mapping has a mapped key to match.
+            guard let subKey = subKey(of: data.entry), let mapped = data.entry.bdbId else { continue }
+            let targets = Set(letteredTargets(subKey).map { $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() })
+            if targets.contains(mapped.uppercased()) {
+                return Target(entryID: data.id, outlineRow: nil)
+            }
+        }
+        return nil
     }
 }
 
@@ -3823,6 +3921,10 @@ struct LexiconSheetView: View {
     let word: String
     let strongs: [String]
     let morphology: String?
+    /// The word's English in this verse, where the text gives it.
+    var gloss: String? = nil
+    /// The word's lettered numbers (H1254A): where each page opens.
+    var subKeys: [String] = []
     let translationId: String  // GRDB translation ID
     var onNavigateToVerse: ((Int) -> Void)? = nil
     /// The translation the reader `onNavigateToVerse` moves shows, where the
@@ -3903,6 +4005,8 @@ struct LexiconSheetView: View {
                                 parsedEntries: loader.cachedParsedData[lexiconKey] ?? [],
                                 totalPopoverCount: loader.cachedTotalCounts[lexiconKey] ?? 0,
                                 morphology: morphology,
+                                gloss: gloss,
+                                subMeaningTarget: loader.subMeaningTargets[lexiconKey],
                                 translationId: translationId,
                                 baseFontSize: scaledBaseFontSize,
                                 isCurrentPage: settledPage == index,  // Only true when swipe finishes
@@ -3951,6 +4055,8 @@ struct LexiconSheetView: View {
                             parsedEntries: loader.cachedParsedData[lexiconKey] ?? [],
                             totalPopoverCount: loader.cachedTotalCounts[lexiconKey] ?? 0,
                             morphology: morphology,
+                            gloss: gloss,
+                            subMeaningTarget: loader.subMeaningTargets[lexiconKey],
                             translationId: translationId,
                             baseFontSize: scaledBaseFontSize,
                             strongsHitCounts: loader.strongsHitCounts,
@@ -3982,7 +4088,8 @@ struct LexiconSheetView: View {
                     greekLexiconOrder: greekLexiconOrder,
                     hiddenHebrewLexicons: hiddenHebrewLexicons,
                     hiddenGreekLexicons: hiddenGreekLexicons,
-                    translationId: translationId
+                    translationId: translationId,
+                    subKeys: subKeys
                 )
             }
             .sheet(item: $searchItem) { item in
