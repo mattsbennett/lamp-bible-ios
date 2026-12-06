@@ -607,10 +607,13 @@ struct DictionarySense: Codable, Identifiable {
     /// How deep in the entry's outline this sense is printed, 0 for a
     /// top-level sense: set by `outline(_:)`, never read from a file.
     var depth: Int = 0
+    /// The lettered numbers this sense stands for (TBESG's `G2424K`), which a
+    /// word's `subKey` opens it by (`LexiconSubMeaningPick`).
+    var subMeanings: [String]?
 
     enum CodingKeys: String, CodingKey {
         case id, partOfSpeech, definition, shortDefinition, usage, derivation, references, gloss, translationUsages
-        case label, senses
+        case label, senses, subMeanings
     }
 
     // MARK: - Memberwise Init
@@ -624,7 +627,8 @@ struct DictionarySense: Codable, Identifiable {
         derivation: FlexibleTextField? = nil,
         references: [VerseRef]? = nil,
         gloss: String? = nil,
-        translationUsages: [TranslationUsage]? = nil
+        translationUsages: [TranslationUsage]? = nil,
+        subMeanings: [String]? = nil
     ) {
         self.id = id
         self.partOfSpeech = partOfSpeech
@@ -635,6 +639,7 @@ struct DictionarySense: Codable, Identifiable {
         self.references = references
         self.gloss = gloss
         self.translationUsages = translationUsages
+        self.subMeanings = subMeanings
     }
 
     // MARK: - Custom Decoder (handles id as String/Int, FlexibleTextField for text fields)
@@ -665,6 +670,12 @@ struct DictionarySense: Codable, Identifiable {
         translationUsages = try container.decodeIfPresent([TranslationUsage].self, forKey: .translationUsages)
 
         label = try container.decodeIfPresent(String.self, forKey: .label)
+        // Leniently: a sense whose list is malformed is still a sense. Each
+        // number trimmed, as core reads it, so a padded one still matches.
+        // A malformed item is dropped, not the list, as core keeps its strings.
+        subMeanings = (try? container.decodeIfPresent([LossyString].self, forKey: .subMeanings))?
+            .compactMap { $0.value?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
         // The senses under this one, each read alone, so a malformed one is
         // dropped and its siblings and this sense are kept. Read no deeper
         // than a lexicon may nest, as core's reader is bounded.
@@ -735,6 +746,16 @@ struct DictionarySense: Codable, Identifiable {
     /// Plain text derivation
     var derivationText: String? {
         derivation?.plainText
+    }
+}
+
+/// A string in a list, nil where the item isn't one, so the list keeps the
+/// strings it has.
+private struct LossyString: Decodable {
+    let value: String?
+
+    init(from decoder: Decoder) throws {
+        value = try? decoder.singleValueContainer().decode(String.self)
     }
 }
 
@@ -2395,6 +2416,25 @@ struct VerseAnnotationData: Codable {
     var strongs: String?        // Strong's number (e.g., "G1080", "H1234")
     var morphology: String?     // Morphology code (e.g., "V-PAI-3S")
     var lemma: String?          // Original language lemma
+    var gloss: String?          // The word's English in this verse (TAHOT, TAGNT)
+    var subKey: String?         // Lettered numbers, comma-aligned with `strongs` (H1254A); case kept
+
+    enum CodingKeys: String, CodingKey {
+        case strongs, morphology, lemma, gloss, subKey
+    }
+}
+
+extension VerseAnnotationData {
+    /// The older fields as before; the newer `gloss` and `subKey` leniently,
+    /// so one malformed tag doesn't lose the verse's every annotation.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        strongs = try container.decodeIfPresent(String.self, forKey: .strongs)
+        morphology = try container.decodeIfPresent(String.self, forKey: .morphology)
+        lemma = try container.decodeIfPresent(String.self, forKey: .lemma)
+        gloss = (try? container.decodeIfPresent(String.self, forKey: .gloss)) ?? nil
+        subKey = (try? container.decodeIfPresent(String.self, forKey: .subKey)) ?? nil
+    }
 }
 
 /// Inline annotation within verse text. `start` and `end` count code points

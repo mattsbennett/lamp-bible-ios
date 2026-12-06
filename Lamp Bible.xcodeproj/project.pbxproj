@@ -43,6 +43,7 @@
 		C0A4B0242FE8000000000001 /* CommentaryLinkReadTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A4B0232FE8000000000001 /* CommentaryLinkReadTests.swift */; };
 		C0A4B0122FE8000000000001 /* ModuleTextLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A4B0112FE8000000000001 /* ModuleTextLink.swift */; };
 		C0A4B0142FE8000000000001 /* ModuleTextLinkTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A4B0132FE8000000000001 /* ModuleTextLinkTests.swift */; };
+		C0A4B0142FE8000000005157 /* WordSubMeaningTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A4B0132FE8000000005157 /* WordSubMeaningTests.swift */; };
 		E17C00042FE6000000000001 /* BookPlaceLinkTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E17C00032FE6000000000001 /* BookPlaceLinkTests.swift */; };
 		B8210A972B549ADD008341F0 /* ViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8210A962B549ADD008341F0 /* ViewModel.swift */; };
 		B8210A9B2B549ED7008341F0 /* ChapterListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8210A9A2B549ED7008341F0 /* ChapterListView.swift */; };
@@ -266,6 +267,7 @@
 		C0A4B0232FE8000000000001 /* CommentaryLinkReadTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommentaryLinkReadTests.swift; sourceTree = "<group>"; };
 		C0A4B0112FE8000000000001 /* ModuleTextLink.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModuleTextLink.swift; sourceTree = "<group>"; };
 		C0A4B0132FE8000000000001 /* ModuleTextLinkTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModuleTextLinkTests.swift; sourceTree = "<group>"; };
+		C0A4B0132FE8000000005157 /* WordSubMeaningTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WordSubMeaningTests.swift; sourceTree = "<group>"; };
 		E17C00032FE6000000000001 /* BookPlaceLinkTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookPlaceLinkTests.swift; sourceTree = "<group>"; };
 		B8210A962B549ADD008341F0 /* ViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ViewModel.swift; sourceTree = "<group>"; };
 		B8210A9A2B549ED7008341F0 /* ChapterListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChapterListView.swift; sourceTree = "<group>"; };
@@ -725,6 +727,7 @@
 				C0A3F0032FE8000000000001 /* CommentaryFrontMatterPagesTests.swift */,
 				C0A4B0232FE8000000000001 /* CommentaryLinkReadTests.swift */,
 				C0A4B0132FE8000000000001 /* ModuleTextLinkTests.swift */,
+				C0A4B0132FE8000000005157 /* WordSubMeaningTests.swift */,
 				C1A1001B2FE1000000000003 /* DevotionalAuthoredMarkdownTests.swift */,
 				C1A1001C2FE1000000000004 /* DevotionalModuleRoundTripTests.swift */,
 				C1A1001F2FE1000000000007 /* DevotionalFolderTransferTests.swift */,
@@ -1090,6 +1093,7 @@
 				C0A3F0042FE8000000000001 /* CommentaryFrontMatterPagesTests.swift in Sources */,
 				C0A4B0242FE8000000000001 /* CommentaryLinkReadTests.swift in Sources */,
 				C0A4B0142FE8000000000001 /* ModuleTextLinkTests.swift in Sources */,
+				C0A4B0142FE8000000005157 /* WordSubMeaningTests.swift in Sources */,
 				C1A1000E2FE1000000000003 /* DevotionalAuthoredMarkdownTests.swift in Sources */,
 				C1A1000F2FE1000000000004 /* DevotionalModuleRoundTripTests.swift in Sources */,
 				C1A100122FE1000000000007 /* DevotionalFolderTransferTests.swift in Sources */,
