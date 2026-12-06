@@ -490,6 +490,11 @@ class SyncCoordinator: ObservableObject {
             libraryMoveOffered = false
             syncState = .idle
         } catch {
+            // Moved, though its first sync failed: Sync Now is what's left.
+            if error is LibrarySyncPass.MovedButNotSynced {
+                libraryMovable = false
+                libraryMoveOffered = false
+            }
             syncState = .error(error as? SyncError ?? .unknown(error))
             throw error
         }

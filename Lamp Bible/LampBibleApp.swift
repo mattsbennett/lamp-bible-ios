@@ -385,16 +385,41 @@ private struct ContentBootstrapView: View {
 /// once a sync has found one.
 private struct LibraryMoveOffer: ViewModifier {
     @ObservedObject private var sync = SyncCoordinator.shared
+    /// Why the move didn't finish. Shown, because a failure dropped in
+    /// silence read as a move made, and the offer came back at every launch.
+    @State private var failure: (title: String, message: String)?
 
     func body(content: Content) -> some View {
-        content.alert("Move to the new sync?", isPresented: $sync.libraryMoveOffered) {
-            Button("Move") {
-                Task { try? await SyncCoordinator.shared.movePhoneLibraryToNewSync() }
+        content
+            .alert("Move to the new sync?", isPresented: $sync.libraryMoveOffered) {
+                Button("Move") {
+                    Task {
+                        do {
+                            try await SyncCoordinator.shared.movePhoneLibraryToNewSync()
+                        } catch {
+                            // The type only: a WebDAV error carries the
+                            // request's URL, which can hold an access token.
+                            let moved = error as? LibrarySyncPass.MovedButNotSynced
+                            print("[LibrarySync] the library move didn't finish: \(type(of: moved?.underlying ?? error))")
+                            failure = (
+                                moved == nil ? "The move didn't finish" : "Moved, but not synced yet",
+                                error.localizedDescription
+                            )
+                        }
+                    }
+                }
+                Button("Not Now", role: .cancel) {}
+            } message: {
+                Text("Only this device has kept this library. The new sync keeps each module as its own file, so a change no longer uploads the whole library.\n\nUpdate Lamp Bible to 1.2.0 or later on your other devices first: older versions won't see changes made after the move.")
             }
-            Button("Not Now", role: .cancel) {}
-        } message: {
-            Text("Only this device has kept this library. The new sync keeps each module as its own file, so a change no longer uploads the whole library.\n\nUpdate Lamp Bible to 1.2.0 or later on your other devices first: older versions won't see changes made after the move.")
-        }
+            .alert(
+                failure?.title ?? "",
+                isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })
+            ) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(failure?.message ?? "")
+            }
     }
 }
 
