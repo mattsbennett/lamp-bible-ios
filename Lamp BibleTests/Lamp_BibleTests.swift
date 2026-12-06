@@ -8992,6 +8992,22 @@ final class TranslationIDRenameTests: XCTestCase {
     }
 }
 
+/// A saved order naming a lexicon the bundle no longer has (Dodson, dropped
+/// for the UBS Greek dictionary) passes over it: the rest keep their order.
+final class SavedLexiconOrderTests: XCTestCase {
+    func testAnOrderNamingAMissingLexiconPassesOverIt() {
+        let installed = ["strongs", "tbesg", "ubs_greek"]
+        XCTAssertEqual(
+            LampModuleSelection.ordered(installed, preferredIDs: LexiconLookup.preferredKeys(in: "dodson,strongs"), id: \.self),
+            ["strongs", "tbesg", "ubs_greek"]
+        )
+        XCTAssertEqual(
+            LampModuleSelection.ordered(installed, preferredIDs: LexiconLookup.preferredKeys(in: "dodson,tbesg,strongs"), id: \.self),
+            ["tbesg", "strongs", "ubs_greek"]
+        )
+    }
+}
+
 final class BundledLexiconTests: XCTestCase {
 
     override func setUpWithError() throws {
