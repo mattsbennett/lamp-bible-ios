@@ -326,12 +326,13 @@ final class ReaderMarkerDrawingTests: XCTestCase {
         _ verses: [TranslationVerse],
         highlights: [Int: [HighlightEntry]] = [:],
         markers: [Int: [ReaderMarker]],
-        showsCrossReferences: Bool = true
+        showsCrossReferences: Bool = true,
+        onShowStrongs: @escaping (AnnotatedWord) -> Void = { _ in }
     ) async throws -> (UIWindow, UITextView, ChapterTextView.Coordinator) {
         let reader = ChapterTextView(
             verses: verses, headings: [], fontSize: 22, bookName: "John", chapter: verses[0].chapter,
             showBookTitle: false, showStrongsHints: true, highlightsByVerse: highlights,
-            onAddNote: { _ in }, onShowStrongs: { _ in },
+            onAddNote: { _ in }, onShowStrongs: onShowStrongs,
             scrollToVerseId: .constant(nil), positionTracker: VersePositionTracker(),
             onScrollToPosition: nil, onPositionsCalculated: nil, isUserScrolling: false,
             markers: markers, showsCrossReferenceMarkers: showsCrossReferences
@@ -583,6 +584,85 @@ final class ReaderMarkerDrawingTests: XCTestCase {
         let markerRect = glyphRect(range.location + line - 1)
         let lastWordRect = glyphRect(range.location + line - 2)
         XCTAssertEqual(markerRect.midY, lastWordRect.midY, accuracy: lastWordRect.height / 2)
+    }
+
+    /// A tap the test places, through the reader's own handler.
+    private final class TapAt: UITapGestureRecognizer {
+        let point: CGPoint
+
+        init(_ point: CGPoint) {
+            self.point = point
+            super.init(target: nil, action: nil)
+        }
+
+        override func location(in view: UIView?) -> CGPoint { point }
+    }
+
+    /// A lookup over several words is marked whole from any of its words
+    /// a tap opens it from: a highlight's edge inside it, and red letters
+    /// that begin inside it, change its attributes and not the lookup.
+    /// The next word, a lookup of its own, stays bare, and the mark goes
+    /// when the entry does. (A tap inside a highlight opens the
+    /// highlight's panel instead, whose Look Up marks nothing.)
+    func testALookupOverSeveralWordsIsMarkedWholeAcrossItsAttributeEdges() async throws {
+        func tagged(_ number: Int) -> TranslationVerse {
+            verse(number, "In the beginning God created the heavens", book: 1, chapter: 1, annotations: [
+                VerseAnnotation(type: .strongs, start: 0, end: 16, text: nil, data: VerseAnnotationData(strongs: "H7225")),
+                VerseAnnotation(type: .strongs, start: 17, end: 20, text: nil, data: VerseAnnotationData(strongs: "H430")),
+                VerseAnnotation(type: .redLetter, start: 3, end: 28, text: nil, data: nil),
+            ])
+        }
+        // A highlight from "beginning" on, after the words tapped; and one
+        // over "In the", before them.
+        let after = tagged(1), before = tagged(2)
+        let highlights = [
+            after.ref: [HighlightEntry(setId: "test", ref: after.ref, sc: 7, ec: 20)],
+            before.ref: [HighlightEntry(setId: "test", ref: before.ref, sc: 0, ec: 6)],
+        ]
+        var opened: [AnnotatedWord] = []
+        let (window, textView, coordinator) = try await host(
+            [after, before], highlights: highlights, markers: [:], onShowStrongs: { opened.append($0) }
+        )
+        defer { window.isHidden = true }
+        let string = textView.attributedText.string as NSString
+        let thick = NSUnderlineStyle.thick.rawValue
+        func underline(at index: Int) -> Int? {
+            textView.textStorage.attribute(.underlineStyle, at: index, effectiveRange: nil) as? Int
+        }
+        for (verse, offsets) in [(after, [0, 4]), (before, [10])] {
+            let range = try XCTUnwrap(coordinator.verseTextRanges[verse.ref])
+            let lookup = NSRange(location: range.location, length: 16)
+            let god = NSRange(location: range.location + 17, length: 3)
+            XCTAssertEqual(string.substring(with: lookup), "In the beginning")
+            for offset in offsets {
+                // Its attributes change inside it: the tap's own run is part of it.
+                var tappedRun = NSRange()
+                _ = textView.attributedText.attributes(at: lookup.location + offset, effectiveRange: &tappedRun)
+                XCTAssertNotEqual(tappedRun, lookup, "a fixture whose lookup is parted")
+                let glyphs = textView.layoutManager.glyphRange(
+                    forCharacterRange: NSRange(location: lookup.location + offset, length: 1), actualCharacterRange: nil
+                )
+                let rect = textView.layoutManager.boundingRect(forGlyphRange: glyphs, in: textView.textContainer)
+                coordinator.handleTap(TapAt(CGPoint(
+                    x: rect.midX + textView.textContainerInset.left, y: rect.midY + textView.textContainerInset.top
+                )))
+                XCTAssertEqual(opened.last?.strongs, ["H7225"], "verse \(verse.verse), tapped at \(offset)")
+                for index in lookup.location..<NSMaxRange(lookup) {
+                    XCTAssertEqual(
+                        underline(at: index), thick,
+                        "verse \(verse.verse), tapped at \(offset): \(string.substring(with: NSRange(location: index, length: 1))) at \(index - lookup.location)"
+                    )
+                }
+                for index in god.location..<NSMaxRange(god) {
+                    XCTAssertNotEqual(underline(at: index), thick, "God is another lookup")
+                }
+                coordinator.clearLookedUpWord()
+                for index in lookup.location..<NSMaxRange(lookup) {
+                    XCTAssertNotEqual(underline(at: index), thick, "put back")
+                }
+            }
+        }
+        XCTAssertEqual(opened.count, 3)
     }
 }
 
