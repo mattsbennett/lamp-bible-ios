@@ -46,6 +46,10 @@ enum LampbibleURL {
             // A commentary place opens its note through `CommentaryLinkOpener`
             // (`ModuleTextLink.commentaryPlace`), asked before this.
             return nil
+        case .dictionaryEntry:
+            // A dictionary article's link: opened once the phone draws
+            // articles (core's lexicon 3.1, P3).
+            return nil
         }
     }
 

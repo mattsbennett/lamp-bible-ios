@@ -73,6 +73,12 @@ enum ModuleTextLink: Equatable, Sendable {
             self = .writing(id: id)
         case .book, .reader(nil, _), .section, .moduleFile, .dataFile:
             self = .nothing
+        case .dictionaryEntry:
+            // A dictionary article's link to another (core's lexicon 3.1,
+            // `LexiconArticlesPlan.md`): opened once the phone draws
+            // articles (P3). Until then nothing opens, as on a build that
+            // predates it.
+            self = .nothing
         }
     }
 
