@@ -1271,7 +1271,10 @@ struct ChapterTextView: UIViewRepresentable {
         }
 
         /// The word whose lexicon entry is open, marked in the text so the
-        /// dimmed page behind the sheet still shows which word it is.
+        /// dimmed page behind the sheet still shows which word it is: in the
+        /// original-language purple, as the Mac marks it, since the words
+        /// are what the lexicon answers and the accent among scripture's
+        /// words reads as part of the words of Christ (ColorRules.md).
         private var lookedUpWordRange: NSRange?
         private var clearLookedUpObserver: NSObjectProtocol?
 
@@ -1285,9 +1288,9 @@ struct ChapterTextView: UIViewRepresentable {
             let storage = textView.textStorage
             lookedUpWordOriginal = storage.attributedSubstring(from: range)
             storage.addAttributes([
-                .backgroundColor: (UIColor(named: "AccentColor") ?? .systemRed).withAlphaComponent(0.30),
+                .backgroundColor: UIColor.lampOriginalLanguage.withAlphaComponent(0.30),
                 .underlineStyle: NSUnderlineStyle.thick.rawValue,
-                .underlineColor: UIColor(named: "AccentColor") ?? .systemRed,
+                .underlineColor: UIColor.lampOriginalLanguage,
             ], range: range)
             lookedUpWordRange = range
             if clearLookedUpObserver == nil {
