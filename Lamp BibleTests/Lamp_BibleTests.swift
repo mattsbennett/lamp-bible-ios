@@ -6535,6 +6535,39 @@ final class ICloudLibraryPassTests: XCTestCase {
         XCTAssertEqual(notes, ["a"])
     }
 
+    /// The bundle is written before the first sync runs, so a sync that
+    /// fails then leaves the library moved, and says so.
+    func testAMoveWhoseFirstSyncFailsSaysTheLibraryMoved() async throws {
+        try seedPhoneLibrary()
+        struct Offline: Error {}
+
+        do {
+            try await LibrarySyncPass.movePhoneLibrary(storage: storage) { _ in throw Offline() }
+            XCTFail("expected the first sync's failure")
+        } catch let error as LibrarySyncPass.MovedButNotSynced {
+            XCTAssertTrue(error.underlying is Offline)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: root.appendingPathComponent(LampSyncSettingsStore.path).path
+        ))
+        let pass = LibrarySyncPass(storage: storage, source: storage.librarySource)
+        guard case .synced = try await pass.run() else { return XCTFail("expected the next sync to run") }
+    }
+
+    /// A bundle the server took but couldn't show back has still been written.
+    func testAMoveWhoseClaimIsUnconfirmedSaysTheLibraryMoved() async throws {
+        do {
+            try await LibrarySyncPass.movePhoneLibrary(
+                storage: storage,
+                claim: { _ in throw LampSyncConditionalWrite.Unconfirmed(path: LampSyncSettingsStore.path) },
+                sync: { _ in XCTFail("no sync after an unconfirmed claim"); return .phoneLibrary }
+            )
+            XCTFail("expected the claim's failure")
+        } catch let error as LibrarySyncPass.MovedButNotSynced {
+            XCTAssertTrue(error.underlying is LampSyncConditionalWrite.Unconfirmed)
+        }
+    }
+
     /// An older Lamp Bible on iCloud Drive never reads the bundle and keeps
     /// writing the old settings file; the pass notices the file moving.
     func testAnOlderDeviceStillWritingTheOldSettingsFileIsNoticed() async throws {

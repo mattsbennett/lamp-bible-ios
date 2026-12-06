@@ -1876,11 +1876,34 @@ extension LibrarySyncPass {
     /// Moves a library only this device kept onto the settings bundle, once
     /// the person has agreed: claims it, then runs the pass, which adopts
     /// every file and compares it by value. Core refuses a library the Mac
-    /// kept, writing nothing.
+    /// kept, writing nothing. A pass that fails after the claim throws
+    /// `MovedButNotSynced`: the library has moved, and moving it again is
+    /// not what to try. So does a claim the server took but couldn't confirm.
     @discardableResult
-    static func movePhoneLibrary(storage: any LibraryEndpoint) async throws -> Outcome {
-        _ = try await LampSyncSettingsStore.migratePhoneLibrary(in: storage)
-        return try await runIfMigrated(storage: storage)
+    static func movePhoneLibrary(
+        storage: any LibraryEndpoint,
+        claim: (any LibraryEndpoint) async throws -> Void = { _ = try await LampSyncSettingsStore.migratePhoneLibrary(in: $0) },
+        sync: (any LibraryEndpoint) async throws -> Outcome = { try await LibrarySyncPass.runIfMigrated(storage: $0) }
+    ) async throws -> Outcome {
+        do {
+            try await claim(storage)
+        } catch let unconfirmed as LampSyncConditionalWrite.Unconfirmed {
+            throw MovedButNotSynced(underlying: unconfirmed)
+        }
+        do {
+            return try await sync(storage)
+        } catch {
+            throw MovedButNotSynced(underlying: error)
+        }
+    }
+
+    /// A move whose bundle was written but whose first sync didn't finish.
+    struct MovedButNotSynced: LocalizedError {
+        let underlying: any Error
+
+        var errorDescription: String? {
+            "The library has moved to the new sync, but its first sync didn't finish: \(underlying.localizedDescription) Tap Sync Now in Settings to try again."
+        }
     }
 
     /// Whether this device holds anything the server has not seen: settings,
