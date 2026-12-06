@@ -81,6 +81,7 @@
 			<key>UTTypeConformsTo</key>
 			<array>
 				<string>public.data</string>
+				<string>public.content</string>
 			</array>
 			<key>UTTypeDescription</key>
 			<string>Lamp Bible File</string>
@@ -97,7 +98,7 @@
 					<string>lamp</string>
 				</array>
 				<key>public.mime-type</key>
-				<string>application/octet-stream</string>
+				<string>application/x-lamp-bible</string>
 			</dict>
 		</dict>
 		<dict>
