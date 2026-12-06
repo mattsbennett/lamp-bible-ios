@@ -13709,3 +13709,246 @@ final class TipTapEditorCoordinatorTests: XCTestCase {
         XCTAssertEqual(webView.scripts.filter { $0.contains("switchToRichText") }.count, 1)
     }
 }
+
+// MARK: - Sharing a module from the library
+
+extension CompiledModuleLandingTests {
+    /// A library holding `<folder>/<id>.lamp`, a book compiled without its
+    /// pictures as the library keeps it, or carrying `carried` as a phone
+    /// may have left it, and the pictures `inLibrary` beside it, under
+    /// `root`.
+    private static func sharedBook(
+        id: String, inLibrary: [(String, Data)], carried: [(String, Data)] = [], in root: URL
+    ) throws -> (store: LampSyncDirectoryStore, path: String, held: URL) {
+        let source = root.appendingPathComponent("source", isDirectory: true)
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        let heavy = try carrying(bookNamingPictures(id: id), id: id, files: carried, in: source)
+        let library = root.appendingPathComponent("library", isDirectory: true)
+        let path = "\(ModuleType.book.libraryFolder)/\(id).lamp"
+        let held = library.appendingPathComponent(path)
+        try FileManager.default.createDirectory(at: held.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: carried.isEmpty ? source.appendingPathComponent("plain/\(id).lamp") : heavy, to: held)
+        for (name, bytes) in inLibrary {
+            let place = library.appendingPathComponent(try LampSyncFolderLayout.bookMediaPath(moduleID: id, path: name))
+            try FileManager.default.createDirectory(at: place.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try bytes.write(to: place)
+        }
+        return (LampSyncDirectoryStore(root: library), path, held)
+    }
+
+    /// A library on a store that ignores case, as an iCloud folder or some
+    /// WebDAV servers do: a file is read under any spelling of its name.
+    private struct CaseBlindStore: LampSyncRemoteStore {
+        let inner: LampSyncDirectoryStore
+
+        private func spelled(_ path: String) async throws -> String {
+            let parent = (path as NSString).deletingLastPathComponent
+            let name = (path as NSString).lastPathComponent
+            return try await inner.list(directory: parent)?
+                .first { $0.name.caseInsensitiveCompare(name) == .orderedSame }?.path ?? path
+        }
+
+        func list(directory: String) async throws -> [LampSyncRemoteEntry]? { try await inner.list(directory: directory) }
+        func read(path: String) async throws -> LampSyncRemoteFile? { try await inner.read(path: spelled(path)) }
+        func read(path: String, into url: URL) async throws -> LampSyncDownloadedFile? {
+            try await inner.read(path: spelled(path), into: url)
+        }
+        func revision(path: String) async throws -> String? { try await inner.revision(path: spelled(path)) }
+        func write(_ data: Data, to path: String, condition: LampSyncWriteCondition) async throws -> String? {
+            try await inner.write(data, to: path, condition: condition)
+        }
+        func write(fileAt url: URL, to path: String, condition: LampSyncWriteCondition) async throws -> String? {
+            try await inner.write(fileAt: url, to: path, condition: condition)
+        }
+        func delete(path: String, condition: LampSyncWriteCondition) async throws {
+            try await inner.delete(path: path, condition: condition)
+        }
+        func readPrefix(path: String, count: Int) async throws -> LampSyncRemoteFile? {
+            try await inner.readPrefix(path: spelled(path), count: count)
+        }
+    }
+
+    private static func scratchFolder() throws -> URL {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder
+    }
+
+    /// The library keeps a book's pictures beside it, so the copy shared
+    /// carries those the library holds, in folders too, for whoever imports
+    /// it to get them; one not there is left out.
+    func testASharedBookCarriesThePicturesTheLibraryKeeps() async throws {
+        let id = "shared-\(UUID().uuidString.prefix(8).lowercased())"
+        let root = try Self.scratchFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = try Self.sharedBook(id: id, inLibrary: [("figures/one.png", Self.firstPicture)], in: root)
+
+        let prepared = try await ModuleSharing.write(
+            moduleID: id, type: .book, name: "B", libraryPath: library.path, from: library.store,
+            into: root.appendingPathComponent("out", isDirectory: true)
+        )
+
+        XCTAssertEqual(prepared.file.lastPathComponent, "\(id).lamp")
+        XCTAssertEqual(prepared.media?.files, 1)
+        XCTAssertEqual(prepared.media?.missing, 1)
+        let unpacked = root.appendingPathComponent("check.sqlite")
+        try LampZlib.decompress(fileAt: prepared.file, to: unpacked)
+        let queue = try DatabaseQueue(path: unpacked.path)
+        let rows = try await queue.read { try Row.fetchAll($0, sql: "SELECT path, bytes FROM module_media") }
+        try queue.close()
+        XCTAssertEqual(rows.map { $0["path"] as String }, ["figures/one.png"])
+        XCTAssertEqual(rows.map { $0["bytes"] as Data }, [Self.firstPicture])
+    }
+
+    /// A picture the library can't give, a folder in its place, is left out
+    /// and the module still goes with the rest.
+    func testAPictureTheLibraryCantGiveIsLeftOut() async throws {
+        let id = "shared-\(UUID().uuidString.prefix(8).lowercased())"
+        let root = try Self.scratchFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = try Self.sharedBook(id: id, inLibrary: [("figures/one.png", Self.firstPicture)], in: root)
+        let folder = library.store.root.appendingPathComponent(try LampSyncFolderLayout.bookMediaPath(moduleID: id, path: "two.png"))
+        try FileManager.default.createDirectory(at: folder.appendingPathComponent("inside"), withIntermediateDirectories: true)
+
+        let prepared = try await ModuleSharing.write(
+            moduleID: id, type: .book, name: "B", libraryPath: library.path, from: library.store,
+            into: root.appendingPathComponent("out")
+        )
+
+        XCTAssertEqual(prepared.media?.files, 1)
+    }
+
+    /// With none of its pictures in the library, its copy goes as it is.
+    func testASharedBookWithNoPicturesInTheLibraryIsTheLibrarysCopy() async throws {
+        let id = "shared-\(UUID().uuidString.prefix(8).lowercased())"
+        let root = try Self.scratchFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = try Self.sharedBook(id: id, inLibrary: [], in: root)
+
+        let prepared = try await ModuleSharing.write(
+            moduleID: id, type: .book, name: "B", libraryPath: library.path, from: library.store,
+            into: root.appendingPathComponent("out")
+        )
+
+        XCTAssertNil(prepared.media)
+        XCTAssertEqual(try Data(contentsOf: prepared.file), try Data(contentsOf: library.held))
+    }
+
+    /// A library copy that still carries its pictures, as one a phone took
+    /// in before a Mac republished it without, goes as it is: never rebuilt
+    /// from the files beside it.
+    func testALibraryCopyCarryingItsPicturesGoesAsItIs() async throws {
+        let id = "shared-\(UUID().uuidString.prefix(8).lowercased())"
+        let root = try Self.scratchFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = try Self.sharedBook(
+            id: id, inLibrary: [("two.png", Self.secondPicture)],
+            carried: [("figures/one.png", Self.firstPicture), ("two.png", Self.secondPicture)], in: root
+        )
+
+        let prepared = try await ModuleSharing.write(
+            moduleID: id, type: .book, name: "B", libraryPath: library.path, from: library.store,
+            into: root.appendingPathComponent("out")
+        )
+
+        XCTAssertNil(prepared.media)
+        XCTAssertEqual(try Data(contentsOf: prepared.file), try Data(contentsOf: library.held))
+    }
+
+    /// A commentary's picture goes only under the spelling the library
+    /// holds it by, as its sync takes it: one named `plate.png` is not sent
+    /// with the bytes of `Plate.png`, which a store that ignores case gives
+    /// for it.
+    func testACommentarysPictureIsSentOnlyUnderItsOwnSpelling() async throws {
+        let id = "shared-\(UUID().uuidString.prefix(8).lowercased())"
+        let root = try Self.scratchFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let json = #"""
+        {"meta": {"schemaVersion": "2.3", "id": "\#(id)", "type": "commentary", "seriesAbbrev": "S",
+                  "seriesFull": "S", "title": "C"},
+         "book": "John", "bookNumber": 43,
+         "media": [
+           {"id": "kept", "type": "image", "filename": "kept.png", "mimeType": "image/png"},
+           {"id": "plate", "type": "image", "filename": "plate.png", "mimeType": "image/png"}],
+         "chapters": [{"chapter": 1, "verses": [{"sv": 43001001, "commentary": {"text": "T."}}]}]}
+        """#
+        let source = root.appendingPathComponent("source", isDirectory: true)
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        let compiled = source.appendingPathComponent("\(id).lamp")
+        _ = try LampModuleCompiler().compile(data: Data(json.utf8), sourceFilename: "\(id).json", destinationURL: compiled)
+        let library = root.appendingPathComponent("library", isDirectory: true)
+        let path = "\(ModuleType.commentary.libraryFolder)/\(id).lamp"
+        try FileManager.default.createDirectory(
+            at: library.appendingPathComponent(path).deletingLastPathComponent(), withIntermediateDirectories: true
+        )
+        try FileManager.default.copyItem(at: compiled, to: library.appendingPathComponent(path))
+        for (name, bytes) in [("kept.png", Self.firstPicture), ("Plate.png", Self.secondPicture)] {
+            let place = library.appendingPathComponent(try LampSyncFolderLayout.commentaryMediaPath(moduleID: id, filename: name))
+            try FileManager.default.createDirectory(at: place.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try bytes.write(to: place)
+        }
+
+        let prepared = try await ModuleSharing.write(
+            moduleID: id, type: .commentary, name: "C", libraryPath: path,
+            from: CaseBlindStore(inner: LampSyncDirectoryStore(root: library)), into: root.appendingPathComponent("out")
+        )
+
+        XCTAssertEqual(prepared.media?.files, 1)
+        XCTAssertEqual(prepared.media?.missing, 1)
+    }
+
+    /// The file sync recorded is the one fetched: by this device's spelling,
+    /// or a server's that keeps another case; none where sync never took it
+    /// from this library, or where two spellings leave no telling which.
+    func testASharedModuleIsFetchedFromThePathSyncRecorded() {
+        XCTAssertEqual(ModuleSharing.recordedPath("Books/study.lamp", among: ["Books/study.lamp"]), "Books/study.lamp")
+        XCTAssertEqual(ModuleSharing.recordedPath("Books/study.lamp", among: ["Books/Study.LAMP"]), "Books/Study.LAMP")
+        XCTAssertEqual(
+            ModuleSharing.recordedPath("Books/study.lamp", among: ["Books/study.lamp", "Books/Study.lamp"]),
+            "Books/study.lamp"
+        )
+        XCTAssertNil(ModuleSharing.recordedPath("Books/study.lamp", among: ["Books/Study.lamp", "Books/STUDY.lamp"]))
+        XCTAssertNil(ModuleSharing.recordedPath("Books/study.lamp", among: ["Commentaries/study.lamp"]))
+    }
+
+    /// A module the library doesn't hold is refused, and nothing is left
+    /// behind.
+    func testAModuleNotInTheLibraryIsNotSharedAndLeavesNothing() async throws {
+        let id = "shared-\(UUID().uuidString.prefix(8).lowercased())"
+        let root = try Self.scratchFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = try Self.sharedBook(id: id, inLibrary: [], in: root)
+        let out = root.appendingPathComponent("out", isDirectory: true)
+
+        do {
+            _ = try await ModuleSharing.write(
+                moduleID: "other", type: .book, name: "Other",
+                libraryPath: "\(ModuleType.book.libraryFolder)/other.lamp", from: library.store, into: out
+            )
+            XCTFail("shared a module the library doesn't hold")
+        } catch {
+            XCTAssertEqual(error as? ModuleSharing.Failure, .notInLibrary("Other"))
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: out.path), [])
+    }
+
+    /// The library's file at the module's path holding another module is
+    /// never sent in its name.
+    func testTheLibrarysCopyOfAnotherModuleIsNotShared() async throws {
+        let id = "shared-\(UUID().uuidString.prefix(8).lowercased())"
+        let root = try Self.scratchFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = try Self.sharedBook(id: id, inLibrary: [], in: root)
+        let out = root.appendingPathComponent("out", isDirectory: true)
+
+        do {
+            _ = try await ModuleSharing.write(
+                moduleID: "else", type: .book, name: "Else", libraryPath: library.path, from: library.store, into: out
+            )
+            XCTFail("shared another module under this one's name")
+        } catch {
+            XCTAssertEqual(error as? ModuleSharing.Failure, .notThisModule("Else"))
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: out.path), [])
+    }
+}

@@ -95,6 +95,7 @@
 		B85B89B12F1F1285004B4F61 /* DevotionalMediaStorage.swift in Sources */ = {isa = PBXBuildFile; fileRef = B85B89AE2F1F1285004B4F61 /* DevotionalMediaStorage.swift */; };
 		B85B89B22F1F1285004B4F61 /* DevotionalSharingManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = B85B89AF2F1F1285004B4F61 /* DevotionalSharingManager.swift */; };
 		B85B89B32F1F1285004B4F61 /* ModuleMediaStorage.swift in Sources */ = {isa = PBXBuildFile; fileRef = B85B89B02F1F1285004B4F61 /* ModuleMediaStorage.swift */; };
+		B8C0DE022F90000100A1B2C3 /* ModuleSharing.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8C0DE012F90000100A1B2C3 /* ModuleSharing.swift */; };
 		B85B89B62F1F2A20004B4F61 /* AudioRecorderSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B85B89B52F1F2A20004B4F61 /* AudioRecorderSheet.swift */; };
 		B85B89B72F1F2A20004B4F61 /* AudioBlockView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B85B89B42F1F2A20004B4F61 /* AudioBlockView.swift */; };
 		B85B89C02F21E000004B4F61 /* HighlightModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = B85B89BF2F21E000004B4F61 /* HighlightModels.swift */; };
@@ -317,6 +318,7 @@
 		B85B89AE2F1F1285004B4F61 /* DevotionalMediaStorage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevotionalMediaStorage.swift; sourceTree = "<group>"; };
 		B85B89AF2F1F1285004B4F61 /* DevotionalSharingManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevotionalSharingManager.swift; sourceTree = "<group>"; };
 		B85B89B02F1F1285004B4F61 /* ModuleMediaStorage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModuleMediaStorage.swift; sourceTree = "<group>"; };
+		B8C0DE012F90000100A1B2C3 /* ModuleSharing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModuleSharing.swift; sourceTree = "<group>"; };
 		B85B89B42F1F2A20004B4F61 /* AudioBlockView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioBlockView.swift; sourceTree = "<group>"; };
 		B85B89B52F1F2A20004B4F61 /* AudioRecorderSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioRecorderSheet.swift; sourceTree = "<group>"; };
 		B85B89BF2F21E000004B4F61 /* HighlightModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HighlightModels.swift; sourceTree = "<group>"; };
@@ -506,6 +508,7 @@
 				B85B89AE2F1F1285004B4F61 /* DevotionalMediaStorage.swift */,
 				B85B89AF2F1F1285004B4F61 /* DevotionalSharingManager.swift */,
 				B85B89B02F1F1285004B4F61 /* ModuleMediaStorage.swift */,
+				B8C0DE012F90000100A1B2C3 /* ModuleSharing.swift */,
 			);
 			path = Data;
 			sourceTree = "<group>";
@@ -1037,6 +1040,7 @@
 				B85B89B12F1F1285004B4F61 /* DevotionalMediaStorage.swift in Sources */,
 				B85B89B22F1F1285004B4F61 /* DevotionalSharingManager.swift in Sources */,
 				B85B89B32F1F1285004B4F61 /* ModuleMediaStorage.swift in Sources */,
+				B8C0DE022F90000100A1B2C3 /* ModuleSharing.swift in Sources */,
 				B85B896E2F17410C004B4F61 /* UserDatabase.swift in Sources */,
 				B85B89702F17411A004B4F61 /* UserModels.swift in Sources */,
 				B85B89982F1C73D7004B4F61 /* SyncProvider.swift in Sources */,

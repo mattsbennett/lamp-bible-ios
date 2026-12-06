@@ -968,6 +968,13 @@ struct ModuleManagerView: View {
                     exportModuleToMarkdown(userModule)
                 }
             },
+            // By kind: a book marked editable is still one someone installed.
+            onShare: (displayModule.isBundled || !ModuleSharing.canShare(displayModule.type)) ? nil : {
+                ModuleSharePresenter.share(
+                    moduleID: ModuleInfo.moduleID(of: displayModule), type: displayModule.type,
+                    name: displayModule.name
+                )
+            },
             onDelete: (displayModule.isBundled || displayModule.isDefaultCollection) ? nil : {
                 if let userModule = displayModule.userModule {
                     Task { await deleteModule(userModule) }
@@ -1633,6 +1640,8 @@ struct ModuleRow: View {
     var missing: MissingModule? = nil
     var onEdit: (() -> Void)? = nil
     var onMarkdownExport: (() -> Void)? = nil
+    /// Sends the module to someone, as a `.lamp` (`ModuleSharing`).
+    var onShare: (() -> Void)? = nil
     var onDelete: (() -> Void)? = nil
     var onReset: (() -> Void)? = nil
     var onSync: (() -> Void)? = nil
@@ -1695,6 +1704,14 @@ struct ModuleRow: View {
                         onSync?()
                     } label: {
                         Label("Sync", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                }
+
+                if let onShare {
+                    Button {
+                        onShare()
+                    } label: {
+                        Label("Share", systemImage: "square.and.arrow.up")
                     }
                 }
 
@@ -2363,7 +2380,15 @@ struct CommentarySeriesDetailView: View {
                 // Books section
                 Section(header: Text("Volumes (\(series.bookCount))")) {
                     ForEach(Array(series.books.enumerated()), id: \.element.id) { index, book in
-                        CommentaryBookRow(book: book, onDelete: onDelete != nil ? {
+                        // A series installed as one file holds every volume:
+                        // shared from any of them, it goes whole, and says so.
+                        let wholeSeries = series.books.filter { $0.moduleId == book.moduleId }.count > 1
+                        CommentaryBookRow(book: book, sharesWholeSeries: wholeSeries, onShare: series.isBundled ? nil : {
+                            ModuleSharePresenter.share(
+                                moduleID: book.moduleId, type: .commentary,
+                                name: wholeSeries ? series.displayName : book.title ?? series.displayName
+                            )
+                        }, onDelete: onDelete != nil ? {
                             bookToDelete = book
                         } : nil)
                         .listRowSeparator(index == series.books.count - 1 ? .hidden : .visible, edges: .bottom)
@@ -2502,6 +2527,10 @@ struct SeriesMetadataRow: View {
 
 struct CommentaryBookRow: View {
     let book: CommentaryBook
+    /// The volume is one of a series installed as one file, which Share
+    /// sends whole.
+    var sharesWholeSeries = false
+    var onShare: (() -> Void)? = nil
     var onDelete: (() -> Void)?
 
     private var bookName: String {
@@ -2537,12 +2566,21 @@ struct CommentaryBookRow: View {
 
             Spacer()
 
-            if onDelete != nil {
+            if onShare != nil || onDelete != nil {
                 Menu {
-                    Button(role: .destructive) {
-                        onDelete?()
-                    } label: {
-                        Label("Delete", systemImage: "trash")
+                    if let onShare {
+                        Button {
+                            onShare()
+                        } label: {
+                            Label(sharesWholeSeries ? "Share Series" : "Share", systemImage: "square.and.arrow.up")
+                        }
+                    }
+                    if let onDelete {
+                        Button(role: .destructive) {
+                            onDelete()
+                        } label: {
+                            Label("Delete", systemImage: "trash")
+                        }
                     }
                 } label: {
                     Image(systemName: "ellipsis")
@@ -2690,6 +2728,13 @@ struct DictionaryModuleRow: View {
             // Show delete menu for non-bundled modules
             if !module.isBundled, onDelete != nil {
                 Menu {
+                    Button {
+                        ModuleSharePresenter.share(
+                            moduleID: module.id, type: module.type, name: module.name
+                        )
+                    } label: {
+                        Label("Share", systemImage: "square.and.arrow.up")
+                    }
                     Button(role: .destructive) {
                         onDelete?()
                     } label: {
