@@ -66,6 +66,9 @@ final class ModuleTextLinkTests: XCTestCase {
             "lampbible://today",
             "lampbible://book-footnote/",
             "lampbible://nowhere-at-all",
+            // A dictionary article's link (core's lexicon 3.1), until the
+            // phone draws articles.
+            "lampbible://dictionary?module=DNTB&entry=temple",
         ] {
             XCTAssertEqual(try Self.link(string), .nothing, string)
         }
