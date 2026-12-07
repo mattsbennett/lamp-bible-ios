@@ -14100,3 +14100,106 @@ extension CompiledModuleLandingTests {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: out.path), [])
     }
 }
+
+/// Pull to refresh waits for a pass that began after the pull, so the list
+/// read after it has what other devices changed.
+@MainActor
+final class PullToRefreshSyncTests: XCTestCase {
+    private final class Passes {
+        var ended = 0
+        var running = false
+        var queued = 0
+    }
+
+    /// With no pass running, the pull's own pass is the one, and nothing more
+    /// is asked for.
+    func testAPullWithNoPassRunningRunsOne() async {
+        let passes = Passes()
+        var ran = 0
+        await SyncCoordinator.passForRefresh(
+            run: { ran += 1; passes.ended += 1 },
+            queueAnother: { passes.queued += 1 },
+            isRunning: { passes.running },
+            passesEnded: { passes.ended },
+            limit: .seconds(5), poll: .milliseconds(10)
+        )
+        XCTAssertEqual(ran, 1)
+        XCTAssertEqual(passes.queued, 0)
+    }
+
+    /// A poll's pass running when the pull comes may have read the library
+    /// before the change: the pull asks for the one after it and waits for
+    /// that one too, not just the one running.
+    func testAPullDuringAPassWaitsForTheOneAfterIt() async {
+        let passes = Passes()
+        passes.running = true
+        let ending = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(100))
+            passes.ended += 1
+            try? await Task.sleep(for: .milliseconds(200))
+            passes.ended += 1
+            passes.running = false
+        }
+        await SyncCoordinator.passForRefresh(
+            run: { throw SyncError.alreadyRunning },
+            queueAnother: { passes.queued += 1 },
+            isRunning: { passes.running },
+            passesEnded: { passes.ended },
+            limit: .seconds(5), poll: .milliseconds(10)
+        )
+        XCTAssertEqual(passes.queued, 1)
+        XCTAssertEqual(passes.ended, 2, "The pull ended before the pass after the running one")
+        await ending.value
+    }
+
+    /// Another sync starting, with no pass yet running, is one that began
+    /// after the pull: its end is enough.
+    func testAPullDuringASyncNotYetPassingWaitsForItsPass() async {
+        let passes = Passes()
+        let ending = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(100))
+            passes.ended += 1
+        }
+        let start = ContinuousClock.now
+        await SyncCoordinator.passForRefresh(
+            run: { throw SyncError.backendTransitionInProgress },
+            queueAnother: { passes.queued += 1 },
+            isRunning: { passes.running },
+            passesEnded: { passes.ended },
+            limit: .seconds(5), poll: .milliseconds(10)
+        )
+        XCTAssertEqual(passes.ended, 1)
+        // Its pass's end let the pull go, not the limit.
+        XCTAssertLessThan(ContinuousClock.now - start, .seconds(3))
+        await ending.value
+    }
+
+    /// A pass that never ends holds the pull only so long.
+    func testAPullGivesUpWaitingAfterItsLimit() async {
+        let passes = Passes()
+        passes.running = true
+        let start = ContinuousClock.now
+        await SyncCoordinator.passForRefresh(
+            run: { throw SyncError.alreadyRunning },
+            queueAnother: { passes.queued += 1 },
+            isRunning: { passes.running },
+            passesEnded: { passes.ended },
+            limit: .milliseconds(200), poll: .milliseconds(10)
+        )
+        XCTAssertLessThan(ContinuousClock.now - start, .seconds(2))
+        XCTAssertEqual(passes.queued, 1)
+    }
+
+    /// A pass that fails isn't waited out again.
+    func testAPullWhosePassFailsDoesNotWait() async {
+        let passes = Passes()
+        await SyncCoordinator.passForRefresh(
+            run: { throw SyncError.notConfigured },
+            queueAnother: { passes.queued += 1 },
+            isRunning: { passes.running },
+            passesEnded: { passes.ended },
+            limit: .seconds(5), poll: .milliseconds(10)
+        )
+        XCTAssertEqual(passes.queued, 0)
+    }
+}
