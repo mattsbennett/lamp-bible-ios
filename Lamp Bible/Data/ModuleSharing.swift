@@ -45,6 +45,69 @@ enum ModuleSharing {
         /// The pictures and recordings put back in, for a book or commentary
         /// whose library holds any.
         let media: LampModuleMediaExport?
+        /// What of them doesn't go, said before the file is sent. Nil when
+        /// everything the module names goes with it.
+        var leftOut: LeftOut? = nil
+    }
+
+    /// Media files a book or commentary names that its shared copy goes
+    /// without. The sender is told before it is sent, since whoever imports
+    /// it can't get them from it.
+    enum LeftOut: Equatable {
+        /// Some or all are missing (`missing`), or are ones an import would
+        /// refuse (`notCarried`); `files` went. Of those missing, `failed`
+        /// are ones whose download failed, which the library may hold.
+        case notAll(LampModuleMediaExport, failed: Int = 0)
+        /// More than an import takes, so none go.
+        case tooMany(LampModuleMediaExport)
+        /// Its text isn't UTF-8, so none of those the library holds for it
+        /// can go inside it.
+        case notUTF8
+        /// Which it names couldn't be read, so none of those the library
+        /// holds for it go.
+        case unreadable
+    }
+
+    /// What the sender is asked before a copy that goes without some of its
+    /// media files is sent, in the Mac export's words.
+    nonisolated static func question(_ leftOut: LeftOut, locale: Locale = .autoupdatingCurrent) -> (title: String, message: String) {
+        func files(_ n: Int) -> String {
+            n == 1 ? "1 media file" : "\(n.formatted(.number.locale(locale))) media files"
+        }
+        let none = "Share Without Its Media Files?"
+        let sync = "Media files imported here reach your library when it syncs. Sync, then share again to include them."
+        switch leftOut {
+        case .notAll(let count, let failed):
+            var lines: [String] = []
+            let absent = max(0, count.missing - failed)
+            if absent > 0 {
+                let named = count.files + count.missing + count.notCarried
+                lines.append(absent == named
+                    ? (named == 1
+                        ? "The 1 media file it names isn’t in your library, so it won’t be included."
+                        : "None of the \(files(named)) it names are in your library, so they won’t be included.")
+                    : "\(absent.formatted(.number.locale(locale))) of the \(files(named)) it names \(absent == 1 ? "isn’t" : "aren’t") in your library, so \(absent == 1 ? "it won’t" : "they won’t") be included.")
+            }
+            if failed > 0 {
+                lines.append(failed == 1
+                    ? "1 media file couldn’t be downloaded from your library. Share again to try it again."
+                    : "\(files(failed)) couldn’t be downloaded from your library. Share again to try them again.")
+            }
+            if count.notCarried > 0 {
+                lines.append(count.notCarried == 1
+                    ? "1 media file won’t be included, because an import would refuse it."
+                    : "\(files(count.notCarried)) won’t be included, because an import would refuse them.")
+            }
+            if absent > 0 { lines.append(sync) }
+            return (count.files == 0 ? none : "Share Without Some Media Files?", lines.joined(separator: "\n\n"))
+        case .tooMany(let count):
+            let size = ByteCountFormatter.string(fromByteCount: count.bytes, countStyle: .file)
+            return (none, "Its media files (\(files(count.files)), \(size)) are more than Lamp takes in one module, so they won’t be included.")
+        case .notUTF8:
+            return (none, "Its text isn’t stored as UTF-8, so its media files can’t go inside it.")
+        case .unreadable:
+            return (none, "Lamp couldn’t read which media files it names, so they won’t be included.")
+        }
     }
 
     /// Prepares `module`, an installed module of a kind `canShare` takes,
@@ -124,6 +187,7 @@ enum ModuleSharing {
             try Task.checkCancellation()
 
             let shared = output.appendingPathComponent("\(moduleID).lamp")
+            var leftOut: LeftOut?
             if type == .book || type == .commentary, try !carriesMedia(unpacked) {
                 let folders = LampBookMediaFiles.cacheFolders(
                     cacheRootURL: scratch.appendingPathComponent("media", isDirectory: true),
@@ -131,14 +195,25 @@ enum ModuleSharing {
                 )
                 // One the export refuses (a module not in UTF-8, say) goes
                 // as the library holds it, without its pictures.
-                let paths: [String]
+                var paths: [String] = []
+                var refused: LeftOut?
                 do {
                     paths = try LampModuleMedia.carriablePaths(databaseAt: unpacked, moduleID: moduleID, kind: type)
+                } catch LampModuleMedia.ExportError.notUTF8 {
+                    refused = .notUTF8
                 } catch is LampModuleMedia.ExportError {
-                    paths = []
+                    refused = .unreadable
                 }
-                try await fetchMedia(paths, moduleID: moduleID, type: type, from: store, into: folders)
-                let count = paths.isEmpty ? LampModuleMediaExport() : try LampModuleMedia.countCarried(
+                // Said only where the library holds media for it: a module
+                // naming none goes without nothing.
+                if let refused, await libraryHoldsMedia(of: moduleID, type: type, in: store) {
+                    leftOut = refused
+                }
+                let failed = try await fetchMedia(paths, moduleID: moduleID, type: type, from: store, into: folders)
+                // Counted even with nothing to fetch: every file it names
+                // may be one an import refuses, which is counted, never
+                // looked for.
+                let count = refused != nil ? LampModuleMediaExport() : try LampModuleMedia.countCarried(
                     databaseAt: unpacked, moduleID: moduleID, kind: type, folders: folders
                 )
                 try? fileManager.removeItem(at: unpacked)
@@ -152,12 +227,22 @@ enum ModuleSharing {
                     }
                     try? fileManager.removeItem(at: downloaded)
                     try Task.checkCancellation()
-                    return Prepared(file: shared, folder: scratch, media: carried)
+                    // What the export wrote, not the count before it: a file
+                    // gone meanwhile is said as missing, as on the Mac.
+                    return Prepared(
+                        file: shared, folder: scratch, media: carried,
+                        leftOut: carried.missing > 0 || carried.notCarried > 0 ? .notAll(carried, failed: failed) : nil
+                    )
+                }
+                if !count.isWithinLimits {
+                    leftOut = .tooMany(count)
+                } else if count.missing > 0 || count.notCarried > 0 {
+                    leftOut = .notAll(count, failed: failed)
                 }
             }
             try? fileManager.removeItem(at: unpacked)
             try fileManager.moveItem(at: downloaded, to: shared)
-            return Prepared(file: shared, folder: scratch, media: nil)
+            return Prepared(file: shared, folder: scratch, media: nil, leftOut: leftOut)
         } catch {
             try? fileManager.removeItem(at: scratch)
             throw error
@@ -171,15 +256,18 @@ enum ModuleSharing {
     /// the library holds beside it that the module doesn't name is never
     /// read. One the library lacks is left out, and counted as missing, as
     /// is a commentary's the library holds only under another spelling.
+    /// Returns how many of those left out failed to download, which the
+    /// library may hold, as against those it lacks.
     nonisolated private static func fetchMedia(
         _ paths: [String], moduleID: String, type: ModuleType, from store: any LampSyncRemoteStore,
         into folders: LampBookMediaFiles.Folders
-    ) async throws {
+    ) async throws -> Int {
         let ids = LampBookMediaFiles.CommentaryIDs(commentaries: [moduleID], remotePaths: [String]())
         // A commentary's pictures only under their own spelling, as its sync
         // takes them: on a store that ignores case, `plate.jpg` would read
         // as `Plate.jpg`, and another commentary's folder as this one's.
-        guard !paths.isEmpty else { return }
+        guard !paths.isEmpty else { return 0 }
+        var failed = 0
         var spelled: Set<[UInt8]>?
         if type == .commentary {
             let top = LampSyncFolderLayout.commentaryMediaDirectory
@@ -213,7 +301,23 @@ enum ModuleSharing {
                 throw CancellationError()
             } catch {
                 try? FileManager.default.removeItem(at: place)
+                failed += 1
             }
+        }
+        return failed
+    }
+
+    /// Whether the library holds any media for the module, in the folder
+    /// its sync keeps them in. One it can't list is taken to, so a module
+    /// that may go without is said.
+    nonisolated private static func libraryHoldsMedia(
+        of moduleID: String, type: ModuleType, in store: any LampSyncRemoteStore
+    ) async -> Bool {
+        let top = type == .book ? LampSyncFolderLayout.bookMediaDirectory : LampSyncFolderLayout.commentaryMediaDirectory
+        do {
+            return !(try await store.list(directory: "\(top)/\(moduleID)") ?? []).isEmpty
+        } catch {
+            return true
         }
     }
 
@@ -258,7 +362,11 @@ enum ModuleSharePresenter {
             await withCheckedContinuation { done in waiting.dismiss(animated: true) { done.resume() } }
             switch result {
             case .success(let prepared):
-                present(prepared, from: presenter)
+                if let leftOut = prepared.leftOut {
+                    ask(leftOut, about: prepared, from: presenter)
+                } else {
+                    present(prepared, from: presenter)
+                }
             case .failure(let error) where error is CancellationError:
                 break
             case .failure(let error):
@@ -269,6 +377,22 @@ enum ModuleSharePresenter {
                 presenter.present(alert, animated: true)
             }
         }
+    }
+
+    /// Asks before sending a copy that goes without some of its media
+    /// files, so it never goes short without a word.
+    private static func ask(
+        _ leftOut: ModuleSharing.LeftOut, about prepared: ModuleSharing.Prepared, from presenter: UIViewController
+    ) {
+        let question = ModuleSharing.question(leftOut)
+        let alert = UIAlertController(title: question.title, message: question.message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in
+            try? FileManager.default.removeItem(at: prepared.folder)
+        })
+        alert.addAction(UIAlertAction(title: "Share Anyway", style: .default) { _ in
+            present(prepared, from: presenter)
+        })
+        presenter.present(alert, animated: true)
     }
 
     private static func present(_ prepared: ModuleSharing.Prepared, from presenter: UIViewController) {
