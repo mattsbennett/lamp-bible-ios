@@ -543,6 +543,11 @@ struct DeckViewerView: View {
                     }
                 }
                 .padding()
+                // Each slide reads its pictures off the main thread, drawing
+                // its ground until they are read: drawn as each came on
+                // screen, a deck of photos scrolled its list at five frames a
+                // second.
+                .environment(\.lampSlidePicturesOffMain, true)
             }
             .navigationTitle(deck.title)
             .navigationBarTitleDisplayMode(.inline)
