@@ -1728,6 +1728,14 @@ class ModuleDatabase {
             try Self.addHeadingKindsAndCrossReferences(in: db)
         }
 
+        // Lexicon 3.1, as core's compiled schema has it from C3 (dee6da68):
+        // an entry's article in a table of its own beside the entries, with
+        // its own search index. A dictionary compiled before has no such
+        // table, and one from 3.0 or earlier an empty one.
+        migrator.registerMigration("v48_dictionary_articles") { db in
+            try Self.createDictionaryArticles(in: db)
+        }
+
         return migrator
     }
 
@@ -1772,6 +1780,33 @@ class ModuleDatabase {
             CREATE INDEX idx_comm_front_parent ON commentary_front_matter(parent_id, order_index);
             """)
         let index = ExternalContentSearchIndex.commentaryFrontMatter
+        try db.execute(sql: index.createIndexSQL(named: index.name))
+        try index.installTriggers(in: db)
+    }
+
+    /// A dictionary's articles, one row each, as core compiles them
+    /// (`LampModuleCompiledSchema`, `dictionary_articles`): an entry's body
+    /// as blocks, found by the entry's `key`, listed by `division` and
+    /// `order_index`. Kept apart from `dictionary_entries`, so a Strong's
+    /// lookup and a search of entries never scan an article's words.
+    /// Searched by `dictionary_articles_fts`, the name core gives it.
+    static func createDictionaryArticles(in db: Database) throws {
+        guard try !db.tableExists("dictionary_articles") else { return }
+        try db.execute(sql: """
+            CREATE TABLE dictionary_articles (
+                id TEXT PRIMARY KEY,
+                module_id TEXT NOT NULL REFERENCES modules(id) ON DELETE CASCADE,
+                key TEXT NOT NULL,
+                title TEXT NOT NULL,
+                division TEXT,
+                order_index INTEGER NOT NULL,
+                blocks_json TEXT NOT NULL,
+                search_text TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX idx_dict_article_key ON dictionary_articles(module_id, key);
+            CREATE INDEX idx_dict_article_order ON dictionary_articles(module_id, division, order_index);
+            """)
+        let index = ExternalContentSearchIndex.dictionaryArticles
         try db.execute(sql: index.createIndexSQL(named: index.name))
         try index.installTriggers(in: db)
     }
@@ -3166,6 +3201,7 @@ class ModuleDatabase {
 
     static func deleteAllEntriesForModule(moduleId: String, in db: Database) throws {
         try db.execute(sql: "DELETE FROM dictionary_entries WHERE module_id = ?", arguments: [moduleId])
+        try db.execute(sql: "DELETE FROM dictionary_articles WHERE module_id = ?", arguments: [moduleId])
         try db.execute(sql: "DELETE FROM commentary_units WHERE module_id = ?", arguments: [moduleId])
         try db.execute(sql: "DELETE FROM commentary_front_matter WHERE module_id = ?", arguments: [moduleId])
         try db.execute(sql: "DELETE FROM commentary_books WHERE module_id = ?", arguments: [moduleId])
@@ -4667,10 +4703,18 @@ struct ExternalContentSearchIndex: Equatable {
         columns: ["title", "search_text"], tokenize: nil
     )
 
+    /// A dictionary's articles by title and text, as core names the index
+    /// and its columns.
+    static let dictionaryArticles = ExternalContentSearchIndex(
+        name: "dictionary_articles_fts", content: "dictionary_articles", rowid: "rowid",
+        columns: ["title", "search_text"], tokenize: nil
+    )
+
     static let all: [ExternalContentSearchIndex] = [
         .init(name: "translation_verses_fts", content: "translation_verses", rowid: "id",
               columns: ["text"], tokenize: "unicode61 remove_diacritics 2"),
         dictionary,
+        dictionaryArticles,
         commentary,
         commentaryFrontMatter,
         .init(name: "note_fts", content: "note_entries", rowid: "rowid",
@@ -4703,6 +4747,8 @@ struct ExternalContentSearchIndex: Equatable {
     static func indexes(touchedBy kind: LampModuleKind) -> [ExternalContentSearchIndex] {
         switch kind {
         case .translation: all.filter { $0.content == "translation_verses" }
+        // Articles keep their triggers, as front matter does: one row per
+        // article, few beside a lexicon's entries.
         case .dictionary: all.filter { $0.content == "dictionary_entries" }
         // Commentary stays out until measured: its index can run to hundreds
         // of megabytes, and a rebuild inside the import's transaction is the

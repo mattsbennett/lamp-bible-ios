@@ -827,6 +827,17 @@ class ModuleSyncManager: ObservableObject {
         )
     }
 
+    /// Copies a dictionary's articles, where it has them: one compiled before
+    /// core's lexicon 3.1 has no such table, and a 3.0 or earlier one an
+    /// empty one. Each row names its module, as its entries do.
+    static func copyDictionaryArticles(from dbAlias: String, in db: Database) throws {
+        let present = try Bool.fetchOne(db, sql: """
+            SELECT EXISTS (SELECT 1 FROM \(dbAlias).sqlite_master WHERE type = 'table' AND name = 'dictionary_articles')
+            """) ?? false
+        guard present else { return }
+        try copyCompiled("dictionary_articles", of: .dictionary, from: dbAlias, order: "rowid", in: db)
+    }
+
     /// A dictionary's own account of its publication, kept beside its
     /// entry in `modules`.
     static let dictionaryBibliography = ["editor", "publisher", "year", "isbn", "language"]
@@ -904,6 +915,7 @@ class ModuleSyncManager: ObservableObject {
             // carries; one from before it gets its text written here.
             try Self.copyCompiled("dictionary_entries", of: .dictionary, from: dbAlias, in: db)
             try DictionarySearchText.fill(in: db, moduleId: fileInfo.id)
+            try Self.copyDictionaryArticles(from: dbAlias, in: db)
 
         case .commentary:
             // Check which schema the source database uses
@@ -2656,7 +2668,7 @@ enum CompiledModuleLanding {
         case (.book, "book_modules"), (.book, "book_sections"),
              (.commentary, "commentary_books"), (.commentary, "commentary_units"),
              (.commentary, "commentary_front_matter"),
-             (.dictionary, "dictionary_entries"),
+             (.dictionary, "dictionary_entries"), (.dictionary, "dictionary_articles"),
              (.plan, "plans"), (.plan, "plan_days"),
              (.quiz, "quiz_modules"):
             return Table(destination: compiled)
