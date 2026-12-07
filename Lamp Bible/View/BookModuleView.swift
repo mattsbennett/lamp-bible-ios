@@ -481,9 +481,14 @@ private struct BookCover: View {
     var body: some View {
         Group {
             if let image {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
+                // Filled within the space the cover is given, so an image of
+                // another shape is cropped to it: filled by itself, it takes
+                // its own larger size, and the clip below goes round that.
+                Color.clear.overlay {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                }
             } else {
                 LampGeneratedCover(id: book.id, title: book.title, author: book.author)
             }
