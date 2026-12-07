@@ -465,6 +465,55 @@ class SyncCoordinator: ObservableObject {
         }
     }
 
+    /// A pass for a pull to refresh, waited for so the list read after it
+    /// has what other devices changed: one started now, or, while one runs
+    /// (a poll's, every 30 seconds), the one after it, since the one running
+    /// may have read the library before their change. Its own pass is waited
+    /// for as any sync asked for is; one queued after another, at most
+    /// `limit`, after which it still runs, and brings its changes in through
+    /// the sync notices. A pass that fails is not waited out again. With no
+    /// sync, `syncAll` returns at once, after trying a backend switch left
+    /// unfinished.
+    func syncForRefresh(waitingAtMost limit: Duration = .seconds(45)) async {
+        await Self.passForRefresh(
+            run: { try await self.syncAll() },
+            queueAnother: { self.syncAfterChange() },
+            isRunning: { ModuleSyncManager.shared.isSyncing },
+            passesEnded: { LibrarySyncPass.passesEnded },
+            limit: limit
+        )
+    }
+
+    /// `syncForRefresh`'s order, apart from the app's sync: `run` a pass, or,
+    /// where one is running, `queueAnother` and wait until a pass that began
+    /// after the pull has ended, as `passesEnded` counts them.
+    static func passForRefresh(
+        run: () async throws -> Void,
+        queueAnother: () -> Void,
+        isRunning: () -> Bool,
+        passesEnded: () -> Int,
+        limit: Duration,
+        poll: Duration = .milliseconds(250)
+    ) async {
+        // Taken before the pass is asked for: one running now began before
+        // the pull, so it's the one after it that counts.
+        let ended = passesEnded()
+        let wasRunning = isRunning()
+        do {
+            try await run()
+            return
+        } catch SyncError.alreadyRunning, SyncError.backendTransitionInProgress {
+            queueAnother()
+        } catch {
+            return
+        }
+        let wanted = ended + (wasRunning ? 2 : 1)
+        let deadline = ContinuousClock.now + limit
+        while !Task.isCancelled, ContinuousClock.now < deadline, passesEnded() < wanted {
+            try? await Task.sleep(for: poll)
+        }
+    }
+
     /// A pass that sees a change made elsewhere just now, as the assistant's
     /// to a writing: started now, or, while one runs, right after it.
     func syncAfterChange() {

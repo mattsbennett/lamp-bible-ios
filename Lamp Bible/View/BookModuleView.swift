@@ -2545,11 +2545,13 @@ struct LampGeneratedCover: View {
 
 extension View {
     /// Pull to refresh that first asks the library for what other devices
-    /// changed, then reads the list again. A pass already running brings
-    /// its changes in through the sync notices instead.
+    /// changed, waiting for that pass (`syncForRefresh`), then reads the list
+    /// again.
     func refreshableBySync(then reload: @escaping () async -> Void) -> some View {
         refreshable {
-            try? await SyncCoordinator.shared.syncAll()
+            await SyncCoordinator.shared.syncForRefresh()
+            // A pull let go of reads nothing; its pass goes on.
+            guard !Task.isCancelled else { return }
             await reload()
         }
     }
