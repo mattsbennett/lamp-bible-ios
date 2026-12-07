@@ -197,8 +197,11 @@ struct CommentaryLinkSheet: View {
             }
         }
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button("Close") { dismiss() }
+            // As the verse preview closes: an ✕ before the title, with the
+            // arrow after it.
+            ToolbarItem(placement: .cancellationAction) {
+                Button("Close", systemImage: "xmark") { dismiss() }
+                    .labelStyle(.iconOnly)
             }
         }
     }

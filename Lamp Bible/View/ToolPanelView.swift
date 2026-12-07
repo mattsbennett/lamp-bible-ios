@@ -2862,6 +2862,8 @@ struct ToolPanelView: View {
                 // a run of outline headings doesn't fill the panel.
                 .padding(.top, row.drawn.isSpacedAsHeading ? 6 : 10)
                 .padding(.bottom, row.drawn.isSpacedAsHeading ? 0 : 10)
+                // Copied and looked up from, as the note sheet's text is.
+                .textSelection(.enabled)
             },
             listId: "commentary_\(commentaryRequest.pageKey)_\(selectedCommentarySeries)_\(toolTextKey)",
             additionalTopOffset: 0,

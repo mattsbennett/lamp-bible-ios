@@ -25,6 +25,10 @@ struct ReaderNavigationToolbarView: View {
     @Binding var showingBookPicker: Bool
     @Binding var showingOptionsMenu: Bool
     @AppStorage("notesPanelVisible") private var notesPanelVisible: Bool = false
+    /// Where the panel opens, which Show Tools pictures: beside the reader
+    /// only where the window is wide (`SplitReaderView.effectiveOrientation`).
+    @AppStorage("notesPanelOrientation") private var notesPanelOrientation: String = "bottom"
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     /// Serif or sans for scripture, under the key the Mac reader uses.
     @AppStorage("reader.typeface") private var readerTypeface = LampProseTypeface.serif.rawValue
     @AppStorage(LampTextScale.readerLineSpacingKey) private var readerLineSpacing = LampTextScale.readerLineSpacing.defaultValue
@@ -480,12 +484,20 @@ struct ReaderNavigationToolbarView: View {
                 // Show/Hide Tools only when not in horizontal split (tool panel has its own controls then)
                 menuTile(
                     notesPanelVisible ? "Hide Tools" : "Show Tools",
-                    systemImage: notesPanelVisible ? "rectangle.portrait" : "inset.filled.bottomhalf.rectangle.portrait"
+                    systemImage: notesPanelVisible ? "rectangle.portrait" : showToolsSymbol
                 ) {
                     notesPanelVisible.toggle()
                 }
             }
         }
+    }
+
+    /// Show Tools, drawn as the panel will open: beside the reader or
+    /// below it.
+    private var showToolsSymbol: String {
+        horizontalSizeClass != .compact && notesPanelOrientation == "right"
+            ? "inset.filled.trailinghalf.rectangle"
+            : "inset.filled.bottomhalf.rectangle.portrait"
     }
 
     private var viewOptionsPage: some View {

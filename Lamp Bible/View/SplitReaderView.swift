@@ -219,12 +219,9 @@ struct SplitReaderView: View {
                 // too.
                 if showsRightPanel {
                     HStack(spacing: 0) {
-                        // Divider with gradient fade at edges to match toolbar blur effect
-                        Rectangle()
-                            .fill(Color(UIColor.separator))
-                            .frame(width: 1)
-                            .mask(SplitDividerDrag.lineFade)
-                            .padding(.horizontal, 5.5)
+                        // The divider's column, on the reader's ground,
+                        // which runs over it.
+                        Color.clear
                             .frame(width: 12)
                             .contentShape(Rectangle())
 
@@ -234,6 +231,16 @@ struct SplitReaderView: View {
                         // the header left a dead band once it collapsed.
                         toolPanelContent
                             .frame(width: rightPanelWidth)
+                            // The divider's line: the panel's own first
+                            // point, so it starts where the panel's ground
+                            // does, the whole height of the window. In the
+                            // column, the reader's ground covered half of it.
+                            .overlay(alignment: .leading) {
+                                Rectangle()
+                                    .fill(Color(UIColor.separator))
+                                    .frame(width: SplitDividerDrag.lineWidth)
+                                    .allowsHitTesting(false)
+                            }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
                     .ignoresSafeArea(edges: .top)
@@ -668,17 +675,9 @@ enum SplitDividerDrag {
         return raw
     }
 
-    /// The divider's line fades at its ends, at rest and in hand alike.
-    static let lineFade = LinearGradient(
-        stops: [
-            .init(color: .clear, location: 0),
-            .init(color: .black, location: 0.08),
-            .init(color: .black, location: 0.92),
-            .init(color: .clear, location: 1)
-        ],
-        startPoint: .top,
-        endPoint: .bottom
-    )
+    /// The divider's line, drawn where the panel's ground starts, and the
+    /// grabber centred on it.
+    static let lineWidth: CGFloat = 1
 
     static func closes(raw: CGFloat, min lo: CGFloat) -> Bool {
         raw < lo - closeDistance
@@ -700,25 +699,22 @@ struct SplitDividerGrabber: View {
 
     var body: some View {
         let long: CGFloat = isActive ? 56 : 36
-        let thick: CGFloat = isActive ? 6 : 5
+        let thick = Self.thickness(isActive: isActive)
         // Opaque greys: a translucent one let the hairline show through.
         Capsule()
             .fill(isActive ? Color(UIColor.systemGray) : Color(UIColor.systemGray3))
             .frame(width: isVertical ? thick : long, height: isVertical ? long : thick)
-            // Across a vertical divider's line, the line stops short of it
-            // rather than running under it. A bottom divider's line runs
-            // above its grabber, clear of it.
-            .padding(isVertical ? 2 : 0)
-            .background {
-                if isVertical {
-                    Capsule().fill(LampTheme.readerBackground)
-                }
-            }
+            // Laid on the line, which it covers: the line runs on the edge
+            // between two grounds, so a ring of either around the grabber
+            // would show against the other.
             .animation(.spring(response: 0.25, dampingFraction: 0.7), value: isActive)
             // A trackpad's pointer takes the grabber's shape.
             .contentShape(.hoverEffect, Capsule().inset(by: -6))
             .hoverEffect(.highlight)
     }
+
+    /// How thick the grabber is across the line.
+    static func thickness(isActive: Bool) -> CGFloat { isActive ? 6 : 5 }
 }
 
 private extension View {
@@ -754,12 +750,15 @@ struct BottomPanelDivider: View {
         ZStack(alignment: .top) {
             Rectangle()
                 .fill(isDragging ? Color.primary.opacity(0.35) : Color(UIColor.separator))
-                .frame(height: 1)
+                .frame(height: SplitDividerDrag.lineWidth)
 
+            // On the line, centred on it, half over the passage's edge;
+            // moved there without moving the line, which stays on the band's
+            // top, where the panel's ground starts.
             SplitDividerGrabber(isVertical: false, isActive: isDragging)
-                .frame(maxHeight: .infinity)
+                .offset(y: (SplitDividerDrag.lineWidth - SplitDividerGrabber.thickness(isActive: isDragging)) / 2)
         }
-        .frame(height: 12)
+        .frame(height: 12, alignment: .top)
         .frame(maxWidth: .infinity)
         // Easier to take than the 12 points it lays out in: it reaches up
         // over the passage's last lines too.
@@ -826,10 +825,11 @@ struct SplitDragOverlay: View {
     @State private var lastUpdate = Date.distantPast
     @State private var atLimit = false
 
-    /// The divider's column in the split's layout.
-    private let columnWidth: CGFloat = 12
-    /// What a finger can take: wider than the column, centred on its line.
+    /// What a finger can take: 28 points, over the reader's 12-point gutter
+    /// more than the panel, so a swipe that starts just inside the panel
+    /// still scrolls it (found by Codex).
     private let hitWidth: CGFloat = 28
+    private let hitShift: CGFloat = -6.5
     /// The passage reflows as the panel resizes, which is too much to do on
     /// every frame of a drag; the handle itself follows every frame.
     private let throttleInterval: TimeInterval = 0.032
@@ -840,6 +840,10 @@ struct SplitDragOverlay: View {
     private var shownSize: CGFloat {
         SplitDividerDrag.size(for: rawSize, min: minPanelSize, max: maxSize)
     }
+
+    /// The middle of the divider's line: the panel's first point, where its
+    /// ground starts.
+    private var lineX: CGFloat { containerSize.width - shownSize + SplitDividerDrag.lineWidth / 2 }
 
     /// The full length of the divider, so the handle and its hit area run
     /// with it rather than stopping short at either end.
@@ -856,10 +860,8 @@ struct SplitDragOverlay: View {
                 let lineHeight = lineTopOverhang + containerSize.height + spanBottomOverhang
                 Rectangle()
                     .fill(Color.primary.opacity(0.35))
-                    .frame(width: 1, height: lineHeight)
-                    .mask(SplitDividerDrag.lineFade)
-                    .position(x: containerSize.width - shownSize - columnWidth / 2,
-                              y: -lineTopOverhang + lineHeight / 2)
+                    .frame(width: SplitDividerDrag.lineWidth, height: lineHeight)
+                    .position(x: lineX, y: -lineTopOverhang + lineHeight / 2)
                     .allowsHitTesting(false)
             }
             handle
@@ -869,8 +871,8 @@ struct SplitDragOverlay: View {
     private var handle: some View {
         SplitDividerGrabber(isVertical: true, isActive: isDragging)
         .frame(width: hitWidth, height: span)
-        .contentShape(Rectangle())
-        .position(x: containerSize.width - shownSize - columnWidth / 2, y: spanTop + span / 2)
+        .contentShape(Rectangle().offset(x: hitShift))
+        .position(x: lineX, y: spanTop + span / 2)
         .gesture(
             // In the window's space: the handle moves with the drag, so its
             // own space would move under the finger.

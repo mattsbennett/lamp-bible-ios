@@ -843,7 +843,12 @@ extension NSLayoutManager {
 
 /// Custom UITextView that uses tap gestures instead of URL-based link handling
 /// This avoids the iOS URL resolution delay ("canmaplsdatabase" error)
-private class TappableCommentaryTextView: UITextView {
+private class TappableCommentaryTextView: UITextView, UITextViewDelegate {
+    /// The commentary text holding a selection: a commentary draws each
+    /// block in a view of its own, and a tap that ends a selection in one
+    /// opens no citation in another.
+    private static weak var holdingSelection: TappableCommentaryTextView?
+
     // For indexed taps (renderUIKitWithItems)
     var onTappableIndexTap: ((Int) -> Void)?
 
@@ -870,6 +875,8 @@ private class TappableCommentaryTextView: UITextView {
         textKit1TextContainer.heightTracksTextView = false
 
         super.init(frame: frame, textContainer: textKit1TextContainer)
+
+        delegate = self
 
         let tapGesture = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
         tapGesture.cancelsTouchesInView = false
@@ -898,6 +905,19 @@ private class TappableCommentaryTextView: UITextView {
             tappedAt: locationInTextContainer,
             in: textKit1TextContainer
         )
+
+        // A tap away from selected text ends the selection, and nothing
+        // more: it opens no citation, as the reader's text does. A tap on it
+        // is left to UIKit. The selection may be in another block.
+        // Only one still on screen with this one: a row scrolled away can
+        // keep a selection no one sees (found by Codex).
+        if let holder = Self.holdingSelection, holder.window != nil, holder.window === window,
+           holder.selectedRange.length > 0 {
+            if holder !== self || !NSLocationInRange(characterIndex, holder.selectedRange) {
+                holder.endSelection()
+            }
+            return
+        }
 
         guard characterIndex < textKit1TextStorage.length else { return }
 
@@ -930,6 +950,40 @@ private class TappableCommentaryTextView: UITextView {
         }
     }
 
+    /// Sets the text drawn, keeping a selection in it while the text is the
+    /// same: SwiftUI updates the view again as a long press selects, and
+    /// setting the text cleared the selection a moment after it was made.
+    func setText(_ text: NSAttributedString) {
+        // The same code units, not just the same characters: the range
+        // counts UTF-16 units, which differ between spellings of one letter.
+        let same = attributedText.map { $0.string.utf16.elementsEqual(text.string.utf16) } ?? false
+        let kept = selectedRange.length > 0 && same ? selectedRange : nil
+        attributedText = text
+        if let kept { selectedRange = kept }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil, Self.holdingSelection === self { Self.holdingSelection = nil }
+    }
+
+    func textViewDidChangeSelection(_ textView: UITextView) {
+        if selectedRange.length > 0 {
+            Self.holdingSelection = self
+        } else if Self.holdingSelection === self {
+            Self.holdingSelection = nil
+        }
+    }
+
+    /// Closes the selection's menu where it stands, then clears the
+    /// selection (`ReaderView`'s `endSelection`).
+    private func endSelection() {
+        for case let menu as UIEditMenuInteraction in interactions {
+            menu.dismissMenu()
+        }
+        selectedTextRange = nil
+    }
+
     override var attributedText: NSAttributedString! {
         didSet {
             textKit1TextStorage.setAttributedString(attributedText ?? NSAttributedString())
@@ -954,7 +1008,12 @@ private struct AnnotatedUITextViewRepresentable: UIViewRepresentable {
     func makeUIView(context: Context) -> TappableCommentaryTextView {
         let textView = TappableCommentaryTextView()
         textView.isEditable = false
-        textView.isSelectable = false  // Disable selection for instant tap response
+        // Selectable, for Copy and Look Up from a long press: a citation's
+        // tap is the view's own recognizer, which waits on none of the
+        // selection's gestures, so it stays instant.
+        textView.isSelectable = true
+        // Apple's Writing Tools only with the AI features on.
+        AIFeatures.shared.govern(textView)
         textView.isUserInteractionEnabled = true
         textView.isScrollEnabled = false
         textView.backgroundColor = .clear
@@ -985,7 +1044,7 @@ private struct AnnotatedUITextViewRepresentable: UIViewRepresentable {
         textView.textColor = .label
 
         let nsAttributed = CommentaryRenderer.renderUIKit(annotatedText, style: style)
-        textView.attributedText = nsAttributed
+        textView.setText(nsAttributed)
 
         // Invalidate layout if text or font size changed
         let currentFontSize = style.uiBodyFont?.pointSize ?? 0
@@ -1141,7 +1200,12 @@ private struct AnnotatedUITextViewWithItemsRepresentable: UIViewRepresentable {
     func makeUIView(context: Context) -> TappableCommentaryTextView {
         let textView = TappableCommentaryTextView()
         textView.isEditable = false
-        textView.isSelectable = false  // Disable selection for instant tap response
+        // Selectable, for Copy and Look Up from a long press: a citation's
+        // tap is the view's own recognizer, which waits on none of the
+        // selection's gestures, so it stays instant.
+        textView.isSelectable = true
+        // Apple's Writing Tools only with the AI features on.
+        AIFeatures.shared.govern(textView)
         textView.isUserInteractionEnabled = true
         textView.isScrollEnabled = false
         textView.backgroundColor = .clear
@@ -1171,7 +1235,7 @@ private struct AnnotatedUITextViewWithItemsRepresentable: UIViewRepresentable {
             context.coordinator.cachedSize = nil
 
             let renderResult = CommentaryRenderer.renderUIKitWithItems(annotatedText, style: style, baseOffset: baseOffset)
-            textView.attributedText = renderResult.attributedString
+            textView.setText(renderResult.attributedString)
             textView.invalidateIntrinsicContentSize()
 
             // Report parsed items
