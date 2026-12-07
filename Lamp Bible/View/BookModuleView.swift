@@ -1758,6 +1758,15 @@ private struct BookTableView: View {
     let style: BookTextStyle
     var scope: BookLegend.Scope = .section
 
+    /// The bands of a wide table near enough the reader's view to draw, and
+    /// the height each drawn band came to. A wide table scrolls sideways
+    /// inside its own scroll view, where a lazy stack can't see the page's
+    /// scroll and builds every band: 593 rows of five stopped the page for
+    /// 2.5 s. So its bands are drawn by hand as the page brings them near.
+    @State private var reach: Range<Int>?
+    @State private var bandHeights: [Int: CGFloat] = [:]
+    @State private var plan = BookTablePlan()
+
     private var key: [BookLegend.Entry] {
         BookLegend.key(block.legend, firstColor: scope.firstColor)
     }
@@ -1796,7 +1805,7 @@ private struct BookTableView: View {
                 ), keys: [key, scope.outer])
             } else {
                 ScrollView(.horizontal) {
-                    grid(.fixed(200), keys: [key, scope.outer])
+                    grid(.fixed(Self.wideColumn), keys: [key, scope.outer], windowed: true)
                 }
                 // Drawn on into the margin, so that a table cut off at the edge
                 // reads as one that scrolls.
@@ -1808,20 +1817,164 @@ private struct BookTableView: View {
         }
     }
 
-    private func grid(_ columns: BookTableGrid.Columns, keys: [[BookLegend.Entry]]) -> some View {
+    /// Rows drawn together in a long table. Each band is its own grid, so
+    /// only the bands on screen are built; the columns, worked out from the
+    /// whole table and the width alone, line up from band to band.
+    private static let bandRows = 20
+
+    /// Each column of a table too wide to share out the reader's width.
+    private static let wideColumn: CGFloat = 200
+
+    /// `windowed` for a table in its own sideways scroll view, whose bands
+    /// are drawn as the page brings them near rather than by a lazy stack.
+    private func grid(
+        _ columns: BookTableGrid.Columns, keys: [[BookLegend.Entry]], windowed: Bool = false
+    ) -> some View {
         let columnCount = columnCount
-        let labelled = keys.contains { !$0.isEmpty }
-        return BookTableGrid(columns: columns, columnCount: columnCount) {
-            ForEach(BookTableFrames.drawn(rows: block.rows, columnCount: columnCount)) { drawn in
-                let entry = labelled && block.rows.indices.contains(drawn.slot.row)
-                    ? BookLegend.entry(for: drawn.cell, in: block.rows[drawn.slot.row], keys: keys)
-                    : nil
-                cellView(drawn.cell, entry: entry)
-                    .layoutValue(key: BookTableSlotKey.self, value: drawn.slot)
+        let made = plan.made(rows: block.rows, columnCount: columnCount, document: document, bandRows: Self.bandRows)
+        let bands = made.bands
+        return Group {
+            if bands.count <= 1 {
+                band(made.drawn, from: 0, columns: columns, columnCount: columnCount, keys: keys)
+            } else if windowed {
+                windowedBands(bands, slices: made.slices, columns: columns, columnCount: columnCount, keys: keys)
+            } else {
+                // Spaced as the grid spaces its rows, for the same line.
+                let slices = made.slices
+                LazyVStack(alignment: .leading, spacing: 1) {
+                    // Each by its rows, never an Int, which would answer the
+                    // reader's jump to a block of that number (Codex).
+                    ForEach(Array(zip(bands, slices)), id: \.0) { rows, cells in
+                        band(
+                            Array(cells),
+                            from: rows.lowerBound, columns: columns, columnCount: columnCount, keys: keys
+                        )
+                    }
+                }
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(.separator) }
+    }
+
+    /// A wide table's bands, those within a screen of the reader's view
+    /// drawn and the rest held open at the height each came to, or the
+    /// height its rows are likely to come to.
+    private func windowedBands(
+        _ bands: [Range<Int>],
+        slices: [ArraySlice<BookTableFrames.Drawn>],
+        columns: BookTableGrid.Columns,
+        columnCount: Int,
+        keys: [[BookLegend.Entry]]
+    ) -> some View {
+        let width = CGFloat(columnCount) * Self.wideColumn + CGFloat(max(columnCount - 1, 0))
+        // Row by row, never from what other bands came to: a guess that
+        // moved as bands were measured moved every band not yet drawn, and
+        // with them the rows a reader coming back up the table was reading
+        // (Codex). What still moves is one band, by how far its own guess
+        // was out, when it is first drawn above the view; LazyVStack keeps
+        // a block's top where it was, not the row within it. A jump landing
+        // within a screen below such a table may move by the same (Codex):
+        // only after a wide table of more than 20 rows, its bands there not
+        // yet drawn, and by no more than their guesses were out.
+        let likely = plan.likelyRowHeights(
+            columnWidth: Self.wideColumn,
+            padding: 16 + 1,
+            characterWidth: style.fontSize * 0.88 * 0.5,
+            lineHeight: style.fontSize * 0.88 * 1.25 + style.lineSpacing * 0.6
+        )
+        let heights = bands.indices.map { index in
+            bandHeights[index] ?? likely[bands[index]].reduce(0, +) - 1
+        }
+        let reach = reach ?? 0..<1
+        return VStack(alignment: .leading, spacing: 1) {
+            // By its rows, never an Int (see `grid`).
+            ForEach(Array(bands.enumerated()), id: \.element) { index, rows in
+                if reach.contains(index) {
+                    band(
+                        Array(slices[index]),
+                        from: rows.lowerBound, columns: columns, columnCount: columnCount, keys: keys
+                    )
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { bandHeights[index] = $0 }
+                } else {
+                    Color.clear.frame(width: width, height: heights[index])
+                }
+            }
+        }
+        // Only a change in the bands within reach redraws the table, not
+        // each step of the page's scroll.
+        .onGeometryChange(for: Range<Int>.self) { proxy in
+            guard let seen = proxy.bounds(of: .scrollView(axis: .vertical)) else { return 0..<heights.count }
+            return BookTableFrames.bands(
+                reaching: seen.minY - seen.height, to: seen.maxY + seen.height, heights: heights, spacing: 1
+            )
+        } action: { self.reach = $0 }
+        // Any change of style, not the size alone: spacing and face wrap
+        // a cell's words too (Codex).
+        .onChange(of: style) { bandHeights = [:] }
+    }
+
+    /// Cells of the rows from `first` on, placed as if `first` were the top
+    /// row.
+    private func band(
+        _ drawn: [BookTableFrames.Drawn],
+        from first: Int,
+        columns: BookTableGrid.Columns,
+        columnCount: Int,
+        keys: [[BookLegend.Entry]]
+    ) -> some View {
+        let labelled = keys.contains { !$0.isEmpty }
+        return BookTableBand(
+            cells: drawn,
+            entries: drawn.map { drawn in
+                labelled && block.rows.indices.contains(drawn.slot.row)
+                    ? BookLegend.entry(for: drawn.cell, in: block.rows[drawn.slot.row], keys: keys)
+                    : nil
+            },
+            first: first,
+            columns: columns,
+            columnCount: columnCount,
+            document: document,
+            style: style
+        )
+        .equatable()
+    }
+}
+
+/// Some of a book table's rows, drawn as a grid of their own.
+///
+/// Compared, so that a table redrawn for a band coming into reach, or one
+/// measured, leaves the bands already drawn alone: rebuilt each time, the
+/// hundred cells of each stopped the page for a third of a second.
+private struct BookTableBand: View, Equatable {
+    let cells: [BookTableFrames.Drawn]
+    /// The legend's entry for each of `cells`, tinting it.
+    let entries: [BookLegend.Entry?]
+    let first: Int
+    let columns: BookTableGrid.Columns
+    let columnCount: Int
+    let document: BookSectionDocument
+    let style: BookTextStyle
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.first == rhs.first && lhs.columnCount == rhs.columnCount && lhs.columns == rhs.columns
+            && lhs.style == rhs.style && lhs.document === rhs.document
+            && lhs.cells == rhs.cells && lhs.entries == rhs.entries
+    }
+
+    var body: some View {
+        BookTableGrid(columns: columns, columnCount: columnCount) {
+            // By slot, not the cell's Int id, which would answer a jump to a
+            // block of that number.
+            ForEach(Array(zip(cells, entries)), id: \.0.slot) { drawn, entry in
+                let slot = drawn.slot
+                cellView(drawn.cell, entry: entry)
+                    .layoutValue(key: BookTableSlotKey.self, value: BookTableFrames.Slot(
+                        row: slot.row - first, column: slot.column,
+                        columnSpan: slot.columnSpan, rowSpan: slot.rowSpan
+                    ))
+            }
+        }
     }
 
     private func cellView(_ cell: LampBookTableCell?, entry: BookLegend.Entry?) -> some View {
@@ -1855,7 +2008,7 @@ private struct BookTableSlotKey: LayoutValueKey {
 /// A book table's cells at the frames `BookTableFrames` works out, each
 /// reaching across its columns and down its rows, with a line between.
 private struct BookTableGrid: Layout {
-    enum Columns {
+    enum Columns: Equatable {
         /// Shares of the width proposed, each column at least as wide as its
         /// longest word, as far as `BookTableFrames.columnWidths` allows.
         case shares([Double], minimums: [CGFloat])

@@ -241,4 +241,86 @@ final class BookTableFramesTests: XCTestCase {
         XCTAssertEqual(widths[1], 50, accuracy: 0.001)
         XCTAssertEqual(widths[2], 150, accuracy: 0.001)
     }
+
+    /// A long table is drawn a band of rows at a time, and a band runs on
+    /// past its size rather than end inside a cell reaching down rows.
+    func testALongTableIsBandedBetweenSpanningCells() {
+        var rows = (0..<50).map { row(cell("r\($0)", 0), cell("s\($0)", 1)) }
+        // Rows 18 to 22: one cell down all five, so 20 is no place to cut.
+        rows[18] = row(cell("tall", 0, rowSpan: 5), cell("s18", 1))
+        for index in 19...22 { rows[index] = row(cell("s\(index)", 1)) }
+        let slots = BookTableFrames.drawn(rows: rows, columnCount: 2).map(\.slot)
+
+        let bands = BookTableFrames.bands(of: slots, rowCount: rows.count, size: 20)
+
+        XCTAssertEqual(bands, [0..<23, 23..<43, 43..<50])
+        XCTAssertEqual(BookTableFrames.bands(of: slots, rowCount: 12, size: 20), [0..<12])
+        XCTAssertEqual(BookTableFrames.bands(of: [], rowCount: 0, size: 20), [])
+    }
+
+    /// A wide table draws the bands its reader's view falls on, a band
+    /// touching the view's edge included and one only reaching up to it not.
+    func testTheBandsAViewFallsOn() {
+        let heights: [CGFloat] = [100, 100, 100, 100]
+        // Bands at 0, 101, 202 and 303, a line between.
+        XCTAssertEqual(BookTableFrames.bands(reaching: 150, to: 250, heights: heights, spacing: 1), 1..<3)
+        XCTAssertEqual(BookTableFrames.bands(reaching: -500, to: 0, heights: heights, spacing: 1), 0..<0)
+        XCTAssertEqual(BookTableFrames.bands(reaching: -500, to: 1, heights: heights, spacing: 1), 0..<1)
+        XCTAssertEqual(BookTableFrames.bands(reaching: 403, to: 900, heights: heights, spacing: 1), 0..<0)
+        XCTAssertEqual(BookTableFrames.bands(reaching: -10, to: 1000, heights: heights, spacing: 1), 0..<4)
+    }
+
+    /// A long table's cells are split among its bands in one pass, each
+    /// band holding its own rows' cells and no other's.
+    func testALongTablesCellsAreSplitAmongItsBands() {
+        let rows = (0..<10_000).map { index in
+            LampBookTableRow(cells: (0..<5).map { cell("\(index).\($0)", $0) })
+        }
+        let drawn = BookTableFrames.drawn(rows: rows, columnCount: 5)
+        let bands = BookTableFrames.bands(of: drawn.map(\.slot), rowCount: rows.count, size: 20)
+
+        let slices = BookTableFrames.split(drawn, into: bands)
+
+        XCTAssertEqual(slices.count, 500)
+        XCTAssertEqual(slices.map(\.count).reduce(0, +), drawn.count)
+        for (band, slice) in zip(bands, slices) {
+            XCTAssertEqual(slice.count, band.count * 5)
+            XCTAssertTrue(slice.allSatisfy { band.contains($0.slot.row) })
+        }
+    }
+
+    /// A row's likely height is its longest cell's, in lines its columns'
+    /// room holds, a cell across two columns having the room of both, and
+    /// a span past the table's edge only the table's.
+    func testARowsLikelyHeightIsItsLongestCells() {
+        let rows = [
+            row(cell("short", 0), cell(String(repeating: "x", count: 50), 1)),
+            row(cell(String(repeating: "y", count: 50), 0, columnSpan: 2)),
+            row(cell(String(repeating: "z", count: 50), 0, columnSpan: .max)),
+        ]
+        let drawn = BookTableFrames.drawn(rows: rows, columnCount: 2)
+        // 100 pt columns, 20 pt of padding, 10 pt characters: 8 a line in
+        // one column, 18 across two.
+        let heights = BookTableFrames.likelyRowHeights(
+            drawn, rowCount: rows.count, columnWidth: 100, padding: 20, characterWidth: 10, lineHeight: 15
+        )
+        // 7 lines, then 3 and 3, each 15 pt, and 20 pt of padding.
+        XCTAssertEqual(heights, [125, 65, 65] as [CGFloat])
+    }
+
+    /// A table is worked out once while its view lives, however often it
+    /// is redrawn, and again for another document.
+    func testATablePlanIsMadeOnce() {
+        let rows = (0..<100).map { index in row(cell("\(index)", 0), cell("b", 1)) }
+        let plan = BookTablePlan()
+        let document = NSObject()
+        for _ in 0..<50 {
+            _ = plan.made(rows: rows, columnCount: 2, document: document, bandRows: 20)
+            _ = plan.likelyRowHeights(columnWidth: 200, padding: 17, characterWidth: 7, lineHeight: 18)
+        }
+        XCTAssertEqual(plan.preparations, 1)
+        XCTAssertEqual(plan.made(rows: rows, columnCount: 2, document: document, bandRows: 20).bands.count, 5)
+        _ = plan.made(rows: rows, columnCount: 2, document: NSObject(), bandRows: 20)
+        XCTAssertEqual(plan.preparations, 2)
+    }
 }

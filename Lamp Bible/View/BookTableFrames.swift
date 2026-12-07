@@ -15,7 +15,7 @@ enum BookTableFrames {
         let row, column, columnSpan, rowSpan: Int
     }
 
-    struct Drawn: Identifiable {
+    struct Drawn: Identifiable, Equatable {
         let slot: Slot
         /// Nil for a gap no cell fills, drawn as an empty cell.
         let cell: LampBookTableCell?
@@ -41,6 +41,90 @@ enum BookTableFrames {
             }
         }
         return drawn
+    }
+
+    /// A long table's rows in bands of about `size`, for drawing a band at a
+    /// time as it scrolls into view. Drawn whole, a table of 788 rows built
+    /// every cell, and a text selection for each, the moment its top edge
+    /// came on screen: the page stopped for 2.4 s.
+    ///
+    /// A band never ends inside a cell reaching down several rows: it runs
+    /// on until no cell crosses its end. One band when the table is short.
+    static func bands(of slots: [Slot], rowCount: Int, size: Int) -> [Range<Int>] {
+        guard rowCount > 0 else { return [] }
+        var crossed = Set<Int>()
+        for slot in slots where slot.rowSpan > 1 {
+            crossed.formUnion((slot.row + 1)..<(slot.row + slot.rowSpan))
+        }
+        var bands: [Range<Int>] = []
+        var start = 0
+        while start < rowCount {
+            var end = min(start + max(size, 1), rowCount)
+            while end < rowCount, crossed.contains(end) { end += 1 }
+            bands.append(start..<end)
+            start = end
+        }
+        return bands
+    }
+
+    /// `drawn`, in row order as `drawn(rows:columnCount:)` gives it, split
+    /// into `bands`: one pass, however many bands. Filtered for each band, a
+    /// table of 10,000 rows took 25 million looks to draw (Codex).
+    static func split(_ drawn: [Drawn], into bands: [Range<Int>]) -> [ArraySlice<Drawn>] {
+        var slices: [ArraySlice<Drawn>] = []
+        var start = drawn.startIndex
+        for band in bands {
+            var end = start
+            while end < drawn.endIndex, drawn[end].slot.row < band.upperBound { end += 1 }
+            slices.append(drawn[start..<end])
+            start = end
+        }
+        return slices
+    }
+
+    /// Each row's likely height before it is drawn: its longest cell's text
+    /// set `characterWidth` a character in the room its columns leave, in
+    /// lines `lineHeight` apart, and `padding`. A guess that holds a row's
+    /// place, row by row, so that measuring one band never moves another.
+    /// Taken from the slots `drawn(rows:columnCount:)` gives, whose spans
+    /// core has cut to the table: a stored span of Int.max trapped here
+    /// (Codex). A cell reaching down rows is left to the rows it reaches.
+    static func likelyRowHeights(
+        _ drawn: [Drawn],
+        rowCount: Int,
+        columnWidth: CGFloat,
+        padding: CGFloat,
+        characterWidth: CGFloat,
+        lineHeight: CGFloat
+    ) -> [CGFloat] {
+        var lines = Array(repeating: 1, count: max(rowCount, 0))
+        let character = max(characterWidth, 1)
+        for placed in drawn where placed.slot.rowSpan <= 1 && lines.indices.contains(placed.slot.row) {
+            guard let cell = placed.cell else { continue }
+            let span = CGFloat(min(max(placed.slot.columnSpan, 1), 1_000))
+            let room = max(columnWidth * span - padding, character)
+            let perLine = max(Int(min(room / character, 1_000_000)), 1)
+            let count = cell.content.text.unicodeScalars.count
+            lines[placed.slot.row] = max(lines[placed.slot.row], (count + perLine - 1) / perLine)
+        }
+        return lines.map { CGFloat($0) * lineHeight + padding }
+    }
+
+    /// The bands, `heights` tall one under another with `spacing` between,
+    /// that any of `top..<bottom` falls on; empty when none does.
+    static func bands(reaching top: CGFloat, to bottom: CGFloat, heights: [CGFloat], spacing: CGFloat) -> Range<Int> {
+        var first: Int?
+        var last = -1
+        var y: CGFloat = 0
+        for (index, height) in heights.enumerated() {
+            if y < bottom, y + height > top {
+                if first == nil { first = index }
+                last = index
+            }
+            y += height + spacing
+        }
+        guard let first else { return 0..<0 }
+        return first..<(last + 1)
     }
 
     /// Widths by share within `available`, each column at least `narrowest`
@@ -183,5 +267,65 @@ enum BookTableFrames {
         var starts: [CGFloat] = [0]
         for length in lengths { starts.append(starts[starts.count - 1] + length + spacing) }
         return starts
+    }
+}
+
+/// A table's cells, its bands and each band's cells, worked out once and
+/// kept while its view lives, rather than again each time a band comes
+/// into reach: from scratch, a scroll through 10,000 rows went over the
+/// whole grid on every band (Codex). A view stands for one block of one
+/// document, so the document and the table's shape are enough to tell its
+/// table from another section's.
+final class BookTablePlan {
+    struct Made {
+        let drawn: [BookTableFrames.Drawn]
+        let bands: [Range<Int>]
+        let slices: [ArraySlice<BookTableFrames.Drawn>]
+    }
+
+    private struct Key: Equatable {
+        let document: ObjectIdentifier
+        let rowCount: Int
+        let columnCount: Int
+        let bandRows: Int
+    }
+
+    /// How many times the table has been worked out, for tests.
+    private(set) var preparations = 0
+    private var key: Key?
+    private var made: Made?
+    private var likely: (key: [CGFloat], heights: [CGFloat])?
+
+    func made(
+        rows: [LampBookTableRow], columnCount: Int, document: AnyObject, bandRows: Int
+    ) -> Made {
+        let key = Key(
+            document: ObjectIdentifier(document), rowCount: rows.count,
+            columnCount: columnCount, bandRows: bandRows
+        )
+        if key == self.key, let made { return made }
+        preparations += 1
+        let drawn = BookTableFrames.drawn(rows: rows, columnCount: columnCount)
+        let bands = BookTableFrames.bands(of: drawn.map(\.slot), rowCount: rows.count, size: bandRows)
+        let made = Made(drawn: drawn, bands: bands, slices: BookTableFrames.split(drawn, into: bands))
+        self.key = key
+        self.made = made
+        likely = nil
+        return made
+    }
+
+    /// `likelyRowHeights` for the table last made, again only when the
+    /// measures change.
+    func likelyRowHeights(
+        columnWidth: CGFloat, padding: CGFloat, characterWidth: CGFloat, lineHeight: CGFloat
+    ) -> [CGFloat] {
+        let measures = [columnWidth, padding, characterWidth, lineHeight]
+        if let likely, likely.key == measures { return likely.heights }
+        let heights = BookTableFrames.likelyRowHeights(
+            made?.drawn ?? [], rowCount: key?.rowCount ?? 0, columnWidth: columnWidth,
+            padding: padding, characterWidth: characterWidth, lineHeight: lineHeight
+        )
+        likely = (measures, heights)
+        return heights
     }
 }
