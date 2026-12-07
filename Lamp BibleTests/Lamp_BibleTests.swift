@@ -3025,6 +3025,149 @@ final class CompiledModuleLandingTests: XCTestCase {
         }
     }
 
+    /// A lexicon 3.1's articles arrive beside its entries, named for its
+    /// module, and are found by their own search index, not the entries'.
+    /// A reinstall replaces them rather than adding, a removal takes them,
+    /// and a dictionary compiled before 3.1, with no such table, installs.
+    func testADictionarysArticlesArrive() async throws {
+        // Found by Codex: imported with sync on, the fixtures would be
+        // published to the library.
+        let syncing = await MainActor.run { ModuleSyncManager.shared.getStorage() != nil }
+        try XCTSkipIf(syncing, "Sync is on: an import would publish to the library")
+        let suffix = UUID().uuidString.prefix(6).lowercased()
+        let id = "landing-articles-\(suffix)", older = "landing-articles-older-\(suffix)"
+        defer { for each in [id, older] { remove(.dictionary, id: each) } }
+        let source = #"""
+            {"meta": {"schemaVersion": "3.1", "id": "\#(id)", "type": "dictionary", "name": "Articles",
+                      "keyType": "headword", "language": "english"},
+             "entries": [
+               {"key": "synagogue", "lemma": "Synagogue", "division": "S",
+                "blocks": [{"type": "paragraph", "content": {"text": "A house of assembly and prayer."}}]},
+               {"key": "temple", "lemma": "Temple",
+                "blocks": [{"type": "paragraph", "content": {"text": "Rebuilt on a grander scale."}}]},
+               {"key": "abba", "lemma": "Abba", "senses": [{"id": "1", "gloss": "father"}]}]}
+            """#
+        func articles(_ module: String) throws -> [Row] {
+            try database.read { db in
+                try Row.fetchAll(db, sql: """
+                    SELECT id, key, title, division, order_index, blocks_json FROM dictionary_articles
+                    WHERE module_id = ? ORDER BY order_index
+                    """, arguments: [module])
+            }
+        }
+        func found(_ index: String, in table: String, _ query: String) throws -> [String] {
+            try database.read { db in
+                try String.fetchAll(db, sql: """
+                    SELECT t.key FROM \(index) JOIN \(table) t ON t.rowid = \(index).rowid
+                    WHERE \(index) MATCH ? AND t.module_id = ? ORDER BY t.key
+                    """, arguments: [query, id])
+            }
+        }
+        func assertIndexExact(file: StaticString = #filePath, line: UInt = #line) throws {
+            // A check FTS5 takes as a write.
+            try database.write { db in
+                XCTAssertNoThrow(try db.execute(sql: """
+                    INSERT INTO dictionary_articles_fts(dictionary_articles_fts, rank) VALUES ('integrity-check', 1)
+                    """), "the index agrees with its articles", file: file, line: line)
+            }
+        }
+
+        try await install(source, kind: .dictionary, id: id)
+        // Twice: a reinstall replaces the articles rather than adding.
+        try await install(source, kind: .dictionary, id: id)
+        let rows = try articles(id)
+        XCTAssertEqual(rows.map { $0["key"] as String }, ["synagogue", "temple"])
+        XCTAssertEqual(rows.map { $0["id"] as String }, ["\(id):synagogue", "\(id):temple"])
+        XCTAssertEqual(rows.map { $0["title"] as String }, ["Synagogue", "Temple"])
+        XCTAssertEqual(rows.map { $0["division"] as String? }, ["S", nil])
+        XCTAssertEqual(rows.map { $0["order_index"] as Int }, [0, 1])
+        XCTAssertTrue((rows.first?["blocks_json"] as String?)?.contains("assembly") == true)
+        let entries = try database.read { db in
+            try String.fetchAll(db, sql: "SELECT key FROM dictionary_entries WHERE module_id = ? ORDER BY key", arguments: [id])
+        }
+        XCTAssertEqual(entries, ["abba", "synagogue", "temple"], "each article's entry arrives as before")
+        // An article's words are its own index's, not the entries'.
+        XCTAssertEqual(try found("dictionary_articles_fts", in: "dictionary_articles", "assembly"), ["synagogue"])
+        XCTAssertEqual(try found("dictionary_articles_fts", in: "dictionary_articles", "temple"), ["temple"], "by its title")
+        XCTAssertEqual(try found("dictionary_fts", in: "dictionary_entries", "assembly"), [])
+        try assertIndexExact()
+
+        try database.deleteAllEntriesForModule(moduleId: id)
+        XCTAssertEqual(try articles(id).count, 0, "a removal takes the articles")
+        XCTAssertEqual(try found("dictionary_articles_fts", in: "dictionary_articles", "assembly"), [])
+        try assertIndexExact()
+
+        // Compiled before 3.1: no articles table, nor its index.
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let compiled = folder.appendingPathComponent("\(older).lamp"), sqlite = folder.appendingPathComponent("module.sqlite")
+        _ = try LampModuleCompiler().compile(
+            data: Data(try XCTUnwrap(Self.minimalSource(.dictionary, id: older)).utf8),
+            sourceFilename: "\(older).json", destinationURL: compiled
+        )
+        try LampZlib.decompress(Data(contentsOf: compiled), to: sqlite)
+        let queue = try DatabaseQueue(path: sqlite.path)
+        try await queue.write { db in
+            try db.execute(sql: "DROP TABLE dictionary_articles_fts; DROP TABLE dictionary_articles")
+        }
+        try queue.close()
+        let url = folder.appendingPathComponent("given", isDirectory: true).appendingPathComponent("\(older).lamp")
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try LampZlib.compress(fileAt: sqlite, to: url)
+        try await ModuleSyncManager.shared.importModuleFromFile(url: url, moduleType: .dictionary)
+        let olderEntries = try database.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM dictionary_entries WHERE module_id = ?", arguments: [older])
+        }
+        XCTAssertEqual(olderEntries, 1)
+        XCTAssertEqual(try articles(older).count, 0)
+    }
+
+    /// The articles' search index, as the migration makes it on a database
+    /// that has never had it, follows each row put in, changed and taken
+    /// out: v27 installs every index's triggers before this table exists,
+    /// so the migration's own are the only ones it has. Measured on a fresh
+    /// database because the shared one keeps whatever a run before made.
+    func testTheArticlesIndexFollowsItsRowsFromTheMigration() throws {
+        let queue = try DatabaseQueue()
+        var migrator = DatabaseMigrator()
+        migrator.registerMigration("modules") { db in
+            try db.execute(sql: "CREATE TABLE modules (id TEXT PRIMARY KEY); INSERT INTO modules (id) VALUES ('d')")
+        }
+        migrator.registerMigration("v48") { try ModuleDatabase.createDictionaryArticles(in: $0) }
+        try migrator.migrate(queue)
+        func found(_ query: String) throws -> [String] {
+            try queue.read { db in
+                try String.fetchAll(db, sql: """
+                    SELECT a.key FROM dictionary_articles_fts JOIN dictionary_articles a ON a.rowid = dictionary_articles_fts.rowid
+                    WHERE dictionary_articles_fts MATCH ? ORDER BY a.key
+                    """, arguments: [query])
+            }
+        }
+        try queue.write { db in
+            try db.execute(sql: """
+                INSERT INTO dictionary_articles (id, module_id, key, title, order_index, blocks_json, search_text) VALUES
+                    ('d:temple', 'd', 'temple', 'Temple', 0, '[]', 'rebuilt by Herod'),
+                    ('d:synagogue', 'd', 'synagogue', 'Synagogue', 1, '[]', 'a house of assembly');
+                UPDATE dictionary_articles SET search_text = 'a house of prayer' WHERE key = 'synagogue';
+                """)
+        }
+        XCTAssertEqual(try found("herod"), ["temple"])
+        XCTAssertEqual(try found("prayer"), ["synagogue"])
+        XCTAssertEqual(try found("assembly"), [], "a changed row's old words are gone")
+        try queue.write { db in
+            try db.execute(sql: "DELETE FROM modules WHERE id = 'd'")
+        }
+        XCTAssertEqual(try queue.read { try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM dictionary_articles") }, 0,
+                       "the module's removal takes its articles")
+        try queue.write { db in
+            XCTAssertNoThrow(try db.execute(sql: """
+                INSERT INTO dictionary_articles_fts(dictionary_articles_fts, rank) VALUES ('integrity-check', 1)
+                """))
+        }
+        XCTAssertEqual(try found("herod"), [])
+    }
+
     /// The smallest module of each kind core's own schema test compiles.
     private static func minimalSource(_ kind: ModuleType, id: String) -> String? {
         switch kind {
