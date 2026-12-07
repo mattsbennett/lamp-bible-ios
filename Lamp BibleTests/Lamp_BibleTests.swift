@@ -13767,11 +13767,11 @@ extension CompiledModuleLandingTests {
     /// may have left it, and the pictures `inLibrary` beside it, under
     /// `root`.
     private static func sharedBook(
-        id: String, inLibrary: [(String, Data)], carried: [(String, Data)] = [], in root: URL
+        id: String, inLibrary: [(String, Data)], carried: [(String, Data)] = [], json: String? = nil, in root: URL
     ) throws -> (store: LampSyncDirectoryStore, path: String, held: URL) {
         let source = root.appendingPathComponent("source", isDirectory: true)
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
-        let heavy = try carrying(bookNamingPictures(id: id), id: id, files: carried, in: source)
+        let heavy = try carrying(json ?? bookNamingPictures(id: id), id: id, files: carried, in: source)
         let library = root.appendingPathComponent("library", isDirectory: true)
         let path = "\(ModuleType.book.libraryFolder)/\(id).lamp"
         let held = library.appendingPathComponent(path)
@@ -13840,6 +13840,8 @@ extension CompiledModuleLandingTests {
         XCTAssertEqual(prepared.file.lastPathComponent, "\(id).lamp")
         XCTAssertEqual(prepared.media?.files, 1)
         XCTAssertEqual(prepared.media?.missing, 1)
+        // The one the library lacks is said before the file goes.
+        XCTAssertEqual(prepared.leftOut, prepared.media.map { .notAll($0) })
         let unpacked = root.appendingPathComponent("check.sqlite")
         try LampZlib.decompress(fileAt: prepared.file, to: unpacked)
         let queue = try DatabaseQueue(path: unpacked.path)
@@ -13865,9 +13867,42 @@ extension CompiledModuleLandingTests {
         )
 
         XCTAssertEqual(prepared.media?.files, 1)
+        // Said as one that couldn't be downloaded, not as one the library
+        // lacks: syncing wouldn't bring it.
+        XCTAssertEqual(prepared.leftOut, prepared.media.map { .notAll($0, failed: 1) })
     }
 
-    /// With none of its pictures in the library, its copy goes as it is.
+    /// A book whose every picture is one an import would refuse has
+    /// nothing fetched for it, and still says it goes without them.
+    func testABookNamingOnlyPicturesAnImportRefusesSaysSo() async throws {
+        let id = "shared-\(UUID().uuidString.prefix(8).lowercased())"
+        let root = try Self.scratchFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        // Longer than the 1,024 bytes a carried path may be.
+        let long = (0..<5).map { _ in String(repeating: "d", count: 240) }.joined(separator: "/") + "/p.png"
+        let json = #"""
+            {"meta": {"schemaVersion": "1.0", "id": "\#(id)", "type": "book", "title": "B", "language": "en"},
+             "sections": [{"id": "one", "type": "chapter", "title": "One",
+               "content": [{"type": "paragraph", "content": {"text": "T."}}]}],
+             "media": [{"id": "one", "type": "image", "filename": "\#(long)", "mimeType": "image/png"}]}
+            """#
+        let library = try Self.sharedBook(id: id, inLibrary: [], json: json, in: root)
+
+        let prepared = try await ModuleSharing.write(
+            moduleID: id, type: .book, name: "B", libraryPath: library.path, from: library.store,
+            into: root.appendingPathComponent("out")
+        )
+
+        guard case .notAll(let count, let failed)? = prepared.leftOut else {
+            return XCTFail("A copy going without a refused picture wasn't said: \(String(describing: prepared.leftOut))")
+        }
+        XCTAssertEqual(count.notCarried, 1)
+        XCTAssertEqual(count.missing, 0)
+        XCTAssertEqual(failed, 0)
+    }
+
+    /// With none of its pictures in the library, its copy goes as it is,
+    /// and the sender is told that none go with it.
     func testASharedBookWithNoPicturesInTheLibraryIsTheLibrarysCopy() async throws {
         let id = "shared-\(UUID().uuidString.prefix(8).lowercased())"
         let root = try Self.scratchFolder()
@@ -13881,6 +13916,69 @@ extension CompiledModuleLandingTests {
 
         XCTAssertNil(prepared.media)
         XCTAssertEqual(try Data(contentsOf: prepared.file), try Data(contentsOf: library.held))
+        guard case .notAll(let count, _)? = prepared.leftOut else {
+            return XCTFail("A copy going without every picture it names wasn't said: \(String(describing: prepared.leftOut))")
+        }
+        XCTAssertEqual(count.files, 0)
+        XCTAssertEqual(count.missing, 2)
+    }
+
+    /// With every picture it names in the library, nothing is asked.
+    func testASharedBookWithAllItsPicturesLeavesNothingOut() async throws {
+        let id = "shared-\(UUID().uuidString.prefix(8).lowercased())"
+        let root = try Self.scratchFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = try Self.sharedBook(
+            id: id, inLibrary: [("figures/one.png", Self.firstPicture), ("two.png", Self.secondPicture)], in: root
+        )
+
+        let prepared = try await ModuleSharing.write(
+            moduleID: id, type: .book, name: "B", libraryPath: library.path, from: library.store,
+            into: root.appendingPathComponent("out")
+        )
+
+        XCTAssertEqual(prepared.media?.files, 2)
+        XCTAssertNil(prepared.leftOut)
+    }
+
+    /// What the sender is asked, by how much goes without.
+    func testWhatASenderIsAskedOfACopyGoingWithoutMediaFiles() {
+        func count(files: Int = 0, bytes: Int64 = 0, missing: Int = 0, notCarried: Int = 0) -> LampModuleMediaExport {
+            var count = LampModuleMediaExport()
+            count.files = files
+            count.bytes = bytes
+            count.missing = missing
+            count.notCarried = notCarried
+            return count
+        }
+        let locale = Locale(identifier: "en_US")
+        let sync = "Media files imported here reach your library when it syncs. Sync, then share again to include them."
+
+        let none = ModuleSharing.question(.notAll(count(missing: 393)), locale: locale)
+        XCTAssertEqual(none.title, "Share Without Its Media Files?")
+        XCTAssertEqual(none.message, "None of the 393 media files it names are in your library, so they won’t be included.\n\n\(sync)")
+
+        let some = ModuleSharing.question(.notAll(count(files: 381, missing: 12)), locale: locale)
+        XCTAssertEqual(some.title, "Share Without Some Media Files?")
+        XCTAssertEqual(some.message, "12 of the 393 media files it names aren’t in your library, so they won’t be included.\n\n\(sync)")
+
+        let one = ModuleSharing.question(.notAll(count(missing: 1)), locale: locale)
+        XCTAssertEqual(one.message, "The 1 media file it names isn’t in your library, so it won’t be included.\n\n\(sync)")
+
+        let refused = ModuleSharing.question(.notAll(count(files: 4, notCarried: 2)), locale: locale)
+        XCTAssertEqual(refused.title, "Share Without Some Media Files?")
+        XCTAssertEqual(refused.message, "2 media files won’t be included, because an import would refuse them.")
+
+        let both = ModuleSharing.question(.notAll(count(files: 1, missing: 2), failed: 1), locale: locale)
+        XCTAssertEqual(both.message, "1 of the 3 media files it names isn’t in your library, so it won’t be included.\n\n1 media file couldn’t be downloaded from your library. Share again to try it again.\n\n\(sync)")
+
+        let failed = ModuleSharing.question(.notAll(count(files: 1, missing: 2), failed: 2), locale: locale)
+        XCTAssertEqual(failed.title, "Share Without Some Media Files?")
+        XCTAssertEqual(failed.message, "2 media files couldn’t be downloaded from your library. Share again to try them again.")
+
+        let tooMany = ModuleSharing.question(.tooMany(count(files: 25_000, bytes: 5_000_000_000)), locale: locale)
+        XCTAssertEqual(tooMany.title, "Share Without Its Media Files?")
+        XCTAssertTrue(tooMany.message.hasPrefix("Its media files (25,000 media files, "), tooMany.message)
     }
 
     /// A library copy that still carries its pictures, as one a phone took
@@ -13901,6 +13999,7 @@ extension CompiledModuleLandingTests {
         )
 
         XCTAssertNil(prepared.media)
+        XCTAssertNil(prepared.leftOut)
         XCTAssertEqual(try Data(contentsOf: prepared.file), try Data(contentsOf: library.held))
     }
 
