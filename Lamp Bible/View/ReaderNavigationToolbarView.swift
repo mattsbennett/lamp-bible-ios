@@ -190,14 +190,22 @@ struct ReaderNavigationToolbarView: View {
                         }
                     }
                 }
-                // Clear of the buttons either side, and of the window's
-                // controls, by the same each side so it stays centred.
-                .padding(.horizontal, isCompact ? 0 : (trailingAccessory == nil ? 52 : 104))
-                .padding(.horizontal, windowControls.widest)
+                .padding(.horizontal, titleInset)
         }
         .padding(.horizontal, 16)
         .frame(height: isCompact ? Self.compactHeight : Self.expandedHeight)
         .background(WindowControlsInsetReader(insets: $windowControls))
+    }
+
+    /// How far the title keeps from each side: clear of the buttons on that
+    /// side and of the window's controls there, by the same both sides so it
+    /// stays centred. Each side is counted for what is on it: counting the
+    /// plan's two buttons and the controls on both sides left a narrow
+    /// window's plan title almost no room.
+    private var titleInset: CGFloat {
+        let leading: CGFloat = isCompact ? 0 : 52
+        let trailing: CGFloat = isCompact ? 0 : (trailingAccessory == nil ? 52 : 104)
+        return max(leading + windowControls.leading, trailing + windowControls.trailing)
     }
 
     private func headerIcon(_ systemName: String) -> some View {
@@ -745,7 +753,6 @@ extension View {
 struct WindowControlsInsets: Equatable {
     var leading: CGFloat = 0
     var trailing: CGFloat = 0
-    var widest: CGFloat { max(leading, trailing) }
 }
 
 /// Reads `WindowControlsInsets` for the view it is the background of. SwiftUI
@@ -771,25 +778,36 @@ struct WindowControlsInsetReader: UIViewRepresentable {
     final class Probe: UIView {
         var onChange: ((WindowControlsInsets) -> Void)?
         private var reported: WindowControlsInsets?
-        /// Held to the safe area with corner adaptation, so Auto Layout
-        /// moves it, and lays this out again, whenever the window's controls
-        /// come, go or move. Measured only when this view's own size or safe
-        /// area changed, the room kept went stale: a window put beside
-        /// another kept the back button under its controls.
+        /// Held to this view's safe area with corner adaptation, so Auto
+        /// Layout lays this out again whenever it moves. Measured only when
+        /// this view's own size or safe area changed, the room kept went
+        /// stale: a window put beside another kept the back button under its
+        /// controls.
         private let adapted = UIView()
+        /// Held to the window's corner-adapted safe area, for the same
+        /// reason. The window's controls are in the window's guide but not
+        /// in this view's: a header just below the window's safe-area top
+        /// was told only of the window's rounded corner, and kept its back
+        /// button under the controls.
+        private let windowAdapted = UIView()
+        private var windowConstraints: [NSLayoutConstraint] = []
 
         override init(frame: CGRect) {
             super.init(frame: frame)
             if #available(iOS 26.0, *) {
-                adapted.isHidden = true
-                adapted.translatesAutoresizingMaskIntoConstraints = false
-                addSubview(adapted)
+                for view in [adapted, windowAdapted] {
+                    view.isHidden = true
+                    view.translatesAutoresizingMaskIntoConstraints = false
+                    addSubview(view)
+                    NSLayoutConstraint.activate([
+                        view.topAnchor.constraint(equalTo: topAnchor),
+                        view.heightAnchor.constraint(equalToConstant: 0),
+                    ])
+                }
                 let guide = layoutGuide(for: .safeArea(cornerAdaptation: .horizontal))
                 NSLayoutConstraint.activate([
                     adapted.leftAnchor.constraint(equalTo: guide.leftAnchor),
                     adapted.rightAnchor.constraint(equalTo: guide.rightAnchor),
-                    adapted.topAnchor.constraint(equalTo: topAnchor),
-                    adapted.heightAnchor.constraint(equalToConstant: 0),
                 ])
             }
         }
@@ -810,14 +828,37 @@ struct WindowControlsInsetReader: UIViewRepresentable {
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
+            if #available(iOS 26.0, *) {
+                NSLayoutConstraint.deactivate(windowConstraints)
+                windowConstraints = []
+                if let window {
+                    let guide = window.layoutGuide(for: .safeArea(cornerAdaptation: .horizontal))
+                    windowConstraints = [
+                        windowAdapted.leftAnchor.constraint(equalTo: guide.leftAnchor),
+                        windowAdapted.rightAnchor.constraint(equalTo: guide.rightAnchor),
+                    ]
+                    NSLayoutConstraint.activate(windowConstraints)
+                }
+            }
             setNeedsLayout()
         }
 
         private func report() {
             var value = WindowControlsInsets()
-            if #available(iOS 26.0, *), window != nil {
-                let left = max(0, adapted.frame.minX - safeAreaInsets.left)
-                let right = max(0, bounds.maxX - adapted.frame.maxX - safeAreaInsets.right)
+            if #available(iOS 26.0, *), let window {
+                // This view's own guide, as far as it reaches.
+                var left = max(0, adapted.frame.minX - safeAreaInsets.left)
+                var right = max(0, bounds.maxX - adapted.frame.maxX - safeAreaInsets.right)
+                // The window's, where this view is in the band its controls
+                // take at the top: the vertical adaptation's top is that
+                // band's foot.
+                let frame = convert(bounds, to: window)
+                let band = window.edgeInsets(for: .safeArea(cornerAdaptation: .vertical)).top
+                if frame.minY < band {
+                    let corners = window.edgeInsets(for: .safeArea(cornerAdaptation: .horizontal))
+                    left = max(left, corners.left - frame.minX - safeAreaInsets.left)
+                    right = max(right, corners.right - (window.bounds.maxX - frame.maxX) - safeAreaInsets.right)
+                }
                 let rightToLeft = effectiveUserInterfaceLayoutDirection == .rightToLeft
                 value.leading = rightToLeft ? right : left
                 value.trailing = rightToLeft ? left : right
