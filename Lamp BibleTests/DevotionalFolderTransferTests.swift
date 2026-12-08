@@ -63,6 +63,31 @@ final class DevotionalFolderTransferTests: XCTestCase {
         )
     }
 
+    /// A deck beside a writing is refused on the phone, which keeps no decks
+    /// of its own, while its writing comes in; the Mac imports the deck.
+    func testADeckBesideAWritingIsLeftToTheMac() async throws {
+        _ = try write("# Watch\n\nBe ready.", named: "watch.md")
+        let deck = LampPresentationDeck(id: "deck-watch", title: "Watch", slides: [
+            LampPresentationSlide(layout: .title, blocks: [.init(kind: .title, text: "Watch")]),
+        ])
+        try JSONEncoder().encode(deck).write(to: folder.appendingPathComponent("watch.lampdeck"))
+
+        let store = try PhoneWritingImportStore(newWritingModuleID: moduleId)
+        let plan = try await LampWritingImport.plan(LampWritingImport.files(at: folder), in: store)
+        XCTAssertEqual(plan.items.map(\.kind), [.writing, .deck])
+        XCTAssertEqual(plan.items.map(\.action), [.create, .rejected])
+        XCTAssertEqual(plan.items[1].errors, ["Decks are imported on the Mac."])
+        XCTAssertFalse(store.supportsDecks)
+
+        let result = try await LampWritingImport.apply(plan, selecting: Set(plan.items.map(\.id)), to: store)
+        XCTAssertEqual(result.imported.map(\.kind), [.writing])
+        XCTAssertTrue(result.undo.decks.isEmpty)
+        XCTAssertEqual(try storedEntries().map(\.title), ["Watch"])
+        XCTAssertThrowsError(try store.saveImportedDeck(deck, assets: [:], expecting: nil)) { error in
+            XCTAssertEqual(error.localizedDescription, "Decks are imported on the Mac.")
+        }
+    }
+
     // MARK: - Helpers
 
     private func write(_ contents: String, named name: String) throws -> URL {

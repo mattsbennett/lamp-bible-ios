@@ -361,6 +361,20 @@ final class PhoneWritingImportStore: LampWritingImportStore {
         }
     }
 
+    /// The phone shows decks but keeps none of its own: a deck beside a
+    /// writing is imported on the Mac, and reaches the phone by sync.
+    var supportsDecks: Bool { false }
+
+    func importableDecks() -> [LampPresentationDeck] { [] }
+
+    func saveImportedDeck(
+        _ deck: LampPresentationDeck, assets: [String: URL], expecting current: LampPresentationDeck?
+    ) throws -> Bool {
+        throw LampLibraryError.invalidPersonalContent("Decks are imported on the Mac.")
+    }
+
+    func deleteImportedDeck(id: String, expecting current: LampPresentationDeck) -> Bool { false }
+
     /// The collections the person can edit, by id, with their names.
     private func editableModuleNames() throws -> [String: String] {
         Dictionary(
