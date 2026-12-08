@@ -70,6 +70,10 @@ struct DeckViewerView: View {
     @State private var showsChrome = true
     @State private var showsNotes = false
     @State private var showsSlideList = false
+    /// Whether the slide list covers the slide: from when it is asked for
+    /// until it has gone, its dismissal included, so the slide's clip
+    /// doesn't go on behind a sheet still on its way down (Codex, round 1).
+    @State private var slideListCovers = false
     /// Whether the slide's clip is paused; see `move(to:)` for when a pause
     /// holds.
     @State private var isClipPaused = false
@@ -148,7 +152,10 @@ struct DeckViewerView: View {
         .statusBarHidden(true)
         .persistentSystemOverlays(showsChrome ? .automatic : .hidden)
         .sheet(isPresented: $showsNotes) { notesSheet }
-        .sheet(isPresented: $showsSlideList) { slideListSheet }
+        .sheet(isPresented: $showsSlideList, onDismiss: { slideListCovers = false }) { slideListSheet }
+        .onChange(of: showsSlideList) { _, shows in
+            if shows { slideListCovers = true }
+        }
         .onAppear {
             DeckViewerOrientation.requestLandscape()
             if !didApplyInitialIndex {
@@ -199,7 +206,7 @@ struct DeckViewerView: View {
                     // video plays in its picture's place, and a clip plays at
                     // its step. Under the slide list, which covers it, the
                     // video stops and the clip holds where it is.
-                    .presenting(clipPaused: isClipPaused, covered: showsSlideList)
+                    .presenting(clipPaused: isClipPaused, covered: showsSlideList || slideListCovers)
                     .aspectRatio(deck.aspectRatio.ratio, contentMode: .fit)
                     // The slide's own ground stays inside the slide, rather
                     // than spilling into the home indicator's margin.
