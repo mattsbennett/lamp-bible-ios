@@ -68,21 +68,17 @@ struct WritingImportSheet: View {
 
     private var items: [LampWritingImportItem] { pending.plan.items }
 
-    private static let sections: [(LampWritingImportItem.Action, String)] = [
-        (.create, "New"), (.update, "Updated"), (.conflict, "Changed in Lamp"),
-        (.rejected, "Can’t Import"), (.unchanged, "Unchanged"),
-    ]
-
-    private var summary: String {
-        let parts: [(LampWritingImportItem.Action, String)] = [
-            (.create, "new"), (.update, "updated"), (.conflict, "changed in Lamp"),
-            (.unchanged, "unchanged"), (.rejected, "can’t be imported"),
-        ]
-        return parts.compactMap { action, label in
-            let count = pending.plan.count(action)
-            return count == 0 ? nil : "\(count) \(label)"
-        }.joined(separator: " · ")
-    }
+    /// The sheet's sections, in order, and which rows each holds. A conflict
+    /// whose text is the file's has a section of its own, since only its
+    /// details differ.
+    static var sections: [(title: String, holds: (LampWritingImportItem) -> Bool)] { [
+        ("New", { $0.action == .create }),
+        ("Updated", { $0.action == .update }),
+        ("Changed in Lamp", { $0.action == .conflict && !$0.differsInDetailsOnly }),
+        ("Details Differ", \.differsInDetailsOnly),
+        ("Can’t Import", { $0.action == .rejected }),
+        ("Unchanged", { $0.action == .unchanged }),
+    ] }
 
     private var defaultSelection: Set<String> {
         Set(items.filter(\.importsByDefault).map(\.id))
@@ -97,11 +93,17 @@ struct WritingImportSheet: View {
         NavigationStack {
             List {
                 Section {
-                    Text(summary)
+                    Text(pending.plan.reviewSummary)
                         .foregroundStyle(.secondary)
                     if !defaultSelection.isEmpty {
                         Button(selection.isEmpty ? "Tick New and Updated" : "Untick All") {
                             selection = selection.isEmpty ? defaultSelection : []
+                        }
+                    }
+                    let detailsOnly = pending.plan.detailsOnlyItemIDs
+                    if !detailsOnly.isEmpty, !detailsOnly.isSubset(of: selection) {
+                        Button("Tick Details-Only Changes") {
+                            selection.formUnion(detailsOnly)
                         }
                     }
                     if asksForModule {
@@ -116,8 +118,8 @@ struct WritingImportSheet: View {
                     Text("Nothing is written until you import. A file with no id of its own keeps one made from its path in the folder, so importing the folder again updates these writings rather than adding copies.")
                 }
 
-                ForEach(Self.sections, id: \.0) { action, title in
-                    let rows = items.filter { $0.action == action }
+                ForEach(Self.sections, id: \.title) { title, holds in
+                    let rows = items.filter(holds)
                     if !rows.isEmpty {
                         Section(title) {
                             ForEach(rows) { item in
@@ -207,11 +209,8 @@ private struct WritingImportRow: View {
 
     private var noteLines: [(text: String, isError: Bool)] {
         var lines = item.errors.map { ($0, true) }
-        if item.action == .conflict {
-            let when = item.libraryModified.map {
-                " on \($0.formatted(date: .abbreviated, time: .shortened))"
-            } ?? ""
-            lines.append(("Lamp’s copy, last changed\(when), may hold edits made in Lamp. Tick it to replace Lamp’s copy with the file.", false))
+        if let note = item.conflictNote {
+            lines.append((note, false))
         }
         if item.action == .update || item.action == .conflict, !item.changes.isEmpty {
             lines.append(("Differs in: \(item.changes.joined(separator: ", ")).", false))
