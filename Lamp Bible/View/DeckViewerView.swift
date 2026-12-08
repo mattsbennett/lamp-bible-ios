@@ -197,8 +197,9 @@ struct DeckViewerView: View {
                     .revealed(atStep: position.step)
                     // Shown to the room: a picture set to drift does, a
                     // video plays in its picture's place, and a clip plays at
-                    // its step.
-                    .presenting(clipPaused: isClipPaused)
+                    // its step. Under the slide list, which covers it, the
+                    // video stops and the clip holds where it is.
+                    .presenting(clipPaused: isClipPaused, covered: showsSlideList)
                     .aspectRatio(deck.aspectRatio.ratio, contentMode: .fit)
                     // The slide's own ground stays inside the slide, rather
                     // than spilling into the home indicator's margin.
