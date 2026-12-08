@@ -517,13 +517,11 @@ struct DeckViewerView: View {
                             showsSlideList = false
                         } label: {
                             VStack(alignment: .leading, spacing: 5) {
-                                LampPresentationSlideCanvas(
-                                    slide: slide,
-                                    deck: deck,
-                                    store: store,
-                                    compact: true
-                                )
-                                .aspectRatio(deck.aspectRatio.ratio, contentMode: .fit)
+                                // Each slide as a picture its canvas drew
+                                // once and kept: drawn live, a deck of photos
+                                // hitched for 5.6 s of 40 s of scrolling on an
+                                // iPhone 16.
+                                LampSlidePicture(slide: slide, deck: deck, store: store)
                                 .clipShape(RoundedRectangle(cornerRadius: 7))
                                 .overlay {
                                     RoundedRectangle(cornerRadius: 7)
@@ -543,11 +541,6 @@ struct DeckViewerView: View {
                     }
                 }
                 .padding()
-                // Each slide reads its pictures off the main thread, drawing
-                // its ground until they are read: drawn as each came on
-                // screen, a deck of photos scrolled its list at five frames a
-                // second.
-                .environment(\.lampSlidePicturesOffMain, true)
             }
             .navigationTitle(deck.title)
             .navigationBarTitleDisplayMode(.inline)
