@@ -80,6 +80,16 @@ struct WritingImportSheet: View {
         ("Unchanged", { $0.action == .unchanged }),
     ] }
 
+    /// A deck row's slides in a line, as the Mac's review shows them: how
+    /// many, how many hidden, and the pictures they show.
+    static func deckFacts(_ deck: LampWritingImportDeckSummary?) -> String? {
+        guard let deck else { return nil }
+        var parts = ["\(deck.slides) slide\(deck.slides == 1 ? "" : "s")"]
+        if deck.hiddenSlides > 0 { parts.append("\(deck.hiddenSlides) hidden") }
+        if deck.pictures > 0 { parts.append("\(deck.pictures) picture\(deck.pictures == 1 ? "" : "s")") }
+        return parts.joined(separator: " \u{00B7} ")
+    }
+
     private var defaultSelection: Set<String> {
         Set(items.filter(\.importsByDefault).map(\.id))
     }
@@ -193,6 +203,11 @@ private struct WritingImportRow: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.head)
+                    if let facts = WritingImportSheet.deckFacts(item.deck) {
+                        Text(facts)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     ForEach(Array(noteLines.enumerated()), id: \.offset) { _, note in
                         Text(note.text)
                             .font(.caption)

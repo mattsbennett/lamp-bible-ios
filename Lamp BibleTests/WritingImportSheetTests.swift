@@ -37,4 +37,21 @@ final class WritingImportSheetTests: XCTestCase {
         XCTAssertEqual(WritingImportSheet.sections.filter { $0.holds(items[0]) }.map(\.title), ["Details Differ"])
         XCTAssertEqual(WritingImportSheet.sections.filter { $0.holds(items[1]) }.map(\.title), ["Changed in Lamp"])
     }
+
+    /// A deck row says how many slides the deck has, how many are hidden
+    /// and how many pictures it shows, as the Mac's does; core counts them.
+    func testADeckRowSaysItsSlidesInALine() throws {
+        let json: [String: Any] = [
+            "id": "talk.md#deck", "kind": "deck", "path": "talks/talk.lampdeck", "writingID": "talk",
+            "idDerived": true, "title": "Talk", "action": "rejected", "changes": [],
+            "errors": ["Decks are imported on the Mac."], "warnings": [], "normalized": [],
+            "deck": ["id": "talk-deck", "slides": 14, "hiddenSlides": 1, "pictures": 9, "pictureOnlySlides": [2]],
+        ]
+        let row = try JSONDecoder().decode(LampWritingImportItem.self, from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertEqual(WritingImportSheet.deckFacts(row.deck), "14 slides \u{00B7} 1 hidden \u{00B7} 9 pictures")
+        XCTAssertEqual(WritingImportSheet.deckFacts(LampWritingImportDeckSummary(
+            id: "d", slides: 1, hiddenSlides: 0, pictures: 0, pictureOnlySlides: []
+        )), "1 slide")
+        XCTAssertNil(WritingImportSheet.deckFacts(nil))
+    }
 }
