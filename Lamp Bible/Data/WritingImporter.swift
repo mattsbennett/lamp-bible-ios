@@ -68,11 +68,9 @@ enum WritingImporter {
         return url.deletingPathExtension().lastPathComponent
     }
 
-    /// The toast's words for what was written, and for what wasn't. Only
-    /// writings are counted: a deck, or a writing's documents and sources,
-    /// is the Mac's to import.
+    /// The toast's words for what was written, and for what wasn't.
     static func summary(of result: LampWritingImportResult) -> (title: String, message: String?) {
-        let count = result.imported.filter { $0.kind == .writing }.count
+        let count = result.imported.count
         let title = count == 1 ? "1 writing imported" : "\(count) writings imported"
         var notes: [String] = []
         let refused = result.refused.count
