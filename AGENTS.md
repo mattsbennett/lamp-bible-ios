@@ -66,7 +66,9 @@ the glossary, and decision records. This file adds what is specific to the phone
 - Use a simulator that only your session uses. Other sessions' installs kill
   test runs on a shared one, and the failures look random.
 - Boot it once and keep it booted for every run your session makes: pass
-  its id to each run as `-destination "id=<simulator>"`. Make one only if
+  its id to each run as `-destination "id=<simulator>"`, with
+  `-parallel-testing-enabled NO` as below, or `xcodebuild` boots clones of
+  it, as the scheme runs tests in parallel. Make one only if
   your session has none (`xcrun simctl create "Lamp iPhone (<session>)"
   "iPhone 17" com.apple.CoreSimulator.SimRuntime.iOS-27-0`), and boot it
   yourself with `xcrun simctl bootstatus <udid> -b`: `xcodebuild` shuts down
