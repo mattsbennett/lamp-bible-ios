@@ -73,19 +73,53 @@ final class DevotionalFolderTransferTests: XCTestCase {
         try JSONEncoder().encode(deck).write(to: folder.appendingPathComponent("watch.lampdeck"))
 
         let store = try PhoneWritingImportStore(newWritingModuleID: moduleId)
-        let plan = try await LampWritingImport.plan(LampWritingImport.files(at: folder), in: store)
+        let plan = try await LampWritingImport.plan(LampWritingImport.files(at: folder), in: store, workspace: LampWritingImportNoWorkspace())
         XCTAssertEqual(plan.items.map(\.kind), [.writing, .deck])
         XCTAssertEqual(plan.items.map(\.action), [.create, .rejected])
         XCTAssertEqual(plan.items[1].errors, ["Decks are imported on the Mac."])
         XCTAssertFalse(store.supportsDecks)
 
-        let result = try await LampWritingImport.apply(plan, selecting: Set(plan.items.map(\.id)), to: store)
+        let result = try await LampWritingImport.apply(plan, selecting: Set(plan.items.map(\.id)), to: store, workspace: LampWritingImportNoWorkspace())
         XCTAssertEqual(result.imported.map(\.kind), [.writing])
         XCTAssertTrue(result.undo.decks.isEmpty)
         XCTAssertEqual(try storedEntries().map(\.title), ["Watch"])
         XCTAssertThrowsError(try store.saveImportedDeck(deck, assets: [:], expecting: nil)) { error in
             XCTAssertEqual(error.localizedDescription, "Decks are imported on the Mac.")
         }
+    }
+
+    /// A writing's documents and sources are the Mac's too: their row is
+    /// refused here, shown under Imported on the Mac rather than among the
+    /// files that cannot be imported, and the writing still comes in, alone
+    /// counted as imported.
+    func testAWritingsDocumentsAndSourcesAreLeftToTheMac() async throws {
+        _ = try write("# Watch\n\nBe ready.", named: "watch.md")
+        _ = try write("# Outline\n\n1. Watch", named: "outline.md")
+        try FileManager.default.createDirectory(at: folder.appendingPathComponent("research"), withIntermediateDirectories: true)
+        _ = try write("A made-up note.", named: "research/note.txt")
+        _ = try write("""
+            {"writings": [{"file": "watch.md", "documents": [{"file": "outline.md"}], "sources": [{"folder": "research"}]}]}
+            """, named: "lamp-import.json")
+
+        let store = try PhoneWritingImportStore(newWritingModuleID: moduleId)
+        let plan = try await LampWritingImport.plan(
+            LampWritingImport.files(at: folder), in: store, workspace: LampWritingImportNoWorkspace()
+        )
+        XCTAssertEqual(plan.items.map(\.kind), [.writing, .workspace])
+        XCTAssertEqual(plan.items.map(\.action), [.create, .rejected])
+        XCTAssertEqual(plan.items[1].errors, ["Documents and sources are imported on the Mac."])
+        let sections = WritingImportSheet.sections.filter { _, holds in holds(plan.items[1]) }.map(\.title)
+        XCTAssertEqual(sections, ["Imported on the Mac"])
+        XCTAssertEqual(WritingImportSheet.workspaceFacts(plan.items[1].workspace), "1 document, 1 source")
+
+        let result = try await LampWritingImport.apply(
+            plan, selecting: Set(plan.items.map(\.id)), to: store, workspace: LampWritingImportNoWorkspace()
+        )
+        XCTAssertEqual(result.imported.map(\.kind), [.writing])
+        XCTAssertEqual(result.outcomes.map(\.state), [.imported, .rejected])
+        XCTAssertNil(result.undo.workspaceFiles)
+        XCTAssertEqual(WritingImporter.summary(of: result).title, "1 writing imported")
+        XCTAssertEqual(try storedEntries().map(\.title), ["Watch"])
     }
 
     // MARK: - Helpers
@@ -209,7 +243,7 @@ final class DevotionalFolderTransferTests: XCTestCase {
 
         let files = try LampWritingImport.files(at: folder)
         let store = try PhoneWritingImportStore(newWritingModuleID: moduleId)
-        let plan = try await LampWritingImport.plan(files, in: store, comparingWithLibrary: true)
+        let plan = try await LampWritingImport.plan(files, in: store, workspace: LampWritingImportNoWorkspace(), comparingWithLibrary: true)
 
         XCTAssertEqual(plan.items.map(\.action), [.unchanged], "\(plan.items.map(\.changes))")
     }
@@ -515,7 +549,7 @@ final class DevotionalFolderTransferTests: XCTestCase {
 
         let files = try LampWritingImport.files(at: folder)
         let store = try PhoneWritingImportStore(newWritingModuleID: moduleId)
-        let plan = try await LampWritingImport.plan(files, in: store, comparingWithLibrary: true)
+        let plan = try await LampWritingImport.plan(files, in: store, workspace: LampWritingImportNoWorkspace(), comparingWithLibrary: true)
 
         XCTAssertEqual(plan.items.map(\.action), [.unchanged], "\(plan.items.map(\.changes))")
     }
