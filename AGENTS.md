@@ -64,8 +64,17 @@ the glossary, and decision records. This file adds what is specific to the phone
   Release only for a device install or a performance measurement. Keep one
   `-derivedDataPath` per session so builds stay incremental.
 - Use a simulator that only your session uses. Other sessions' installs kill
-  test runs on a shared one, and the failures look random. Shut it down when
-  the run ends (`xcrun simctl shutdown <udid>`).
+  test runs on a shared one, and the failures look random.
+- Boot it once and keep it booted for every run your session makes: pass
+  its id to each run as `-destination "id=<simulator>"`. Make one only if
+  your session has none (`xcrun simctl create "Lamp iPhone (<session>)"
+  "iPhone 17" com.apple.CoreSimulator.SimRuntime.iOS-27-0`), and boot it
+  yourself with `xcrun simctl bootstatus <udid> -b`: `xcodebuild` shuts down
+  a simulator it booted when its run ends, and leaves one already booted.
+  Shut it down when your session's work is done (`xcrun simctl shutdown
+  <udid>`), not after each run. On 2026-12-09 the full suite took 316 s on
+  a new simulator, 211 s on one shut down after its last run, and 91 s on
+  one kept booted.
 - Run simulator tests through `anybuild`, which takes whichever build lock is
   free. Sign them ad hoc, or the app traps at launch in `CKContainer`:
 
