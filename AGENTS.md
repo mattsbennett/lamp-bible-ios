@@ -55,6 +55,11 @@ the glossary, and decision records. This file adds what is specific to the phone
 
 ## Building and testing
 
+- The full suite runs once per change, after the last review round and
+  before the push, never once per round; each commit runs focused tests
+  (`lampcheck`). Batch mutation checks, and stop a run that stalls for about
+  20 minutes. Core's `lamp-change-workflow` skill has the details.
+
 - Checks are Debug builds for one architecture on an iOS 27 simulator. Build
   Release only for a device install or a performance measurement. Keep one
   `-derivedDataPath` per session so builds stay incremental.
