@@ -70,15 +70,30 @@ struct WritingImportSheet: View {
 
     /// The sheet's sections, in order, and which rows each holds. A conflict
     /// whose text is the file's has a section of its own, since only its
-    /// details differ.
+    /// details differ. A writing's documents and sources are the Mac's to
+    /// import, and are said to be in a section of their own, rather than
+    /// among the files that cannot be imported.
     static var sections: [(title: String, holds: (LampWritingImportItem) -> Bool)] { [
-        ("New", { $0.action == .create }),
+        ("New", { $0.kind != .workspace && $0.action == .create }),
         ("Updated", { $0.action == .update }),
         ("Changed in Lamp", { $0.action == .conflict && !$0.differsInDetailsOnly }),
         ("Details Differ", \.differsInDetailsOnly),
-        ("Can’t Import", { $0.action == .rejected }),
-        ("Unchanged", { $0.action == .unchanged }),
+        ("Can’t Import", { $0.kind != .workspace && $0.action == .rejected }),
+        ("Unchanged", { $0.kind != .workspace && $0.action == .unchanged }),
+        ("Imported on the Mac", { $0.kind == .workspace }),
     ] }
+
+    /// A workspace row's files in a line: how many documents and sources the
+    /// manifest names for the writing.
+    static func workspaceFacts(_ summary: LampWritingImportWorkspaceSummary?) -> String? {
+        guard let summary else { return nil }
+        let documents = summary.files.filter { $0.kind == .document && $0.name != nil }.count
+        let sources = summary.files.filter { $0.kind == .source && $0.name != nil }.count
+        var parts: [String] = []
+        if documents > 0 { parts.append("\(documents) document\(documents == 1 ? "" : "s")") }
+        if sources > 0 { parts.append("\(sources) source\(sources == 1 ? "" : "s")") }
+        return parts.isEmpty ? nil : parts.joined(separator: ", ")
+    }
 
     /// A deck row's slides in a line, as the Mac's review shows them: how
     /// many, how many hidden, and the pictures they show.
@@ -195,7 +210,7 @@ private struct WritingImportRow: View {
                         .accessibilityHidden(true)
                 }
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(item.title)
+                    Text(item.kind == .workspace ? "Documents and sources of \(item.title)" : item.title)
                         .foregroundStyle(.primary)
                         .lineLimit(2)
                     Text(item.path)
@@ -203,7 +218,7 @@ private struct WritingImportRow: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.head)
-                    if let facts = WritingImportSheet.deckFacts(item.deck) {
+                    if let facts = WritingImportSheet.deckFacts(item.deck) ?? WritingImportSheet.workspaceFacts(item.workspace) {
                         Text(facts)
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -223,6 +238,11 @@ private struct WritingImportRow: View {
     }
 
     private var noteLines: [(text: String, isError: Bool)] {
+        // The Mac imports a writing's documents and sources: said plainly,
+        // not as a fault in the file.
+        if item.kind == .workspace {
+            return [("Import this folder on the Mac to add them to the writing\u{2019}s workspace.", false)]
+        }
         var lines = item.errors.map { ($0, true) }
         if let note = item.conflictNote {
             lines.append((note, false))

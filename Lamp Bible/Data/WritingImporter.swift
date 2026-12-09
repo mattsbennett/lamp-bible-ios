@@ -25,7 +25,7 @@ enum WritingImporter {
         let (plan, planned) = try await Task.detached(priority: .userInitiated) {
             let files = try urls.flatMap { try LampWritingImport.files(at: $0) }
             let store = try PhoneWritingImportStore(newWritingModuleID: WritingCollection.id)
-            let plan = try await LampWritingImport.plan(files, in: store, comparingWithLibrary: true)
+            let plan = try await LampWritingImport.plan(files, in: store, workspace: LampWritingImportNoWorkspace(), comparingWithLibrary: true)
             return (plan, store.seen)
         }.value
         return PendingWritingImport(sourceName: name, plan: plan, planned: planned, access: access)
@@ -41,7 +41,9 @@ enum WritingImporter {
         let store = try PhoneWritingImportStore(newWritingModuleID: moduleID, planned: pending.planned)
         let outcome: Result<LampWritingImportResult, Error> = await Task.detached(priority: .userInitiated) {
             do {
-                return .success(try await LampWritingImport.apply(plan, selecting: itemIDs, to: store))
+                return .success(try await LampWritingImport.apply(
+                    plan, selecting: itemIDs, to: store, workspace: LampWritingImportNoWorkspace()
+                ))
             } catch {
                 return .failure(error)
             }
@@ -66,9 +68,11 @@ enum WritingImporter {
         return url.deletingPathExtension().lastPathComponent
     }
 
-    /// The toast's words for what was written, and for what wasn't.
+    /// The toast's words for what was written, and for what wasn't. Only
+    /// writings are counted: a deck, or a writing's documents and sources,
+    /// is the Mac's to import.
     static func summary(of result: LampWritingImportResult) -> (title: String, message: String?) {
-        let count = result.imported.count
+        let count = result.imported.filter { $0.kind == .writing }.count
         let title = count == 1 ? "1 writing imported" : "\(count) writings imported"
         var notes: [String] = []
         let refused = result.refused.count
@@ -136,7 +140,7 @@ enum WritingDropFolder {
             let fingerprint = Self.fingerprint(of: files) + (downloading ? "+downloading" : "")
             guard fingerprint != reviewed,
                   let store = try? PhoneWritingImportStore(newWritingModuleID: WritingCollection.id),
-                  let plan = try? await LampWritingImport.plan(files, in: store, comparingWithLibrary: true)
+                  let plan = try? await LampWritingImport.plan(files, in: store, workspace: LampWritingImportNoWorkspace(), comparingWithLibrary: true)
             else { return nil }
             let pending = PendingWritingImport(
                 sourceName: "Import Folder", plan: plan, planned: store.seen, dropFolderFingerprint: fingerprint
