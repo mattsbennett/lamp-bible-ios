@@ -3076,7 +3076,7 @@ struct ReaderView: View {
         .padding(.bottom, columnBarLift)
         .animation(.easeOut(duration: 0.25), value: columnBarLift)
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
-            guard let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
+            guard let frame = KeyboardFrame.inWindow(note) else { return }
             // Only a keyboard over where the bar rests lifts it, and only as
             // far as it reaches above the column's foot.
             let resting = CGRect(

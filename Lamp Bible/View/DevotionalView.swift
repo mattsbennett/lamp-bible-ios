@@ -74,6 +74,25 @@ final class PanelWritingMenu {
     }
 }
 
+/// Where the keyboard is, in the coordinates SwiftUI's global frames use: its
+/// notifications give the screen's, and the two differ in an iPad window that
+/// doesn't fill the screen.
+enum KeyboardFrame {
+    @MainActor
+    static func inWindow(_ note: Notification) -> CGRect? {
+        guard let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return nil }
+        // Only a keyboard docked at the screen's foot covers what's under it:
+        // a floating one is moved out of the way by hand, and makes no room.
+        guard frame.height > 0, frame.maxY >= UIScreen.main.bounds.maxY - 1 else { return .zero }
+        // The keyboard belongs to the key window, whose text has the caret.
+        guard let window = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .flatMap(\.windows)
+            .first(where: \.isKeyWindow) else { return frame }
+        return window.convert(frame, from: window.screen.coordinateSpace)
+    }
+}
+
 /// A writing's controls in a More menu: the reader's beside a tool panel,
 /// or the panel's own when it has a header of its own.
 struct PanelWritingMenuSections: View {
@@ -475,6 +494,31 @@ struct DevotionalView: View {
         mode == .edit && editMode == .visual && editorFocused
     }
 
+    /// In the tool panel, where the reader's split runs on under the
+    /// keyboard: where the keyboard is, and where this view is, so the page
+    /// and its formatting tools can stop above it.
+    @State private var keyboardFrame: CGRect?
+    @State private var frameInWindow: CGRect = .zero
+    /// This view said its text had the keyboard, so a panel below the
+    /// reader takes the space above it, as a note being typed does.
+    @State private var claimedKeyboardSpace = false
+
+    /// How far the keyboard reaches up into this view: none when it's
+    /// beside it, as a floating keyboard over the reader is.
+    private var keyboardOverlap: CGFloat {
+        guard panelMenu != nil, let keyboardFrame, frameInWindow.height > 0,
+              keyboardFrame.intersects(frameInWindow) else { return 0 }
+        return min(max(0, frameInWindow.maxY - keyboardFrame.minY), frameInWindow.height)
+    }
+
+    /// Typing in the panel, the split is told, as a note being typed tells
+    /// it: a panel below the reader then takes the space above the keyboard.
+    private func claimKeyboardSpace(_ claim: Bool) {
+        guard panelMenu != nil, claim != claimedKeyboardSpace else { return }
+        claimedKeyboardSpace = claim
+        NoteEditorFocus.shared.isEditing = claim
+    }
+
     /// The title is drawn at the top of the page in reading and in visual
     /// editing; markdown editing shows the raw text alone.
     private var showsDocumentHeader: Bool {
@@ -498,9 +542,27 @@ struct DevotionalView: View {
             }
         }
         .animation(.easeOut(duration: 0.2), value: showsFormattingBar)
+        // Above the keyboard, which the reader's split doesn't make room
+        // for beside a panel; measured outside the room made, so making it
+        // doesn't move what it's measured from.
+        .padding(.bottom, keyboardOverlap)
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frameInWindow = $0 }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
+            guard panelMenu != nil, let frame = KeyboardFrame.inWindow(note) else { return }
+            let duration = note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double ?? 0.25
+            withAnimation(.easeOut(duration: duration)) { keyboardFrame = frame }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { note in
+            let duration = note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double ?? 0.25
+            withAnimation(.easeOut(duration: duration)) { keyboardFrame = nil }
+        }
+        .onChange(of: editorFocused, initial: true) { _, focused in claimKeyboardSpace(focused) }
         .background(Self.pageColor.ignoresSafeArea())
         .onChange(of: panelMenuState, initial: true) { publishPanelMenu() }
-        .onDisappear { panelMenu?.withdraw(by: panelMenuOwner) }
+        .onDisappear {
+            panelMenu?.withdraw(by: panelMenuOwner)
+            claimKeyboardSpace(false)
+        }
         .navigationTitle(barTitle)
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(mode == .present)
