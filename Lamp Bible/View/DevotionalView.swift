@@ -11,9 +11,10 @@ import SwiftUI
 
 // MARK: - In the tool panel
 
-/// The controls of a writing shown in the tool panel, for the reader's More
-/// menu. In the panel the writing shares the reader's toolbar, and the items
-/// it put in the bottom bar there joined the reader's own bar.
+/// The controls of a writing shown in the tool panel, for a More menu. In
+/// the panel the writing shares the reader's toolbar: the items it put in the
+/// bottom bar there joined the reader's own bar, and its top bar's weren't
+/// shown at all, so all of them are rows here instead.
 @MainActor @Observable
 final class PanelWritingMenu {
     struct Item: Identifiable {
@@ -27,10 +28,33 @@ final class PanelWritingMenu {
         let action: () -> Void
     }
 
+    /// A line said above a section's rows, such as how the writing's sync
+    /// stands.
+    struct Note {
+        let text: String
+        var systemImage: String? = nil
+        var tint: Color = .secondary
+    }
+
+    /// Two buttons on one row that change something the page shows, such as
+    /// its text size. The menu stays open, so they can be pressed again.
+    struct Stepper {
+        let id: String
+        let title: String
+        let systemImage: String
+        let decreaseLabel: String
+        let increaseLabel: String
+        var canDecrease = true
+        var canIncrease = true
+        let decrease: () -> Void
+        let increase: () -> Void
+    }
+
     struct Section: Identifiable {
         let id: String
-        var title: String? = nil
-        let items: [Item]
+        var note: Note? = nil
+        var steppers: [Stepper] = []
+        var items: [Item] = []
     }
 
     private(set) var sections: [Section] = []
@@ -68,17 +92,17 @@ struct PanelWritingMenuSections: View {
                 .padding(.horizontal, 6)
                 .accessibilityAddTraits(.isHeader)
             ForEach(sections) { section in
-                if let title = section.title {
-                    Text(title)
-                        .font(.footnote)
-                        .foregroundStyle(caption)
-                        .padding(.horizontal, 6)
-                        .fixedSize(horizontal: false, vertical: true)
+                if let note = section.note {
+                    noteLine(note)
                 }
-                if !section.items.isEmpty {
+                if !section.items.isEmpty || !section.steppers.isEmpty {
                     VStack(spacing: 0) {
-                        ForEach(Array(section.items.enumerated()), id: \.element.id) { index, item in
+                        ForEach(Array(section.steppers.enumerated()), id: \.element.id) { index, stepper in
                             if index > 0 { Divider().padding(.leading, 52) }
+                            stepperRow(stepper)
+                        }
+                        ForEach(Array(section.items.enumerated()), id: \.element.id) { index, item in
+                            if index > 0 || !section.steppers.isEmpty { Divider().padding(.leading, 52) }
                             row(item)
                         }
                     }
@@ -86,6 +110,60 @@ struct PanelWritingMenuSections: View {
                 }
             }
         }
+    }
+
+    private func noteLine(_ note: PanelWritingMenu.Note) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            if let systemImage = note.systemImage {
+                Image(systemName: systemImage)
+                    .foregroundStyle(note.tint)
+                    .accessibilityHidden(true)
+            }
+            Text(note.text)
+                .foregroundStyle(caption)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.footnote)
+        .padding(.horizontal, 6)
+        .accessibilityElement(children: .combine)
+    }
+
+    /// Stays open when pressed: the change shows on the page beside it.
+    private func stepperRow(_ stepper: PanelWritingMenu.Stepper) -> some View {
+        HStack(spacing: 14) {
+            Image(systemName: stepper.systemImage)
+                .font(.system(size: 17))
+                .frame(width: 24)
+                .foregroundStyle(Color.primary)
+                .accessibilityHidden(true)
+            Text(stepper.title)
+                .accessibilityHidden(true)
+            Spacer(minLength: 8)
+            HStack(spacing: 8) {
+                stepButton("textformat.size.smaller", label: stepper.decreaseLabel,
+                           enabled: stepper.canDecrease, action: stepper.decrease)
+                stepButton("textformat.size.larger", label: stepper.increaseLabel,
+                           enabled: stepper.canIncrease, action: stepper.increase)
+            }
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 8)
+        .padding(.vertical, 6)
+    }
+
+    private func stepButton(_ systemImage: String, label: String, enabled: Bool,
+                            action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 17, weight: .medium))
+                .frame(width: 44, height: 36)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(enabled ? Color.primary : Color.secondary.opacity(0.5))
+        .background(Color.primary.opacity(0.06), in: Capsule())
+        .disabled(!enabled)
+        .accessibilityLabel(label)
     }
 
     /// One control. One that opens a sheet or a screen does so once the
@@ -428,7 +506,9 @@ struct DevotionalView: View {
         .navigationBarBackButtonHidden(mode == .present)
         .toolbarBackground(.hidden, for: .navigationBar)
         .toolbar {
-            if mode == .present {
+            // In the tool panel the top bar's controls are rows in a More
+            // menu instead.
+            if mode == .present && panelMenu == nil {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button(action: {
                         withAnimation {
@@ -447,11 +527,7 @@ struct DevotionalView: View {
                                 .foregroundColor(.primary)
                         }
                         Button(action: {
-                            let newMultiplier = presentFontMultiplier - 0.25
-                            presentFontMultiplier = max(newMultiplier, 1.0)
-                            try? UserDatabase.shared.updateSettings {
-                                $0.devotionalPresentFontMultiplier = Float(presentFontMultiplier)
-                            }
+                            setPresentFontMultiplier(presentFontMultiplier - 0.25)
                         }) {
                             Image(systemName: "textformat.size.smaller")
                                 .font(.body.weight(.semibold))
@@ -460,11 +536,7 @@ struct DevotionalView: View {
                         .disabled(presentFontMultiplier <= 1.0)
 
                         Button(action: {
-                            let newMultiplier = presentFontMultiplier + 0.25
-                            presentFontMultiplier = min(newMultiplier, 4.0)
-                            try? UserDatabase.shared.updateSettings {
-                                $0.devotionalPresentFontMultiplier = Float(presentFontMultiplier)
-                            }
+                            setPresentFontMultiplier(presentFontMultiplier + 0.25)
                         }) {
                             Image(systemName: "textformat.size.larger")
                                 .font(.body.weight(.semibold))
@@ -473,7 +545,7 @@ struct DevotionalView: View {
                         .disabled(presentFontMultiplier >= 4.0)
                     }
                 }
-            } else {
+            } else if mode != .present {
                 toolbarContent
             }
         }
@@ -1521,64 +1593,67 @@ struct DevotionalView: View {
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
         // The writing's own actions at the top; the way between reading,
-        // presenting and editing at the bottom, on its own.
-        ToolbarItemGroup(placement: .topBarTrailing) {
-            // Font size (read mode only)
-            if mode == .read {
+        // presenting and editing at the bottom, on its own. In the tool panel
+        // all of them are in a More menu instead.
+        if panelMenu == nil {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                // Font size (read mode only)
+                if mode == .read {
+                    Menu {
+                        Button(action: { fontSize = max(12, fontSize - 2) }) {
+                            Label("Smaller", systemImage: "textformat.size.smaller")
+                        }
+                        Button(action: { fontSize = min(32, fontSize + 2) }) {
+                            Label("Larger", systemImage: "textformat.size.larger")
+                        }
+                    } label: {
+                        Image(systemName: "textformat.size")
+                    }
+                    .accessibilityLabel("Text Size")
+                }
+
+                // Sync status, while writing, when there is a sync to report on.
+                // Sync that is off by choice is said in the menu, not flagged here.
+                if mode == .edit && !syncIsOff {
+                    Button {
+                        showingSyncStatusPopover = true
+                    } label: {
+                        switch syncStatus {
+                        case .synced:
+                            Image(systemName: "checkmark.icloud")
+                                .foregroundStyle(.green)
+                        case .syncing:
+                            Image(systemName: "arrow.triangle.2.circlepath.icloud")
+                                .foregroundStyle(.secondary)
+                        case .notSynced:
+                            Image(systemName: "exclamationmark.icloud")
+                                .foregroundStyle(.orange)
+                        case .notAvailable:
+                            Image(systemName: "xmark.icloud")
+                                .foregroundStyle(.red)
+                        }
+                    }
+                    .accessibilityLabel(syncAccessibilityLabel)
+                    .popover(isPresented: $showingSyncStatusPopover) {
+                        syncStatusPopoverContent
+                    }
+                }
+
+                if !linkedDecks.isEmpty {
+                    slidesButton
+                }
+
+                // Share
                 Menu {
-                    Button(action: { fontSize = max(12, fontSize - 2) }) {
-                        Label("Smaller", systemImage: "textformat.size.smaller")
+                    Button(action: shareDevotional) {
+                        Label("Share Writing File", systemImage: "doc")
                     }
-                    Button(action: { fontSize = min(32, fontSize + 2) }) {
-                        Label("Larger", systemImage: "textformat.size.larger")
-                    }
+                    ShareLink("Share as Markdown", item: markdownContent)
                 } label: {
-                    Image(systemName: "textformat.size")
+                    Image(systemName: "square.and.arrow.up")
                 }
-                .accessibilityLabel("Text Size")
+                .accessibilityLabel("Share")
             }
-
-            // Sync status, while writing, when there is a sync to report on.
-            // Sync that is off by choice is said in the menu, not flagged here.
-            if mode == .edit && !syncIsOff {
-                Button {
-                    showingSyncStatusPopover = true
-                } label: {
-                    switch syncStatus {
-                    case .synced:
-                        Image(systemName: "checkmark.icloud")
-                            .foregroundStyle(.green)
-                    case .syncing:
-                        Image(systemName: "arrow.triangle.2.circlepath.icloud")
-                            .foregroundStyle(.secondary)
-                    case .notSynced:
-                        Image(systemName: "exclamationmark.icloud")
-                            .foregroundStyle(.orange)
-                    case .notAvailable:
-                        Image(systemName: "xmark.icloud")
-                            .foregroundStyle(.red)
-                    }
-                }
-                .accessibilityLabel(syncAccessibilityLabel)
-                .popover(isPresented: $showingSyncStatusPopover) {
-                    syncStatusPopoverContent
-                }
-            }
-
-            if !linkedDecks.isEmpty {
-                slidesButton
-            }
-
-            // Share
-            Menu {
-                Button(action: shareDevotional) {
-                    Label("Share Writing File", systemImage: "doc")
-                }
-                ShareLink("Share as Markdown", item: markdownContent)
-            } label: {
-                Image(systemName: "square.and.arrow.up")
-            }
-            .accessibilityLabel("Share")
         }
 
         // Bottom toolbar with single mode button (hidden in present mode).
@@ -1651,6 +1726,10 @@ struct DevotionalView: View {
         var review: Int
         var unshown: Int
         var canRestore: Bool
+        var fontSize: CGFloat
+        var presentFontMultiplier: CGFloat
+        var syncStatus: ModuleSyncStatus
+        var decks: [String]
     }
 
     private var panelMenuState: PanelMenuState {
@@ -1658,12 +1737,15 @@ struct DevotionalView: View {
             mode: mode, editMode: editMode, editable: writingIsEditable,
             assistant: aiFeatures.isEnabled, files: showsFilesButton, syncIsOff: syncIsOff,
             review: showsReviewMarks ? reviewSession.count : 0,
-            unshown: reviewSession.unshownMarks, canRestore: reviewSession.canRestore
+            unshown: reviewSession.unshownMarks, canRestore: reviewSession.canRestore,
+            fontSize: fontSize, presentFontMultiplier: presentFontMultiplier,
+            syncStatus: syncStatus, decks: linkedDecks.map { "\($0.id)\u{1F}\($0.title)" }
         )
     }
 
-    /// The bottom bar's controls, as rows for the reader's More menu: the
-    /// modes, the writing's own actions, and what's left to review.
+    /// The writing's bar controls, as rows for a More menu: the modes, the
+    /// text size, the writing's own actions under how its sync stands, and
+    /// what's left to review.
     private func publishPanelMenu() {
         guard let panelMenu else { return }
         typealias Item = PanelWritingMenu.Item
@@ -1678,10 +1760,45 @@ struct DevotionalView: View {
             Item(id: "visual", title: "Visual Edit", systemImage: "pencil",
                  isChecked: mode == .edit && editMode == .visual) { switchToVisualEdit() },
         ]))
+        if mode == .read {
+            sections.append(.init(id: "text-size", steppers: [
+                .init(id: "font", title: "Text Size", systemImage: "textformat.size",
+                      decreaseLabel: "Smaller Text", increaseLabel: "Larger Text",
+                      canDecrease: fontSize > 12, canIncrease: fontSize < 32,
+                      decrease: { fontSize = max(12, fontSize - 2) },
+                      increase: { fontSize = min(32, fontSize + 2) }),
+            ]))
+        } else if mode == .present {
+            sections.append(.init(id: "text-size", steppers: [
+                .init(id: "present-font", title: "Text Size", systemImage: "textformat.size",
+                      decreaseLabel: "Smaller Text", increaseLabel: "Larger Text",
+                      canDecrease: presentFontMultiplier > 1.0, canIncrease: presentFontMultiplier < 4.0,
+                      decrease: { setPresentFontMultiplier(presentFontMultiplier - 0.25) },
+                      increase: { setPresentFontMultiplier(presentFontMultiplier + 0.25) }),
+            ]))
+        }
         var actions: [Item] = []
         if showsFilesButton {
             actions.append(Item(id: "files", title: "Files", systemImage: "doc.on.doc",
                                 opensSomething: true) { showingFiles = true })
+        }
+        if mode != .present {
+            for entry in linkedDecks {
+                let title = linkedDecks.count == 1 ? "Slides" : "Slides: \(entry.title)"
+                let deckID = entry.id
+                // The deck as it is when tapped: a sync can bring a newer
+                // copy under the same name without the rows changing.
+                actions.append(Item(id: "deck-\(deckID)", title: title, systemImage: "rectangle.on.rectangle",
+                                    opensSomething: true) {
+                    if let current = linkedDecks.first(where: { $0.id == deckID }) { openDeck = current }
+                })
+            }
+            actions.append(Item(id: "share-file", title: "Share Writing File", systemImage: "square.and.arrow.up",
+                                opensSomething: true) { shareDevotional() })
+            actions.append(Item(id: "share-markdown", title: "Share as Markdown", systemImage: "doc.plaintext",
+                                opensSomething: true) {
+                DevotionalSharingManager.shared.shareMarkdown(markdownContent)
+            })
         }
         actions.append(Item(id: "metadata", title: "Edit Metadata", systemImage: "info",
                             opensSomething: true) { showingMetadataEditor = true })
@@ -1692,7 +1809,7 @@ struct DevotionalView: View {
         }
         sections.append(.init(
             id: "actions",
-            title: mode == .edit && syncIsOff ? "Sync is off. This writing is saved on this device." : nil,
+            note: mode == .edit ? syncNote : nil,
             items: actions
         ))
         if showsReviewMarks && reviewSession.count > 0 {
@@ -1728,7 +1845,7 @@ struct DevotionalView: View {
             } else {
                 title = count
             }
-            sections.append(.init(id: "review", title: title, items: review))
+            sections.append(.init(id: "review", note: .init(text: title), items: review))
         }
         panelMenu.publish(sections, by: panelMenuOwner)
     }
@@ -1789,6 +1906,14 @@ struct DevotionalView: View {
         linkedDecks = entries
         if let openDeck, !entries.contains(where: { $0.id == openDeck.id }) {
             self.openDeck = nil
+        }
+    }
+
+    /// Presenting's text size, kept for the next time.
+    private func setPresentFontMultiplier(_ multiplier: CGFloat) {
+        presentFontMultiplier = min(max(multiplier, 1.0), 4.0)
+        try? UserDatabase.shared.updateSettings {
+            $0.devotionalPresentFontMultiplier = Float(presentFontMultiplier)
         }
     }
 
@@ -2824,35 +2949,35 @@ struct DevotionalView: View {
 
     @ViewBuilder
     private var syncStatusPopoverContent: some View {
+        let note = syncNote
         HStack {
-            let backendName = SyncCoordinator.shared.settings.backend.displayName
-            switch syncStatus {
-            case .synced:
-                Image(systemName: "checkmark.icloud.fill")
-                    .foregroundStyle(.green)
-                Text("Synced to \(backendName)")
-            case .syncing:
-                Image(systemName: "arrow.triangle.2.circlepath.icloud")
-                    .foregroundStyle(.secondary)
-                Text("Syncing...")
-            case .notSynced:
-                Image(systemName: "exclamationmark.icloud")
-                    .foregroundStyle(.orange)
-                Text("Waiting to sync")
-            case .notAvailable:
-                if syncIsOff {
-                    Image(systemName: "icloud.slash")
-                        .foregroundStyle(.secondary)
-                    Text("Sync is off. This writing is saved on this device.")
-                } else {
-                    Image(systemName: "xmark.icloud")
-                        .foregroundStyle(.red)
-                    Text("Sync unavailable")
-                }
+            if let systemImage = note.systemImage {
+                Image(systemName: systemImage)
+                    .foregroundStyle(note.tint)
             }
+            Text(note.text)
         }
         .padding()
         .presentationCompactAdaptation(.popover)
+    }
+
+    /// How this writing's sync stands, for the sync button's popover and
+    /// the panel's More menu.
+    private var syncNote: PanelWritingMenu.Note {
+        switch syncStatus {
+        case .synced:
+            let backendName = SyncCoordinator.shared.settings.backend.displayName
+            return .init(text: "Synced to \(backendName)", systemImage: "checkmark.icloud.fill", tint: .green)
+        case .syncing:
+            return .init(text: "Syncing...", systemImage: "arrow.triangle.2.circlepath.icloud")
+        case .notSynced:
+            return .init(text: "Waiting to sync", systemImage: "exclamationmark.icloud", tint: .orange)
+        case .notAvailable:
+            if syncIsOff {
+                return .init(text: "Sync is off. This writing is saved on this device.", systemImage: "icloud.slash")
+            }
+            return .init(text: "Sync unavailable", systemImage: "xmark.icloud", tint: .red)
+        }
     }
 }
 

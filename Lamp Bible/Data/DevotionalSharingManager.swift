@@ -153,40 +153,45 @@ class DevotionalSharingManager {
             let summary = createTextSummary(devotional)
             items.append(summary)
 
-            let activityVC = UIActivityViewController(
-                activityItems: items,
-                applicationActivities: nil
-            )
-
-            // Get the presenting view controller
-            guard let presenter = viewController ?? getRootViewController() else {
-                print("[DevotionalSharingManager] No presenter available")
-                return
-            }
-
-            // Configure for iPad. A popover without an anchor throws, so fall back to
-            // the centre of the presenter's view when no source was supplied.
-            if let popover = activityVC.popoverPresentationController {
-                if let sourceView = sourceView {
-                    popover.sourceView = sourceView
-                    popover.sourceRect = sourceView.bounds
-                } else {
-                    popover.sourceView = presenter.view
-                    popover.sourceRect = CGRect(
-                        x: presenter.view.bounds.midX,
-                        y: presenter.view.bounds.midY,
-                        width: 0,
-                        height: 0
-                    )
-                    popover.permittedArrowDirections = []
-                }
-            }
-
-            presenter.present(activityVC, animated: true)
-
+            present(UIActivityViewController(activityItems: items, applicationActivities: nil),
+                    from: viewController, sourceView: sourceView)
         } catch {
             print("[DevotionalSharingManager] Export failed: \(error)")
         }
+    }
+
+    /// Share a writing's text as Markdown, as the share sheet's text.
+    func shareMarkdown(_ markdown: String, from viewController: UIViewController? = nil, sourceView: UIView? = nil) {
+        present(UIActivityViewController(activityItems: [markdown], applicationActivities: nil),
+                from: viewController, sourceView: sourceView)
+    }
+
+    private func present(_ activityVC: UIActivityViewController, from viewController: UIViewController?, sourceView: UIView?) {
+        // Get the presenting view controller
+        guard let presenter = viewController ?? getRootViewController() else {
+            print("[DevotionalSharingManager] No presenter available")
+            return
+        }
+
+        // Configure for iPad. A popover without an anchor throws, so fall back to
+        // the centre of the presenter's view when no source was supplied.
+        if let popover = activityVC.popoverPresentationController {
+            if let sourceView = sourceView {
+                popover.sourceView = sourceView
+                popover.sourceRect = sourceView.bounds
+            } else {
+                popover.sourceView = presenter.view
+                popover.sourceRect = CGRect(
+                    x: presenter.view.bounds.midX,
+                    y: presenter.view.bounds.midY,
+                    width: 0,
+                    height: 0
+                )
+                popover.permittedArrowDirections = []
+            }
+        }
+
+        presenter.present(activityVC, animated: true)
     }
 
     // MARK: - Import Preview
