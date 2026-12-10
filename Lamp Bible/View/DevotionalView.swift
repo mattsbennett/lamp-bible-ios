@@ -81,6 +81,68 @@ final class PanelWritingMenu {
     }
 }
 
+/// A writing's saves, one after another, the write made as the view goes
+/// among them. One asked for while another ran used to be dropped, and with
+/// it the edits made after the running save took its text: typing on after
+/// an autosave began, then leaving or putting the app away, lost the typing.
+/// Now it waits its turn.
+@MainActor
+final class WritingSaveLine {
+    private var last: Task<DevotionalView.WriteOutcome, Never>?
+    private var pending = 0
+    private var snapshots = 0
+    /// The newest snapshot stored, and the newest revision a save stored as.
+    private(set) var storedSnapshot = 0
+    private(set) var storedRevision: Int?
+
+    /// A save is running, or waiting its turn.
+    var isBusy: Bool { pending > 0 }
+
+    /// A number for text taken to be saved, in the order taken: a later one
+    /// holds whatever an earlier one did.
+    func takeSnapshot() -> Int {
+        snapshots += 1
+        return snapshots
+    }
+
+    /// Puts `save` in line, to run once every save before it has finished.
+    /// The line is free again as the last `save` ends, before anything
+    /// waiting on it resumes. It runs whether or not the view is still there.
+    @discardableResult
+    func enqueue(_ save: @escaping @MainActor () async -> DevotionalView.WriteOutcome) -> Task<DevotionalView.WriteOutcome, Never> {
+        let before = last
+        pending += 1
+        let task = Task { @MainActor in
+            _ = await before?.value
+            let outcome = await save()
+            self.pending -= 1
+            return outcome
+        }
+        last = task
+        return task
+    }
+
+    @discardableResult
+    func run(_ save: @escaping @MainActor () async -> DevotionalView.WriteOutcome) async -> DevotionalView.WriteOutcome {
+        await enqueue(save).value
+    }
+
+    /// Snapshot `snapshot` is stored, as `revision`.
+    func stored(_ snapshot: Int, as revision: Int) {
+        storedSnapshot = max(storedSnapshot, snapshot)
+        storedRevision = max(storedRevision ?? revision, revision)
+    }
+
+    /// A later snapshot is stored already, holding all of this one: writing
+    /// this one would put older text back over it.
+    func isSuperseded(_ snapshot: Int) -> Bool { storedSnapshot > snapshot }
+
+    /// Once no save is running or waiting.
+    func drained() async {
+        while isBusy, let task = last { _ = await task.value }
+    }
+}
+
 /// Where the keyboard is, in the coordinates SwiftUI's global frames use: its
 /// notifications give the screen's, and the two differ in an iPad window that
 /// doesn't fill the screen.
@@ -2089,7 +2151,9 @@ struct DevotionalView: View {
 
     // MARK: - Auto-save
 
-    @State private var isSaving: Bool = false
+    @State private var saveLine = WritingSaveLine()
+    /// A save is running or waiting its turn.
+    private var isSaving: Bool { saveLine.isBusy }
 
     /// Share the devotional as a .devotional file
     private func shareDevotional() {
@@ -2132,37 +2196,44 @@ struct DevotionalView: View {
 
     @MainActor
     private func saveNow() async {
-        // Prevent concurrent saves
-        guard !isSaving else {
-            print("[DevotionalView] Save already in progress, skipping")
-            return
+        saveState = .saving
+        let outcome = await saveLine.run { await performSave() }
+        // How sync stands, once the save is in: a slow server doesn't hold
+        // up the save after it.
+        if case .saved = outcome { await checkSyncStatus() }
+    }
+
+    /// One save, in its turn on the line.
+    @MainActor
+    private func performSave() async -> WriteOutcome {
+        // Saved already by the save before it in line.
+        guard hasUnsavedChanges else {
+            if saveState == .saving { saveState = .idle }
+            return baseLastModified.map { .saved($0) } ?? .failed
         }
 
-        isSaving = true
-        saveState = .saving
-        defer { isSaving = false }
-
-        // An immediate save's write lands first, so what's stored is judged
-        // after it.
-        _ = await inFlightWrite?.value
+        // The write as the view goes is in this line too, so it's stored
+        // already if it was asked for first; what it stored is judged from.
+        let base = [baseLastModified, saveLine.storedRevision].compactMap { $0 }.max()
         // A newer copy stored since this one was loaded (another device's,
         // or the assistant's, brought by sync) is never written over: the
         // edits here are kept as a copy of their own beside it. Asked before
         // the text is taken, so nothing reported meanwhile is left out of
         // what's saved.
-        let storedIsNewer = await Self.storedIsNewer(id: devotional.meta.id, than: baseLastModified)
+        let storedIsNewer = await Self.storedIsNewer(id: devotional.meta.id, than: base)
 
         // If in visual edit mode, sync from visual editor first
         if mode == .edit && editMode == .visual {
             syncMarkdownFromVisualEditor()
         }
 
-        guard syncBlocksFromMarkdown() else { return }
+        guard syncBlocksFromMarkdown() else { return .failed }
         let savedMarkdown = markdownContent
+        let snapshot = saveLine.takeSnapshot()
 
         if storedIsNewer {
             await keepBesideNewer()
-            return
+            return .keptCopy
         }
 
         do {
@@ -2181,7 +2252,7 @@ struct DevotionalView: View {
             let written: Int?
             do {
                 written = try await ModuleSyncManager.shared.saveDevotional(
-                    devotional, moduleId: moduleId, ifNotNewerThan: baseLastModified
+                    devotional, moduleId: moduleId, ifNotNewerThan: base
                 )
             } catch {
                 carry?.reservation.giveUp()
@@ -2191,13 +2262,17 @@ struct DevotionalView: View {
             guard let committed = written else {
                 carry?.reservation.giveUp()
                 await keepBesideNewer()
-                return
+                return .keptCopy
             }
+            saveLine.stored(snapshot, as: committed)
             if let carry {
                 if let previous { WritingReviewWork.shared.carry(carry, from: previous, to: savedMarkdown, savedAs: committed) } else { carry.reservation.giveUp() }
             }
-            devotional.meta.lastModified = committed
-            baseLastModified = committed
+            // Not back over a save as the view went, made while this one
+            // wrote, of newer text. The saved text is each write's own, set
+            // as it's stored, in the line's order.
+            devotional.meta.lastModified = max(devotional.meta.lastModified ?? committed, committed)
+            baseLastModified = max(baseLastModified ?? committed, committed)
             persistedMarkdown = savedMarkdown
             if markdownContent == savedMarkdown { hasUnsavedChanges = false }
             lastSaveTime = Date()
@@ -2216,14 +2291,13 @@ struct DevotionalView: View {
             await WritingRestoreObligations.shared.settle(
                 writingID: devotional.meta.id, saved: savedMarkdown, current: markdownContent
             )
-
-            // Check sync status after save
-            await checkSyncStatus()
+            return .saved(committed)
         } catch {
             print("[DevotionalView] Failed to save: \(error)")
             saveState = .error
             // Don't crash - just log the error
             // User can try again or the next auto-save will retry
+            return .failed
         }
     }
 
@@ -2266,40 +2340,72 @@ struct DevotionalView: View {
     }
 
     private func saveNowSync() {
-        guard !isSaving else { return }
-        isSaving = true
-
         // If in visual edit mode, sync from visual editor first
         if mode == .edit && editMode == .visual {
             syncMarkdownFromVisualEditor()
         }
 
-        guard syncBlocksFromMarkdown() else {
-            isSaving = false
-            return
-        }
+        guard syncBlocksFromMarkdown() else { return }
 
         let base = baseLastModified
-        let stamped = Int(Date().timeIntervalSince1970)
-        devotional.meta.lastModified = stamped
+        // Dated for good when its turn comes, after what's before it in
+        // line; this, meanwhile, for what the view compares while it lasts.
+        devotional.meta.lastModified = Int(Date().timeIntervalSince1970)
         lastSaveTime = Date()
         let previous = persistedMarkdown
         persistedMarkdown = markdownContent
         // In line before the write, as a save's carry always is.
         let carry = marksReviewable ? WritingReviewWork.shared.reserveCarry(for: devotional.meta.id) : nil
 
-        // A detached write, so it finishes even if the view goes; kept, so
-        // what depends on it (asking the assistant) can wait for it. A newer
-        // copy stored meanwhile is kept, and these edits saved beside it.
+        // Kept, so what depends on it (asking the assistant) can wait for it.
         let devToSave = devotional
         let keptMarkdown = markdownContent
         let modId = moduleId
-        let earlier = inFlightWrite
-        inFlightWrite = Task.detached {
-            // Judged against what the write before it stored, if it did: this
-            // device's own save is no change from elsewhere.
-            var base = base
-            if case .saved(let revision)? = await earlier?.value { base = max(base ?? revision, revision) }
+        // In line after a save under way (an autosave's), rather than not
+        // at all: it holds what was typed since that save took its text.
+        let line = saveLine
+        let snapshot = line.takeSnapshot()
+        inFlightWrite = line.enqueue {
+            // A save that took its text later is stored already.
+            if line.isSuperseded(snapshot) {
+                carry?.reservation.giveUp()
+                return line.storedRevision.map { .saved($0) } ?? .failed
+            }
+            // Judged against what the saves before it stored, and dated
+            // when its turn comes, not before them.
+            let base = [base, line.storedRevision].compactMap { $0 }.max()
+            let stamped = Int(Date().timeIntervalSince1970)
+            let outcome = await Self.writeAsTheViewGoes(
+                devToSave, keptMarkdown: keptMarkdown, moduleId: modId, base: base, stamped: stamped,
+                previous: previous, carry: carry,
+                stored: { committed in
+                    persistedMarkdown = keptMarkdown
+                    baseLastModified = max(baseLastModified ?? committed, committed)
+                    devotional.meta.lastModified = max(devotional.meta.lastModified ?? committed, committed)
+                },
+                failed: {
+                    hasUnsavedChanges = true
+                    saveState = .error
+                },
+                kept: { title in keptEdits(as: title, holding: (devToSave, keptMarkdown)) }
+            )
+            if case .saved(let committed) = outcome { line.stored(snapshot, as: committed) }
+            return outcome
+        }
+        hasUnsavedChanges = false
+    }
+
+    /// The write made as the view goes, off the main thread, so it finishes
+    /// whether or not the view is still there. A newer copy stored meanwhile
+    /// is kept, and these edits saved beside it.
+    nonisolated private static func writeAsTheViewGoes(
+        _ devToSave: Devotional, keptMarkdown: String, moduleId modId: String, base: Int?, stamped: Int,
+        previous: String?, carry: WritingReviewWork.Carry?,
+        stored: @escaping @MainActor (Int) -> Void,
+        failed: @escaping @MainActor () -> Void,
+        kept: @escaping @MainActor (String) -> Void
+    ) async -> WriteOutcome {
+        await Task.detached {
             // Stored as `stamped` unless what's stored is newer, checked as
             // it's written; only then is it what the next save is judged
             // against.
@@ -2309,7 +2415,7 @@ struct DevotionalView: View {
                         devToSave, moduleId: modId, ifNotNewerThan: base, at: stamped
                     ) {
                         await MainActor.run {
-                            baseLastModified = max(baseLastModified ?? committed, committed)
+                            stored(committed)
                             if let carry {
                                 if let previous { WritingReviewWork.shared.carry(carry, from: previous, to: keptMarkdown, savedAs: committed) } else { carry.reservation.giveUp() }
                             }
@@ -2328,10 +2434,7 @@ struct DevotionalView: View {
                 } catch {
                     carry?.reservation.giveUp()
                     print("[DevotionalView] Failed to save on disappear: \(error)")
-                    await MainActor.run {
-                        hasUnsavedChanges = true
-                        saveState = .error
-                    }
+                    await MainActor.run { failed() }
                     return .failed
                 }
             }
@@ -2340,17 +2443,12 @@ struct DevotionalView: View {
             carry?.reservation.giveUp()
             guard let title = await Self.keepAsCopy(devToSave, moduleId: modId) else {
                 // Not kept: still unsaved here, for the next try.
-                await MainActor.run {
-                    hasUnsavedChanges = true
-                    saveState = .error
-                }
+                await MainActor.run { failed() }
                 return .failed
             }
-            await MainActor.run { keptEdits(as: title, holding: (devToSave, keptMarkdown)) }
+            await MainActor.run { kept(title) }
             return .keptCopy
-        }
-        isSaving = false
-        hasUnsavedChanges = false
+        }.value
     }
 
     /// The edits here went into a copy of their own, beside a newer version
@@ -2379,8 +2477,10 @@ struct DevotionalView: View {
         Task { @MainActor in
             // Handled here either way, so later asks and saves don't take it
             // for a conflict still to come.
+            // Once every save in line is done: one still waiting would turn
+            // the refresh away, and the stale original would stay shown.
             let write = inFlightWrite
-            _ = await write?.value
+            await saveLine.drained()
             if inFlightWrite == write { inFlightWrite = nil }
             if unchanged { await takeInNewerStoredCopy(regardless: true) }
         }

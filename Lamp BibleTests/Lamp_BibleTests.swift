@@ -14407,6 +14407,83 @@ final class PullToRefreshSyncTests: XCTestCase {
     }
 }
 
+/// A writing's saves, one after another.
+@MainActor
+final class WritingSaveLineTests: XCTestCase {
+    /// A save asked for while another runs waits for it, then runs: it used
+    /// to be dropped, and with it what was typed after the running save took
+    /// its text.
+    func testASaveAskedForWhileAnotherRunsRunsAfterIt() async {
+        let line = WritingSaveLine()
+        var order: [String] = []
+        let (gate, open) = AsyncStream<Void>.makeStream()
+        let first = line.enqueue {
+            order.append("first began")
+            for await _ in gate { break }
+            order.append("first ended")
+            return .saved(1)
+        }
+        while order.isEmpty { await Task.yield() }
+        // In line, asked for while the first is held.
+        let second = line.enqueue {
+            order.append("second")
+            return .saved(2)
+        }
+        XCTAssertTrue(line.isBusy)
+        XCTAssertEqual(order, ["first began"])
+
+        open.yield(())
+        let secondOutcome = await second.value
+        let firstOutcome = await first.value
+        XCTAssertEqual(order, ["first began", "first ended", "second"])
+        XCTAssertEqual(firstOutcome, .saved(1))
+        XCTAssertEqual(secondOutcome, .saved(2))
+        XCTAssertFalse(line.isBusy)
+    }
+
+    /// The write as the view goes isn't made over text a save took later and
+    /// has stored: it would put the older text back.
+    func testAnEarlierSnapshotIsSupersededByALaterOneStored() {
+        let line = WritingSaveLine()
+        let asTheViewWent = line.takeSnapshot()
+        let autosave = line.takeSnapshot()
+        XCTAssertFalse(line.isSuperseded(asTheViewWent))
+
+        line.stored(autosave, as: 90)
+        XCTAssertTrue(line.isSuperseded(asTheViewWent))
+        XCTAssertFalse(line.isSuperseded(autosave))
+        XCTAssertEqual(line.storedRevision, 90)
+        // An older save finishing last doesn't move either back.
+        line.stored(asTheViewWent, as: 80)
+        XCTAssertEqual(line.storedRevision, 90)
+        XCTAssertTrue(line.isSuperseded(asTheViewWent))
+    }
+
+    /// Waiting for the line waits for every save in it.
+    func testDrainedWaitsForEverySaveInLine() async {
+        let line = WritingSaveLine()
+        let (gate, open) = AsyncStream<Void>.makeStream()
+        var done = 0
+        line.enqueue {
+            for await _ in gate { break }
+            done += 1
+            return .saved(1)
+        }
+        line.enqueue {
+            done += 1
+            return .saved(2)
+        }
+        let waiter = Task { @MainActor in
+            await line.drained()
+            return done
+        }
+        open.yield(())
+        let doneWhenDrained = await waiter.value
+        XCTAssertEqual(doneWhenDrained, 2)
+        XCTAssertFalse(line.isBusy)
+    }
+}
+
 /// A writing's controls in the reader's More menu, beside a tool panel.
 @MainActor
 final class PanelWritingMenuTests: XCTestCase {
