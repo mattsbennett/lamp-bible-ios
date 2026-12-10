@@ -323,6 +323,52 @@ class TipTapEditorCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDel
         evaluateJS("window.editorAPI.goToReviewMark(\(forward))")
     }
 
+    /// Brings the caret back into view when the page has been shortened
+    /// under it, as by the keyboard's rising in the tool panel, where the
+    /// page ran on under the keyboard before. Centred in what can be seen,
+    /// as the page's own reveal does; nothing moves while the caret is in
+    /// sight. The selection's moving end is the caret. Looked at again each
+    /// time the page resizes for a moment after, and as that ends: it
+    /// shrinks with the keyboard's rise, and is still the taller page at
+    /// first.
+    func revealCaret() {
+        guard isReady else { return }
+        evaluateJS("""
+        (function () {
+          function reveal() {
+            var s = window.getSelection();
+            if (!s || !s.rangeCount || !s.focusNode) return;
+            var r;
+            try {
+              var caret = document.createRange();
+              caret.setStart(s.focusNode, s.focusOffset);
+              caret.collapse(true);
+              r = caret.getBoundingClientRect();
+            } catch (e) { return; }
+            if (!r || (r.top === 0 && r.bottom === 0)) {
+              var n = s.focusNode;
+              if (n.nodeType === 3) n = n.parentElement;
+              if (!n) return;
+              r = n.getBoundingClientRect();
+            }
+            var v = window.visualViewport;
+            var top = v ? v.offsetTop : 0;
+            var h = v ? Math.min(window.innerHeight - top, v.height) : window.innerHeight;
+            if (r.bottom > top + h - 12 || r.top < top + 12) {
+              window.scrollBy(0, (r.top + r.bottom) / 2 - (top + h / 2));
+            }
+          }
+          reveal();
+          window.addEventListener('resize', reveal);
+          // Again when the resizing is over, and once more after: WebKit's
+          // own reveal, its sums made while the page still ran under the
+          // keyboard, can scroll the caret off the top up to a second in.
+          setTimeout(reveal, 1000);
+          setTimeout(function () { window.removeEventListener('resize', reveal); reveal(); }, 1600);
+        })()
+        """)
+    }
+
     /// The selection as the document's Markdown with markers at its edges,
     /// for clearing what of the marks it covers, with the page's own text;
     /// nil outside the visual editor. A page built before it sent its text
