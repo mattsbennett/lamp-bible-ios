@@ -485,6 +485,12 @@ struct DevotionalView: View {
             : UIColor.lampReaderBackground.resolvedColor(with: traits)
     })
 
+    /// In the tool panel the page is the panel's ground, as the panel's other
+    /// contents are; on its own, the writing's page.
+    private var pageGround: Color {
+        panelMenu != nil ? LampTheme.panelBackground : Self.pageColor
+    }
+
     /// The text has the caret. The formatting tools show only then, over the
     /// keyboard, as a writing app's do; the page above stays clear.
     @State private var editorFocused = false
@@ -508,7 +514,10 @@ struct DevotionalView: View {
     private var keyboardOverlap: CGFloat {
         guard panelMenu != nil, let keyboardFrame, frameInWindow.height > 0,
               keyboardFrame.intersects(frameInWindow) else { return 0 }
-        return min(max(0, frameInWindow.maxY - keyboardFrame.minY), frameInWindow.height)
+        // From the keyboard's foot, the window's, at most: a layout pushed
+        // down any way mustn't ask for more room than the keyboard takes.
+        let foot = min(frameInWindow.maxY, keyboardFrame.maxY)
+        return min(max(0, foot - keyboardFrame.minY), frameInWindow.height)
     }
 
     /// Typing in the panel, the split is told, as a note being typed tells
@@ -546,6 +555,16 @@ struct DevotionalView: View {
         // for beside a panel; measured outside the room made, so making it
         // doesn't move what it's measured from.
         .padding(.bottom, keyboardOverlap)
+        // Whatever the page inside asks for, the panel's height is the
+        // panel's: the room made otherwise made the writing taller than the
+        // panel, and the whole screen sat a hundred points low to fit it.
+        .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
+        // The page shortened under the caret: brought back round to it as
+        // the keyboard rises, or grows.
+        .onChange(of: keyboardOverlap) { before, now in
+            guard now > before, editorFocused else { return }
+            tiptapCoordinator?.revealCaret()
+        }
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frameInWindow = $0 }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
             guard panelMenu != nil, let frame = KeyboardFrame.inWindow(note) else { return }
@@ -557,7 +576,7 @@ struct DevotionalView: View {
             withAnimation(.easeOut(duration: duration)) { keyboardFrame = nil }
         }
         .onChange(of: editorFocused, initial: true) { _, focused in claimKeyboardSpace(focused) }
-        .background(Self.pageColor.ignoresSafeArea())
+        .background(pageGround.ignoresSafeArea())
         .onChange(of: panelMenuState, initial: true) { publishPanelMenu() }
         .onDisappear {
             panelMenu?.withdraw(by: panelMenuOwner)
@@ -1055,6 +1074,7 @@ struct DevotionalView: View {
                 moduleId: moduleId,
                 header: readModeHeader,
                 showsHeader: showsDocumentHeader,
+                pageBackground: panelMenu != nil ? .lampPanelBackground : nil,
                 onHeaderScrolledAway: { away in
                     if headerScrolledAway != away { headerScrolledAway = away }
                 },
