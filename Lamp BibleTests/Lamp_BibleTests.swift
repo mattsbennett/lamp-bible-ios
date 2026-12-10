@@ -5640,6 +5640,66 @@ final class LibrarySyncPassTests: XCTestCase {
         XCTAssertNotEqual(published?.revision, rebuilt, "the set here goes up next pass")
     }
 
+    // MARK: - Core's editable-install checks
+
+    /// This phone's pass as core's checks drive it (`LampSyncEditableInstallChecks`).
+    private func device(at path: String) -> LampSyncEditableInstallChecks.Device {
+        LampSyncEditableInstallChecks.Device(path: path, store: storage) {
+            guard case .synced(_, let report) = try await self.pass().run() else { throw PassDidNotSync() }
+            return Set(report.broughtDown)
+        }
+    }
+
+    private struct PassDidNotSync: Error {}
+
+    /// Core's three checks of the notes collection, one after another on one
+    /// library: another device's unchanged copy is taken without sending
+    /// anything back, a note added while the pass downloads goes up, and so
+    /// does the collection while its publication is pending.
+    func testTheNotesCollectionKeepsCoresEditableInstallChecks() async throws {
+        try saveNotesModule(notes: ["a"])
+        let device = device(at: notesPath)
+        try await LampSyncEditableInstallChecks.anUnchangedInstallSendsNothing(device)
+
+        let moduleId = moduleId!
+        try await LampSyncEditableInstallChecks.anEditDuringAPassIsSent(device) {
+            await self.server.whileFetching(self.notesPath) {
+                try? ModuleDatabase.shared.saveNoteEntry(NoteEntry(
+                    id: "added", moduleId: moduleId, verseId: 43_001_005, title: nil,
+                    content: "Added while the pass downloaded.", verseRefs: nil,
+                    lastModified: Int(Date().timeIntervalSince1970), footnotes: nil
+                ))
+            }
+        }
+        XCTAssertTrue(try storedNoteIDs().contains("added"))
+        // And it is in what went up, as a reader of the file finds it.
+        let published = await server.file(notesPath)
+        let sent = try XCTUnwrap(published?.data)
+        let reader = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: reader, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: reader) }
+        let file = reader.appendingPathComponent("sent.lamp")
+        try sent.write(to: file)
+        let library = LampLibrary(rootURL: reader)
+        _ = try await library.importPersonalStudyData(from: file)
+        let added = try await library.verseNotes(reference: 43_001_005)
+        XCTAssertEqual(added.map(\.content), ["Added while the pass downloaded."])
+
+        try await LampSyncEditableInstallChecks.aPendingPublicationIsSent(device) {
+            try self.database.markPendingModulePublication(moduleId: moduleId, type: .notes)
+        }
+    }
+
+    /// Core's check that another device's unchanged copy of a highlight set,
+    /// taken in, sends nothing back: highlights take their own path through
+    /// the install.
+    func testAnUnchangedHighlightSetTakenInSendsNothingBack() async throws {
+        let path = "Highlights/\(moduleId!).lamp"
+        _ = try await publishCompiledElsewhere(highlightsJSON([(43_003_016, 0, 3)]), at: path)
+        try await LampSyncEditableInstallChecks.anUnchangedInstallSendsNothing(device(at: path))
+        XCTAssertEqual(try storedHighlightRefs(), [43_003_016])
+    }
+
     /// A highlight added after the pass found the set as last agreed, but
     /// before the set is replaced: the pass looks off the main thread, so
     /// the reader can highlight in between. The replacement asks, in its own
