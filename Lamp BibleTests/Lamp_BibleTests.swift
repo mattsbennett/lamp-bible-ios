@@ -14415,13 +14415,18 @@ final class PanelWritingMenuTests: XCTestCase {
     func testAWritingGoingAwayLeavesTheNextOnesControls() {
         let menu = PanelWritingMenu()
         let first = UUID(), second = UUID()
-        menu.publish([.init(id: "first", items: [])], by: first)
-        menu.publish([.init(id: "second", items: [])], by: second)
+        var left: [String] = []
+        menu.publish([.init(id: "first", items: [])], leave: { left.append("first") }, by: first)
+        menu.publish([.init(id: "second", items: [])], leave: { left.append("second") }, by: second)
 
         menu.withdraw(by: first)
         XCTAssertEqual(menu.sections.map(\.id), ["second"])
+        // The panel's back button leaves the writing in front.
+        menu.leave?()
+        XCTAssertEqual(left, ["second"])
 
         menu.withdraw(by: second)
         XCTAssertTrue(menu.sections.isEmpty)
+        XCTAssertNil(menu.leave)
     }
 }

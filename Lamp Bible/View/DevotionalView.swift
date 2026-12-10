@@ -58,18 +58,25 @@ final class PanelWritingMenu {
     }
 
     private(set) var sections: [Section] = []
+    /// Back to the list, from the panel's own back button too: the writing
+    /// takes what was typed in the last moment along first.
+    private(set) var leave: (() -> Void)?
     /// The writing view that published them, so one going away doesn't take
     /// the next one's with it.
     private var owner: UUID?
 
-    func publish(_ sections: [Section], by owner: UUID) {
+    func publish(_ sections: [Section], leave: (() -> Void)? = nil, by owner: UUID) {
         self.sections = sections
+        self.leave = leave
         self.owner = owner
     }
+
+    func isOwned(by owner: UUID) -> Bool { self.owner == owner }
 
     func withdraw(by owner: UUID) {
         guard self.owner == owner else { return }
         sections = []
+        leave = nil
         self.owner = nil
     }
 }
@@ -315,6 +322,7 @@ struct DevotionalView: View {
     /// the reader's More menu, through this.
     let panelMenu: PanelWritingMenu?
     @State private var panelMenuOwner = UUID()
+    @State private var leavingForList = false
     /// Asks the assistant as it opens, as a tapped turn notification does.
     let opensAssistant: Bool
     @State private var openedAssistant = false
@@ -1153,7 +1161,16 @@ struct DevotionalView: View {
         }
         // Under the bars at both ends while reading; above the formatting
         // tools while they show, so the caret is never kept beneath them.
-        .ignoresSafeArea(.container, edges: showsFormattingBar ? [.top] : [.top, .bottom])
+        // In the tool panel, below its header: the page pads its top by the
+        // web view's own safe area, which a SwiftUI bar like the panel's
+        // header isn't part of, so the title went under its controls.
+        .ignoresSafeArea(.container, edges: pageIgnoredEdges)
+    }
+
+    private var pageIgnoredEdges: Edge.Set {
+        var edges: Edge.Set = showsFormattingBar ? [] : [.bottom]
+        if panelMenu == nil { edges.insert(.top) }
+        return edges
     }
 
     // MARK: - Content Sync
@@ -1835,6 +1852,11 @@ struct DevotionalView: View {
         guard let panelMenu else { return }
         typealias Item = PanelWritingMenu.Item
         var sections: [PanelWritingMenu.Section] = []
+        // Back to the list, here too for where the panel has no header of
+        // its own (side by side on iPad).
+        sections.append(.init(id: "list", items: [
+            Item(id: "all-writing", title: "All Writing", systemImage: "list.bullet") { leaveForList() },
+        ]))
         sections.append(.init(id: "modes", items: [
             Item(id: "present", title: "Present", systemImage: "rectangle.expand.vertical",
                  isChecked: mode == .present) { withAnimation { mode = .present } },
@@ -1932,7 +1954,56 @@ struct DevotionalView: View {
             }
             sections.append(.init(id: "review", note: .init(text: title), items: review))
         }
-        panelMenu.publish(sections, by: panelMenuOwner)
+        panelMenu.publish(sections, leave: { leaveForList() }, by: panelMenuOwner)
+    }
+
+    /// Back to the panel's list, with what was typed in the last moment,
+    /// which the editor reports only after a pause: leaving at once, the
+    /// save as the view goes saved only what it had reported. As leaving
+    /// editing does, the page's Markdown is taken only if it holds typing,
+    /// not only the page's own way of writing what it was given (a
+    /// fourth-level heading, a comment). Saved then as the view goes, as
+    /// every way out of a writing is, without waiting on the save.
+    private func leaveForList() {
+        guard !leavingForList else { return }
+        guard mode == .edit, let coordinator = tiptapCoordinator else {
+            onBack?()
+            return
+        }
+        leavingForList = true
+        let owner = panelMenuOwner
+        let generation = documentGeneration
+        Task { @MainActor in
+            defer { leavingForList = false }
+            let live = await Self.readPage(coordinator, within: 1)
+            if let live, live != markdownContent, isTyped(live), generation == documentGeneration {
+                takingInStoredCopy = true
+                markdownContent = live
+                hasUnsavedChanges = true
+            }
+            // Only while this writing is still the panel's: one left another
+            // way meanwhile, and another opened, isn't closed by it.
+            guard panelMenu?.isOwned(by: owner) == true else { return }
+            onBack?()
+        }
+    }
+
+    /// The page's Markdown, or nothing from a page that doesn't answer in
+    /// `seconds`: leaving doesn't wait on it for ever.
+    static func readPage(_ coordinator: TipTapEditorCoordinator, within seconds: Double) async -> String? {
+        final class Once {
+            var continuation: CheckedContinuation<String?, Never>?
+            func resume(_ value: String?) {
+                continuation?.resume(returning: value)
+                continuation = nil
+            }
+        }
+        let once = Once()
+        return await withCheckedContinuation { continuation in
+            once.continuation = continuation
+            coordinator.getContent { once.resume($0) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { once.resume(nil) }
+        }
     }
 
     /// The current mode's own icon, as its item in the mode menu shows it.

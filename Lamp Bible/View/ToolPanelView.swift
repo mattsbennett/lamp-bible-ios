@@ -2027,6 +2027,25 @@ struct ToolPanelView: View {
                     .padding(.vertical, 4)
                 } else {
                 HStack {
+                    // An open writing goes back to the list from here.
+                    if panelMode == .devotionals && !showingDevotionalPicker && selectedDevotional != nil {
+                        Button {
+                            if let leave = panelWritingMenu?.leave {
+                                leave()
+                            } else {
+                                showingDevotionalPicker = true
+                                selectedDevotional = nil
+                            }
+                        } label: {
+                            Image(systemName: "chevron.left")
+                                .frame(width: 22, height: 22)
+                                .contentShape(Circle())
+                        }
+                        .buttonBorderShape(.circle)
+                        .modifier(ConditionalGlassButtonStyle())
+                        .accessibilityLabel("All Writing")
+                    }
+
                     Menu {
                     // Notes modules shown by name
                     if !notesModules.isEmpty {
@@ -4123,6 +4142,15 @@ struct ToolPanelView: View {
 
     @ViewBuilder
     private var devotionalsContent: some View {
+        devotionalsPage
+            // The list's top clear of the reader's bar side by side, the
+            // status bar included: a SwiftUI list here, unlike the notes'
+            // UIKit one, isn't given the inset the panel ignores.
+            .contentMargins(.top, hideHeader ? sharedHeaderHeight + windowSafeArea.top : 0, for: .scrollContent)
+    }
+
+    @ViewBuilder
+    private var devotionalsPage: some View {
         if showingDevotionalPicker {
             DevotionalPickerView(
                 isFullScreen: false,

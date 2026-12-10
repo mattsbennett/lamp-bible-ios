@@ -138,32 +138,7 @@ struct DevotionalPickerView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            // Search bar
-            searchBar
-
-            // Filter indicators
-            if hasActiveFilters {
-                filterIndicators
-            }
-
-            if !moduleSyncManager.pendingDevotionalConflicts.isEmpty {
-                conflictBanner
-            }
-
-            // Main content
-            if isLoading {
-                ProgressView("Loading...")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if filteredDevotionals.isEmpty {
-                // Pulled, as the list is, to fetch writing from another device.
-                emptyState
-                    .scrollableForPull()
-                    .refreshableBySync { loadDevotionals() }
-            } else {
-                devotionalList
-            }
-        }
+        devotionalList
         .background(LampTheme.groupedBackground.ignoresSafeArea())
         // Standalone, the list is the writing's home: its module as a large
         // title, switched from the title's own menu.
@@ -256,8 +231,10 @@ struct DevotionalPickerView: View {
                 }
             }
 
-            // Bottom toolbar with new devotional button
-            if !isLoading && !filteredDevotionals.isEmpty {
+            // Bottom toolbar with new devotional button. Not in the tool
+            // panel, where the bar is the reader's and the button made it
+            // wider than the phone; there it's beside the search field.
+            if onSelect == nil && !isLoading && !filteredDevotionals.isEmpty {
                 ToolbarItem(placement: .bottomBar) {
                     Spacer()
                 }
@@ -488,7 +465,33 @@ struct DevotionalPickerView: View {
 
     // MARK: - Subviews
 
+    /// The search field, and in the tool panel a new writing beside it.
     private var searchBar: some View {
+        HStack(spacing: 10) {
+            searchField
+            if onSelect != nil {
+                Button(action: { showingNewDevotional = true }) {
+                    Image(systemName: "plus")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 44, height: 44)
+                        .background(Color(.secondarySystemGroupedBackground), in: Circle())
+                        .contentShape(Circle())
+                }
+                .tint(.primary)
+                // Not before the collection it would go in is known.
+                .disabled(isLoading || selectedModuleId.isEmpty)
+                .accessibilityLabel("New Writing")
+            }
+        }
+        // Each its own target, not the row's.
+        .buttonStyle(.borderless)
+        .padding(.horizontal, 20)
+        .padding(.top, 12)
+        .padding(.bottom, 4)
+    }
+
+    private var searchField: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(.secondary)
@@ -517,9 +520,6 @@ struct DevotionalPickerView: View {
         .padding(.horizontal, 14)
         .frame(minHeight: 44)
         .background(Color(.secondarySystemGroupedBackground), in: Capsule())
-        .padding(.horizontal, 20)
-        .padding(.top, 8)
-        .padding(.bottom, 4)
     }
 
     /// A new writing, on the bar's own glass in the text's colour, as the
@@ -624,7 +624,8 @@ struct DevotionalPickerView: View {
                 .padding(.top, 8)
             }
         }
-        .centeredInVisibleSpace()
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 40)
     }
 
     /// The modules writing can live in, to switch between.
@@ -647,10 +648,44 @@ struct DevotionalPickerView: View {
         }
     }
 
-    /// Each piece its own card.
+    /// Each piece its own card, under the search field and the count, which
+    /// scroll away with it: kept in place above it, they took most of the
+    /// tool panel's short pane.
     private var devotionalList: some View {
         List {
-            Section {
+            Group {
+                searchBar
+
+                if hasActiveFilters {
+                    filterIndicators
+                        .buttonStyle(.borderless)
+                }
+
+                if !moduleSyncManager.pendingDevotionalConflicts.isEmpty {
+                    conflictBanner
+                }
+
+                if isLoading {
+                    ProgressView("Loading...")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 40)
+                } else if filteredDevotionals.isEmpty {
+                    emptyState
+                        .buttonStyle(.borderless)
+                } else {
+                    Text(listHeader)
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(LampTheme.caption)
+                        .padding(.leading, 24)
+                        .padding(.top, 8)
+                        .padding(.bottom, 2)
+                }
+            }
+            .listRowInsets(EdgeInsets())
+            .listRowSeparator(.hidden)
+            .listRowBackground(Color.clear)
+
+            if !isLoading {
                 ForEach(filteredDevotionals, id: \.meta.id) { devotional in
                     Group {
                         if let onSelect = onSelect {
@@ -693,19 +728,14 @@ struct DevotionalPickerView: View {
                     .listRowBackground(cardBackground)
                 }
                 .onDelete(perform: deleteDevotionals)
-
-            } header: {
-                Text(listHeader)
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(LampTheme.caption)
-                    .textCase(nil)
-                    .padding(.leading, 4)
             }
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
-        .contentMargins(.top, 4, for: .scrollContent)
-        // Pulling asks the library for what other devices changed first.
+        // No top margin of its own: side by side on iPad, the panel's margin
+        // for the reader's bar over it would be replaced by it.
+        // Pulling asks the library for what other devices changed first,
+        // with or without writing in it yet.
         .refreshableBySync { loadDevotionals() }
     }
 
