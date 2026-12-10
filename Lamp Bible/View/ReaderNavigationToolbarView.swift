@@ -74,6 +74,9 @@ struct ReaderNavigationToolbarView: View {
     /// still there once the toolbars hide, and opens the day's readings and
     /// the way out of the mode.
     var planContext: PlanHeaderContext? = nil
+    /// A writing's controls, while one shows in the tool panel: in the panel
+    /// it shares this toolbar, so they are offered here.
+    var panelWritingMenu: PanelWritingMenu? = nil
     @State private var showingPlanMenu = false
     /// What the plan sheet asked for that needs another sheet, done once it
     /// has gone.
@@ -102,7 +105,8 @@ struct ReaderNavigationToolbarView: View {
         notesModules: [Module] = [],
         commentarySeries: [String] = [],
         devotionalsModules: [Module] = [],
-        planContext: PlanHeaderContext? = nil
+        planContext: PlanHeaderContext? = nil,
+        panelWritingMenu: PanelWritingMenu? = nil
     ) {
         _userSettings = userSettings
         _readingMetaData = readingMetaData
@@ -127,6 +131,7 @@ struct ReaderNavigationToolbarView: View {
         self.commentarySeries = commentarySeries
         self.devotionalsModules = devotionalsModules
         self.planContext = planContext
+        self.panelWritingMenu = panelWritingMenu
     }
 
     /// A system navigation bar can't get any shorter, so the reader draws its
@@ -432,12 +437,11 @@ struct ReaderNavigationToolbarView: View {
     /// reader's view settings are a page of their own behind one row, so the
     /// menu covers less of the passage and doesn't mix the two.
     private var optionsMenuContent: some View {
-        Group {
-            if showingViewOptions {
-                viewOptionsPage
-            } else {
-                highlightsPage
-            }
+        // Scrolls only when it can't fit: under the keyboard, or with a
+        // writing's controls added beside the tool panel.
+        ViewThatFits(in: .vertical) {
+            optionsMenuPage
+            ScrollView { optionsMenuPage }
         }
         .font(.body)
         .fontWeight(.regular)
@@ -449,11 +453,31 @@ struct ReaderNavigationToolbarView: View {
         .onDisappear { showingViewOptions = false }
     }
 
+    @ViewBuilder
+    private var optionsMenuPage: some View {
+        if showingViewOptions {
+            viewOptionsPage
+        } else {
+            highlightsPage
+        }
+    }
+
     private var highlightsPage: some View {
         VStack(alignment: .leading, spacing: 6) {
             // Highlights: the set they go in, and showing them.
             menuCaption("Highlights")
             highlightsSectionContent
+
+            if let writing = panelWritingMenu, !writing.sections.isEmpty {
+                PanelWritingMenuSections(
+                    sections: writing.sections,
+                    card: LampTheme.menuCard,
+                    cornerRadius: LampTheme.Radius.card,
+                    caption: LampTheme.caption,
+                    dismiss: { showingOptionsMenu = false }
+                )
+                .padding(.top, 6)
+            }
 
             // Showing the tools and hiding the toolbars on the first page,
             // one tap away: behind View Options they were hard to find.

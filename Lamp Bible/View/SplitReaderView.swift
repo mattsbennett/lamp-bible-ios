@@ -49,6 +49,9 @@ struct SplitReaderView: View {
     @AppStorage("selectedDevotionalsModuleId") private var devotionalsModuleId: String = WritingCollection.id
     @State private var hasUserScrolled: Bool = false
     @State private var toolbarsHidden: Bool = false
+    /// A writing in the panel puts its controls here, for the reader's More
+    /// menu to show.
+    @State private var panelWritingMenu = PanelWritingMenu()
     /// Shared by both panes so a scroll in either collapses both headers.
     @State private var toolbarsCollapsed: Bool = false
     @State private var pendingAddNoteVerse: Int? = nil  // Trigger add note sheet in tool panel
@@ -507,7 +510,10 @@ struct SplitReaderView: View {
             notesModules: notesModules,
             commentarySeries: commentarySeries,
             devotionalsModules: devotionalsModules,
-            trailingPanelWidth: isHorizontalSplit ? rightPanelWidth + 12 : 0
+            trailingPanelWidth: isHorizontalSplit ? rightPanelWidth + 12 : 0,
+            // Side by side the panel has no header, so its writing's
+            // controls are in the reader's menu; below, in the panel's own.
+            panelWritingMenu: showsRightPanel ? panelWritingMenu : nil
         )
         .onAppear {
             // Enable scroll linking after initial load completes
@@ -535,7 +541,8 @@ struct SplitReaderView: View {
             toolbarsCollapsed: $toolbarsCollapsed,
             hideHeader: isHorizontalSplit,
             sharedHeaderHeight: isHorizontalSplit ? readerHeaderHeight : 0,
-            requestAddNoteForVerse: $pendingAddNoteVerse
+            requestAddNoteForVerse: $pendingAddNoteVerse,
+            panelWritingMenu: panelWritingMenu
         )
         // Fades while letting go of the divider would close it.
         .opacity(panelDragWouldClose ? 0.4 : 1)

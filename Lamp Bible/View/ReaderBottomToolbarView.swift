@@ -157,13 +157,19 @@ struct InlineSearchBar: View {
     @Binding var text: String
     let placeholder: String
     let onSubmit: () -> Void
+    /// Told whether the field has the keyboard, for a bar that has to rise
+    /// over it itself.
+    var isFocused: Binding<Bool> = .constant(false)
     @State private var isKeyboardVisible: Bool = false
+    @FocusState private var fieldFocused: Bool
 
     var body: some View {
         HStack(spacing: 6) {
             TextField(text: $text, prompt: Text(placeholder).foregroundStyle(LampTheme.caption)) {
                 Text(placeholder)
             }
+                .focused($fieldFocused)
+                .onChange(of: fieldFocused) { _, focused in isFocused.wrappedValue = focused }
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .submitLabel(.search)
@@ -411,7 +417,29 @@ struct PlanWithReadings: Equatable {
 // MARK: - Plan Mode Toolbar Items
 
 
+/// The reader's bottom bar in the system's bottom toolbar, where it sits when
+/// nothing lies beside the reader. The whole bar is one `ToolbarItem`.
+///
+/// Split across several items it could not be sized: each is laid out at its
+/// ideal size, so a `TextField` came out narrow and `maxWidth: .infinity` was
+/// discarded. Giving one of them an explicit width instead pushed the row past
+/// what the bar could fit, and the system collapsed the lot into an overflow
+/// menu. As a single item there is one width to set, and a plain `HStack`
+/// distributes it.
 struct ReaderBottomToolbarView: ToolbarContent {
+    let bar: ReaderBottomBar
+
+    var body: some ToolbarContent {
+        // The toolbar's own glass, over the verses: an opaque capsule of the
+        // bar's own read as a slab across the page.
+        ToolbarItem(placement: .bottomBar) {
+            bar
+        }
+    }
+}
+
+/// The reader's bottom bar: the mode button and what the mode shows.
+struct ReaderBottomBar: View {
     @Binding var readingMetaData: [ReadingMetaData]?
     @Binding var date: Date
     @Binding var translationId: String
@@ -427,6 +455,11 @@ struct ReaderBottomToolbarView: ToolbarContent {
     let loadPrevBook: () -> Void
     let loadNextBook: () -> Void
     let navigateToVerseId: (Int) -> Void
+    /// The narrowest the bar is laid out. The system's toolbar needs a floor;
+    /// in the reader's column beside a panel it fits the column instead.
+    var minimumWidth: CGFloat = 240
+    /// Whether the search field has the keyboard.
+    var searchFocused: Binding<Bool> = .constant(false)
 
     private var hasPlanReadings: Bool {
         !plansWithReadings.isEmpty
@@ -444,29 +477,7 @@ struct ReaderBottomToolbarView: ToolbarContent {
     private var lastBook: Int { coverage.keys.max() ?? 66 }
     private var lastChapter: Int { coverage[lastBook] ?? 22 }
 
-    var body: some ToolbarContent {
-        // Always show mode button and mode-specific content
-        freeNavigationContent
-    }
-
-    /// The whole bar is one `ToolbarItem`.
-    ///
-    /// Split across several items it could not be sized: each is laid out at its
-    /// ideal size, so a `TextField` came out narrow and `maxWidth: .infinity` was
-    /// discarded. Giving one of them an explicit width instead pushed the row past
-    /// what the bar could fit, and the system collapsed the lot into an overflow
-    /// menu. As a single item there is one width to set, and a plain `HStack`
-    /// distributes it.
-    @ToolbarContentBuilder
-    private var freeNavigationContent: some ToolbarContent {
-        // The toolbar's own glass, over the verses: an opaque capsule of the
-        // bar's own read as a slab across the page.
-        ToolbarItem(placement: .bottomBar) {
-            barContent
-        }
-    }
-
-    private var barContent: some View {
+    var body: some View {
         HStack(spacing: 8) {
             ModeMenuButton(
                 toolbarMode: $toolbarMode,
@@ -484,7 +495,7 @@ struct ReaderBottomToolbarView: ToolbarContent {
     /// not merely look wrong, it makes the system hide every control behind an
     /// overflow menu, so the reserve covers the bar's own insets with room spare.
     private var barWidth: CGFloat {
-        min(max(availableWidth - 64, 240), 620)
+        min(max(availableWidth - 64, minimumWidth), 620)
     }
 
     @ViewBuilder
@@ -515,7 +526,8 @@ struct ReaderBottomToolbarView: ToolbarContent {
             InlineSearchBar(
                 text: $searchText,
                 placeholder: "Search \(translationAbbreviation)",
-                onSubmit: { showingSearch = true }
+                onSubmit: { showingSearch = true },
+                isFocused: searchFocused
             )
             .frame(maxWidth: .infinity)
         case .plan:
