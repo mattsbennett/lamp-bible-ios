@@ -475,15 +475,18 @@ struct DevotionalView: View {
     }
 
 
-    /// The page the writing sits on, matched by the editor's own background
-    /// (tiptap-editor/src/editor.css, --bg-color): the reader's white, and in
-    /// dark the panel charcoal rather than the reader's black, which is harsh
-    /// under a long stretch of one's own prose.
-    static let pageColor = Color(uiColor: UIColor { traits in
+    /// The page the writing sits on: the reader's white, and in dark the
+    /// writing page's charcoal (#161618) rather than the reader's near black,
+    /// which is harsh under a long stretch of one's own prose. The editor's
+    /// page takes it too (`pageBackground`), so the page and what shows past
+    /// its ends as it's pulled further are the one colour; they were the
+    /// editor's #161618 over the panel's #1E1E20.
+    static let pageUIColor = UIColor { traits in
         traits.userInterfaceStyle == .dark
-            ? UIColor.lampPanelBackground.resolvedColor(with: traits)
+            ? UIColor(red: 0x16 / 255, green: 0x16 / 255, blue: 0x18 / 255, alpha: 1)
             : UIColor.lampReaderBackground.resolvedColor(with: traits)
-    })
+    }
+    static let pageColor = Color(uiColor: pageUIColor)
 
     /// In the tool panel the page is the panel's ground, as the panel's other
     /// contents are; on its own, the writing's page.
@@ -1074,7 +1077,7 @@ struct DevotionalView: View {
                 moduleId: moduleId,
                 header: readModeHeader,
                 showsHeader: showsDocumentHeader,
-                pageBackground: panelMenu != nil ? .lampPanelBackground : nil,
+                pageBackground: panelMenu != nil ? .lampPanelBackground : Self.pageUIColor,
                 onHeaderScrolledAway: { away in
                     if headerScrolledAway != away { headerScrolledAway = away }
                 },

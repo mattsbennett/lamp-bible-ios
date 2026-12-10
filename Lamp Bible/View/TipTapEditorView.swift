@@ -177,9 +177,9 @@ struct TipTapEditorView<Header: View>: UIViewRepresentable {
     var moduleId: String?
     var header: Header?
     var showsHeader: Bool = false
-    /// The page's colour in place of the editor's own, as the tool panel's
-    /// ground is: the page and what shows past its ends as it's pulled
-    /// further are then the one colour. Taken when the editor is made.
+    /// The page's colour in place of the editor's own: the host's ground, so
+    /// the page and what shows past its ends as it's pulled further are the
+    /// one colour. Taken when the editor is made.
     var pageBackground: UIColor?
     var onHeaderScrolledAway: ((Bool) -> Void)?
     var onCoordinatorReady: ((TipTapEditorCoordinator) -> Void)?
