@@ -14346,3 +14346,22 @@ final class PullToRefreshSyncTests: XCTestCase {
         XCTAssertEqual(passes.queued, 0)
     }
 }
+
+/// A writing's controls in the reader's More menu, beside a tool panel.
+@MainActor
+final class PanelWritingMenuTests: XCTestCase {
+    /// Switching writings, the old view goes after the new one has put its
+    /// controls up: its going mustn't take the new one's with it.
+    func testAWritingGoingAwayLeavesTheNextOnesControls() {
+        let menu = PanelWritingMenu()
+        let first = UUID(), second = UUID()
+        menu.publish([.init(id: "first", items: [])], by: first)
+        menu.publish([.init(id: "second", items: [])], by: second)
+
+        menu.withdraw(by: first)
+        XCTAssertEqual(menu.sections.map(\.id), ["second"])
+
+        menu.withdraw(by: second)
+        XCTAssertTrue(menu.sections.isEmpty)
+    }
+}

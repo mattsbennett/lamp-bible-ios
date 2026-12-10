@@ -9,6 +9,121 @@ import LampCore
 import LampModuleKit
 import SwiftUI
 
+// MARK: - In the tool panel
+
+/// The controls of a writing shown in the tool panel, for the reader's More
+/// menu. In the panel the writing shares the reader's toolbar, and the items
+/// it put in the bottom bar there joined the reader's own bar.
+@MainActor @Observable
+final class PanelWritingMenu {
+    struct Item: Identifiable {
+        let id: String
+        let title: String
+        let systemImage: String
+        var isChecked = false
+        /// Shows a sheet, a screen or an alert of its own: done once the menu
+        /// has gone, since the menu's popover would be in its way.
+        var opensSomething = false
+        let action: () -> Void
+    }
+
+    struct Section: Identifiable {
+        let id: String
+        var title: String? = nil
+        let items: [Item]
+    }
+
+    private(set) var sections: [Section] = []
+    /// The writing view that published them, so one going away doesn't take
+    /// the next one's with it.
+    private var owner: UUID?
+
+    func publish(_ sections: [Section], by owner: UUID) {
+        self.sections = sections
+        self.owner = owner
+    }
+
+    func withdraw(by owner: UUID) {
+        guard self.owner == owner else { return }
+        sections = []
+        self.owner = nil
+    }
+}
+
+/// A writing's controls in a More menu: the reader's beside a tool panel,
+/// or the panel's own when it has a header of its own.
+struct PanelWritingMenuSections: View {
+    let sections: [PanelWritingMenu.Section]
+    let card: Color
+    let cornerRadius: CGFloat
+    let caption: Color
+    /// Closes the menu the rows are in.
+    let dismiss: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Writing")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(caption)
+                .padding(.horizontal, 6)
+                .accessibilityAddTraits(.isHeader)
+            ForEach(sections) { section in
+                if let title = section.title {
+                    Text(title)
+                        .font(.footnote)
+                        .foregroundStyle(caption)
+                        .padding(.horizontal, 6)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if !section.items.isEmpty {
+                    VStack(spacing: 0) {
+                        ForEach(Array(section.items.enumerated()), id: \.element.id) { index, item in
+                            if index > 0 { Divider().padding(.leading, 52) }
+                            row(item)
+                        }
+                    }
+                    .background(card, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                }
+            }
+        }
+    }
+
+    /// One control. One that opens a sheet or a screen does so once the
+    /// menu has gone: its popover would be in the way.
+    private func row(_ item: PanelWritingMenu.Item) -> some View {
+        Button {
+            dismiss()
+            if item.opensSomething {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { item.action() }
+            } else {
+                item.action()
+            }
+        } label: {
+            HStack(spacing: 14) {
+                Image(systemName: item.systemImage)
+                    .font(.system(size: 17))
+                    .frame(width: 24)
+                    .foregroundStyle(Color.primary)
+                Text(item.title)
+                Spacer(minLength: 0)
+                if item.isChecked {
+                    // In the text's colour: a mode choice stays neutral.
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(Color.primary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .accessibilityLabel(item.title)
+        .accessibilityAddTraits(item.isChecked ? .isSelected : [])
+    }
+}
+
 // MARK: - View Modes
 
 enum DevotionalViewMode: String, CaseIterable {
@@ -99,6 +214,10 @@ struct DevotionalView: View {
     var onBack: (() -> Void)?
     var onNavigateToVerse: ((Int) -> Void)?
     let initialMode: DevotionalViewMode
+    /// In the tool panel: the controls the bottom bar holds elsewhere go in
+    /// the reader's More menu, through this.
+    let panelMenu: PanelWritingMenu?
+    @State private var panelMenuOwner = UUID()
     /// Asks the assistant as it opens, as a tapped turn notification does.
     let opensAssistant: Bool
     @State private var openedAssistant = false
@@ -235,8 +354,9 @@ struct DevotionalView: View {
     /// Closes the sheet the writing is in, where it is in one.
     var closeHost: (() -> Void)? = nil
 
-    init(devotional: Devotional, moduleId: String, initialMode: DevotionalViewMode = .read, onBack: (() -> Void)? = nil, onNavigateToVerse: ((Int) -> Void)? = nil, opensAssistant: Bool = false, closeHost: (() -> Void)? = nil) {
+    init(devotional: Devotional, moduleId: String, initialMode: DevotionalViewMode = .read, onBack: (() -> Void)? = nil, onNavigateToVerse: ((Int) -> Void)? = nil, opensAssistant: Bool = false, closeHost: (() -> Void)? = nil, panelMenu: PanelWritingMenu? = nil) {
         self.closeHost = closeHost
+        self.panelMenu = panelMenu
         self.opensAssistant = opensAssistant
         self.initialDevotional = devotional
         self.moduleId = moduleId
@@ -301,6 +421,8 @@ struct DevotionalView: View {
         }
         .animation(.easeOut(duration: 0.2), value: showsFormattingBar)
         .background(Self.pageColor.ignoresSafeArea())
+        .onChange(of: panelMenuState, initial: true) { publishPanelMenu() }
+        .onDisappear { panelMenu?.withdraw(by: panelMenuOwner) }
         .navigationTitle(barTitle)
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(mode == .present)
@@ -1459,8 +1581,9 @@ struct DevotionalView: View {
             .accessibilityLabel("Share")
         }
 
-        // Bottom toolbar with single mode button (hidden in present mode)
-        if mode != .present {
+        // Bottom toolbar with single mode button (hidden in present mode).
+        // In the tool panel these are in the reader's More menu instead.
+        if mode != .present && panelMenu == nil {
             // The writing assistant, on the Mac, while the AI features are on,
             // for a writing it may change.
             if aiFeatures.isEnabled && writingIsEditable {
@@ -1515,6 +1638,99 @@ struct DevotionalView: View {
                 .accessibilityLabel("Mode: \(modeLabel)")
             }
         }
+    }
+
+    /// What the panel's menu rows depend on.
+    private struct PanelMenuState: Equatable {
+        var mode: DevotionalViewMode
+        var editMode: DevotionalEditMode
+        var editable: Bool
+        var assistant: Bool
+        var files: Bool
+        var syncIsOff: Bool
+        var review: Int
+        var unshown: Int
+        var canRestore: Bool
+    }
+
+    private var panelMenuState: PanelMenuState {
+        PanelMenuState(
+            mode: mode, editMode: editMode, editable: writingIsEditable,
+            assistant: aiFeatures.isEnabled, files: showsFilesButton, syncIsOff: syncIsOff,
+            review: showsReviewMarks ? reviewSession.count : 0,
+            unshown: reviewSession.unshownMarks, canRestore: reviewSession.canRestore
+        )
+    }
+
+    /// The bottom bar's controls, as rows for the reader's More menu: the
+    /// modes, the writing's own actions, and what's left to review.
+    private func publishPanelMenu() {
+        guard let panelMenu else { return }
+        typealias Item = PanelWritingMenu.Item
+        var sections: [PanelWritingMenu.Section] = []
+        sections.append(.init(id: "modes", items: [
+            Item(id: "present", title: "Present", systemImage: "rectangle.expand.vertical",
+                 isChecked: mode == .present) { withAnimation { mode = .present } },
+            Item(id: "read", title: "Read", systemImage: "book",
+                 isChecked: mode == .read) { withAnimation { mode = .read } },
+            Item(id: "markdown", title: "Markdown Edit", systemImage: "chevron.left.forwardslash.chevron.right",
+                 isChecked: mode == .edit && editMode == .markdown) { switchToMarkdownEdit() },
+            Item(id: "visual", title: "Visual Edit", systemImage: "pencil",
+                 isChecked: mode == .edit && editMode == .visual) { switchToVisualEdit() },
+        ]))
+        var actions: [Item] = []
+        if showsFilesButton {
+            actions.append(Item(id: "files", title: "Files", systemImage: "doc.on.doc",
+                                opensSomething: true) { showingFiles = true })
+        }
+        actions.append(Item(id: "metadata", title: "Edit Metadata", systemImage: "info",
+                            opensSomething: true) { showingMetadataEditor = true })
+        if aiFeatures.isEnabled && writingIsEditable {
+            actions.append(Item(id: "assistant", title: "Ask the Assistant",
+                                systemImage: "bubble.left.and.text.bubble.right",
+                                opensSomething: true) { askAssistant() })
+        }
+        sections.append(.init(
+            id: "actions",
+            title: mode == .edit && syncIsOff ? "Sync is off. This writing is saved on this device." : nil,
+            items: actions
+        ))
+        if showsReviewMarks && reviewSession.count > 0 {
+            var review: [Item] = []
+            if mode == .edit && editMode == .markdown {
+                review.append(Item(id: "review-visual", title: "Visual Edit", systemImage: "pencil") {
+                    switchToVisualEdit()
+                })
+            } else {
+                review.append(Item(id: "review-next", title: "Next Change", systemImage: "chevron.down") {
+                    tiptapCoordinator?.goToReviewMark(forward: true)
+                })
+                review.append(Item(id: "review-previous", title: "Previous Change", systemImage: "chevron.up") {
+                    tiptapCoordinator?.goToReviewMark(forward: false)
+                })
+                // Both can answer with an alert.
+                review.append(Item(id: "review-selection", title: "Mark Selection as Reviewed",
+                                   systemImage: "text.badge.checkmark", opensSomething: true) { markSelectionAsReviewed() })
+                if mode == .edit && reviewSession.canRestore {
+                    review.append(Item(id: "review-restore", title: "Restore Original Wording",
+                                       systemImage: "arrow.uturn.backward", opensSomething: true) { restoreSelection() })
+                }
+            }
+            review.append(Item(id: "review-all", title: "Mark All as Reviewed", systemImage: "checkmark.circle") {
+                reviewSession.clearAll()
+            })
+            let count = reviewSession.count == 1 ? "1 to Review" : "\(reviewSession.count) to Review"
+            let title: String
+            if mode == .edit && editMode == .markdown {
+                title = "\(count). Changes are marked in Visual."
+            } else if reviewSession.unshownMarks > 0 {
+                title = "\(count). Some can’t be shown here; Mark All as Reviewed clears them too."
+            } else {
+                title = count
+            }
+            sections.append(.init(id: "review", title: title, items: review))
+        }
+        panelMenu.publish(sections, by: panelMenuOwner)
     }
 
     /// The current mode's own icon, as its item in the mode menu shows it.

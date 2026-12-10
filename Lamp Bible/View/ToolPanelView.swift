@@ -1769,6 +1769,9 @@ struct ToolPanelView: View {
     /// The header bar's height, for the UIKit lists that run on beneath it.
     @State private var headerBarHeight: CGFloat = 0
     @State private var showingOptionsMenu: Bool = false
+    /// Where a writing shown here puts the controls it keeps in the bottom
+    /// bar elsewhere: the reader's More menu.
+    var panelWritingMenu: PanelWritingMenu? = nil
     @AppStorage("toolFontSize") private var toolFontSize: Int = 16
     @AppStorage(LampTextScale.toolTypefaceKey) private var toolTypeface = LampProseTypeface.serif.rawValue
     @AppStorage(LampTextScale.toolLineSpacingKey) private var toolLineSpacing = LampTextScale.toolLineSpacing.defaultValue
@@ -1965,12 +1968,10 @@ struct ToolPanelView: View {
     }
 
     /// What covers the Chat panel's bottom. Side by side, the reader's bottom
-    /// bar floats across the panel too, so its composer sits above it unless
-    /// the toolbars are away.
+    /// bar keeps to the reader's column, so only the window's own inset.
     private var chatBottomObscured: CGFloat {
         guard hideHeader else { return bottomObscuredHeight }
-        if toolbarsHidden || toolbarsCollapsed { return windowSafeArea.bottom }
-        return max(windowSafeArea.bottom, ReaderView.bottomBarObscuredHeight)
+        return windowSafeArea.bottom
     }
 
     private var panelBody: some View {
@@ -2148,88 +2149,11 @@ struct ToolPanelView: View {
                 .buttonBorderShape(.circle)
                 .modifier(ConditionalGlassButtonStyle())
                 .popover(isPresented: $showingOptionsMenu) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        // Panel options (combined container)
-                        VStack(alignment: .leading, spacing: 0) {
-                            // Maximize (notes mode only)
-                            if panelMode == .notes {
-                                Button {
-                                    showingOptionsMenu = false
-                                    isMaximized = true
-                                } label: {
-                                    Label("Maximize", systemImage: "arrow.down.left.and.arrow.up.right")
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 12)
-
-                                Divider()
-                            }
-
-                            // Scroll link toggle
-                            Button {
-                                isScrollLinked.toggle()
-                                showingOptionsMenu = false
-                            } label: {
-                                Label(
-                                    isScrollLinked ? "Unlink Scroll" : "Link Scroll",
-                                    systemImage: isScrollLinked ? "link.circle.fill" : "link.circle"
-                                )
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 12)
-
-                            // Split direction toggle (iPad only)
-                            if horizontalSizeClass != .compact {
-                                Divider()
-
-                                Button {
-                                    notesPanelOrientation = notesPanelOrientation == "right" ? "bottom" : "right"
-                                    showingOptionsMenu = false
-                                } label: {
-                                    Label(
-                                        notesPanelOrientation == "right" ? "Split Below" : "Split Right",
-                                        systemImage: notesPanelOrientation == "right" ? "rectangle.split.1x2" : "rectangle.split.2x1"
-                                    )
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 12)
-                            }
-
-                            Divider()
-
-                            // Hide Tools
-                            Button {
-                                showingOptionsMenu = false
-                                if panelMode == .notes {
-                                    editingNoteSectionId = nil
-                                }
-                                notesPanelVisible = false
-                            } label: {
-                                Label("Hide Tools", systemImage: "rectangle.portrait")
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 12)
-                        }
-                        .background(Color(UIColor.secondarySystemGroupedBackground))
-                        .cornerRadius(14)
-
-                        // How the panel's text is set: its typeface and size,
-                        // then its line spacing, as the reader's menu has them.
-                        ToolTextSettingsCard(toolFontSize: $toolFontSize)
-                            .background(Color(UIColor.secondarySystemGroupedBackground))
-                            .cornerRadius(14)
+                    // Scrolls only when it can't fit, as with a writing's
+                    // controls in a short panel or over the keyboard.
+                    ViewThatFits(in: .vertical) {
+                        panelOptionsMenu
+                        ScrollView { panelOptionsMenu }
                     }
                     .font(.body)
                     .fontWeight(.regular)
@@ -4222,7 +4146,8 @@ struct ToolPanelView: View {
                     showingDevotionalPicker = true
                     selectedDevotional = nil
                 },
-                onNavigateToVerse: onNavigateToVerse
+                onNavigateToVerse: onNavigateToVerse,
+                panelMenu: panelWritingMenu
             )
         } else {
             // Fallback: show picker
@@ -4239,6 +4164,105 @@ struct ToolPanelView: View {
                     panelMode = .commentary
                 }
             )
+        }
+    }
+
+    /// The panel's own More menu.
+    private var panelOptionsMenu: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            // Panel options (combined container)
+            VStack(alignment: .leading, spacing: 0) {
+                // Maximize (notes mode only)
+                if panelMode == .notes {
+                    Button {
+                        showingOptionsMenu = false
+                        isMaximized = true
+                    } label: {
+                        Label("Maximize", systemImage: "arrow.down.left.and.arrow.up.right")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+
+                    Divider()
+                }
+
+                // Scroll link toggle
+                Button {
+                    isScrollLinked.toggle()
+                    showingOptionsMenu = false
+                } label: {
+                    Label(
+                        isScrollLinked ? "Unlink Scroll" : "Link Scroll",
+                        systemImage: isScrollLinked ? "link.circle.fill" : "link.circle"
+                    )
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+
+                // Split direction toggle (iPad only)
+                if horizontalSizeClass != .compact {
+                    Divider()
+
+                    Button {
+                        notesPanelOrientation = notesPanelOrientation == "right" ? "bottom" : "right"
+                        showingOptionsMenu = false
+                    } label: {
+                        Label(
+                            notesPanelOrientation == "right" ? "Split Below" : "Split Right",
+                            systemImage: notesPanelOrientation == "right" ? "rectangle.split.1x2" : "rectangle.split.2x1"
+                        )
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                }
+
+                Divider()
+
+                // Hide Tools
+                Button {
+                    showingOptionsMenu = false
+                    if panelMode == .notes {
+                        editingNoteSectionId = nil
+                    }
+                    notesPanelVisible = false
+                } label: {
+                    Label("Hide Tools", systemImage: "rectangle.portrait")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+            }
+            .background(Color(UIColor.secondarySystemGroupedBackground))
+            .cornerRadius(14)
+
+            // A writing's controls, which its bottom bar holds
+            // when it has the screen to itself.
+            if panelMode == .devotionals, let writing = panelWritingMenu, !writing.sections.isEmpty {
+                PanelWritingMenuSections(
+                    sections: writing.sections,
+                    card: Color(UIColor.secondarySystemGroupedBackground),
+                    cornerRadius: 14,
+                    caption: .secondary,
+                    dismiss: { showingOptionsMenu = false }
+                )
+            }
+
+            // How the panel's text is set: its typeface and size,
+            // then its line spacing, as the reader's menu has them.
+            ToolTextSettingsCard(toolFontSize: $toolFontSize)
+                .background(Color(UIColor.secondarySystemGroupedBackground))
+                .cornerRadius(14)
         }
     }
 

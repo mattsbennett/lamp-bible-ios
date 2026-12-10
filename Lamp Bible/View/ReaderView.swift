@@ -2204,6 +2204,17 @@ struct ReaderView: View {
     /// The width of a tool panel laid beside the reader, over its trailing
     /// side: the passage keeps clear of it, and the header spans both.
     private let trailingPanelWidth: CGFloat
+    /// A writing's controls, while one shows in the tool panel, for the More
+    /// menu.
+    private let panelWritingMenu: PanelWritingMenu?
+    /// Beside a panel, the bar is the reader's own and the split ignores the
+    /// keyboard, so it rises over the keyboard itself while its search has it.
+    @State private var bottomSearchFocused = false
+    /// How far the keyboard reaches up over the bar's resting place in the
+    /// reader's column: none for a floating keyboard over the panel.
+    @State private var keyboardHeight: CGFloat = 0
+    /// The reader's column, in the window, to weigh the keyboard against.
+    @State private var columnFrame: CGRect = .zero
 
     init(
         date: Binding<Date>,
@@ -2230,10 +2241,12 @@ struct ReaderView: View {
         notesModules: [Module] = [],
         commentarySeries: [String] = [],
         devotionalsModules: [Module] = [],
-        trailingPanelWidth: CGFloat = 0
+        trailingPanelWidth: CGFloat = 0,
+        panelWritingMenu: PanelWritingMenu? = nil
     ) {
         self.isHorizontalSplit = isHorizontalSplit
         self.trailingPanelWidth = trailingPanelWidth
+        self.panelWritingMenu = panelWritingMenu
         _toolPanelMode = toolPanelMode
         self.toolDisplayName = toolDisplayName
         _isScrollLinked = isScrollLinked
@@ -2444,7 +2457,8 @@ struct ReaderView: View {
             notesModules: notesModules,
             commentarySeries: commentarySeries,
             devotionalsModules: devotionalsModules,
-            planContext: planHeaderContext
+            planContext: planHeaderContext,
+            panelWritingMenu: panelWritingMenu
         )
     }
 
@@ -2965,6 +2979,126 @@ struct ReaderView: View {
     /// area accounting — a `GeometryReader` here reports a bottom inset of zero —
     /// so the lift has to be stated rather than derived. Measured against the
     /// standard bottom bar; a taller one would need this raised.
+    /// The bottom bar's contents: in the system's bottom toolbar, or beside a
+    /// tool panel at the foot of the reader's own column.
+    private var bottomBar: ReaderBottomBar {
+        ReaderBottomBar(
+            readingMetaData: $readingMetaData,
+            date: $date,
+            translationId: $translationId,
+            translationAbbreviation: $translationAbbreviation,
+            currentVerseId: $currentVerseId,
+            showingSearch: $showingSearch,
+            searchText: $bottomSearchText,
+            toolbarMode: $toolbarMode,
+            plansWithReadings: plansWithReadings,
+            availableWidth: readerWidth,
+            loadPrev: {
+                loadVerses(loadingCase: LOADING_PREV_CHAPTER)
+            },
+            loadNext: {
+                loadVerses(loadingCase: LOADING_NEXT_CHAPTER)
+            },
+            loadPrevBook: {
+                loadVerses(loadingCase: LOADING_PREV_BOOK)
+            },
+            loadNextBook: {
+                loadVerses(loadingCase: LOADING_NEXT_BOOK)
+            },
+            navigateToVerseId: { verseId in
+                isHistoryNavigation = true
+                animateScroll = false  // No animation for history navigation
+                loadVerses(loadingCase: LOADING_HISTORY, targetVerseId: verseId)
+            }
+        )
+    }
+
+    /// The bottom bar is put away in immersive mode, while the bars are
+    /// collapsed by scrolling, and in plan mode, whose controls are in the
+    /// title's sheet.
+    private var bottomBarPutAway: Bool {
+        toolbarsHidden || toolbarsCollapsed || toolbarMode == .plan
+    }
+
+    /// The bottom bar beside a tool panel. The system's bottom toolbar spans
+    /// the window, panel and all, so there it sat off the reader's centre
+    /// and over the panel's own controls, the writing editor's among them.
+    /// Here it keeps to the reader's column, in the toolbar's glass.
+    @ViewBuilder
+    private var columnBottomBar: some View {
+        if trailingPanelWidth > 0 && !bottomBarPutAway {
+            ZStack(alignment: .bottom) {
+                // The verses fade out under it, as the system's bar fades
+                // what scrolls beneath it; without that they ran on through
+                // the glass at full strength.
+                LinearGradient(
+                    stops: [
+                        .init(color: LampTheme.readerBackground.opacity(0), location: 0),
+                        .init(color: LampTheme.readerBackground.opacity(0.9), location: 0.55),
+                        .init(color: LampTheme.readerBackground.opacity(0.95), location: 1),
+                    ],
+                    startPoint: .top, endPoint: .bottom
+                )
+                .frame(height: 110)
+                .ignoresSafeArea(edges: .bottom)
+                .allowsHitTesting(false)
+                .opacity(columnBarLift > 21 ? 0 : 1)
+                columnBottomBarCapsule
+            }
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+
+    /// How far the column's bar rises: over the keyboard while its search has
+    /// it, else to where the system's bar sits. The keyboard's frame reaches
+    /// a margin above its keys, so the bar sits on the frame.
+    private var columnBarLift: CGFloat {
+        bottomSearchFocused && keyboardHeight > 0 ? keyboardHeight : 21
+    }
+
+    private var columnBottomBarCapsule: some View {
+        Group {
+            if #available(iOS 26.0, *) {
+                columnBar
+                    .padding(.horizontal, 8)
+                    .frame(height: 44)
+                    .glassEffect(.regular.interactive(), in: Capsule())
+            } else {
+                columnBar
+                    .padding(.horizontal, 8)
+                    .frame(height: 44)
+                    .background(.regularMaterial, in: Capsule())
+                    .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
+            }
+        }
+        // Where the system's bar sits: the column ignores the bottom safe
+        // area, so its inset is measured from the window's edge.
+        .padding(.bottom, columnBarLift)
+        .animation(.easeOut(duration: 0.25), value: columnBarLift)
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
+            guard let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
+            // Only a keyboard over where the bar rests lifts it, and only as
+            // far as it reaches above the column's foot.
+            let resting = CGRect(
+                x: columnFrame.minX, y: columnFrame.maxY - 21 - 44,
+                width: columnFrame.width, height: 21 + 44
+            )
+            keyboardHeight = frame.intersects(resting) ? max(0, columnFrame.maxY - frame.minY) : 0
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            keyboardHeight = 0
+        }
+    }
+
+    /// The bar as laid out in the reader's column: as wide as the column
+    /// allows, however narrow the panel leaves it.
+    private var columnBar: ReaderBottomBar {
+        var bar = bottomBar
+        bar.minimumWidth = 0
+        bar.searchFocused = $bottomSearchFocused
+        return bar
+    }
+
     private static let bottomBarClearance: CGFloat = 94
 
     /// How much of the passage the floating bottom bar covers. Measured from the
@@ -3614,35 +3748,9 @@ struct ReaderView: View {
             .animation(.spring(response: 0.3, dampingFraction: 0.8), value: isPlanSpeechActive)
             .navigationBarBackButtonHidden(true)
             .toolbar {
-                ReaderBottomToolbarView(
-                    readingMetaData: $readingMetaData,
-                    date: $date,
-                    translationId: $translationId,
-                    translationAbbreviation: $translationAbbreviation,
-                    currentVerseId: $currentVerseId,
-                    showingSearch: $showingSearch,
-                    searchText: $bottomSearchText,
-                    toolbarMode: $toolbarMode,
-                    plansWithReadings: plansWithReadings,
-                    availableWidth: readerWidth,
-                    loadPrev: {
-                        loadVerses(loadingCase: LOADING_PREV_CHAPTER)
-                    },
-                    loadNext: {
-                        loadVerses(loadingCase: LOADING_NEXT_CHAPTER)
-                    },
-                    loadPrevBook: {
-                        loadVerses(loadingCase: LOADING_PREV_BOOK)
-                    },
-                    loadNextBook: {
-                        loadVerses(loadingCase: LOADING_NEXT_BOOK)
-                    },
-                    navigateToVerseId: { verseId in
-                        isHistoryNavigation = true
-                        animateScroll = false  // No animation for history navigation
-                        loadVerses(loadingCase: LOADING_HISTORY, targetVerseId: verseId)
-                    }
-                )
+                if trailingPanelWidth == 0 {
+                    ReaderBottomToolbarView(bar: bottomBar)
+                }
             }
             .sheet(isPresented: $showingSpeechTransport) {
                 SpeechTransportSheet(controller: planSpeech, request: planSpeechRequest)
@@ -3751,8 +3859,11 @@ struct ReaderView: View {
             // header is the reader's own, in place of the navigation bar.
             // None in plan mode: the title's sheet has the plan's controls,
             // and the bar's own ways of moving about don't keep to a plan.
-            .toolbar(toolbarsHidden || toolbarsCollapsed || toolbarMode == .plan ? .hidden : .visible, for: .bottomBar)
+            .toolbar(bottomBarPutAway || trailingPanelWidth > 0 ? .hidden : .visible, for: .bottomBar)
             .toolbar(.hidden, for: .navigationBar)
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { columnFrame = $0 }
+            .overlay(alignment: .bottom) { columnBottomBar }
+            .animation(.easeInOut(duration: 0.25), value: bottomBarPutAway)
             // Clear of a tool panel beside it, which lies over this side.
             // The header, attached after, keeps the full width, so it spans
             // the passage and the panel alike, expanded and collapsed; the
