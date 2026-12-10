@@ -4246,8 +4246,8 @@ struct ToolPanelView: View {
             .background(Color(UIColor.secondarySystemGroupedBackground))
             .cornerRadius(14)
 
-            // A writing's controls, which its bottom bar holds
-            // when it has the screen to itself.
+            // A writing's controls, which its own bars hold when it has the
+            // screen to itself.
             if panelMode == .devotionals, let writing = panelWritingMenu, !writing.sections.isEmpty {
                 PanelWritingMenuSections(
                     sections: writing.sections,
@@ -4256,13 +4256,15 @@ struct ToolPanelView: View {
                     caption: .secondary,
                     dismiss: { showingOptionsMenu = false }
                 )
+            } else {
+                // How the panel's text is set: its typeface and size, then
+                // its line spacing, as the reader's menu has them. A writing
+                // keeps a text size of its own, in its section above, and
+                // these don't reach it.
+                ToolTextSettingsCard(toolFontSize: $toolFontSize)
+                    .background(Color(UIColor.secondarySystemGroupedBackground))
+                    .cornerRadius(14)
             }
-
-            // How the panel's text is set: its typeface and size,
-            // then its line spacing, as the reader's menu has them.
-            ToolTextSettingsCard(toolFontSize: $toolFontSize)
-                .background(Color(UIColor.secondarySystemGroupedBackground))
-                .cornerRadius(14)
         }
     }
 
