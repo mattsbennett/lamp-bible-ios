@@ -177,6 +177,10 @@ struct TipTapEditorView<Header: View>: UIViewRepresentable {
     var moduleId: String?
     var header: Header?
     var showsHeader: Bool = false
+    /// The page's colour in place of the editor's own, as the tool panel's
+    /// ground is: the page and what shows past its ends as it's pulled
+    /// further are then the one colour. Taken when the editor is made.
+    var pageBackground: UIColor?
     var onHeaderScrolledAway: ((Bool) -> Void)?
     var onCoordinatorReady: ((TipTapEditorCoordinator) -> Void)?
 
@@ -190,6 +194,7 @@ struct TipTapEditorView<Header: View>: UIViewRepresentable {
         moduleId: String? = nil,
         header: Header?,
         showsHeader: Bool,
+        pageBackground: UIColor? = nil,
         onHeaderScrolledAway: ((Bool) -> Void)? = nil,
         onCoordinatorReady: ((TipTapEditorCoordinator) -> Void)? = nil
     ) {
@@ -202,8 +207,35 @@ struct TipTapEditorView<Header: View>: UIViewRepresentable {
         self.moduleId = moduleId
         self.header = header
         self.showsHeader = showsHeader
+        self.pageBackground = pageBackground
         self.onHeaderScrolledAway = onHeaderScrolledAway
         self.onCoordinatorReady = onCoordinatorReady
+    }
+
+    /// The editor's page colour (`--bg-color`, editor.css) set to `color`,
+    /// light and dark, by rules after the editor's own that outrank them.
+    static func pageBackgroundScript(_ color: UIColor) -> WKUserScript {
+        func hex(_ style: UIUserInterfaceStyle) -> String {
+            let resolved = color.resolvedColor(with: UITraitCollection(userInterfaceStyle: style))
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            resolved.getRed(&r, green: &g, blue: &b, alpha: &a)
+            return String(format: "#%02X%02X%02X", Int((r * 255).rounded()), Int((g * 255).rounded()), Int((b * 255).rounded()))
+        }
+        // The body, and as specific again as the host's theme classes on it
+        // (body.light, body.dark), which win over the web view's own guess.
+        let light = hex(.light), dark = hex(.dark)
+        let css = "html body { --bg-color: \(light); } "
+            + "@media (prefers-color-scheme: dark) { html body { --bg-color: \(dark); } } "
+            + "html body.light { --bg-color: \(light); } "
+            + "html body.dark { --bg-color: \(dark); }"
+        let source = """
+        (function () {
+          var style = document.createElement('style');
+          style.textContent = '\(css)';
+          document.head.appendChild(style);
+        })();
+        """
+        return WKUserScript(source: source, injectionTime: .atDocumentEnd, forMainFrameOnly: true)
     }
 
     func makeCoordinator() -> TipTapEditorCoordinator {
@@ -217,6 +249,10 @@ struct TipTapEditorView<Header: View>: UIViewRepresentable {
 
         container.onHeaderHeightChange = { [weak coordinator] padding in
             coordinator?.setReadPadding(top: padding)
+        }
+
+        if let pageBackground {
+            webView.configuration.userContentController.addUserScript(Self.pageBackgroundScript(pageBackground))
         }
 
         // Register message handler

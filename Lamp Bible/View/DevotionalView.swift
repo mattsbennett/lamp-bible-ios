@@ -485,6 +485,12 @@ struct DevotionalView: View {
             : UIColor.lampReaderBackground.resolvedColor(with: traits)
     })
 
+    /// In the tool panel the page is the panel's ground, as the panel's other
+    /// contents are; on its own, the writing's page.
+    private var pageGround: Color {
+        panelMenu != nil ? LampTheme.panelBackground : Self.pageColor
+    }
+
     /// The text has the caret. The formatting tools show only then, over the
     /// keyboard, as a writing app's do; the page above stays clear.
     @State private var editorFocused = false
@@ -570,7 +576,7 @@ struct DevotionalView: View {
             withAnimation(.easeOut(duration: duration)) { keyboardFrame = nil }
         }
         .onChange(of: editorFocused, initial: true) { _, focused in claimKeyboardSpace(focused) }
-        .background(Self.pageColor.ignoresSafeArea())
+        .background(pageGround.ignoresSafeArea())
         .onChange(of: panelMenuState, initial: true) { publishPanelMenu() }
         .onDisappear {
             panelMenu?.withdraw(by: panelMenuOwner)
@@ -1068,6 +1074,7 @@ struct DevotionalView: View {
                 moduleId: moduleId,
                 header: readModeHeader,
                 showsHeader: showsDocumentHeader,
+                pageBackground: panelMenu != nil ? .lampPanelBackground : nil,
                 onHeaderScrolledAway: { away in
                     if headerScrolledAway != away { headerScrolledAway = away }
                 },
