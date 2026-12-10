@@ -550,6 +550,9 @@ struct DeckViewerView: View {
                 }
                 .padding()
             }
+            // The slides not on screen yet drawn while the list is still,
+            // so a slide scrolled to shows its picture at once.
+            .lampSlidePicturesDrawnAhead(slides)
             .navigationTitle(deck.title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

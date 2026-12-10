@@ -517,8 +517,10 @@ private struct DeckLibraryCard: View {
             if let first = slides.first {
                 // Framed inside the card rather than bled to its edges, and
                 // never dimmed in dark: a dimmed cover reads as washed out.
-                LampPresentationSlideCanvas(slide: first, deck: entry.deck, store: store, compact: true)
-                    .aspectRatio(entry.deck.aspectRatio.ratio, contentMode: .fit)
+                // A picture its canvas drew once and kept, as the slide list
+                // shows its slides, so scrolling the library lays out no
+                // slide.
+                LampSlidePicture(slide: first, deck: entry.deck, store: store)
                     .clipShape(RoundedRectangle(cornerRadius: LampTheme.Radius.card, style: .continuous))
                     .overlay {
                         RoundedRectangle(cornerRadius: LampTheme.Radius.card, style: .continuous)
