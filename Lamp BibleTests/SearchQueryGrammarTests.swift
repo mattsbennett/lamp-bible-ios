@@ -17,7 +17,7 @@ final class SearchQueryGrammarTests: XCTestCase {
             "faith without works is dead", "faith works through love", "self-control and patience",
         ].enumerated() {
             let reference = 43_001_001 + index
-            try database.saveNoteEntry(NoteEntry(id: "\(notesID):\(index)", moduleId: notesID,
+            try database.saveImportedNoteEntry(NoteEntry(id: "\(notesID):\(index)", moduleId: notesID,
                 verseId: reference, title: "Fixture", content: text))
             try database.saveTranslationVerse(TranslationVerse(translationId: translationID,
                 ref: reference, book: 43, chapter: 1, verse: index + 1, text: text))

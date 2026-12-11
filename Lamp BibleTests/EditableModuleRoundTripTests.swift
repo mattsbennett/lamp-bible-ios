@@ -75,7 +75,7 @@ final class EditableModuleRoundTripTests: XCTestCase {
             lastModified: lastModified,
             footnotes: [UserNotesFootnote(id: "1", content: .text("First"))]
         )
-        try database.saveNoteEntry(entry)
+        try database.saveImportedNoteEntry(entry)
     }
 
     private func storedNotes() throws -> [String] {
@@ -304,15 +304,25 @@ final class EditableModuleRoundTripTests: XCTestCase {
         XCTAssertEqual(published, ["stays"])
     }
 
-    /// An edit made elsewhere after the deletion is newer than it, and wins.
-    func testAnEditMadeAfterADeletionComesBack() async throws {
+    /// A note dated ahead of the clock (from a device whose clock is fast),
+    /// deleted here, stays deleted when its own copy comes back: the deletion
+    /// is dated after it. By the clock alone the deletion fell inside the
+    /// note's second, read as before it, and the note came back. An edit
+    /// made after a deletion still wins, by core's rule.
+    func testANoteDatedAheadDeletedHereStaysDeleted() async throws {
         try saveModule(type: .notes, name: "My Notes")
         let later = Int(Date().timeIntervalSince1970) + 3_600
-        try saveNote(id: "edited", verseId: 43_001_001, lastModified: later)
+        // As sync carries it in: its own second, and no presence here.
+        try database.write { db in
+            try NoteEntry(
+                id: "edited", moduleId: moduleId, verseId: 43_001_001, title: nil, content: "Dated ahead.",
+                verseRefs: nil, lastModified: later, footnotes: nil
+            ).insert(db)
+        }
 
         try await publishThenPull { try database.deleteNoteEntry(id: "edited") }
 
-        XCTAssertEqual(try storedNoteIDs(), ["edited"])
+        XCTAssertEqual(try storedNoteIDs(), [])
     }
 
     /// A deletion another device made arrives as a ledger, and takes the

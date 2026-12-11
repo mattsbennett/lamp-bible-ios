@@ -165,7 +165,6 @@ class NotesImportExportManager {
         let groups = Dictionary(grouping: drafts) { $0.reference / 1_000_000 }
         var seen = Set<Int>()
         let bookNumbers = drafts.map { $0.reference / 1_000_000 }.filter { seen.insert($0).inserted }
-        let modified = Int(Date().timeIntervalSince1970)
         return bookNumbers.map { bookNumber in
             let chapters = Dictionary(grouping: groups[bookNumber] ?? []) {
                 ($0.reference / 1_000) % 1_000
@@ -180,7 +179,9 @@ class NotesImportExportManager {
                         commentary: .text(body + draft.content),
                         footnotes: draft.footnotes.isEmpty ? nil : draft.footnotes.map {
                             UserNotesFootnote(id: $0.id, content: .text($0.content))
-                        }, lastModified: modified
+                        // Markdown gives a note no time: it's dated as saved
+                        // here when it's imported.
+                        }, lastModified: nil
                     )
                 }
                 return UserNotesChapter(
@@ -377,9 +378,11 @@ class NotesImportExportManager {
                     title: "Introduction",
                     content: intro.plainText,
                     verseRefs: nil,
-                    lastModified: Int(Date().timeIntervalSince1970),
+                    lastModified: nil,
                     footnotes: introFootnotes
                 )
+                // No time of its own: dated as a save made here, after the
+                // copy it replaces and any deletion.
                 try ModuleDatabase.shared.saveNoteEntry(entry)
             }
 
@@ -403,10 +406,16 @@ class NotesImportExportManager {
                         title: nil,
                         content: verse.plainText,
                         verseRefs: verseRefs,
-                        lastModified: verse.lastModified ?? Int(Date().timeIntervalSince1970),
+                        lastModified: verse.lastModified,
                         footnotes: verse.footnotes
                     )
-                    try ModuleDatabase.shared.saveNoteEntry(entry)
+                    // A note whose file gives its time keeps it; one that
+                    // gives none, as Markdown doesn't, is a save made here.
+                    if verse.lastModified != nil {
+                        try ModuleDatabase.shared.saveImportedNoteEntry(entry)
+                    } else {
+                        try ModuleDatabase.shared.saveNoteEntry(entry)
+                    }
                 }
             }
         }

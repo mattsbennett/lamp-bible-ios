@@ -1860,65 +1860,7 @@ class ModuleSyncManager: ObservableObject {
             guard try database.pendingModuleConflictExists(
                 moduleId: moduleId, type: .notes, key: conflict.id
             ) else { return }
-            guard let resolvedTimestamp = LampSyncMerge.resolutionTimestamp(
-                localModified: conflict.localEntry.lastModified,
-                incomingModified: conflict.cloudEntry.lastModified,
-                now: Int(Date().timeIntervalSince1970)
-            ) else { throw SyncError.conflictDetected }
-            // The note's id as it is now, which may have changed since the
-            // conflict was set aside (`nameCollectionNotesAsTheMacDoes`):
-            // saved under the old one, the choice would add a second note.
-            let currentID = try database.read { db in
-                try String.fetchOne(db, sql: """
-                    SELECT id FROM note_entries WHERE module_id = ? AND verse_id = ? ORDER BY id LIMIT 1
-                    """, arguments: [moduleId, conflict.verseId])
-            } ?? conflict.localEntry.id
-            switch resolution {
-            case .keepLocal:
-                var entry = conflict.localEntry
-                entry.id = currentID
-                entry.lastModified = resolvedTimestamp
-                try database.saveNoteEntry(entry)
-
-            case .keepCloud:
-                var entry = conflict.cloudEntry
-                entry.id = currentID
-                entry.lastModified = resolvedTimestamp
-                try database.saveNoteEntry(entry)
-
-            case .keepBoth:
-                // Notes merge by verse ID, so retain both texts in one note.
-                // A second row for the same verse would be dropped next pull.
-                let localFootnotes = conflict.localEntry.footnotes ?? []
-                let localFootnoteIDs = Set(localFootnotes.map(\.id))
-                let cloudFootnotes = (conflict.cloudEntry.footnotes ?? []).map { footnote in
-                    var copy = footnote
-                    if localFootnoteIDs.contains(copy.id) {
-                        copy.id = "cloud:\(UUID().uuidString)"
-                    }
-                    return copy
-                }
-                let references = Array(Set(
-                    (conflict.localEntry.verseRefs ?? [])
-                        + (conflict.cloudEntry.verseRefs ?? [])
-                )).sorted()
-                let entry = NoteEntry(
-                    id: currentID,
-                    moduleId: moduleId,
-                    verseId: conflict.verseId,
-                    title: conflict.localEntry.title ?? conflict.cloudEntry.title,
-                    content: conflict.localEntry.content
-                        + "\n\n[From other device]\n"
-                        + conflict.cloudEntry.content,
-                    verseRefs: references,
-                    lastModified: resolvedTimestamp,
-                    footnotes: localFootnotes + cloudFootnotes,
-                    mediaJson: Self.combinedMedia(
-                        conflict.localEntry.mediaJson, conflict.cloudEntry.mediaJson
-                    )
-                )
-                try database.saveNoteEntry(entry)
-            }
+            try saveNoteChoice(conflict, resolution: resolution, moduleId: moduleId)
 
             let hasMore = try database.removePendingModuleConflict(
                 moduleId: moduleId,
@@ -1935,6 +1877,68 @@ class ModuleSyncManager: ObservableObject {
             }
         } catch {
             print("[NoteSync] Failed to resolve conflict: \(error)")
+        }
+    }
+
+    /// Writes the note the person chose for a conflict, nothing more:
+    /// as an edit made here is saved, by core, dated after both copies and
+    /// any deletion, and recorded present at that time. Dated a second
+    /// ahead with its presence at the clock, as before, a deletion made just
+    /// after the choice on another device lost to it.
+    func saveNoteChoice(_ conflict: NoteConflict, resolution: ConflictResolution, moduleId: String) throws {
+        let bothCopies = [conflict.localEntry.lastModified, conflict.cloudEntry.lastModified]
+            .compactMap { $0 }.max()
+        // The note's id as it is now, which may have changed since the
+        // conflict was set aside (`nameCollectionNotesAsTheMacDoes`):
+        // saved under the old one, the choice would add a second note.
+        let currentID = try database.read { db in
+            try String.fetchOne(db, sql: """
+                SELECT id FROM note_entries WHERE module_id = ? AND verse_id = ? ORDER BY id LIMIT 1
+                """, arguments: [moduleId, conflict.verseId])
+        } ?? conflict.localEntry.id
+        switch resolution {
+        case .keepLocal:
+            var entry = conflict.localEntry
+            entry.id = currentID
+            try database.saveNoteEntry(entry, datedAfter: bothCopies)
+
+        case .keepCloud:
+            var entry = conflict.cloudEntry
+            entry.id = currentID
+            try database.saveNoteEntry(entry, datedAfter: bothCopies)
+
+        case .keepBoth:
+            // Notes merge by verse ID, so retain both texts in one note.
+            // A second row for the same verse would be dropped next pull.
+            let localFootnotes = conflict.localEntry.footnotes ?? []
+            let localFootnoteIDs = Set(localFootnotes.map(\.id))
+            let cloudFootnotes = (conflict.cloudEntry.footnotes ?? []).map { footnote in
+                var copy = footnote
+                if localFootnoteIDs.contains(copy.id) {
+                    copy.id = "cloud:\(UUID().uuidString)"
+                }
+                return copy
+            }
+            let references = Array(Set(
+                (conflict.localEntry.verseRefs ?? [])
+                    + (conflict.cloudEntry.verseRefs ?? [])
+            )).sorted()
+            let entry = NoteEntry(
+                id: currentID,
+                moduleId: moduleId,
+                verseId: conflict.verseId,
+                title: conflict.localEntry.title ?? conflict.cloudEntry.title,
+                content: conflict.localEntry.content
+                    + "\n\n[From other device]\n"
+                    + conflict.cloudEntry.content,
+                verseRefs: references,
+                lastModified: nil,
+                footnotes: localFootnotes + cloudFootnotes,
+                mediaJson: Self.combinedMedia(
+                    conflict.localEntry.mediaJson, conflict.cloudEntry.mediaJson
+                )
+            )
+            try database.saveNoteEntry(entry, datedAfter: bothCopies)
         }
     }
 
@@ -2305,20 +2309,6 @@ class ModuleSyncManager: ObservableObject {
 
             try await exportModule(id: defaultModule.id)
         }
-    }
-
-    // MARK: - Save Note Entry (with auto-export)
-
-    /// Save a note entry and export to iCloud
-    func saveNote(_ entry: NoteEntry) async throws {
-        try database.saveNoteEntry(entry)
-        try await exportModule(id: entry.moduleId)
-    }
-
-    /// Delete a note entry and export to iCloud
-    func deleteNote(id: String, moduleId: String) async throws {
-        try database.deleteNoteEntry(id: id)
-        try await exportModule(id: moduleId)
     }
 
     // MARK: - Save Devotional Entry (with auto-export)
