@@ -2583,19 +2583,72 @@ class ModuleDatabase {
     /// text, say — so it keeps the pictures the note has: saving the whole
     /// row to change part of it must not empty the rest. The note may have
     /// come from the Mac under its own id, so the verse finds it too.
-    func saveNoteEntry(_ entry: NoteEntry) throws {
+    /// Saves a note made here, over whatever is stored: dated by core after
+    /// the stored copy and any deletion, and recorded present at that time
+    /// (`LampPersonalLedgerStore.saveHeld`, as the Mac's notes are). Its own
+    /// `lastModified` is not used. `datedAfter` is another copy's second it
+    /// must come after too, as a conflict's choice must come after both.
+    /// Returns the second it was stored as.
+    @discardableResult
+    func saveNoteEntry(_ entry: NoteEntry, datedAfter: Int? = nil) throws -> Int {
         try dbQueue.write { db in
             var entry = entry
-            if entry.mediaJson == nil {
-                entry.mediaJson = try String.fetchOne(db, sql: """
-                    SELECT media_json FROM note_entries
-                    WHERE id = ? OR (module_id = ? AND verse_id = ?)
-                    ORDER BY id = ? DESC LIMIT 1
-                    """, arguments: [entry.id, entry.moduleId, entry.verseId, entry.id])
-            }
-            try entry.save(db)
-            try Self.recordPersonalPresence(db, .note, entry.id)
+            try Self.carryMedia(db, into: &entry)
+            return try Self.saveNote(db, &entry, datedAfter: datedAfter)
         }
+    }
+
+    /// Saves a note the person imported from a file, with the file's time,
+    /// recorded present at that time or now, whichever is later: at the
+    /// clock, a presence behind the second it's stored as isn't read as its
+    /// record, as core keeps an imported note.
+    func saveImportedNoteEntry(_ entry: NoteEntry) throws {
+        try dbQueue.write { db in
+            var entry = entry
+            try Self.carryMedia(db, into: &entry)
+            try entry.save(db)
+            let own = entry.lastModified.map { LampPersonalSaveStamp.stamp(of: Date(timeIntervalSince1970: Double($0))) } ?? 0
+            try Self.recordPersonalPresence(db, .note, entry.id, at: max(Self.nowMilliseconds(), own))
+        }
+    }
+
+    /// The media a note already has, where the one being saved names none.
+    private static func carryMedia(_ db: Database, into entry: inout NoteEntry) throws {
+        guard entry.mediaJson == nil else { return }
+        entry.mediaJson = try String.fetchOne(db, sql: """
+            SELECT media_json FROM note_entries
+            WHERE id = ? OR (module_id = ? AND verse_id = ?)
+            ORDER BY id = ? DESC LIMIT 1
+            """, arguments: [entry.id, entry.moduleId, entry.verseId, entry.id])
+    }
+
+    /// A note's stored second, for core's stamps.
+    static let noteSecondStatement = "SELECT last_modified FROM note_entries WHERE id = ?"
+
+    /// Writes `note` as a save made here, in the caller's transaction,
+    /// dated by core's save stamp. Returns the second it was stored as.
+    @discardableResult
+    private static func saveNote(
+        _ db: Database, _ note: inout NoteEntry, datedAfter: Int? = nil, inserting: Bool = false
+    ) throws -> Int {
+        var written = note
+        _ = try LampPersonalLedgerStore.saveHeld(
+            db, .note, note.id, storedSecondStatement: noteSecondStatement,
+            held: .nothing, datedAfter: datedAfter, now: nowMilliseconds()
+        ) { stamp in
+            written.lastModified = Int(stamp / 1_000)
+            if inserting { try written.insert(db) } else { try written.save(db) }
+        }
+        note = written
+        return written.lastModified ?? 0
+    }
+
+    /// Records the deletion of note `id`, made here, after the save it
+    /// removes (`deletionStamp`): read before its row goes.
+    private static func recordNoteDeletion(_ db: Database, _ id: String) throws {
+        try LampPersonalLedgerStore.recordDeletion(
+            db, .note, id, storedSecondStatement: noteSecondStatement, now: nowMilliseconds()
+        )
     }
 
     /// Empties a notes or writing module, each entry deleted as if one at a
@@ -2604,7 +2657,7 @@ class ModuleDatabase {
     func resetPersonalModule(moduleId: String) throws {
         try dbQueue.write { db in
             for id in try String.fetchAll(db, sql: "SELECT id FROM note_entries WHERE module_id = ?", arguments: [moduleId]) {
-                try Self.recordPersonalDeletion(db, .note, id)
+                try Self.recordNoteDeletion(db, id)
             }
             for id in try String.fetchAll(db, sql: "SELECT id FROM devotional_entries WHERE module_id = ?", arguments: [moduleId]) {
                 try noteWritingDeletedHere(db, id)
@@ -2617,9 +2670,9 @@ class ModuleDatabase {
 
     func deleteNoteEntry(id: String) throws {
         try dbQueue.write { db in
-            if try NoteEntry.deleteOne(db, key: id) {
-                try Self.recordPersonalDeletion(db, .note, id)
-            }
+            guard try NoteEntry.exists(db, key: id) else { return }
+            try Self.recordNoteDeletion(db, id)
+            try NoteEntry.deleteOne(db, key: id)
         }
     }
 
@@ -2666,8 +2719,9 @@ class ModuleDatabase {
                 if let was = before[note.verseId], !Self.noteChanged(from: was, to: note) { continue }
                 var rows = here.removeValue(forKey: note.verseId) ?? []
                 guard !rows.isEmpty else {
-                    try note.insert(db)
-                    try Self.recordPersonalPresence(db, .note, note.id)
+                    // Inserted, never saved over: a note in another module
+                    // can hold the same id, and is not this one.
+                    try Self.saveNote(db, &note, inserting: true)
                     continue
                 }
                 // The row the panel names, or failing that the newest. The same
@@ -2681,16 +2735,17 @@ class ModuleDatabase {
                 // The panel names a note by its verses; a title another app
                 // gave it stays.
                 if let title = current.title, !Self.isVerseLabel(title) { note.title = title }
-                try note.save(db)
-                try Self.recordPersonalPresence(db, .note, note.id)
+                // Dated after every row on the verse, since it takes the place
+                // of the newest, under one id.
+                try Self.saveNote(db, &note, datedAfter: rows.compactMap(\.lastModified).max())
             }
             for (verse, was) in before {
                 // Taken out of the chapter, or emptied of what it had.
                 let removed = after[verse].map { Self.isBlank($0) && !Self.isBlank(was) } ?? true
                 guard removed else { continue }
                 for row in here.removeValue(forKey: verse) ?? [] {
+                    try Self.recordNoteDeletion(db, row.id)
                     _ = try row.delete(db)
-                    try Self.recordPersonalDeletion(db, .note, row.id)
                 }
             }
         }

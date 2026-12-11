@@ -167,7 +167,7 @@ final class Lamp_BibleTests: XCTestCase {
         try database.saveModule(Module(id: moduleID, type: .notes,
             name: "Notes fixture", filePath: "fixture.lamp", isEditable: true))
         let original = NoteEntry(moduleId: moduleID, verseId: 43_001_001, content: "Keep this note.")
-        try database.saveNoteEntry(original)
+        try database.saveImportedNoteEntry(original)
         do {
             _ = try await NotesImportExportManager.shared.importNotesFromMarkdownString("""
             ## John 1:1
@@ -617,7 +617,7 @@ final class Lamp_BibleTests: XCTestCase {
             try UserDatabase.shared.saveSyncSettings(localSettings)
             await coordinator.reloadSettings()
             try ModuleDatabase.shared.saveModule(module)
-            try ModuleDatabase.shared.saveNoteEntry(note)
+            try ModuleDatabase.shared.saveImportedNoteEntry(note)
 
             do {
                 try await coordinator.switchBackend(to: .webdav, migrateData: false)
@@ -664,7 +664,7 @@ final class Lamp_BibleTests: XCTestCase {
             try UserDatabase.shared.saveSyncSettings(previous)
             await coordinator.reloadSettings()
             try ModuleDatabase.shared.saveModule(module)
-            try ModuleDatabase.shared.saveNoteEntry(note)
+            try ModuleDatabase.shared.saveImportedNoteEntry(note)
 
             // Recreate the durable state after provider persistence but before
             // the module wipe, as if the app stopped at that point.
@@ -1919,11 +1919,11 @@ final class Lamp_BibleTests: XCTestCase {
                 try? database.deleteModule(id: id)
             }
         }
-        try database.saveNoteEntry(NoteEntry(
+        try database.saveImportedNoteEntry(NoteEntry(
             id: "\(selectedID)-old", moduleId: selectedID,
             verseId: 1_001_001, content: "selected installed", lastModified: 41
         ))
-        try database.saveNoteEntry(NoteEntry(
+        try database.saveImportedNoteEntry(NoteEntry(
             id: foreignEntryID, moduleId: foreignID,
             verseId: 1_001_002, content: "foreign installed", lastModified: 42
         ))
@@ -5143,7 +5143,7 @@ final class LibrarySyncPassTests: XCTestCase {
             filePath: "\(moduleId!).lamp", isEditable: true
         ))
         for (offset, id) in notes.enumerated() {
-            try database.saveNoteEntry(NoteEntry(
+            try database.saveImportedNoteEntry(NoteEntry(
                 id: id, moduleId: moduleId, verseId: 43_001_001 + offset,
                 title: nil, content: "Note \(id)", verseRefs: nil,
                 lastModified: 1_788_132_249, footnotes: nil
@@ -5246,7 +5246,7 @@ final class LibrarySyncPassTests: XCTestCase {
 
         // Another device adds note "b" and publishes: export it from here, then
         // take it back out without a deletion, as if this device never had it.
-        try database.saveNoteEntry(NoteEntry(
+        try database.saveImportedNoteEntry(NoteEntry(
             id: "b", moduleId: moduleId, verseId: 43_001_002, title: nil, content: "Note b",
             verseRefs: nil, lastModified: 1_788_132_300, footnotes: nil
         ))
@@ -5664,7 +5664,7 @@ final class LibrarySyncPassTests: XCTestCase {
         let moduleId = moduleId!
         try await LampSyncEditableInstallChecks.anEditDuringAPassIsSent(device) {
             await self.server.whileFetching(self.notesPath) {
-                try? ModuleDatabase.shared.saveNoteEntry(NoteEntry(
+                try? ModuleDatabase.shared.saveImportedNoteEntry(NoteEntry(
                     id: "added", moduleId: moduleId, verseId: 43_001_005, title: nil,
                     content: "Added while the pass downloaded.", verseRefs: nil,
                     lastModified: Int(Date().timeIntervalSince1970), footnotes: nil
@@ -5976,7 +5976,7 @@ final class LibrarySyncPassTests: XCTestCase {
             ))
         }
         let noteID = "kept-\(UUID().uuidString)"
-        try database.saveNoteEntry(NoteEntry(
+        try database.saveImportedNoteEntry(NoteEntry(
             id: noteID, moduleId: "notes", verseId: 43_001_001, title: nil, content: "Kept",
             verseRefs: nil, lastModified: Int(Date().timeIntervalSince1970) - 3_600, footnotes: nil
         ))
@@ -6007,7 +6007,7 @@ final class LibrarySyncPassTests: XCTestCase {
         _ = try await pass().run()
 
         // The next edit here goes up and supersedes the deletion.
-        try database.saveNoteEntry(NoteEntry(
+        try database.saveImportedNoteEntry(NoteEntry(
             id: noteID, moduleId: "notes", verseId: 43_001_001, title: nil, content: "Kept, edited",
             verseRefs: nil, lastModified: Int(Date().timeIntervalSince1970), footnotes: nil
         ))
@@ -6347,7 +6347,7 @@ final class LibrarySyncPassTests: XCTestCase {
         }
         let legacy = Module(id: "bible-notes", type: .notes, name: "Bible Notes", filePath: "bible-notes.lamp", isEditable: true)
         try database.saveModule(legacy)
-        try database.saveNoteEntry(NoteEntry(
+        try database.saveImportedNoteEntry(NoteEntry(
             id: entry, moduleId: "bible-notes", verseId: 43_001_001, title: nil, content: "Old",
             verseRefs: nil, lastModified: 1_788_132_249, footnotes: nil
         ))
@@ -6533,7 +6533,7 @@ final class LibrarySyncPassTests: XCTestCase {
         let published = await server.file(notesPath)
         let firstRevision = try XCTUnwrap(published?.revision)
 
-        try database.saveNoteEntry(NoteEntry(
+        try database.saveImportedNoteEntry(NoteEntry(
             id: "b", moduleId: moduleId, verseId: 43_001_002, title: nil, content: "Edited here",
             verseRefs: nil, lastModified: 1_788_132_300, footnotes: nil
         ))
@@ -6585,7 +6585,7 @@ final class LibrarySyncPassTests: XCTestCase {
         }
         // Another device deletes the module; this device edits it after that.
         let deletedAt = ModuleDatabase.nowMilliseconds() + 60_000
-        try database.saveNoteEntry(NoteEntry(
+        try database.saveImportedNoteEntry(NoteEntry(
             id: "a", moduleId: moduleId, verseId: 43_001_001, title: nil, content: "Mine, edited",
             verseRefs: nil, lastModified: Int((deletedAt + 60_000) / 1_000), footnotes: nil
         ))
@@ -6680,7 +6680,7 @@ final class ICloudLibraryPassTests: XCTestCase {
         try database.saveModule(Module(
             id: moduleId, type: .notes, name: "My Notes", filePath: "\(moduleId!).lamp", isEditable: true
         ))
-        try database.saveNoteEntry(NoteEntry(
+        try database.saveImportedNoteEntry(NoteEntry(
             id: "a", moduleId: moduleId, verseId: 43_001_001, title: nil, content: "In the beginning",
             verseRefs: nil, lastModified: 1_788_132_249, footnotes: nil
         ))
@@ -6793,7 +6793,7 @@ final class ICloudLibraryPassTests: XCTestCase {
         try database.saveModule(Module(
             id: moduleId, type: .notes, name: "My Notes", filePath: "\(moduleId!).lamp", isEditable: true
         ))
-        try database.saveNoteEntry(NoteEntry(
+        try database.saveImportedNoteEntry(NoteEntry(
             id: "a", moduleId: moduleId, verseId: 43_001_001, title: nil, content: "In the beginning",
             verseRefs: nil, lastModified: 1_788_132_249, footnotes: nil
         ))
@@ -9720,7 +9720,7 @@ extension LibrarySyncPassTests {
         try saveNotesModule(notes: ["a"])
         var note = try XCTUnwrap(database.getNoteEntry(id: "a"))
         note.mediaJson = try NoteMedia.appending(picture, to: nil)
-        try database.saveNoteEntry(note)
+        try database.saveImportedNoteEntry(note)
         try attachHere(picture, verseId: note.verseId)
         _ = try await pass().run()
 
@@ -9740,7 +9740,7 @@ extension LibrarySyncPassTests {
         try saveNotesModule(notes: ["a"])
         var note = try XCTUnwrap(database.getNoteEntry(id: "a"))
         note.mediaJson = try NoteMedia.appending(picture, to: nil)
-        try database.saveNoteEntry(note)
+        try database.saveImportedNoteEntry(note)
         _ = try await pass().run()
 
         try await publishNoteElsewhere { note in
@@ -10620,15 +10620,15 @@ final class NoteMediaTests: XCTestCase {
     /// Mac, another one for the same verse.
     func testANoteSavedWithoutMediaKeepsItsPictures() throws {
         let media = try NoteMedia.appending(picture, to: nil)
-        try database.saveNoteEntry(NoteEntry(
+        try database.saveImportedNoteEntry(NoteEntry(
             id: "personal-notes:43001001", moduleId: moduleId, verseId: 43_001_001,
             content: "From the Mac", mediaJson: media
         ))
 
-        try database.saveNoteEntry(NoteEntry(
+        try database.saveImportedNoteEntry(NoteEntry(
             id: "personal-notes:43001001", moduleId: moduleId, verseId: 43_001_001, content: "Edited"
         ))
-        try database.saveNoteEntry(NoteEntry(
+        try database.saveImportedNoteEntry(NoteEntry(
             id: "\(moduleId!):43001001", moduleId: moduleId, verseId: 43_001_001, content: "Imported"
         ))
 
@@ -10637,11 +10637,11 @@ final class NoteMediaTests: XCTestCase {
     }
 
     func testANoteWhosePicturesWereRemovedSaysSo() throws {
-        try database.saveNoteEntry(NoteEntry(
+        try database.saveImportedNoteEntry(NoteEntry(
             id: "a", moduleId: moduleId, verseId: 43_001_001, content: "Note",
             mediaJson: try NoteMedia.appending(picture, to: nil)
         ))
-        try database.saveNoteEntry(NoteEntry(
+        try database.saveImportedNoteEntry(NoteEntry(
             id: "a", moduleId: moduleId, verseId: 43_001_001, content: "Note", mediaJson: "[]"
         ))
         XCTAssertEqual(try database.getNoteEntry(id: "a")?.media.count, 0)
@@ -10671,7 +10671,7 @@ final class NoteMediaTests: XCTestCase {
             [{"id":"film","type":"video","filename":"film.mov","mimeType":"video/quicktime"},
              {"id":"pic","type":"image","filename":"pic.jpg","mimeType":"image/jpeg"}]
             """
-        try database.saveNoteEntry(NoteEntry(
+        try database.saveImportedNoteEntry(NoteEntry(
             id: "a", moduleId: moduleId, verseId: 43_001_001, content: "Note", mediaJson: json
         ))
         XCTAssertEqual(
@@ -10886,9 +10886,10 @@ final class ChapterNotesSaveTests: XCTestCase {
         XCTAssertEqual(notes.map(\.id), ["personal-notes:43003016"])
         XCTAssertEqual(notes.first?.content, "The whole world, and more.")
         XCTAssertEqual(notes.first?.title, "Loved")
-        XCTAssertEqual(notes.first?.lastModified, 2_000)
+        let second = try XCTUnwrap(notes.first?.lastModified)
+        XCTAssertGreaterThan(second, 1_000, "newly dated, after the copy it replaces")
         let ledger = try database.personalDeletionLedger()
-        XCTAssertFalse(ledger.isDeleted(.note, "personal-notes:43003016", itemModified: 2_000), "no deletion for the other devices to carry out")
+        XCTAssertFalse(ledger.isDeleted(.note, "personal-notes:43003016", itemModified: second), "no deletion for the other devices to carry out")
     }
 
     /// A note the person didn't change keeps its time, so it can't beat
@@ -10902,7 +10903,9 @@ final class ChapterNotesSaveTests: XCTestCase {
             base: [panelNote(16, "Sixteen"), panelNote(17, "Seventeen")]
         )
 
-        XCTAssertEqual(try stored().map(\.lastModified), [2_000, 1_000])
+        let times = try stored().map(\.lastModified)
+        XCTAssertGreaterThan(times[0] ?? 0, 1_000, "the edit is newly dated")
+        XCTAssertEqual(times[1], 1_000, "the note left as it was keeps its time")
     }
 
     /// A note taken out of the chapter is deleted, and only it is recorded so.
@@ -14811,5 +14814,179 @@ final class PanelWritingMenuTests: XCTestCase {
         menu.withdraw(by: second)
         XCTAssertTrue(menu.sections.isEmpty)
         XCTAssertNil(menu.leave)
+    }
+}
+
+/// A note saved, deleted or chosen on the phone is dated by core's stamp,
+/// as on the Mac: after the copy and any deletion it follows, and recorded
+/// in the deletion ledger as itself. A note dated ten minutes ahead of the
+/// clock stands in for one synced from a device whose clock is fast.
+final class NoteSaveStampTests: XCTestCase {
+    private let database = ModuleDatabase.shared
+    private let ahead = Int(Date().timeIntervalSince1970) + 600
+    private let verse = 43_011_035
+    private var moduleID = ""
+
+    override func setUpWithError() throws {
+        moduleID = "note-stamp-\(UUID().uuidString)"
+        try database.saveModule(Module(
+            id: moduleID, type: .notes, name: "My Notes", filePath: "\(moduleID).lamp", isEditable: true
+        ))
+        let moduleID = moduleID
+        addTeardownBlock {
+            try? ModuleDatabase.shared.write { db in
+                try db.execute(sql: "DELETE FROM note_entries WHERE module_id = ?", arguments: [moduleID])
+            }
+            try? ModuleDatabase.shared.deleteModule(id: moduleID)
+        }
+    }
+
+    private func note(_ text: String, id: String? = nil, modified: Int? = nil) -> NoteEntry {
+        NoteEntry(
+            id: id ?? NoteEntry.panelID(moduleId: moduleID, verseId: verse), moduleId: moduleID, verseId: verse,
+            title: nil, content: text, verseRefs: nil, lastModified: modified, footnotes: nil
+        )
+    }
+
+    /// Stored as sync carries it in: its own second, and no presence here.
+    private func carriedIn(_ entry: NoteEntry) throws {
+        try database.write { db in try entry.insert(db) }
+    }
+
+    private func stored(_ id: String) throws -> NoteEntry? {
+        try database.read { db in try NoteEntry.fetchOne(db, key: id) }
+    }
+
+    private func ledgerEntry(_ id: String) throws -> LampPersonalDeletionLedger.Entry? {
+        try database.read { try ModuleDatabase.personalDeletionLedger(in: $0) }.entry(.note, id)
+    }
+
+    /// Dated by the clock alone, an edit of a note dated ahead went in older
+    /// than it, and a device still holding it kept it at the merge.
+    func testAPanelEditOfANoteDatedAheadIsStoredAfterIt() throws {
+        let theirs = note("Theirs.", modified: ahead)
+        try carriedIn(theirs)
+        var mine = theirs
+        mine.content = "Mine."
+        try database.saveChapterNotes([mine], base: [theirs], moduleId: moduleID, book: 43, chapter: 11)
+
+        let saved = try XCTUnwrap(stored(theirs.id))
+        XCTAssertEqual(saved.content, "Mine.")
+        XCTAssertEqual(saved.lastModified, ahead + 1)
+        let presence = try XCTUnwrap(ledgerEntry(theirs.id)?.presentSince)
+        XCTAssertGreaterThanOrEqual(presence, Int64(ahead + 1) * 1_000, "recorded as the second it is stored as")
+    }
+
+    /// A note dated ahead and taken out of the panel is deleted by the ledger:
+    /// by the clock alone, the deletion fell inside that note's second, which
+    /// the ledger reads as before the save.
+    func testANoteDatedAheadTakenOutIsDeletedByTheLedger() throws {
+        let theirs = note("Theirs.", modified: ahead)
+        try carriedIn(theirs)
+        try database.saveChapterNotes([], base: [theirs], moduleId: moduleID, book: 43, chapter: 11)
+
+        XCTAssertNil(try stored(theirs.id))
+        XCTAssertEqual(try ledgerEntry(theirs.id)?.isDeleted(itemModified: ahead), true)
+    }
+
+    /// A note imported from Markdown, which gives it no time, is dated as a
+    /// save made here, after the note it replaces. Dated by the clock, as
+    /// before, a re-import over a note dated ahead went in older than it.
+    func testAMarkdownImportOverANoteDatedAheadIsStoredAfterIt() async throws {
+        try carriedIn(note("Theirs.", modified: ahead))
+        let markdown = """
+        # My Notes
+
+        ## John
+
+        ### Chapter 11
+
+        #### 11:35
+
+        Mine.
+        """
+        _ = try await NotesImportExportManager.shared.importNotesFromMarkdownString(markdown, moduleId: moduleID)
+        let saved = try XCTUnwrap(stored(NoteEntry.panelID(moduleId: moduleID, verseId: verse)))
+        XCTAssertTrue(saved.content.contains("Mine."))
+        XCTAssertEqual(saved.lastModified, ahead + 1)
+    }
+
+    /// A note the panel adds where its module has none is inserted, never
+    /// saved over: a note in another module can hold the same id (two
+    /// modules both called "Personal Notes"), and it is not this one.
+    func testANewPanelNoteNeverWritesOverAnotherModulesNote() throws {
+        let otherModule = "note-stamp-other-\(UUID().uuidString)"
+        let id = NoteEntry.panelID(moduleId: moduleID, verseId: verse)
+        try database.saveModule(Module(
+            id: otherModule, type: .notes, name: "Personal Notes", filePath: "\(otherModule).lamp", isEditable: true
+        ))
+        addTeardownBlock {
+            try? ModuleDatabase.shared.write { db in
+                try db.execute(sql: "DELETE FROM note_entries WHERE module_id = ?", arguments: [otherModule])
+            }
+            try? ModuleDatabase.shared.deleteModule(id: otherModule)
+        }
+        var theirs = note("In another module.", id: id, modified: 1_700_000_000)
+        theirs.moduleId = otherModule
+        try carriedIn(theirs)
+
+        XCTAssertThrowsError(try database.saveChapterNotes(
+            [note("Mine.", id: id)], base: [], moduleId: moduleID, book: 43, chapter: 11
+        ))
+        let kept = try XCTUnwrap(stored(id))
+        XCTAssertEqual(kept.moduleId, otherModule)
+        XCTAssertEqual(kept.content, "In another module.")
+    }
+
+    /// Each conflict choice is dated now, after both copies, and recorded
+    /// present at that time, so a deletion made just after it, even by the
+    /// clock alone, deletes it. Dated a second ahead with its presence at
+    /// the clock, as before, such a deletion lost.
+    func testEachNoteChoiceIsDatedNowAndDeletedByALaterDeletion() throws {
+        for resolution in [ConflictResolution.keepLocal, .keepCloud, .keepBoth] {
+            // Both copies dated ahead of the clock and of the row stored
+            // here: the choice comes after them, or the next pass raises the
+            // same disagreement again.
+            let id = NoteEntry.panelID(moduleId: moduleID, verseId: verse)
+            try database.write { db in try db.execute(sql: "DELETE FROM note_entries WHERE id = ?", arguments: [id]) }
+            try carriedIn(note("Stored here.", modified: 1_700_000_000))
+            let aheadConflict = NoteConflict(
+                id: String(verse), verseId: verse,
+                localEntry: note("Written here.", modified: ahead), cloudEntry: note("Written there.", modified: ahead)
+            )
+            try ModuleSyncManager.shared.saveNoteChoice(aheadConflict, resolution: resolution, moduleId: moduleID)
+            XCTAssertEqual(try stored(id)?.lastModified, ahead + 1, "after both copies: \(resolution)")
+        }
+        for (index, resolution) in [ConflictResolution.keepLocal, .keepCloud, .keepBoth].enumerated() {
+            // A verse of its own, so no earlier case's presence stands in.
+            let verse = self.verse + 100 + index
+            let id = NoteEntry.panelID(moduleId: moduleID, verseId: verse)
+            func note(_ text: String, modified: Int) -> NoteEntry {
+                NoteEntry(id: id, moduleId: moduleID, verseId: verse, title: nil, content: text,
+                          verseRefs: nil, lastModified: modified, footnotes: nil)
+            }
+            let here = note("Written here.", modified: 1_700_000_000)
+            try carriedIn(here)
+            let conflict = NoteConflict(
+                id: String(verse), verseId: verse,
+                localEntry: here, cloudEntry: note("Written there.", modified: 1_700_000_000)
+            )
+            let before = Int(Date().timeIntervalSince1970)
+            try ModuleSyncManager.shared.saveNoteChoice(conflict, resolution: resolution, moduleId: moduleID)
+            let after = Int(Date().timeIntervalSince1970)
+
+            let second = try XCTUnwrap(stored(id)?.lastModified, "\(resolution)")
+            if before == after {
+                XCTAssertEqual(second, before, "dated now, not ahead of the clock: \(resolution)")
+            } else {
+                XCTAssertLessThanOrEqual(second, after, "dated now, not ahead of the clock: \(resolution)")
+            }
+            var ledger = try database.read { try ModuleDatabase.personalDeletionLedger(in: $0) }
+            let presence = try XCTUnwrap(ledger.entry(.note, id)?.presentSince)
+            XCTAssertGreaterThanOrEqual(presence, Int64(second) * 1_000, "\(resolution)")
+            // A deletion by the clock just after the choice deletes it.
+            ledger.recordDeletion(.note, id, at: max(presence, ModuleDatabase.nowMilliseconds()) + 1)
+            XCTAssertTrue(ledger.isDeleted(.note, id, itemModified: second), "\(resolution)")
+        }
     }
 }
