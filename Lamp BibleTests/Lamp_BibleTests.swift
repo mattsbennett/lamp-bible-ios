@@ -12171,6 +12171,120 @@ final class WritingConditionalSaveTests: XCTestCase {
         XCTAssertEqual(try ledgerEntry(id)?.presentSince, 9_000_000_000_000_000_000)
     }
 
+    /// Edits kept beside a newer version, then kept again (typing on while
+    /// the first keep saved, or leaving with more unsaved), go over the copy
+    /// they were kept as: one "(your edits)" writing, not one per keep. Once
+    /// that copy is edited elsewhere, it's left, and a new one is made.
+    @MainActor
+    func testKeepingEditsAgainWritesOverTheCopyKeptBefore() async throws {
+        let (id, entry) = try writing()
+        let moduleID = entry("", nil).moduleId
+        func edits(_ text: String) -> Devotional {
+            Devotional(
+                meta: DevotionalMeta(id: id, title: "Conditional save", created: 100, lastModified: 100),
+                markdownContent: text
+            )
+        }
+        func copies() throws -> [DevotionalEntry] {
+            try database.read { db in
+                try DevotionalEntry.filter(Column("module_id") == moduleID).filter(Column("id") != id).fetchAll(db)
+            }
+        }
+        addTeardownBlock {
+            for copy in (try? copies()) ?? [] { try? ModuleDatabase.shared.deleteDevotionalEntry(id: copy.id) }
+        }
+        let line = WritingSaveLine()
+
+        let firstKept = await DevotionalView.keepAsCopy(edits("Mine."), moduleId: moduleID, over: line.keptCopy, publishing: false)
+        let first = try XCTUnwrap(firstKept)
+        line.kept(first, through: 1, text: "Mine.")
+        XCTAssertEqual(first.title, "Conditional save (your edits)")
+        let againKept = await DevotionalView.keepAsCopy(edits("Mine, and more."), moduleId: moduleID, over: line.keptCopy, publishing: false)
+        let again = try XCTUnwrap(againKept)
+        line.kept(again, through: 2, text: "Mine, and more.")
+        XCTAssertEqual(again.id, first.id)
+        XCTAssertGreaterThan(again.second, first.second)
+        XCTAssertEqual(try copies().count, 1, "one copy, holding the later edits")
+        XCTAssertTrue(try XCTUnwrap(copies().first).contentJson.contains("Mine, and more."))
+
+        // Edited elsewhere since: those edits stay, and the next keep is new.
+        _ = try database.saveHeldDevotionalEntry(
+            DevotionalEntry(from: Devotional(
+                meta: DevotionalMeta(id: first.id, title: first.title, created: 100, lastModified: nil),
+                markdownContent: "Edited on the Mac."
+            ), moduleId: moduleID),
+            over: again.second
+        )
+        let thirdKept = await DevotionalView.keepAsCopy(edits("Mine, and yet more."), moduleId: moduleID, over: line.keptCopy, publishing: false)
+        let third = try XCTUnwrap(thirdKept)
+        XCTAssertNotEqual(third.id, first.id)
+        XCTAssertEqual(try copies().count, 2)
+        XCTAssertTrue(try XCTUnwrap(database.getDevotionalEntry(id: first.id)).contentJson.contains("Edited on the Mac."))
+    }
+
+    /// A save the view queued as it went, with text taken before a keep's
+    /// last read of the editor, is held by the kept copy if it's the same
+    /// text, and otherwise isn't written over it (nor it over the copy):
+    /// which is newer can't be told. One taken after keeps over it.
+    @MainActor
+    func testAKeepHoldsOnlyTheTextItKept() {
+        let line = WritingSaveLine()
+        let leaving = line.takeSnapshot()
+        let keep = line.takeSnapshot()
+        line.kept(.init(id: "copy", second: 1, title: "Copy"), through: keep, text: "Mine, read last.")
+        XCTAssertEqual(line.keptText(leaving, "Mine, read last."), .holds)
+        XCTAssertEqual(line.keptText(leaving, "Mine, typed as it left."), .unknown)
+        XCTAssertEqual(line.keptText(line.takeSnapshot(), "Mine, and more."), .after)
+    }
+
+    /// A keep refused over the copy it kept before (edited elsewhere since)
+    /// takes back the pictures it put in that copy's folder: sync publishes
+    /// a folder whatever its writing names.
+    @MainActor
+    func testARefusedKeepLeavesNoPicturesInTheEarlierCopy() async throws {
+        let (id, entry) = try writing()
+        let moduleID = entry("", nil).moduleId
+        let media = DevotionalMediaStorage.shared
+        let files = FileManager.default
+        let original = media.mediaDirectory(devotionalId: id, moduleId: moduleID)
+        try files.createDirectory(at: original, withIntermediateDirectories: true)
+        try Data("one".utf8).write(to: original.appendingPathComponent("one.jpg"))
+        var made: [String] = []
+        addTeardownBlock {
+            try? files.removeItem(at: original)
+            for copy in made {
+                try? files.removeItem(at: media.mediaDirectory(devotionalId: copy, moduleId: moduleID))
+                try? ModuleDatabase.shared.deleteDevotionalEntry(id: copy)
+            }
+        }
+        let edits = Devotional(
+            meta: DevotionalMeta(id: id, title: "Conditional save", created: 100, lastModified: 100),
+            markdownContent: "Mine."
+        )
+        let firstKept = await DevotionalView.keepAsCopy(edits, moduleId: moduleID, publishing: false)
+        let first = try XCTUnwrap(firstKept)
+        made.append(first.id)
+        let earlier = media.mediaDirectory(devotionalId: first.id, moduleId: moduleID)
+        XCTAssertTrue(files.fileExists(atPath: earlier.appendingPathComponent("one.jpg").path))
+
+        _ = try database.saveHeldDevotionalEntry(
+            DevotionalEntry(from: Devotional(
+                meta: DevotionalMeta(id: first.id, title: first.title, created: 100, lastModified: nil),
+                markdownContent: "Edited on the Mac."
+            ), moduleId: moduleID),
+            over: first.second
+        )
+        try Data("two".utf8).write(to: original.appendingPathComponent("two.jpg"))
+        let secondKept = await DevotionalView.keepAsCopy(edits, moduleId: moduleID, over: first, publishing: false)
+        let second = try XCTUnwrap(secondKept)
+        made.append(second.id)
+        XCTAssertNotEqual(second.id, first.id)
+        XCTAssertFalse(files.fileExists(atPath: earlier.appendingPathComponent("two.jpg").path))
+        XCTAssertTrue(files.fileExists(atPath: earlier.appendingPathComponent("one.jpg").path), "its own stay")
+        let new = media.mediaDirectory(devotionalId: second.id, moduleId: moduleID)
+        XCTAssertTrue(files.fileExists(atPath: new.appendingPathComponent("two.jpg").path))
+    }
+
     /// Over a newer stored copy, nothing is written; over the copy it holds,
     /// the save goes in, dated after it.
     func testASaveIsRefusedOverANewerStoredCopyAndTakenOverTheOneItHolds() throws {

@@ -141,6 +141,48 @@ final class WritingSaveLine {
     func drained() async {
         while isBusy, let task = last { _ = await task.value }
     }
+
+    /// The copy the edits here were last kept as, beside a newer version.
+    struct KeptCopy: Equatable, Sendable {
+        let id: String
+        /// The second it was stored as.
+        let second: Int
+        let title: String
+    }
+
+    /// Where the edits here went last, while they are still the edits it
+    /// holds: typing on while it was kept, or leaving with more unsaved,
+    /// keeps them again over it, not as one more copy. Forgotten once the
+    /// newer version is taken in, as later edits are of that.
+    private(set) var keptCopy: KeptCopy?
+    /// The newest snapshot taken before a kept copy's text, and that text.
+    private var keptSnapshot = 0
+    private var keptText: String?
+
+    /// The edits were kept as `copy`, with `text`, taken as snapshot
+    /// `snapshot` was.
+    func kept(_ copy: KeptCopy, through snapshot: Int, text: String) {
+        keptCopy = copy
+        if snapshot >= keptSnapshot {
+            keptSnapshot = snapshot
+            keptText = text
+        }
+    }
+
+    /// What a save of `text`, taken as snapshot `snapshot`, is to do about
+    /// the kept copy. Taken after it: keep over it as ever. Taken before,
+    /// or while its editor was read: the copy holds it already if it's the
+    /// same text. If not, which is newer can't be told (an editor's reply
+    /// can come after typing it doesn't hold), so neither is written over
+    /// the other: it's kept as a copy of its own.
+    enum KeptText { case after, holds, unknown }
+
+    func keptText(_ snapshot: Int, _ text: String) -> KeptText {
+        guard snapshot <= keptSnapshot else { return .after }
+        return text == keptText ? .holds : .unknown
+    }
+
+    func forgetKeptCopy() { keptCopy = nil }
 }
 
 /// Where the keyboard is, in the coordinates SwiftUI's global frames use: its
@@ -1438,6 +1480,9 @@ struct DevotionalView: View {
 
     private func replace(with stored: Devotional) {
         let markdown = stored.markdownContent ?? MarkdownDevotionalConverter.contentToMarkdown(stored)
+        // What's typed from here is an edit of this version, not of the one
+        // the kept copy holds edits of.
+        saveLine.forgetKeptCopy()
         devotional = stored
         documentGeneration += 1
         baseLastModified = stored.meta.lastModified
@@ -2364,12 +2409,16 @@ struct DevotionalView: View {
             }
         }
         let kept = (devotional, markdownContent)
-        guard let title = await Self.keepAsCopy(devotional, moduleId: moduleId) else {
+        // Taken after the editor's last read: a save the view queued as it
+        // went, while that read was under way, took older text than this.
+        let through = saveLine.takeSnapshot()
+        guard let copy = await Self.keepAsCopy(devotional, moduleId: moduleId, over: saveLine.keptCopy) else {
             // Not kept: the edits stay here, unsaved, for the next try.
             saveState = .error
             return
         }
-        keptEdits(as: title, holding: kept)
+        saveLine.kept(copy, through: through, text: kept.1)
+        keptEdits(as: copy.title, holding: kept)
     }
 
     private func saveNowSync() {
@@ -2399,6 +2448,15 @@ struct DevotionalView: View {
         let line = saveLine
         let snapshot = line.takeSnapshot()
         inFlightWrite = line.enqueue {
+            // Kept as a copy already, this very text.
+            let keptCopy: WritingSaveLine.KeptCopy?
+            switch line.keptText(snapshot, keptMarkdown) {
+            case .holds:
+                carry?.reservation.giveUp()
+                return .keptCopy
+            case .unknown: keptCopy = nil
+            case .after: keptCopy = line.keptCopy
+            }
             // A save that took its text later is stored already.
             if line.isSuperseded(snapshot) {
                 carry?.reservation.giveUp()
@@ -2409,7 +2467,7 @@ struct DevotionalView: View {
             let base = [base, line.storedRevision].compactMap { $0 }.max()
             let outcome = await Self.writeAsTheViewGoes(
                 devToSave, keptMarkdown: keptMarkdown, moduleId: modId, base: base,
-                previous: previous, carry: carry,
+                keptCopy: keptCopy, previous: previous, carry: carry,
                 stored: { committed in
                     persistedMarkdown = keptMarkdown
                     baseLastModified = max(baseLastModified ?? committed, committed)
@@ -2419,7 +2477,10 @@ struct DevotionalView: View {
                     hasUnsavedChanges = true
                     saveState = .error
                 },
-                kept: { title in keptEdits(as: title, holding: (devToSave, keptMarkdown)) }
+                kept: { copy in
+                    line.kept(copy, through: snapshot, text: keptMarkdown)
+                    keptEdits(as: copy.title, holding: (devToSave, keptMarkdown))
+                }
             )
             if case .saved(let committed) = outcome { line.stored(snapshot, as: committed) }
             return outcome
@@ -2457,10 +2518,11 @@ struct DevotionalView: View {
     /// is kept, and these edits saved beside it.
     nonisolated private static func writeAsTheViewGoes(
         _ devToSave: Devotional, keptMarkdown: String, moduleId modId: String, base: Int?,
+        keptCopy: WritingSaveLine.KeptCopy?,
         previous: String?, carry: WritingReviewWork.Carry?,
         stored: @escaping @MainActor (Int) -> Void,
         failed: @escaping @MainActor () -> Void,
-        kept: @escaping @MainActor (String) -> Void
+        kept: @escaping @MainActor (WritingSaveLine.KeptCopy) -> Void
     ) async -> WriteOutcome {
         await Task.detached {
             // Stored unless what's stored is newer, checked as it's written;
@@ -2510,12 +2572,12 @@ struct DevotionalView: View {
             // Newer: these edits are kept beside it. Not this writing's
             // text, so its marks stay as they are.
             carry?.reservation.giveUp()
-            guard let title = await Self.keepAsCopy(devToSave, moduleId: modId) else {
+            guard let copy = await Self.keepAsCopy(devToSave, moduleId: modId, over: keptCopy) else {
                 // Not kept: still unsaved here, for the next try.
                 await MainActor.run { failed() }
                 return .failed
             }
-            await MainActor.run { kept(title) }
+            await MainActor.run { kept(copy) }
             return .keptCopy
         }.value
     }
@@ -2839,30 +2901,80 @@ struct DevotionalView: View {
     }
 
     /// Saves `devotional` as a writing of its own, "(your edits)", with its
-    /// media, beside a newer version of it. Returns its title, or nil when
-    /// it couldn't be saved.
-    nonisolated static func keepAsCopy(_ devotional: Devotional, moduleId: String) async -> String? {
+    /// media, beside a newer version of it. Over `earlier`, the copy these
+    /// edits were kept as already, while it is as stored then: edited
+    /// elsewhere since, or deleted, it's left, and a new copy is made, as on
+    /// the Mac. Returns the copy, or nil when it couldn't be saved.
+    ///
+    /// `publishing` false leaves the collection unpublished, for a test.
+    nonisolated static func keepAsCopy(
+        _ devotional: Devotional, moduleId: String, over earlier: WritingSaveLine.KeptCopy? = nil,
+        publishing: Bool = true
+    ) async -> WritingSaveLine.KeptCopy? {
+        if let earlier, let copy = await keep(
+            devotional, moduleId: moduleId, as: earlier.id, over: earlier.second, publishing: publishing
+        ) {
+            return copy
+        }
+        return await keep(devotional, moduleId: moduleId, as: UUID().uuidString, over: nil, publishing: publishing)
+    }
+
+    /// One write of a kept copy, under `id`: a new writing, or, given the
+    /// second it was stored as, over that copy only.
+    nonisolated private static func keep(
+        _ devotional: Devotional, moduleId: String, as id: String, over second: Int?, publishing: Bool
+    ) async -> WritingSaveLine.KeptCopy? {
         var copy = devotional
-        copy.meta.id = UUID().uuidString
+        copy.meta.id = id
         copy.meta.title = devotional.meta.title + " (your edits)"
-        copy.meta.lastModified = Int(Date().timeIntervalSince1970)
         let media = DevotionalMediaStorage.shared
         let from = media.mediaDirectory(devotionalId: devotional.meta.id, moduleId: moduleId)
-        let to = media.mediaDirectory(devotionalId: copy.meta.id, moduleId: moduleId)
-        do {
-            // Its pictures and recordings go with it, or it isn't kept: a copy
-            // whose media resolve to nothing isn't the edits.
-            if FileManager.default.fileExists(atPath: from.path) {
-                try FileManager.default.createDirectory(at: to.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try FileManager.default.copyItem(at: from, to: to)
-            }
-            try await ModuleSyncManager.shared.saveDevotional(copy, moduleId: moduleId)
-        } catch {
-            print("[DevotionalView] Failed to keep edits as a copy: \(error)")
-            try? FileManager.default.removeItem(at: to)
+        let to = media.mediaDirectory(devotionalId: id, moduleId: moduleId)
+        let files = FileManager.default
+        // Over a copy changed or gone since, nothing goes in its folder, which
+        // sync publishes whatever its writing names. Checked again as it's
+        // written; this keeps the window for a pass in between to a moment.
+        if let second, (try? ModuleDatabase.shared.getDevotionalEntry(id: id))??.lastModified != second {
             return nil
         }
-        return copy.meta.title
+        let made = !files.fileExists(atPath: to.path)
+        var added: [URL] = []
+        /// What this write put there, taken away again when it doesn't go
+        /// in: sync publishes a writing's folder whatever its writing names.
+        func takeBack() {
+            if made { try? files.removeItem(at: to) } else { for file in added { try? files.removeItem(at: file) } }
+        }
+        do {
+            // Its pictures and recordings go with it, or it isn't kept: a copy
+            // whose media resolve to nothing isn't the edits. Over a copy,
+            // the ones added since; those already there are the same files,
+            // since a picture's name holds its bytes.
+            if files.fileExists(atPath: from.path) {
+                try files.createDirectory(at: to, withIntermediateDirectories: true)
+                for name in try files.contentsOfDirectory(atPath: from.path)
+                where !files.fileExists(atPath: to.appendingPathComponent(name).path) {
+                    try files.copyItem(at: from.appendingPathComponent(name), to: to.appendingPathComponent(name))
+                    added.append(to.appendingPathComponent(name))
+                }
+            }
+            let stored: Int?
+            if let second {
+                stored = try await ModuleSyncManager.shared.saveKeptCopy(
+                    copy, moduleId: moduleId, over: second, publishing: publishing
+                )
+            } else {
+                stored = try await ModuleSyncManager.shared.saveDevotional(copy, moduleId: moduleId, publishing: publishing)
+            }
+            guard let stored else {
+                takeBack()
+                return nil
+            }
+            return WritingSaveLine.KeptCopy(id: id, second: stored, title: copy.meta.title)
+        } catch {
+            print("[DevotionalView] Failed to keep edits as a copy: \(error)")
+            takeBack()
+            return nil
+        }
     }
 
     // MARK: - Preview Navigation

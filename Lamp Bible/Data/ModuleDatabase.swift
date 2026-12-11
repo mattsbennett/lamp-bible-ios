@@ -3096,6 +3096,27 @@ class ModuleDatabase {
         }
     }
 
+    /// Saves edits kept beside a newer version again, over the copy they
+    /// were kept as, stored at `second`. Nil, writing nothing, where that
+    /// copy was edited elsewhere since, or deleted: it's left, and the edits
+    /// go to a new copy. Returns the second it was stored as.
+    func saveKeptCopyEntry(_ entry: DevotionalEntry, over second: Int) throws -> Int? {
+        try write { db in
+            var stored = 0
+            let outcome = try LampPersonalLedgerStore.saveHeld(
+                db, .devotional, entry.id, storedSecondStatement: Self.writingSecondStatement,
+                held: .copy(savedAt: second), now: Self.nowMilliseconds()
+            ) { stamp in
+                var dated = entry
+                stored = Int(stamp / 1_000)
+                dated.lastModified = stored
+                try dated.save(db)
+            }
+            guard case .saved = outcome else { return nil }
+            return stored
+        }
+    }
+
     /// Saves a writing made here that no editor held, a new one or a copy:
     /// dated after any copy stored and any deletion, as a held save is.
     /// Returns the second it was stored as. `datedAfter` is another copy's

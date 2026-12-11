@@ -2325,12 +2325,24 @@ class ModuleSyncManager: ObservableObject {
 
     /// Saves a writing made here that no editor held (a new one, or a copy)
     /// and exports it. Returns the second it was stored as: after any copy
-    /// stored and any deletion, as core dates a save.
+    /// stored and any deletion, as core dates a save. `publishing` false
+    /// leaves the collection unpublished, for a test.
     @discardableResult
-    func saveDevotional(_ devotional: Devotional, moduleId: String) async throws -> Int {
+    func saveDevotional(_ devotional: Devotional, moduleId: String, publishing: Bool = true) async throws -> Int {
         let saved = try database.saveNewDevotionalEntry(DevotionalEntry(from: devotional, moduleId: moduleId))
-        exportInBackground(moduleId)
+        if publishing { exportInBackground(moduleId) }
         return saved
+    }
+
+    /// Saves edits kept beside a newer version over the copy they were kept
+    /// as (`ModuleDatabase.saveKeptCopyEntry`), and exports it. Nil, having
+    /// written nothing, where that copy changed or went since.
+    func saveKeptCopy(
+        _ devotional: Devotional, moduleId: String, over second: Int, publishing: Bool = true
+    ) async throws -> Int? {
+        let stored = try database.saveKeptCopyEntry(DevotionalEntry(from: devotional, moduleId: moduleId), over: second)
+        if stored != nil, publishing { exportInBackground(moduleId) }
+        return stored
     }
 
     /// Saves an edit of a writing an editor holds, over the copy stored at
