@@ -2374,12 +2374,6 @@ class ModuleSyncManager: ObservableObject {
         }
     }
 
-    /// Save a devotional entry directly and export to iCloud
-    func saveDevotionalEntry(_ entry: DevotionalEntry) async throws {
-        try database.saveDevotionalEntry(entry)
-        try await exportModule(id: entry.moduleId)
-    }
-
     /// Delete a devotional entry and export to iCloud
     func deleteDevotional(id: String, moduleId: String, copySavedAt: Int? = nil) async throws {
         try database.deleteDevotionalEntry(id: id, copySavedAt: copySavedAt)

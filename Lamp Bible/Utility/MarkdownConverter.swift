@@ -304,7 +304,8 @@ struct MarkdownConverter {
                 },
                 markdownContent: body
             )
-            try ModuleDatabase.shared.saveDevotionalEntry(
+            // Dated as core dates a writing made here.
+            _ = try ModuleDatabase.shared.saveNewDevotionalEntry(
                 DevotionalEntry(from: devotional, moduleId: moduleId)
             )
         }
