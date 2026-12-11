@@ -1956,39 +1956,7 @@ class ModuleSyncManager: ObservableObject {
             guard try database.pendingModuleConflictExists(
                 moduleId: moduleId, type: .devotional, key: conflict.id
             ) else { return }
-            guard let resolvedTimestamp = LampSyncMerge.resolutionTimestamp(
-                localModified: conflict.localEntry.meta.lastModified,
-                incomingModified: conflict.cloudEntry.meta.lastModified,
-                now: Int(Date().timeIntervalSince1970)
-            ) else { throw SyncError.conflictDetected }
-            switch resolution {
-            case .keepLocal:
-                guard var entry = try database.read({ db in
-                    try DevotionalEntry.fetchOne(db, key: conflict.id)
-                }) else { throw ModuleSyncError.moduleNotFound(conflict.id) }
-                entry.lastModified = resolvedTimestamp
-                try database.saveDevotionalEntry(entry)
-
-            case .keepCloud:
-                // Replace local with cloud version
-                var entry = DevotionalEntry(from: conflict.cloudEntry, moduleId: moduleId)
-                entry.lastModified = resolvedTimestamp
-                try database.saveDevotionalEntry(entry)
-
-            case .keepBoth:
-                guard var localEntry = try database.read({ db in
-                    try DevotionalEntry.fetchOne(db, key: conflict.id)
-                }) else { throw ModuleSyncError.moduleNotFound(conflict.id) }
-                localEntry.lastModified = resolvedTimestamp
-                try database.saveDevotionalEntry(localEntry)
-                // Keep local, add cloud as new entry with modified ID.
-                var cloudDevotional = conflict.cloudEntry
-                cloudDevotional.meta.id = UUID().uuidString
-                cloudDevotional.meta.title = "[From other device] \(conflict.cloudEntry.meta.title)"
-                cloudDevotional.meta.lastModified = resolvedTimestamp
-                let entry = DevotionalEntry(from: cloudDevotional, moduleId: moduleId)
-                try database.saveDevotionalEntry(entry)
-            }
+            try saveDevotionalChoice(conflict, resolution: resolution, moduleId: moduleId)
 
             let hasMore = try database.removePendingModuleConflict(
                 moduleId: moduleId,
@@ -2005,6 +1973,42 @@ class ModuleSyncManager: ObservableObject {
             }
         } catch {
             print("[DevotionalSync] Failed to resolve conflict: \(error)")
+        }
+    }
+
+    /// Writes the copy, or copies, the person chose for a writing's conflict,
+    /// nothing more: as an edit made here is saved, by core, dated after both
+    /// copies and any deletion, and recorded present at that time. Dated a
+    /// second ahead with its presence at the clock, as before, a deletion
+    /// made just after the choice on another device lost to it.
+    func saveDevotionalChoice(
+        _ conflict: DevotionalConflict, resolution: DevotionalConflictResolution, moduleId: String
+    ) throws {
+        let bothCopies = [conflict.localEntry.meta.lastModified, conflict.cloudEntry.meta.lastModified]
+            .compactMap { $0 }.max()
+        switch resolution {
+        case .keepLocal:
+            guard let entry = try database.read({ db in
+                try DevotionalEntry.fetchOne(db, key: conflict.id)
+            }) else { throw ModuleSyncError.moduleNotFound(conflict.id) }
+            _ = try database.saveNewDevotionalEntry(entry, datedAfter: bothCopies)
+
+        case .keepCloud:
+            // Replace local with cloud version
+            let entry = DevotionalEntry(from: conflict.cloudEntry, moduleId: moduleId)
+            _ = try database.saveNewDevotionalEntry(entry, datedAfter: bothCopies)
+
+        case .keepBoth:
+            guard let localEntry = try database.read({ db in
+                try DevotionalEntry.fetchOne(db, key: conflict.id)
+            }) else { throw ModuleSyncError.moduleNotFound(conflict.id) }
+            _ = try database.saveNewDevotionalEntry(localEntry, datedAfter: bothCopies)
+            // Keep local, add cloud as new entry with modified ID.
+            var cloudDevotional = conflict.cloudEntry
+            cloudDevotional.meta.id = UUID().uuidString
+            cloudDevotional.meta.title = "[From other device] \(conflict.cloudEntry.meta.title)"
+            let entry = DevotionalEntry(from: cloudDevotional, moduleId: moduleId)
+            _ = try database.saveNewDevotionalEntry(entry)
         }
     }
 
