@@ -7,6 +7,7 @@
 
 import SwiftUI
 import LampCore
+import LampModuleKit
 
 struct ContentView: View {
     @State private var showingPicker = false
@@ -44,6 +45,13 @@ struct ContentView: View {
     var body: some View {
         PlanView()
             .lampToast($importToast)
+            // A writing put back with no writing view of it showing, which
+            // would say so itself.
+            .onReceive(NotificationCenter.default.publisher(for: .writingPutBack)) { note in
+                guard let id = note.userInfo?["id"] as? String, let title = note.userInfo?["title"] as? String,
+                      DevotionalView.openWritings[LampExactID(id)] == nil else { return }
+                importToast = DevotionalView.putBackNotice(title)
+            }
             .onChange(of: deepLinkManager.pendingFileImportURL) { _, url in
                 guard let url else { return }
                 deepLinkManager.pendingFileImportURL = nil

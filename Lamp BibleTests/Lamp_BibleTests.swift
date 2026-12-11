@@ -12065,7 +12065,8 @@ final class HighlightPanelTests: XCTestCase {
 final class WritingConditionalSaveTests: XCTestCase {
     private let database = ModuleDatabase.shared
 
-    func testASaveIsRefusedOverANewerStoredCopyAndTakenOverAnOlderOne() throws {
+    /// A writing in a collection of its own, removed when the test ends.
+    private func writing() throws -> (id: String, entry: (String, Int?) -> DevotionalEntry) {
         let id = UUID().uuidString
         let moduleID = "conditional-save-\(UUID().uuidString)"
         try database.saveModule(Module(
@@ -12075,7 +12076,7 @@ final class WritingConditionalSaveTests: XCTestCase {
             try? ModuleDatabase.shared.deleteDevotionalEntry(id: id)
             try? ModuleDatabase.shared.deleteModule(id: moduleID)
         }
-        func entry(_ text: String, at revision: Int) -> DevotionalEntry {
+        return (id, { text, revision in
             DevotionalEntry(
                 from: Devotional(
                     meta: DevotionalMeta(id: id, title: "Conditional save", created: 100, lastModified: revision),
@@ -12083,14 +12084,127 @@ final class WritingConditionalSaveTests: XCTestCase {
                 ),
                 moduleId: moduleID
             )
-        }
-        try database.saveDevotionalEntry(entry("Synced from the Mac.", at: 200))
+        })
+    }
 
-        XCTAssertFalse(try database.saveDevotionalEntry(entry("Edited here.", at: 300), ifNotNewerThan: 150))
+    private var now: Int { Int(Date().timeIntervalSince1970) }
+
+    private func ledgerEntry(_ id: String) throws -> LampPersonalDeletionLedger.Entry? {
+        try database.read { try ModuleDatabase.personalDeletionLedger(in: $0) }.entry(.devotional, id)
+    }
+
+    /// Over a newer stored copy, nothing is written; over the copy it holds,
+    /// the save goes in, dated after it.
+    func testASaveIsRefusedOverANewerStoredCopyAndTakenOverTheOneItHolds() throws {
+        let (id, entry) = try writing()
+        try database.saveDevotionalEntry(entry("Synced from the Mac.", 200))
+
+        XCTAssertEqual(try database.saveHeldDevotionalEntry(entry("Edited here.", nil), over: 150), .newer)
         XCTAssertEqual(try database.getDevotionalEntry(id: id)?.lastModified, 200, "the newer copy stays")
 
-        XCTAssertTrue(try database.saveDevotionalEntry(entry("Edited here.", at: 300), ifNotNewerThan: 200))
-        XCTAssertEqual(try database.getDevotionalEntry(id: id)?.lastModified, 300)
+        guard case .saved(let second) = try database.saveHeldDevotionalEntry(entry("Edited here.", nil), over: 200)
+        else { return XCTFail("not saved") }
+        XCTAssertGreaterThan(second, 200)
+        XCTAssertEqual(try database.getDevotionalEntry(id: id)?.lastModified, second)
+    }
+
+    /// Deleted on this device while an editor held it, a writing stays
+    /// deleted: its save writes nothing and records nothing. It used to be
+    /// written back, and the deletion undone on every device.
+    func testASaveOfAWritingDeletedHereWritesNothing() throws {
+        let (id, entry) = try writing()
+        let stored = try database.saveNewDevotionalEntry(entry("Mine.", nil))
+        try database.deleteDevotionalEntry(id: id)
+        let deletion = try ledgerEntry(id)
+
+        XCTAssertEqual(try database.saveHeldDevotionalEntry(entry("Edited.", nil), over: stored), .notStored)
+        XCTAssertNil(try database.getDevotionalEntry(id: id))
+        XCTAssertEqual(try ledgerEntry(id), deletion)
+    }
+
+    /// Deleted on another device while it was held here (sync took the row,
+    /// not a Delete here), it's put back, dated after the deletion, as the
+    /// Mac does: an edit made after a deletion arrived wins.
+    func testASaveOfAWritingDeletedElsewhereIsPutBack() throws {
+        let (id, entry) = try writing()
+        let stored = try database.saveNewDevotionalEntry(entry("Mine.", nil))
+        let deletedAt = Int64(now + 5) * 1_000
+        try database.write { db in
+            try db.execute(sql: "DELETE FROM devotional_entries WHERE id = ?", arguments: [id])
+            try ModuleDatabase.recordPersonalDeletion(db, .devotional, id, at: deletedAt)
+        }
+
+        guard case .putBack(let second) = try database.saveHeldDevotionalEntry(entry("Edited.", nil), over: stored)
+        else { return XCTFail("not put back") }
+        XCTAssertNotNil(try database.getDevotionalEntry(id: id))
+        XCTAssertGreaterThan(Int64(second) * 1_000, deletedAt)
+        XCTAssertEqual(try ledgerEntry(id)?.isDeleted(itemModified: second), false)
+    }
+
+    /// An undated writing deleted here stays deleted: its editor holds the
+    /// time it opened it, not a second of the copy's own.
+    func testAnUndatedWritingDeletedHereStaysDeleted() throws {
+        let (id, entry) = try writing()
+        _ = try database.saveNewDevotionalEntry(entry("Mine.", nil))
+        try database.write { db in
+            try db.execute(sql: "UPDATE devotional_entries SET last_modified = NULL WHERE id = ?", arguments: [id])
+        }
+        let opened = now
+        try database.deleteDevotionalEntry(id: id)
+        XCTAssertEqual(try database.saveHeldDevotionalEntry(entry("Edited.", nil), over: opened), .notStored)
+    }
+
+    /// A Delete in the list after sync took the row away still counts as
+    /// deleted here, for the copy the list showed.
+    func testADeleteAfterSyncTookTheRowStillCounts() throws {
+        let (id, entry) = try writing()
+        let shown = try database.saveNewDevotionalEntry(entry("Mine.", nil))
+        try database.write { db in
+            try db.execute(sql: "DELETE FROM devotional_entries WHERE id = ?", arguments: [id])
+        }
+        try database.deleteDevotionalEntry(id: id, copySavedAt: shown)
+        XCTAssertEqual(try database.saveHeldDevotionalEntry(entry("Edited.", nil), over: shown), .notStored)
+    }
+
+    /// Deleted here, then brought back (an import, here), a writing held
+    /// again from the copy brought back is put back when another device
+    /// deletes it: the Delete here removed an older copy, not this one.
+    func testAWritingDeletedHereAndBroughtBackCanBePutBackLater() throws {
+        let (id, entry) = try writing()
+        let first = try database.saveNewDevotionalEntry(entry("Mine.", nil))
+        try database.deleteDevotionalEntry(id: id)
+        XCTAssertEqual(try database.saveHeldDevotionalEntry(entry("Edited.", nil), over: first), .notStored)
+
+        let broughtBack = try database.saveNewDevotionalEntry(entry("Imported again.", nil))
+        try database.write { db in
+            try db.execute(sql: "DELETE FROM devotional_entries WHERE id = ?", arguments: [id])
+            try ModuleDatabase.recordPersonalDeletion(db, .devotional, id, at: Int64(broughtBack + 2) * 1_000)
+        }
+        guard case .putBack = try database.saveHeldDevotionalEntry(entry("Edited again.", nil), over: broughtBack)
+        else { return XCTFail("not put back") }
+    }
+
+    /// An edit of a copy dated ahead (another device's clock fast) is stored
+    /// after it, and two saves take two seconds: dated by the clock alone,
+    /// they went in older than that copy, or as one.
+    func testSavesAreDatedAfterWhatTheyFollow() throws {
+        let (id, entry) = try writing()
+        let ahead = now + 600
+        try database.saveDevotionalEntry(entry("Theirs.", ahead))
+
+        XCTAssertEqual(try database.saveHeldDevotionalEntry(entry("Mine.", nil), over: ahead), .saved(ahead + 1))
+        XCTAssertEqual(try database.saveHeldDevotionalEntry(entry("Mine again.", nil), over: ahead + 1), .saved(ahead + 2))
+        XCTAssertEqual(try database.getDevotionalEntry(id: id)?.lastModified, ahead + 2)
+    }
+
+    /// Deleting a copy dated ahead deletes it by the ledger: dated by the
+    /// clock alone, the deletion fell before that copy's second.
+    func testDeletingACopyDatedAheadDeletesIt() throws {
+        let (id, entry) = try writing()
+        let ahead = now + 600
+        try database.saveDevotionalEntry(entry("Theirs.", ahead))
+        try database.deleteDevotionalEntry(id: id)
+        XCTAssertEqual(try ledgerEntry(id)?.isDeleted(itemModified: ahead), true)
     }
 }
 

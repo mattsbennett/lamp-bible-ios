@@ -321,9 +321,10 @@ final class PhoneWritingImportStore: LampWritingImportStore {
         let removed: String? = try database.write { db in
             guard let existing = try DevotionalEntry.fetchOne(db, key: id),
                   Self.isImportable(existing, names: names),
-                  Self.writing(of: existing, names: names) == current,
-                  try DevotionalEntry.deleteOne(db, key: id) else { return nil }
-            try ModuleDatabase.recordPersonalDeletion(db, .devotional, id)
+                  Self.writing(of: existing, names: names) == current else { return nil }
+            try database.noteWritingDeletedHere(db, id)
+            try ModuleDatabase.recordWritingDeletion(db, id)
+            guard try DevotionalEntry.deleteOne(db, key: id) else { return nil }
             return existing.moduleId
         }
         guard let removed else { return false }

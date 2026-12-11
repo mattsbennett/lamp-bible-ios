@@ -301,6 +301,10 @@ struct DevotionalPickerView: View {
             )
         }
         .lampToast($importToast)
+        // A writing put back is listed again; the app says so.
+        .onReceive(NotificationCenter.default.publisher(for: .writingPutBack)) { _ in
+            loadDevotionals()
+        }
         .alert("Import Error", isPresented: $showingImportError) {
             Button("OK") { }
         } message: {
@@ -857,7 +861,9 @@ struct DevotionalPickerView: View {
         Task {
             for devotional in toDelete {
                 do {
-                    try await ModuleSyncManager.shared.deleteDevotional(id: devotional.meta.id, moduleId: moduleId)
+                    try await ModuleSyncManager.shared.deleteDevotional(
+                        id: devotional.meta.id, moduleId: moduleId, copySavedAt: devotional.meta.lastModified
+                    )
                 } catch {
                     print("Failed to delete devotional: \(error)")
                 }
