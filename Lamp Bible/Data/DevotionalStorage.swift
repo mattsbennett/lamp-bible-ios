@@ -69,14 +69,6 @@ class DevotionalStorage {
         }
     }
 
-    /// Save a devotional (insert or update)
-    func saveDevotional(_ devotional: Devotional, moduleId: String) throws {
-        var mutableDevotional = devotional
-        mutableDevotional.meta.lastModified = Int(Date().timeIntervalSince1970)
-        let entry = DevotionalEntry(from: mutableDevotional, moduleId: moduleId)
-        try db.saveDevotionalEntry(entry)
-    }
-
     /// Delete a devotional by ID
     func deleteDevotional(id: String) throws {
         try db.deleteDevotionalEntry(id: id)
