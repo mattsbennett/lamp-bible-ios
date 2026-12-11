@@ -124,9 +124,9 @@ the glossary, and decision records. This file adds what is specific to the phone
 
 ## Owner rules
 
-- Before reporting a change as done, run a Codex review and fix what it
-  confirms. Core's `lamp-change-workflow` skill gives the command, and says
-  when the loop is closed.
+- Before reporting a change as done, have it reviewed and fix what the
+  review confirms. Core's `lamp-change-workflow` skill says when the loop is
+  closed.
 - A new test must fail when the fix is broken. Break it, watch the test fail,
   then restore it.
 - See a new on-screen control in a screenshot before saying it ships. A
