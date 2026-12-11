@@ -12093,6 +12093,84 @@ final class WritingConditionalSaveTests: XCTestCase {
         try database.read { try ModuleDatabase.personalDeletionLedger(in: $0) }.entry(.devotional, id)
     }
 
+    /// The ledger compares the copy exactly, so a deletion made after it,
+    /// even by the clock alone as an older app makes one, deletes it.
+    private func assertRecordedAsItself(_ id: String, second: Int, file: StaticString = #filePath, line: UInt = #line) throws {
+        guard let presence = try ledgerEntry(id)?.presentSince
+        else { return XCTFail("no presence recorded", file: file, line: line) }
+        XCTAssertGreaterThanOrEqual(presence, Int64(second) * 1_000, "recorded as the second it is stored as", file: file, line: line)
+        var ledger = try database.read { try ModuleDatabase.personalDeletionLedger(in: $0) }
+        ledger.recordDeletion(.devotional, id, at: max(presence, ModuleDatabase.nowMilliseconds()))
+        XCTAssertTrue(ledger.isDeleted(.devotional, id, itemModified: second), file: file, line: line)
+    }
+
+    /// A conflict's choice is saved as an edit made here is, by core: dated
+    /// now, after both copies, and recorded present at that time. Dated a
+    /// second ahead with its presence at the clock, as before, a deletion
+    /// made just after the choice on another device lost to it.
+    func testAConflictChoiceIsDatedNowAndRecordedAsItself() throws {
+        let (id, entry) = try writing()
+        let moduleID = entry("", nil).moduleId
+        try database.saveDevotionalEntry(entry("Written here.", 1_700_000_000))
+        func copy(_ text: String) -> Devotional {
+            Devotional(
+                meta: DevotionalMeta(id: id, title: "Conditional save", created: 100, lastModified: 1_700_000_000),
+                markdownContent: text
+            )
+        }
+        let conflict = DevotionalConflict(id: id, localEntry: copy("Written here."), cloudEntry: copy("Written there."))
+
+        // The choice's write alone: resolving through the manager also
+        // publishes the collection, which no test may do.
+        let before = now
+        try ModuleSyncManager.shared.saveDevotionalChoice(conflict, resolution: .keepCloud, moduleId: moduleID)
+        let after = now
+        let stored = try XCTUnwrap(database.getDevotionalEntry(id: id))
+        XCTAssertTrue(stored.contentJson.contains("Written there."), "the other device's copy is kept")
+        let second = try XCTUnwrap(stored.lastModified)
+        // In the second it was made, not the one after: exactly, unless the
+        // clock turned a second meanwhile.
+        if before == after {
+            XCTAssertEqual(second, before, "dated now, not ahead of the clock")
+        } else {
+            XCTAssertLessThanOrEqual(second, after, "dated now, not ahead of the clock")
+        }
+        try assertRecordedAsItself(id, second: second)
+    }
+
+    /// A copy an import chose is dated by core as a save made here, so the
+    /// store records it present at its own time where that is ahead of the
+    /// clock: at the clock, the ledger read it as saved at the end of its
+    /// second, and a deletion made in that second lost to it.
+    func testAnImportedCopyIsRecordedAtItsOwnTime() throws {
+        let (id, entry) = try writing()
+        let store = try PhoneWritingImportStore(newWritingModuleID: entry("", nil).moduleId)
+        let stamp = (Int64(now) + 600) * 1_000 + 1
+        let writing = LampDevotional(
+            id: id, moduleID: "personal-devotionals", moduleName: "My Writing",
+            title: "Imported", content: "From a file.",
+            lastModified: Date(timeIntervalSince1970: Double(stamp) / 1_000)
+        )
+        XCTAssertNotNil(try store.saveImportedWriting(writing, expecting: nil))
+        XCTAssertEqual(try ledgerEntry(id)?.presentSince, stamp)
+        try assertRecordedAsItself(id, second: Int(stamp / 1_000))
+    }
+
+    /// A file's time past any stamp, which front matter can give in seconds,
+    /// is recorded at the latest stamp rather than trapping in the
+    /// conversion to milliseconds.
+    func testAnImportedCopyDatedPastAnyStampIsRecordedAtTheLatest() throws {
+        let (id, entry) = try writing()
+        let store = try PhoneWritingImportStore(newWritingModuleID: entry("", nil).moduleId)
+        let writing = LampDevotional(
+            id: id, moduleID: "personal-devotionals", moduleName: "My Writing",
+            title: "Imported", content: "From a file.",
+            lastModified: Date(timeIntervalSince1970: 100_000_000_000_000_000)
+        )
+        XCTAssertNotNil(try store.saveImportedWriting(writing, expecting: nil))
+        XCTAssertEqual(try ledgerEntry(id)?.presentSince, 9_000_000_000_000_000_000)
+    }
+
     /// Over a newer stored copy, nothing is written; over the copy it holds,
     /// the save goes in, dated after it.
     func testASaveIsRefusedOverANewerStoredCopyAndTakenOverTheOneItHolds() throws {

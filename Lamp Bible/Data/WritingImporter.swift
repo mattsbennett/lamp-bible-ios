@@ -302,7 +302,14 @@ final class PhoneWritingImportStore: LampWritingImportStore {
                 entry.created = existing.created
             }
             try entry.save(db)
-            try ModuleDatabase.recordPersonalPresence(db, .devotional, entry.id)
+            // At its own time, where that is ahead of the clock: the import
+            // dates a copy the person chose as a save made here, and a
+            // presence left behind the second it is stored as is not read
+            // as the record of that save.
+            let own = writing.lastModified.map(LampPersonalSaveStamp.stamp(of:)) ?? 0
+            try ModuleDatabase.recordPersonalPresence(
+                db, .devotional, entry.id, at: max(ModuleDatabase.nowMilliseconds(), own)
+            )
             guard let stored = try DevotionalEntry.fetchOne(db, key: entry.id) else { return nil }
             return (moduleID, Self.writing(of: stored, names: names), Self.snapshot(stored))
         }

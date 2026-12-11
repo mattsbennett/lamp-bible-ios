@@ -3098,13 +3098,16 @@ class ModuleDatabase {
 
     /// Saves a writing made here that no editor held, a new one or a copy:
     /// dated after any copy stored and any deletion, as a held save is.
-    /// Returns the second it was stored as.
-    func saveNewDevotionalEntry(_ entry: DevotionalEntry) throws -> Int {
+    /// Returns the second it was stored as. `datedAfter` is another copy's
+    /// second it must come after too: a conflict's, which the person is
+    /// choosing between. One dated so late that nothing comes after it
+    /// throws, writing nothing.
+    func saveNewDevotionalEntry(_ entry: DevotionalEntry, datedAfter: Int? = nil) throws -> Int {
         try write { db in
             var second = 0
             _ = try LampPersonalLedgerStore.saveHeld(
                 db, .devotional, entry.id, storedSecondStatement: Self.writingSecondStatement,
-                held: .nothing, now: Self.nowMilliseconds()
+                held: .nothing, datedAfter: datedAfter, now: Self.nowMilliseconds()
             ) { stamp in
                 var dated = entry
                 second = Int(stamp / 1_000)
