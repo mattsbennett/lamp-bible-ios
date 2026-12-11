@@ -328,6 +328,9 @@ extension Notification.Name {
     static let presentationDecksDidChange = Notification.Name("presentationDecksDidChange")
     /// Posted after sync writes writings into the library, whatever ran it.
     static let writingsDidChange = Notification.Name("writingsDidChange")
+    /// A save put back a writing deleted on another device while it was open
+    /// here. `userInfo` holds its `id` and `title`.
+    static let writingPutBack = Notification.Name("writingPutBack")
     /// Posted after sync changes a writing's review marks.
     static let writingReviewsDidChange = Notification.Name("writingReviewsDidChange")
     /// Posted after sync changes a writing's documents, its outline or notes.

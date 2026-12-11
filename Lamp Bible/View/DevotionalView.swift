@@ -385,6 +385,8 @@ struct DevotionalView: View {
     let panelMenu: PanelWritingMenu?
     @State private var panelMenuOwner = UUID()
     @State private var leavingForList = false
+    /// Said when a save put this writing back after another device deleted it.
+    @State private var putBackToast: LampToast?
     /// Asks the assistant as it opens, as a tapped turn notification does.
     let opensAssistant: Bool
     @State private var openedAssistant = false
@@ -418,6 +420,9 @@ struct DevotionalView: View {
         case saved(Int)
         /// A newer copy was stored meanwhile: the edits were kept beside it.
         case keptCopy
+        /// Deleted on this device while it was open: nothing written, and
+        /// nothing to try again.
+        case deletedHere
         case failed
     }
     /// Counts the stored copies put in the editor's place: a read of the page
@@ -651,6 +656,18 @@ struct DevotionalView: View {
         .onChange(of: editorFocused, initial: true) { _, focused in claimKeyboardSpace(focused) }
         .background(pageGround.ignoresSafeArea())
         .onChange(of: panelMenuState, initial: true) { publishPanelMenu() }
+        .lampToast($putBackToast)
+        .onReceive(NotificationCenter.default.publisher(for: .writingPutBack)) { note in
+            guard let title = note.userInfo?["title"] as? String,
+                  let id = note.userInfo?["id"] as? String,
+                  LampExactID(id) == LampExactID(devotional.meta.id) else { return }
+            putBackToast = Self.putBackNotice(title)
+        }
+        .onAppear { Self.openWritings[LampExactID(devotional.meta.id), default: 0] += 1 }
+        .onDisappear {
+            let id = LampExactID(devotional.meta.id)
+            Self.openWritings[id] = (Self.openWritings[id] ?? 1) > 1 ? Self.openWritings[id]! - 1 : nil
+        }
         .onDisappear {
             panelMenu?.withdraw(by: panelMenuOwner)
             claimKeyboardSpace(false)
@@ -2195,12 +2212,14 @@ struct DevotionalView: View {
     }
 
     @MainActor
-    private func saveNow() async {
+    @discardableResult
+    private func saveNow() async -> WriteOutcome {
         saveState = .saving
         let outcome = await saveLine.run { await performSave() }
         // How sync stands, once the save is in: a slow server doesn't hold
         // up the save after it.
         if case .saved = outcome { await checkSyncStatus() }
+        return outcome
     }
 
     /// One save, in its turn on the line.
@@ -2233,7 +2252,8 @@ struct DevotionalView: View {
 
         if storedIsNewer {
             await keepBesideNewer()
-            return .keptCopy
+            // Not kept, if the copy couldn't be written: still to save.
+            return saveState == .error ? .failed : .keptCopy
         }
 
         do {
@@ -2249,20 +2269,33 @@ struct DevotionalView: View {
             // on the database: a clear asked for meanwhile comes after it.
             let previous = persistedMarkdown
             let carry = marksReviewable ? WritingReviewWork.shared.reserveCarry(for: devotional.meta.id) : nil
-            let written: Int?
+            let written: ModuleDatabase.HeldWritingSave
             do {
-                written = try await ModuleSyncManager.shared.saveDevotional(
-                    devotional, moduleId: moduleId, ifNotNewerThan: base
+                written = try await ModuleSyncManager.shared.saveHeldDevotional(
+                    devotional, moduleId: moduleId, over: base
                 )
             } catch {
                 carry?.reservation.giveUp()
                 throw error
             }
-            // Newer by the time it was written: kept beside it instead.
-            guard let committed = written else {
+            let committed: Int
+            switch written {
+            case .saved(let second):
+                committed = second
+            case .putBack(let second):
+                committed = second
+                Self.sayPutBack(devotional)
+            case .newer:
+                // Newer by the time it was written: kept beside it instead.
                 carry?.reservation.giveUp()
                 await keepBesideNewer()
-                return .keptCopy
+                return saveState == .error ? .failed : .keptCopy
+            case .notStored:
+                // Deleted on this device while it was open: it stays deleted.
+                carry?.reservation.giveUp()
+                hasUnsavedChanges = false
+                saveState = .idle
+                return .deletedHere
             }
             saveLine.stored(snapshot, as: committed)
             if let carry {
@@ -2371,12 +2404,11 @@ struct DevotionalView: View {
                 carry?.reservation.giveUp()
                 return line.storedRevision.map { .saved($0) } ?? .failed
             }
-            // Judged against what the saves before it stored, and dated
-            // when its turn comes, not before them.
+            // Judged against what the saves before it stored, and dated, by
+            // the database, when its turn comes.
             let base = [base, line.storedRevision].compactMap { $0 }.max()
-            let stamped = Int(Date().timeIntervalSince1970)
             let outcome = await Self.writeAsTheViewGoes(
-                devToSave, keptMarkdown: keptMarkdown, moduleId: modId, base: base, stamped: stamped,
+                devToSave, keptMarkdown: keptMarkdown, moduleId: modId, base: base,
                 previous: previous, carry: carry,
                 stored: { committed in
                     persistedMarkdown = keptMarkdown
@@ -2395,25 +2427,62 @@ struct DevotionalView: View {
         hasUnsavedChanges = false
     }
 
+    /// The notice that a save put back a writing deleted on another device
+    /// while it was open here.
+    static func putBackNotice(_ title: String) -> LampToast {
+        LampToast(
+            title: "“\(title)” Is Back",
+            message: "It was deleted on another device while it was open here. Your edits brought it back.",
+            systemImage: "arrow.uturn.backward.circle.fill",
+            seconds: 6
+        )
+    }
+
+    /// Writings open in a writing view now, counted, so the app says a
+    /// writing was put back only where no writing view of it is showing,
+    /// which says so itself: from under a sheet it wouldn't be seen.
+    @MainActor static var openWritings: [LampExactID: Int] = [:]
+
+    /// Says that a save put back a writing deleted on another device while
+    /// it was open here: in its writing view, or the app's, once that's gone.
+    @MainActor
+    static func sayPutBack(_ writing: Devotional) {
+        NotificationCenter.default.post(
+            name: .writingPutBack, object: nil, userInfo: ["id": writing.meta.id, "title": writing.meta.title]
+        )
+    }
+
     /// The write made as the view goes, off the main thread, so it finishes
     /// whether or not the view is still there. A newer copy stored meanwhile
     /// is kept, and these edits saved beside it.
     nonisolated private static func writeAsTheViewGoes(
-        _ devToSave: Devotional, keptMarkdown: String, moduleId modId: String, base: Int?, stamped: Int,
+        _ devToSave: Devotional, keptMarkdown: String, moduleId modId: String, base: Int?,
         previous: String?, carry: WritingReviewWork.Carry?,
         stored: @escaping @MainActor (Int) -> Void,
         failed: @escaping @MainActor () -> Void,
         kept: @escaping @MainActor (String) -> Void
     ) async -> WriteOutcome {
         await Task.detached {
-            // Stored as `stamped` unless what's stored is newer, checked as
-            // it's written; only then is it what the next save is judged
-            // against.
+            // Stored unless what's stored is newer, checked as it's written;
+            // only then is it what the next save is judged against.
             if await !Self.storedIsNewer(id: devToSave.meta.id, than: base) {
                 do {
-                    if let committed = try await ModuleSyncManager.shared.saveDevotional(
-                        devToSave, moduleId: modId, ifNotNewerThan: base, at: stamped
-                    ) {
+                    let written = try await ModuleSyncManager.shared.saveHeldDevotional(
+                        devToSave, moduleId: modId, over: base
+                    )
+                    if case .notStored = written {
+                        // Deleted on this device after it was left: it stays
+                        // deleted.
+                        carry?.reservation.giveUp()
+                        return .deletedHere
+                    }
+                    let committed: Int? = switch written {
+                    case .saved(let second): second
+                    case .putBack(let second): second
+                    case .newer, .notStored: nil
+                    }
+                    if case .putBack = written { await MainActor.run { sayPutBack(devToSave) } }
+                    if let committed {
                         await MainActor.run {
                             stored(committed)
                             if let carry {
@@ -2626,13 +2695,17 @@ struct DevotionalView: View {
         reviewSession.saveRestored = {
             // Its own save, after any in flight, which took the text before
             // the restore. One that fails is tried again a few times; one
-            // kept as a copy beside a newer writing isn't.
+            // kept as a copy beside a newer writing isn't, and one whose
+            // writing was deleted here wasn't recorded at all.
             for attempt in 0..<3 {
                 if attempt > 0 { try? await Task.sleep(for: .seconds(1)) }
                 while isSaving { try? await Task.sleep(for: .milliseconds(50)) }
                 hasUnsavedChanges = true
-                await saveNow()
-                if saveState != .error { return true }
+                switch await saveNow() {
+                case .saved, .keptCopy: return true
+                case .deletedHere: return false
+                case .failed: continue
+                }
             }
             return false
         }

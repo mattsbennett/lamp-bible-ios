@@ -2319,48 +2319,43 @@ class ModuleSyncManager: ObservableObject {
 
     // MARK: - Save Devotional Entry (with auto-export)
 
-    /// Save a devotional and export to iCloud. Returns the revision it was
-    /// saved as: `stamp`, or now.
+    /// Saves a writing made here that no editor held (a new one, or a copy)
+    /// and exports it. Returns the second it was stored as: after any copy
+    /// stored and any deletion, as core dates a save.
     @discardableResult
-    func saveDevotional(_ devotional: Devotional, moduleId: String, at stamp: Int? = nil) async throws -> Int {
-        var mutableDevotional = devotional
-        let saved = stamp ?? Int(Date().timeIntervalSince1970)
-        mutableDevotional.meta.lastModified = saved
-        let entry = DevotionalEntry(from: mutableDevotional, moduleId: moduleId)
-
-        // Local save first - this must complete
-        try database.saveDevotionalEntry(entry)
-
-        // Cloud export in detached task so it continues even if caller is cancelled
-        let modId = moduleId
-        Task.detached {
-            do {
-                try await self.exportModule(id: modId)
-            } catch {
-                print("[ModuleSyncManager] Background export failed: \(error)")
-            }
-        }
+    func saveDevotional(_ devotional: Devotional, moduleId: String) async throws -> Int {
+        let saved = try database.saveNewDevotionalEntry(DevotionalEntry(from: devotional, moduleId: moduleId))
+        exportInBackground(moduleId)
         return saved
     }
 
-    /// `saveDevotional`, unless the writing as stored is newer than `base`:
-    /// nil then, and nothing written. The check and the write are one
-    /// transaction (`saveDevotionalEntry(_:ifNotNewerThan:)`).
-    func saveDevotional(_ devotional: Devotional, moduleId: String, ifNotNewerThan base: Int?, at stamp: Int? = nil) async throws -> Int? {
-        var mutableDevotional = devotional
-        let saved = stamp ?? Int(Date().timeIntervalSince1970)
-        mutableDevotional.meta.lastModified = saved
-        let entry = DevotionalEntry(from: mutableDevotional, moduleId: moduleId)
-        guard try database.saveDevotionalEntry(entry, ifNotNewerThan: base) else { return nil }
-        let modId = moduleId
+    /// Saves an edit of a writing an editor holds, over the copy stored at
+    /// `base`, checked and written in one transaction
+    /// (`ModuleDatabase.saveHeldDevotionalEntry`), and exports it when
+    /// anything was written.
+    func saveHeldDevotional(
+        _ devotional: Devotional, moduleId: String, over base: Int?
+    ) async throws -> ModuleDatabase.HeldWritingSave {
+        let outcome = try database.saveHeldDevotionalEntry(
+            DevotionalEntry(from: devotional, moduleId: moduleId), over: base
+        )
+        switch outcome {
+        case .saved, .putBack: exportInBackground(moduleId)
+        case .newer, .notStored: break
+        }
+        return outcome
+    }
+
+    /// The module's file written again, in a detached task, so it finishes
+    /// even if the caller is cancelled.
+    private func exportInBackground(_ moduleId: String) {
         Task.detached {
             do {
-                try await self.exportModule(id: modId)
+                try await self.exportModule(id: moduleId)
             } catch {
                 print("[ModuleSyncManager] Background export failed: \(error)")
             }
         }
-        return saved
     }
 
     /// Save a devotional entry directly and export to iCloud
@@ -2370,8 +2365,8 @@ class ModuleSyncManager: ObservableObject {
     }
 
     /// Delete a devotional entry and export to iCloud
-    func deleteDevotional(id: String, moduleId: String) async throws {
-        try database.deleteDevotionalEntry(id: id)
+    func deleteDevotional(id: String, moduleId: String, copySavedAt: Int? = nil) async throws {
+        try database.deleteDevotionalEntry(id: id, copySavedAt: copySavedAt)
         try await exportModule(id: moduleId)
     }
 

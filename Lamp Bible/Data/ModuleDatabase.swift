@@ -14,6 +14,15 @@ class ModuleDatabase {
     static let shared = ModuleDatabase()
 
     private var dbQueue: DatabaseQueue!
+    /// Writings deleted on this device since it launched, as the person
+    /// deleted them, not as sync took them away, each with the second of the
+    /// copy the deletion removed: a save from an editor holding that copy, or
+    /// an older one, is not put back. One holding a later copy (the writing
+    /// brought back since, by an import) is. Read and changed only inside a
+    /// write, so a save and a deletion are never judged out of turn.
+    /// Keyed by the id's exact bytes: two imported ids that differ only in
+    /// their Unicode form are two writings to SQLite.
+    private var writingsDeletedHere: [LampExactID: Int] = [:]
     /// Which database this is. Changed whenever the file behind it is made
     /// again — first open, a recovery, a reset from Settings — so that
     /// anything keeping an answer about its contents can tell that the
@@ -2598,7 +2607,8 @@ class ModuleDatabase {
                 try Self.recordPersonalDeletion(db, .note, id)
             }
             for id in try String.fetchAll(db, sql: "SELECT id FROM devotional_entries WHERE module_id = ?", arguments: [moduleId]) {
-                try Self.recordPersonalDeletion(db, .devotional, id)
+                try noteWritingDeletedHere(db, id)
+                try Self.recordWritingDeletion(db, id)
             }
             try db.execute(sql: "DELETE FROM note_entries WHERE module_id = ?", arguments: [moduleId])
             try db.execute(sql: "DELETE FROM devotional_entries WHERE module_id = ?", arguments: [moduleId])
@@ -3038,27 +3048,114 @@ class ModuleDatabase {
         }
     }
 
-    /// Saves `entry` unless the writing as stored is newer than `base`, the
-    /// revision the copy saved began from: checked and written in one
-    /// transaction, so a sync landing between can't be written over.
-    /// Returns whether it saved.
-    func saveDevotionalEntry(_ entry: DevotionalEntry, ifNotNewerThan base: Int?) throws -> Bool {
+    /// How a save of a writing held in an editor came out.
+    enum HeldWritingSave: Equatable {
+        /// Stored as this second.
+        case saved(Int)
+        /// Stored as this second, putting back a writing deleted on another
+        /// device while it was held here.
+        case putBack(Int)
+        /// A copy saved in a later second is stored: nothing written.
+        case newer
+        /// Deleted on this device while it was held: nothing written.
+        case notStored
+    }
+
+    /// A writing's stored second, for core's held save and its deletions.
+    static let writingSecondStatement = "SELECT last_modified FROM devotional_entries WHERE id = ?"
+
+    /// Saves an edit of a writing held in an editor, over the copy stored at
+    /// `base`, the second it was opened or last saved at. Checked, dated
+    /// after the stored copy and any deletion, written and recorded in one
+    /// transaction, by core's held save (`LampPersonalLedgerStore.saveHeld`),
+    /// as the Mac saves. Its own `lastModified` is not used: the save is
+    /// dated by the stamp. Deleted on another device meanwhile, the writing
+    /// is put back, as on the Mac: an edit made after a deletion arrived
+    /// wins. Deleted on this device, it isn't.
+    func saveHeldDevotionalEntry(_ entry: DevotionalEntry, over base: Int?) throws -> HeldWritingSave {
         try write { db in
-            if let stored = try DevotionalEntry.fetchOne(db, key: entry.id)?.lastModified, stored > (base ?? 0) {
-                return false
+            let savedAt = base ?? 0
+            let deletedHere = writingsDeletedHere[LampExactID(entry.id)].map { savedAt <= $0 } ?? false
+            let stored = try DevotionalEntry.exists(db, key: entry.id)
+            var second = 0
+            let outcome = try LampPersonalLedgerStore.saveHeld(
+                db, .devotional, entry.id, storedSecondStatement: Self.writingSecondStatement,
+                held: deletedHere ? .copy(savedAt: savedAt) : .copyOrNone(savedAt: savedAt),
+                now: Self.nowMilliseconds()
+            ) { stamp in
+                var dated = entry
+                second = Int(stamp / 1_000)
+                dated.lastModified = second
+                try dated.save(db)
             }
-            try entry.save(db)
-            try Self.recordPersonalPresence(db, .devotional, entry.id)
-            return true
+            switch outcome {
+            case .saved: return stored ? .saved(second) : .putBack(second)
+            case .newer: return .newer
+            case .notStored: return .notStored
+            }
         }
     }
 
-    func deleteDevotionalEntry(id: String) throws {
-        try dbQueue.write { db in
-            if try DevotionalEntry.deleteOne(db, key: id) {
-                try Self.recordPersonalDeletion(db, .devotional, id)
+    /// Saves a writing made here that no editor held, a new one or a copy:
+    /// dated after any copy stored and any deletion, as a held save is.
+    /// Returns the second it was stored as.
+    func saveNewDevotionalEntry(_ entry: DevotionalEntry) throws -> Int {
+        try write { db in
+            var second = 0
+            _ = try LampPersonalLedgerStore.saveHeld(
+                db, .devotional, entry.id, storedSecondStatement: Self.writingSecondStatement,
+                held: .nothing, now: Self.nowMilliseconds()
+            ) { stamp in
+                var dated = entry
+                second = Int(stamp / 1_000)
+                dated.lastModified = second
+                try dated.save(db)
             }
+            return second
         }
+    }
+
+    /// Deletes a writing the person deleted here. `copySavedAt` is the second
+    /// of the copy they deleted, as their list showed it: noted even when sync
+    /// took the row away first, so a save still on its way doesn't put back
+    /// what they deleted.
+    func deleteDevotionalEntry(id: String, copySavedAt: Int? = nil) throws {
+        try dbQueue.write { db in
+            guard try DevotionalEntry.exists(db, key: id) else {
+                if let copySavedAt { noteWritingDeletedHere(db, id, second: copySavedAt) }
+                return
+            }
+            try noteWritingDeletedHere(db, id)
+            try Self.recordWritingDeletion(db, id)
+            try DevotionalEntry.deleteOne(db, key: id)
+        }
+    }
+
+    /// Records the deletion of writing `id`, made here, after the save it
+    /// removes: read before its row goes.
+    static func recordWritingDeletion(_ db: Database, _ id: String) throws {
+        try LampPersonalLedgerStore.recordDeletion(
+            db, .devotional, id, storedSecondStatement: writingSecondStatement, now: nowMilliseconds()
+        )
+    }
+
+    /// A writing the person is deleting on this device, noted with the
+    /// second of the copy going, inside the write that deletes it. An undated
+    /// copy is noted as of now: an editor holding it was given the time it
+    /// opened it.
+    func noteWritingDeletedHere(_ db: Database, _ id: String) throws {
+        let second: Int? = try Row.fetchOne(db, sql: Self.writingSecondStatement, arguments: [id])?[0]
+        noteWritingDeletedHere(db, id, second: second ?? Int(Date().timeIntervalSince1970))
+    }
+
+    /// Noted once the write commits, so a deletion rolled back leaves no
+    /// note; still before any later write, so saves are judged in turn.
+    private func noteWritingDeletedHere(_ db: Database, _ id: String, second: Int) {
+        db.afterNextTransaction(onCommit: { [weak self] _ in
+            guard let self else { return }
+            let key = LampExactID(id)
+            self.writingsDeletedHere[key] = max(self.writingsDeletedHere[key] ?? .min, second)
+        })
     }
 
     func getDevotionalEntry(id: String) throws -> DevotionalEntry? {
@@ -4530,35 +4627,20 @@ extension ModuleDatabase {
         Int64((date.timeIntervalSince1970 * 1_000).rounded(.down))
     }
 
+    /// Records a save of the item, as core records it (`stampSet`).
     static func recordPersonalPresence(
         _ db: Database, _ kind: LampPersonalItemKind, _ key: String,
         at time: Int64 = nowMilliseconds()
     ) throws {
-        // Stamped now, but never at or before the deletion it undoes, as
-        // core stamps it (`stampSet`): a device whose clock is behind the one
-        // that recorded the deletion would otherwise write the item again
-        // and see it taken away at the next pass, everywhere.
-        try db.execute(sql: """
-            INSERT INTO personal_sync_ledger (kind, item_key, present_since) VALUES (?, ?, ?)
-            ON CONFLICT(kind, item_key) DO UPDATE SET
-                present_since = MAX(
-                    COALESCE(present_since, 0), excluded.present_since, COALESCE(deleted_at, 0) + 1
-                )
-            """, arguments: [kind.rawValue, key, time])
+        try LampPersonalLedgerStore.recordSave(db, kind, key, at: time)
     }
 
+    /// Records a deletion of the item, as core records it (`stampCleared`).
     static func recordPersonalDeletion(
         _ db: Database, _ kind: LampPersonalItemKind, _ key: String,
         at time: Int64 = nowMilliseconds()
     ) throws {
-        // And never at or before the save it undoes (`stampCleared`).
-        try db.execute(sql: """
-            INSERT INTO personal_sync_ledger (kind, item_key, deleted_at) VALUES (?, ?, ?)
-            ON CONFLICT(kind, item_key) DO UPDATE SET
-                deleted_at = MAX(
-                    COALESCE(deleted_at, 0), excluded.deleted_at, COALESCE(present_since, 0) + 1
-                )
-            """, arguments: [kind.rawValue, key, time])
+        try LampPersonalLedgerStore.recordDeletion(db, kind, key, at: time)
     }
 
     static func personalDeletionLedger(in db: Database) throws -> LampPersonalDeletionLedger {
