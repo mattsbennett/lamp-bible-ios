@@ -139,7 +139,9 @@ struct DevotionalPickerView: View {
 
     var body: some View {
         devotionalList
-        .background(LampTheme.groupedBackground.ignoresSafeArea())
+        // In the tool panel, the panel's own ground: a grouped screen's black
+        // there set the list off from the panel's header above it.
+        .background((inPanel ? LampTheme.panelBackground : LampTheme.groupedBackground).ignoresSafeArea())
         // Standalone, the list is the writing's home: its module as a large
         // title, switched from the title's own menu.
         .navigationTitle(Self.displayName(of: selectedModule))
@@ -469,6 +471,16 @@ struct DevotionalPickerView: View {
 
     // MARK: - Subviews
 
+    /// Shown in the tool panel, which picks a writing for itself.
+    private var inPanel: Bool { onSelect != nil }
+
+    /// The cards', the search field's and New Writing's fill: on the panel's
+    /// ground, a menu card's, as an ordinary card's is a shade darker than
+    /// that ground in dark and would not show.
+    private var fieldFill: Color {
+        inPanel ? LampTheme.menuCard : LampTheme.card
+    }
+
     /// The search field, and in the tool panel a new writing beside it.
     private var searchBar: some View {
         HStack(spacing: 10) {
@@ -479,7 +491,7 @@ struct DevotionalPickerView: View {
                         .font(.body.weight(.semibold))
                         .foregroundStyle(.primary)
                         .frame(width: 44, height: 44)
-                        .background(Color(.secondarySystemGroupedBackground), in: Circle())
+                        .background(fieldFill, in: Circle())
                         .contentShape(Circle())
                 }
                 .tint(.primary)
@@ -523,7 +535,7 @@ struct DevotionalPickerView: View {
         }
         .padding(.horizontal, 14)
         .frame(minHeight: 44)
-        .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+        .background(fieldFill, in: Capsule())
     }
 
     /// A new writing, on the bar's own glass in the text's colour, as the
@@ -555,7 +567,10 @@ struct DevotionalPickerView: View {
                     .foregroundColor(.secondary)
             }
             .padding()
+            // On a grouped screen's ground, opaque: over the tool panel's
+            // lighter one, the tint alone took Resolve under 4.5:1.
             .background(Color.orange.opacity(0.15))
+            .background(LampTheme.groupedBackground)
             .cornerRadius(8)
         }
         .buttonStyle(.plain)
@@ -747,7 +762,7 @@ struct DevotionalPickerView: View {
     /// neighbours.
     private var cardBackground: some View {
         RoundedRectangle(cornerRadius: LampTheme.Radius.card, style: .continuous)
-            .fill(LampTheme.card)
+            .fill(fieldFill)
             .padding(.horizontal, 16)
             .padding(.vertical, 4)
     }
@@ -1104,7 +1119,10 @@ struct DevotionalFilterChip: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
+        // On a grouped screen's ground, opaque: over the tool panel's
+        // lighter one, the tint alone took the label under 4.5:1.
         .background(Color.accentColor.opacity(0.1))
+        .background(LampTheme.groupedBackground)
         .foregroundColor(.accentColor)
         .cornerRadius(12)
     }
