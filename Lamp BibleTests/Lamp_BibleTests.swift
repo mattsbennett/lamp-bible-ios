@@ -4272,6 +4272,80 @@ final class SyncFileRecordTests: XCTestCase {
     }
 }
 
+final class LibraryRecordMappingTests: XCTestCase {
+    func testEveryCoreRecordFieldSurvivesDatabaseRoundTrip() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        let database = try ModuleDatabase(at: folder.appendingPathComponent("usermodules.db"))
+        let source = "folder:/test"
+        let path = "Notes/notes.lamp"
+        let record = LampSyncFileRecords.Record(
+            uploadedDigest: "digest", installedRevision: "installed", pendingRevision: "pending"
+        )
+
+        // Only Source.files goes through this mapping. The phone keeps each
+        // highlight set's module ID in highlight_sets.module_id.
+        func saveAndLoad(_ value: LampSyncFileRecords.Record, _ change: String) throws -> LampSyncFileRecords.Record {
+            var records = LampSyncFileRecords()
+            records.sources[source, default: .init()].files[path] = value
+            try database.saveLibraryRecords(records, source: source)
+            let loaded = try database.libraryRecords(source: source)
+            return try XCTUnwrap(loaded.record(path, in: source), "Missing record after \(change)")
+        }
+
+        func fields(_ value: LampSyncFileRecords.Record) throws -> [String: NSObject] {
+            let data = try JSONEncoder().encode(value)
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: NSObject])
+        }
+
+        let allowedOmissions: [String: String] = [:] // Codable key to reason
+        let expected = try fields(record)
+        let restored = try saveAndLoad(record, "initial save")
+        let actual = try fields(restored)
+        let defaults = try fields(.init())
+        // Synthesized Codable omits nil optionals. Mirror catches a new field
+        // even before the fixture supplies a non-default value for it.
+        let labels = Set(Mirror(reflecting: record).children.compactMap(\.label))
+        let unmatched = labels.subtracting(expected.keys).subtracting(allowedOmissions.keys)
+        XCTAssertTrue(unmatched.isEmpty, """
+            Unmatched Record Mirror labels \(unmatched.sorted()). Encoded keys \(expected.keys.sorted()).
+            Check for nil fixture values, renamed CodingKeys or property wrappers.
+            """)
+        for (key, reason) in allowedOmissions {
+            XCTAssertFalse(reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "Explain omitting Record.\(key)")
+        }
+        let keys = expected.keys.filter { allowedOmissions[$0] == nil }.sorted()
+        for key in keys {
+            XCTAssertNotEqual(expected[key], defaults[key], "Set Record.\(key) to a non-default value in the fixture")
+            XCTAssertEqual(actual[key], expected[key], "Record.\(key) did not survive saveLibraryRecords / libraryRecords")
+        }
+        if allowedOmissions.isEmpty {
+            XCTAssertEqual(restored, record)
+        }
+
+        func checkUpdate(_ key: String, to value: NSObject?, _ change: String) throws {
+            var input = expected
+            input[key] = value // Removing the key decodes an optional as nil.
+            let data = try JSONSerialization.data(withJSONObject: input)
+            let updated = try JSONDecoder().decode(LampSyncFileRecords.Record.self, from: data)
+            let result = try saveAndLoad(updated, "\(change) Record.\(key)")
+            let saved = try fields(result)
+            for field in keys {
+                XCTAssertEqual(saved[field], input[field], "Record.\(key) \(change) failed. Wrong value for \(field)")
+            }
+        }
+
+        // An existing row is saved only if the comparison notices a change.
+        // Restore the baseline so the previous clear can't trigger the next write.
+        for key in keys {
+            let original = try XCTUnwrap(expected[key] as? String, "Supply an alternate value for Record.\(key)")
+            try checkUpdate(key, to: "\(original)-new" as NSString, "set")
+            try checkUpdate(key, to: defaults[key], "clear")
+            try checkUpdate(key, to: expected[key], "restore")
+        }
+    }
+}
+
 final class LibrarySyncPathTests: XCTestCase {
     private func temporaryDirectory() throws -> URL {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
