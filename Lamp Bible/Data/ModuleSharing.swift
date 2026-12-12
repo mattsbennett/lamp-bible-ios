@@ -467,7 +467,7 @@ enum ModuleSharePresenter {
         share(name: name, requests: [.init(moduleID: moduleID, type: type, name: name)])
     }
 
-    static func share(name: String, requests: [ModuleSharing.Request]) {
+    static func share(name: String, requests: [ModuleSharing.Request], onShared: @escaping () -> Void = {}) {
         guard !requests.isEmpty, let presenter = topViewController() else { return }
         let waiting = UIAlertController(title: "Preparing \(name)…", message: nil, preferredStyle: .alert)
         var work: Task<Void, Never>?
@@ -499,17 +499,18 @@ enum ModuleSharePresenter {
                     if case .success(let batch) = result { batch.cleanup() }
                     return
                 }
-                finish(result, name: name, from: presenter)
+                finish(result, name: name, from: presenter, onShared: onShared)
             }
         }
     }
 
     private static func finish(
-        _ result: Result<ModuleSharing.PreparedBatch, Error>, name: String, from presenter: UIViewController
+        _ result: Result<ModuleSharing.PreparedBatch, Error>, name: String, from presenter: UIViewController,
+        onShared: @escaping () -> Void
     ) {
         switch result {
         case .success(let batch):
-            offer(batch) { question, answer in
+            offer(batch, onShared: onShared) { question, answer in
                 let alert = UIAlertController(title: question.title, message: question.message, preferredStyle: .alert)
                 alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in answer(false) })
                 alert.addAction(UIAlertAction(title: "Share Anyway", style: .default) { _ in answer(true) })
@@ -532,14 +533,24 @@ enum ModuleSharePresenter {
     /// stay available until the activity finishes or the sheet is dismissed.
     static func offer(
         _ batch: ModuleSharing.PreparedBatch,
+        onShared: @escaping () -> Void = {},
         confirm: ((title: String, message: String), @escaping (Bool) -> Void) -> Void,
-        present: @escaping ([URL], @escaping () -> Void) -> Void
+        present: @escaping ([URL], @escaping (Bool, Error?) -> Void) -> Void
     ) {
+        var answered = false
         func answer(_ agreed: Bool) {
-            if agreed {
-                present(batch.files, batch.cleanup)
-            } else {
+            guard !answered else { return }
+            answered = true
+            guard agreed else {
                 batch.cleanup()
+                return
+            }
+            var finished = false
+            present(batch.files) { completed, error in
+                guard !finished else { return }
+                finished = true
+                batch.cleanup()
+                if completed && error == nil { onShared() }
             }
         }
         if let question = batch.question {
@@ -549,9 +560,13 @@ enum ModuleSharePresenter {
         }
     }
 
-    private static func present(_ files: [URL], from presenter: UIViewController, completion: @escaping () -> Void) {
+    private static func present(
+        _ files: [URL], from presenter: UIViewController, completion: @escaping (Bool, Error?) -> Void
+    ) {
         let sheet = UIActivityViewController(activityItems: files, applicationActivities: nil)
-        sheet.completionWithItemsHandler = { _, _, _, _ in completion() }
+        sheet.completionWithItemsHandler = { _, completed, _, error in
+            Task { @MainActor in completion(completed, error) }
+        }
         if let popover = sheet.popoverPresentationController {
             popover.sourceView = presenter.view
             popover.sourceRect = CGRect(x: presenter.view.bounds.midX, y: presenter.view.bounds.midY, width: 0, height: 0)
