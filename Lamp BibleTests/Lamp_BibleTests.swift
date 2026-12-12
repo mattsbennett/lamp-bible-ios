@@ -4280,6 +4280,25 @@ final class LibrarySyncPathTests: XCTestCase {
         return folder
     }
 
+    func testDeletingADocumentHerePublishesALocalRemoval() throws {
+        let folder = try temporaryDirectory()
+        let database = try ModuleDatabase(at: folder.appendingPathComponent("usermodules.db"))
+        let documents = LampWritingDocumentStore(rootURL: folder.appendingPathComponent("WritingWorkspaces"))
+        let reviews = LampWritingReviewStore(rootURL: folder)
+        let writingID = UUID().uuidString
+        let name = "outline.md"
+        let seen = Data("Outline.".utf8)
+        XCTAssertTrue(try documents.write(seen, writingID: writingID, name: name, replacing: nil))
+        let watch = LampDocumentPublication.watch(try documents.url(writingID: writingID, name: name))
+
+        try LibrarySyncPass.deleteDocument(
+            writingID: writingID, name: name, seen: seen, source: nil, device: "iPhone",
+            documents: documents, reviews: reviews, database: database
+        )
+
+        XCTAssertEqual(watch.latest?.source, .localRemoval)
+    }
+
     func testRemovingABookWhoseIDStartsWithAMarkRecordsItsDeletion() throws {
         let database = try ModuleDatabase(at: temporaryDirectory().appendingPathComponent("usermodules.db"))
         let source = "folder:/test"
