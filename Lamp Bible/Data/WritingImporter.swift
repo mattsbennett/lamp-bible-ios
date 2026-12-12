@@ -189,15 +189,17 @@ enum WritingDropFolder {
     /// is a hidden placeholder the reading skips; ask for each, so the next
     /// look finds them. Whether any was still on its way.
     @discardableResult
-    private static func requestDownloads(in folder: URL) -> Bool {
+    static func requestDownloads(
+        in folder: URL,
+        downloadItem: (URL) throws -> Void = { try FileManager.default.startDownloadingUbiquitousItem(at: $0) }
+    ) -> Bool {
         let fileManager = FileManager.default
         guard let enumerator = fileManager.enumerator(at: folder, includingPropertiesForKeys: nil) else { return false }
         var pending = false
-        for case let url as URL in enumerator where url.pathExtension == "icloud" {
-            let name = url.deletingPathExtension().lastPathComponent
-            guard name.hasPrefix("."), name.count > 1 else { continue }
-            let real = url.deletingLastPathComponent().appendingPathComponent(String(name.dropFirst()))
-            try? fileManager.startDownloadingUbiquitousItem(at: real)
+        for case let url as URL in enumerator {
+            guard let name = ICloudModuleStorage.filenameForPlaceholder(url.lastPathComponent) else { continue }
+            let real = url.deletingLastPathComponent().appendingPathComponent(name)
+            try? downloadItem(real)
             pending = true
         }
         return pending

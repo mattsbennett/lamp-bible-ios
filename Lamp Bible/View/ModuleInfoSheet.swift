@@ -104,15 +104,14 @@ struct ModuleInfo {
     /// The module's own ID: a translation's row is listed under
     /// "translation-<id>".
     static func moduleID(of module: DisplayModule) -> String {
-        if module.type == .translation, module.id.hasPrefix("translation-") {
-            return String(module.id.dropFirst("translation-".count))
-        }
-        return module.id
+        DisplayModule.translationID(from: module.id, type: module.type) ?? module.id
     }
 
-    nonisolated static func read(_ module: DisplayModule, storage: ModuleStorage?) -> ModuleInfo {
+    nonisolated static func read(
+        _ module: DisplayModule, storage: ModuleStorage?, database: ModuleDatabase = .shared
+    ) -> ModuleInfo {
         let id = moduleID(of: module)
-        let record = (try? self.record(of: module, id: id)) ?? nil
+        let record = try? self.record(of: module, id: id, database: database)
         var info = ModuleInfo()
 
         func text(_ column: String) -> String? {
@@ -171,9 +170,9 @@ struct ModuleInfo {
         // The file this device syncs it as, found as deleting it finds it.
         // The phone's own record of the sync, beside core's of the module.
         if !module.isBundled, let storage, let endpoint = libraryEndpoint(for: storage) {
-            let folder = storage.directoryName(for: module.type)
-            let records = ((try? ModuleDatabase.shared.syncFileRecords(source: endpoint.librarySource)) ?? [])
-                .filter { $0.path.hasPrefix(folder + "/") && LampSyncFolderLayout.remoteModuleID(of: $0.path) == id }
+            let records = (try? database.syncFileRecords(
+                source: endpoint.librarySource, type: module.type, moduleID: id
+            )) ?? []
             info.details.append(Row(label: "sync", value: nil, isHeading: true))
             if records.isEmpty {
                 info.details.append(Row(label: "Library Path", value: nil))
@@ -194,7 +193,9 @@ struct ModuleInfo {
     /// Core's record of the module: a built-in one from the bundle's
     /// database, one of the person's from the phone's own, both in the
     /// shared layout core reads.
-    private nonisolated static func record(of module: DisplayModule, id: String) throws -> LampModuleRecord? {
+    private nonisolated static func record(
+        of module: DisplayModule, id: String, database: ModuleDatabase
+    ) throws -> LampModuleRecord? {
         let installed = LampInstalledModule(
             id: id, kind: module.type, name: module.name,
             abbreviation: module.type == .translation ? module.version : nil,
@@ -211,7 +212,6 @@ struct ModuleInfo {
             let tables = try bundled.read { try LampModuleRecord.tables(sharedLayoutIn: $0, kind: module.type, id: stored) }
             return LampModuleRecord(module: installed, storage: .bundled(database: file(at: URL(fileURLWithPath: path))), tables: tables)
         }
-        let database = ModuleDatabase.shared
         let tables = try database.read { try LampModuleRecord.tables(sharedLayoutIn: $0, kind: module.type, id: id) }
         return LampModuleRecord(module: installed, storage: .shared(database: file(at: database.fileURL)), tables: tables)
     }

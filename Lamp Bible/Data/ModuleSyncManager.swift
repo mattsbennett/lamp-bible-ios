@@ -385,6 +385,11 @@ class ModuleSyncManager: ObservableObject {
         try await importModuleFromFile(url: compiled.outputURL, moduleType: .translation)
     }
 
+    static func isCompressedModule(_ path: String) -> Bool {
+        let lowercased = path.lowercased()
+        return LampPath.hasSuffix(".lamp", in: lowercased) || LampPath.hasSuffix(".db.zlib", in: lowercased)
+    }
+
     /// `replacingUnchangedSince`: a highlight set taken in without merging
     /// is replaced only while its change count is still this, read in the
     /// replacement's own transaction; one edited since is merged instead,
@@ -406,15 +411,11 @@ class ModuleSyncManager: ObservableObject {
             fileHash: snapshot.revision,
             modificationDate: fileInfo.modificationDate
         )
-        // Check file extension to determine import method
-        let lowercasedPath = fileInfo.filePath.lowercased()
-        let isCompressedDb = lowercasedPath.hasSuffix(".lamp")
-            || lowercasedPath.hasSuffix(".db.zlib")
-        let fileExtension = (fileInfo.filePath as NSString).pathExtension.lowercased()
 
         // Only module files the library holds, one per module: a .lamp, or
         // the uncompressed SQLite an import may hand over.
-        guard fileExtension == "db" || isCompressedDb else {
+        let fileExtension = (fileInfo.filePath as NSString).pathExtension.lowercased()
+        guard fileExtension == "db" || Self.isCompressedModule(fileInfo.filePath) else {
             throw ModuleSyncError.importFailed("Not a module file: \(fileInfo.filePath)")
         }
         try validateRemoteSQLiteIdentity(
@@ -481,9 +482,7 @@ class ModuleSyncManager: ObservableObject {
         defer { try? FileManager.default.removeItem(at: folder) }
         let tempURL = folder.appendingPathComponent("module.sqlite")
 
-        // Decompress if it's a compressed file (.lamp or .db.zlib)
-        let lowercasedPath = fileInfo.filePath.lowercased()
-        if lowercasedPath.hasSuffix(".lamp") || lowercasedPath.hasSuffix(".db.zlib") {
+        if Self.isCompressedModule(fileInfo.filePath) {
             try unpackModule(data, to: tempURL)
         } else {
             try data.write(to: tempURL)

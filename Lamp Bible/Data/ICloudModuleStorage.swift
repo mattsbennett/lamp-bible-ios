@@ -29,10 +29,16 @@ class ICloudModuleStorage: ModuleStorage {
     }
 
     private static func canonicalModuleFilename(_ name: String) -> String? {
-        if name.hasPrefix("."), name.hasSuffix(".icloud") {
-            return String(name.dropFirst().dropLast(".icloud".count))
-        }
-        return name.hasPrefix(".") ? nil : name
+        name.unicodeScalars.first == "." ? filenameForPlaceholder(name) : name
+    }
+
+    /// A leading mark in the real name joins the placeholder's dot into
+    /// one Character. Strip only the bytes iCloud added.
+    static func filenameForPlaceholder(_ name: String) -> String? {
+        let suffix = ".icloud"
+        guard let file = LampPath.removingPrefix(".", from: name),
+              LampPath.hasSuffix(suffix, in: file), file.utf8.count > suffix.utf8.count else { return nil }
+        return String(decoding: file.utf8.dropLast(suffix.utf8.count), as: UTF8.self)
     }
 
     private func placeholderURL(for fileURL: URL) -> URL {
@@ -165,16 +171,14 @@ class ICloudModuleStorage: ModuleStorage {
             return false
         }
 
-        var fileName = url.lastPathComponent.lowercased()
-        if fileName.hasPrefix("."), fileName.hasSuffix(".icloud") {
-            fileName.removeFirst()
-            fileName.removeLast(".icloud".count)
-        }
-
-        return fileName.hasSuffix(".json")
-            || fileName.hasSuffix(".db")
-            || fileName.hasSuffix(".db.zlib")
-            || fileName.hasSuffix(".lamp")
+        // A hidden module still counts as existing content, even though
+        // only a placeholder is listed under another name.
+        let name = url.lastPathComponent.lowercased()
+        let fileName = canonicalModuleFilename(name) ?? name
+        return LampPath.hasSuffix(".json", in: fileName)
+            || LampPath.hasSuffix(".db", in: fileName)
+            || LampPath.hasSuffix(".db.zlib", in: fileName)
+            || LampPath.hasSuffix(".lamp", in: fileName)
     }
 
     func directoryURL(for type: ModuleType) -> URL? {
