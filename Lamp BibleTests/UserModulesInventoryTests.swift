@@ -1,0 +1,262 @@
+import Foundation
+import GRDB
+import LampCore
+import LampModuleKit
+import XCTest
+@testable import Lamp_Bible
+
+/// Only usermodules.db converges. The phone's separate UserData/user.db
+/// stays in service for settings and the userSettings part of the bundle.
+enum UserModulesInventory {
+    enum Destination {
+        // A compiled table in Modules/<key>.lamp and its Databases/<key>.sqlite copy.
+        case module(String, of: ModuleType, filling: [String: String] = [:])
+        case userData(String, dropping: [String: String] = [:]) // LampLibrary's UserData.sqlite
+        case file(String, dropping: [String: String])
+        case stays(String)
+        case dropped(String)
+        case undecided(String, compiledContent: String? = nil)
+    }
+
+    // ModuleSyncManager copies series_meta by explicit SQL outside CompiledModuleLanding.
+    static let seriesColumns = [
+        "id", "name", "abbreviation", "description", "editor", "publisher", "testament", "language", "website",
+        "editor_preface_json", "introduction_json", "abbreviations_json", "bibliography_json", "volumes_json"
+    ]
+
+    private static let shadows = ["config", "data", "docsize", "idx"]
+    private static let tables: [String: Destination] = {
+        let unused = Destination.dropped("never written: created in c551c62, no writer in any version")
+        // The content table is known. Treat the registry decision identically
+        // for all four, even though quiz_modules has no separate install stamps.
+        let registry = "Where does the phone keep its registration for this module, including any path, hash and dates?"
+        let translationID = "The containing translation_meta.id supplies the translation_id at import."
+        var tables: [String: Destination] = [
+            "grdb_migrations": .dropped("GRDB migration history describes only the phone schema."),
+            "sqlite_sequence": .dropped("SQLite maintains each destination's own row ID counters."),
+
+            "modules": .undecided("""
+                \(registry) Dictionary metadata goes to module_metadata. Other read-only kinds
+                carry their own metadata. Core lacks a registry for additional editable modules.
+                """, compiledContent: "module_metadata"),
+            "quiz_modules": .undecided(registry, compiledContent: "quiz_modules"),
+            "quiz_questions": .module("quiz_questions", of: .quiz),
+            "plans": .undecided(registry, compiledContent: "plans"),
+            "plan_days": .module("plan_days", of: .plan),
+            "book_modules": .module("book_modules", of: .book),
+            "book_sections": .module("book_sections", of: .book),
+            "dictionary_entries": .module("dictionary_entries", of: .dictionary),
+            "dictionary_articles": .module("dictionary_articles", of: .dictionary),
+            "commentary_series": .module("series_meta", of: .commentary),
+            "commentary_books": .module("commentary_books", of: .commentary),
+            "commentary_units": .module("commentary_units", of: .commentary),
+            "commentary_front_matter": .module("commentary_front_matter", of: .commentary),
+            "translations": .undecided(registry, compiledContent: "translation_meta"),
+            "translation_books": .module("books", of: .translation, filling: [
+                "translation_id": translationID,
+                "book_number": "The compiled books.id is the number. The phone prefixes its own id with the translation."
+            ]),
+            "translation_verses": .module("verses", of: .translation, filling: ["translation_id": translationID]),
+            "translation_headings": .module("headings", of: .translation, filling: ["translation_id": translationID]),
+
+            "note_entries": .undecided("""
+                The notes collection goes to UserData.sqlite personal_notes. How will core
+                keep other editable notes modules separate from that collection?
+                """),
+            "devotional_entries": .undecided("""
+                The writing collection goes to UserData.sqlite personal_devotionals.
+                Other editable modules, series_id and related_ids lack a mapping.
+                """),
+            "devotional_media": unused,
+            "devotional_publications": unused,
+            "devotional_subscriptions": unused,
+            "devotional_collection_changes": .dropped("""
+                Local cache invalidation counters. Core starts fresh with personal_revisions
+                and builds its own export caches.
+                """),
+            "highlight_sets": .undecided("module_id has no column in core; where does a set's module live, including with sync off?"),
+            // Both highlights and highlight_themes depend on the undecided highlight_sets via set_id.
+            "highlights": .userData("highlights"),
+            "highlight_themes": .userData("highlight_themes", dropping: [
+                "id": "Derived from set_id, color and style, the composite primary key in core."
+            ]),
+            // Also carries keys for other modules' notes, whose note_entries destination is undecided.
+            "personal_sync_ledger": .userData("personal_sync_ledger"),
+
+            "sync_file_records": .file(".lamp-sync-file-records.json", dropping: [
+                "updated_at": "Local bookkeeping. Core keeps the digest and both revisions by source and path."
+            ]),
+            "sync_pending_manifest_changes": .undecided("""
+                .lamp-sync-removed-modules.json records removal times by path. It lacks
+                the source and revision of a deletion and the queued writes and replacements.
+                """),
+            "sync_pending_module_publications": .undecided("""
+                A request to publish can predate any upload. Core's pendingRevision
+                describes a completed upload. Where do outstanding requests go?
+                """),
+            "sync_pending_module_conflicts": .undecided("""
+                How do module-scoped local and cloud copies map to UserData.sqlite
+                sync_conflicts keys and payload_json?
+                """),
+            "sync_backend_transition": .undecided("""
+                SyncCoordinator restores the previous provider from this journal.
+                Where will it recover an interrupted switch after the old store retires?
+                """)
+        ]
+
+        // Enumerate the exact FTS5 families here independently of sqlite_master.
+        // Only the writing index stores a copy of the content. All others index
+        // external rows. Even an unexpected shadow table must fail the guard.
+        let indexes = [
+            "translation_verses_fts", "dictionary_fts", "dictionary_articles_fts",
+            "commentary_units_fts", "commentary_front_matter_fts", "book_sections_fts",
+            "note_fts", "devotional_entries_fts"
+        ]
+        for index in indexes {
+            tables[index] = .dropped("Search is rebuilt from the migrated content.")
+            for suffix in shadows {
+                tables["\(index)_\(suffix)"] = .dropped("FTS5 builds this shadow table for \(index).")
+            }
+        }
+        tables["devotional_entries_fts_content"] = .dropped("FTS5 copy of fields from devotional_entries.")
+        return tables
+    }()
+
+    // SearchIndexRepair swaps external-content indexes. Only these names
+    // may be present or absent independently of the migration version.
+    private static let leftovers: Set<LampExactID> = {
+        var names = Set<LampExactID>()
+        for index in ExternalContentSearchIndex.all {
+            for phase in ["rebuild", "stale"] {
+                let base = "\(index.name)_\(phase)"
+                names.insert(LampExactID(base))
+                for suffix in shadows { names.insert(LampExactID("\(base)_\(suffix)")) }
+            }
+        }
+        return names
+    }()
+
+    static func checked(in db: Database) throws -> [String: Destination] {
+        let names = try String.fetchAll(db, sql: "SELECT name FROM sqlite_master WHERE type = 'table'")
+        let actual = Set(names.map(LampExactID.init))
+        let listed = Set(tables.keys.map(LampExactID.init))
+        var result = tables
+        for table in actual.subtracting(listed).sorted() {
+            if leftovers.contains(table) {
+                result[table.string] = .dropped("repair leftovers, cleared by clearLeftovers")
+            } else {
+                XCTFail("Missing usermodules.db inventory entry for \(table)")
+            }
+        }
+        for table in listed.subtracting(actual).sorted() {
+            XCTFail("Stale usermodules.db inventory entry for \(table)")
+        }
+        return result
+    }
+}
+
+final class UserModulesInventoryTests: XCTestCase {
+    func testEveryMigratedTableHasAnInventoryEntry() throws {
+        let store = try UserModulesFixture.empty(in: self)
+        _ = try store.read { try UserModulesInventory.checked(in: $0) }
+    }
+
+    func testInterruptedRepairLeavesOnlyDisposableTables() throws {
+        let store = try UserModulesFixture.empty(in: self)
+        try store.write { db in
+            let index = ExternalContentSearchIndex.dictionary
+            for phase in ["rebuild", "stale"] {
+                try db.execute(sql: index.createIndexSQL(named: "\(index.name)_\(phase)"))
+            }
+            let inventory = try UserModulesInventory.checked(in: db)
+            for phase in ["rebuild", "stale"] {
+                for suffix in ["", "_config", "_data", "_docsize", "_idx"] {
+                    let table = "dictionary_fts_\(phase)\(suffix)"
+                    guard case .dropped? = inventory[table] else {
+                        XCTFail("Unclassified repair table \(table)")
+                        continue
+                    }
+                }
+            }
+        }
+    }
+
+    func testDestinationsExistInCore() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let folder = store.fileURL.deletingLastPathComponent()
+        let library = LampLibrary(rootURL: folder.appendingPathComponent("library"))
+        _ = try await library.highlightSets() // Creates UserData.sqlite in this temporary library.
+        let userData = try DatabaseQueue(path: folder.appendingPathComponent("library/UserData.sqlite").path)
+        let columns = try await userData.read { db in
+            let names = try String.fetchAll(db, sql: "SELECT name FROM sqlite_master WHERE type = 'table'")
+            return try Dictionary(uniqueKeysWithValues: names.map { name in
+                (name, Set(try db.columns(in: name).map(\.name)))
+            })
+        }
+        // A series has its own compiler, outside LampModuleCompiledSchema.
+        let series = try UserModulesFixture.compileSeries(in: folder)
+        let sqlite = folder.appendingPathComponent("series.sqlite")
+        try LampZlib.decompress(fileAt: series.outputURL, to: sqlite)
+        let seriesDB = try DatabaseQueue(path: sqlite.path)
+        let seriesColumns = try await seriesDB.read { db in
+            let names = ["series_meta", "commentary_books", "commentary_units", "commentary_front_matter"]
+            return try Dictionary(uniqueKeysWithValues: names.map { name in
+                (name, Set(try db.columns(in: name).map(\.name)))
+            })
+        }
+        try store.read { db in
+            for (table, destination) in try UserModulesInventory.checked(in: db) {
+                func checkColumns(_ kept: Set<String>, except reasons: [String: String], in name: String) throws {
+                    let phone = Set(try db.columns(in: table).map(\.name))
+                    XCTAssertEqual(phone.subtracting(kept), Set(reasons.keys), "\(table) → \(name)")
+                    for (column, reason) in reasons {
+                        XCTAssertFalse(reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "\(table).\(column)")
+                    }
+                }
+                switch destination {
+                case .module(let name, let kind, let filling):
+                    if kind == .commentary && name == "series_meta" {
+                        XCTAssertEqual(table, "commentary_series")
+                        let copied = Set(UserModulesInventory.seriesColumns)
+                        XCTAssertEqual(seriesColumns[name], copied)
+                        try checkColumns(copied, except: filling, in: name)
+                        continue
+                    }
+                    let target = "\(kind.rawValue)/\(name)"
+                    let landing = try XCTUnwrap(CompiledModuleLanding.table(name, of: kind), target)
+                    XCTAssertEqual(landing.destination, table, target)
+                    let shape = try XCTUnwrap(LampModuleCompiledSchema.tables(for: kind).first { $0.table == name }, target)
+                    try checkColumns(Set(shape.columns), except: filling, in: target)
+                    if kind == .commentary {
+                        // Check the series compiler's narrower shape as well as a single volume's.
+                        let kept = try XCTUnwrap(seriesColumns[name], target)
+                        var differences = ["module_id": "A series file takes its module ID from series_meta.id."]
+                        if name == "commentary_books" {
+                            differences["series_full"] = "Filled from series_meta.name."
+                            differences["series_abbrev"] = "Filled from series_meta.abbreviation."
+                            differences["description"] = "Only a separately compiled volume holds a book description."
+                        }
+                        try checkColumns(kept, except: differences, in: "series/\(name)")
+                    }
+                case .undecided(_, .some(let name)):
+                    // The compiled content is known even while the phone's registration is undecided.
+                    XCTAssertTrue(ModuleType.allCases.contains { kind in
+                        CompiledModuleLanding.table(name, of: kind)?.destination == table
+                            && LampModuleCompiledSchema.tables(for: kind).contains { $0.table == name }
+                    }, "\(table) has no compiled destination \(name)")
+                case .userData(let name, let dropped):
+                    let kept = try XCTUnwrap(columns[name], "No UserData table \(name) for \(table)")
+                    try checkColumns(kept, except: dropped, in: name)
+                case .file(let name, let dropped):
+                    XCTAssertEqual(table, "sync_file_records")
+                    XCTAssertEqual(name, LampSyncFileRecords.filename)
+                    // sources[source].files[path] holds uploadedDigest, installedRevision and pendingRevision.
+                    try checkColumns(["source", "path", "uploaded_digest", "last_revision", "pending_revision"],
+                                     except: dropped, in: name)
+                case .undecided, .stays, .dropped:
+                    break
+                }
+            }
+        }
+    }
+}
