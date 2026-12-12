@@ -4563,6 +4563,16 @@ extension ModuleDatabase {
         }
     }
 
+    /// The files synced for one module. IDs that differ only in Unicode
+    /// form are distinct in the database and on the server.
+    func syncFileRecords(source: String, type: ModuleType, moduleID: String) throws -> [SyncFileRecord] {
+        let prefix = type.libraryFolder + "/"
+        return try syncFileRecords(source: source).filter {
+            LampPath.removingPrefix(prefix, from: $0.path) != nil
+                && LampExactID.same(LampSyncFolderLayout.remoteModuleID(of: $0.path), moduleID)
+        }
+    }
+
     /// After uploading this device's export: recorded here, and queued for
     /// the pass's settings bundle.
     func recordSyncUpload(

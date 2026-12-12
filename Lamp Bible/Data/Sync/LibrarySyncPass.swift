@@ -601,18 +601,20 @@ struct LibrarySyncPass {
     /// walk names each file under /private/var though Documents is under
     /// /var, so both are standardized before one is taken from the other, as
     /// core takes a book's pictures.
-    nonisolated static func mediaFiles(in documents: URL, directory: String) -> [String: URL] {
+    nonisolated static func mediaFiles(
+        in documents: URL, directory: String, under prefix: String? = nil
+    ) -> [String: URL] {
         let root = documents.appendingPathComponent(directory, isDirectory: true)
         guard let files = FileManager.default.enumerator(
             at: root, includingPropertiesForKeys: [.isRegularFileKey]
         ) else { return [:] }
-        let prefix = root.standardizedFileURL.path + "/"
         var media: [String: URL] = [:]
         for case let url as URL in files
         where (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
-            let path = url.standardizedFileURL.path
-            guard path.hasPrefix(prefix) else { continue }
-            media["\(directory)/\(path.dropFirst(prefix.count))"] = url
+            guard let relative = LampPath.relativePath(of: url, under: root) else { continue }
+            let path = "\(directory)/\(relative)"
+            if let prefix, LampPath.removingPrefix(prefix, from: path) == nil { continue }
+            media[path] = url
         }
         return media
     }
@@ -1391,19 +1393,26 @@ actor PhonePassLibrary: LampSyncPassLibrary {
 
     // MARK: Taking a module in
 
+    static func moduleFileInfo(for path: String) -> ModuleFileInfo? {
+        guard let type = LibrarySyncPass.moduleType(of: path),
+              let id = LampSyncFolderLayout.remoteModuleID(of: path),
+              let fileName = LampPath.removingPrefix(type.libraryFolder + "/", from: path) else { return nil }
+        return ModuleFileInfo(id: id, type: type, filePath: fileName, fileHash: nil, modificationDate: nil)
+    }
+
     /// Returns what this device holds at the path afterwards, as it would
     /// publish it, for an editable collection taken in whole; nil when that
     /// is the bytes that arrived. `merging` when both sides changed it;
     /// otherwise the copy here is as last agreed, and is simply replaced,
     /// unless it was edited while the pass ran.
     private func installModule(_ path: String, from url: URL, merging: Bool) async throws -> String? {
-        guard let type = LibrarySyncPass.moduleType(of: path),
-              let id = LampSyncFolderLayout.remoteModuleID(of: path) else { return nil }
+        guard let fileInfo = Self.moduleFileInfo(for: path) else { return nil }
         if keptOffForItsID(path) {
             print("[LibrarySync] \(path) kept off this device: its ID is a collection's or another module's here")
             return nil
         }
-        let fileName = String(path.dropFirst(storage.directoryName(for: type).count + 1))
+        let type = fileInfo.type
+        let id = fileInfo.id
         let data = try Data(contentsOf: url, options: .alwaysMapped)
         let editable = [ModuleType.notes, .devotional, .highlights].contains(type)
         // The first pass after the switch has no records, so every installed
@@ -1435,7 +1444,6 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             agreedAt = try? database.devotionalCollectionChanges(moduleID: id)
             editedDuringPass = !(try database.getHighlightSets(forModule: id).isEmpty)
         }
-        let fileInfo = ModuleFileInfo(id: id, type: type, filePath: fileName, fileHash: nil, modificationDate: nil)
         if try await modules.importRemoteModuleSnapshot(
             fileInfo: fileInfo, type: type,
             snapshot: LampSyncRemoteFile(data: data, revision: nil), storage: storage,
@@ -2002,8 +2010,7 @@ extension LibrarySyncPass {
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let directory = LampSyncFolderLayout.devotionalMediaDirectory
         let own = "\(directory)/\(moduleID)/\(writingID)/"
-        return mediaFiles(in: documents, directory: directory).contains { path, url in
-            guard path.hasPrefix(own) else { return false }
+        return mediaFiles(in: documents, directory: directory, under: own).contains { path, url in
             guard let digest = try? LampSyncContentRevision.digest(forFileAt: url) else { return true }
             return unsent(path, digest: digest)
         }
@@ -2070,20 +2077,19 @@ extension ModuleSyncManager {
     ) async {
         guard let storage else { return }
         if let endpoint = libraryEndpoint(for: storage), await LibrarySyncPass.isInUse(at: endpoint) {
-            let source = endpoint.librarySource
-            let folder = endpoint.directoryName(for: type)
-            let synced = ((try? ModuleDatabase.shared.syncFileRecords(source: source)) ?? []).map(\.path)
-                .filter {
-                    $0.hasPrefix(folder + "/")
-                        && LampSyncFolderLayout.remoteModuleID(of: $0) == moduleId
-                        && LampSyncLocalDeletion.target(of: $0).isAllowed
-                }
-            // Only what this device synced: a path it never had a record of
-            // is not its to tombstone.
-            for path in synced {
-                try? ModuleDatabase.shared.recordSyncLocalDeletion(source: source, path: path)
-            }
+            Self.recordModuleRemoval(type: type, moduleId: moduleId, source: endpoint.librarySource, database: .shared)
             await LibrarySyncPass.schedule(on: endpoint)
+        }
+    }
+
+    /// Only what this device synced: a path it never had a record of
+    /// is not its to tombstone.
+    static func recordModuleRemoval(
+        type: ModuleType, moduleId: String, source: String, database: ModuleDatabase
+    ) {
+        let records = (try? database.syncFileRecords(source: source, type: type, moduleID: moduleId)) ?? []
+        for record in records where LampSyncLocalDeletion.target(of: record.path).isAllowed {
+            try? database.recordSyncLocalDeletion(source: source, path: record.path)
         }
     }
 }

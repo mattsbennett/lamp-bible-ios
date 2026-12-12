@@ -187,6 +187,13 @@ struct DisplayModule: Identifiable {
         source == .bundled
     }
 
+    /// A leading mark in the translation ID can join the list prefix's
+    /// hyphen into one Character. Remove only the prefix's bytes.
+    static func translationID(from displayID: String, type: ModuleType) -> String? {
+        guard type == .translation else { return nil }
+        return LampPath.removingPrefix("translation-", from: displayID)
+    }
+
     /// The default notes or writings module: the one file every note or
     /// every writing syncs in. It resets rather than deletes, so each entry
     /// goes as its own deletion and no device takes the whole collection.
@@ -1425,8 +1432,7 @@ struct ModuleManagerView: View {
         do {
             // An imported translation is listed as "translation-<id>" but
             // kept, and synced, under its own id.
-            if module.type == .translation, module.id.hasPrefix("translation-") {
-                let translationId = String(module.id.dropFirst("translation-".count))
+            if let translationId = DisplayModule.translationID(from: module.id, type: module.type) {
                 // Read before the deletion: after it, a default that only
                 // this module answered to resolves to nothing.
                 let wasDefault = UserDatabase.shared.getSettings().readerTranslation == translationId

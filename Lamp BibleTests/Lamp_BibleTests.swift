@@ -4272,6 +4272,178 @@ final class SyncFileRecordTests: XCTestCase {
     }
 }
 
+final class LibrarySyncPathTests: XCTestCase {
+    private func temporaryDirectory() throws -> URL {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        return folder
+    }
+
+    func testRemovingABookWhoseIDStartsWithAMarkRecordsItsDeletion() throws {
+        let database = try ModuleDatabase(at: temporaryDirectory().appendingPathComponent("usermodules.db"))
+        let source = "folder:/test"
+        let id = "\u{301}x"
+        let book = "Books/\(id).lamp"
+        for path in [book, "Dictionaries/\(id).lamp"] {
+            try database.recordSyncUpload(source: source, path: path, digest: "d", revision: "r", replacing: nil)
+        }
+
+        ModuleSyncManager.recordModuleRemoval(type: .book, moduleId: id, source: source, database: database)
+
+        XCTAssertEqual(Array(try database.pendingManifestDeletions(source: source).keys), [book])
+    }
+
+    func testRemovingABookDeletesOnlyTheExactFormOfItsID() throws {
+        let database = try ModuleDatabase(at: temporaryDirectory().appendingPathComponent("usermodules.db"))
+        let source = "folder:/test"
+        let removed = "Books/\u{E9}.lamp"
+        let kept = "Books/e\u{301}.lamp"
+        for path in [removed, kept] {
+            try database.recordSyncUpload(source: source, path: path, digest: "d", revision: "r", replacing: nil)
+        }
+
+        ModuleSyncManager.recordModuleRemoval(type: .book, moduleId: "\u{E9}", source: source, database: database)
+
+        // Read the rows directly: a String-keyed dictionary takes the two paths for one.
+        let deletions = try database.pendingManifestChanges(source: source).filter { $0.change == .delete }
+        XCTAssertEqual(deletions.map { LampExactID($0.path) }, [LampExactID(removed)])
+        XCTAssertNotNil(try database.syncFileRecord(source: source, path: kept))
+    }
+
+    func testTranslationIDKeepsTheMarkAfterTheListPrefix() {
+        let displayID = "translation-\u{301}x"
+        XCTAssertEqual(DisplayModule.translationID(from: displayID, type: .translation), "\u{301}x")
+        XCTAssertNil(DisplayModule.translationID(from: displayID, type: .book))
+        XCTAssertNil(DisplayModule.translationID(from: "x", type: .translation))
+    }
+
+    func testModuleInfoShowsTheIDAndPathOfATranslationStartingWithAMark() throws {
+        let folder = try temporaryDirectory()
+        let database = try ModuleDatabase(at: folder.appendingPathComponent("usermodules.db"))
+        let storage = ICloudModuleStorage(documentsURL: folder)
+        let module = DisplayModule(from: Module(
+            id: "translation-\u{301}x", type: .translation, name: "Translation", filePath: "\u{301}x.lamp"
+        ))
+        let path = "Translations/\u{301}x.lamp"
+        try database.recordSyncUpload(
+            source: ICloudLibraryStorage.librarySource, path: path, digest: "d", revision: "r", replacing: nil
+        )
+
+        let info = ModuleInfo.read(module, storage: storage, database: database)
+
+        XCTAssertEqual(info.details.first { $0.label == "ID" }?.value, "\u{301}x")
+        XCTAssertEqual(info.details.first { $0.label == "Library Path" }?.value, path)
+    }
+
+    func testModuleInfoFindsOnlyTheExactBookPath() throws {
+        let folder = try temporaryDirectory()
+        let database = try ModuleDatabase(at: folder.appendingPathComponent("usermodules.db"))
+        let storage = ICloudModuleStorage(documentsURL: folder)
+        let ids = ["\u{301}x", "\u{E9}", "e\u{301}"]
+        for id in ids {
+            try database.recordSyncUpload(
+                source: ICloudLibraryStorage.librarySource, path: "Books/\(id).lamp",
+                digest: "d", revision: "r", replacing: nil
+            )
+        }
+
+        for id in ids {
+            let module = DisplayModule(from: Module(id: id, type: .book, name: "Book", filePath: "\(id).lamp"))
+            let info = ModuleInfo.read(module, storage: storage, database: database)
+            let paths = info.details.filter { $0.label == "Library Path" }.compactMap(\.value)
+            XCTAssertEqual(paths.map { LampExactID($0) }, [LampExactID("Books/\(id).lamp")])
+        }
+    }
+
+    func testWritingDropFolderRequestsTheFullNameBehindAPlaceholder() throws {
+        let folder = try temporaryDirectory()
+        try Data().write(to: folder.appendingPathComponent(".\u{301}x.md.icloud"))
+        try Data().write(to: folder.appendingPathComponent("visible.icloud"))
+        var requested: [String] = []
+
+        let pending = WritingDropFolder.requestDownloads(in: folder) { requested.append($0.lastPathComponent) }
+
+        XCTAssertTrue(pending)
+        XCTAssertEqual(requested, ["\u{301}x.md"])
+    }
+
+    func testAWritingsPictureCanStartWithAMark() throws {
+        let database = ModuleDatabase.shared
+        let moduleID = "\u{301}collection-\(UUID().uuidString)"
+        let writingID = UUID().uuidString
+        let source = "folder:/\(UUID().uuidString)"
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let media = "\(LampSyncFolderLayout.devotionalMediaDirectory)/\(moduleID)"
+        let folder = documents.appendingPathComponent(media, isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: folder)
+            try? database.saveLibraryRecords(LampSyncFileRecords(), source: source)
+            try? database.deleteModule(id: moduleID)
+            try? database.write { db in
+                try db.execute(sql: "DELETE FROM devotional_collection_changes WHERE module_id = ?", arguments: [moduleID])
+            }
+        }
+
+        // The collection is already up, so only a picture of this writing can make it wait.
+        let module = Module(
+            id: moduleID, type: .devotional, name: "Writings", filePath: "\(moduleID).lamp", isEditable: true
+        )
+        try database.saveModule(module)
+        let exported = try ModuleSyncManager.shared.exportDevotionalModuleToSQLite(module)
+        var records = LampSyncFileRecords()
+        records.recordInstall(
+            "\(ModuleType.devotional.libraryFolder)/\(moduleID).lamp", in: source,
+            revision: "r", digest: LibrarySyncPass.digest(exported)
+        )
+        try database.saveLibraryRecords(records, source: source)
+
+        let picture = Data([1])
+        func addPicture(to id: String, named name: String) throws {
+            let own = folder.appendingPathComponent(id, isDirectory: true)
+            try FileManager.default.createDirectory(at: own, withIntermediateDirectories: true)
+            try picture.write(to: own.appendingPathComponent(name))
+        }
+        try addPicture(to: writingID + "-other", named: "map.png")
+        XCTAssertFalse(LibrarySyncPass.hasUnsentWriting(writingID, inModule: moduleID, source: source))
+        try addPicture(to: writingID, named: "\u{301}map.png")
+        XCTAssertTrue(LibrarySyncPass.hasUnsentWriting(writingID, inModule: moduleID, source: source))
+
+        records.recordInstall(
+            "\(media)/\(writingID)/\u{301}map.png", in: source,
+            revision: "p", digest: LampSyncContentRevision.digest(for: picture)
+        )
+        try database.saveLibraryRecords(records, source: source)
+        XCTAssertFalse(LibrarySyncPass.hasUnsentWriting(writingID, inModule: moduleID, source: source))
+    }
+
+    func testABookKeepsItsLibraryPathWhenInstalled() throws {
+        let path = "Books/\u{301}x.lamp"
+        let file = try XCTUnwrap(PhonePassLibrary.moduleFileInfo(for: path))
+        XCTAssertEqual(file.id, "\u{301}x")
+        XCTAssertEqual("\(file.type.libraryFolder)/\(file.filePath)", path)
+    }
+
+    func testCompressedModuleExtensionsAfterAnArabicNumberSign() {
+        XCTAssertTrue(ModuleSyncManager.isCompressedModule("x\u{600}.lamp"))
+        XCTAssertTrue(ModuleSyncManager.isCompressedModule("x\u{600}.DB.ZLIB"))
+        XCTAssertFalse(ModuleSyncManager.isCompressedModule("x\u{600}.lamp.tmp"))
+    }
+
+    func testICloudFindsAndListsAPlaceholderWhoseModuleNameStartsWithAMark() async throws {
+        let documents = try temporaryDirectory()
+        let notes = documents.appendingPathComponent("Notes")
+        try FileManager.default.createDirectory(at: notes, withIntermediateDirectories: true)
+        let name = "\u{301}x\u{600}.lamp"
+        try Data().write(to: notes.appendingPathComponent(".\(name).icloud"))
+        let storage = ICloudModuleStorage(documentsURL: documents, downloadItem: { try Data([1]).write(to: $0) })
+
+        XCTAssertEqual(ICloudModuleStorage.inspectExistingContent(documentsURL: documents), .hasContent)
+        let files = try await storage.listFiles(path: "Notes")
+        XCTAssertEqual(files.map(\.name), [name])
+    }
+}
+
 // MARK: - Design B pass
 
 /// A WebDAV server holding the library as files, with strong revisions and
