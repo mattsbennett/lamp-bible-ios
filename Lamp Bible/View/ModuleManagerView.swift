@@ -37,6 +37,7 @@ struct CommentarySeriesGroup: Identifiable {
     let seriesAbbrev: String?
     let books: [CommentaryBook]
     let isBundled: Bool
+    let bookNamesByNumber: [Int: String]
 
     var bookCount: Int { books.count }
 
@@ -48,29 +49,48 @@ struct CommentarySeriesGroup: Identifiable {
 
     var editor: String? { series?.editor }
 
+    func bookName(for book: CommentaryBook) -> String {
+        bookNamesByNumber[book.bookNumber] ?? "Unknown"
+    }
+
     var bookNames: String {
-        books.prefix(3).compactMap { book in
-            return (try? BundledModuleDatabase.shared.getBook(id: book.bookNumber))?.name
-        }.joined(separator: ", ") + (books.count > 3 ? "..." : "")
+        books.prefix(3).compactMap { bookNamesByNumber[$0.bookNumber] }.joined(separator: ", ")
+            + (books.count > 3 ? "..." : "")
+    }
+
+    var shareRequests: [ModuleSharing.Request] {
+        guard !isBundled else { return [] }
+        return ModuleSharing.Request.distinct(books.map { book in
+            // A file holding several volumes is named as the series, as the
+            // volume's own Share names it.
+            let volumes = books.filter { LampExactID.same($0.moduleId, book.moduleId) }.count
+            return .init(moduleID: book.moduleId, type: .commentary,
+                         name: volumes > 1 ? displayName : book.title ?? bookNamesByNumber[book.bookNumber] ?? book.moduleId)
+        })
     }
 
     /// Initialize with full series metadata (new schema)
-    init(id: String, series: CommentarySeries, books: [CommentaryBook], isBundled: Bool) {
+    init(id: String, series: CommentarySeries, books: [CommentaryBook], isBundled: Bool, bookNamesByNumber: [Int: String]) {
         self.id = id
         self.series = series
         self.seriesFull = series.name
         self.seriesAbbrev = series.abbreviation
         self.books = books
+        self.bookNamesByNumber = bookNamesByNumber
         self.isBundled = isBundled
     }
 
     /// Initialize with legacy schema (series_full from books)
-    init(id: String, seriesFull: String, seriesAbbrev: String?, books: [CommentaryBook], isBundled: Bool) {
+    init(
+        id: String, seriesFull: String, seriesAbbrev: String?, books: [CommentaryBook],
+        isBundled: Bool, bookNamesByNumber: [Int: String]
+    ) {
         self.id = id
         self.series = nil
         self.seriesFull = seriesFull
         self.seriesAbbrev = seriesAbbrev
         self.books = books
+        self.bookNamesByNumber = bookNamesByNumber
         self.isBundled = isBundled
     }
 }
@@ -85,6 +105,13 @@ struct DictionarySeriesGroup: Identifiable {
     var moduleCount: Int { modules.count }
 
     var displayName: String { seriesName }
+
+    var shareRequests: [ModuleSharing.Request] {
+        ModuleSharing.Request.distinct(modules.compactMap { module in
+            guard !module.isBundled else { return nil }
+            return .init(moduleID: module.id, type: .dictionary, name: module.name)
+        })
+    }
 
     var moduleNames: String {
         modules.map { $0.name }.joined(separator: ", ")
@@ -208,7 +235,12 @@ struct ModuleManagerView: View {
     @State private var selectedCommentarySeries: CommentarySeriesGroup? = nil
     @State private var selectedDictionarySeries: DictionarySeriesGroup? = nil
     @State private var selectedBookModule: DisplayModule? = nil
-    @State private var selectedQuiz: QuizModule? = nil
+    private struct ListedQuiz: Identifiable {
+        let quiz: QuizModule
+        let isBundled: Bool
+        var id: String { quiz.id }
+    }
+    @State private var selectedQuiz: ListedQuiz? = nil
 
     // Markdown export
     @State private var showingMarkdownExportPicker: Bool = false
@@ -788,7 +820,7 @@ struct ModuleManagerView: View {
         }
     }
 
-    private var filteredQuizzes: [(quiz: QuizModule, isBundled: Bool)] {
+    private var filteredQuizzes: [ListedQuiz] {
         // Only show when type is nil (all) or quiz
         guard selectedType == nil || selectedType == .quiz else {
             return []
@@ -796,11 +828,12 @@ struct ModuleManagerView: View {
 
         switch selectedSource {
         case .bundled:
-            return bundledQuizzes.map { ($0, true) }
+            return bundledQuizzes.map { ListedQuiz(quiz: $0, isBundled: true) }
         case .user:
-            return userQuizzes.map { ($0, false) }
+            return userQuizzes.map { ListedQuiz(quiz: $0, isBundled: false) }
         case .all:
-            return bundledQuizzes.map { ($0, true) } + userQuizzes.map { ($0, false) }
+            return bundledQuizzes.map { ListedQuiz(quiz: $0, isBundled: true) }
+                + userQuizzes.map { ListedQuiz(quiz: $0, isBundled: false) }
         }
     }
 
@@ -847,13 +880,11 @@ struct ModuleManagerView: View {
                         DictionarySeriesRow(
                             series: series,
                             missing: missingMember.flatMap { missing(.dictionary, $0.id) },
-                            missingName: missingMember?.name
+                            missingName: missingMember?.name,
+                            onShare: ModuleSharePresenter.seriesAction(name: series.displayName, requests: series.shareRequests),
+                            onOpen: { selectedDictionarySeries = series }
                         )
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                selectedDictionarySeries = series
-                            }
-                            .listRowSeparator(isLast ? .hidden : .visible, edges: .bottom)
+                        .listRowSeparator(isLast ? .hidden : .visible, edges: .bottom)
                     }
                     // Individual dictionaries below
                     ForEach(Array(filteredDictionaries.enumerated()), id: \.element.id) { index, displayModule in
@@ -867,16 +898,14 @@ struct ModuleManagerView: View {
             if !filteredCommentarySeries.isEmpty {
                 Section(header: Text("Commentaries").lampSectionHeader()) {
                     ForEach(Array(filteredCommentarySeries.enumerated()), id: \.element.id) { index, series in
+                        let requests = series.shareRequests
                         CommentarySeriesRow(
                             series: series,
-                            missing: series.isBundled ? nil
-                                : Set(series.books.map(\.moduleId)).sorted().lazy.compactMap { missing(.commentary, $0) }.first
+                            missing: requests.lazy.compactMap { missing(.commentary, $0.moduleID) }.first,
+                            onShare: ModuleSharePresenter.seriesAction(name: series.displayName, requests: requests),
+                            onOpen: { selectedCommentarySeries = series }
                         )
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                selectedCommentarySeries = series
-                            }
-                            .listRowSeparator(index == filteredCommentarySeries.count - 1 ? .hidden : .visible, edges: .bottom)
+                        .listRowSeparator(index == filteredCommentarySeries.count - 1 ? .hidden : .visible, edges: .bottom)
                     }
                 }
             }
@@ -887,9 +916,14 @@ struct ModuleManagerView: View {
             if !filteredPlans.isEmpty {
                 Section(header: Text("Reading Plans").lampSectionHeader()) {
                     ForEach(Array(filteredPlans.enumerated()), id: \.element.plan.id) { index, item in
-                        PlanRow(plan: item.plan, isBundled: item.isBundled, onDelete: item.isBundled ? nil : {
-                            Task { await deletePlan(item.plan) }
-                        }, missing: item.isBundled ? nil : missing(.plan, item.plan.id))
+                        PlanRow(
+                            plan: item.plan, isBundled: item.isBundled,
+                            onShare: ModuleSharePresenter.action(
+                                moduleID: item.plan.id, type: .plan, name: item.plan.name, isBundled: item.isBundled
+                            ),
+                            onDelete: item.isBundled ? nil : { Task { await deletePlan(item.plan) } },
+                            missing: item.isBundled ? nil : missing(.plan, item.plan.id)
+                        )
                         .listRowSeparator(index == filteredPlans.count - 1 ? .hidden : .visible, edges: .bottom)
                     }
                 }
@@ -901,12 +935,15 @@ struct ModuleManagerView: View {
             if !filteredQuizzes.isEmpty {
                 Section(header: Text("Quizzes").lampSectionHeader()) {
                     ForEach(Array(filteredQuizzes.enumerated()), id: \.element.quiz.id) { index, item in
-                        QuizRow(quiz: item.quiz, isBundled: item.isBundled, missing: item.isBundled ? nil : missing(.quiz, item.quiz.id))
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                selectedQuiz = item.quiz
-                            }
-                            .listRowSeparator(index == filteredQuizzes.count - 1 ? .hidden : .visible, edges: .bottom)
+                        QuizRow(
+                            quiz: item.quiz, isBundled: item.isBundled,
+                            missing: item.isBundled ? nil : missing(.quiz, item.quiz.id),
+                            onShare: ModuleSharePresenter.action(
+                                moduleID: item.quiz.id, type: .quiz, name: item.quiz.name, isBundled: item.isBundled
+                            ),
+                            onOpen: { selectedQuiz = item }
+                        )
+                        .listRowSeparator(index == filteredQuizzes.count - 1 ? .hidden : .visible, edges: .bottom)
                     }
                 }
             }
@@ -928,8 +965,8 @@ struct ModuleManagerView: View {
                 Task { await deleteDictionaryModule(module) }
             })
         }
-        .sheet(item: $selectedQuiz) { quiz in
-            QuizDetailView(quiz: quiz)
+        .sheet(item: $selectedQuiz) { item in
+            QuizDetailView(quiz: item.quiz, isBundled: item.isBundled)
         }
         .fullScreenCover(item: $selectedBookModule) { module in
             BookModuleView(moduleId: module.id)
@@ -969,12 +1006,10 @@ struct ModuleManagerView: View {
                 }
             },
             // By kind: a book marked editable is still one someone installed.
-            onShare: (displayModule.isBundled || !ModuleSharing.canShare(displayModule.type)) ? nil : {
-                ModuleSharePresenter.share(
-                    moduleID: ModuleInfo.moduleID(of: displayModule), type: displayModule.type,
-                    name: displayModule.name
-                )
-            },
+            onShare: ModuleSharePresenter.action(
+                moduleID: ModuleInfo.moduleID(of: displayModule), type: displayModule.type,
+                name: displayModule.name, isBundled: displayModule.isBundled
+            ),
             onDelete: (displayModule.isBundled || displayModule.isDefaultCollection) ? nil : {
                 if let userModule = displayModule.userModule {
                     Task { await deleteModule(userModule) }
@@ -1207,10 +1242,11 @@ struct ModuleManagerView: View {
 
         // Load commentary series groups (bundled + user)
         var allCommentaryGroups: [CommentarySeriesGroup] = []
+        let bookNames = Dictionary(((try? bundledDb.getAllBooks()) ?? []).map { ($0.id, $0.name) }) { first, _ in first }
 
         // Load bundled commentaries
         do {
-            var booksInSeries = Set<String>()
+            var booksInSeries = Set<LampExactID>()
 
             // Try new schema first: commentary_series table
             if bundledDb.hasCommentarySeriesTable() {
@@ -1219,13 +1255,13 @@ struct ModuleManagerView: View {
                     let books = try bundledDb.getBundledCommentaryBooks(forSeriesId: series.id)
                     if !books.isEmpty {
                         for book in books {
-                            booksInSeries.insert(book.id)
+                            booksInSeries.insert(LampExactID(book.id))
                         }
                         let group = CommentarySeriesGroup(
                             id: "bundled-\(series.id)",
                             series: series,
                             books: books.sorted { $0.bookNumber < $1.bookNumber },
-                            isBundled: true
+                            isBundled: true, bookNamesByNumber: bookNames
                         )
                         allCommentaryGroups.append(group)
                     }
@@ -1235,7 +1271,7 @@ struct ModuleManagerView: View {
             // Also check for books not assigned to any series (via series_full grouping)
             let allBundledBooks = try bundledDb.getAllBundledCommentaryBooks()
             var remainingSeriesDict: [String: [CommentaryBook]] = [:]
-            for book in allBundledBooks where !booksInSeries.contains(book.id) {
+            for book in allBundledBooks where !booksInSeries.contains(LampExactID(book.id)) {
                 let seriesKey = book.seriesFull ?? "Unknown Series"
                 remainingSeriesDict[seriesKey, default: []].append(book)
             }
@@ -1245,7 +1281,7 @@ struct ModuleManagerView: View {
                     seriesFull: key,
                     seriesAbbrev: books.first?.seriesAbbrev,
                     books: books.sorted { $0.bookNumber < $1.bookNumber },
-                    isBundled: true
+                    isBundled: true, bookNamesByNumber: bookNames
                 )
             }
             allCommentaryGroups.append(contentsOf: remainingGroups)
@@ -1256,15 +1292,17 @@ struct ModuleManagerView: View {
         // Load user commentaries
         do {
             // First check for series in commentary_series table
+            var booksWithSeries = Set<LampExactID>()
             let userSeries = try database.getAllCommentarySeries()
             for series in userSeries {
                 let books = try database.getCommentaryBooksForSeries(seriesId: series.id)
                 if !books.isEmpty {
+                    booksWithSeries.formUnion(books.map { LampExactID($0.id) })
                     let group = CommentarySeriesGroup(
                         id: "user-\(series.id)",
                         series: series,
                         books: books.sorted { $0.bookNumber < $1.bookNumber },
-                        isBundled: false
+                        isBundled: false, bookNamesByNumber: bookNames
                     )
                     allCommentaryGroups.append(group)
                 }
@@ -1272,13 +1310,10 @@ struct ModuleManagerView: View {
 
             // Also load any legacy user commentaries that use series_full instead of series_id
             let allUserBooks = try database.getAllCommentaryBooks()
-            let booksWithSeries = Set(userSeries.flatMap { series in
-                (try? database.getCommentaryBooksForSeries(seriesId: series.id))?.map { $0.id } ?? []
-            })
 
             // Group remaining books by series_full
             var legacySeriesDict: [String: [CommentaryBook]] = [:]
-            for book in allUserBooks where !booksWithSeries.contains(book.id) {
+            for book in allUserBooks where !booksWithSeries.contains(LampExactID(book.id)) {
                 let seriesKey = book.seriesFull ?? "Unknown Series"
                 legacySeriesDict[seriesKey, default: []].append(book)
             }
@@ -1289,7 +1324,7 @@ struct ModuleManagerView: View {
                     seriesFull: key,
                     seriesAbbrev: books.first?.seriesAbbrev,
                     books: books.sorted { $0.bookNumber < $1.bookNumber },
-                    isBundled: false
+                    isBundled: false, bookNamesByNumber: bookNames
                 )
             }
             allCommentaryGroups.append(contentsOf: legacyGroups)
@@ -2018,6 +2053,7 @@ struct HighlightSetModuleRow: View {
 struct PlanRow: View {
     let plan: Plan
     var isBundled: Bool = true
+    var onShare: (() -> Void)? = nil
     var onDelete: (() -> Void)? = nil
     var missing: MissingModule? = nil
 
@@ -2032,25 +2068,32 @@ struct PlanRow: View {
                 isBundled: isBundled,
                 description: plan.planDescription
             )
-            Spacer()
+            Spacer(minLength: 0)
 
             if let missing {
                 MissingModuleMark(missing: missing, name: plan.name, onDelete: onDelete)
             }
 
-            // Delete action for user plans
-            if !isBundled, let onDelete = onDelete {
+            if !isBundled, onShare != nil || onDelete != nil {
                 Menu {
-                    Button(role: .destructive) {
-                        showingDeleteConfirmation = true
-                    } label: {
-                        Label("Delete", systemImage: "trash")
+                    if let onShare {
+                        Button("Share", systemImage: "square.and.arrow.up", action: onShare)
+                    }
+                    if onDelete != nil {
+                        Button(role: .destructive) {
+                            showingDeleteConfirmation = true
+                        } label: {
+                            Label("Delete", systemImage: "trash")
+                        }
                     }
                 } label: {
                     Image(systemName: "ellipsis")
-                        .foregroundStyle(.secondary)
+                        .font(.title3)
+                        .foregroundColor(Color(uiColor: .label))
                         .padding(8)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.borderless)
             }
         }
         .padding(.vertical, 4)
@@ -2069,14 +2112,67 @@ struct PlanRow: View {
     }
 }
 
+/// The menu and missing-module mark are siblings of the detail button,
+/// so using either leaves the detail sheet closed.
+private struct ModuleDetailRow<Content: View>: View {
+    let onOpen: () -> Void
+    let onShare: (() -> Void)?
+    let shareTitle: LocalizedStringKey
+    let missing: MissingModule?
+    let missingName: String?
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 14) {
+            Button(action: onOpen) {
+                HStack(alignment: .top, spacing: 14) {
+                    content()
+                    Spacer(minLength: 0)
+                    // With a menu beside it, the menu takes the chevron's
+                    // place, as on the other rows: a tap still opens it.
+                    if onShare == nil {
+                        Image(systemName: "chevron.right")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 12)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if let missing {
+                MissingModuleMark(missing: missing, name: missingName ?? missing.fileName)
+            }
+            if let onShare {
+                Menu {
+                    Button(shareTitle, systemImage: "square.and.arrow.up", action: onShare)
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.title3)
+                        .foregroundColor(Color(uiColor: .label))
+                        .padding(8)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+}
+
 struct QuizRow: View {
     let quiz: QuizModule
-    var isBundled: Bool = true
-    var missing: MissingModule? = nil
+    let isBundled: Bool
+    let missing: MissingModule?
+    let onShare: (() -> Void)?
+    let onOpen: () -> Void
 
     var body: some View {
         let ageGroupCount = quiz.ageGroups.count
-        HStack(alignment: .top, spacing: 14) {
+        ModuleDetailRow(
+            onOpen: onOpen, onShare: onShare, shareTitle: "Share", missing: missing, missingName: quiz.name
+        ) {
             ModuleTile(type: .quiz)
             ModuleRowText(
                 title: quiz.name,
@@ -2084,26 +2180,14 @@ struct QuizRow: View {
                 isBundled: isBundled,
                 description: quiz.description
             )
-            Spacer()
-
-            if let missing {
-                MissingModuleMark(missing: missing, name: quiz.name)
-            }
-
-            Image(systemName: "chevron.right")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .padding(.top, 12)
         }
-        .padding(.vertical, 4)
     }
 }
 
 struct QuizDetailView: View {
     let quiz: QuizModule
+    let isBundled: Bool
     @Environment(\.dismiss) var dismiss
-
-    private let bundledDb = BundledModuleDatabase.shared
 
     @State private var ageGroupLabels: [String] = []
     @State private var questionCount: Int = 0
@@ -2145,20 +2229,28 @@ struct QuizDetailView: View {
                 }
             }
             .task {
-                let groups: [String]
-                if quiz.isBundled {
-                    groups = (try? bundledDb.getQuizQuestionAgeGroups(moduleId: quiz.id)) ?? []
-                    questionCount = (try? bundledDb.getQuizQuestionCount(moduleId: quiz.id)) ?? 0
-                    availableDays = (try? bundledDb.getQuizDays(moduleId: quiz.id)) ?? []
-                } else {
-                    let userDb = ModuleDatabase.shared
-                    groups = (try? userDb.getQuizQuestionAgeGroups(moduleId: quiz.id)) ?? []
-                    questionCount = (try? userDb.getQuizQuestionCount(moduleId: quiz.id)) ?? 0
-                    availableDays = (try? userDb.getQuizDays(moduleId: quiz.id)) ?? []
-                }
-                ageGroupLabels = groups.map { formatAgeGroup($0) }
+                let details = await Self.readDetails(id: quiz.id, isBundled: isBundled)
+                guard !Task.isCancelled else { return }
+                ageGroupLabels = details.groups.map { formatAgeGroup($0) }
+                questionCount = details.count
+                availableDays = details.days
             }
         }
+    }
+
+    @concurrent nonisolated private static func readDetails(
+        id: String, isBundled: Bool
+    ) async -> (groups: [String], count: Int, days: [Int]) {
+        if isBundled {
+            let db = BundledModuleDatabase.shared
+            return ((try? db.getQuizQuestionAgeGroups(moduleId: id)) ?? [],
+                    (try? db.getQuizQuestionCount(moduleId: id)) ?? 0,
+                    (try? db.getQuizDays(moduleId: id)) ?? [])
+        }
+        let db = ModuleDatabase.shared
+        return ((try? db.getQuizQuestionAgeGroups(moduleId: id)) ?? [],
+                (try? db.getQuizQuestionCount(moduleId: id)) ?? 0,
+                (try? db.getQuizDays(moduleId: id)) ?? [])
     }
 }
 
@@ -2335,8 +2427,14 @@ struct CommentarySeriesRow: View {
     let series: CommentarySeriesGroup
     var missing: MissingModule? = nil
 
+    let onShare: (() -> Void)?
+    let onOpen: () -> Void
+
     var body: some View {
-        HStack(alignment: .top, spacing: 14) {
+        ModuleDetailRow(
+            onOpen: onOpen, onShare: onShare, shareTitle: "Share Series",
+            missing: missing, missingName: nil
+        ) {
             ModuleTile(type: .commentary, abbreviation: series.abbreviation)
             ModuleRowText(
                 title: series.displayName,
@@ -2344,19 +2442,7 @@ struct CommentarySeriesRow: View {
                 isBundled: series.isBundled,
                 description: series.publisher ?? series.bookNames
             )
-            Spacer()
-
-            if let missing {
-                // The volume, not the series: the rest of it is there.
-                MissingModuleMark(missing: missing, name: missing.fileName)
-            }
-
-            Image(systemName: "chevron.right")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .padding(.top, 12)
         }
-        .padding(.vertical, 4)
     }
 }
 
@@ -2382,15 +2468,16 @@ struct CommentarySeriesDetailView: View {
                     ForEach(Array(series.books.enumerated()), id: \.element.id) { index, book in
                         // A series installed as one file holds every volume:
                         // shared from any of them, it goes whole, and says so.
-                        let wholeSeries = series.books.filter { $0.moduleId == book.moduleId }.count > 1
-                        CommentaryBookRow(book: book, sharesWholeSeries: wholeSeries, onShare: series.isBundled ? nil : {
-                            ModuleSharePresenter.share(
+                        let wholeSeries = series.books.filter { LampExactID.same($0.moduleId, book.moduleId) }.count > 1
+                        CommentaryBookRow(
+                            book: book, bookName: series.bookName(for: book), sharesWholeSeries: wholeSeries,
+                            onShare: ModuleSharePresenter.action(
                                 moduleID: book.moduleId, type: .commentary,
-                                name: wholeSeries ? series.displayName : book.title ?? series.displayName
-                            )
-                        }, onDelete: onDelete != nil ? {
-                            bookToDelete = book
-                        } : nil)
+                                name: wholeSeries ? series.displayName : book.title ?? series.displayName,
+                                isBundled: series.isBundled
+                            ),
+                            onDelete: onDelete != nil ? { bookToDelete = book } : nil
+                        )
                         .listRowSeparator(index == series.books.count - 1 ? .hidden : .visible, edges: .bottom)
                     }
                 }
@@ -2426,7 +2513,7 @@ struct CommentarySeriesDetailView: View {
                 }
             } message: {
                 if let book = bookToDelete {
-                    let bookName = (try? BundledModuleDatabase.shared.getBook(id: book.bookNumber))?.name ?? "Unknown"
+                    let bookName = series.bookName(for: book)
                     Text("Delete \"\(bookName)\" from \(series.displayName)?\n\nThis will permanently delete this commentary book. This cannot be undone.")
                 }
             }
@@ -2527,15 +2614,12 @@ struct SeriesMetadataRow: View {
 
 struct CommentaryBookRow: View {
     let book: CommentaryBook
+    let bookName: String
     /// The volume is one of a series installed as one file, which Share
     /// sends whole.
     var sharesWholeSeries = false
     var onShare: (() -> Void)? = nil
     var onDelete: (() -> Void)?
-
-    private var bookName: String {
-        (try? BundledModuleDatabase.shared.getBook(id: book.bookNumber))?.name ?? "Unknown"
-    }
 
     var body: some View {
         HStack {
@@ -2604,8 +2688,14 @@ struct DictionarySeriesRow: View {
     /// The member that is missing, by name: the rest of the series is there.
     var missingName: String? = nil
 
+    let onShare: (() -> Void)?
+    let onOpen: () -> Void
+
     var body: some View {
-        HStack(alignment: .top, spacing: 14) {
+        ModuleDetailRow(
+            onOpen: onOpen, onShare: onShare, shareTitle: "Share Series",
+            missing: missing, missingName: missingName
+        ) {
             ModuleTile(type: .dictionary)
             ModuleRowText(
                 title: series.displayName,
@@ -2613,18 +2703,7 @@ struct DictionarySeriesRow: View {
                 isBundled: series.modules.allSatisfy { $0.isBundled },
                 description: series.moduleNames
             )
-            Spacer()
-
-            if let missing {
-                MissingModuleMark(missing: missing, name: missingName ?? missing.fileName)
-            }
-
-            Image(systemName: "chevron.right")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .padding(.top, 12)
         }
-        .padding(.vertical, 4)
     }
 }
 
@@ -2641,9 +2720,9 @@ struct DictionarySeriesDetailView: View {
         NavigationStack {
             List {
                 ForEach(Array(series.modules.enumerated()), id: \.element.id) { index, module in
-                    DictionaryModuleRow(module: module) {
+                    DictionaryModuleRow(module: module, onDelete: onDelete == nil ? nil : {
                         moduleToDelete = module
-                    }
+                    })
                     .listRowSeparator(index == series.modules.count - 1 ? .hidden : .visible, edges: .bottom)
                 }
             }
@@ -2725,8 +2804,7 @@ struct DictionaryModuleRow: View {
 
             Spacer()
 
-            // Show delete menu for non-bundled modules
-            if !module.isBundled, onDelete != nil {
+            if !module.isBundled {
                 Menu {
                     Button {
                         ModuleSharePresenter.share(
@@ -2735,10 +2813,10 @@ struct DictionaryModuleRow: View {
                     } label: {
                         Label("Share", systemImage: "square.and.arrow.up")
                     }
-                    Button(role: .destructive) {
-                        onDelete?()
-                    } label: {
-                        Label("Delete", systemImage: "trash")
+                    if let onDelete {
+                        Button(role: .destructive, action: onDelete) {
+                            Label("Delete", systemImage: "trash")
+                        }
                     }
                 } label: {
                     Image(systemName: "ellipsis")
