@@ -15074,6 +15074,183 @@ extension CompiledModuleLandingTests {
     }
 }
 
+final class ModuleShareSelectionTests: XCTestCase {
+    private func module(_ type: ModuleType, _ id: String, bundled: Bool = false) -> DisplayModule {
+        if bundled { return DisplayModule(id: id, name: id, type: type, description: nil) }
+        return DisplayModule(from: Module(id: id, type: type, name: id, filePath: "\(id).lamp"))
+    }
+
+    private func dictionaries(_ id: String, _ members: [DisplayModule]) -> DictionarySeriesGroup {
+        DictionarySeriesGroup(id: "user-\(id)", seriesName: id, modules: members)
+    }
+
+    private func commentaries(_ id: String, _ files: [String], bundled: Bool = false) -> CommentarySeriesGroup {
+        let books = files.enumerated().map { CommentaryBook(moduleId: $0.element, bookNumber: $0.offset + 1) }
+        return CommentarySeriesGroup(
+            id: "user-legacy-\(id)", seriesFull: id, seriesAbbrev: nil, books: books,
+            isBundled: bundled, bookNamesByNumber: [:]
+        )
+    }
+
+    private func quiz(_ id: String) -> QuizModule {
+        QuizModule(id: id, planId: "some-plan", name: "Quiz", ageGroupsJson: "[]")
+    }
+
+    func testEligibility() {
+        let builtIn = module(.dictionary, "Built In", bundled: true)
+        let mixed = dictionaries("Mixed", [builtIn, module(.dictionary, "mine")])
+        let plan = Plan(id: "reading", name: "Plan")
+        let highlight = HighlightSetDisplay(
+            id: "set", set: HighlightSet(id: "set", moduleId: "h", name: "Set", translationId: "t"),
+            module: Module(id: "h", type: .highlights, name: "Highlights", filePath: "h.lamp"),
+            translationName: "Translation", highlightCount: 1
+        )
+        let library = ModuleLibrarySnapshot(
+            modules: [
+                module(.translation, "translation-t"), module(.dictionary, "d"), module(.book, "b"),
+                module(.translation, "translation-t", bundled: true), module(.dictionary, "d", bundled: true),
+                module(.book, "b", bundled: true),
+                module(.notes, "n"), module(.devotional, "w"),
+                module(.notes, LampSyncLocalDeletion.notesCollectionID),
+                module(.devotional, LampSyncLocalDeletion.writingCollectionID)
+            ],
+            commentarySeriesGroups: [
+                commentaries("Series", ["c"]), commentaries("Empty", []), commentaries("Bundled", ["bc"], bundled: true)
+            ],
+            dictionarySeriesGroups: [mixed, dictionaries("Empty", []), dictionaries("Bundled", [builtIn])],
+            highlightSets: [highlight],
+            bundledPlans: [plan], userPlans: [plan], bundledQuizzes: [quiz("q")], userQuizzes: [quiz("q")]
+        )
+        let sections = library.sections()
+        let rows = sections.flatMap(\.rows)
+        XCTAssertEqual(rows.count, 21)
+        XCTAssertEqual(Set(rows.map(\.id)).count, rows.count)
+        var selection = ModuleShareSelection()
+        for row in rows { selection.toggle(row) }
+        let checked = rows.filter { selection.contains($0) }
+        XCTAssertEqual(checked.map(\.id), [
+            .module(.translation, LampExactID("translation-t"), bundled: false),
+            .dictionaries(LampExactID("user-Mixed")),
+            .module(.dictionary, LampExactID("d"), bundled: false),
+            .commentaries(LampExactID("user-legacy-Series"), legacy: true),
+            .module(.book, LampExactID("b"), bundled: false),
+            .plan(LampExactID("reading"), bundled: false),
+            .quiz(LampExactID("q"), bundled: false)
+        ])
+        let requests = selection.batch(in: sections).requests
+        XCTAssertEqual(requests.map(\.type), [.translation, .dictionary, .dictionary, .commentary, .book, .plan, .quiz])
+        XCTAssertEqual(requests.map(\.moduleID), ["t", "mine", "d", "c", "b", "reading", "q"])
+        for row in checked { selection.toggle(row) }
+        XCTAssertFalse(selection.batch(in: sections).canShare)
+    }
+
+    func testExactRowAndFileIdentity() {
+        let first = "café"
+        let second = "cafe\u{301}"
+        let legacy = commentaries("A", ["legacy"])
+        let modern = CommentarySeriesGroup(
+            id: legacy.id, series: CommentarySeries(id: "legacy-A", name: "A", abbreviation: "A"),
+            books: [CommentaryBook(moduleId: "modern", bookNumber: 1)], isBundled: false, bookNamesByNumber: [:]
+        )
+        let library = ModuleLibrarySnapshot(
+            modules: [
+                module(.translation, "translation-\u{301}t"), module(.book, "translation-\u{301}t"),
+                module(.dictionary, first), module(.dictionary, second), module(.book, first)
+            ],
+            commentarySeriesGroups: [legacy, modern],
+            dictionarySeriesGroups: [dictionaries("legacy-A", [module(.dictionary, "member")])],
+            userPlans: [Plan(id: first, name: "Plan")], userQuizzes: [quiz(first)]
+        )
+        let sections = library.sections()
+        let rows = sections.flatMap(\.rows)
+        XCTAssertEqual(Set(rows.map(\.id)).count, 10)
+        var selection = ModuleShareSelection()
+        for row in rows {
+            XCTAssertFalse(selection.contains(row))
+            selection.toggle(row)
+        }
+        let requests = selection.batch(in: sections).requests
+        let ids = ["\u{301}t", "member", first, second, "legacy", "modern", "translation-\u{301}t", first, first, first]
+        XCTAssertEqual(requests.map { LampExactID($0.moduleID) }, ids.map { LampExactID($0) })
+        XCTAssertEqual(requests.suffix(3).map(\.type), [.book, .plan, .quiz])
+    }
+
+    func testBatchFollowsListOrderAndSharesEachFileOnce() {
+        let member = module(.dictionary, "café")
+        let library = ModuleLibrarySnapshot(
+            modules: [
+                module(.book, member.id), module(.dictionary, "cafe\u{301}"), member,
+                module(.translation, "translation-t")
+            ],
+            commentarySeriesGroups: [commentaries("A", ["z", "z", "a"]), commentaries("B", ["a", "a", "b"])],
+            dictionarySeriesGroups: [
+                dictionaries("First", [member, member]), dictionaries("Second", [member, module(.dictionary, "d")])
+            ],
+            userPlans: [Plan(id: "reading", name: "Plan")], userQuizzes: [quiz("quiz")]
+        )
+        let sections = library.sections()
+        let rows = sections.flatMap(\.rows)
+        XCTAssertEqual(rows.count, 9)
+        var selection = ModuleShareSelection()
+        for row in rows.reversed() { selection.toggle(row) }
+        let requests = selection.batch(in: sections).requests
+        let ids = ["t", "café", "d", "cafe\u{301}", "z", "a", "b", "café", "reading", "quiz"]
+        XCTAssertEqual(requests.map { LampExactID($0.moduleID) }, ids.map { LampExactID($0) })
+        XCTAssertEqual(requests.first { $0.moduleID == "a" }?.name, "a")
+    }
+
+    func testFiltersKeepChecksAndReloadUsesCurrentMembers() throws {
+        let builtIn = module(.dictionary, "bundled", bundled: true)
+        var library = ModuleLibrarySnapshot(
+            modules: [module(.book, "book")],
+            dictionarySeriesGroups: [dictionaries("Mixed", [builtIn, module(.dictionary, "old")])]
+        )
+        let original = library.sections()
+        var selection = ModuleShareSelection()
+        for row in original.flatMap(\.rows) { selection.toggle(row) }
+        let hidden = library.sections(source: .bundled)
+        let disabled = try XCTUnwrap(hidden.first?.rows.first)
+        XCTAssertFalse(selection.contains(disabled))
+        selection.toggle(disabled)
+        XCTAssertFalse(selection.batch(in: hidden).canShare)
+        XCTAssertEqual(selection.batch(in: library.sections(type: .book)).requests.map(\.moduleID), ["book"])
+        XCTAssertEqual(selection.batch(in: library.sections(source: .user)).requests.map(\.moduleID), ["old", "book"])
+        XCTAssertTrue(original.flatMap(\.rows).allSatisfy { selection.contains($0) })
+
+        library.modules = []
+        library.dictionarySeriesGroups = [dictionaries("Mixed", [builtIn, module(.dictionary, "new")])]
+        selection.reconcile(with: library)
+        XCTAssertEqual(selection.batch(in: library.sections()).requests.map(\.moduleID), ["new"])
+        XCTAssertEqual(selection.batch(in: original).requests.map(\.moduleID), ["old"])
+        library.dictionarySeriesGroups = [dictionaries("Mixed", [builtIn])]
+        selection.reconcile(with: library)
+        XCTAssertFalse(selection.batch(in: original).canShare)
+    }
+
+    func testTitleAndShareCountDistinctVisibleFiles() throws {
+        let library = ModuleLibrarySnapshot(
+            commentarySeriesGroups: [commentaries("Whole", ["one", "one", "one"]), commentaries("Parts", ["a", "b"])]
+        )
+        let sections = library.sections()
+        let rows = try XCTUnwrap(sections.first?.rows)
+        var selection = ModuleShareSelection()
+        let empty = selection.batch(in: sections)
+        XCTAssertEqual(empty.title, "Select Modules")
+        XCTAssertFalse(empty.canShare)
+        selection.toggle(try XCTUnwrap(rows.first))
+        let single = selection.batch(in: sections)
+        XCTAssertEqual(single.title, "1 Selected")
+        XCTAssertEqual(single.name, "Whole")
+        XCTAssertTrue(single.canShare)
+        selection.toggle(try XCTUnwrap(rows.last))
+        let many = selection.batch(in: sections)
+        XCTAssertEqual(many.title, "3 Selected")
+        XCTAssertEqual(many.name, "3 modules")
+        XCTAssertTrue(many.canShare)
+        XCTAssertEqual(selection.batch(in: library.sections(type: .book)).title, "Select Modules")
+    }
+}
+
 /// Compile into a private library. No fixture is installed or synced.
 final class ModuleSharingTests: XCTestCase {
     private struct Installed: ModuleSharing.InstalledFiles {
@@ -15211,8 +15388,9 @@ final class ModuleSharingTests: XCTestCase {
             let expected = selection.map { "\($0.moduleID).lamp" }
             var questions = 0
             var sheets = 0
-            var finish: (() -> Void)?
-            ModuleSharePresenter.offer(batch) { question, answer in
+            var finish: ((Bool, Error?) -> Void)?
+            var shared = 0
+            ModuleSharePresenter.offer(batch, onShared: { shared += 1 }) { question, answer in
                 questions += 1
                 XCTAssertTrue(question.message.hasPrefix("Pictures\n"))
                 answer(decision == true)
@@ -15223,10 +15401,57 @@ final class ModuleSharingTests: XCTestCase {
             }
             XCTAssertEqual(questions, decision == nil ? 0 : 1)
             XCTAssertEqual(sheets, decision == false ? 0 : 1)
+            XCTAssertEqual(shared, 0)
             if decision != false {
                 XCTAssertTrue(batch.files.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
-                finish?()
+                finish?(true, nil)
+                XCTAssertEqual(shared, 1)
             }
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: out.path), [])
+        }
+    }
+
+    @MainActor
+    func testOfferReportsSuccessExactlyOnceAndCleansUpEveryOutcome() throws {
+        let failure = ModuleSharing.Failure.noLibrary
+        let outcomes: [(agreed: Bool, completed: Bool, error: Error?, successes: Int)] = [
+            (false, false, nil, 0), (true, false, nil, 0), (true, false, failure, 0),
+            (true, true, failure, 0), (true, true, nil, 1)
+        ]
+        for outcome in outcomes {
+            var batch = ModuleSharing.PreparedBatch()
+            for request in requests {
+                let folder = out.appendingPathComponent(request.moduleID)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                let file = folder.appendingPathComponent("\(request.moduleID).lamp")
+                try Data().write(to: file)
+                batch.members.append((request, .init(file: file, folder: folder, media: nil, leftOut: .unreadable)))
+            }
+            var questions = 0
+            var sheets = 0
+            var shared = 0
+            var finish: ((Bool, Error?) -> Void)?
+            ModuleSharePresenter.offer(batch, onShared: { shared += 1 }) { question, answer in
+                questions += 1
+                for request in requests { XCTAssertTrue(question.message.contains(request.name)) }
+                answer(outcome.agreed)
+                answer(true)
+            } present: { files, completion in
+                sheets += 1
+                XCTAssertEqual(files, batch.files)
+                finish = completion
+            }
+            XCTAssertEqual(questions, 1)
+            XCTAssertEqual(sheets, outcome.agreed ? 1 : 0)
+            XCTAssertEqual(shared, 0)
+            if outcome.agreed {
+                XCTAssertTrue(batch.files.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+                let complete = try XCTUnwrap(finish)
+                complete(outcome.completed, outcome.error)
+                XCTAssertEqual(shared, outcome.successes)
+                complete(true, nil)
+            }
+            XCTAssertEqual(shared, outcome.successes)
             XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: out.path), [])
         }
     }

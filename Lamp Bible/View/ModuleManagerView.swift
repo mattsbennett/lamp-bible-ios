@@ -60,10 +60,12 @@ struct CommentarySeriesGroup: Identifiable {
 
     var shareRequests: [ModuleSharing.Request] {
         guard !isBundled else { return [] }
+        var counts: [LampExactID: Int] = [:]
+        for book in books { counts[LampExactID(book.moduleId), default: 0] += 1 }
         return ModuleSharing.Request.distinct(books.map { book in
             // A file holding several volumes is named as the series, as the
             // volume's own Share names it.
-            let volumes = books.filter { LampExactID.same($0.moduleId, book.moduleId) }.count
+            let volumes = counts[LampExactID(book.moduleId), default: 0]
             return .init(moduleID: book.moduleId, type: .commentary,
                          name: volumes > 1 ? displayName : book.title ?? bookNamesByNumber[book.bookNumber] ?? book.moduleId)
         })
@@ -203,20 +205,174 @@ struct DisplayModule: Identifiable {
     }
 }
 
+// MARK: - Module list and sharing selection
+
+/// A group has its own identity even when it shares a file with another
+/// group. Only the requests carry the IDs of the files to send.
+enum ModuleListRow: Identifiable {
+    case module(DisplayModule)
+    case highlight(HighlightSetDisplay)
+    case dictionaries(DictionarySeriesGroup)
+    case commentaries(CommentarySeriesGroup)
+    case plan(Plan, isBundled: Bool)
+    case quiz(QuizModule, isBundled: Bool)
+
+    enum ID: Hashable {
+        case module(ModuleType, LampExactID, bundled: Bool)
+        case highlight(LampExactID)
+        case dictionaries(LampExactID)
+        case commentaries(LampExactID, legacy: Bool)
+        case plan(LampExactID, bundled: Bool)
+        case quiz(LampExactID, bundled: Bool)
+    }
+
+    var id: ID {
+        switch self {
+        case .module(let module): .module(module.type, LampExactID(module.id), bundled: module.isBundled)
+        case .highlight(let set): .highlight(LampExactID(set.id))
+        case .dictionaries(let group): .dictionaries(LampExactID(group.id))
+        case .commentaries(let group): .commentaries(LampExactID(group.id), legacy: group.series == nil)
+        case .plan(let plan, let bundled): .plan(LampExactID(plan.id), bundled: bundled)
+        case .quiz(let quiz, let bundled): .quiz(LampExactID(quiz.id), bundled: bundled)
+        }
+    }
+
+    var shareRequests: [ModuleSharing.Request] {
+        func single(_ id: String, _ type: ModuleType, _ name: String, bundled: Bool) -> [ModuleSharing.Request] {
+            guard !bundled, ModuleSharing.canShare(type) else { return [] }
+            return [.init(moduleID: id, type: type, name: name)]
+        }
+
+        switch self {
+        case .module(let module):
+            return single(ModuleInfo.moduleID(of: module), module.type, module.name, bundled: module.isBundled)
+        case .highlight:
+            return []
+        case .dictionaries(let group):
+            return group.shareRequests
+        case .commentaries(let group):
+            return group.shareRequests
+        case .plan(let plan, let bundled):
+            return single(plan.id, .plan, plan.name, bundled: bundled)
+        case .quiz(let quiz, let bundled):
+            return single(quiz.id, .quiz, quiz.name, bundled: bundled)
+        }
+    }
+}
+
+struct ModuleListSection {
+    let title: String
+    let rows: [ModuleListRow]
+}
+
+struct ModuleLibrarySnapshot {
+    var modules: [DisplayModule] = []
+    var commentarySeriesGroups: [CommentarySeriesGroup] = []
+    var dictionarySeriesGroups: [DictionarySeriesGroup] = []
+    var highlightSets: [HighlightSetDisplay] = []
+    var bundledPlans: [Plan] = []
+    var userPlans: [Plan] = []
+    var bundledQuizzes: [QuizModule] = []
+    var userQuizzes: [QuizModule] = []
+    var missing: [String: MissingModule] = [:]
+
+    /// The list and the outgoing batch walk the same sections in the same order.
+    func sections(type: ModuleType? = nil, source: ModuleSource = .all) -> [ModuleListSection] {
+        func includes(_ kind: ModuleType) -> Bool { type == nil || type == kind }
+        func matches(_ bundled: Bool) -> Bool { source == .all || source == (bundled ? .bundled : .user) }
+
+        let grouped = Set(dictionarySeriesGroups.flatMap { $0.modules.map { ModuleListRow.module($0).id } })
+        let visible = modules.filter {
+            includes($0.type) && matches($0.isBundled)
+                && ($0.type != .dictionary || !grouped.contains(ModuleListRow.module($0).id))
+        }
+        func installed(_ kind: ModuleType) -> [ModuleListRow] {
+            visible.filter { $0.type == kind && !$0.isDefaultCollection }.map(ModuleListRow.module)
+        }
+
+        var result: [ModuleListSection] = []
+        func add(_ title: String, _ rows: [ModuleListRow]) {
+            if !rows.isEmpty { result.append(ModuleListSection(title: title, rows: rows)) }
+        }
+
+        var personal = visible.filter(\.isDefaultCollection)
+            .sorted { $0.type == .devotional && $1.type == .notes }
+            .map(ModuleListRow.module)
+        if includes(.highlights), matches(false) {
+            personal += highlightSets.map(ModuleListRow.highlight)
+        }
+        add("Personal", personal)
+        add("Translations", installed(.translation))
+        if includes(.dictionary) {
+            let groups = dictionarySeriesGroups.compactMap { group -> ModuleListRow? in
+                if source == .all { return .dictionaries(group) }
+                let members = group.modules.filter { matches($0.isBundled) }
+                guard !members.isEmpty else { return nil }
+                return .dictionaries(.init(id: group.id, seriesName: group.seriesName, modules: members))
+            }
+            add("Dictionaries", groups + installed(.dictionary))
+        }
+        if includes(.commentary) {
+            add("Commentaries", commentarySeriesGroups.filter { matches($0.isBundled) }.map(ModuleListRow.commentaries))
+        }
+        add("Books", installed(.book))
+        if includes(.plan) {
+            var plans: [ModuleListRow] = []
+            if matches(true) { plans += bundledPlans.map { .plan($0, isBundled: true) } }
+            if matches(false) { plans += userPlans.map { .plan($0, isBundled: false) } }
+            add("Reading Plans", plans)
+        }
+        add("Writing", installed(.devotional))
+        if includes(.quiz) {
+            var quizzes: [ModuleListRow] = []
+            if matches(true) { quizzes += bundledQuizzes.map { .quiz($0, isBundled: true) } }
+            if matches(false) { quizzes += userQuizzes.map { .quiz($0, isBundled: false) } }
+            add("Quizzes", quizzes)
+        }
+        add("Notes", installed(.notes))
+        let shelved: Set<ModuleType> = [.translation, .dictionary, .highlights, .book, .devotional, .notes]
+        add("Other", visible.filter { !shelved.contains($0.type) }.map(ModuleListRow.module))
+        return result
+    }
+}
+
+struct ModuleShareSelection {
+    private var checked: Set<ModuleListRow.ID> = []
+
+    func contains(_ row: ModuleListRow) -> Bool {
+        checked.contains(row.id) && !row.shareRequests.isEmpty
+    }
+
+    mutating func toggle(_ row: ModuleListRow) {
+        guard !row.shareRequests.isEmpty else { return }
+        if !checked.insert(row.id).inserted { checked.remove(row.id) }
+    }
+
+    /// A filter only hides checks. A reload can remove them for good.
+    mutating func reconcile(with library: ModuleLibrarySnapshot) {
+        let retained = library.sections().flatMap(\.rows).filter { contains($0) }
+        checked.formIntersection(retained.map(\.id))
+    }
+
+    struct Batch {
+        let requests: [ModuleSharing.Request]
+
+        var canShare: Bool { !requests.isEmpty }
+        var title: String { canShare ? "\(requests.count) Selected" : "Select Modules" }
+        var name: String { requests.count == 1 ? requests[0].name : "\(requests.count) modules" }
+    }
+
+    func batch(in sections: [ModuleListSection]) -> Batch {
+        let rows = sections.flatMap(\.rows).filter { checked.contains($0.id) }
+        return Batch(requests: ModuleSharing.Request.distinct(rows.flatMap(\.shareRequests)))
+    }
+}
+
 struct ModuleManagerView: View {
     @Environment(\.dismiss) var dismiss
     @Environment(\.scenePhase) private var scenePhase
-    @State private var modules: [DisplayModule] = []
-    @State private var commentarySeriesGroups: [CommentarySeriesGroup] = []
-    @State private var dictionarySeriesGroups: [DictionarySeriesGroup] = []
-    @State private var highlightSets: [HighlightSetDisplay] = []
-    @State private var bundledPlans: [Plan] = []
-    @State private var userPlans: [Plan] = []
-    @State private var bundledQuizzes: [QuizModule] = []
-    @State private var userQuizzes: [QuizModule] = []
-    /// Modules the last sync did not find in the library, by
-    /// `MissingModule.key(folder:moduleID:)`.
-    @State private var missingModules: [String: MissingModule] = [:]
+    @State private var library = ModuleLibrarySnapshot()
+    @State private var selection: ModuleShareSelection? = nil
     @State private var selectedType: ModuleType? = nil
     @State private var selectedSource: ModuleSource = .all
     @State private var isLoading: Bool = true
@@ -271,32 +427,9 @@ struct ModuleManagerView: View {
         get async { await ModuleSyncManager.shared.getStorage() }
     }
 
-    var filteredModules: [DisplayModule] {
-        var result = modules
-
-        // Exclude dictionaries that are shown in series groups
-        let dictionaryIdsInSeries = Set(dictionarySeriesGroups.flatMap { $0.modules.map { $0.id } })
-        result = result.filter { !dictionaryIdsInSeries.contains($0.id) }
-
-        // Filter by type
-        if let type = selectedType {
-            result = result.filter { $0.type == type }
-        }
-
-        // Filter by source
-        switch selectedSource {
-        case .bundled:
-            result = result.filter { $0.isBundled }
-        case .user:
-            result = result.filter { !$0.isBundled }
-        case .all:
-            break
-        }
-
-        return result
-    }
-
     var body: some View {
+        let sections = library.sections(type: selectedType, source: selectedSource)
+        let batch = selection?.batch(in: sections)
         NavigationStack {
             VStack(spacing: 0) {
                 // Filter controls in one row: where from (a menu), then what kind.
@@ -353,54 +486,18 @@ struct ModuleManagerView: View {
                     Spacer()
                     ProgressView()
                     Spacer()
-                } else if filteredModules.isEmpty && filteredCommentarySeries.isEmpty && filteredDictionarySeries.isEmpty && filteredHighlights.isEmpty && filteredPlans.isEmpty && filteredQuizzes.isEmpty {
+                } else if sections.isEmpty {
                     // Pulled, as the list is, to fetch modules from another device.
                     VStack(spacing: 0) { emptyStateView }
                         .scrollableForPull()
                         .refreshableBySync { await loadModules() }
                 } else {
-                    modulesList
+                    modulesList(sections)
                 }
             }
-            .navigationTitle("Modules")
+            .navigationTitle(batch?.title ?? "Modules")
             .navigationBarBackButtonHidden(true)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button {
-                        dismiss()
-                    } label: {
-                        Image(systemName: "arrow.backward")
-                    }
-                }
-                ToolbarItemGroup(placement: .primaryAction) {
-                    Menu {
-                        Button {
-                            showingImportSheet = true
-                        } label: {
-                            Label("Import Module", systemImage: "square.and.arrow.down")
-                        }
-                        Button {
-                            showingCreateModule = true
-                        } label: {
-                            Label("Create New Module", systemImage: "plus.square")
-                        }
-                    } label: {
-                        Image(systemName: "plus")
-                    }
-
-                    Button {
-                        syncAllModules()
-                    } label: {
-                        if isSyncing {
-                            ProgressView()
-                        } else {
-                            Image(systemName: "arrow.triangle.2.circlepath")
-                        }
-                    }
-                    .disabled(isSyncing)
-                    .accessibilityLabel("Sync")
-                }
-            }
+            .toolbar { moduleToolbar(batch) }
             .lampToast($toast)
             .task {
                 await loadModules()
@@ -460,7 +557,7 @@ struct ModuleManagerView: View {
                 }
             }) {
                 ImportModuleSheet(
-                    modules: modules
+                    modules: library.modules
                         .filter { !$0.isBundled && ($0.type == .notes || $0.type == .devotional) }
                         .compactMap { $0.userModule },
                     onRequestLampImport: {
@@ -548,6 +645,65 @@ struct ModuleManagerView: View {
                         }
                     }
                 )
+            }
+        }
+    }
+
+    @ToolbarContentBuilder
+    private func moduleToolbar(_ batch: ModuleShareSelection.Batch?) -> some ToolbarContent {
+        if let batch {
+            ToolbarItem(placement: .topBarLeading) {
+                Button("Cancel") { selection = nil }
+            }
+            ToolbarItem(placement: .bottomBar) {
+                Button("Share", systemImage: "square.and.arrow.up") {
+                    ModuleSharePresenter.share(name: batch.name, requests: batch.requests) {
+                        selection = nil
+                    }
+                }
+                .disabled(!batch.canShare)
+            }
+        } else {
+            ToolbarItem(placement: .topBarLeading) {
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "arrow.backward")
+                }
+            }
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button("Select") {
+                    selection = ModuleShareSelection()
+                }
+                // Nothing to choose from: only built-in and personal modules.
+                .disabled(isLoading || !library.sections().contains { $0.rows.contains { !$0.shareRequests.isEmpty } })
+
+                Menu {
+                    Button {
+                        showingImportSheet = true
+                    } label: {
+                        Label("Import Module", systemImage: "square.and.arrow.down")
+                    }
+                    Button {
+                        showingCreateModule = true
+                    } label: {
+                        Label("Create New Module", systemImage: "plus.square")
+                    }
+                } label: {
+                    Image(systemName: "plus")
+                }
+
+                Button {
+                    syncAllModules()
+                } label: {
+                    if isSyncing {
+                        ProgressView()
+                    } else {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                    }
+                }
+                .disabled(isSyncing)
+                .accessibilityLabel("Sync")
             }
         }
     }
@@ -706,257 +862,39 @@ struct ModuleManagerView: View {
             Image(systemName: "folder")
                 .font(.largeTitle)
                 .foregroundStyle(.tertiary)
-            Text("No modules installed")
-                .font(.headline)
-                .foregroundStyle(.secondary)
-            Text("Import modules from .lamp files or markdown")
-                .font(.caption)
-                .foregroundStyle(.tertiary)
-            Button {
-                showingImportSheet = true
-            } label: {
-                Label("Import Module", systemImage: "square.and.arrow.down")
+            if selection != nil {
+                Text(library.sections().isEmpty ? "No modules installed" : "No modules match these filters")
+                    .font(.headline)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("No modules installed")
+                    .font(.headline)
+                    .foregroundStyle(.secondary)
+                Text("Import modules from .lamp files or markdown")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                Button {
+                    showingImportSheet = true
+                } label: {
+                    Label("Import Module", systemImage: "square.and.arrow.down")
+                }
+                .buttonStyle(.borderedProminent)
+                .padding(.top)
             }
-            .buttonStyle(.borderedProminent)
-            .padding(.top)
         }
         Spacer()
     }
 
-    /// Filtered commentary series based on current filters
-    private var filteredCommentarySeries: [CommentarySeriesGroup] {
-        // Only show when type is nil (all) or commentary
-        guard selectedType == nil || selectedType == .commentary else {
-            return []
-        }
-
-        // Filter by source
-        switch selectedSource {
-        case .bundled:
-            return commentarySeriesGroups.filter { $0.isBundled }
-        case .user:
-            return commentarySeriesGroups.filter { !$0.isBundled }
-        case .all:
-            return commentarySeriesGroups
-        }
-    }
-
-    /// Filtered dictionary series based on current filters
-    private var filteredDictionarySeries: [DictionarySeriesGroup] {
-        // Only show when type is nil (all) or dictionary
-        guard selectedType == nil || selectedType == .dictionary else {
-            return []
-        }
-
-        // Filter series groups by source
-        switch selectedSource {
-        case .bundled:
-            // Only include series that have bundled modules
-            return dictionarySeriesGroups.compactMap { group in
-                let bundledModules = group.modules.filter { $0.isBundled }
-                guard !bundledModules.isEmpty else { return nil }
-                return DictionarySeriesGroup(id: group.id, seriesName: group.seriesName, modules: bundledModules)
-            }
-        case .user:
-            // Only include series that have user modules
-            return dictionarySeriesGroups.compactMap { group in
-                let userModules = group.modules.filter { !$0.isBundled }
-                guard !userModules.isEmpty else { return nil }
-                return DictionarySeriesGroup(id: group.id, seriesName: group.seriesName, modules: userModules)
-            }
-        case .all:
-            return dictionarySeriesGroups
-        }
-    }
-
-    // Filtered modules by type for organized display
-    private var filteredDictionaries: [DisplayModule] {
-        filteredModules.filter { $0.type == .dictionary }
-    }
-
-    private var filteredTranslations: [DisplayModule] {
-        filteredModules.filter { $0.type == .translation }
-    }
-
-    /// My Writing and My Notes, the reader's own, ahead of everything
-    /// installed, as the Mac's library shelves them.
-    private var filteredPersonalModules: [DisplayModule] {
-        filteredModules.filter(\.isDefaultCollection)
-            .sorted { ($0.type == .devotional ? 0 : 1) < ($1.type == .devotional ? 0 : 1) }
-    }
-
-    /// The installed modules of one kind, the reader's own aside.
-    private func filteredModules(ofType type: ModuleType) -> [DisplayModule] {
-        filteredModules.filter { $0.type == type && !$0.isDefaultCollection }
-    }
-
-    /// Anything no section above takes.
-    private var filteredOtherModules: [DisplayModule] {
-        let shelved: Set<ModuleType> = [.translation, .dictionary, .highlights, .book, .devotional, .notes]
-        return filteredModules.filter { !shelved.contains($0.type) && !$0.isDefaultCollection }
-    }
-
-    private var filteredHighlights: [HighlightSetDisplay] {
-        // Only show when type is nil (all) or highlights
-        guard selectedType == nil || selectedType == .highlights else {
-            return []
-        }
-
-        // Filter by source (highlights are always user-created)
-        switch selectedSource {
-        case .bundled:
-            return []
-        case .user, .all:
-            return highlightSets
-        }
-    }
-
-    private var filteredPlans: [(plan: Plan, isBundled: Bool)] {
-        // Only show when type is nil (all) or plan
-        guard selectedType == nil || selectedType == .plan else {
-            return []
-        }
-
-        switch selectedSource {
-        case .bundled:
-            return bundledPlans.map { ($0, true) }
-        case .user:
-            return userPlans.map { ($0, false) }
-        case .all:
-            return bundledPlans.map { ($0, true) } + userPlans.map { ($0, false) }
-        }
-    }
-
-    private var filteredQuizzes: [ListedQuiz] {
-        // Only show when type is nil (all) or quiz
-        guard selectedType == nil || selectedType == .quiz else {
-            return []
-        }
-
-        switch selectedSource {
-        case .bundled:
-            return bundledQuizzes.map { ListedQuiz(quiz: $0, isBundled: true) }
-        case .user:
-            return userQuizzes.map { ListedQuiz(quiz: $0, isBundled: false) }
-        case .all:
-            return bundledQuizzes.map { ListedQuiz(quiz: $0, isBundled: true) }
-                + userQuizzes.map { ListedQuiz(quiz: $0, isBundled: false) }
-        }
-    }
-
-    @ViewBuilder
-    private var modulesList: some View {
-        // In the Mac library's order: the reader's own first, then each kind
-        // installed in a section of its own.
+    private func modulesList(_ sections: [ModuleListSection]) -> some View {
         List {
-            // Personal: My Writing, My Notes and the highlights made here
-            if !filteredPersonalModules.isEmpty || !filteredHighlights.isEmpty {
-                Section(header: Text("Personal").lampSectionHeader()) {
-                    ForEach(Array(filteredPersonalModules.enumerated()), id: \.element.id) { index, displayModule in
-                        let isLast = filteredHighlights.isEmpty && index == filteredPersonalModules.count - 1
-                        moduleRow(for: displayModule)
-                            .listRowSeparator(isLast ? .hidden : .visible, edges: .bottom)
-                    }
-                    ForEach(Array(filteredHighlights.enumerated()), id: \.element.id) { index, highlightSet in
-                        HighlightSetModuleRow(
-                            highlightSet: highlightSet,
-                            onEdit: {
-                                moduleToEdit = highlightSet.module
-                            },
-                            onDelete: {
-                                Task { await deleteHighlightSet(highlightSet) }
-                            },
-                            missing: missing(.highlights, highlightSet.module.id)
-                        )
-                        .listRowSeparator(index == filteredHighlights.count - 1 ? .hidden : .visible, edges: .bottom)
+            ForEach(sections, id: \.title) { section in
+                Section(header: Text(section.title).lampSectionHeader()) {
+                    ForEach(Array(section.rows.enumerated()), id: \.element.id) { index, row in
+                        listRow(row)
+                            .listRowSeparator(index == section.rows.count - 1 ? .hidden : .visible, edges: .bottom)
                     }
                 }
             }
-
-            moduleSection("Translations", filteredTranslations)
-
-            // Dictionaries section: series groups + individual dictionaries
-            let hasDictionaries = !filteredDictionarySeries.isEmpty || !filteredDictionaries.isEmpty
-            if hasDictionaries {
-                let totalDictItems = filteredDictionarySeries.count + filteredDictionaries.count
-                Section(header: Text("Dictionaries").lampSectionHeader()) {
-                    // Dictionary series groups first
-                    ForEach(Array(filteredDictionarySeries.enumerated()), id: \.element.id) { index, series in
-                        let isLast = filteredDictionaries.isEmpty && index == filteredDictionarySeries.count - 1
-                        let missingMember = series.modules.first { !$0.isBundled && missing(.dictionary, $0.id) != nil }
-                        DictionarySeriesRow(
-                            series: series,
-                            missing: missingMember.flatMap { missing(.dictionary, $0.id) },
-                            missingName: missingMember?.name,
-                            onShare: ModuleSharePresenter.seriesAction(name: series.displayName, requests: series.shareRequests),
-                            onOpen: { selectedDictionarySeries = series }
-                        )
-                        .listRowSeparator(isLast ? .hidden : .visible, edges: .bottom)
-                    }
-                    // Individual dictionaries below
-                    ForEach(Array(filteredDictionaries.enumerated()), id: \.element.id) { index, displayModule in
-                        moduleRow(for: displayModule)
-                            .listRowSeparator(index == filteredDictionaries.count - 1 ? .hidden : .visible, edges: .bottom)
-                    }
-                }
-            }
-
-            // Commentary series section
-            if !filteredCommentarySeries.isEmpty {
-                Section(header: Text("Commentaries").lampSectionHeader()) {
-                    ForEach(Array(filteredCommentarySeries.enumerated()), id: \.element.id) { index, series in
-                        let requests = series.shareRequests
-                        CommentarySeriesRow(
-                            series: series,
-                            missing: requests.lazy.compactMap { missing(.commentary, $0.moduleID) }.first,
-                            onShare: ModuleSharePresenter.seriesAction(name: series.displayName, requests: requests),
-                            onOpen: { selectedCommentarySeries = series }
-                        )
-                        .listRowSeparator(index == filteredCommentarySeries.count - 1 ? .hidden : .visible, edges: .bottom)
-                    }
-                }
-            }
-
-            moduleSection("Books", filteredModules(ofType: .book))
-
-            // Reading Plans section
-            if !filteredPlans.isEmpty {
-                Section(header: Text("Reading Plans").lampSectionHeader()) {
-                    ForEach(Array(filteredPlans.enumerated()), id: \.element.plan.id) { index, item in
-                        PlanRow(
-                            plan: item.plan, isBundled: item.isBundled,
-                            onShare: ModuleSharePresenter.action(
-                                moduleID: item.plan.id, type: .plan, name: item.plan.name, isBundled: item.isBundled
-                            ),
-                            onDelete: item.isBundled ? nil : { Task { await deletePlan(item.plan) } },
-                            missing: item.isBundled ? nil : missing(.plan, item.plan.id)
-                        )
-                        .listRowSeparator(index == filteredPlans.count - 1 ? .hidden : .visible, edges: .bottom)
-                    }
-                }
-            }
-
-            moduleSection("Writing", filteredModules(ofType: .devotional))
-
-            // Quizzes section
-            if !filteredQuizzes.isEmpty {
-                Section(header: Text("Quizzes").lampSectionHeader()) {
-                    ForEach(Array(filteredQuizzes.enumerated()), id: \.element.quiz.id) { index, item in
-                        QuizRow(
-                            quiz: item.quiz, isBundled: item.isBundled,
-                            missing: item.isBundled ? nil : missing(.quiz, item.quiz.id),
-                            onShare: ModuleSharePresenter.action(
-                                moduleID: item.quiz.id, type: .quiz, name: item.quiz.name, isBundled: item.isBundled
-                            ),
-                            onOpen: { selectedQuiz = item }
-                        )
-                        .listRowSeparator(index == filteredQuizzes.count - 1 ? .hidden : .visible, edges: .bottom)
-                    }
-                }
-            }
-
-            moduleSection("Notes", filteredModules(ofType: .notes))
-            moduleSection("Other", filteredOtherModules)
         }
         .listStyle(.plain)
         .contentMargins(.top, 0, for: .scrollContent)
@@ -985,20 +923,70 @@ struct ModuleManagerView: View {
         }
     }
 
-    @ViewBuilder
-    private func moduleSection(_ title: String, _ modules: [DisplayModule]) -> some View {
-        if !modules.isEmpty {
-            Section(header: Text(title).lampSectionHeader()) {
-                ForEach(Array(modules.enumerated()), id: \.element.id) { index, displayModule in
-                    moduleRow(for: displayModule)
-                        .listRowSeparator(index == modules.count - 1 ? .hidden : .visible, edges: .bottom)
-                }
-            }
+    private func rowSelection(for row: ModuleListRow) -> ModuleRowSelection? {
+        guard let selection else { return nil }
+        guard !row.shareRequests.isEmpty else {
+            return ModuleRowSelection(isSelected: false, toggle: nil)
+        }
+        return ModuleRowSelection(isSelected: selection.contains(row)) {
+            self.selection?.toggle(row)
         }
     }
 
     @ViewBuilder
-    private func moduleRow(for displayModule: DisplayModule) -> some View {
+    private func listRow(_ row: ModuleListRow) -> some View {
+        let check = rowSelection(for: row)
+        switch row {
+        case .module(let module):
+            moduleRow(for: module, selection: check)
+        case .highlight(let set):
+            HighlightSetModuleRow(
+                highlightSet: set,
+                onEdit: { moduleToEdit = set.module },
+                onDelete: { Task { await deleteHighlightSet(set) } },
+                missing: missing(.highlights, set.module.id),
+                selection: check
+            )
+        case .dictionaries(let series):
+            let member = series.modules.first { !$0.isBundled && missing(.dictionary, $0.id) != nil }
+            DictionarySeriesRow(
+                series: series,
+                missing: member.flatMap { missing(.dictionary, $0.id) },
+                missingName: member?.name,
+                onShare: ModuleSharePresenter.seriesAction(name: series.displayName, requests: series.shareRequests),
+                onOpen: { selectedDictionarySeries = series },
+                selection: check
+            )
+        case .commentaries(let series):
+            let requests = series.shareRequests
+            CommentarySeriesRow(
+                series: series,
+                missing: requests.lazy.compactMap { missing(.commentary, $0.moduleID) }.first,
+                onShare: ModuleSharePresenter.seriesAction(name: series.displayName, requests: requests),
+                onOpen: { selectedCommentarySeries = series },
+                selection: check
+            )
+        case .plan(let plan, let bundled):
+            PlanRow(
+                plan: plan, isBundled: bundled,
+                onShare: ModuleSharePresenter.action(moduleID: plan.id, type: .plan, name: plan.name, isBundled: bundled),
+                onDelete: bundled ? nil : { Task { await deletePlan(plan) } },
+                missing: bundled ? nil : missing(.plan, plan.id),
+                selection: check
+            )
+        case .quiz(let quiz, let bundled):
+            QuizRow(
+                quiz: quiz, isBundled: bundled,
+                missing: bundled ? nil : missing(.quiz, quiz.id),
+                onShare: ModuleSharePresenter.action(moduleID: quiz.id, type: .quiz, name: quiz.name, isBundled: bundled),
+                onOpen: { selectedQuiz = ListedQuiz(quiz: quiz, isBundled: bundled) },
+                selection: check
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func moduleRow(for displayModule: DisplayModule, selection: ModuleRowSelection?) -> some View {
         ModuleRow(
             module: displayModule,
             missing: displayModule.isBundled ? nil : missing(displayModule.type, ModuleInfo.moduleID(of: displayModule)),
@@ -1030,33 +1018,16 @@ struct ModuleManagerView: View {
             // The library syncs as a whole: a module's own sync is the library's.
             onSync: displayModule.isBundled ? nil : {
                 syncAllModules()
-            }
+            },
+            onOpen: displayModule.type == .book ? { selectedBookModule = displayModule } : nil,
+            selection: selection
         )
-        .contentShape(Rectangle())
-        .onTapGesture {
-            if displayModule.type == .book {
-                selectedBookModule = displayModule
-            }
-        }
     }
 
-    /// Everything the list shows, read in one pass.
     /// The last sync's report for a module of `type` with this ID.
     private func missing(_ type: ModuleType, _ id: String) -> MissingModule? {
-        guard !missingModules.isEmpty else { return nil }
-        return missingModules[MissingModule.key(folder: type.libraryFolder, moduleID: id)]
-    }
-
-    private struct LibrarySnapshot {
-        var modules: [DisplayModule] = []
-        var commentarySeriesGroups: [CommentarySeriesGroup] = []
-        var dictionarySeriesGroups: [DictionarySeriesGroup] = []
-        var highlightSets: [HighlightSetDisplay] = []
-        var bundledPlans: [Plan] = []
-        var userPlans: [Plan] = []
-        var bundledQuizzes: [QuizModule] = []
-        var userQuizzes: [QuizModule] = []
-        var missing: [String: MissingModule] = [:]
+        guard !library.missing.isEmpty else { return nil }
+        return library.missing[MissingModule.key(folder: type.libraryFolder, moduleID: id)]
     }
 
     /// Reads the library off the main actor, so opening the screen (and every
@@ -1068,7 +1039,7 @@ struct ModuleManagerView: View {
     private func loadModules() async {
         loadGeneration &+= 1
         let generation = loadGeneration
-        if modules.isEmpty { isLoading = true }
+        if library.modules.isEmpty { isLoading = true }
 
         let database = self.database
         let missing = SyncCoordinator.shared.missingModules
@@ -1081,20 +1052,13 @@ struct ModuleManagerView: View {
         }.value
 
         guard generation == loadGeneration else { return }
-        modules = snapshot.modules
-        commentarySeriesGroups = snapshot.commentarySeriesGroups
-        dictionarySeriesGroups = snapshot.dictionarySeriesGroups
-        highlightSets = snapshot.highlightSets
-        bundledPlans = snapshot.bundledPlans
-        userPlans = snapshot.userPlans
-        bundledQuizzes = snapshot.bundledQuizzes
-        userQuizzes = snapshot.userQuizzes
-        missingModules = snapshot.missing
+        library = snapshot
+        selection?.reconcile(with: snapshot)
         isLoading = false
     }
 
-    private nonisolated static func readLibrary(database: ModuleDatabase) -> LibrarySnapshot {
-        var snapshot = LibrarySnapshot()
+    private nonisolated static func readLibrary(database: ModuleDatabase) -> ModuleLibrarySnapshot {
+        var snapshot = ModuleLibrarySnapshot()
         var allModules: [DisplayModule] = []
 
         // Load translations from GRDB (bundled + user-imported)
@@ -1675,6 +1639,49 @@ struct FilterChipLabel: View {
     }
 }
 
+/// Nil on a browsing row. While selecting, a nil toggle marks a row
+/// that has no files to share.
+struct ModuleRowSelection {
+    let isSelected: Bool
+    let toggle: (() -> Void)?
+}
+
+/// Only the tile and text are shared with the browsing row. The button
+/// owns the entire row, including any passive sync warning.
+private struct ModuleSelectionRow<Content: View>: View {
+    let selection: ModuleRowSelection
+    let missing: MissingModule?
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        Button {
+            selection.toggle?()
+        } label: {
+            HStack(alignment: .top, spacing: 14) {
+                Image(systemName: selection.isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.title2)
+                    .foregroundStyle(selection.isSelected ? Color.accentColor : Color.secondary)
+                    .frame(height: 48)
+                    .accessibilityHidden(true)
+                content()
+                Spacer(minLength: 0)
+                if missing != nil {
+                    Image(systemName: "exclamationmark.triangle")
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel("Missing from library or could not be checked")
+                }
+            }
+            .padding(.vertical, 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selection.isSelected ? .isSelected : [])
+        .disabled(selection.toggle == nil)
+        .opacity(selection.toggle == nil ? 0.5 : 1)
+    }
+}
+
 struct ModuleRow: View {
     let module: DisplayModule
     /// Not found in the library by the last sync.
@@ -1686,6 +1693,9 @@ struct ModuleRow: View {
     var onDelete: (() -> Void)? = nil
     var onReset: (() -> Void)? = nil
     var onSync: (() -> Void)? = nil
+
+    var onOpen: (() -> Void)? = nil
+    var selection: ModuleRowSelection? = nil
 
     @State private var showingDeleteConfirmation: Bool = false
     @State private var showingResetConfirmation: Bool = false
@@ -1708,16 +1718,31 @@ struct ModuleRow: View {
         return parts
     }
 
+    @ViewBuilder
+    private var label: some View {
+        ModuleTile(type: module.type, abbreviation: module.type == .translation ? module.version : nil)
+        ModuleRowText(
+            title: module.name,
+            meta: meta,
+            isBundled: module.isBundled,
+            description: module.description,
+            isStrongsTagged: module.isStrongsTagged
+        )
+    }
+
     var body: some View {
+        if let selection {
+            ModuleSelectionRow(selection: selection, missing: missing) { label }
+        } else {
+            browsingRow
+                .contentShape(Rectangle())
+                .onTapGesture { onOpen?() }
+        }
+    }
+
+    private var browsingRow: some View {
         HStack(alignment: .top, spacing: 14) {
-            ModuleTile(type: module.type, abbreviation: module.type == .translation ? module.version : nil)
-            ModuleRowText(
-                title: module.name,
-                meta: meta,
-                isBundled: module.isBundled,
-                description: module.description,
-                isStrongsTagged: module.isStrongsTagged
-            )
+            label
             Spacer(minLength: 0)
 
             if let missing {
@@ -1994,17 +2019,32 @@ struct HighlightSetModuleRow: View {
     var onDelete: (() -> Void)?
     var missing: MissingModule? = nil
 
+    var selection: ModuleRowSelection? = nil
+
     @State private var showingDeleteConfirmation: Bool = false
 
+    @ViewBuilder
+    private var label: some View {
+        ModuleTile(type: .highlights)
+        ModuleRowText(
+            title: highlightSet.set.name,
+            meta: [highlightSet.translationName, highlightSet.highlightCount == 1 ? "1 highlight" : "\(highlightSet.highlightCount) highlights"],
+            isBundled: false,
+            description: highlightSet.set.description
+        )
+    }
+
     var body: some View {
+        if let selection {
+            ModuleSelectionRow(selection: selection, missing: missing) { label }
+        } else {
+            browsingRow
+        }
+    }
+
+    private var browsingRow: some View {
         HStack(alignment: .top, spacing: 14) {
-            ModuleTile(type: .highlights)
-            ModuleRowText(
-                title: highlightSet.set.name,
-                meta: [highlightSet.translationName, highlightSet.highlightCount == 1 ? "1 highlight" : "\(highlightSet.highlightCount) highlights"],
-                isBundled: false,
-                description: highlightSet.set.description
-            )
+            label
             Spacer()
 
             if let missing {
@@ -2021,7 +2061,7 @@ struct HighlightSetModuleRow: View {
                         }
                     }
 
-                    if let onDelete = onDelete {
+                    if onDelete != nil {
                         Button(role: .destructive) {
                             showingDeleteConfirmation = true
                         } label: {
@@ -2063,17 +2103,32 @@ struct PlanRow: View {
     var onDelete: (() -> Void)? = nil
     var missing: MissingModule? = nil
 
+    var selection: ModuleRowSelection? = nil
+
     @State private var showingDeleteConfirmation: Bool = false
 
+    @ViewBuilder
+    private var label: some View {
+        ModuleTile(type: .plan)
+        ModuleRowText(
+            title: plan.name,
+            meta: ["Reading Plan"] + (plan.duration.map { ["\($0) days"] } ?? []),
+            isBundled: isBundled,
+            description: plan.planDescription
+        )
+    }
+
     var body: some View {
+        if let selection {
+            ModuleSelectionRow(selection: selection, missing: missing) { label }
+        } else {
+            browsingRow
+        }
+    }
+
+    private var browsingRow: some View {
         HStack(alignment: .top, spacing: 14) {
-            ModuleTile(type: .plan)
-            ModuleRowText(
-                title: plan.name,
-                meta: ["Reading Plan"] + (plan.duration.map { ["\($0) days"] } ?? []),
-                isBundled: isBundled,
-                description: plan.planDescription
-            )
+            label
             Spacer(minLength: 0)
 
             if let missing {
@@ -2126,9 +2181,18 @@ private struct ModuleDetailRow<Content: View>: View {
     let shareTitle: LocalizedStringKey
     let missing: MissingModule?
     let missingName: String?
+    var selection: ModuleRowSelection? = nil
     @ViewBuilder let content: () -> Content
 
     var body: some View {
+        if let selection {
+            ModuleSelectionRow(selection: selection, missing: missing, content: content)
+        } else {
+            browsingRow
+        }
+    }
+
+    private var browsingRow: some View {
         HStack(alignment: .top, spacing: 14) {
             Button(action: onOpen) {
                 HStack(alignment: .top, spacing: 14) {
@@ -2174,10 +2238,13 @@ struct QuizRow: View {
     let onShare: (() -> Void)?
     let onOpen: () -> Void
 
+    var selection: ModuleRowSelection? = nil
+
     var body: some View {
         let ageGroupCount = quiz.ageGroups.count
         ModuleDetailRow(
-            onOpen: onOpen, onShare: onShare, shareTitle: "Share", missing: missing, missingName: quiz.name
+            onOpen: onOpen, onShare: onShare, shareTitle: "Share",
+            missing: missing, missingName: quiz.name, selection: selection
         ) {
             ModuleTile(type: .quiz)
             ModuleRowText(
@@ -2436,10 +2503,12 @@ struct CommentarySeriesRow: View {
     let onShare: (() -> Void)?
     let onOpen: () -> Void
 
+    var selection: ModuleRowSelection? = nil
+
     var body: some View {
         ModuleDetailRow(
             onOpen: onOpen, onShare: onShare, shareTitle: "Share Series",
-            missing: missing, missingName: nil
+            missing: missing, missingName: nil, selection: selection
         ) {
             ModuleTile(type: .commentary, abbreviation: series.abbreviation)
             ModuleRowText(
@@ -2697,10 +2766,12 @@ struct DictionarySeriesRow: View {
     let onShare: (() -> Void)?
     let onOpen: () -> Void
 
+    var selection: ModuleRowSelection? = nil
+
     var body: some View {
         ModuleDetailRow(
             onOpen: onOpen, onShare: onShare, shareTitle: "Share Series",
-            missing: missing, missingName: missingName
+            missing: missing, missingName: missingName, selection: selection
         ) {
             ModuleTile(type: .dictionary)
             ModuleRowText(
