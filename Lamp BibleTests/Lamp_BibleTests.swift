@@ -3169,7 +3169,7 @@ final class CompiledModuleLandingTests: XCTestCase {
     }
 
     /// The smallest module of each kind core's own schema test compiles.
-    private static func minimalSource(_ kind: ModuleType, id: String) -> String? {
+    fileprivate static func minimalSource(_ kind: ModuleType, id: String) -> String? {
         switch kind {
         case .book: #"""
             {"meta": {"schemaVersion": "1.0", "id": "\#(id)", "type": "book", "title": "B", "language": "en"},
@@ -3401,7 +3401,7 @@ final class CompiledModuleLandingTests: XCTestCase {
     // MARK: Media a module carries (P2 of the media-carrying lamp plan)
 
     /// A book naming two pictures, one in a folder.
-    private static func bookNamingPictures(id: String) -> String {
+    fileprivate static func bookNamingPictures(id: String) -> String {
         #"""
         {"meta": {"schemaVersion": "1.0", "id": "\#(id)", "type": "book", "title": "B", "language": "en"},
          "sections": [{"id": "one", "type": "chapter", "title": "One",
@@ -14451,6 +14451,10 @@ extension CompiledModuleLandingTests {
 
         XCTAssertEqual(prepared.media?.files, 2)
         XCTAssertNil(prepared.leftOut)
+        // The pictures are in the file; their fetched copies are gone.
+        XCTAssertEqual(
+            try FileManager.default.contentsOfDirectory(atPath: prepared.folder.path).sorted(), ["out"]
+        )
     }
 
     /// What the sender is asked, by how much goes without.
@@ -14610,6 +14614,318 @@ extension CompiledModuleLandingTests {
             XCTAssertEqual(error as? ModuleSharing.Failure, .notThisModule("Else"))
         }
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: out.path), [])
+    }
+}
+
+/// Compile into a private library. No fixture is installed or synced.
+final class ModuleSharingTests: XCTestCase {
+    private struct Installed: ModuleSharing.InstalledFiles {
+        func installedPlanFiles() -> [(id: String, filePath: String, fileHash: String?)] {
+            [("reading", "recorded.lamp", nil), ("café", "first.lamp", nil), ("cafe\u{301}", "second.lamp", nil)]
+        }
+        func getAllTranslations(bundledOnly: Bool?) -> [TranslationModule] { [] }
+        func getModule(id: String) -> Module? {
+            // A module with a matching ID must not determine a quiz's filename.
+            id == "questions" ? Module(id: id, type: .book, name: "Other", filePath: "other.lamp") : nil
+        }
+    }
+
+    private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    private var store: LampSyncDirectoryStore { LampSyncDirectoryStore(root: root.appendingPathComponent("library")) }
+    private var out: URL { root.appendingPathComponent("out", isDirectory: true) }
+    private let planPath = "Plans/recorded.lamp"
+    private let quizPath = "Quizzes/questions.lamp"
+
+    override func setUpWithError() throws {
+        try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        addTeardownBlock { [root] in try FileManager.default.removeItem(at: root) }
+    }
+
+    private func library(recorded: [String], from source: (any LampSyncRemoteStore)? = nil) -> ModuleSharing.Library {
+        ModuleSharing.Library(store: source ?? store, recorded: recorded, installed: Installed(), folder: out)
+    }
+
+    @discardableResult
+    private func compile(_ type: ModuleType, id: String, at path: String) throws -> Data {
+        let source: String
+        if type == .book {
+            source = CompiledModuleLandingTests.bookNamingPictures(id: id)
+        } else {
+            source = try XCTUnwrap(CompiledModuleLandingTests.minimalSource(type, id: id))
+        }
+        let url = store.root.appendingPathComponent(path)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        // The compiler requires an ID-based filename. Sync may record a different one.
+        let compiled = root.appendingPathComponent("\(id).lamp")
+        _ = try LampModuleCompiler().compile(data: Data(source.utf8), sourceFilename: "\(id).json", destinationURL: compiled)
+        let bytes = try Data(contentsOf: compiled)
+        try bytes.write(to: url)
+        return bytes
+    }
+
+    @MainActor
+    func testShareActions() {
+        let allowed: Set<ModuleType> = [.translation, .dictionary, .commentary, .book, .plan, .quiz]
+        XCTAssertEqual(Set(ModuleType.allCases.filter(ModuleSharing.canShare)), allowed)
+        XCTAssertEqual(Set(ModuleType.allCases).subtracting(allowed), [.devotional, .notes, .highlights])
+        for type in ModuleType.allCases {
+            XCTAssertNil(ModuleSharePresenter.action(moduleID: "id", type: type, name: "Name", isBundled: true))
+            let action = ModuleSharePresenter.action(moduleID: "id", type: type, name: "Name", isBundled: false)
+            XCTAssertEqual(action != nil, allowed.contains(type), type.rawValue)
+        }
+    }
+
+    func testPlanAndQuizFiles() async throws {
+        let library = library(recorded: [planPath, quizPath, "Plans/first.lamp", "Plans/second.lamp"])
+        XCTAssertEqual(try library.path(moduleID: "cafe\u{301}", type: .plan, name: "P"), "Plans/second.lamp")
+        // The quiz names shape_plan as its plan, but lives under questions.
+        for (type, id, path) in [(ModuleType.plan, "reading", planPath), (ModuleType.quiz, "questions", quizPath)] {
+            let bytes = try compile(type, id: id, at: path)
+            let result = try await ModuleSharing.prepare(moduleID: id, type: type, name: id, in: library)
+            XCTAssertEqual(result.file.lastPathComponent, "\(id).lamp")
+            let shared = try Data(contentsOf: result.file)
+            XCTAssertEqual(shared, bytes)
+            let identity = try LampPortableModuleInspector.inspect(compressedData: shared)
+            XCTAssertEqual(identity.kind, type)
+            XCTAssertEqual(identity.id, id)
+            XCTAssertNil(result.media)
+            XCTAssertNil(result.leftOut)
+        }
+    }
+
+    private var requests: [ModuleSharing.Request] {
+        [.init(moduleID: "reading", type: .plan, name: "Plan"),
+         .init(moduleID: "questions", type: .quiz, name: "Quiz")]
+    }
+
+    func testOrderedBatchAndCleanup() async throws {
+        try compile(.plan, id: "reading", at: planPath)
+        try compile(.quiz, id: "questions", at: quizPath)
+        let batch = try await ModuleSharing.prepare(requests, in: library(recorded: [quizPath, planPath]))
+        XCTAssertEqual(batch.files.map(\.lastPathComponent), ["reading.lamp", "questions.lamp"])
+        XCTAssertEqual(Set(batch.members.map { $0.prepared.folder }).count, 2)
+        for (file, request) in zip(batch.files, requests) {
+            let identity = try LampPortableModuleInspector.inspect(compressedData: Data(contentsOf: file))
+            XCTAssertEqual(identity.id, request.moduleID)
+            XCTAssertEqual(identity.kind, request.type)
+        }
+        batch.cleanup()
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: out.path), [])
+    }
+
+    func testBatchQuestion() throws {
+        func member(_ name: String, _ omission: ModuleSharing.LeftOut?) -> (ModuleSharing.Request, ModuleSharing.Prepared) {
+            (.init(moduleID: name, type: .commentary, name: name),
+             .init(file: out.appendingPathComponent(name), folder: out, media: nil, leftOut: omission))
+        }
+        var count = LampModuleMediaExport()
+        count.missing = 2
+        count.notCarried = 1
+        let loss = ModuleSharing.LeftOut.notAll(count, failed: 1)
+        let original = ModuleSharing.question(loss)
+        let first = member("Genesis", loss)
+        let unaffected = member("Exodus", nil)
+        let last = member("Leviticus", .unreadable)
+        let single = try XCTUnwrap(ModuleSharing.PreparedBatch(members: [first]).question)
+        XCTAssertEqual(single.title, original.title)
+        XCTAssertEqual(single.message, original.message)
+        XCTAssertNil(ModuleSharing.PreparedBatch(members: [unaffected, member("Numbers", nil)]).question)
+        let one = try XCTUnwrap(ModuleSharing.PreparedBatch(members: [first, unaffected]).question)
+        XCTAssertEqual(one.title, "Share Without Some Media Files?")
+        XCTAssertEqual(one.message, "Genesis\n\(original.message)")
+        let two = try XCTUnwrap(ModuleSharing.PreparedBatch(members: [first, unaffected, last]).question)
+        XCTAssertEqual(two.title, one.title)
+        XCTAssertEqual(two.message, "\(one.message)\n\nLeviticus\n\(ModuleSharing.question(.unreadable).message)")
+    }
+
+    @MainActor
+    func testPresenterSharesAllFilesOrCleansUpOnCancel() async throws {
+        let bookPath = "Books/pictures.lamp"
+        try compile(.book, id: "pictures", at: bookPath)
+        try compile(.plan, id: "reading", at: planPath)
+        try compile(.quiz, id: "questions", at: quizPath)
+        let library = library(recorded: [bookPath, planPath, quizPath])
+        for decision in [nil, true, false] as [Bool?] {
+            var selection = requests
+            if decision != nil {
+                selection[0] = .init(moduleID: "pictures", type: .book, name: "Pictures")
+            }
+            let batch = try await ModuleSharing.prepare(selection, in: library)
+            let expected = selection.map { "\($0.moduleID).lamp" }
+            var questions = 0
+            var sheets = 0
+            var finish: (() -> Void)?
+            ModuleSharePresenter.offer(batch) { question, answer in
+                questions += 1
+                XCTAssertTrue(question.message.hasPrefix("Pictures\n"))
+                answer(decision == true)
+            } present: { files, completion in
+                sheets += 1
+                XCTAssertEqual(files.map(\.lastPathComponent), expected)
+                finish = completion
+            }
+            XCTAssertEqual(questions, decision == nil ? 0 : 1)
+            XCTAssertEqual(sheets, decision == false ? 0 : 1)
+            if decision != false {
+                XCTAssertTrue(batch.files.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+                finish?()
+            }
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: out.path), [])
+        }
+    }
+
+    private func dictionary(_ id: String, name: String) -> DisplayModule {
+        DisplayModule(from: Module(id: id, type: .dictionary, name: name, filePath: "\(id).lamp"))
+    }
+
+    @MainActor
+    func testDictionarySeriesRequests() {
+        let first = dictionary("z", name: "First")
+        let second = dictionary("a", name: "Second")
+        let bundled = DisplayModule(id: "built-in", name: "Bundled", type: .dictionary, description: nil)
+        func group(_ modules: [DisplayModule]) -> DictionarySeriesGroup {
+            DictionarySeriesGroup(id: "user-group", seriesName: "Group", modules: modules)
+        }
+        for modules in [[first, second], [bundled, first, second, first]] {
+            let series = group(modules)
+            let requests = series.shareRequests
+            XCTAssertEqual(requests.map(\.moduleID), ["z", "a"])
+            XCTAssertEqual(requests.map(\.name), ["First", "Second"])
+            XCTAssertEqual(requests.map(\.type), [.dictionary, .dictionary])
+            XCTAssertNotNil(ModuleSharePresenter.seriesAction(name: series.displayName, requests: requests))
+        }
+        let builtIn = group([bundled])
+        XCTAssertTrue(builtIn.shareRequests.isEmpty)
+        XCTAssertNil(ModuleSharePresenter.seriesAction(name: builtIn.displayName, requests: builtIn.shareRequests))
+    }
+
+    func testCommentarySeriesRequests() {
+        func series(_ ids: [String], bundled: Bool = false) -> CommentarySeriesGroup {
+            let books = ids.enumerated().map { index, id in
+                CommentaryBook(moduleId: id, bookNumber: index + 1)
+            }
+            return CommentarySeriesGroup(
+                id: "user-group", seriesFull: "Group", seriesAbbrev: nil, books: books, isBundled: bundled,
+                bookNamesByNumber: [1: "Genesis", 2: "Exodus", 3: "Leviticus"]
+            )
+        }
+        let one = series(["whole", "whole"])
+        XCTAssertEqual(one.shareRequests.map(\.moduleID), ["whole"])
+        // One file of several volumes goes by the series' name.
+        XCTAssertEqual(one.shareRequests.map(\.name), ["Group"])
+        XCTAssertEqual(one.bookNames, "Genesis, Exodus")
+        XCTAssertEqual(one.bookName(for: one.books[1]), "Exodus")
+        let several = series(["z", "z", "a", "z"]).shareRequests
+        XCTAssertEqual(several.map(\.moduleID), ["z", "a"])
+        XCTAssertEqual(several.map(\.type), [.commentary, .commentary])
+        XCTAssertEqual(several.map(\.name), ["Group", "Leviticus"])
+        XCTAssertTrue(series(["built-in"], bundled: true).shareRequests.isEmpty)
+
+        let spellings = ["café", "cafe\u{301}"]
+        let distinct = series(spellings).shareRequests
+        XCTAssertEqual(distinct.map { LampExactID($0.moduleID) }, spellings.map { LampExactID($0) })
+        let anotherKind = ModuleSharing.Request(moduleID: "café", type: .dictionary, name: "Dictionary")
+        XCTAssertEqual(ModuleSharing.Request.distinct(distinct + [anotherKind]).count, 3)
+    }
+
+    func testMissingSeriesMemberFailsTheShare() async throws {
+        let series = DictionarySeriesGroup(id: "user-group", seriesName: "Group", modules: [
+            dictionary("present", name: "First"), dictionary("missing", name: "Second")
+        ])
+        let path = "Dictionaries/present.lamp"
+        try compile(.dictionary, id: "present", at: path)
+        do {
+            _ = try await ModuleSharing.prepare(series.shareRequests, in: library(recorded: [path]))
+            XCTFail("Shared only the member still in the library")
+        } catch {
+            XCTAssertEqual(error as? ModuleSharing.Failure, .notInLibrary("Second"))
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: out.path), [])
+    }
+
+    func testSecondFileFailureRemovesBothFolders() async throws {
+        try compile(.plan, id: "reading", at: planPath)
+        let library = library(recorded: [planPath, quizPath])
+        func expectFailure(_ expected: ModuleSharing.Failure?) async throws {
+            do {
+                _ = try await ModuleSharing.prepare(requests, in: library)
+                XCTFail("Shared an incomplete batch")
+            } catch {
+                if let expected {
+                    XCTAssertEqual(error as? ModuleSharing.Failure, expected)
+                } else {
+                    XCTAssertTrue(error.localizedDescription.contains("Quiz"))
+                }
+            }
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: out.path), [])
+        }
+
+        try await expectFailure(.notInLibrary("Quiz"))
+        try compile(.quiz, id: "other", at: quizPath)
+        try await expectFailure(.notThisModule("Quiz"))
+        try Data("broken".utf8).write(to: store.root.appendingPathComponent(quizPath))
+        try await expectFailure(nil)
+    }
+
+    private struct CancellingStore: LampSyncRemoteStore {
+        let inner: LampSyncDirectoryStore
+        let cancelAt: String
+
+        func read(path: String, into url: URL) async throws -> LampSyncDownloadedFile? {
+            let result = try await inner.read(path: path, into: url)
+            if path == cancelAt {
+                let parent = url.deletingLastPathComponent().deletingLastPathComponent()
+                let folders = try FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil)
+                XCTAssertEqual(folders.count, 2)
+                XCTAssertTrue(folders.contains {
+                    FileManager.default.fileExists(atPath: $0.appendingPathComponent("out/reading.lamp").path)
+                })
+                withUnsafeCurrentTask { $0?.cancel() }
+            }
+            return result
+        }
+
+        func list(directory: String) async throws -> [LampSyncRemoteEntry]? { try await inner.list(directory: directory) }
+        func read(path: String) async throws -> LampSyncRemoteFile? { try await inner.read(path: path) }
+        func revision(path: String) async throws -> String? { try await inner.revision(path: path) }
+        func write(_ data: Data, to path: String, condition: LampSyncWriteCondition) async throws -> String? {
+            try await inner.write(data, to: path, condition: condition)
+        }
+    }
+
+    func testCancellationDuringSecondDownload() async throws {
+        try compile(.plan, id: "reading", at: planPath)
+        try compile(.quiz, id: "questions", at: quizPath)
+        let source = CancellingStore(inner: store, cancelAt: quizPath)
+        let library = library(recorded: [planPath, quizPath], from: source)
+        let task = Task { [requests] in try await ModuleSharing.prepare(requests, in: library) }
+        do {
+            _ = try await task.value
+            XCTFail("Shared after cancellation")
+        } catch is CancellationError {}
+        XCTAssertTrue(task.isCancelled)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: out.path), [])
+    }
+
+    func testUnrecordedOrMismatchedFiles() async throws {
+        func expect(_ failure: ModuleSharing.Failure, recorded: [String]) async throws {
+            do {
+                _ = try await ModuleSharing.prepare(
+                    moduleID: "questions", type: .quiz, name: "Quiz", in: library(recorded: recorded)
+                )
+                XCTFail("Shared a file without a matching library record and identity")
+            } catch {
+                XCTAssertEqual(error as? ModuleSharing.Failure, failure)
+            }
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: out.path), [])
+        }
+
+        try compile(.quiz, id: "questions", at: quizPath)
+        try await expect(.notInLibrary("Quiz"), recorded: [])
+        try compile(.plan, id: "questions", at: quizPath)
+        try await expect(.notThisModule("Quiz"), recorded: [quizPath])
+        try compile(.quiz, id: "another", at: quizPath)
+        try await expect(.notThisModule("Quiz"), recorded: [quizPath])
     }
 }
 
