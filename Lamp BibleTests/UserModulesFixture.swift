@@ -1,0 +1,753 @@
+import Foundation
+import GRDB
+import LampCore
+import LampModuleKit
+import XCTest
+@testable import Lamp_Bible
+
+/// A phone store for migration tests. Its parent stands in for Documents,
+/// including the media folders. Nothing is registered with a sync manager.
+enum UserModulesFixture {
+    static let source = "webdav:https://fixture.invalid/Lamp|reader"
+    static let otherSource = "webdav:https://archive.invalid/Lamp|reader"
+    static let extraNotes = "\u{301}study\u{200D}group\u{600}"
+    static let verse = 1_001_001
+    private static let second = 1_730_000_000
+    private static let digest = String(repeating: "ab", count: 32)
+
+    static func empty(in test: XCTestCase) throws -> ModuleDatabase {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        test.addTeardownBlock { try FileManager.default.removeItem(at: folder) }
+        return try ModuleDatabase(at: folder.appendingPathComponent("usermodules.db"))
+    }
+
+    static func make(in test: XCTestCase) throws -> ModuleDatabase {
+        let store = try empty(in: test)
+        try installedModules(in: store)
+        try notes(in: store)
+        try writings(in: store)
+        try readOnlyCollections(in: store)
+        try highlights(in: store)
+        try sync(in: store)
+        return store
+    }
+
+    // The instance importer owns ModuleDatabase.shared and can publish files.
+    // Compile real sources and call its static copiers on this store instead.
+    // Mirror the private saveImportedModuleMetadata and commentary registry
+    // writes here, including which dates and bibliography fields they leave NULL.
+    private static func installedModules(in store: ModuleDatabase) throws {
+        let folder = store.fileURL.deletingLastPathComponent().appendingPathComponent("build")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        for (id, json) in [
+            ("HEB1", translation), ("roots", roots), ("terms", terms), ("beginnings", volume),
+            ("guide", book), ("start", plan), ("review", quiz), ("practice", practice)
+        ] {
+            let result = try LampModuleCompiler().compile(
+                data: Data(json.utf8), sourceFilename: "\(id).json",
+                destinationURL: folder.appendingPathComponent("\(id).lamp")
+            )
+            try copy(result, into: store)
+        }
+        try copy(compileSeries(in: folder), into: store)
+        let cache = store.fileURL.deletingLastPathComponent().appendingPathComponent("ModuleMediaCache")
+        for (id, kind) in [("guide", LampBookMediaFiles.Kind.book), ("beginnings", .commentary)] {
+            let folders = LampBookMediaFiles.cacheFolders(
+                cacheRootURL: cache, moduleID: id, kind: kind, otherModulesOfKind: kind == .book ? [] : ["origins"]
+            )
+            _ = try picture(at: folders.install.appendingPathComponent("map.png"))
+        }
+    }
+
+    static func compileSeries(in folder: URL) throws -> ModuleCompilationResult {
+        let manifest = folder.appendingPathComponent("series.json")
+        try Data(series.utf8).write(to: manifest)
+        try Data(genesis.utf8).write(to: folder.appendingPathComponent("OR_Gen.json"))
+        return try LampModuleCompiler().compileSeries(seriesURL: manifest, volumesDirectory: folder)
+    }
+
+    private static func copy(_ result: ModuleCompilationResult, into store: ModuleDatabase) throws {
+        let sqlite = result.outputURL.deletingPathExtension().appendingPathExtension("sqlite")
+        try LampZlib.decompress(fileAt: result.outputURL, to: sqlite)
+        try store.writeWithoutTransaction { db in
+            try db.execute(sql: "ATTACH DATABASE ? AS compiled", arguments: [sqlite.path])
+            defer { try? db.execute(sql: "DETACH DATABASE compiled") }
+            try db.inTransaction {
+                try copyRows(result, in: db)
+                return .commit
+            }
+        }
+    }
+
+    private static func copyRows(_ result: ModuleCompilationResult, in db: Database) throws {
+        let id = result.moduleID
+        let path = result.outputURL.lastPathComponent
+        let install = ["file_path": ":path", "file_hash": ":hash", "last_synced": ":now"]
+        let dated = install.merging(["created_at": ":now", "updated_at": ":now"]) { _, new in new }
+        let arguments: [String: (any DatabaseValueConvertible)?] = [
+            "module": id, "path": path, "hash": result.sha256, "now": second
+        ]
+        func copy(_ table: String, filling: [String: String] = [:], order: String? = nil) throws {
+            try ModuleSyncManager.copyCompiled(
+                table, of: result.kind, from: "compiled", filling: filling, order: order, arguments: arguments, in: db
+            )
+        }
+        switch result.kind {
+        case .translation:
+            var metadata = dated
+            metadata["is_bundled"] = "0"
+            try copy("translation_meta", filling: metadata)
+            try copy("books", filling: ["id": ":module || ':' || id", "translation_id": ":module", "book_number": "id"])
+            try copy("verses", filling: ["translation_id": ":module"])
+            try copy("headings", filling: ["translation_id": ":module"])
+        case .plan:
+            try copy("plans", filling: dated)
+            try copy("plan_days")
+        case .quiz:
+            try copy("quiz_modules")
+            try copy("quiz_questions")
+        case .dictionary:
+            let row = try XCTUnwrap(Row.fetchOne(
+                db, sql: "SELECT * FROM compiled.module_metadata WHERE id = ?", arguments: [id]
+            ))
+            try Module(
+                id: id, type: .dictionary, name: row["name"] ?? id, description: row["description"],
+                author: row["author"], version: row["version"], filePath: path, fileHash: result.sha256,
+                lastSynced: second, isEditable: false, keyType: row["key_type"],
+                seriesFull: row["series_full"], seriesAbbrev: row["series_abbrev"]
+            ).save(db)
+            let columns = ModuleSyncManager.dictionaryBibliography
+            let bibliography: [(any DatabaseValueConvertible)?] = columns.map { row[$0] as DatabaseValue? }
+            try db.execute(
+                sql: "UPDATE modules SET " + columns.map { "\($0) = ?" }.joined(separator: ", ") + " WHERE id = ?",
+                arguments: StatementArguments(bibliography + [id])
+            )
+            try copy("dictionary_entries")
+            try ModuleSyncManager.copyDictionaryArticles(from: "compiled", in: db)
+        case .book:
+            try db.execute(sql: """
+                INSERT INTO modules (id, type, name, description, author, version, file_path, file_hash, last_synced, is_editable)
+                SELECT id, 'book', title, description, author, version, ?, ?, ?, is_editable FROM compiled.book_modules
+                """, arguments: [path, result.sha256, second])
+            try copy("book_modules")
+            try copy("book_sections", order: "rowid")
+        case .commentary:
+            let isSeries = result.tableCounts["series_meta"] != nil
+            if isSeries {
+                let columns = UserModulesInventory.seriesColumns.joined(separator: ", ")
+                try db.execute(sql: """
+                    INSERT INTO commentary_series (\(columns))
+                    SELECT \(columns) FROM compiled.series_meta WHERE id = ?
+                    """, arguments: [id])
+            }
+            let book = try XCTUnwrap(Row.fetchOne(db, sql: "SELECT * FROM compiled.commentary_books LIMIT 1"))
+            let series = try Row.fetchOne(db, sql: "SELECT * FROM commentary_series WHERE id = ?", arguments: [id])
+            let name: String? = isSeries ? series?["name"] : book["series_full"]
+            let abbreviation: String? = isSeries ? series?["abbreviation"] : book["series_abbrev"]
+            try Module(
+                id: id, type: .commentary, name: book["title"], description: name, author: book["author"],
+                filePath: path, fileHash: result.sha256, lastSynced: second,
+                seriesFull: isSeries ? nil : name, seriesAbbrev: isSeries ? nil : abbreviation,
+                seriesId: isSeries ? id : nil, createdAt: second, updatedAt: second
+            ).save(db)
+            if isSeries {
+                try ModuleSyncManager.copyCompiled(
+                    "commentary_books", of: .commentary, from: "compiled",
+                    filling: ["id": ":module || ':' || book_number", "module_id": ":module",
+                              "series_full": ":name", "series_abbrev": ":abbr"],
+                    arguments: ["module": id, "name": name, "abbr": abbreviation], in: db
+                )
+            } else {
+                try copy("commentary_books")
+            }
+            let prefix = isSeries ? id : nil
+            try ModuleSyncManager.copyCommentaryUnits(from: "compiled", standaloneModuleId: prefix, in: db)
+            try ModuleSyncManager.copyCommentaryFrontMatter(from: "compiled", standaloneModuleId: prefix, in: db)
+        case .notes, .devotional, .highlights:
+            XCTFail("Personal modules have their own save paths")
+        }
+    }
+
+    private static let translation = #"""
+        {"meta":{"schemaVersion":"1.0","type":"translation","id":"HEB1","name":"בראשית","abbreviation":"HEB1",
+          "language":"he","languageName":"Hebrew","textDirection":"rtl","description":"Genesis in Hebrew",
+          "translationPhilosophy":"literal","year":2024,"publisher":"Study Press","copyright":"Study Press",
+          "copyrightYear":2024,"license":"CC0","sourceTexts":{"ot":["Masoretic Text"]},"features":{"footnotes":true},
+          "versification":"org","versificationMappings":["GEN 1:1 = GEN 1:1"]},
+         "books":[{"number":1,"id":"Gen","name":"בראשית","testament":"OT","chapters":[{"chapter":1,
+          "headings":[{"beforeVerse":1,"level":2,"text":"הבריאה","kind":"division"}],
+          "verses":[{"v":1,"ref":1001001,"content":{"text":"בראשית ברא אלהים",
+            "annotations":[{"type":"italic","start":7,"end":10}],"footnoteRefs":[{"id":"a","offset":6}]},
+            "footnotes":[{"id":"a","content":"In the beginning."}],"paragraph":true,"poetry":{"indent":1},
+            "crossReferences":[{"offset":6,"refs":[{"sv":43001001}]}]}]}]}]}
+        """#
+
+    private static let roots = #"""
+        {"meta":{"schemaVersion":"2.1","id":"roots","type":"dictionary","name":"Hebrew roots","keyType":"strongs-hebrew",
+          "description":"A short lexicon","author":"J. Smith","editor":"A. Reader","publisher":"Study Press","year":2024,
+          "isbn":"9780306406157","language":"he","version":"1.0","seriesFull":"Word studies","seriesAbbrev":"WS"},
+         "entries":[{"key":"H1254","lemma":"ברא","transliteration":"bara","pronunciation":"baw-raw","language":"he",
+          "senses":[{"id":"1","partOfSpeech":"verb","definition":"to create"}]}]}
+        """#
+
+    private static let terms = #"""
+        {"meta":{"schemaVersion":"3.1","id":"terms","type":"dictionary","name":"Themes","keyType":"headword","language":"english"},
+         "entries":[{"key":"creation","lemma":"Creation","division":"C",
+          "blocks":[{"type":"paragraph","content":{"text":"Making the world."}}]},
+          {"key":"light","lemma":"Light","division":"L",
+          "blocks":[{"type":"paragraph","content":{"text":"The first light."}}]}]}
+        """#
+
+    private static let series = #"""
+        {"meta":{"schemaVersion":"1.0","id":"origins","type":"commentary-series","name":"Origins","abbreviation":"OR",
+          "description":"Studies in Genesis","editor":"A. Reader","publisher":"Study Press","testament":"OT",
+          "language":"en","website":"https://fixture.invalid/origins"},
+         "editorPreface":"For readers.","introduction":{"text":"The beginning."},
+         "abbreviations":[{"abbrev":"LXX","expansion":"Septuagint"}],
+         "bibliography":[{"subsection":"General","content":{"text":"A book."}}],
+         "volumes":[{"id":"OR_Gen","book":"Gen","bookNumber":1,"title":"Genesis","author":"J. Smith"}]}
+        """#
+
+    private static let genesis = #"""
+        {"meta":{"schemaVersion":"2.2","id":"OR_Gen","type":"commentary","seriesAbbrev":"OR","seriesFull":"Origins",
+          "title":"Genesis","author":"J. Smith","editor":"A. Reader","publisher":"Study Press","year":2024},
+         "book":"Gen","bookNumber":1,"abbreviations":[{"abbrev":"MT","expansion":"Masoretic Text"}],
+         "frontMatter":{"dedication":"For the reader."},"indices":{"subjects":{"creation":["1:1"]}},
+         "chapters":[{"chapter":1,"sections":[{"title":"Creation","sv":1001001,"ev":1001031,"level":1,
+          "introduction":{"text":"The first chapter."},"subsections":[{"title":"The week","sv":1001001,"ev":1001031,
+          "pericopae":[{"title":"Days","sv":1001001,"ev":1001031,
+            "translation":{"text":"In the beginning."},"verses":[{"sv":1001001,"suffix":"a",
+              "commentary":{"text":"The opening sentence.","footnote_refs":[{"id":"1","offset":20}]},
+              "footnotes":[{"id":"1","content":{"text":"Compare John."}}]}]}]}]}]}]}
+        """#
+
+    private static let volume = #"""
+        {"meta":{"schemaVersion":"2.3","id":"beginnings","type":"commentary","title":"Beginnings",
+          "description":"A guide to Genesis.","seriesFull":"First things","seriesAbbrev":"FT"},
+         "book":"Gen","bookNumber":1,"media":[{"id":"map","type":"image","filename":"map.png","mimeType":"image/png"}],
+         "frontMatter":{"sections":[{"id":"intro","title":"Introduction","sections":[{"id":"places","title":"Places",
+          "blocks":[{"type":"image","mediaId":"map"}]}]}]},
+         "chapters":[{"chapter":1,"sections":[{"id":"opening","title":"First things","sv":1001001,"ev":1001031,
+          "blocks":[{"type":"paragraph","content":{"text":"Compare John 1."}}]}]}]}
+        """#
+
+    private static let book = #"""
+        {"meta":{"schemaVersion":"1.0","id":"guide","type":"book","title":"Study guide","subtitle":"Beginnings",
+          "description":"Reading Genesis","author":"J. Smith","editor":"A. Reader","publisher":"Study Press","year":2024,
+          "edition":"First","isbn":"9780306406157","language":"he","textDirection":"rtl","isEditable":true,
+          "copyright":"Study Press","license":"CC0",
+          "version":"1.0","tags":["study"],"coverMediaId":"map","created":1730000000,"lastModified":1730000001,"genre":"theology"},
+         "media":[{"id":"map","type":"image","filename":"map.png","mimeType":"image/png"}],
+         "footnotes":[{"id":"1","content":"Compare John."}],
+         "sections":[{"id":"first","type":"chapter","number":"1","title":"Connections","subtitle":"John",
+          "keyScriptures":[{"sv":1001001}],"sections":[{"id":"read","type":"section","title":"Read","order":1,
+            "content":[{"type":"paragraph","content":{"text":"קראו את בראשית לצד יוחנן."}}]}]}]}
+        """#
+
+    private static let plan = #"""
+        {"meta":{"schemaVersion":"1.0","id":"start","type":"plan","name":"Beginnings","description":"Genesis",
+          "author":"J. Smith","fullDescription":"Read the opening verse.","source":"Study guide","license":"CC0"},
+         "days":[{"day":1,"readings":[{"sv":1001001,"ev":1001001}]}]}
+        """#
+
+    private static let quiz = #"""
+        {"meta":{"schemaVersion":"1.0","id":"review","type":"quiz","planId":"start","name":"Day one",
+          "description":"Creation","ageGroups":[{"id":"adult","label":"Adult","ageRange":"18+"}]},
+         "days":[{"day":1,"readings":[{"sv":1001001,"ev":1001001,"quizzes":{"adult":[
+          {"question":{"text":"Who was with God in the beginning?"},"answer":{"text":"The Word."},"theme":"narrative",
+           "christFocused":true,"references":[1001001],"crossReferences":[43001001]},
+          {"question":"Who created the heavens?","answer":"God.","theme":"narrative",
+           "christFocused":false,"references":[1001001]}]}}]}]}
+        """#
+
+    // Keep review's unknown question count beside a quiz that declares one.
+    private static let practice = #"""
+        {"meta":{"schemaVersion":"1.0","id":"practice","type":"quiz","planId":"start","name":"Practice",
+          "questionsPerReading":1,"ageGroups":[{"id":"adult","label":"Adult","ageRange":"18+"}]},
+         "days":[{"day":1,"readings":[{"sv":1001001,"ev":1001001,"quizzes":{"adult":[
+          {"question":"What did God create?","answer":"The heavens and the earth.","theme":"narrative",
+           "christFocused":false,"references":[1001001]}]}}]}]}
+        """#
+
+    // Only notes and writings mirror their sync paths under Documents.
+    private static func picture(in store: ModuleDatabase, path: String) throws -> DevotionalMediaReference {
+        try picture(at: store.fileURL.deletingLastPathComponent().appendingPathComponent(path))
+    }
+
+    private static func picture(at url: URL) throws -> DevotionalMediaReference {
+        let bytes = try XCTUnwrap(Data(base64Encoded:
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        ))
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try bytes.write(to: url)
+        return DevotionalMediaReference(
+            id: "map", type: .image, filename: url.lastPathComponent, mimeType: "image/png",
+            size: bytes.count, width: 1, height: 1, alt: "Map", created: second
+        )
+    }
+
+    private static func notes(in store: ModuleDatabase) throws {
+        let notes = LampSyncLocalDeletion.notesCollectionID
+        try store.saveModule(Module(
+            id: notes, type: .notes, name: "My Notes", filePath: "\(notes).lamp",
+            fileHash: digest, lastSynced: second, isEditable: true, updatedAt: second + 1
+        ))
+        let image = try picture(in: store, path: NoteMedia.remotePath(filename: "map.png", moduleId: notes, verseId: verse))
+        let note = NoteEntry(
+            id: NoteEntry.panelID(moduleId: notes, verseId: verse), moduleId: notes, verseId: verse,
+            title: "The beginning", content: "In the beginning.[^1]\n![Map](media/map)", verseRefs: [43_001_001],
+            lastModified: second, footnotes: [UserNotesFootnote(id: "1", content: .text("Compare John."))],
+            mediaJson: StoredJSON.string([image])
+        )
+        try store.saveImportedNoteEntry(note)
+        try store.deleteNoteEntry(id: note.id)
+        try store.saveNoteEntry(note) // Restored after deletion, even within a single clock tick.
+        let local = try XCTUnwrap(store.getNoteEntry(id: note.id))
+        var remote = local
+        remote.content = "At the beginning.[^1]\n![Map](media/map)"
+        remote.searchText = NoteEntry.searchText(content: remote.content, footnotes: remote.footnotes)
+        try store.replacePendingModuleConflicts(
+            moduleId: notes, type: .notes,
+            conflicts: [NoteConflict(id: String(verse), verseId: verse, localEntry: local, cloudEntry: remote)],
+            key: { $0.id }
+        )
+        let removed = NoteEntry(
+            id: NoteEntry.panelID(moduleId: notes, verseId: verse + 1), moduleId: notes,
+            verseId: verse + 1, content: "An earlier draft."
+        )
+        try store.saveNoteEntry(removed)
+        try store.deleteNoteEntry(id: removed.id)
+
+        try store.saveNoteEntry(NoteEntry(
+            id: NoteEntry.panelID(moduleId: notes, verseId: verse + 2), moduleId: notes,
+            verseId: verse + 2, content: "Pictures removed.", mediaJson: "[]"
+        ))
+
+        // The one pending re-import, as v25 left notes and writing modules.
+        try store.saveModule(Module(
+            id: extraNotes, type: .notes, name: "\u{301}Study\u{200D} group\u{600}",
+            description: "Group reading notes", author: "A. Reader", version: "1.0",
+            filePath: "\(extraNotes).lamp", isEditable: true
+        ))
+        try store.saveImportedNoteEntry(NoteEntry(
+            id: NoteEntry.panelID(moduleId: extraNotes, verseId: verse), moduleId: extraNotes,
+            verseId: verse, content: "Read together.", lastModified: second
+        ))
+    }
+
+    // Only a hand-built file can make these modules read-only. Every notes
+    // and writing compiler sets is_editable to 1, but editableModuleMetadata
+    // accepts 0 from module_meta. saveEditableReconciliation
+    // inserts the merged rows directly, without stamping them as local edits.
+    private static func readOnlyCollections(in store: ModuleDatabase) throws {
+        try store.write { db in
+            try Module(
+                id: "class", type: .notes, name: "Class notes", filePath: "class.lamp",
+                fileHash: digest, lastSynced: second, isEditable: false
+            ).save(db)
+            try NoteEntry(
+                id: NoteEntry.panelID(moduleId: "class", verseId: verse), moduleId: "class",
+                verseId: verse, content: "Opening words.", lastModified: second
+            ).insert(db)
+
+            try Module(
+                id: "daily", type: .devotional, name: "Daily readings", filePath: "daily.lamp",
+                fileHash: digest, lastSynced: second, isEditable: false
+            ).save(db)
+            try DevotionalEntry(
+                id: "morning", moduleId: "daily", title: "Morning", content: "Read Genesis.", lastModified: second
+            ).insert(db)
+        }
+    }
+
+    private static func writings(in store: ModuleDatabase) throws {
+        let module = WritingCollection.id
+        try store.saveModule(Module(
+            id: module, type: .devotional, name: "My Writing", description: "Studies in Genesis",
+            author: "A. Reader", version: "1.0", filePath: "\(module).lamp",
+            fileHash: digest, lastSynced: second, isEditable: true, updatedAt: second + 1
+        ))
+        // Never put these two keys through a Swift Set<String> or Dictionary.
+        let first = "Caf\u{e9}"
+        let secondID = "Cafe\u{301}"
+        let image = try picture(in: store, path: LampSyncFolderLayout.devotionalMediaPath(
+            moduleID: module, devotionalID: first, filename: "map.png"
+        ))
+        let writing = Devotional(
+            meta: DevotionalMeta(
+                id: first, title: first, subtitle: "First light", author: "A. Reader",
+                date: "2024-10-27", tags: ["creation", "study"], category: "study",
+                series: DevotionalSeriesInfo(id: "mornings", name: "Mornings", order: 1),
+                keyScriptures: [DevotionalKeyScripture(sv: verse)], created: second, lastModified: second
+            ),
+            summary: .plain("Reading Genesis."),
+            content: .blocks([
+                .heading("A beginning", level: 2), .paragraph("Read the first verse slowly."),
+                DevotionalContentBlock(type: .image, mediaId: image.id)
+            ]),
+            footnotes: [DevotionalFootnote(id: "1", content: .plain("See John 1."))],
+            relatedDevotionals: [secondID], media: [image]
+        )
+        _ = try store.saveNewDevotionalEntry(DevotionalEntry(from: writing, moduleId: module))
+        let local = try XCTUnwrap(store.getDevotionalEntry(id: first)?.toDevotional())
+        var cloud = local
+        cloud.meta.title = "Opening words"
+        try store.replacePendingModuleConflicts(
+            moduleId: module, type: .devotional,
+            conflicts: [DevotionalConflict(id: first, localEntry: local, cloudEntry: cloud)], key: { $0.id }
+        )
+
+        // On APFS these byte-distinct writing IDs share one picture file.
+        // Both paths resolve to it, so write the same bytes through each.
+        let otherImage = try picture(in: store, path: LampSyncFolderLayout.devotionalMediaPath(
+            moduleID: module, devotionalID: secondID, filename: "map.png"
+        ))
+        let followUp = Devotional(
+            meta: DevotionalMeta(
+                id: secondID, title: secondID, date: "2024-10-28",
+                series: DevotionalSeriesInfo(id: "mornings", name: "Mornings", order: 2),
+                created: second + 86_400, lastModified: second + 86_400
+            ),
+            media: [otherImage],
+            markdownContent: "![Map](media/map)\n\n"
+                + String(repeating: "Read the first verse again.\n\n", count: 4096) + "End of study."
+        )
+        _ = try store.saveNewDevotionalEntry(DevotionalEntry(from: followUp, moduleId: module))
+        let savedAt = try store.saveNewDevotionalEntry(DevotionalEntry(
+            id: "forgotten", moduleId: module, title: "Draft", content: "A first attempt."
+        ))
+        try store.deleteDevotionalEntry(id: "forgotten", copySavedAt: savedAt)
+    }
+
+    private static func highlights(in store: ModuleDatabase) throws {
+        // The default set has a different ID from the module that carries it.
+        for (module, set, name) in [
+            ("personal-highlights-HEB1", "personal-highlights:HEB1", "My Highlights"),
+            ("verbs", "verbs", "Verbs"),
+            // HighlightManager.createHighlightSet numbers the module independently of the UUID.
+            ("heb1-highlights-2", "19F03EA2-FEF6-43B3-9F30-1E9421CD150A", "Places")
+        ] {
+            try store.saveModule(Module(
+                id: module, type: .highlights, name: name, description: "Study marks", filePath: "\(module).lamp",
+                fileHash: digest, lastSynced: second, isEditable: true, createdAt: second, updatedAt: second
+            ))
+            try store.saveHighlightSet(HighlightSet(
+                id: set, moduleId: module, name: name, description: "Study marks",
+                translationId: "HEB1", created: second, lastModified: second
+            ))
+            try store.saveHighlight(HighlightEntry(setId: set, ref: verse, sc: 7, ec: 10, color: .yellow))
+            try store.saveHighlight(HighlightEntry(setId: set, ref: verse, sc: 0, ec: 6, style: .underlineSolid, color: nil))
+            try store.saveHighlightTheme(HighlightTheme(
+                setId: set, color: .yellow, style: .highlight, name: "Action", description: "Verbs of creation"
+            ))
+            try store.saveHighlightTheme(HighlightTheme(
+                setId: set, color: .yellow, style: .underlineSolid, name: "Time"
+            ))
+        }
+    }
+
+    private static func sync(in store: ModuleDatabase) throws {
+        let time = Date(timeIntervalSince1970: Double(second))
+        let documents = try ["Caf\u{e9}", "Cafe\u{301}"].map {
+            try LampWritingWorkspaceLayout.documentPath(writingID: $0, name: "\u{301}outline.md")
+        }
+        // directoryName hashes the ID's UTF-8. Keep pendingManifestDeletions
+        // away from canonically equal paths: its Dictionary initializer traps.
+        guard documents[0] != documents[1] else {
+            XCTFail("The two writing IDs must have distinct workspace directories")
+            return
+        }
+        let extra = try LampSyncFolderLayout.modulePath(kind: .notes, moduleID: extraNotes)
+        var records = LampSyncFileRecords()
+        records.sources[source, default: .init()].files = [
+            extra: .init(),
+            "Quizzes/review.lamp": .init(uploadedDigest: digest, installedRevision: "q1"),
+            "Notes/notes.lamp": .init(uploadedDigest: digest, pendingRevision: "n1"),
+            "Writing/writing.lamp": .init(uploadedDigest: digest, installedRevision: "w1", pendingRevision: "w2"),
+            "Books/removed.lamp": .init(installedRevision: "b1")
+        ]
+        try store.saveLibraryRecords(records, source: source, at: time)
+        for (index, path) in documents.enumerated() {
+            let revision = "d\(index + 1)"
+            try store.recordSyncUpload(
+                source: source, path: path, digest: digest, revision: revision, replacing: nil, at: time
+            )
+            records.sources[source, default: .init()].files[path] = .init(uploadedDigest: digest, installedRevision: revision)
+        }
+        for path in ["Books/removed.lamp"] + documents {
+            try store.recordSyncLocalDeletion(source: source, path: path, at: time.addingTimeInterval(1))
+        }
+        // A pass finishing after deletion retains the documents' revisions
+        // until the deletions are carried, but forgets the removed module.
+        try store.saveLibraryRecords(records, source: source, at: time.addingTimeInterval(2))
+        records.sources[otherSource, default: .init()].files = ["Quizzes/review.lamp": .init(installedRevision: "other-q")]
+        try store.saveLibraryRecords(records, source: otherSource, at: time)
+        try store.recordSyncUpload(
+            source: source, path: "Plans/start.lamp", digest: digest, revision: "p2", replacing: "p1", at: time
+        )
+        try store.markPendingModulePublication(moduleId: LampSyncLocalDeletion.notesCollectionID, type: .notes)
+        try store.markPendingModulePublication(moduleId: WritingCollection.id, type: .devotional)
+        try store.prepareBackendTransition(previousSettings: .default)
+    }
+}
+
+final class UserModulesFixtureTests: XCTestCase {
+    func testV48Contents() throws {
+        let store = try UserModulesFixture.make(in: self)
+        XCTAssertNil(store.setAsideFolder)
+        try store.read { db in
+            try checkCoverage(db)
+            try checkInstallations(db)
+            XCTAssertTrue(try Row.fetchAll(db, sql: "PRAGMA foreign_key_check").isEmpty)
+            let migrations = try String.fetchSet(db, sql: "SELECT identifier FROM grdb_migrations")
+            XCTAssertTrue(migrations.contains("v48_dictionary_articles"))
+            let types = try String.fetchSet(db, sql: """
+                SELECT type FROM modules
+                UNION SELECT 'translation' FROM translations
+                UNION SELECT 'plan' FROM plans
+                UNION SELECT 'quiz' FROM quiz_modules
+                """)
+            XCTAssertEqual(types, Set(ModuleType.allCases.map(\.rawValue)))
+            try checkLedger(db)
+        }
+        try checkContents(store)
+        try checkConflicts(store)
+        try checkSync(store)
+    }
+
+    private func uncoveredColumns(_ db: Database, table: String, type: ModuleType? = nil) throws -> Set<String> {
+        let columns = try db.columns(in: table)
+        let counts = columns.map { column in
+            let name = column.name.quotedDatabaseIdentifier
+            // SQLite evaluates the schema's default expression with the column's affinity.
+            let differs = column.defaultValueSQL.map { " AND \(name) IS NOT (\($0))" } ?? ""
+            return "COUNT(*) FILTER (WHERE \(name) NOT IN ('', '[]', '{}', 0)\(differs))"
+        }
+        let filter = type == nil ? "" : " WHERE type = ?"
+        let row = try XCTUnwrap(Row.fetchOne(
+            db, sql: "SELECT COUNT(*), \(counts.joined(separator: ", ")) FROM \(table.quotedDatabaseIdentifier)\(filter)",
+            arguments: type.map { [$0.rawValue] } ?? []
+        ))
+        let scope = type.map { "\(table)[\($0.rawValue)]" } ?? table
+        XCTAssertGreaterThan(row[0] as Int, 0, "Empty \(scope)")
+        var missing = Set<String>()
+        for (index, column) in columns.enumerated() where (row[index + 1] as Int) == 0 {
+            missing.insert("\(scope).\(column.name)")
+        }
+        return missing
+    }
+
+    private func checkCoverage(_ db: Database) throws {
+        let neverWritten = [
+            "note_entries.record_change_tag": "Core writes recordChangeTag: nil and no app writer sets a tag.",
+            "devotional_entries.record_change_tag": "Core writes recordChangeTag: nil and no app writer sets a tag.",
+            "devotional_entries.subscription_id": "No app writer assigns a subscription.",
+            "devotional_entries.is_read_only": "No subscription sets this flag. Core writes 0 and local rows can leave it NULL."
+        ]
+        var exceptions = [
+            "translations.is_bundled": "Both import paths write 0. Bundled translations live in a separate database."
+        ]
+        var uncovered = Set<String>()
+        for (table, destination) in try UserModulesInventory.checked(in: db) {
+            if case .dropped = destination { continue }
+            uncovered.formUnion(try uncoveredColumns(db, table: table))
+        }
+        // Require the personal modules to exercise their own metadata even if
+        // a dictionary or commentary already covered the same columns.
+        for kind in [ModuleType.notes, .devotional] {
+            uncovered.formUnion(try uncoveredColumns(db, table: "modules", type: kind))
+            let scope = "modules[\(kind.rawValue)]"
+            for column in ["key_type"] + ModuleSyncManager.dictionaryBibliography {
+                exceptions["\(scope).\(column)"] = "Only a dictionary supplies its key type and bibliography."
+            }
+            for column in ["series_full", "series_abbrev", "series_id"] {
+                exceptions["\(scope).\(column)"] = "Only dictionary and commentary registrations carry series metadata."
+            }
+            exceptions["\(scope).created_at"] = """
+                Local default creation sets this. These modules have been imported, so editableModuleMetadata
+                replaced the registration without a creation date. A later ModuleEditSheet save sets only updated_at.
+                """
+        }
+        let expected = neverWritten.merging(exceptions) { first, _ in first }
+        for key in uncovered.subtracting(expected.keys).sorted() { XCTFail("No non-default fixture value for \(key)") }
+        for (key, reason) in expected {
+            XCTAssertTrue(uncovered.contains(key), "Stale exception for \(key)")
+            XCTAssertFalse(reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, key)
+        }
+        XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(record_change_tag) FROM note_entries"), 0)
+        XCTAssertEqual(try Int.fetchOne(db, sql: """
+            SELECT COUNT(*) FROM devotional_entries
+            WHERE record_change_tag IS NOT NULL OR subscription_id IS NOT NULL OR is_read_only <> 0
+            """), 0)
+        XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM translations WHERE is_bundled <> 0"), 0)
+
+        // External-content indexes can return the source's count even when
+        // empty. Compare their indexed documents with the actual row counts.
+        let indexes = ExternalContentSearchIndex.all.map { ($0.name, $0.content) } + [
+            ("book_sections_fts", "book_sections"), ("devotional_entries_fts", "devotional_entries")
+        ]
+        for (index, content) in indexes {
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM \(index)_docsize"),
+                           try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM \(content)"), index)
+        }
+        for (table, depth) in [("book_sections", "depth"), ("commentary_units", "level"), ("commentary_front_matter", "depth")] {
+            XCTAssertEqual(try Bool.fetchOne(db, sql: """
+                SELECT EXISTS (
+                    SELECT 1 FROM \(table) child JOIN \(table) parent ON child.parent_id = parent.id
+                    WHERE child.module_id = parent.module_id AND child.\(depth) = parent.\(depth) + 1
+                )
+                """), true, "Missing child in \(table)")
+        }
+    }
+
+    private func checkInstallations(_ db: Database) throws {
+        // quiz_modules has no file_hash or last_synced in v48.
+        let pending = try String.fetchAll(db, sql: """
+            SELECT id FROM modules WHERE file_hash IS NULL OR last_synced IS NULL
+            UNION ALL SELECT id FROM translations WHERE file_hash IS NULL OR last_synced IS NULL
+            UNION ALL SELECT id FROM plans WHERE file_hash IS NULL OR last_synced IS NULL
+            """)
+        XCTAssertEqual(pending.map(LampExactID.init), [LampExactID(UserModulesFixture.extraNotes)])
+        let dictionary = try XCTUnwrap(Row.fetchOne(db, sql: "SELECT * FROM modules WHERE id = 'roots'"))
+        XCTAssertEqual(dictionary["key_type"] as String?, "strongs-hebrew")
+        XCTAssertEqual(dictionary["editor"] as String?, "A. Reader")
+        XCTAssertEqual(dictionary["year"] as Int?, 2024)
+        XCTAssertNil(dictionary["created_at"] as Int?)
+        XCTAssertNil(dictionary["updated_at"] as Int?)
+        for table in ["devotional_media", "devotional_publications", "devotional_subscriptions"] {
+            XCTAssertEqual(try Bool.fetchOne(db, sql: "SELECT EXISTS (SELECT 1 FROM \(table))"), false, table)
+        }
+    }
+
+    private func checkContents(_ store: ModuleDatabase) throws {
+        let extra = try XCTUnwrap(store.getModule(id: "\u{301}study\u{200D}group\u{600}"))
+        XCTAssertTrue(extra.isEditable)
+        XCTAssertNil(extra.fileHash)
+        XCTAssertNil(extra.lastSynced)
+        XCTAssertEqual(extra.type, .notes)
+        XCTAssertTrue(LampExactID.same(extra.name, "\u{301}Study\u{200D} group\u{600}"))
+        let local = try XCTUnwrap(store.getNoteEntry(id: "\(extra.id):1001001"))
+        XCTAssertEqual(local.content, "Read together.")
+        XCTAssertNil(local.mediaJson)
+        XCTAssertEqual(try store.getNoteEntry(id: "personal-notes:1001003")?.mediaJson, "[]")
+        XCTAssertEqual(try store.getModule(id: "class")?.isEditable, false)
+        XCTAssertEqual(try store.getNoteEntry(id: "class:1001001")?.content, "Opening words.")
+        XCTAssertEqual(try store.getModule(id: "daily")?.isEditable, false)
+        let imported = try XCTUnwrap(store.getDevotionalEntry(id: "morning"))
+        XCTAssertEqual(imported.moduleId, "daily")
+        XCTAssertFalse(imported.isFromSubscription)
+        let note = try XCTUnwrap(store.getNoteEntry(id: "personal-notes:1001001"))
+        XCTAssertEqual(note.title, "The beginning")
+        XCTAssertEqual(note.footnotes?.first?.plainText, "Compare John.")
+        XCTAssertEqual(note.media.first?.filename, "map.png")
+        XCTAssertEqual(try store.getVerse(translationId: "HEB1", ref: 1_001_001)?.text, "בראשית ברא אלהים")
+        XCTAssertNil(try XCTUnwrap(store.getQuizModule(id: "review")).questionsPerReading)
+        let questions = try store.getQuizQuestionsForReading(
+            moduleId: "review", day: 1, sv: 1_001_001, ev: 1_001_001, ageGroup: "adult"
+        )
+        let question = try XCTUnwrap(questions.first)
+        XCTAssertTrue(question.christFocused)
+        XCTAssertEqual(question.references, [1_001_001])
+        XCTAssertEqual(question.crossReferences, [43_001_001])
+        XCTAssertEqual(try store.getHighlightSet(id: "personal-highlights:HEB1")?.moduleId, "personal-highlights-HEB1")
+
+        let set = try XCTUnwrap(store.getHighlightSet(id: "19F03EA2-FEF6-43B3-9F30-1E9421CD150A"))
+        XCTAssertEqual(set.moduleId, "heb1-highlights-2")
+        let marks = try store.getHighlights(setId: set.id, ref: UserModulesFixture.verse)
+        XCTAssertTrue(marks.contains { $0.highlightStyle == .underlineSolid && $0.color == nil })
+
+        let first = try XCTUnwrap(store.getDevotionalEntry(id: "Caf\u{e9}"))
+        let next = try XCTUnwrap(store.getDevotionalEntry(id: "Cafe\u{301}"))
+        XCTAssertFalse(LampExactID.same(first.id, next.id))
+        XCTAssertTrue(LampExactID.same(first.title, "Caf\u{e9}"))
+        XCTAssertTrue(LampExactID.same(next.title, "Cafe\u{301}"))
+        let writing = try XCTUnwrap(first.toDevotional())
+        XCTAssertEqual(writing.meta.series?.name, "Mornings")
+        XCTAssertEqual(writing.content.allBlocks.last?.mediaId, "map")
+        XCTAssertEqual(writing.media?.first?.filename, "map.png")
+        XCTAssertEqual(next.toDevotional()?.media?.first?.filename, "map.png")
+        let root = store.fileURL.deletingLastPathComponent()
+        for path in ["ModuleMediaCache/guide/map.png", "CommentaryMediaCache/beginnings/map.png",
+                     "NoteMedia/notes/1001001/map.png", "WritingMedia/writing/Caf\u{e9}/map.png",
+                     "WritingMedia/writing/Cafe\u{301}/map.png"] {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent(path).path), path)
+        }
+        XCTAssertGreaterThan(next.contentJson.utf8.count, 100_000)
+        XCTAssertTrue(next.contentJson.hasSuffix("End of study."))
+    }
+
+    private func checkLedger(_ db: Database) throws {
+        let extra = "\(UserModulesFixture.extraNotes):1001001"
+        XCTAssertNotNil(try LampPersonalLedgerStore.entry(db, .note, extra)?.presentSince)
+        let restored = try XCTUnwrap(LampPersonalLedgerStore.entry(db, .note, "personal-notes:1001001"))
+        let removed = try XCTUnwrap(LampPersonalLedgerStore.entry(db, .note, "personal-notes:1001002"))
+        XCTAssertGreaterThan(try XCTUnwrap(restored.presentSince), try XCTUnwrap(restored.deletedAt))
+        XCTAssertGreaterThan(try XCTUnwrap(removed.deletedAt), try XCTUnwrap(removed.presentSince))
+        let ids = ["Caf\u{e9}", "Cafe\u{301}"]
+        let keys = try String.fetchAll(db, sql: """
+            SELECT item_key FROM personal_sync_ledger WHERE kind = ? AND item_key IN (?, ?)
+            """, arguments: [LampPersonalItemKind.devotional.rawValue, ids[0], ids[1]])
+        XCTAssertEqual(Set(keys.map(LampExactID.init)), Set(ids.map(LampExactID.init)))
+        for key in ids {
+            let entry = try XCTUnwrap(LampPersonalLedgerStore.entry(db, .devotional, key))
+            let writing = try XCTUnwrap(DevotionalEntry.fetchOne(db, key: key))
+            XCTAssertTrue(LampExactID.same(writing.id, key))
+            XCTAssertEqual(try XCTUnwrap(writing.lastModified), Int(try XCTUnwrap(entry.presentSince) / 1_000))
+        }
+        let forgotten = try XCTUnwrap(LampPersonalLedgerStore.entry(db, .devotional, "forgotten"))
+        XCTAssertGreaterThan(try XCTUnwrap(forgotten.deletedAt), try XCTUnwrap(forgotten.presentSince))
+        XCTAssertNil(try DevotionalEntry.fetchOne(db, key: "forgotten"))
+    }
+
+    private func checkConflicts(_ store: ModuleDatabase) throws {
+        XCTAssertFalse(try store.hasPendingModuleConflicts(moduleId: UserModulesFixture.extraNotes))
+        let notes = try XCTUnwrap(store.firstPendingModuleConflicts(type: .notes, as: NoteConflict.self))
+        XCTAssertEqual(notes.moduleId, LampSyncLocalDeletion.notesCollectionID)
+        let note = try XCTUnwrap(notes.conflicts.first)
+        XCTAssertEqual(note.verseId, UserModulesFixture.verse)
+        XCTAssertEqual(note.localEntry.moduleId, notes.moduleId)
+        XCTAssertEqual(note.cloudEntry.moduleId, notes.moduleId)
+        XCTAssertEqual(note.localEntry.content, "In the beginning.[^1]\n![Map](media/map)")
+        XCTAssertEqual(note.cloudEntry.content, "At the beginning.[^1]\n![Map](media/map)")
+        XCTAssertEqual(note.localEntry.lastModified, note.cloudEntry.lastModified)
+        let writings = try XCTUnwrap(store.firstPendingModuleConflicts(type: .devotional, as: DevotionalConflict.self))
+        XCTAssertEqual(writings.moduleId, WritingCollection.id)
+        let writing = try XCTUnwrap(writings.conflicts.first)
+        XCTAssertTrue(LampExactID.same(writing.id, "Caf\u{e9}"))
+        XCTAssertTrue(LampExactID.same(writing.localEntry.meta.title, "Caf\u{e9}"))
+        XCTAssertEqual(writing.cloudEntry.meta.title, "Opening words")
+        XCTAssertEqual(writing.localEntry.meta.lastModified, writing.cloudEntry.meta.lastModified)
+    }
+
+    private func checkSync(_ store: ModuleDatabase) throws {
+        let source = UserModulesFixture.source
+        let records = try store.libraryRecords(source: source)
+        let empty = records.record("Notes/\(UserModulesFixture.extraNotes).lamp", in: source)
+        XCTAssertEqual(empty, LampSyncFileRecords.Record())
+        let quiz = records.record("Quizzes/review.lamp", in: source)
+        XCTAssertEqual(quiz?.installedRevision, "q1")
+        XCTAssertNil(quiz?.pendingRevision)
+        let notes = records.record("Notes/notes.lamp", in: source)
+        XCTAssertNil(notes?.installedRevision)
+        XCTAssertEqual(notes?.pendingRevision, "n1")
+        let writing = records.record("Writing/writing.lamp", in: source)
+        XCTAssertEqual(writing?.installedRevision, "w1")
+        XCTAssertEqual(writing?.pendingRevision, "w2")
+        let deleted = try store.pendingManifestChanges(source: source).filter { $0.change == .delete }
+        var expected = Set([LampExactID("Books/removed.lamp")])
+        for (id, revision) in [("Caf\u{e9}", "d1"), ("Cafe\u{301}", "d2")] {
+            let path = try LampWritingWorkspaceLayout.documentPath(writingID: id, name: "\u{301}outline.md")
+            XCTAssertTrue(expected.insert(LampExactID(path)).inserted)
+            XCTAssertEqual(try store.syncFileRecord(source: source, path: path)?.lastRevision, revision)
+            XCTAssertEqual(deleted.first { LampExactID.same($0.path, path) }?.revision, revision)
+        }
+        XCTAssertEqual(Set(deleted.map { LampExactID($0.path) }), expected)
+        let other = try store.syncFileRecord(source: UserModulesFixture.otherSource, path: "Quizzes/review.lamp")
+        XCTAssertEqual(other?.lastRevision, "other-q")
+        XCTAssertNil(records.record("Books/removed.lamp", in: source))
+        XCTAssertEqual(try store.pendingManifestWrites(source: source).first?.replacing, "p1")
+        XCTAssertEqual(try store.pendingModulePublications(type: .notes), [LampSyncLocalDeletion.notesCollectionID])
+    }
+}
