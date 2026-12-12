@@ -4011,6 +4011,198 @@ final class CompiledModuleLandingTests: XCTestCase {
     }
 }
 
+final class ModuleDatabaseSetAsideTests: XCTestCase {
+    private func temporaryDatabase() throws -> URL {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        return folder.appendingPathComponent("usermodules.db")
+    }
+
+    private func setAsideFolder(for database: ModuleDatabase, parentName: String = "Set Aside") throws -> URL {
+        let parent = database.fileURL.deletingLastPathComponent().appendingPathComponent(parentName)
+        let folders = try FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil)
+        XCTAssertEqual(folders.count, 1)
+        let folder = try XCTUnwrap(database.setAsideFolder)
+        XCTAssertEqual(folder.standardizedFileURL.path, folders.first?.standardizedFileURL.path)
+        return folder
+    }
+
+    // This file has no SQLite header. Even trying to open it can rewrite
+    // the shared memory file and remove the log.
+    func testFileWithoutSQLiteHeaderAndItsSidecarsAreKeptByteForByte() throws {
+        let url = try temporaryDatabase()
+        let files = [
+            url: Data("not a database".utf8),
+            URL(fileURLWithPath: url.path + "-wal"): Data("old log".utf8),
+            URL(fileURLWithPath: url.path + "-shm"): Data("old shared memory".utf8),
+            URL(fileURLWithPath: url.path + "-journal"): Data("old rollback journal".utf8),
+        ]
+        for (file, bytes) in files { try bytes.write(to: file) }
+
+        let database = try ModuleDatabase(at: url)
+        let folder = try setAsideFolder(for: database)
+        for (file, bytes) in files {
+            XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent(file.lastPathComponent)), bytes)
+        }
+
+        try database.write { db in
+            try db.execute(sql: "INSERT INTO modules (id, type, name, file_path) VALUES ('new', 'notes', 'New', 'new.lamp')")
+        }
+        let reopened = try DatabaseQueue(path: url.path)
+        defer { try? reopened.close() }
+        XCTAssertEqual(try reopened.read { try String.fetchOne($0, sql: "SELECT name FROM modules WHERE id = 'new'") }, "New")
+    }
+
+    func testCorruptionAtOpenSetsAsideTheDatabaseAndMakesAFreshOne() throws {
+        let url = try temporaryDatabase()
+        let original = try DatabaseQueue(path: url.path)
+        try original.write { try $0.execute(sql: "CREATE TABLE fixture (body TEXT)") }
+        try original.close()
+
+        // GRDB reads sqlite_master at open. Damage its root page type
+        // immediately after the 100-byte database header.
+        var damaged = try Data(contentsOf: url)
+        damaged[100] = 0xff
+        try damaged.write(to: url)
+        XCTAssertThrowsError(try DatabaseQueue(path: url.path)) { error in
+            XCTAssertEqual((error as? GRDB.DatabaseError)?.resultCode, .SQLITE_CORRUPT)
+        }
+
+        let database = try ModuleDatabase(at: url)
+        let folder = try setAsideFolder(for: database)
+        XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent(url.lastPathComponent)), damaged)
+        XCTAssertTrue(try database.read { try $0.tableExists("modules") })
+    }
+
+    func testOldLogDoesNotStayBesideTheFreshDatabase() throws {
+        let url = try temporaryDatabase()
+        let wal = URL(fileURLWithPath: url.path + "-wal")
+        let bytes = Data("a log from the old database".utf8)
+        try Data("unreadable".utf8).write(to: url)
+        try bytes.write(to: wal)
+
+        let database = try ModuleDatabase(at: url)
+        if FileManager.default.fileExists(atPath: wal.path) {
+            XCTAssertNotEqual(try Data(contentsOf: wal), bytes)
+        }
+        // SQLite can clear a log left in place. Check where it went too.
+        let folder = try setAsideFolder(for: database)
+        XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent(wal.lastPathComponent)), bytes)
+        XCTAssertTrue(try database.read { try $0.tableExists("modules") })
+    }
+
+    func testLogLeftByAnInterruptedMoveIsSetAsideBeforeOpening() throws {
+        let url = try temporaryDatabase()
+        let wal = URL(fileURLWithPath: url.path + "-wal")
+        let bytes = Data("orphan log".utf8)
+        try bytes.write(to: wal)
+
+        let database = try ModuleDatabase(at: url)
+        let folder = try setAsideFolder(for: database)
+        XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent(wal.lastPathComponent)), bytes)
+        XCTAssertTrue(try database.read { try $0.tableExists("modules") })
+    }
+
+    func testFileNamedSetAsideIsLeftAlone() throws {
+        let url = try temporaryDatabase()
+        let document = url.deletingLastPathComponent().appendingPathComponent("Set Aside")
+        let bytes = Data("someone's document".utf8)
+        try bytes.write(to: document)
+        let broken = Data("not a SQLite database".utf8)
+        try broken.write(to: url)
+
+        let database = try ModuleDatabase(at: url)
+        let folder = try setAsideFolder(for: database, parentName: "Set Aside 2")
+        XCTAssertEqual(try Data(contentsOf: document), bytes)
+        XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent(url.lastPathComponent)), broken)
+    }
+
+    private func databaseWithNoteOnlyInWAL() throws -> URL {
+        let source = try temporaryDatabase()
+        let original = try DatabaseQueue(path: source.path)
+        defer { try? original.close() }
+        try original.writeWithoutTransaction { db in
+            try db.execute(sql: "CREATE TABLE fixture (body TEXT)")
+            XCTAssertEqual(try String.fetchOne(db, sql: "PRAGMA journal_mode = WAL"), "wal")
+            try db.execute(sql: "PRAGMA wal_autocheckpoint = 0")
+            try db.execute(sql: "INSERT INTO fixture VALUES ('Keep this note')")
+        }
+
+        // Copy while the writer is open, as a clean close checkpoints the log.
+        let url = try temporaryDatabase()
+        for suffix in ["", "-wal", "-shm"] {
+            try FileManager.default.copyItem(at: URL(fileURLWithPath: source.path + suffix),
+                                             to: URL(fileURLWithPath: url.path + suffix))
+        }
+        return url
+    }
+
+    func testDatabaseWithLiveSidecarsOpensWithTheNoteFromItsLog() throws {
+        let url = try databaseWithNoteOnlyInWAL()
+        let database = try ModuleDatabase(at: url)
+        XCTAssertNil(database.setAsideFolder)
+        let parent = url.deletingLastPathComponent().appendingPathComponent("Set Aside")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: parent.path))
+        XCTAssertEqual(try database.read { try String.fetchOne($0, sql: "SELECT body FROM fixture") }, "Keep this note")
+    }
+
+    func testMigrationResourceErrorsLeaveTheDatabaseInPlace() throws {
+        let codes: [GRDB.ResultCode] = [
+            .SQLITE_FULL, .SQLITE_IOERR_READ, .SQLITE_CANTOPEN, .SQLITE_PERM,
+            .SQLITE_BUSY, .SQLITE_PROTOCOL, .SQLITE_NOMEM, .SQLITE_READONLY, .SQLITE_ABORT,
+        ]
+        for code in codes {
+            let url = try databaseWithNoteOnlyInWAL()
+            let parent = url.deletingLastPathComponent().appendingPathComponent("Set Aside")
+            XCTAssertThrowsError(try ModuleDatabase(at: url) { _ in
+                throw GRDB.DatabaseError(resultCode: code)
+            }) { error in
+                XCTAssertEqual((error as? GRDB.DatabaseError)?.extendedResultCode, code)
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: parent.path), "Set aside after \(code)")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+            let reopened = try DatabaseQueue(path: url.path)
+            defer { try? reopened.close() }
+            XCTAssertEqual(try reopened.read { try String.fetchOne($0, sql: "SELECT body FROM fixture") }, "Keep this note")
+        }
+    }
+
+    func testFailedMigrationLeavesTheOriginalRowInTheSetAsideDatabase() throws {
+        enum Failure: Error { case migration }
+        try assertFailedMigrationSetsAsideOriginalRow(throwing: Failure.migration)
+    }
+
+    func testCorruptionDuringMigrationSetsAsideTheDatabase() throws {
+        try assertFailedMigrationSetsAsideOriginalRow(throwing: GRDB.DatabaseError(resultCode: .SQLITE_CORRUPT))
+    }
+
+    private func assertFailedMigrationSetsAsideOriginalRow(throwing failure: Error) throws {
+        let url = try databaseWithNoteOnlyInWAL()
+        var attempts = 0
+        // Don't let releasing the queue stand in for closing it before the move.
+        var original: DatabaseQueue?
+        defer { try? original?.close() }
+        let database = try ModuleDatabase(at: url) { queue in
+            attempts += 1
+            if attempts == 1 {
+                original = queue
+                throw failure
+            }
+        }
+        XCTAssertEqual(attempts, 2)
+        XCTAssertFalse(try database.read { try $0.tableExists("fixture") })
+
+        // Beside its log the database could read the row even without the close.
+        let saved = try setAsideFolder(for: database).appendingPathComponent(url.lastPathComponent)
+        let mainFile = try temporaryDatabase()
+        try FileManager.default.copyItem(at: saved, to: mainFile)
+        let reopened = try DatabaseQueue(path: mainFile.path)
+        defer { try? reopened.close() }
+        XCTAssertEqual(try reopened.read { try String.fetchOne($0, sql: "SELECT body FROM fixture") }, "Keep this note")
+    }
+}
+
 final class ModuleDatabaseWriteTests: XCTestCase {
     /// A write here holds the write lock from its start. Another connection
     /// writing meanwhile, as an import's word lists do, waits its turn

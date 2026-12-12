@@ -11,7 +11,21 @@ import LampCore
 import LampModuleKit
 
 class ModuleDatabase {
-    static let shared = ModuleDatabase()
+    private static let defaultURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("usermodules.db")
+    static let shared: ModuleDatabase = {
+        do {
+            return try ModuleDatabase(at: defaultURL)
+        } catch {
+            fatalError("Failed to setup module database: \(error)")
+        }
+    }()
+
+    /// Where the database lives, for maintenance that works on its own connection.
+    let fileURL: URL
+    private(set) var setAsideFolder: URL?
+    private let isAppDatabase: Bool
+    private let migrate: ((DatabaseQueue) throws -> Void)?
 
     private var dbQueue: DatabaseQueue!
     /// Writings deleted on this device since it launched, as the person
@@ -32,32 +46,74 @@ class ModuleDatabase {
     /// cannot tell a caller that. Found by a Codex review.
     private(set) var generation = UUID()
 
-    private init() {
+    init(at url: URL, migrate: ((DatabaseQueue) throws -> Void)? = nil) throws {
+        fileURL = url
+        isAppDatabase = url.standardizedFileURL.path == Self.defaultURL.standardizedFileURL.path
+        self.migrate = migrate
+        try setupDatabase()
+    }
+
+    private var sidecars: [URL] {
+        ["-wal", "-shm", "-journal"].map { URL(fileURLWithPath: fileURL.path + $0) }
+    }
+
+    private func hasSQLiteHeader() throws -> Bool {
+        let file: FileHandle
         do {
-            try setupDatabase()
+            file = try FileHandle(forReadingFrom: fileURL)
+        } catch CocoaError.fileNoSuchFile, CocoaError.fileReadNoSuchFile {
+            // A move cut short can leave just the log.
+            return false
+        }
+        defer { try? file.close() }
+        let header = Data("SQLite format 3\0".utf8)
+        return try file.read(upToCount: header.count) == header
+    }
+
+    private func setupDatabase() throws {
+        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        // Even a failed open can rewrite the shared memory file and remove
+        // the log on close. Keep both when there's no database to open.
+        if sidecars.contains(where: { FileManager.default.fileExists(atPath: $0.path) }),
+           try !hasSQLiteHeader() {
+            return try recoverCorruptedDatabase()
+        }
+
+        do {
+            try openDatabase()
+        } catch let error as GRDB.DatabaseError
+            where error.resultCode == .SQLITE_CORRUPT || error.resultCode == .SQLITE_NOTADB {
+            print("[ModuleDatabase] Failed to open database: \(error)")
+            return try recoverCorruptedDatabase()
+        }
+
+        do {
+            try migrateDatabase()
         } catch {
-            fatalError("Failed to setup module database: \(error)")
+            // A migration the schema can't take leaves us without a usable
+            // database. One that ran out of space can finish next launch.
+            // If SQLite rolls back the transaction and try? in v43 swallows
+            // the resource error, GRDB reports SQLITE_ABORT at commit.
+            let resourceErrors: [GRDB.ResultCode] = [
+                .SQLITE_FULL, .SQLITE_IOERR, .SQLITE_CANTOPEN, .SQLITE_PERM,
+                .SQLITE_BUSY, .SQLITE_PROTOCOL, .SQLITE_NOMEM, .SQLITE_READONLY, .SQLITE_ABORT,
+            ]
+            if let failure = error as? GRDB.DatabaseError, resourceErrors.contains(failure.resultCode) {
+                throw error
+            }
+            print("[ModuleDatabase] Failed to migrate database: \(error)")
+            return try recoverCorruptedDatabase()
+        }
+        if isAppDatabase, migrate == nil {
+            // Every launch, since it finishes a move cut short.
+            DevotionalMediaStorage.moveFormatThreeWritingMedia(
+                renamingTheCollectionsFolder: writingCollectionHasItsNewName()
+            )
         }
     }
 
-    private var databaseURL: URL {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("usermodules.db")
-    }
-
-    /// Where the database lives, for maintenance that works on its own
-    /// connection.
-    var fileURL: URL { databaseURL }
-
-    private func setupDatabase() throws {
-        // Ensure the Documents directory exists (should always exist, but be safe)
-        let documentsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        try? FileManager.default.createDirectory(at: documentsDir, withIntermediateDirectories: true)
-
+    private func openDatabase() throws {
         var config = Configuration()
-        // Don't set PRAGMAs in prepareDatabase - can cause issues on fresh install
-        // We'll set them after opening instead
-
         // `SearchIndexRepair` writes on a second connection, in short
         // transactions. Wait one out rather than failing a write outright.
         config.busyMode = .timeout(5)
@@ -67,55 +123,27 @@ class ModuleDatabase {
         // import's word lists, refreshed as it ends, set that up.
         config.defaultTransactionKind = .immediate
 
-        // Try to open the database
-        do {
-                generation = UUID()
-            dbQueue = try DatabaseQueue(path: databaseURL.path, configuration: config)
-
-            // Set PRAGMAs after database is open (must be outside transaction)
-            try dbQueue.writeWithoutTransaction { db in
-                try db.execute(sql: "PRAGMA journal_mode = WAL")
-                try db.execute(sql: "PRAGMA synchronous = NORMAL")
-            }
-
-            // Skip integrity_check on startup — it reads every page of the DB.
-            // GRDB already validates the header; full checks run via ensureDatabaseHealthy() on error.
-
-            // Run migrations
-            try migrator.migrate(dbQueue)
-
-            // Post-migration: Ensure media_json column exists (belt and suspenders)
-            try ensureMediaJsonColumn()
-            // Writings' media to format 4's folder. Every launch, since it
-            // finishes a move cut short, and never throws: nothing here may
-            // cost the database.
-            // The collection's new name, again: v43 runs once, and a module
-            // already called `writing` makes it wait until that is removed.
-            nameWritingCollectionIfItCan()
-            DevotionalMediaStorage.moveFormatThreeWritingMedia(
-                renamingTheCollectionsFolder: writingCollectionHasItsNewName()
-            )
-        } catch {
-            print("[ModuleDatabase] Failed to open database: \(error)")
-            print("[ModuleDatabase] Attempting to delete and recreate database...")
-
-            // Delete corrupted database files
-            try? FileManager.default.removeItem(at: databaseURL)
-            try? FileManager.default.removeItem(at: databaseURL.appendingPathExtension("wal"))
-            try? FileManager.default.removeItem(at: databaseURL.appendingPathExtension("shm"))
-
-            // Create fresh database
-                generation = UUID()
-            dbQueue = try DatabaseQueue(path: databaseURL.path, configuration: config)
-
-            // Set PRAGMAs on fresh database too (must be outside transaction)
-            try dbQueue.writeWithoutTransaction { db in
-                try db.execute(sql: "PRAGMA journal_mode = WAL")
-                try db.execute(sql: "PRAGMA synchronous = NORMAL")
-            }
-
-            try migrator.migrate(dbQueue)
+        generation = UUID()
+        dbQueue = try DatabaseQueue(path: fileURL.path, configuration: config)
+        try dbQueue.writeWithoutTransaction { db in
+            try db.execute(sql: "PRAGMA journal_mode = WAL")
+            try db.execute(sql: "PRAGMA synchronous = NORMAL")
         }
+    }
+
+    private func migrateDatabase() throws {
+        // Skip integrity_check on startup — it reads every page of the DB.
+        // GRDB already validates the header; full checks run via ensureDatabaseHealthy() on error.
+        if let migrate {
+            try migrate(dbQueue)
+            return
+        }
+        try migrator.migrate(dbQueue)
+        try ensureMediaJsonColumn()
+
+        // The collection's new name, again: v43 runs once, and a module
+        // already called `writing` makes it wait until that is removed.
+        nameWritingCollectionIfItCan()
     }
 
     private func checkDatabaseIntegrity() throws -> Bool {
@@ -139,33 +167,58 @@ class ModuleDatabase {
     }
 
     private func recoverCorruptedDatabase() throws {
-        // Close existing connection
-        dbQueue = nil
-
-        // Try to recover by copying to a new database
-        let backupURL = databaseURL.deletingLastPathComponent().appendingPathComponent("usermodules_backup.db")
-
-        // Delete old backup if exists
-        try? FileManager.default.removeItem(at: backupURL)
-
-        // Rename current (corrupted) database as backup
-        try? FileManager.default.moveItem(at: databaseURL, to: backupURL)
-
-        // Delete WAL files from corrupted database
-        try? FileManager.default.removeItem(at: databaseURL.appendingPathExtension("wal"))
-        try? FileManager.default.removeItem(at: databaseURL.appendingPathExtension("shm"))
-
-        // Create fresh database
-        var config = Configuration()
-        config.prepareDatabase { db in
-            try db.execute(sql: "PRAGMA journal_mode = WAL")
-            try db.execute(sql: "PRAGMA synchronous = NORMAL")
+        try dbQueue?.close()
+        let manager = FileManager.default
+        let folder = try makeSetAsideFolder()
+        // Move the database first. If we're stopped between moves the next
+        // launch sets aside the orphan log. A database left without its log
+        // could open without the person's latest writes.
+        var moved: [URL] = []
+        do {
+            for url in [fileURL] + sidecars where manager.fileExists(atPath: url.path) {
+                try manager.moveItem(at: url, to: folder.appendingPathComponent(url.lastPathComponent))
+                moved.append(url)
+            }
+        } catch {
+            // If the log can't go back, don't put the database back without it.
+            for url in moved.reversed() {
+                try manager.moveItem(at: folder.appendingPathComponent(url.lastPathComponent), to: url)
+            }
+            throw error
         }
+        setAsideFolder = folder
+        print("[ModuleDatabase] Set aside database at \(folder.path)")
+        try openDatabase()
+        try migrateDatabase()
+    }
 
-            generation = UUID()
-            dbQueue = try DatabaseQueue(path: databaseURL.path, configuration: config)
-
-        print("[ModuleDatabase] Database recovered - data may have been lost")
+    private func makeSetAsideFolder() throws -> URL {
+        let manager = FileManager.default
+        let documents = fileURL.deletingLastPathComponent()
+        var parent = documents.appendingPathComponent("Set Aside")
+        var isFolder: ObjCBool = false
+        var number = 2
+        while manager.fileExists(atPath: parent.path, isDirectory: &isFolder), !isFolder.boolValue {
+            parent = documents.appendingPathComponent("Set Aside \(number)")
+            number += 1
+        }
+        try manager.createDirectory(at: parent, withIntermediateDirectories: true)
+        let date = DateFormatter()
+        date.locale = Locale(identifier: "en_US_POSIX")
+        date.timeZone = TimeZone(secondsFromGMT: 0)
+        date.dateFormat = "yyyy-MM-dd HH.mm.ss"
+        let name = "\(fileURL.lastPathComponent) \(date.string(from: Date()))"
+        var folder = parent.appendingPathComponent(name, isDirectory: true)
+        var suffix = 2
+        while true {
+            do {
+                try manager.createDirectory(at: folder, withIntermediateDirectories: false)
+                return folder
+            } catch CocoaError.fileWriteFileExists {
+                folder = parent.appendingPathComponent("\(name) \(suffix)", isDirectory: true)
+                suffix += 1
+            }
+        }
     }
 
     // MARK: - Runtime Recovery
@@ -192,7 +245,6 @@ class ModuleDatabase {
                 defer { isRecovering = false }
 
                 try recoverCorruptedDatabase()
-                try migrator.migrate(dbQueue)
                 return true
             }
             return true
@@ -225,34 +277,25 @@ class ModuleDatabase {
         isRecovering = true
         defer { isRecovering = false }
 
-        // Close existing connection
-        dbQueue = nil
-
-        // Delete all database files
-        try? FileManager.default.removeItem(at: databaseURL)
-        try? FileManager.default.removeItem(at: databaseURL.appendingPathExtension("wal"))
-        try? FileManager.default.removeItem(at: databaseURL.appendingPathExtension("shm"))
-
-        // Recreate
-        var config = Configuration()
-        config.prepareDatabase { db in
-            try db.execute(sql: "PRAGMA journal_mode = WAL")
-            try db.execute(sql: "PRAGMA synchronous = NORMAL")
+        try dbQueue.close()
+        let manager = FileManager.default
+        for url in sidecars + [fileURL] where manager.fileExists(atPath: url.path) {
+            try manager.removeItem(at: url)
         }
-
-            generation = UUID()
-            dbQueue = try DatabaseQueue(path: databaseURL.path, configuration: config)
-        try migrator.migrate(dbQueue)
+        setAsideFolder = nil
+        try openDatabase()
+        try migrateDatabase()
 
         lastCorruptionError = nil
         // Its translations went with it: forget what they covered and were
         // called, or a lookup would still find them.
-        TranslationDatabase.shared.forgetCoverage()
+        if isAppDatabase { TranslationDatabase.shared.forgetCoverage() }
         print("[ModuleDatabase] Database reset complete")
     }
 
     private var migrator: DatabaseMigrator {
         var migrator = DatabaseMigrator()
+        let updatePreferences = isAppDatabase
 
         // Migration v1: Initial schema
         migrator.registerMigration("v1") { db in
@@ -1600,6 +1643,7 @@ class ModuleDatabase {
 
         migrator.registerMigration("v40_highlight_sets_named_as_the_mac_names_them") { db in
             let renamed = try ModuleDatabase.nameHighlightSetsAsTheMacDoes(in: db)
+            guard updatePreferences else { return }
             let activeKey = "highlight_active_set_id"
             if let active = UserDefaults.standard.string(forKey: activeKey), let canonical = renamed[active] {
                 UserDefaults.standard.set(canonical, forKey: activeKey)
@@ -1616,6 +1660,7 @@ class ModuleDatabase {
         migrator.registerMigration("v42_names_settled") { db in
             try ModuleDatabase.settleCollectionNoteNames(in: db)
             let renamed = try ModuleDatabase.nameHighlightSetsAsTheMacDoes(in: db)
+            guard updatePreferences else { return }
             let activeKey = "highlight_active_set_id"
             if let active = UserDefaults.standard.string(forKey: activeKey), let canonical = renamed[active] {
                 UserDefaults.standard.set(canonical, forKey: activeKey)
@@ -1626,12 +1671,13 @@ class ModuleDatabase {
         // at `Writing/writing.lamp`, its media at `WritingMedia/`. The
         // collection takes that name here too, and what this device was yet
         // to tell the server about format 3's paths is carried to format 4's.
-        // Neither may throw: a migration that throws costs the database.
+        // Neither may throw, since a failed migration can set the database aside.
         // The rename runs again at each launch and sync anyway.
         migrator.registerMigration("v43_writing_collection_named_writing") { db in
             // Each whole or not at all.
             try? db.inSavepoint { try ModuleDatabase.carryPendingSyncToFormatFourPaths(in: db); return .commit }
             try? db.inSavepoint { try ModuleDatabase.nameWritingCollectionAsFormatFourDoes(in: db); return .commit }
+            guard updatePreferences else { return }
             let selectedKey = "selectedDevotionalsModuleId"
             if UserDefaults.standard.string(forKey: selectedKey) == LampSyncFolderLayout.FormatThree.writingCollectionID {
                 UserDefaults.standard.set(LampSyncLocalDeletion.writingCollectionID, forKey: selectedKey)
@@ -1835,7 +1881,7 @@ class ModuleDatabase {
     /// says so and stops (`LibrarySyncError.writingCollectionNotRenamed`),
     /// and this runs again at each launch and each sync, so removing that
     /// module lets it through. Never throws for a library it doesn't apply
-    /// to, because a migration that throws costs the whole database.
+    /// to, since a failed migration can set the database aside.
     static func nameWritingCollectionAsFormatFourDoes(in db: Database) throws {
         let old = LampSyncFolderLayout.FormatThree.writingCollectionID
         let new = LampSyncLocalDeletion.writingCollectionID
