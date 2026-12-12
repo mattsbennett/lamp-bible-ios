@@ -519,23 +519,28 @@ struct LibrarySyncPass {
     /// and that name returned.
     @discardableResult
     nonisolated static func deleteDocument(
-        writingID: String, name: String, seen: Data, source: String?, device: String
+        writingID: String, name: String, seen: Data, source: String?, device: String,
+        documents: LampWritingDocumentStore = documentStore, reviews: LampWritingReviewStore = reviewStore,
+        database: ModuleDatabase = .shared
     ) throws -> String? {
         let path = try LampWritingWorkspaceLayout.documentPath(writingID: writingID, name: name)
         // One at a time with a pass taking a download in, so a download
         // can't land between this deletion and its record.
         documentChanges.lock()
         defer { documentChanges.unlock() }
-        let kept = try documentStore.remove(
-            path: path, agreedDigest: LampSyncContentRevision.digest(for: seen), localDevice: device
+        let kept = try documents.remove(
+            path: path, agreedDigest: LampSyncContentRevision.digest(for: seen), localDevice: device,
+            source: .localRemoval
         )
-        let database = ModuleDatabase.shared
         for endpoint in Set(try database.syncSources(recording: path)).union(source.map { [$0] } ?? []) {
             try database.recordSyncLocalDeletion(source: endpoint, path: path)
         }
         // Its marks go with it, or with the copy sync brought in since,
         // whose body they were made of.
-        try documentMarks(writingID: writingID, document: name, keptAs: kept, source: source)
+        try documentMarks(
+            writingID: writingID, document: name, keptAs: kept, source: source,
+            reviews: reviews, database: database
+        )
         return kept
     }
 
@@ -561,9 +566,9 @@ struct LibrarySyncPass {
     /// taken from; a pass deletes those of a document deleted here that never
     /// reached this device. Nothing where it has no marks here.
     nonisolated static func documentMarks(
-        writingID: String, document: String, keptAs copy: String?, source: String?
+        writingID: String, document: String, keptAs copy: String?, source: String?,
+        reviews: LampWritingReviewStore = reviewStore, database: ModuleDatabase = .shared
     ) throws {
-        let reviews = reviewStore
         // A writing whose id makes no review file's name has no marks to
         // move or sweep.
         guard let url = try? reviews.url(writingID: writingID, document: document),
@@ -573,7 +578,6 @@ struct LibrarySyncPass {
         let deletions = try copy.map {
             try LampWritingDocumentReview.moved(document, to: $0, writingID: writingID, in: reviews, now: now)
         } ?? LampWritingDocumentReview.removed(document, writingID: writingID, in: reviews, now: now)
-        let database = ModuleDatabase.shared
         for (path, at) in deletions {
             let time = Date(timeIntervalSince1970: Double(at) / 1_000)
             for endpoint in Set(try database.syncSources(recording: path)).union(source.map { [$0] } ?? []) {
