@@ -405,6 +405,7 @@ private struct ContentBootstrapView: View {
             RealmMigrator.migrateIfNeeded()
             WidgetDataService.shared.writeAll()
             withAnimation { isReady = true }
+            _ = LibraryConversionPreflight.launchTask
 
             // The note editor's page, loaded once the app is up rather than
             // when someone first opens a note.

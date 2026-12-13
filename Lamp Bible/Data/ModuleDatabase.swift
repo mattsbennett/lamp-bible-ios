@@ -23,6 +23,7 @@ class ModuleDatabase {
 
     /// Where the database lives, for maintenance that works on its own connection.
     let fileURL: URL
+    let readOnly: Bool
     private(set) var setAsideFolder: URL?
     private let isAppDatabase: Bool
     private let migrate: ((DatabaseQueue) throws -> Void)?
@@ -48,9 +49,22 @@ class ModuleDatabase {
 
     init(at url: URL, migrate: ((DatabaseQueue) throws -> Void)? = nil) throws {
         fileURL = url
+        readOnly = false
         isAppDatabase = url.standardizedFileURL.path == Self.defaultURL.standardizedFileURL.path
         self.migrate = migrate
         try setupDatabase()
+    }
+
+    /// Diagnostics use the pass's queries on their own queue. Never create,
+    /// migrate or recover a database just to inspect it.
+    init(readOnlyAt url: URL) throws {
+        fileURL = url
+        readOnly = true
+        isAppDatabase = false
+        migrate = nil
+        var config = Configuration()
+        config.readonly = readOnly
+        dbQueue = try DatabaseQueue(path: url.path, configuration: config)
     }
 
     private var sidecars: [URL] {
@@ -167,6 +181,7 @@ class ModuleDatabase {
     }
 
     private func recoverCorruptedDatabase() throws {
+        precondition(!readOnly)
         try dbQueue?.close()
         let manager = FileManager.default
         let folder = try makeSetAsideFolder()
@@ -228,6 +243,7 @@ class ModuleDatabase {
 
     /// Attempts to recover database if corrupted, returns true if recovered or was healthy
     func ensureDatabaseHealthy() -> Bool {
+        precondition(!readOnly)
         guard !isRecovering else { return false }
 
         // Don't attempt recovery more than once per minute to avoid loops
@@ -272,6 +288,7 @@ class ModuleDatabase {
 
     /// Force reset the database - deletes all data and recreates
     func forceResetDatabase() throws {
+        precondition(!readOnly)
         print("[ModuleDatabase] Force resetting database...")
 
         isRecovering = true

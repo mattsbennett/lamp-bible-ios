@@ -22,7 +22,11 @@ class WebDAVModuleStorage: ModuleStorage, LampSyncRemoteStore {
     ///   - password: Password for authentication
     init(baseURL: URL, username: String?, password: String?) {
         self.client = WebDAVClient(baseURL: baseURL, username: username, password: password)
-        self.syncSourceIdentifier = "webdav:\(baseURL.absoluteString)|\(username ?? "")"
+        self.syncSourceIdentifier = Self.sourceIdentifier(baseURL: baseURL, username: username)
+    }
+
+    static func sourceIdentifier(baseURL: URL, username: String?) -> String {
+        "webdav:\(baseURL.absoluteString)|\(username ?? "")"
     }
 
     // MARK: - ModuleStorage Protocol

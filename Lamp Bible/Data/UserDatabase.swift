@@ -838,15 +838,9 @@ class UserDatabase {
 
         do {
             return try dbQueue.read { db in
-                if let row = try Row.fetchOne(db, sql: """
-                    SELECT sync_settings_json FROM user_settings WHERE id = 1
-                    """) {
-                    if let jsonString: String = row["sync_settings_json"],
-                       let jsonData = jsonString.data(using: .utf8) {
-                        return try JSONDecoder().decode(SyncSettings.self, from: jsonData)
-                    }
-                }
-                return nil
+                guard let json = try String.fetchOne(db, sql: "SELECT sync_settings_json FROM user_settings WHERE id = 1")
+                else { return nil }
+                return try JSONDecoder().decode(SyncSettings.self, from: Data(json.utf8))
             }
         } catch {
             print("[UserDB] Failed to load sync settings: \(error)")
