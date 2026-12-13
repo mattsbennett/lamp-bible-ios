@@ -225,7 +225,7 @@ final class PlanMetaDataCache {
     /// it also says so: a plan built before a translation arrived, as on a
     /// first sync, which brings the reader's translation after the setting
     /// naming it, shows no counts until it is rebuilt.
-    func invalidate(translationID: String) {
+    func invalidate(translationID: String?) {
         lock.lock()
         entries.removeAll()
         insertionOrder.removeAll()
@@ -238,6 +238,6 @@ final class PlanMetaDataCache {
 }
 
 extension Notification.Name {
-    /// A translation was installed, replaced or removed. The object is its ID.
+    /// The changed translation's ID, or nil when the whole database was reset.
     static let translationsDidChange = Notification.Name("translationsDidChange")
 }
