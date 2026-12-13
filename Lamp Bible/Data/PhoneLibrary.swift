@@ -268,12 +268,16 @@ final class PhoneLibrary: Sendable {
         moduleID: String, kind: LampModuleKind, _ body: (Database) throws -> T,
         ifUnavailable: () throws -> T
     ) throws -> T {
+        let listing = try loadedListing()
+        try Task.checkCancellation()
         do {
-            return try read(moduleID: moduleID, kind: kind, body)
+            let value = try read(moduleID: moduleID, kind: kind, in: listing, body)
+            try Task.checkCancellation()
+            return value
         } catch LampLibraryError.moduleNotFound {
             // Sync can remove a file after the listing was published.
         } catch {
-            if error is CancellationError { throw error }
+            if error is CancellationError || error is ReadError { throw error }
             let reason = Self.errorCase(error)
             Self.logger.error("Skipped installed \(kind.rawValue, privacy: .public) \(moduleID, privacy: .private): \(reason, privacy: .public)")
         }
@@ -284,7 +288,12 @@ final class PhoneLibrary: Sendable {
     /// Each module uses one serial connection. Nested reads of the same
     /// module are not reentrant. The first read may wait for the listing.
     func read<T>(moduleID: String, kind: LampModuleKind, _ body: (Database) throws -> T) throws -> T {
-        let listing = try loadedListing()
+        try read(moduleID: moduleID, kind: kind, in: loadedListing(), body)
+    }
+
+    private func read<T>(
+        moduleID: String, kind: LampModuleKind, in listing: Listing, _ body: (Database) throws -> T
+    ) throws -> T {
         let id = LampExactID(moduleID)
         guard let location = listing.locations[id], location.kind == kind else {
             throw LampLibraryError.moduleNotFound(moduleID)

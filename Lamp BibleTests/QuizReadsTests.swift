@@ -129,6 +129,46 @@ final class QuizReadsTests: XCTestCase {
         XCTAssertEqual(hits.map(\.moduleId), ["review", "review"])
     }
 
+    #if DEBUG
+    func testCancelledQuizListThrowsInsteadOfSkippingAFile() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        try await convert(store, fetching: nil)
+        // Reopen with cold readers and cancel on the second file.
+        let reopened = try ModuleDatabase(at: store.fileURL)
+        let phone = reopened.phone
+        phone.afterOpen.withLock { hook in
+            hook = { [weak phone] in
+                if phone?.openCount == 2 { throw CancellationError() }
+            }
+        }
+        XCTAssertThrowsError(try reopened.quizzes.getAllQuizModules()) {
+            XCTAssertTrue($0 is CancellationError)
+        }
+    }
+    #endif
+
+    func testInstalledQuizSearchPropagatesGatherAndResultErrors() async throws {
+        struct MappingFailure: Error {}
+        let store = try UserModulesFixture.settled(in: self)
+        try await convert(store, fetching: nil)
+        let search = ModuleSearch(database: store)
+        let request = LampModuleSearchRequest(query: "God", kinds: [.quiz])
+        for failMapping in [false, true] {
+            let sources = LampModuleSearchSources(
+                shape: ModuleSearch.resultShape,
+                databases: { _ in try search.userQuizDatabases(filter: .default) },
+                results: { _, _, _, _ in
+                    if failMapping { throw MappingFailure() }
+                    return []
+                },
+                translations: { [] }, verses: nil, dictionaries: nil, plans: nil, highlights: nil
+            )
+            XCTAssertThrowsError(try LampModuleSearch.gather(request, perKind: 4, from: sources)) {
+                XCTAssertTrue(failMapping ? $0 is MappingFailure : $0 is LampModuleSearch.ResultsNotOneForEachHit)
+            }
+        }
+    }
+
     func testEqualNamesUseIDBeforeAndAfterClaim() async throws {
         let store = try UserModulesFixture.settled(in: self)
         try store.write { try $0.execute(sql: "UPDATE quiz_modules SET name = 'Quiz'") }
