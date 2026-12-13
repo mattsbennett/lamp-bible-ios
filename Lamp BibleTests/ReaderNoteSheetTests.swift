@@ -11,7 +11,7 @@ final class ReaderNoteSheetTests: XCTestCase {
 
     /// Two footnotes stored in the other order from their references, a
     /// reference naming no footnote, and two cross-references.
-    private static func firstVerse() -> TranslationVerse {
+    fileprivate static func firstVerse() -> TranslationVerse {
         var row = TranslationVerse(
             translationId: "TEST", ref: ref, book: 43, chapter: 1, verse: 1, text: "In the beginning was the Word"
         )
@@ -80,9 +80,6 @@ final class ReaderNoteSheetTests: XCTestCase {
     }
 
     func testReplacingATranslationUnderItsIDChangesWhatTheSameMarkerOpens() async throws {
-        let request = ReaderView.VerseFetch.chapter(translationId: "TEST", book: 43, chapter: 1)
-        XCTAssertTrue(request.affected(by: "TEST"))
-        XCTAssertFalse(request.affected(by: "OTHER"))
         var row = Self.firstVerse()
         let before = try await ReaderView.LoadedVerses([row], translationId: "TEST")
         row.footnotesJson = #"[{"id":"b","content":"Or the Word"},{"id":"a","content":"Or the Logos"}]"#
@@ -137,6 +134,99 @@ final class ReaderNoteSheetTests: XCTestCase {
         XCTAssertEqual(ReaderNoteSheet.destination(inPlanReading: true, withinReading: false), .leavePlan)
         XCTAssertEqual(ReaderNoteSheet.destination(inPlanReading: true, withinReading: true), .scroll)
         XCTAssertEqual(ReaderNoteSheet.destination(inPlanReading: false, withinReading: false), .scroll)
+    }
+}
+
+/// Drive the reader's state directly, choosing when each read finishes.
+@MainActor
+final class ReaderLoadTests: XCTestCase {
+    func testReloadOnlyForTheFetchedTranslationWhileStillSelected() {
+        let fetch = ReaderView.VerseFetch.chapter(translationId: "BSB", book: 1, chapter: 2)
+        XCTAssertTrue(fetch.shouldReload(for: "BSB", translationId: "BSB"))
+        XCTAssertTrue(fetch.shouldReload(for: nil, translationId: "BSB"))
+        XCTAssertTrue(fetch.shouldReload(for: "BSBs", translationId: "BSB"))
+        XCTAssertFalse(fetch.shouldReload(for: "KJV", translationId: "BSB"))
+        // The picker changed the selection before the new fetch began.
+        XCTAssertFalse(fetch.shouldReload(for: "BSB", translationId: "KJV"))
+        XCTAssertFalse(fetch.shouldReload(for: nil, translationId: "KJV"))
+        XCTAssertFalse(fetch.shouldReload(for: "BSB", translationId: "BSBs"))
+    }
+
+    func testInvalidationNamesTheChangedTranslation() async {
+        let id = UUID().uuidString
+        let posted = expectation(forNotification: .translationsDidChange, object: nil) { notice in
+            notice.object as? String == id
+        }
+        PlanMetaDataCache.shared.invalidate(translationID: id)
+        await fulfillment(of: [posted], timeout: 5)
+    }
+
+    func testNavigationWithoutADestinationLetsThePendingChapterLand() async throws {
+        var state = ReaderView.LoadState()
+        let fetch = ReaderView.VerseFetch.chapter(translationId: "TEST", book: 1, chapter: 2)
+        guard case let .read(_, generation) = state.begin(fetch, navigation: .chapterOrRange("next_chapter", nil))
+        else { return XCTFail("Expected a chapter read") }
+
+        // There is no previous book before Genesis.
+        guard case .ignore = state.begin(nil, navigation: .chapterOrRange("prev_book", nil))
+        else { return XCTFail("A missing destination interrupted the read") }
+        XCTAssertTrue(state.isNavigating)
+        let row = TranslationVerse(translationId: "TEST", ref: 1_002_001, book: 1, chapter: 2, verse: 1, text: "Thus")
+        let chapter = try await ReaderView.LoadedVerses([row], translationId: "TEST")
+        XCTAssertTrue(state.finish(.passage(chapter, missingBook: nil, translation: nil),
+                                   generation: generation, translationId: "TEST"))
+        XCTAssertEqual(state.passage(for: "TEST").verses.first?.ref, row.ref)
+        XCTAssertFalse(state.isNavigating)
+        guard case .finish = state.begin(nil, navigation: .chapterOrRange("prev_book", nil))
+        else { return XCTFail("An idle reader should finish navigation") }
+    }
+
+    func testTranslationNoticeKeepsThePassageAndScrollButClosesAndDisablesItsOldNotes() async throws {
+        var state = ReaderView.LoadState()
+        let row = ReaderNoteSheetTests.firstVerse()
+        let fetch = ReaderView.VerseFetch.chapter(translationId: "TEST", book: row.book, chapter: row.chapter)
+        let chapter = try await ReaderView.LoadedVerses([row], translationId: "TEST")
+        let result = ReaderView.VerseFetch.Read.passage(chapter, missingBook: nil, translation: nil)
+        guard case let .read(_, original) = state.begin(fetch, navigation: .chapterOrRange("current", nil))
+        else { return XCTFail("Expected the initial read") }
+        XCTAssertTrue(state.finish(result, generation: original, translationId: "TEST"))
+        let link = LampReaderNoteLink(verse: row.ref, kind: .footnote, index: 0)
+        XCTAssertTrue(state.showNote(link, generation: original, translationId: "TEST", showsCrossReferences: true))
+        XCTAssertEqual(state.shownNote?.id, link)
+        state.scrollTargetY = 73
+        state.pendingScrollVerseId = row.ref
+
+        guard case let .read(_, refresh) = state.begin(fetch, navigation: state.reloadNavigation)
+        else { return XCTFail("Expected a refresh") }
+        XCTAssertFalse(state.isNavigating)
+        XCTAssertEqual(state.passage(for: "TEST").verses.first?.ref, row.ref)
+        XCTAssertEqual(state.contentGeneration, original)
+        XCTAssertNil(state.shownNote)
+        XCTAssertFalse(state.showNote(link, generation: original, translationId: "TEST", showsCrossReferences: true))
+        XCTAssertEqual(state.scrollTargetY, 73)
+        XCTAssertEqual(state.pendingScrollVerseId, row.ref)
+
+        // A scroll that finishes during the refresh must not be requested again.
+        state.pendingScrollVerseId = nil
+        XCTAssertTrue(state.finish(result, generation: refresh, translationId: "TEST"))
+        XCTAssertEqual(state.contentGeneration, refresh)
+        XCTAssertFalse(state.showNote(link, generation: original, translationId: "TEST", showsCrossReferences: true))
+        XCTAssertTrue(state.showNote(link, generation: refresh, translationId: "TEST", showsCrossReferences: true))
+        XCTAssertEqual(state.scrollTargetY, 73)
+        XCTAssertNil(state.pendingScrollVerseId)
+    }
+
+    func testResetWithTheSelectedTranslationGoneLoadsTheSettingsDefault() {
+        let fetch = ReaderView.VerseFetch.chapter(translationId: "REMOVED", book: 1, chapter: 1)
+        let saved = TranslationModule(id: "SAVED", name: "Saved", abbreviation: "S", language: "en")
+        let bundled = TranslationModule(id: "BUNDLED", name: "Bundled", abbreviation: "B", language: "en")
+        for (installed, expected) in [([bundled, saved], saved.id), ([bundled], bundled.id)] {
+            let change = fetch.translationAfterChange(preferred: saved.id, defaultID: bundled.id) { id in
+                installed.first { $0.id == id }
+            }
+            guard case .switchTo(let fallback) = change else { return XCTFail("Reloaded the removed translation") }
+            XCTAssertEqual(fallback.id, expected)
+        }
     }
 }
 

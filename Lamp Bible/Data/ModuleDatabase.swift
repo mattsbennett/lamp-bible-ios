@@ -289,7 +289,7 @@ class ModuleDatabase {
         lastCorruptionError = nil
         // Its translations went with it: forget what they covered and were
         // called, or a lookup would still find them.
-        if isAppDatabase { TranslationDatabase.shared.forgetCoverage() }
+        if isAppDatabase { PlanMetaDataCache.shared.invalidate(translationID: nil) }
         print("[ModuleDatabase] Database reset complete")
     }
 
