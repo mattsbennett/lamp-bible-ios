@@ -12,7 +12,15 @@ struct MissingModule: Equatable {
     /// The library, as the sync names it.
     var source = ""
     let path: String
-    let cause: LampSyncFilePlan.Missing
+    enum Cause: String, Sendable {
+        case notOnServer, folderNotListed, unrecordedTombstone
+
+        init(_ missing: LampSyncFilePlan.Missing) {
+            self = missing == .notOnServer ? .notOnServer : .folderNotListed
+        }
+    }
+
+    let cause: Cause
     /// On iCloud a file can be missing here only because it hasn't arrived.
     let onICloud: Bool
 
@@ -22,7 +30,7 @@ struct MissingModule: Equatable {
     /// The missing modules of the library at `source`, by
     /// `key(folder:moduleID:)`, as the Module Manager looks its rows up.
     nonisolated static func index(
-        _ missing: [String: [String: LampSyncFilePlan.Missing]],
+        _ missing: [String: [String: Cause]],
         moduleIDs: [String: [String: String]] = [:],
         storage: ModuleStorage?
     ) -> [String: MissingModule] {
@@ -73,6 +81,7 @@ struct MissingModuleMark: View {
     // The Mac's wording, so the two apps say the same.
     private var title: String {
         if isUnchecked { return "Not Checked Just Now" }
+        if missing.cause == .unrecordedTombstone { return "Sync Paused for This Module Type" }
         return missing.cause == .notOnServer ? "Not in Your Library" : "Could Not Be Checked"
     }
 
@@ -82,6 +91,8 @@ struct MissingModuleMark: View {
             return "Lamp could not reach your library the last time it tried, so it cannot say whether \(name) is still there." + before
         }
         switch missing.cause {
+        case .unrecordedTombstone:
+            return "Your library records a deletion of \(name). Lamp can’t tell whether it applies to this copy, so it kept the copy here and paused sync for modules of this type."
         case .folderNotListed:
             return "Lamp reached your library but could not list the folder \(name) is kept in, so whether it is still there is unknown. This usually clears itself on the next sync."
         case .notOnServer:

@@ -49,7 +49,7 @@ class SyncCoordinator: ObservableObject {
     /// `LampSyncFilePlan.missing`). The Module Manager marks them; nothing
     /// deletes them, since absence is no evidence of a deletion. Kept across
     /// launches, and replaced by each pass that reaches the library.
-    @Published private(set) var missingModules: [String: [String: LampSyncFilePlan.Missing]] = SyncCoordinator.storedMissingModules()
+    @Published private(set) var missingModules: [String: [String: MissingModule.Cause]] = SyncCoordinator.storedMissingModules()
     /// The module each missing path is held as here, by source and path,
     /// where the pass knew it.
     private(set) var missingModuleIDs: [String: [String: String]] =
@@ -604,7 +604,7 @@ class SyncCoordinator: ObservableObject {
     /// there found. Whichever pass it was, a scheduled one too, it checked
     /// that library's files.
     func recordMissingModules(
-        _ missing: [String: LampSyncFilePlan.Missing], source: String, moduleIDs: [String: String] = [:]
+        _ missing: [String: MissingModule.Cause], source: String, moduleIDs: [String: String] = [:]
     ) {
         checkedThisPass.insert(source)
         if uncheckedLibraries.removeValue(forKey: source) != nil {
@@ -617,21 +617,15 @@ class SyncCoordinator: ObservableObject {
         guard missingModules[source] ?? [:] != missing else { return }
         missingModules[source] = missing.isEmpty ? nil : missing
         let stored = missingModules.mapValues { paths in
-            paths.mapValues { $0 == .notOnServer ? "notOnServer" : "folderNotListed" }
+            paths.mapValues(\.rawValue)
         }
         UserDefaults.standard.set(stored, forKey: Self.missingModulesKey)
     }
 
-    private static func storedMissingModules() -> [String: [String: LampSyncFilePlan.Missing]] {
+    private static func storedMissingModules() -> [String: [String: MissingModule.Cause]] {
         let stored = UserDefaults.standard.dictionary(forKey: missingModulesKey) as? [String: [String: String]] ?? [:]
         return stored.mapValues { paths in
-            paths.compactMapValues { cause in
-                switch cause {
-                case "notOnServer": return .notOnServer
-                case "folderNotListed": return .folderNotListed
-                default: return nil
-                }
-            }
+            paths.compactMapValues(MissingModule.Cause.init(rawValue:))
         }
     }
 

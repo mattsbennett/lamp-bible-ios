@@ -4767,6 +4767,7 @@ actor LibraryServer {
 
     func resetLog() {
         attempts = []
+        writeConditions = [:]
         writes = []
         fetches = []
         listings = []
@@ -4826,8 +4827,10 @@ actor LibraryServer {
 
     /// Every write sent, taken or refused.
     private(set) var attempts: [String] = []
+    private(set) var writeConditions: [String: LampSyncWriteCondition] = [:]
 
     func write(_ data: Data, to path: String, condition: LampSyncWriteCondition) throws -> String? {
+        writeConditions[path] = condition
         attempts.append(path)
         let current = files[path]
         switch condition {
@@ -5005,6 +5008,11 @@ extension UserModulesFixture {
 
 @MainActor
 final class SettledLibraryPassTests: XCTestCase {
+    override class func tearDown() {
+        assertSharedLibraryIsEmpty()
+        super.tearDown()
+    }
+
     func testMissingQuizIsReportedAndKeptLocally() async throws {
         let (store, server, pass) = try await UserModulesFixture.agreed(in: self)
         let path = "Quizzes/review.lamp"
@@ -10942,7 +10950,7 @@ extension LibrarySyncPassTests {
         let manifest = try LampSyncLibraryManifest()
             .recordingWrite(path, revision: "1", replacing: nil, at: 100)
             .recordingWrite("DictionaryMedia/\(id.uppercased())/other.png", revision: "2", replacing: nil, at: 101)
-        let library = PhonePassLibrary(storage: storage, source: source, deviceName: "Phone")
+        let library = PhonePassLibrary(storage: storage, source: source, deviceName: "Phone", database: database)
         addTeardownBlock {
             await library.cleanUp()
             try? FileManager.default.removeItem(at: folder)
@@ -12934,7 +12942,7 @@ final class CommentaryBidiNumberTests: XCTestCase {
 final class MissingModuleTests: XCTestCase {
     func testTheReportIsFoundByKindAndIDAtItsOwnLibraryOnly() throws {
         let storage = WebDAVModuleStorage(baseURL: URL(string: "https://nas.example/lamp/")!, username: "reader", password: nil)
-        let report: [String: [String: LampSyncFilePlan.Missing]] = [
+        let report: [String: [String: MissingModule.Cause]] = [
             storage.syncSourceIdentifier: [
                 "Translations/ESVs.lamp": .notOnServer,
                 "Highlights/my-set.lamp": .folderNotListed,

@@ -106,7 +106,8 @@ final class PhoneLibrary: Sendable {
     }
     private let state = OSAllocatedUnfairLock(initialState: State())
 
-    /// Nil until the first successful load. Sync should use installedModules().
+    /// Nil until the first successful load or after a failed refresh
+    /// following an install. Sync should use installedModules().
     var installedModuleFiles: [LampInstalledModuleFile]? {
         state.withLock { $0.listing?.files }
     }
@@ -141,8 +142,38 @@ final class PhoneLibrary: Sendable {
         guard try installedModules().contains(where: {
             $0.module.kind == kind && LampExactID.same($0.module.id, moduleID)
         }) else { throw LampLibraryError.moduleNotFound(moduleID) }
+        let published = state.withLock { $0.published }
         try await library.remove(moduleID: moduleID)
-        try await load()
+        // Core applies deletions after finishInstalling. Drop just this
+        // entry instead of listing every module again per deletion. If
+        // another load overlapped the removal, get a fresh inventory.
+        let id = LampExactID(moduleID)
+        let removed = state.withLock { current in
+            guard current.published == published, current.pending == 0,
+                  current.listing?.locations[id]?.kind == kind else { return false }
+            current.listing?.files.removeAll { LampExactID($0.module.id) == id && $0.module.kind == kind }
+            current.listing?.locations[id] = nil
+            current.listing?.readers.withLock { $0.removeAll { $0.id == id } }
+            return true
+        }
+        if !removed { await refreshAfterChange() }
+    }
+
+    /// The install already committed. Leave the next reader able to retry
+    /// a failed refresh instead of reporting that the import failed.
+    func refreshAfterChange() async {
+        let published = state.withLock { $0.published }
+        do {
+            try await load()
+        } catch {
+            state.withLock {
+                if $0.published == published {
+                    $0.listing = nil
+                    $0.failure = error
+                }
+            }
+            Self.logger.error("PhoneLibrary refresh failed: \(Self.errorCase(error), privacy: .public)")
+        }
     }
 
     /// Refresh after installs and removals. Only a successful refresh can
@@ -220,6 +251,7 @@ final class PhoneLibrary: Sendable {
 
     #if DEBUG
     private let opens = OSAllocatedUnfairLock(initialState: 0)
+    var loadCount: Int { state.withLock { $0.started } }
     var openCount: Int { opens.withLock { $0 } }
     let afterOpen = OSAllocatedUnfairLock(initialState: Optional<@Sendable () throws -> Void>.none)
 

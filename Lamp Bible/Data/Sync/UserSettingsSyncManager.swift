@@ -281,7 +281,11 @@ class UserSettingsSyncManager {
         // time: an empty one listed again looks no different here.
         let missing = SyncCoordinator.shared.missingModules[source] ?? [:]
         let reappeared = missing.contains { path, cause in
-            cause == .notOnServer ? listing[path] != nil : true
+            switch cause {
+            case .notOnServer: listing[path] != nil
+            case .folderNotListed: true
+            case .unrecordedTombstone: false
+            }
         }
         if reappeared || SyncCoordinator.shared.uncheckedLibraries[source] != nil {
             listingActedOn = listing
