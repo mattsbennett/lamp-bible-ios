@@ -179,25 +179,42 @@ struct LibraryConversion {
         guard clock() < deadline else { throw Failure.expired }
     }
 
-    // Folder stores list names without revisions. Match the bundle pass's
-    // fallback order, then verify the revision of the actual download.
     private func listing(
-        _ kind: ModuleType, server: Server?, deadline: ContinuousClock.Instant
-    ) async throws -> [LampSyncRemoteEntry] {
-        guard let server else { return [] }
-        let folder = kind.libraryFolder + "/"
+        _ report: LibraryConversionPreflight.Report, server: Server, deadline: ContinuousClock.Instant
+    ) async throws -> [LampExactID: LampSyncRemoteEntry] {
+        // Core groups by Swift String. Reject any other spelling in a
+        // requested group, even if the exact file is also listed.
+        var expected: [String: LampExactID] = [:]
+        for module in report.modules {
+            guard let path = module.path,
+                  expected.updateValue(LampExactID(path), forKey: path) == nil,
+                  server.manifest.entry(at: path).map({ LampExactID.same($0.path, path) }) != false
+            else { throw Failure.changed }
+        }
+        guard !expected.isEmpty else { return [:] }
+        try checkpoint(deadline)
+        let folder = report.kind.libraryFolder + "/"
         let items = try await server.storage.list(directory: folder) ?? []
-        var files: [LampSyncRemoteEntry] = []
+        var files: [LampExactID: LampSyncRemoteEntry] = [:]
         for item in items where !item.isDirectory {
             try checkpoint(deadline)
             let path = folder + item.name
-            let member = server.manifest.entry(at: path)
-            var revision = item.revision ?? (member?.isMember == true ? member?.revision : nil)
-            if revision == nil { revision = try await server.storage.revision(path: path) }
-            files.append(.init(path: path, name: item.name, isDirectory: false, revision: revision,
-                               modifiedAt: item.modifiedAt, size: item.size))
+            guard LampSyncFolderLayout.kind(of: path) == .module(.init(report.kind)),
+                  let key = expected[path] else { continue }
+            guard key == LampExactID(path) else { throw Failure.changed }
+            files[key] = item
         }
         return files
+    }
+
+    private func requireClear(_ report: LibraryConversionPreflight.Report) throws {
+        if let blocker = report.blockers.first {
+            logBlocker(.init(
+                publicText: "Library conversion \(report.kind.rawValue) blocked: \(blocker.rawValue)",
+                moduleID: report.modules.first { $0.blockers.contains(blocker) }?.id
+            ))
+            throw Failure.blocked
+        }
     }
 
     private func convert(
@@ -206,30 +223,13 @@ struct LibraryConversion {
         try database.conversionGate.begin(kind)
         defer { database.conversionGate.end() }
         try ModuleRebuild.clearTemporaryFiles()
-        var note = try load()
         let source = server?.source
-
-        // Core returns the committed manifest, but its listing is private.
-        // Refresh just this folder and require the GET to agree with it.
-        let listing = try await self.listing(kind, server: server, deadline: deadline)
-        let paths = Set(listing.map { LampExactID($0.path) })
-        let evidence = server.map { LibraryConversionPreflight.Server(manifest: $0.manifest, listedPaths: paths) }
         let generation = database.generation
-        let reports = try LibraryConversionPreflight.read(
-            database, source: source, availableBytes: availableBytes(database.fileURL), server: evidence
-        )
-        guard let report = reports.first(where: { $0.kind == kind }) else { throw Failure.unsupported }
-        if let blocker = report.blockers.first {
-            logBlocker(.init(
-                publicText: "Library conversion \(kind.rawValue) blocked: \(blocker.rawValue)",
-                moduleID: report.modules.first { $0.blockers.contains(blocker) }?.id
-            ))
-            throw Failure.blocked
-        }
-        if let id = report.needsPass.first {
-            logBlocker(.init(publicText: "Library conversion \(kind.rawValue) blocked: needsPass", moduleID: id))
-            throw Failure.blocked
-        }
+        guard var report = try LibraryConversionPreflight.read(
+            database, kind: kind, source: source, availableBytes: availableBytes(database.fileURL)
+        ).first else { throw Failure.unsupported }
+        try requireClear(report)
+        var note = try load()
         let installed = try await library.installedModuleFiles()
         let ids = Set(report.modules.map { LampExactID($0.id) })
         guard ids.count == report.count else { throw Failure.changed }
@@ -254,25 +254,46 @@ struct LibraryConversion {
             }
         }
 
+        // Only a locally eligible kind needs a fresh listing. Check all
+        // paths before asking a folder store for any missing revisions.
+        var listing: [LampExactID: LampSyncRemoteEntry] = [:]
+        if let server {
+            listing = try await self.listing(report, server: server, deadline: deadline)
+            report.checkServer(.init(manifest: server.manifest, listedPaths: Set(listing.keys)))
+            try requireClear(report)
+        }
+        // A record may have appeared while the folder was being listed.
         let records = try source.map { try database.libraryRecords(source: $0) }
-        let planned = try report.modules.map { module -> Entry in
+        var planned: [Entry] = []
+        for module in report.modules {
             try checkpoint(deadline)
-            let path = try LampSyncFolderLayout.modulePath(kind: .init(kind), moduleID: module.id)
-            try requireExactListing(path, listing: listing, server: server)
+            guard let path = module.path else { throw Failure.changed }
             let record = source.flatMap { records?.record(path, in: $0) }
             let revision = record?.installedRevision
             let method: Method
-            if let remote = listing.first(where: { LampExactID.same($0.path, path) }) {
-                guard let revision, LampSyncConditionalWrite.namesSameRevision(remote.revision, revision)
-                else { throw Failure.changed }
+            if let server, let remote = listing[LampExactID(path)] {
+                // Match the bundle pass's fallback order. The download
+                // still has to agree with the recorded revision.
+                let member = server.manifest.entry(at: path)
+                var listed = remote.revision ?? (member?.isMember == true ? member?.revision : nil)
+                if listed == nil { listed = try await server.storage.revision(path: path) }
+                guard let revision, LampSyncConditionalWrite.namesSameRevision(listed, revision) else {
+                    logBlocker(.init(publicText: "Library conversion \(kind.rawValue) blocked: waitingForRevision",
+                                     moduleID: module.id))
+                    throw Failure.blocked
+                }
                 method = .fetched
             } else {
-                guard record == nil else { throw Failure.changed }
+                guard record == nil else {
+                    logBlocker(.init(publicText: "Library conversion \(kind.rawValue) blocked: recordNotListed",
+                                     moduleID: module.id))
+                    throw Failure.blocked
+                }
                 method = .rebuilt
             }
             let fingerprint = try database.read { try self.fingerprint(kind, id: module.id, in: $0) }
-            return Entry(id: module.id, path: path, endpoint: source.map(endpoint), recorded: record != nil,
-                         revision: revision, method: method, fingerprint: fingerprint, digest: "")
+            planned.append(Entry(id: module.id, path: path, endpoint: source.map(endpoint), recorded: record != nil,
+                                 revision: revision, method: method, fingerprint: fingerprint, digest: ""))
         }
         try hook(.preflight)
         var staged: [Entry] = []
@@ -357,14 +378,6 @@ struct LibraryConversion {
 
     private func file(_ id: String, _ kind: ModuleType, in files: [LampInstalledModuleFile]) -> LampInstalledModuleFile? {
         files.first { $0.module.kind == kind && LampExactID.same($0.module.id, id) }
-    }
-
-    private func requireExactListing(_ path: String, listing: [LampSyncRemoteEntry], server: Server?) throws {
-        // Core groups by Swift String. A different spelling in that group
-        // must not look like an absent file, even beside an exact match.
-        guard !listing.contains(where: { $0.path == path && !LampExactID.same($0.path, path) }),
-              server?.manifest.entry(at: path).map({ LampExactID.same($0.path, path) }) != false
-        else { throw Failure.changed }
     }
 
     private func notify(_ kind: ModuleType) async {

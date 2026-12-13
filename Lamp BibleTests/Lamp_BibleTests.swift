@@ -4760,6 +4760,8 @@ actor LibraryServer {
 
     /// Downloads, by path, as a device's reads.
     private(set) var fetches: [String] = []
+    private(set) var listings: [String] = []
+    private(set) var revisionLookups: [String] = []
 
     private(set) var deleteAttempts: [String] = []
 
@@ -4767,6 +4769,8 @@ actor LibraryServer {
         attempts = []
         writes = []
         fetches = []
+        listings = []
+        revisionLookups = []
         deleteAttempts = []
         deletes = []
     }
@@ -4855,6 +4859,7 @@ actor LibraryServer {
     private var unansweredRevisions: Set<String> = []
     func failNextRevision(of path: String) { unansweredRevisions.insert(path) }
     func answerRevision(_ path: String) throws {
+        revisionLookups.append(path)
         if unansweredRevisions.remove(path) != nil { throw URLError(.timedOut) }
     }
 
@@ -4887,6 +4892,7 @@ actor LibraryServer {
     }
 
     func list(_ directory: String) -> [LampSyncRemoteEntry] {
+        listings.append(directory)
         whileListing.removeValue(forKey: directory.trimmingCharacters(in: CharacterSet(charactersIn: "/")))?()
         if let interloper, !directory.trimmingCharacters(in: CharacterSet(charactersIn: "/")).isEmpty {
             self.interloper = nil
@@ -17699,7 +17705,11 @@ final class LibraryConversionPreflightTests: XCTestCase {
     private func reports(
         _ store: ModuleDatabase, available: Int64 = .max, server: Preflight.Server? = nil
     ) throws -> [Preflight.Report] {
-        try Preflight.read(store, source: source, availableBytes: available, server: server)
+        var reports = try Preflight.read(store, source: source, availableBytes: available)
+        if let server {
+            for index in reports.indices { reports[index].checkServer(server) }
+        }
+        return reports
     }
 
     private let webdav = SyncSettings(

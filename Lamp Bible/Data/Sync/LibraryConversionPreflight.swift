@@ -119,6 +119,7 @@ enum LibraryConversionPreflight {
 
     struct ModuleCheck {
         let id: String
+        var path: String?
         var blockers: [Blocker] = []
         var collisions: [String] = []
         var unexpectedPath: String?
@@ -152,6 +153,26 @@ enum LibraryConversionPreflight {
         var needsPass: [String] { modules.filter(\.needsPass).map(\.id) }
         var editableBooks: [String] { modules.filter(\.editableBook).map(\.id) }
         var notSynced: [String] { modules.filter(\.notSynced).map(\.id) }
+
+        // Complete the local checks with this pass's evidence, without
+        // repeating the registry scan and size estimates.
+        mutating func checkServer(_ server: Server) {
+            for index in modules.indices {
+                guard let path = modules[index].path else { continue }
+                let listed = server.listedPaths.contains(LampExactID(path))
+                if modules[index].noRecord {
+                    modules[index].needsPass = false
+                    let member = server.manifest.entry(at: path)?.isMember
+                    if member == false {
+                        modules[index].blockers.append(.tombstoned)
+                    } else if member == true || listed {
+                        modules[index].blockers.append(.listedWithoutRecord)
+                    }
+                } else if !listed {
+                    modules[index].blockers.append(.missingOnServer)
+                }
+            }
+        }
 
         func log(backend: SyncBackend, milliseconds: UInt64, stdout: (String) -> Void, to emit: (LogLine) -> Void) {
             let prefix = "LIBRARY PREFLIGHT \(kind.rawValue)"
@@ -207,13 +228,14 @@ enum LibraryConversionPreflight {
     }
 
     static func read(
-        _ database: ModuleDatabase, source: String?, availableBytes: Int64?, server: Server? = nil
+        _ database: ModuleDatabase, kind requested: ModuleType? = nil, source: String?, availableBytes: Int64?
     ) throws -> [Report] {
+        let selected = kinds.filter { requested == nil || $0 == requested }
         // The pass takes its own reads, outside the registry snapshot.
         let storedWork = source.map { LibrarySyncPass.hasStoredWork(librarySource: $0, database: database) } ?? false
         let records = try source.map { try database.libraryRecords(source: $0) }
         var installed: [ModuleType: [LampExactID: String]] = [:]
-        for (kind, id, file, _) in try PhonePassLibrary.installedReadOnlyModules(in: database) {
+        for (kind, id, file, _) in try PhonePassLibrary.installedReadOnlyModules(in: database) where selected.contains(kind) {
             installed[kind, default: [:]][LampExactID(id)] = file
         }
         return try database.read { db in
@@ -230,7 +252,7 @@ enum LibraryConversionPreflight {
                 ORDER BY id, type
                 """)
             let owners = Dictionary(grouping: rows, by: { LampExactID($0["id"]) })
-            return try kinds.map { kind in
+            return try selected.map { kind in
                 var report = Report(kind: kind, availableBytes: availableBytes, common: common)
                 for row in rows where (row["type"] as String) == kind.rawValue {
                     let id: String = row["id"]
@@ -256,7 +278,7 @@ enum LibraryConversionPreflight {
                     report.largestBytes = max(report.largestBytes, bytes)
                     let file = installed[kind]?[key]
                     module.notSynced = file == nil
-                    checkPath(kind, file: file, source: source, records: records, server: server, module: &module)
+                    checkPath(kind, file: file, source: source, records: records, module: &module)
                     report.modules.append(module)
                 }
                 if let availableBytes, availableBytes < report.neededBytes {
@@ -269,12 +291,13 @@ enum LibraryConversionPreflight {
 
     private static func checkPath(
         _ type: ModuleType, file: String?, source: String?, records: LampSyncFileRecords?,
-        server: Server?, module: inout ModuleCheck
+        module: inout ModuleCheck
     ) {
         let kind = LampSyncContentKind(type)
         let expected = try? LampSyncFolderLayout.modulePath(kind: kind, moduleID: module.id)
         // A skipped row becomes a file at the canonical path after a claim.
         guard let recorded = file.map({ "\(kind.folder)/\($0)" }) ?? expected else { return }
+        module.path = recorded
         if !LampExactID.same(recorded, expected) {
             module.blockers.append(.pathMismatch)
             module.unexpectedPath = recorded
@@ -284,21 +307,9 @@ enum LibraryConversionPreflight {
         guard let source else { return }
         if let record = records?.record(recorded, in: source) {
             if record.pendingRevision != nil { module.blockers.append(.pendingRevision) }
-            if let server, !server.listedPaths.contains(LampExactID(recorded)) {
-                module.blockers.append(.missingOnServer)
-            }
-            return
-        }
-        module.noRecord = true
-        guard let server else {
+        } else {
+            module.noRecord = true
             module.needsPass = true
-            return
-        }
-        if server.manifest.entry(at: recorded)?.isMember == false {
-            module.blockers.append(.tombstoned)
-        } else if server.manifest.entry(at: recorded)?.isMember == true ||
-                    server.listedPaths.contains(LampExactID(recorded)) {
-            module.blockers.append(.listedWithoutRecord)
         }
     }
 

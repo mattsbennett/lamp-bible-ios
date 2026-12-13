@@ -333,6 +333,106 @@ final class LibraryConversionTests: XCTestCase {
         try await verify(job, server: server, expected: expected)
     }
 
+    @MainActor func testIncompleteAndNotMigratedPassesSkipConversion() async throws {
+        let (store, server, _) = try await agreed()
+        var job = conversion(store)
+        job.clock = { XCTFail("Started conversion without a settled pass"); return .now }
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let pass = LibrarySyncPass(storage: LibraryServerStorage(server: server), source: source,
+                                   database: store, defaults: defaults)
+
+        // A failed import leaves the quizzes eligible, but the pass incomplete.
+        let path = "Plans/start.lamp"
+        await server.seed(path, Data("broken plan".utf8))
+        do {
+            _ = try await pass.runIfMigrated(conversion: job)
+            XCTFail("Expected an incomplete pass")
+        } catch LibrarySyncError.incomplete(let failures) {
+            XCTAssertTrue(failures.contains { $0.contains(path) }, "\(failures)")
+        }
+        XCTAssertFalse(store.isClaimed(.quiz))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: job.noteURL.path))
+
+        let archive = try LampSyncArchive(entries: [])
+            .replacingEntry(at: "Modules/Translations/KJV.lamp", with: Data("module".utf8))
+            .compressedData()
+        // No revision to cache in the app's archive judgements.
+        await server.restore(LampSyncSettingsStore.path, .init(data: archive, revision: nil))
+        let outcome = try await pass.runIfMigrated(conversion: job)
+        XCTAssertEqual(outcome, .notMigrated(archiveRevision: nil))
+        XCTAssertFalse(store.isClaimed(.quiz))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: job.noteURL.path))
+    }
+
+    func testLocallyBlockedKindAddsNoListingOrRevisionLookupsOnSettledPasses() async throws {
+        let (store, server, _) = try await agreed()
+        try store.write { db in
+            try db.execute(sql: "UPDATE quiz_modules SET age_groups_json = NULL WHERE id = 'review'")
+        }
+        await server.restore("Quizzes/readme.txt", .init(data: Data(), revision: nil))
+        var job = conversion(store)
+        var lines: [LibraryConversionPreflight.LogLine] = []
+        job.logBlocker = { lines.append($0) }
+
+        // Sync itself lists the folder. Measure the same pass with conversion off.
+        var baseline = job
+        baseline.kinds = []
+        try await migrated(baseline, server)
+        let normal = await server.listings.filter { $0.hasPrefix("Quizzes") }
+        XCTAssertFalse(normal.isEmpty)
+        for _ in 0..<2 {
+            await server.resetLog()
+            lines.removeAll()
+            try await migrated(job, server)
+            let listings = await server.listings.filter { $0.hasPrefix("Quizzes") }
+            let lookups = await server.revisionLookups.filter { $0.hasPrefix("Quizzes/") }
+            XCTAssertEqual(listings, normal)
+            XCTAssertEqual(lookups, [])
+            XCTAssertEqual(lines, [.init(publicText: "Library conversion quiz blocked: missingAgeGroups", moduleID: "review")])
+            XCTAssertFalse(store.isClaimed(.quiz))
+        }
+    }
+
+    func testRevisionLookupOnlyForOldStoreModulesOfThisKind() async throws {
+        let (store, server, online) = try await agreed()
+        for path in ["Quizzes/readme.txt", "Quizzes/extra.lamp", review] {
+            await server.restore(path, .init(data: Data(), revision: nil))
+        }
+        var job = conversion(store)
+        var lines: [LibraryConversionPreflight.LogLine] = []
+        job.logBlocker = { lines.append($0) }
+        await job.synced(source: source, storage: online.storage, manifest: .init())
+        let lookups = await server.revisionLookups
+        XCTAssertEqual(lookups, [review])
+        XCTAssertEqual(lines, [.init(publicText: "Library conversion quiz blocked: waitingForRevision", moduleID: "review")])
+        XCTAssertFalse(store.isClaimed(.quiz))
+    }
+
+    func testRecordAppearingDuringListingBlocksRebuild() async throws {
+        let (store, server, online) = try await agreed()
+        let path = review
+        let endpoint = source
+        try await server.delete(path, condition: .unconditional)
+        try store.write { db in
+            try db.execute(sql: "DELETE FROM sync_file_records WHERE source = ? AND path = ?", arguments: [endpoint, path])
+        }
+        await server.whileListing("Quizzes") {
+            do {
+                try store.write { db in
+                    try SyncFileRecord(source: endpoint, path: path, lastRevision: "late", updatedAt: 1).insert(db)
+                }
+            } catch { XCTFail("\(error)") }
+        }
+        var job = conversion(store)
+        var lines: [LibraryConversionPreflight.LogLine] = []
+        job.logBlocker = { lines.append($0) }
+        await job.synced(source: source, storage: online.storage, manifest: .init())
+        XCTAssertEqual(lines, [.init(publicText: "Library conversion quiz blocked: recordNotListed", moduleID: "review")])
+        XCTAssertFalse(store.isClaimed(.quiz))
+    }
+
     func testAClaimedKindCostsAPassNothing() async throws {
         let (store, server, evidence) = try await agreed()
         var job = conversion(store)
@@ -496,15 +596,23 @@ final class LibraryConversionTests: XCTestCase {
             default:
                 _ = await server.seed(review, Data())
             }
-            if reason == "path" {
-                let reports = try LibraryConversionPreflight.read(store, source: source, availableBytes: .max)
-                XCTAssertTrue(reports.first { $0.kind == .quiz }?.blockers.contains(.pathMismatch) == true)
+            if reason == "path" || reason == "collision" {
+                let reports = try LibraryConversionPreflight.read(store, kind: .quiz, source: source, availableBytes: .max)
+                XCTAssertEqual(reports.map(\.kind), [.quiz])
+                XCTAssertTrue(reports.first?.blockers.contains(reason == "path" ? .pathMismatch : .idCollision) == true)
             }
             var passed = false
             var lines: [LibraryConversionPreflight.LogLine] = []
             job.logBlocker = { lines.append($0) }
             job.hook = { if $0 == .preflight { passed = true } }
             await job.synced(source: source, storage: online.storage, manifest: manifest)
+            if reason == "pending" {
+                let listings = await server.listings
+                XCTAssertEqual(listings, [])
+            }
+            if reason == "revision" {
+                XCTAssertEqual(lines, [.init(publicText: "Library conversion quiz blocked: waitingForRevision", moduleID: "review")])
+            }
             if reason == "tombstone" {
                 XCTAssertEqual(lines, [.init(publicText: "Library conversion quiz blocked: tombstoned", moduleID: "review")])
             }
@@ -666,6 +774,12 @@ final class LibraryConversionTests: XCTestCase {
         job.logBlocker = { lines.append($0) }
         await job.run(nil)
         XCTAssertFalse(store.isClaimed(.quiz))
+        XCTAssertEqual(lines, [.init(publicText: "Library conversion quiz blocked: libraryOnly", moduleID: "review")])
+        let server = LibraryServer()
+        lines.removeAll()
+        await job.synced(source: source, storage: LibraryServerStorage(server: server), manifest: .init())
+        let listings = await server.listings
+        XCTAssertEqual(listings, [])
         XCTAssertEqual(lines, [.init(publicText: "Library conversion quiz blocked: libraryOnly", moduleID: "review")])
         XCTAssertEqual(try files.map { try Data(contentsOf: $0.fileURL) }, before)
     }
