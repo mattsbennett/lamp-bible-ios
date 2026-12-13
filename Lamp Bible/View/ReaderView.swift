@@ -546,6 +546,9 @@ struct ChapterTextView: UIViewRepresentable {
         AIFeatures.shared.govern(textView)
         textView.isSelectable = !isSimplifiedText
         textView.isScrollEnabled = false
+        // The chapter determines the frame's height. An earlier frame must
+        // never limit how many lines TextKit can lay out.
+        textView.textContainer.heightTracksTextView = false
         // Big scrolling text: keep it opaque to avoid expensive blending/compositing while scrolling.
         textView.backgroundColor = UIColor.lampReaderBackground
         textView.isOpaque = true
@@ -612,12 +615,8 @@ struct ChapterTextView: UIViewRepresentable {
                 textView.selectedRange = kept
             }
 
+            context.coordinator.markVersePositionsDirty()
             textView.invalidateIntrinsicContentSize()
-
-            // Content changed; positions need recalculation (but not during sizeThatFits).
-            if !isSimplifiedText {
-                context.coordinator.markVersePositionsDirty()
-            }
         }
 
         applySpokenVerse(textView, coordinator: context.coordinator, afterRebuild: didRebuild)
@@ -649,32 +648,32 @@ struct ChapterTextView: UIViewRepresentable {
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
-        guard let width = proposal.width, width > 0 else { return nil }
+        guard let width = proposal.width, width.isFinite, width > 0 else { return nil }
 
         // Update parent reference
         context.coordinator.parent = self
 
-        // Return cached size if width hasn't changed (avoids expensive recalc during scroll)
-        if let cached = context.coordinator.cachedSize, context.coordinator.cachedWidth == width {
+        let insets = uiView.textContainerInset
+        let container = uiView.textContainer
+        let containerWidth = width - insets.left - insets.right
+        let containerSize = CGSize(width: containerWidth, height: .greatestFiniteMagnitude)
+        if container.size != containerSize {
+            if container.size.width != containerWidth {
+                context.coordinator.markVersePositionsDirty()
+            }
+            container.size = containerSize
+        } else if let cached = context.coordinator.cachedSize, cached.width == width {
             return cached
         }
 
-        // Ensure text container knows about the width for proper layout
-        let containerWidth = width - uiView.textContainerInset.left - uiView.textContainerInset.right
-        if uiView.textContainer.size.width != containerWidth {
-            uiView.textContainer.size = CGSize(width: containerWidth, height: .greatestFiniteMagnitude)
-
-            // Width change affects glyph positions.
-            if !isSimplifiedText {
-                context.coordinator.markVersePositionsDirty()
-            }
-        }
-
-        let size = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
-
-        // Cache the calculated size
+        // UIKit's fitted width can be narrower than the proposal. Returning
+        // it on a cache hit rewraps the text at the old height.
+        let layout = uiView.layoutManager
+        layout.ensureLayout(for: container)
+        let height = insets.top + layout.usedRect(for: container).maxY + insets.bottom
+        let scale = uiView.contentScaleFactor
+        let size = CGSize(width: width, height: ceil(height * scale) / scale)
         context.coordinator.cachedSize = size
-        context.coordinator.cachedWidth = width
 
         // Verse positions are needed for scroll-to-verse and scroll sync, but calculating them
         // in sizeThatFits can be called repeatedly during scrolling and is expensive.
@@ -683,7 +682,7 @@ struct ChapterTextView: UIViewRepresentable {
             context.coordinator.scheduleVersePositionCalculation(containerWidth: containerWidth)
         }
 
-        return CGSize(width: width, height: size.height)
+        return size
     }
 
     private func buildSimplifiedAttributedString() -> NSAttributedString {
@@ -1330,7 +1329,6 @@ struct ChapterTextView: UIViewRepresentable {
 
         // Cache size to prevent repeated calculations during scrolling
         var cachedSize: CGSize?
-        var cachedWidth: CGFloat = 0
 
         init(_ parent: ChapterTextView) {
             self.parent = parent
@@ -1382,7 +1380,7 @@ struct ChapterTextView: UIViewRepresentable {
 
         func markVersePositionsDirty() {
             versePositionsDirty = true
-            cachedSize = nil // Invalidate size cache when content changes
+            cachedSize = nil // Content or wrapping width changed.
         }
 
         func scheduleVersePositionCalculation(containerWidth: CGFloat) {

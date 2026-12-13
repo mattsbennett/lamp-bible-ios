@@ -321,11 +321,20 @@ final class ReaderMarkerDrawingTests: XCTestCase {
     /// A cross-reference "ab" before "loved", and footnote 1 after it.
     static let lovedMarkers = markerInsertions(words, footnotes: [16], crossReferences: [(11, "ab")])
 
+    private struct HostedChapter: View {
+        var reader: ChapterTextView
+
+        var body: some View {
+            reader.frame(width: 390, height: 900)
+        }
+    }
+
     func host(
         _ verses: [TranslationVerse],
         highlights: [Int: [HighlightEntry]] = [:],
         markers: [Int: [LampReaderFootnoteMarks.Insertion]],
         showsCrossReferences: Bool = true,
+        onPositionsCalculated: (([Int: CGFloat]) -> Void)? = nil,
         onShowStrongs: @escaping (AnnotatedWord) -> Void = { _ in }
     ) async throws -> (UIWindow, UITextView, ChapterTextView.Coordinator) {
         let reader = ChapterTextView(
@@ -333,13 +342,13 @@ final class ReaderMarkerDrawingTests: XCTestCase {
             showBookTitle: false, showStrongsHints: true, highlightsByVerse: highlights,
             onAddNote: { _ in }, onShowStrongs: onShowStrongs,
             scrollToVerseId: .constant(nil), positionTracker: VersePositionTracker(),
-            onScrollToPosition: nil, onPositionsCalculated: nil, isUserScrolling: false,
+            onScrollToPosition: nil, onPositionsCalculated: onPositionsCalculated, isUserScrolling: false,
             markers: markers, showsCrossReferenceMarkers: showsCrossReferences
         )
         let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
         let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: UIScreen.main.bounds)
         window.frame = CGRect(x: 0, y: 0, width: 390, height: 900)
-        let hosting = UIHostingController(rootView: reader.frame(width: 390, height: 900))
+        let hosting = UIHostingController(rootView: HostedChapter(reader: reader))
         window.rootViewController = hosting
         window.makeKeyAndVisible()
         hosting.view.layoutIfNeeded()
@@ -347,6 +356,59 @@ final class ReaderMarkerDrawingTests: XCTestCase {
         let textView = try XCTUnwrap(ReaderTaggedWordTests.findTextView(in: hosting.view))
         let coordinator = try XCTUnwrap(textView.delegate as? ChapterTextView.Coordinator)
         return (window, textView, coordinator)
+    }
+
+    /// With the marks hidden, a cached fit could narrow the 390-point
+    /// chapter without giving it the extra line the narrower text needed.
+    func testWholeChapterFitsBeforeAndAfterTogglingCrossReferences() async throws {
+        let db = BundledModuleDatabase.shared
+        try XCTSkipUnless(db.available, "No bundled database in this build")
+        var verses = try db.getVerseRange(translationId: "TAHOT", startRef: 9_009_001, endRef: 9_009_003)
+        XCTAssertEqual(verses.count, 3)
+        let last = verse(4, "וַיַּעֲבֹ֧ר בְּהַר־אֶפְרַ֛יִם וַיַּעֲבֹ֥ר בְּאֶֽרֶץ־שָׁלִ֖שָׁה׃", book: 9, chapter: 9)
+        verses.append(last)
+        let marks = markerInsertions(last.text, footnotes: [11], crossReferences: [(29, "a"), (29, "b")])
+
+        for initial in [false, true] {
+            var nextLayout: XCTestExpectation?
+            let (window, view, coordinator) = try await host(
+                verses, markers: [last.ref: marks], showsCrossReferences: initial,
+                onPositionsCalculated: { _ in
+                    nextLayout?.fulfill()
+                    nextLayout = nil
+                }
+            )
+            defer { window.isHidden = true }
+            let hosting = try XCTUnwrap(window.rootViewController as? UIHostingController<HostedChapter>)
+
+            func checkLayout(shows: Bool) throws {
+                let state = "cross-references shown = \(shows), initially \(initial)"
+                XCTAssertTrue(ReaderTaggedWordTests.findTextView(in: hosting.view) === view, state)
+                let range = try XCTUnwrap(coordinator.verseTextRanges[last.ref])
+                let body = ReaderVerseBody(view.attributedText, range: range)
+                XCTAssertEqual(body.markers.count, shows ? 3 : 1, state)
+
+                let layout = view.layoutManager
+                let container = view.textContainer
+                let insets = view.textContainerInset
+                XCTAssertEqual(view.bounds.width, 390, state)
+                XCTAssertFalse(container.heightTracksTextView, state)
+                XCTAssertEqual(layout.glyphRange(for: container).upperBound, layout.numberOfGlyphs, state)
+                let bottom = insets.top + layout.usedRect(for: container).maxY + insets.bottom
+                XCTAssertLessThanOrEqual(bottom, view.bounds.height, state)
+                XCTAssertEqual(view.bounds.height, bottom, accuracy: 1 / view.contentScaleFactor, state)
+            }
+
+            try checkLayout(shows: initial)
+            let updated = expectation(description: "Chapter laid out after toggling cross-references")
+            nextLayout = updated
+            hosting.rootView.reader.showsCrossReferenceMarkers.toggle()
+            hosting.view.setNeedsLayout()
+            hosting.view.layoutIfNeeded()
+            await fulfillment(of: [updated], timeout: 5)
+            hosting.view.layoutIfNeeded()
+            try checkLayout(shows: !initial)
+        }
     }
 
     /// Draw the stored columns through the same load and text view as a chapter.
