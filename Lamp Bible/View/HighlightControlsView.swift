@@ -787,6 +787,7 @@ final class HighlightPanelModel: ObservableObject {
     let text: String
     let citation: String
     @Published private(set) var target: HighlightManager.Target
+    @Published private(set) var creatingSet = false
 
     /// The highlights shown: those the words had, then those made here.
     @Published private(set) var current: [HighlightEntry]
@@ -832,16 +833,30 @@ final class HighlightPanelModel: ObservableObject {
     }
 
     func apply(color: HighlightColor, style: HighlightStyle) {
+        if target.setId == nil {
+            guard !creatingSet else { return }
+            creatingSet = true
+            Task {
+                defer { creatingSet = false }
+                do {
+                    target = try await HighlightManager.shared.resolved(target)
+                    themes = Self.themes(setId: target.setId)
+                    applyMark(color: color, style: style)
+                } catch {
+                    print("[Highlight] Error creating set: \(error)")
+                }
+            }
+        } else {
+            applyMark(color: color, style: style)
+        }
+    }
+
+    private func applyMark(color: HighlightColor, style: HighlightStyle) {
         do {
             let manager = HighlightManager.shared
             manager.highlightsHidden = false
             current = try manager.mark(spans, style: style, color: color, to: target)
             madeHere = true
-            // A set made for the first highlight takes the rest.
-            if target.setId == nil, let setId = current.first?.setId {
-                target = HighlightManager.Target(setId: setId, translationId: target.translationId)
-                themes = Self.themes(setId: setId)
-            }
             self.color = color
             self.style = style
             manager.selectColor(color)
@@ -943,6 +958,7 @@ struct HighlightPanel: View {
         }
         .padding(16)
         .frame(width: 304)
+        .disabled(model.creatingSet)
     }
 
     private var styleRow: some View {

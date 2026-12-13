@@ -216,29 +216,54 @@ final class XcodeProjectSourcesTests: XCTestCase {
             "LexiconView.swift": ["bundledDb.read({ db in\n                    try DictionaryEntry.strongsEntry"],
             "ModuleSearch.swift": ["case .dictionary: try LampModuleSearch.dictionaryArticleSnippets(for: hits, in: db, query: query)"]
         ]
+        let files = try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared")
+        let owners = ["DictionaryReads.swift", "ModuleRebuild.swift", "ConversionInventory.swift", "BundledModuleDatabase.swift"]
+        for file in files where !owners.contains(file.lastPathComponent) {
+            let source = try String(contentsOf: file, encoding: .utf8)
+            XCTAssertEqual(try dictionaryBypasses(in: source, allowing: exceptions[file.lastPathComponent] ?? []),
+                           [], file.lastPathComponent)
+        }
+    }
+
+    private func dictionaryBypasses(in source: String, allowing exceptions: [String] = []) throws -> [String] {
+        guard source.localizedCaseInsensitiveContains("dictionary") || source.contains("key_type")
+                || source.contains("module_metadata") || source.contains("Module") else { return [] }
+        var code = try strippingTrivia(source, keepingStrings: true)
+        for allowed in exceptions {
+            code = code.replacingOccurrences(of: allowed, with: "")
+        }
         let reads = [
             #"(?i:\bdictionary_(?:entries|articles|article_media)\b|\bkey_type\b|\b(?:FROM|JOIN)\s+module_metadata\b)"#,
             #"(?i:\b(?:FROM|JOIN)\s+dictionary_(?:articles_)?fts\b)"#,
             #"\bread(?:ForListing)?\s*\(\s*moduleID:[^,]+,\s*kind:\s*\.dictionary\b"#,
             #"\bModule\s*\.\s*filter\s*\([^;\n]*?(?:\.dictionary\b|"dictionary")"#,
+            #"\bModule\s*\.\s*fetch(?:One|All)\s*\(\s*[^,()]+\s*(?:,\s*key\s*:|\))"#,
             #"\bDictionaryEntry\s*\."#,
             #"\bLampDictionaryReader\s*\.\s*(?:media|resolve|articles?)\b"#,
             #"\bLampModuleSearch\s*\.\s*dictionary(?:Entries|Articles|ArticleSnippets)\b"#,
             #":\s*(?:\[\s*DictionaryEntry\s*\]|DictionaryEntry\s*\?)\s*=\s*[^;}]*?\bfetch(?:All|One)\s*\("#,
-            #"(?i:\b(?:FROM|JOIN)\s+modules\b[^"\n]*\btype\s*=\s*'dictionary')"#
+            #"(?i:\b(?:FROM|JOIN)\s+modules\b[^"\n]*\btype\s*=\s*'dictionary')"#,
+            #"(?i:\b(?:FROM|JOIN)\s+modules\b)[^"]*"+\s*,\s*arguments\s*:\s*\[[^\]]*\bModuleType\s*\.\s*dictionary\s*\.\s*rawValue\b"#
         ]
-        let files = try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared")
-        let owners = ["DictionaryReads.swift", "ModuleRebuild.swift", "ConversionInventory.swift", "BundledModuleDatabase.swift"]
-        for file in files where !owners.contains(file.lastPathComponent) {
-            var source = try String(contentsOf: file, encoding: .utf8)
-            guard source.localizedCaseInsensitiveContains("dictionary") || source.contains("key_type")
-                    || source.contains("module_metadata") else { continue }
-            source = try strippingTrivia(source, keepingStrings: true)
-            for allowed in exceptions[file.lastPathComponent] ?? [] {
-                source = source.replacingOccurrences(of: allowed, with: "")
-            }
-            XCTAssertEqual(try capture(reads.joined(separator: "|"), in: source).map { $0[0] }, [], file.lastPathComponent)
+        return try capture(reads.joined(separator: "|"), in: code).map { $0[0] }
+    }
+
+    func testDictionaryGuardCatchesUnfilteredAndBoundRegistryReads() throws {
+        for example in [
+            "try Module.fetchOne(db, key: id)",
+            "try Module.fetchAll(db)",
+            #"""
+            try Row.fetchAll(db, sql: "SELECT id FROM modules WHERE name = ? AND type = ?",
+                             arguments: [name, ModuleType.dictionary.rawValue])
+            """#
+        ] {
+            XCTAssertEqual(try dictionaryBypasses(in: example).count, 1, example)
         }
+        XCTAssertTrue(try dictionaryBypasses(in: """
+            // Module.fetchAll(db)
+            try Module.filter(Column("type") == "notes").fetchAll(db)
+            try Row.fetchAll(db, sql: "SELECT id FROM modules WHERE type = ?", arguments: [ModuleType.notes.rawValue])
+            """).isEmpty)
     }
 
     private func quizBypasses(in source: String) throws -> [String] {

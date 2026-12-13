@@ -3020,6 +3020,7 @@ struct CreateModuleView: View {
     @State private var moduleDescription: String = ""
     @State private var moduleType: ModuleType = .notes
     @State private var creation: Task<Void, Never>?
+    @State private var creationError: String?
     @State private var selectedTranslationId: String = ""
     @State private var translations: [TranslationModule] = []
 
@@ -3038,6 +3039,9 @@ struct CreateModuleView: View {
     var body: some View {
         NavigationStack {
             Form {
+                if let creationError {
+                    Section { Text(creationError) }
+                }
                 Section("Module Details") {
                     Picker("Type", selection: $moduleType) {
                         Text("Notes").tag(ModuleType.notes)
@@ -3084,11 +3088,13 @@ struct CreateModuleView: View {
                     }
                 }
             }
+            .disabled(creation != nil && moduleType == .highlights)
             .navigationTitle("Create Module")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
+                        creation?.cancel()
                         dismiss()
                     }
                 }
@@ -3129,58 +3135,58 @@ struct CreateModuleView: View {
         translations = listed
     }
 
-    private func createModule() async {
-        let requestedType = moduleType
-        let trimmedName = moduleName.trimmingCharacters(in: .whitespaces)
-        let trimmedDescription = moduleDescription.trimmingCharacters(in: .whitespaces)
+    struct Draft {
+        let type: ModuleType
+        let name: String
+        let description: String
 
-        if moduleType == .highlights {
-            // Use HighlightManager to create the highlight set
-            HighlightManager.shared.currentTranslationId = selectedTranslationId
-
-            do {
-                let highlightSet = try HighlightManager.shared.createHighlightSet(
-                    name: trimmedName,
-                    description: trimmedDescription.isEmpty ? nil : trimmedDescription
-                )
-                onCreateHighlightSet?(highlightSet)
-                dismiss()
-            } catch {
-                print("[CreateModuleView] Failed to create highlight set: \(error)")
-            }
-        } else {
-            // Generate lowercase-hyphenated ID from name
-            let baseId = trimmedName
-                .lowercased()
+        @MainActor func checkedModule(database: ModuleDatabase, current: () -> Draft) async throws -> Module {
+            let base = name.lowercased()
                 .replacingOccurrences(of: " ", with: "-")
                 .replacingOccurrences(of: "[^a-z0-9-]", with: "", options: .regularExpression)
+            let id = try await database.registry.availableID(base: base)
+            try Task.checkCancellation()
+            let latest = current()
+            guard latest.type == type, LampExactID.same(latest.name, name),
+                  LampExactID.same(latest.description, description) else {
+                throw CreationError.detailsChanged
+            }
+            return Module(id: id, type: type, name: name, description: description.isEmpty ? nil : description,
+                          filePath: "\(id).json", isEditable: true)
+        }
+    }
 
-            let moduleId = await Task.detached(priority: .userInitiated) { () -> String? in
-                var id = baseId
-                var counter = 1
-                do {
-                    while try ModuleDatabase.shared.registry.contains(id: id) {
-                        counter += 1
-                        id = "\(baseId)-\(counter)"
-                    }
-                    return id
-                } catch { return nil }
-            }.value
-            guard let moduleId, !Task.isCancelled, moduleType == requestedType,
-                  moduleName.trimmingCharacters(in: .whitespaces) == trimmedName,
-                  moduleDescription.trimmingCharacters(in: .whitespaces) == trimmedDescription else { return }
+    enum CreationError: LocalizedError {
+        case detailsChanged
 
-            let module = Module(
-                id: moduleId,
-                type: moduleType,
-                name: trimmedName,
-                description: trimmedDescription.isEmpty ? nil : trimmedDescription,
-                filePath: "\(moduleId).json",
-                isEditable: true
-            )
+        var errorDescription: String? {
+            "The module details changed. Tap Create again to use the new details."
+        }
+    }
 
-            onCreate?(module)
+    private var draft: Draft {
+        Draft(type: moduleType, name: moduleName.trimmingCharacters(in: .whitespaces),
+              description: moduleDescription.trimmingCharacters(in: .whitespaces))
+    }
+
+    private func createModule() async {
+        creationError = nil
+        let request = draft
+        do {
+            if request.type == .highlights {
+                let set = try await HighlightManager.shared.createHighlightSet(
+                    name: request.name, description: request.description.isEmpty ? nil : request.description,
+                    translationId: selectedTranslationId
+                )
+                onCreateHighlightSet?(set)
+            } else {
+                let module = try await request.checkedModule(database: .shared) { draft }
+                onCreate?(module)
+            }
             dismiss()
+        } catch {
+            guard !Task.isCancelled else { return }
+            creationError = "Couldn’t create the module. \(error.localizedDescription)"
         }
     }
 }

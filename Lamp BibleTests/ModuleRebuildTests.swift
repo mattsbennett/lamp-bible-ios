@@ -33,7 +33,8 @@ final class ModuleRebuildTests: XCTestCase {
                         }
                         XCTAssertEqual(try rows("main"), try rows("original"), shape.table)
                     }
-                    XCTAssertNil(try String.fetchOne(db, sql: "SELECT schema_version FROM main.module_metadata"))
+                    XCTAssertEqual(try String.fetchOne(db, sql: "SELECT schema_version FROM main.module_metadata"),
+                                   id == "terms" ? "3.1" : "3.0")
                     XCTAssertEqual(try String.fetchOne(db, sql: "SELECT type FROM main.module_metadata"), "dictionary")
                     if id == "terms" {
                         let hits = try LampModuleSearch.dictionaryArticles(
@@ -50,6 +51,17 @@ final class ModuleRebuildTests: XCTestCase {
                 let installed = try await library.installReporting(compiledDatabaseAt: url)
                 XCTAssertEqual(installed.module.id, id)
                 XCTAssertEqual(installed.module.kind, .dictionary)
+            }
+        }
+    }
+
+    func testDictionaryArticlesWithoutMediaStillRequire31() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        try store.write { try $0.execute(sql: "UPDATE dictionary_articles SET media_json = NULL") }
+        try await ModuleRebuild.withDatabase(kind: .dictionary, moduleID: "terms", from: store.fileURL) { url in
+            let queue = try DatabaseQueue(path: url.path)
+            try await queue.read { db in
+                XCTAssertEqual(try String.fetchOne(db, sql: "SELECT schema_version FROM module_metadata"), "3.1")
             }
         }
     }

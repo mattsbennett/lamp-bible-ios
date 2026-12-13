@@ -195,6 +195,7 @@ struct NewHighlightSetSheet: View {
     @State private var name: String = ""
     @State private var description: String = ""
     @State private var errorMessage: String?
+    @State private var creation: Task<Void, Never>?
 
     private var defaultName: String {
         if let translationId = highlightManager.currentTranslationId,
@@ -219,31 +220,39 @@ struct NewHighlightSetSheet: View {
                     }
                 }
             }
+            .disabled(creation != nil)
+            .onDisappear { creation?.cancel() }
             .navigationTitle("New Highlight Set")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
+                        creation?.cancel()
                         dismiss()
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Create") {
-                        createSet()
+                        creation = Task {
+                            defer { creation = nil }
+                            await createSet()
+                        }
                     }
+                    .disabled(creation != nil)
                 }
             }
         }
     }
 
-    private func createSet() {
+    private func createSet() async {
         do {
-            _ = try highlightManager.createHighlightSet(
+            _ = try await highlightManager.createHighlightSet(
                 name: name.isEmpty ? nil : name,
                 description: description.isEmpty ? nil : description
             )
             dismiss()
         } catch {
+            guard !Task.isCancelled else { return }
             errorMessage = error.localizedDescription
         }
     }

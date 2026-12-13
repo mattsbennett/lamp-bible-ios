@@ -141,13 +141,19 @@ enum ModuleRebuild {
             throw Failure.unsupportedTable(kind, shape.table)
         }
         let selection: String
+        var selecting = selecting
         switch (kind, shape.table) {
         case (.dictionary, "module_metadata"):
             if let column = try missingDictionaryColumn(moduleID, in: db, schema: "phone") {
                 throw Failure.notRebuildable(kind, moduleID, column)
             }
-            // The landing kept type and all five bibliography columns.
-            // schema_version alone was discarded and defaults to NULL.
+            // The landing discarded the declared version. Only 3.1 compiles
+            // articles (including their media_json). Otherwise 3.0 suffices.
+            selecting["schema_version"] = selecting["schema_version"] ?? """
+                CASE WHEN EXISTS (
+                    SELECT 1 FROM phone.dictionary_articles WHERE module_id = phone.modules.id
+                ) THEN '3.1' ELSE '3.0' END
+                """
             selection = "WHERE id = ? AND type = 'dictionary'"
         case (.dictionary, "dictionary_entries"), (.dictionary, "dictionary_articles"):
             selection = "WHERE module_id = ? ORDER BY rowid"
