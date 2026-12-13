@@ -321,8 +321,14 @@ struct ICloudLibraryStorage: LibraryEndpoint, LampSyncVersionedStore {
 
     // MARK: Remote store
 
+    /// Installed only on the pass's copy, to confirm comparison seeds
+    /// against the same listing core planned from.
+    var onListing: (@Sendable ([LampSyncRemoteEntry]) -> Void)? = nil
+
     func list(directory: String) async throws -> [LampSyncRemoteEntry]? {
-        try await store.list(directory: directory)
+        let items = try await store.list(directory: directory)
+        if let items { onListing?(items) }
+        return items
     }
     func read(path: String) async throws -> LampSyncRemoteFile? { try await store.read(path: path) }
     func read(path: String, into url: URL) async throws -> LampSyncDownloadedFile? {

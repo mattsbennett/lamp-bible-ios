@@ -299,6 +299,13 @@ struct LibraryConversion {
         var staged: [Entry] = []
         var identities: [LampExactID: LampFileIdentity] = [:]
         func checkedDigest(_ file: LampInstalledModuleFile) throws -> String {
+            // Neither a fetch nor a rebuild is a local save. This includes
+            // reused staging after interruption. Date it before pinning its
+            // identity and before the claim can expose it to a pass.
+            let epoch = Date(timeIntervalSince1970: 0)
+            if LampFileModification.date(of: file.fileURL) != epoch {
+                try FileManager.default.setAttributes([.modificationDate: epoch], ofItemAtPath: file.fileURL.path)
+            }
             let identity = try LampFileIdentity(regularFileAt: file.fileURL)
             let digest = try fileDigest(file.fileURL)
             identities[LampExactID(file.module.id)] = identity

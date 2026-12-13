@@ -6,7 +6,25 @@ import SQLite3
 import XCTest
 @testable import Lamp_Bible
 
+/// These suites exercise claims on fixtures only. Check disk as well as
+/// the in-memory owners so a leaked install cannot hide behind an old listing.
+func assertSharedLibraryIsEmpty(file: StaticString = #filePath, line: UInt = #line) {
+    let store = ModuleDatabase.shared
+    XCTAssertEqual(try store.read { try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM library_claims") },
+                   0, file: file, line: line)
+    XCTAssertFalse(ModuleType.allCases.contains(where: store.isClaimed), file: file, line: line)
+    let folder = PhoneLibrary.shared.library.rootURL.appendingPathComponent("Modules")
+    if FileManager.default.fileExists(atPath: folder.path) {
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), [], file: file, line: line)
+    }
+}
+
 final class PhoneLibraryTests: XCTestCase {
+    override class func tearDown() {
+        assertSharedLibraryIsEmpty()
+        super.tearDown()
+    }
+
     private func makeLibrary(isMainThread: @escaping @Sendable () -> Bool = { Thread.isMainThread }) throws -> PhoneLibrary {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -51,6 +69,19 @@ final class PhoneLibraryTests: XCTestCase {
         XCTAssertEqual(phone.installedModuleFiles, [])
         let children = try FileManager.default.contentsOfDirectory(atPath: root.path)
         XCTAssertEqual(children.sorted(), ["Databases", "Modules"])
+    }
+
+    func testRemoveRefusesSameIDOfAnotherKind() async throws {
+        let phone = try makeLibrary()
+        try await install("start", in: phone)
+        try await phone.load()
+        let file = try XCTUnwrap(phone.installedModuleFiles?.first)
+        do {
+            try await phone.remove(moduleID: "start", kind: .quiz)
+            XCTFail("Removed a plan as a quiz")
+        } catch LampLibraryError.moduleNotFound("start") {}
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.fileURL.path))
+        XCTAssertEqual(try name("start", in: phone), "Plan start")
     }
 
     func testReadCompiledPlan() async throws {

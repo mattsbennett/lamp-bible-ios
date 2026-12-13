@@ -410,7 +410,8 @@ class ModuleSyncManager: ObservableObject {
         storage: ModuleStorage,
         mergingHighlights: Bool = true,
         replacingUnchangedSince: Int64? = nil,
-        libraryPaths: [String] = []
+        libraryPaths: [String] = [],
+        passClaims: Set<ModuleType>? = nil
     ) async throws -> Bool {
         let pairedInfo = ModuleFileInfo(
             id: fileInfo.id,
@@ -437,7 +438,7 @@ class ModuleSyncManager: ObservableObject {
             mergingHighlights: mergingHighlights,
             replacingUnchangedSince: replacingUnchangedSince,
             forSync: true,
-            libraryPaths: libraryPaths
+            libraryPaths: libraryPaths, passClaims: passClaims
         ).mergedEditsMadeMeanwhile
     }
 
@@ -478,7 +479,8 @@ class ModuleSyncManager: ObservableObject {
         mergingHighlights: Bool = true,
         replacingUnchangedSince: Int64? = nil,
         forSync: Bool = false,
-        libraryPaths: [String] = []
+        libraryPaths: [String] = [],
+        passClaims: Set<ModuleType>? = nil
     ) async throws -> CarriedMediaImport {
         // A folder of its own, named for the launch sweep
         // (`TemporaryFileSweeper`): the unpacked module, and any media it
@@ -503,7 +505,7 @@ class ModuleSyncManager: ObservableObject {
                 return archive
             },
             mergingHighlights: mergingHighlights, replacingUnchangedSince: replacingUnchangedSince,
-            forSync: forSync, libraryPaths: libraryPaths, workFolder: folder
+            forSync: forSync, libraryPaths: libraryPaths, passClaims: passClaims, workFolder: folder
         )
     }
 
@@ -541,6 +543,7 @@ class ModuleSyncManager: ObservableObject {
         replacingUnchangedSince: Int64? = nil,
         forSync: Bool = false,
         libraryPaths: [String] = [],
+        passClaims: Set<ModuleType>? = nil,
         workFolder: URL,
         integrityChecked: Bool = false
     ) async throws -> CarriedMediaImport {
@@ -559,17 +562,26 @@ class ModuleSyncManager: ObservableObject {
             }
         }
 
-        let claimed = database.isClaimed(type)
+        let claims = passClaims ?? database.claimedKinds
+        let claimed = claims.contains(type)
         if claimed {
             // Core names the installation by its content. A filename fallback
             // could put it under another ID, or leave it out of the inventory.
             let content = try LampPortableModuleInspector.inspect(databaseAt: tempURL)
             guard content.kind == type, LampExactID.same(content.id, fileInfo.id),
-                  !database.holdsAnotherKindOfModule(id: fileInfo.id, than: type) else {
+                  !database.holdsAnotherKindOfModule(id: fileInfo.id, than: type, claims: claims) else {
                 throw ModuleSyncError.importFailed("Conflicting module identity for \(fileInfo.id).")
             }
-        } else if try database.claimedModules().contains(where: { LampExactID.same($0.module.id, fileInfo.id) }) {
-            throw ModuleSyncError.importFailed("Another kind of module already uses \(fileInfo.id).")
+        } else {
+            // The pass already checked for conflicting IDs. Merging an
+            // existing personal collection never replaces a library file
+            // and must still work when the library listing failed.
+            let personal = passClaims != nil && [.notes, .devotional, .highlights].contains(type)
+            if !personal, try database.claimedModules(in: claims).contains(where: {
+                LampExactID.same($0.module.id, fileInfo.id)
+            }) {
+                throw ModuleSyncError.importFailed("Another kind of module already uses \(fileInfo.id).")
+            }
         }
         try LampPortableModuleInspector.validateOwnership(
             databaseURL: tempURL, expectedID: fileInfo.id, kind: type,
@@ -585,7 +597,7 @@ class ModuleSyncManager: ObservableObject {
         var placed: [LampModuleMedia.Placed] = []
         do {
             carried.report = try placeCarriedMedia(
-                prepared, of: fileInfo.id, type: type, libraryPaths: libraryPaths,
+                prepared, of: fileInfo.id, type: type, libraryPaths: libraryPaths, claims: claims,
                 stagingFolder: workFolder.appendingPathComponent("placing", isDirectory: true), placed: &placed
             )
             if claimed {
@@ -593,11 +605,19 @@ class ModuleSyncManager: ObservableObject {
                 // before it saves the record. Only repack a bare database or
                 // one whose carried pictures now live in the phone's cache.
                 let library = database.phone.library
+                let installing: URL
                 if prepared.strippedDatabaseURL == nil, let original = try archive() {
-                    try await library.installReporting(from: original)
+                    installing = original
                 } else {
-                    try await library.installReporting(compiledDatabaseAt: prepared.strippedDatabaseURL ?? tempURL)
+                    installing = workFolder.appendingPathComponent("prepared.lamp")
+                    try LampPublishedSQLite.pack(fileAt: prepared.strippedDatabaseURL ?? tempURL, to: installing)
                 }
+                // Core copies the source date. Date the private snapshot
+                // when chosen, even if the picked file is old. A download
+                // is no local save, including a repack without its pictures.
+                let date = forSync ? Date(timeIntervalSince1970: 0) : Date()
+                try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: installing.path)
+                try await library.installReporting(from: installing)
             } else {
                 carried.mergedEditsMadeMeanwhile = try await copyModuleRows(
                     fromDatabaseAt: tempURL, fileInfo: fileInfo, type: type,
@@ -611,7 +631,7 @@ class ModuleSyncManager: ObservableObject {
         }
 
         // A failed refresh must not roll back pictures of an installed file.
-        if claimed { try await database.phone.load() }
+        if claimed, passClaims == nil { await database.phone.refreshAfterChange() }
         print("Imported \(type.rawValue) module \(fileInfo.id) from SQLite")
 
         // Download media files the library holds for the module
@@ -765,6 +785,7 @@ class ModuleSyncManager: ObservableObject {
         of id: String,
         type: ModuleType,
         libraryPaths: [String],
+        claims: Set<ModuleType>? = nil,
         stagingFolder: URL,
         placed: inout [LampModuleMedia.Placed]
     ) throws -> LampModuleMediaReport {
@@ -776,7 +797,7 @@ class ModuleSyncManager: ObservableObject {
             ? { PhonePassLibrary.otherSpelling(of: $0) != nil } : { _ in false }
         switch type {
         case .book:
-            let otherModules = try database.moduleIDs(otherThan: .book)
+            let otherModules = try database.moduleIDs(otherThan: .book, claims: claims)
             destination = { [moduleMedia] path in
                 guard let remotePath = try? LampSyncFolderLayout.bookMediaPath(moduleID: id, path: path) else { return nil }
                 return LampBookMediaFiles.installURL(
@@ -2071,22 +2092,24 @@ class ModuleSyncManager: ObservableObject {
     /// The name of the module installed under `moduleId`, if any: books,
     /// plans and quizzes are kept in tables of their own.
     func existingModuleName(id moduleId: String) -> String? {
-        if let file = try? database.claimedModules().first(where: { LampExactID.same($0.module.id, moduleId) }) {
+        let claims = database.claimedKinds
+        guard let files = try? database.claimedModules(in: claims) else { return moduleId }
+        if let file = files.first(where: { LampExactID.same($0.module.id, moduleId) }) {
             return file.module.name
         }
-        if let existing = try? database.registry.getModule(id: moduleId), !database.isClaimed(existing.type) {
+        if let existing = try? database.registry.getModule(id: moduleId), !claims.contains(existing.type) {
             return existing.name ?? moduleId
         }
-        if !database.isClaimed(.translation), let existing = try? database.getTranslation(id: moduleId) {
+        if !claims.contains(.translation), let existing = try? database.getTranslation(id: moduleId) {
             return existing.name
         }
-        if !database.isClaimed(.book), let existing = try? database.getBookModule(id: moduleId) {
+        if !claims.contains(.book), let existing = try? database.getBookModule(id: moduleId) {
             return existing.title
         }
-        if !database.isClaimed(.plan), let existing = try? database.getPlan(id: moduleId) {
+        if !claims.contains(.plan), let existing = try? database.getPlan(id: moduleId) {
             return existing.name
         }
-        if !database.isClaimed(.quiz), let existing = try? database.getQuizModule(id: moduleId) {
+        if !claims.contains(.quiz), let existing = try? database.getQuizModule(id: moduleId) {
             return existing.name
         }
         return nil

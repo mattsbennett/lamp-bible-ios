@@ -72,6 +72,8 @@ class ModuleDatabase {
     }
     private let ownership = OSAllocatedUnfairLock(initialState: Ownership())
 
+    var claimedKinds: Set<ModuleType> { ownership.withLock { $0.claims } }
+
     func isClaimed(_ kind: ModuleType) -> Bool {
         ownership.withLock { $0.claims.contains(kind) }
     }
@@ -2091,8 +2093,8 @@ class ModuleDatabase {
 
     /// During staging the old store still owns the kind. After the flip
     /// those rows are stale, including IDs since removed from the library.
-    func claimedModules() throws -> [LampInstalledModuleFile] {
-        let claims = ownership.withLock { $0.claims }
+    func claimedModules(in snapshot: Set<ModuleType>? = nil) throws -> [LampInstalledModuleFile] {
+        let claims = snapshot ?? claimedKinds
         guard !claims.isEmpty else { return [] }
         let files = try phone.installedModuleFiles ?? phone.installedModules()
         return files.filter { claims.contains($0.module.kind) }
@@ -2104,36 +2106,45 @@ class ModuleDatabase {
     ]
 
     /// Other modules whose media folders a module of this type must avoid.
-    func moduleIDs(otherThan type: ModuleType) throws -> Set<String> {
+    func moduleIDs(otherThan type: ModuleType, claims snapshot: Set<ModuleType>? = nil) throws -> Set<String> {
+        let claims = snapshot ?? claimedKinds
         var ids = try read { db in
             var ids = Set<String>()
             for row in try Row.fetchAll(db, sql: "SELECT id, type FROM modules WHERE type != ?", arguments: [type.rawValue]) {
-                if let kind = ModuleType(rawValue: row["type"]), isClaimed(kind) { continue }
+                if let kind = ModuleType(rawValue: row["type"]), claims.contains(kind) { continue }
                 ids.insert(row["id"])
             }
-            for (table, kind) in Self.separateRegistries where kind != type && !isClaimed(kind) {
+            for (table, kind) in Self.separateRegistries where kind != type && !claims.contains(kind) {
                 guard try db.tableExists(table) else { continue }
                 ids.formUnion(try String.fetchAll(db, sql: "SELECT id FROM \(table)"))
             }
             return ids
         }
-        for file in try claimedModules() where file.module.kind != type { ids.insert(file.module.id) }
+        for file in try claimedModules(in: claims) where file.module.kind != type { ids.insert(file.module.id) }
         return ids
     }
 
-    func holdsAnotherKindOfModule(id: String, than type: ModuleType) -> Bool {
-        if let files = try? claimedModules(), files.contains(where: {
+    func holdsAnotherKindOfModule(id: String, than type: ModuleType, claims snapshot: Set<ModuleType>? = nil) -> Bool {
+        let claims = snapshot ?? claimedKinds
+        // A main-thread caller can see no snapshot yet. Never authorize
+        // replacement on the strength of an inventory we couldn't read.
+        guard let files = try? claimedModules(in: claims) else { return true }
+        if files.contains(where: {
             $0.module.kind != type && LampExactID.same($0.module.id, id)
         }) { return true }
+        return oldStoreHoldsAnotherKind(id: id, than: type, claims: claims)
+    }
+
+    func oldStoreHoldsAnotherKind(id: String, than type: ModuleType, claims: Set<ModuleType>) -> Bool {
         return (try? read { db in
             if let held = try String.fetchOne(db, sql: "SELECT type FROM modules WHERE id = ?", arguments: [id]),
-               held != type.rawValue, ModuleType(rawValue: held).map(isClaimed) != true {
+               held != type.rawValue, ModuleType(rawValue: held).map(claims.contains) != true {
                 return true
             }
-            for (table, kind) in Self.separateRegistries where kind != type && !isClaimed(kind) {
+            for (table, kind) in Self.separateRegistries where kind != type && !claims.contains(kind) {
                 // Plans and translations have separate ID spaces in the
                 // old store. Only a library install needs those checks too.
-                if (kind == .translation || kind == .plan) && !isClaimed(type) { continue }
+                if (kind == .translation || kind == .plan) && !claims.contains(type) { continue }
                 guard try db.tableExists(table) else { continue }
                 if try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM \(table) WHERE id = ?)", arguments: [id]) == true {
                     return true
