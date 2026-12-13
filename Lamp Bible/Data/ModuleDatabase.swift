@@ -2542,6 +2542,15 @@ class ModuleDatabase {
         _ = try Module.deleteOne(db, key: id)
     }
 
+    /// A module and everything in it, in one transaction, so no reader sees
+    /// the module listed with its entries gone.
+    func deleteModuleAndEntries(id: String) throws {
+        try dbQueue.write { db in
+            try Self.deleteAllEntriesForModule(moduleId: id, in: db)
+            try Self.deleteModule(id: id, in: db)
+        }
+    }
+
     /// An editable collection deleted on another device, removed here as
     /// `deleteAllEntriesForModule` and `deleteModule` remove it, in one
     /// transaction, only while its change count is still `changes`: an edit
