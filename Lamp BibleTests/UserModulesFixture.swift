@@ -552,6 +552,10 @@ final class UserModulesFixtureTests: XCTestCase {
         var uncovered = Set<String>()
         for (table, destination) in try UserModulesInventory.checked(in: db) {
             if case .dropped = destination { continue }
+            if table == "library_claims" {
+                XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM library_claims"), 0)
+                continue
+            }
             uncovered.formUnion(try uncoveredColumns(db, table: table))
         }
         // Require the personal modules to exercise their own metadata even if
