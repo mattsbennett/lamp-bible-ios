@@ -4,6 +4,43 @@ import SwiftUI
 
 typealias WritingDocument = LampWritingDocumentStore.Document
 
+/// Keep the exact bytes even when there's no editable text. A page replaces
+/// the pair together, never by re-encoding the text the editor shows.
+struct WritingDocumentContents: Sendable {
+    let bytes: Data
+    let decoded: LampWritingDocumentText?
+
+    init(_ bytes: Data) {
+        self.bytes = bytes
+        decoded = LampWritingDocumentText(opening: bytes)
+    }
+
+    fileprivate func editableText(named name: String) throws -> LampWritingDocumentText {
+        guard let decoded else { throw LampWritingDocumentText.notText(named: name) }
+        return decoded
+    }
+
+    func editable(canEdit: Bool) -> Bool { canEdit && decoded != nil }
+
+    /// Neither the file as stored nor the editor's spelling of it. With
+    /// neither available, even an empty page would otherwise look edited.
+    func isEdit(_ candidate: String, baseline: String?, canEdit: Bool) -> Bool {
+        editable(canEdit: canEdit) && candidate != decoded?.text && candidate != baseline
+    }
+}
+
+/// Decode once when loading the sheet, for the row, review and reader.
+struct WritingFile: Identifiable, Sendable {
+    let document: WritingDocument
+    let contents: WritingDocumentContents
+    var id: String { document.name }
+
+    init(_ document: WritingDocument) {
+        self.document = document
+        contents = WritingDocumentContents(document.data)
+    }
+}
+
 /// A writing's other files, its outline, notes and sources, as the Mac keeps
 /// them beside the prose: read and written through core's store, so a save
 /// never writes over a copy sync took in meanwhile.
@@ -11,42 +48,48 @@ enum WritingDocuments {
     /// The writing's documents, read off the main thread. Each text read is
     /// one its marks may be anchored in, so it's remembered for their carry.
     @MainActor
-    static func load(writingID: String) async -> [WritingDocument] {
-        let documents = await Task.detached(priority: .userInitiated) {
-            (try? LibrarySyncPass.documentStore.documents(writingID: writingID)) ?? []
+    static func load(writingID: String) async -> [WritingFile] {
+        let files = await Task.detached(priority: .userInitiated) {
+            (try? LibrarySyncPass.documentStore.documents(writingID: writingID).map(WritingFile.init)) ?? []
         }.value
-        for document in documents {
-            WritingReviewTexts.shared.remember(document.text, for: writingID, document: document.name)
+        for file in files {
+            if let text = file.contents.decoded?.text {
+                WritingReviewTexts.shared.remember(text, for: writingID, document: file.id)
+            }
         }
-        return documents
+        return files
     }
 
     /// Writes the editor's text over what it opened (`opened`, nil for a new
-    /// file). Returns the bytes written, or nil if the file changed meanwhile.
+    /// file). Returns the stored copy, or nil if the file changed meanwhile.
     ///
     /// The document's marks are carried onto what's written, from the texts
     /// of it held here (`LampWritingDocumentReview.carry`): without that,
     /// the first word typed after a mark would stray every one.
     @MainActor
-    static func save(_ text: String, writingID: String, name: String, opened: Data?) async throws -> Data? {
-        if let opened {
-            WritingReviewTexts.shared.remember(String(decoding: opened, as: UTF8.self), for: writingID, document: name)
+    static func save(
+        _ text: String, writingID: String, name: String, opened: WritingDocumentContents?
+    ) async throws -> WritingDocumentContents? {
+        let source = try opened?.editableText(named: name)
+        if let source {
+            WritingReviewTexts.shared.remember(source.text, for: writingID, document: name)
         }
         let known = WritingReviewTexts.shared.known(for: writingID, document: name)
-        let (written, carried) = try await Task.detached(priority: .userInitiated) { () throws -> (Data?, Bool) in
+        let (written, carried) = try await Task.detached(priority: .userInitiated) {
             // Written and carried as one, under the lock a pass takes a
             // download in under: a body sync put in between would have its
             // marks carried onto text that's no longer the document's.
-            try LibrarySyncPass.documentChanges.withLock {
-                let bytes = Data(text.utf8)
+            let (bytes, carried) = try LibrarySyncPass.documentChanges.withLock { () throws -> (Data?, Bool) in
+                let bytes = try LampWritingDocumentText.encode(text, keepingSignature: source?.hasSignature == true)
                 guard try LibrarySyncPass.documentStore.write(
-                    bytes, writingID: writingID, name: name, replacing: opened
+                    bytes, writingID: writingID, name: name, replacing: source?.bytes
                 ) else { return (nil, false) }
                 let carried = (try? LampWritingDocumentReview.carry(
                     text, ofDocument: name, writingID: writingID, from: known, in: LibrarySyncPass.reviewStore
                 )) ?? false
                 return (bytes, carried)
             }
+            return (bytes.map(WritingDocumentContents.init), carried)
         }.value
         if written != nil {
             WritingReviewTexts.shared.remember(text, for: writingID, document: name)
@@ -59,17 +102,17 @@ enum WritingDocuments {
     /// A restore the page made, written over the file as it was stored
     /// (`opened`) and recorded with it, under the lock a pass takes a
     /// download in under, the file's other marks carried onto it as a save
-    /// carries them. Returns the bytes written, or nil if the restore failed.
+    /// carries them. Returns nil if the file changed meanwhile.
     @MainActor
     static func saveRestored(
-        _ restored: String, writingID: String, name: String, opened: Data,
+        _ restored: String, writingID: String, name: String, opened: WritingDocumentContents,
         plan: LampWritingReview.RestorePlan, base: String, known: [String]
-    ) async -> Data? {
-        let written = await Task.detached(priority: .userInitiated) {
-            try? writeRestored(
+    ) async throws -> WritingDocumentContents? {
+        let written = try await Task.detached(priority: .userInitiated) {
+            try writeRestored(
                 restored, writingID: writingID, name: name, opened: opened,
                 plan: plan, base: base, known: known
-            )
+            ).map(WritingDocumentContents.init)
         }.value
         if written != nil {
             WritingReviewTexts.shared.remember(restored, for: writingID, document: name)
@@ -82,14 +125,14 @@ enum WritingDocuments {
     /// Both views put back the exact file they opened if recording fails.
     /// The plain view also reports the error to the writer.
     fileprivate static func writeRestored(
-        _ restored: String, writingID: String, name: String, opened: Data,
+        _ restored: String, writingID: String, name: String, opened: WritingDocumentContents,
         plan: LampWritingReview.RestorePlan, base: String, known: [String]
     ) throws -> Data? {
         let reviews = LibrarySyncPass.reviewStore
         return try LibrarySyncPass.documentChanges.withLock {
-            let bytes = Data(restored.utf8)
+            let bytes = try opened.editableText(named: name).encode(restored)
             guard try LibrarySyncPass.documentStore.write(
-                bytes, writingID: writingID, name: name, replacing: opened
+                bytes, writingID: writingID, name: name, replacing: opened.bytes
             ) else { return nil }
             do {
                 _ = try reviews.update(writingID: writingID, document: name) {
@@ -97,7 +140,7 @@ enum WritingDocuments {
                 }
             } catch {
                 _ = try? LibrarySyncPass.documentStore.write(
-                    opened, writingID: writingID, name: name, replacing: bytes
+                    opened.bytes, writingID: writingID, name: name, replacing: bytes
                 )
                 throw error
             }
@@ -111,7 +154,9 @@ enum WritingDocuments {
     /// The writer's text kept beside a file that changed while they edited
     /// it, under a copy's name, as sync keeps one. Returns the name.
     @MainActor
-    static func saveAsCopy(_ text: String, writingID: String, of name: String) async throws -> String {
+    static func saveAsCopy(
+        _ text: String, writingID: String, of name: String, source: LampWritingDocumentText
+    ) async throws -> String {
         let device = LibrarySyncPass.deviceName
         return try await Task.detached(priority: .userInitiated) {
             let store = LibrarySyncPass.documentStore
@@ -121,7 +166,7 @@ enum WritingDocuments {
                 taken: { FileManager.default.fileExists(atPath: folder.appendingPathComponent($0).path) }
             )
             // A name taken in the moment since it was chosen: nothing written.
-            guard try store.write(Data(text.utf8), writingID: writingID, name: copy, replacing: nil) else {
+            guard try store.write(source.encode(text), writingID: writingID, name: copy, replacing: nil) else {
                 throw CocoaError(.fileWriteFileExists)
             }
             return copy
@@ -169,7 +214,7 @@ struct WritingFilesSheet: View {
     /// The writing's reading size, which a file is read at too.
     let fontSize: CGFloat
     @Environment(\.dismiss) private var dismiss
-    @State private var documents: [WritingDocument] = []
+    @State private var files: [WritingFile] = []
     @State private var loaded = false
     @State private var editing: WritingDocumentEditing?
     @State private var deleting: WritingDocument?
@@ -206,9 +251,10 @@ struct WritingFilesSheet: View {
                     .buttonStyle(.plain)
                 }
                 Section {
-                    ForEach(documents) { document in
+                    ForEach(files) { file in
+                        let document = file.document
                         NavigationLink(value: document.name) {
-                            fileRow(document)
+                            fileRow(file)
                         }
                         .swipeActions {
                             if canEdit {
@@ -218,13 +264,13 @@ struct WritingFilesSheet: View {
                             }
                         }
                     }
-                    if loaded && documents.isEmpty {
+                    if loaded && files.isEmpty {
                         Text("No other files yet.")
                             .foregroundStyle(.secondary)
                     }
                     if canEdit {
                         Button {
-                            editing = WritingDocumentEditing(writingID: writingID, document: nil)
+                            editing = WritingDocumentEditing(writingID: writingID, file: nil)
                         } label: {
                             Label("Add File", systemImage: "doc.badge.plus")
                         }
@@ -244,25 +290,27 @@ struct WritingFilesSheet: View {
                 }
             }
             .navigationDestination(for: String.self) { name in
+                let file = files.first { $0.id == name }
                 if WritingDocumentText.isMarkdown(name) {
                     WritingDocumentPage(
                         writingID: writingID,
                         name: name,
-                        document: documents.first { $0.name == name },
+                        file: file,
                         canEdit: canEdit,
                         showsMarks: showsMarks,
                         fontSize: fontSize
                     )
                 } else {
-                WritingFileView(
-                    writingID: writingID,
-                    name: name,
-                    document: documents.first { $0.name == name },
-                    canEdit: canEdit,
-                    showsMarks: showsMarks,
-                    fontSize: fontSize,
-                    onEdit: { editing = WritingDocumentEditing(writingID: writingID, document: $0) }
-                )
+                    WritingFileView(
+                        writingID: writingID,
+                        name: name,
+                        file: file,
+                        canEdit: canEdit,
+                        showsMarks: showsMarks,
+                        fontSize: fontSize,
+                        onEdit: { editing = WritingDocumentEditing(writingID: writingID, file: $0) },
+                        onDelete: { deleting = $0 }
+                    )
                 }
             }
         }
@@ -275,7 +323,8 @@ struct WritingFilesSheet: View {
         }
         .onChange(of: showsMarks) { Task { await reload() } }
         .sheet(item: $editing) { editing in
-            WritingDocumentEditor(editing: editing) {
+            let current = files.first { $0.id == editing.document?.name }
+            WritingDocumentEditor(editing: editing, current: current) {
                 Task { await reload() }
             }
         }
@@ -299,9 +348,12 @@ struct WritingFilesSheet: View {
         }
     }
 
-    private func fileRow(_ document: WritingDocument) -> some View {
-        HStack(spacing: 12) {
-            Image(systemName: WritingDocumentText.isMarkdown(document.name) ? "doc.text" : "doc.plaintext")
+    private func fileRow(_ file: WritingFile) -> some View {
+        let document = file.document
+        let isText = file.contents.decoded != nil
+        let icon = WritingDocumentText.isMarkdown(document.name) ? "doc.text" : "doc.plaintext"
+        return HStack(spacing: 12) {
+            Image(systemName: isText ? icon : "doc.questionmark")
                 .foregroundStyle(LampTheme.caption)
                 .frame(width: 24)
             VStack(alignment: .leading, spacing: 2) {
@@ -322,7 +374,11 @@ struct WritingFilesSheet: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                if let count = toReview[document.name], count > 0 {
+                if !isText {
+                    Text("Can't be edited here")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if let count = toReview[document.name], count > 0 {
                     Label("\(count) to review", systemImage: "circle.fill")
                         .font(.caption)
                         .foregroundStyle(Color(uiColor: WritingDocumentText.markEdge))
@@ -333,23 +389,25 @@ struct WritingFilesSheet: View {
     }
 
     private func reload() async {
-        let loaded = await WritingDocuments.load(writingID: writingID)
-        documents = loaded
-        self.loaded = true
         countReads += 1
+        let read = countReads
+        let loaded = await WritingDocuments.load(writingID: writingID)
+        guard read == countReads, !Task.isCancelled else { return }
+        files = loaded
+        self.loaded = true
         guard showsMarks else {
             toReview = [:]
             return
         }
-        let read = countReads
         let writingID = writingID
         let known = Dictionary(uniqueKeysWithValues: loaded.map {
-            ($0.name, WritingReviewTexts.shared.known(for: writingID, document: $0.name))
+            ($0.id, WritingReviewTexts.shared.known(for: writingID, document: $0.id))
         })
         let counts = await Task.detached(priority: .utility) {
-            Dictionary(uniqueKeysWithValues: loaded.map { document in
-                (document.name, WritingDocumentMarks.load(
-                    writingID: writingID, document: document.name, text: document.text, known: known[document.name] ?? []
+            Dictionary(uniqueKeysWithValues: loaded.map { file in
+                guard let text = file.contents.decoded?.text else { return (file.id, 0) }
+                return (file.id, WritingDocumentMarks.load(
+                    writingID: writingID, document: file.id, text: text, known: known[file.id] ?? []
                 )?.count ?? 0)
             })
         }.value
@@ -426,7 +484,7 @@ struct WritingDocumentPage: View {
     let writingID: String
     let name: String
     /// The file as it's stored now, nil once it's deleted.
-    let document: WritingDocument?
+    let file: WritingFile?
     let canEdit: Bool
     /// Whether marks are drawn (`AIFeatures.marksReviews` and the writing
     /// the writer's to change).
@@ -437,7 +495,10 @@ struct WritingDocumentPage: View {
     @StateObject private var review = WritingReviewSession()
     @State private var text = ""
     /// The stored copy the page's text is built on, which a save replaces.
-    @State private var opened: Data?
+    @State private var held: WritingDocumentContents?
+    private var opened: Data? { held?.bytes }
+    private var storedText: String? { held?.decoded?.text }
+    private var editable: Bool { held?.editable(canEdit: canEdit) == true }
     /// The editor's own Markdown for the copy it holds, untouched.
     @State private var baseline: String?
     @State private var editing = false
@@ -446,7 +507,7 @@ struct WritingDocumentPage: View {
     @State private var saving = false
     /// A restore under way: the copy it's made from, which its write
     /// replaces, and nothing else taken in until it's written.
-    @State private var restoreBase: Data?
+    @State private var restoreBase: WritingDocumentContents?
     @State private var changedMeanwhile = false
     @State private var deletedWhileEdited = false
     @State private var problem: String?
@@ -461,50 +522,47 @@ struct WritingDocumentPage: View {
     /// A copy from elsewhere being taken in, and the newest to follow it:
     /// one at a time, so each is checked against the page as the last left it.
     @State private var takingIncoming = false
-    @State private var nextIncoming: Data?
+    @State private var nextIncoming: WritingDocumentContents?
     /// A restore written but not recorded (its record couldn't be saved):
     /// recorded with the first save that writes its text.
     @State private var unrecordedRestore: (plan: LampWritingReview.RestorePlan, base: String, restored: String, known: [String])?
 
-    init(writingID: String, name: String, document: WritingDocument?, canEdit: Bool, showsMarks: Bool, fontSize: CGFloat) {
+    init(writingID: String, name: String, file: WritingFile?, canEdit: Bool, showsMarks: Bool, fontSize: CGFloat) {
         self.writingID = writingID
         self.name = name
-        self.document = document
+        self.file = file
         self.canEdit = canEdit
         self.showsMarks = showsMarks
         self.fontSize = fontSize
         // Taken from the file as it's opened: set here, not on appearing,
         // since the page isn't there to appear until they are.
-        _text = State(initialValue: document?.text ?? "")
-        _opened = State(initialValue: document?.data)
+        _text = State(initialValue: file?.contents.decoded?.text ?? "")
+        _held = State(initialValue: file?.contents)
     }
-
-    /// The text as it was last stored.
-    private var storedText: String? { opened.map { String(decoding: $0, as: UTF8.self) } }
 
     /// Marks are for editing: reviewing one clears it or puts wording back,
     /// so reading shows the file as it reads.
-    private var marksShown: Bool { showsMarks && canEdit && editing }
+    private var marksShown: Bool { showsMarks && editable && editing }
 
-    /// Whether `candidate` is the writer's edit: neither the file as stored
-    /// nor the editor's spelling of it.
     private func isEdit(_ candidate: String) -> Bool {
-        candidate != storedText && candidate != baseline
+        held?.isEdit(candidate, baseline: baseline, canEdit: canEdit) == true
     }
 
     var body: some View {
         ZStack {
             Color(uiColor: .systemBackground).ignoresSafeArea()
-            if opened != nil {
+            if storedText != nil {
                 TipTapEditorView<EmptyView>(
                     markdownContent: $text,
                     fontSize: fontSize,
                     editMode: .visual,
-                    viewMode: canEdit && editing ? .edit : .read,
+                    viewMode: editable && editing ? .edit : .read,
                     header: nil,
                     showsHeader: false,
                     onCoordinatorReady: connect
                 )
+            } else if let opened {
+                ScrollView { WritingFilePreview(data: opened, fontSize: fontSize) }
             }
         }
         .navigationTitle(name)
@@ -522,7 +580,7 @@ struct WritingDocumentPage: View {
                 .accessibilityLabel("Files")
                 .disabled(leaving)
             }
-            if canEdit, document != nil {
+            if editable, file != nil {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(editing ? "Done" : "Edit") {
                         if editing { Task { await finishEditing() } } else { editing = true }
@@ -530,10 +588,14 @@ struct WritingDocumentPage: View {
                     // Not before the page is there to take the mode.
                     .disabled(coordinator == nil || leaving)
                 }
+            }
+            if canEdit, file != nil {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
-                        Button("Edit Markdown Source", systemImage: "chevron.left.forwardslash.chevron.right") {
-                            Task { await editSource() }
+                        if editable {
+                            Button("Edit Markdown Source", systemImage: "chevron.left.forwardslash.chevron.right") {
+                                Task { await editSource() }
+                            }
                         }
                         Button("Delete File", systemImage: "trash", role: .destructive) {
                             deleteSeen = opened
@@ -550,39 +612,40 @@ struct WritingDocumentPage: View {
             }
         }
         .sheet(item: $editingSource) { editing in
-            WritingDocumentEditor(editing: editing) {
+            WritingDocumentEditor(editing: editing, current: file) {
                 NotificationCenter.default.post(name: .writingDocumentsDidChange, object: nil)
             }
         }
         .onChange(of: text) { _, now in
+            guard editable else { return }
             review.textChanged(now)
             scheduleSave()
         }
         // Changed elsewhere and brought in by sync: taken in where nothing
         // typed here, reported or not, waits to be saved; otherwise the
         // writer chooses.
-        .onChange(of: document?.data) { _, stored in
-            guard let stored, stored != opened else { return }
+        .onChange(of: file?.document.data) { _, _ in
+            guard let stored = file?.contents else { return }
             Task { await incoming(stored) }
         }
-        .onChange(of: document == nil) { _, gone in
+        .onChange(of: file == nil) { _, gone in
             guard gone else { return }
             Task {
-                if canEdit, await hasEdits() { deletedWhileEdited = true } else { dismiss() }
+                if editable, await hasEdits() { deletedWhileEdited = true } else { dismiss() }
             }
         }
         // Lamp left with typing not yet saved: saved now, with time asked
         // for to finish.
         .onChange(of: scenePhase) { _, phase in
-            guard phase != .active, canEdit else { return }
+            guard phase != .active, editable else { return }
             let background = UIApplication.shared.beginBackgroundTask(withName: "Save file")
             Task {
                 await saveEverything()
                 if background != .invalid { UIApplication.shared.endBackgroundTask(background) }
             }
         }
-        .task(id: marksShown) {
-            await review.follow(writingID: writingID, document: name, text: text, isShown: marksShown)
+        .task(id: editable ? marksShown : nil) {
+            await review.follow(writingID: writingID, document: name, text: text, isShown: marksShown, hasMarks: editable)
         }
         .onAppear { SwipeBack.holds += 1 }
         .onDisappear { SwipeBack.holds = max(0, SwipeBack.holds - 1) }
@@ -641,7 +704,7 @@ struct WritingDocumentPage: View {
             Button { coordinator?.goToReviewMark(forward: false) } label: {
                 Label("Previous Change", systemImage: "chevron.up")
             }
-            if canEdit {
+            if editable {
                 Button { review.clearAll() } label: {
                     Label("Mark All as Reviewed", systemImage: "checkmark.circle")
                 }
@@ -663,12 +726,16 @@ struct WritingDocumentPage: View {
     /// The page shows the file's marks and sends its clears and restores
     /// back, as the writing's does.
     private func connect(_ coordinator: TipTapEditorCoordinator) {
+        guard storedText != nil else { return }
         self.coordinator = coordinator
         // The copy held now, as opened, so undo can't go back past it to the
         // empty page; one taken in while the page was loading replaces what
         // it was made with.
         coordinator.load(text)
-        Task { baseline = await pageText() }
+        Task {
+            let initial = await pageText()
+            if self.coordinator === coordinator { baseline = initial }
+        }
         // No header over it: the page under the bar, not the space kept for
         // the writing's.
         coordinator.setReadPadding(top: 12)
@@ -696,7 +763,8 @@ struct WritingDocumentPage: View {
             // Made from the copy held once a save under way has landed,
             // which its write replaces.
             while saving { try? await Task.sleep(for: .milliseconds(50)) }
-            restoreBase = opened
+            guard editable, self.coordinator === coordinator else { return nil }
+            restoreBase = held
             let made = await withCheckedContinuation { continuation in
                 coordinator.restoreWording(restored, expecting: expected) { continuation.resume(returning: $0) }
             }
@@ -710,18 +778,18 @@ struct WritingDocumentPage: View {
         }
         review.saveRestoredDocument = { plan, base, restored, known in
             defer { restoreBase = nil }
-            guard let from = restoreBase ?? opened else { return false }
+            guard editable, let from = restoreBase ?? held else { return false }
             // Its own write, not the typing's: that one waits.
             saveTask?.cancel()
             while saving { try? await Task.sleep(for: .milliseconds(50)) }
             saving = true
             defer { saving = false }
-            let written = await WritingDocuments.saveRestored(
+            let stored = try? await WritingDocuments.saveRestored(
                 restored, writingID: writingID, name: name, opened: from,
                 plan: plan, base: base, known: known
             )
-            if let written {
-                opened = written
+            if let stored {
+                held = stored
                 baseline = restored
                 NotificationCenter.default.post(name: .writingDocumentsDidChange, object: nil)
                 // Typed meanwhile: saved after.
@@ -730,7 +798,7 @@ struct WritingDocumentPage: View {
                 // On the page, not recorded: recorded by the save that writes it.
                 unrecordedRestore = (plan, base, restored, known)
             }
-            return written != nil
+            return stored != nil
         }
     }
 
@@ -744,13 +812,14 @@ struct WritingDocumentPage: View {
 
     /// Whether the page holds an edit not yet saved, reported or not.
     private func hasEdits() async -> Bool {
+        guard editable else { return false }
         if let live = await pageText(), live != text { text = live }
         return isEdit(text)
     }
 
     /// Saves a moment after typing stops, over the copy the text is built on.
     private func scheduleSave() {
-        guard canEdit, opened != nil, isEdit(text) else { return }
+        guard editable, isEdit(text) else { return }
         saveTask?.cancel()
         saveTask = Task {
             try? await Task.sleep(for: .seconds(1))
@@ -760,7 +829,7 @@ struct WritingDocumentPage: View {
     }
 
     private func save() async {
-        guard canEdit, let opened, !changedMeanwhile, restoreBase == nil else { return }
+        guard editable, let opened = held, !changedMeanwhile, restoreBase == nil else { return }
         // One at a time: the next waits, and saves what's there then.
         guard !saving else { return scheduleSave() }
         let writing = text
@@ -768,8 +837,8 @@ struct WritingDocumentPage: View {
         saving = true
         defer { saving = false }
         do {
-            if let written = try await WritingDocuments.save(writing, writingID: writingID, name: name, opened: opened) {
-                self.opened = written
+            if let stored = try await WritingDocuments.save(writing, writingID: writingID, name: name, opened: opened) {
+                held = stored
                 baseline = writing
                 // Saved here while Delete was being asked: still what was seen.
                 if deleteSeen != nil { deleteSeen = self.opened }
@@ -790,7 +859,7 @@ struct WritingDocumentPage: View {
     @discardableResult
     private func saveEverything() async -> Bool {
         saveTask?.cancel()
-        guard canEdit else { return true }
+        guard editable else { return true }
         let edited = await hasEdits()
         while saving || restoreBase != nil { try? await Task.sleep(for: .milliseconds(50)) }
         guard edited || isEdit(text) else { return true }
@@ -847,15 +916,17 @@ struct WritingDocumentPage: View {
     /// The file's Markdown opened as it's written, everything typed saved
     /// first so the source editor opens on it.
     private func editSource() async {
-        guard await saveEverything() else { return }
+        guard editable, await saveEverything() else { return }
         // As stored now, which is what was just saved, or untouched.
-        guard let stored = await WritingDocuments.load(writingID: writingID).first(where: { $0.name == name }) else { return }
-        editingSource = WritingDocumentEditing(writingID: writingID, document: stored)
+        guard let stored = await WritingDocuments.load(writingID: writingID).first(where: { $0.id == name }) else { return }
+        guard stored.contents.decoded != nil else { return await incoming(stored.contents) }
+        guard editable else { return }
+        editingSource = WritingDocumentEditing(writingID: writingID, file: stored)
     }
 
     /// A copy stored elsewhere: taken in, or, with typing here unsaved, the
     /// writer asked.
-    private func incoming(_ stored: Data) async {
+    private func incoming(_ stored: WritingDocumentContents) async {
         // One at a time; the newest waiting goes next.
         guard !takingIncoming else {
             nextIncoming = stored
@@ -863,7 +934,7 @@ struct WritingDocumentPage: View {
         }
         takingIncoming = true
         defer { takingIncoming = false }
-        var next: Data? = stored
+        var next: WritingDocumentContents? = stored
         while let stored = next {
             nextIncoming = nil
             await takeIncoming(stored)
@@ -871,57 +942,70 @@ struct WritingDocumentPage: View {
         }
     }
 
-    private func takeIncoming(_ stored: Data) async {
+    private func takeIncoming(_ stored: WritingDocumentContents) async {
         while restoreBase != nil || saving { try? await Task.sleep(for: .milliseconds(50)) }
-        guard stored != opened else { return }
-        let incoming = String(decoding: stored, as: UTF8.self)
-        // The page not there yet: it loads this when it is (`connect`).
-        guard let coordinator else {
-            opened = stored
-            text = incoming
+        guard stored.bytes != opened else { return }
+        guard let coordinator, editable else {
+            await take(stored)
             return
         }
-        // Taken in only where the page holds nothing typed, checked in the
-        // page in the same step as the load, and its Markdown after read in
-        // that step too, so a key pressed meanwhile is a change to keep or
-        // let go, never taken for the file.
+        // Check for typing and replace the page in one editor operation.
+        // For a non-text arrival, clear the untouched editor before removing
+        // it. Its display-only replacements never enter the editor.
+        if stored.decoded == nil, editing {
+            // No keystroke can land after the check in a page about to go.
+            editing = false
+            coordinator.setMode(DevotionalViewMode.read.rawValue)
+        }
         let untouched = [baseline, storedText].compactMap { $0 }
+        let incoming = stored.decoded?.text ?? ""
         let loaded = await withCheckedContinuation { continuation in
             coordinator.load(incoming, ifHolding: untouched) { continuation.resume(returning: $0) }
         }
         if let loaded {
-            opened = stored
-            text = incoming
-            baseline = loaded
-        } else if canEdit {
+            accept(stored, baseline: loaded)
+        } else {
             if let live = await pageText() { text = live }
             changedMeanwhile = true
         }
     }
 
+    private func accept(_ stored: WritingDocumentContents, baseline: String?) {
+        held = stored
+        text = stored.decoded?.text ?? ""
+        self.baseline = baseline
+        if stored.decoded == nil {
+            saveTask?.cancel()
+            editing = false
+            coordinator = nil
+            self.baseline = nil
+            unrecordedRestore = nil
+        }
+    }
+
     /// Takes in a stored copy, in place of the page's.
-    private func take(_ stored: Data) async {
-        let incoming = String(decoding: stored, as: UTF8.self)
-        opened = stored
-        text = incoming
-        coordinator?.load(incoming)
+    private func take(_ stored: WritingDocumentContents) async {
+        accept(stored, baseline: nil)
+        guard let coordinator else { return }
+        coordinator.load(text)
         baseline = await pageText()
     }
 
     private func takeStored() async {
-        guard let stored = await WritingDocuments.load(writingID: writingID).first(where: { $0.name == name }) else {
+        guard let stored = await WritingDocuments.load(writingID: writingID).first(where: { $0.id == name }) else {
             return dismiss()
         }
         changedMeanwhile = false
-        await take(stored.data)
+        await take(stored.contents)
     }
 
     private func keepAsCopy() async {
+        guard editable, let source = held?.decoded else { return }
         do {
-            _ = try await WritingDocuments.saveAsCopy(text, writingID: writingID, of: name)
+            _ = try await WritingDocuments.saveAsCopy(text, writingID: writingID, of: name, source: source)
             await ModuleSyncManager.shared.scheduleLibraryPass()
             NotificationCenter.default.post(name: .writingDocumentsDidChange, object: nil)
-            if document == nil { return dismiss() }
+            if file == nil { return dismiss() }
             await takeStored()
         } catch {
             problem = error.localizedDescription
@@ -949,6 +1033,45 @@ struct WritingDocumentPage: View {
     }
 }
 
+/// Decoding for display can replace characters. Keep that drawing separate
+/// from the editor, its review marks and everything that can be saved.
+private struct WritingFilePreview: View {
+    let data: Data
+    let fontSize: CGFloat
+    @State private var shown: NSAttributedString?
+
+    private struct Input: Equatable {
+        let data: Data
+        let fontSize: CGFloat
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 6) {
+                Label("Can't Be Edited Here", systemImage: "doc.questionmark")
+                    .font(.headline)
+                Text("This file isn't plain UTF-8 text. Lamp shows what it can read and leaves the file exactly as it is. It still syncs, and you can delete it.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding()
+            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+            if let shown { WritingFileText(text: shown) }
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 16)
+        .task(id: Input(data: data, fontSize: fontSize)) {
+            shown = nil
+            let text = await Task.detached(priority: .userInitiated) { [data] in
+                LampWritingDocumentText.shown(data)
+            }.value
+            guard !Task.isCancelled else { return }
+            shown = WritingDocumentText.plain(text, fontSize: fontSize)
+        }
+    }
+}
+
 /// One of a writing's plain-text files, read as it is, what the assistant
 /// changed in it marked, as the writing's own prose is, and the addresses
 /// written out in it tappable. A tap on a marked passage shows what it
@@ -958,13 +1081,16 @@ struct WritingDocumentPage: View {
 struct WritingFileView: View {
     let writingID: String
     let name: String
-    let document: WritingDocument?
+    let file: WritingFile?
+    private var text: String? { file?.contents.decoded?.text }
+    private var editable: Bool { file?.contents.editable(canEdit: canEdit) == true }
     let canEdit: Bool
     /// Whether marks are drawn: the AI features on, the writer keeping
     /// marks, and the writing theirs to change (`AIFeatures.marksReviews`).
     let showsMarks: Bool
     let fontSize: CGFloat
-    let onEdit: (WritingDocument) -> Void
+    let onEdit: (WritingFile) -> Void
+    let onDelete: (WritingDocument) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var marks: WritingDocumentMarks?
     @State private var chosen: ChosenMark?
@@ -994,16 +1120,16 @@ struct WritingFileView: View {
 
     var body: some View {
         ScrollView {
-            if let document {
+            if let text {
                 // Empty, and nothing taken out of it to put back.
-                if document.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                   marks == nil || marks?.text != document.text {
+                if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   marks == nil || marks?.text != text {
                     Text("Nothing in this file yet.")
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(20)
                 } else {
-                    let plain = WritingDocumentText.plain(shownText(of: document), fontSize: fontSize)
+                    let plain = WritingDocumentText.plain(shownText(text), fontSize: fontSize)
                     WritingFileText(
                         text: WritingDocumentText.linkingAddresses(WritingDocumentText.drawingMarks(plain, first: 0, open: nil).text),
                         onMark: choose
@@ -1011,17 +1137,25 @@ struct WritingFileView: View {
                         .padding(.horizontal, 20)
                         .padding(.vertical, 16)
                 }
+            } else if let file {
+                WritingFilePreview(data: file.document.data, fontSize: fontSize)
             }
         }
         .navigationTitle(name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if canEdit, let document {
+            if editable, let file {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Edit") { onEdit(document) }
+                    Button("Edit") { onEdit(file) }
+                }
+            } else if canEdit, let file {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Delete File", systemImage: "trash", role: .destructive) {
+                        onDelete(file.document)
+                    }
                 }
             }
-            if let marks, marks.count > 0 {
+            if editable, showsMarks, let marks, marks.text == text, marks.count > 0 {
                 ToolbarItem(placement: .bottomBar) {
                     Menu {
                         // Each change by its words, so every one can be
@@ -1051,10 +1185,10 @@ struct WritingFileView: View {
                 }
             }
         }
-        .onChange(of: document == nil) { _, gone in
+        .onChange(of: file == nil) { _, gone in
             if gone { dismiss() }
         }
-        .task(id: MarksKey(text: document?.text, shown: showsMarks)) { await reloadMarks() }
+        .task(id: MarksKey(text: text, shown: showsMarks && editable)) { await reloadMarks() }
         .onReceive(NotificationCenter.default.publisher(for: .writingReviewsDidChange)) { _ in
             Task { await reloadMarks() }
         }
@@ -1062,7 +1196,7 @@ struct WritingFileView: View {
             WritingMarkSheet(
                 change: chosen.change,
                 verbatim: chosen.verbatim,
-                canRestore: canEdit,
+                canRestore: editable,
                 onReviewed: {
                     self.chosen = nil
                     clear(chosen)
@@ -1086,8 +1220,8 @@ struct WritingFileView: View {
 
     /// The document's text with its marks' markers in, while they're of the
     /// text shown.
-    private func shownText(of document: WritingDocument) -> String {
-        guard let marks, marks.text == document.text else { return document.text }
+    private func shownText(_ text: String) -> String {
+        guard editable, showsMarks, let marks, marks.text == text else { return text }
         // Each marker where it stands, since what's drawn is what's written.
         return LampWritingReviewMarkdown.numbered(marks.marked)
     }
@@ -1118,20 +1252,20 @@ struct WritingFileView: View {
         // isn't shown after.
         loads += 1
         let load = loads
-        guard showsMarks, let document else {
+        guard editable, showsMarks, let text else {
+            chosen = nil
             marks = nil
             return
         }
         let writingID = writingID
         let name = name
-        let text = document.text
         WritingReviewTexts.shared.remember(text, for: writingID, document: name)
         let known = WritingReviewTexts.shared.known(for: writingID, document: name)
         let loaded = await Task.detached(priority: .userInitiated) {
             WritingDocumentMarks.load(writingID: writingID, document: name, text: text, known: known)
         }.value
         // Not over a later read, nor a newer text's.
-        guard load == loads, !Task.isCancelled, showsMarks, self.document?.text == text else { return }
+        guard load == loads, !Task.isCancelled, showsMarks, self.text == text else { return }
         if marks != loaded { marks = loaded }
     }
 
@@ -1171,13 +1305,12 @@ struct WritingFileView: View {
         // The marks it named, in the text it was drawn in, if the document
         // is still that.
         guard let change = chosen.change else { return }
-        guard let document, chosen.text == document.text else {
+        guard editable, let opened = file?.contents, let text, chosen.text == text else {
             refusal = WritingRestoreRefusal.moved
             return
         }
         let writingID = writingID
         let name = name
-        let text = document.text
         let wanted = LampWritingReview.Change.marks(in: change.id)
         let known = WritingReviewTexts.shared.known(for: writingID, document: name)
         working = true
@@ -1196,7 +1329,7 @@ struct WritingFileView: View {
             let restored = plan.applied(to: text)
             do {
                 guard try WritingDocuments.writeRestored(
-                    restored, writingID: writingID, name: name, opened: document.data,
+                    restored, writingID: writingID, name: name, opened: opened,
                     plan: plan, base: text, known: known
                 ) != nil else { return .failure(.with(WritingRestoreRefusal.moved)) }
                 return .success(restored)
@@ -1591,13 +1724,22 @@ struct WritingDocumentEditing: Identifiable {
     let id = UUID()
     let writingID: String
     /// Nil for a new file, named in the sheet.
-    let document: WritingDocument?
+    let file: WritingFile?
+    var document: WritingDocument? { file?.document }
+    var source: LampWritingDocumentText? { file?.contents.decoded }
+
+    init?(writingID: String, file: WritingFile?) {
+        guard file == nil || file?.contents.decoded != nil else { return nil }
+        self.writingID = writingID
+        self.file = file
+    }
 }
 
 /// One of a writing's files, written as its text: the Markdown as it's kept,
 /// so nothing the Mac or its assistant wrote is rewritten by an editor.
 struct WritingDocumentEditor: View {
     let editing: WritingDocumentEditing
+    let current: WritingFile?
     /// Told when a file was saved, kept or deleted, so the list reads again.
     let onChange: () -> Void
     @Environment(\.dismiss) private var dismiss
@@ -1667,8 +1809,10 @@ struct WritingDocumentEditor: View {
             }
         }
         .interactiveDismissDisabled(isEdited)
-        .onAppear {
-            text = editing.document?.text ?? ""
+        .onAppear { text = editing.source?.text ?? "" }
+        .onChange(of: current?.document.data) { _, _ in
+            guard !isNew, let current, current.contents.decoded == nil else { return }
+            if isEdited { changedMeanwhile = true } else { dismiss() }
         }
     }
 
@@ -1678,7 +1822,7 @@ struct WritingDocumentEditor: View {
     }
 
     private var isEdited: Bool {
-        text != (editing.document?.text ?? "") || (isNew && !name.isEmpty)
+        text != (editing.source?.text ?? "") || (isNew && !name.isEmpty)
     }
 
     private func save() async {
@@ -1695,7 +1839,7 @@ struct WritingDocumentEditor: View {
         defer { working = false }
         do {
             if try await WritingDocuments.save(
-                text, writingID: editing.writingID, name: fileName, opened: editing.document?.data
+                text, writingID: editing.writingID, name: fileName, opened: editing.file?.contents
             ) != nil {
                 onChange()
                 dismiss()
@@ -1710,11 +1854,11 @@ struct WritingDocumentEditor: View {
     }
 
     private func keepAsCopy() async {
-        guard let document = editing.document else { return }
+        guard let document = editing.document, let source = editing.source else { return }
         working = true
         defer { working = false }
         do {
-            _ = try await WritingDocuments.saveAsCopy(text, writingID: editing.writingID, of: document.name)
+            _ = try await WritingDocuments.saveAsCopy(text, writingID: editing.writingID, of: document.name, source: source)
             await ModuleSyncManager.shared.scheduleLibraryPass()
             onChange()
             dismiss()

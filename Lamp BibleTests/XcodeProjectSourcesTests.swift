@@ -34,12 +34,66 @@ final class XcodeProjectSourcesTests: XCTestCase {
 
     // MARK: - The guards
 
+    private func viewSource(_ name: String) throws -> String {
+        let file = repositoryRoot.appendingPathComponent("Lamp Bible/View/\(name).swift")
+        return try String(contentsOf: file, encoding: .utf8)
+    }
+
+    /// Opening the writing may be the only read before sync replaces a
+    /// document. Counting it must also remember the text its marks name.
+    func testWritingDocumentCountLoadsTheReviewTexts() throws {
+        let source = try viewSource("DevotionalView")
+        let load = #"\bawait\s+WritingDocuments\.load\(\s*writingID:\s*\w+\s*\)\.count\b"#
+        XCTAssertFalse(try capture(load, in: source).isEmpty)
+    }
+
     /// Rebuilding the page's opened bytes from text can pass a round trip
     /// while the writer uses plain UTF-8. Keep the save's result instead.
     func testWritingPageDoesNotRebuildOpenedBytes() throws {
-        let file = repositoryRoot.appendingPathComponent("Lamp Bible/View/WritingFilesSheet.swift")
-        let source = try String(contentsOf: file, encoding: .utf8)
-        XCTAssertTrue(try capture(#"\bopened\s*=\s*Data\s*\("#, in: source).isEmpty)
+        let source = try viewSource("WritingFilesSheet")
+        let assignments = try capture(#"\bheld\s*=(?!=)\s*([^\r\n;}]*)"#, in: source)
+        XCTAssertFalse(assignments.isEmpty)
+        for assignment in assignments {
+            let rhs = assignment[1].filter { !$0.isWhitespace }
+            XCTAssertTrue(["WritingDocumentContents(written)", "stored", "file?.contents"].contains(rhs), assignment[0])
+        }
+    }
+
+    /// A raw conversion loses the distinction between a signature, a
+    /// literal leading mark and bytes the editor must never write back.
+    func testWritingFilesUseTheDocumentCodec() throws {
+        let source = try viewSource("WritingFilesSheet")
+        let raw = [
+            #"\bData\s*\(\s*(?:Array\s*\()?(?:[^()]|\([^()]*\))*\.utf8\s*\)"#,
+            #"\.data\s*\(\s*using\s*:\s*\.utf8\b"#,
+            #"\bString\s*\(\s*(?:decoding|data|validating|bytes)\s*:"#,
+            #"\bNSString\s*\(\s*data\s*:"#,
+        ].joined(separator: "|")
+        XCTAssertEqual(try capture(raw, in: source).map { $0[0] }, [], "Use LampWritingDocumentText")
+    }
+
+    /// Only the contents initializer validates the bytes. The page takes
+    /// the result of the detached read or write, including on autosave.
+    func testWritingSavesReuseDecodedContents() throws {
+        let source = try viewSource("WritingFilesSheet")
+        XCTAssertEqual(try capture(#"\bLampWritingDocumentText\s*\(\s*opening\s*:"#, in: source).count, 1)
+        let start = try XCTUnwrap(source.range(of: "enum WritingDocuments"))
+        var code = String(source[start.lowerBound...])
+        for task in try capture(#"\bTask\.detached\b.*?\}\.value"#, in: code, acrossLines: true) {
+            code = code.replacingOccurrences(of: task[0], with: "")
+        }
+        let rebuild = #"\bWritingDocumentContents\s*(?:\(|\.init\b)"#
+        XCTAssertTrue(try capture(rebuild, in: code).isEmpty, "Prepare the stored copy in the detached task")
+    }
+
+    /// A render of the same preview should only read its prepared drawing.
+    func testWritingFilePreviewPreparesTextOncePerInput() throws {
+        let source = try viewSource("WritingFilesSheet")
+        let preview = try XCTUnwrap(capture(#"struct WritingFilePreview\b.*?\n\}"#, in: source, acrossLines: true).first?[0])
+        let task = try XCTUnwrap(preview.range(of: ".task(id:"))
+        let body = preview[..<task.lowerBound]
+        XCTAssertFalse(body.contains("LampWritingDocumentText.shown"))
+        XCTAssertFalse(body.contains("WritingDocumentText.plain"))
     }
 
     /// Core owns the work line and the session's poll and draws.
