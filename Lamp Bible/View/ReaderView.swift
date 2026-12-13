@@ -674,7 +674,8 @@ struct ChapterTextView: UIViewRepresentable {
         // Split panels can offer a fraction of a pixel. Use the same whole
         // pixels for wrapping, the cache and the frame SwiftUI receives.
         let scale = uiView.contentScaleFactor
-        let width = floor(offeredWidth * scale) / scale
+        // Allow for floating-point error just below a pixel boundary.
+        let width = floor(offeredWidth * scale + 0.001) / scale
         let insets = uiView.textContainerInset
         let container = uiView.textContainer
         let inputs = FitInputs(width: width, insets: insets, scale: scale)
@@ -682,6 +683,9 @@ struct ChapterTextView: UIViewRepresentable {
         // Restore the wrapping area even when we already know the height.
         inputs.apply(to: container)
         if let fit = coordinator.cachedFit, fit.inputs == inputs {
+            #if DEBUG
+            coordinator.sizeCacheHits += 1
+            #endif
             return fit.size
         }
 
@@ -696,9 +700,8 @@ struct ChapterTextView: UIViewRepresentable {
         let size = CGSize(width: width, height: ceil(height * scale) / scale)
         coordinator.cachedFit = (inputs, size)
 
-        // Verse positions are needed for scroll-to-verse and scroll sync, but calculating them
-        // in sizeThatFits can be called repeatedly during scrolling and is expensive.
-        // Coalesce to once per content/width change.
+        // Schedule one verse-position pass per cache miss. Misses in the
+        // same run-loop turn share a single pass using the latest fit.
         if !isSimplifiedText {
             coordinator.scheduleVersePositionCalculation()
         }
@@ -1349,6 +1352,7 @@ struct ChapterTextView: UIViewRepresentable {
         // Cache size to prevent repeated calculations during scrolling
         var cachedFit: (inputs: FitInputs, size: CGSize)?
         #if DEBUG
+        var sizeCacheHits = 0
         var sizeCacheMisses = 0
         #endif
 

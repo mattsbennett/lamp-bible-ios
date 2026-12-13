@@ -362,9 +362,21 @@ final class ReaderMarkerDrawingTests: XCTestCase {
 
     #if DEBUG
     func testChapterSizeCacheSurvivesLayoutAndScrollingAtWholeAndFractionalWidths() async throws {
+        // The calculation and its callback each take a turn on the main queue.
+        func drainPositionCallbacks() async {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async {
+                    DispatchQueue.main.async { continuation.resume() }
+                }
+            }
+        }
+
         let verses = (1...8).map { verse($0) }
         for width: CGFloat in [390, 390.3] {
-            let (window, view, coordinator) = try await host(verses, markers: [:], width: width)
+            var positionCalls = 0
+            let (window, view, coordinator) = try await host(
+                verses, markers: [:], width: width, onPositionsCalculated: { _ in positionCalls += 1 }
+            )
             defer { window.isHidden = true }
             let hosting = try XCTUnwrap(window.rootViewController as? UIHostingController<HostedChapter>)
             let container = view.textContainer
@@ -375,30 +387,34 @@ final class ReaderMarkerDrawingTests: XCTestCase {
                 width: expectedWidth - insets.left - insets.right, height: .greatestFiniteMagnitude
             )
 
-            func layoutChapter() {
+            func layoutChapter() async {
                 hosting.view.setNeedsLayout()
                 hosting.view.layoutIfNeeded()
                 view.setNeedsLayout()
                 view.layoutIfNeeded()
+                await drainPositionCallbacks()
             }
 
-            layoutChapter()
+            await layoutChapter()
             let measured = view.bounds.size
             let misses = coordinator.sizeCacheMisses
+            let initialPositionCalls = positionCalls
             XCTAssertGreaterThan(misses, 0)
+            XCTAssertGreaterThan(initialPositionCalls, 0)
             XCTAssertEqual(measured.width, expectedWidth)
             XCTAssertFalse(container.widthTracksTextView)
 
-            for scrolling in [false, true, false, true] {
-                if scrolling != hosting.rootView.reader.isUserScrolling {
-                    hosting.rootView.reader.isUserScrolling = scrolling
-                }
-                layoutChapter()
+            for scrolling in [true, false, true, false] {
+                let hits = coordinator.sizeCacheHits
+                hosting.rootView.reader.isUserScrolling = scrolling
+                await layoutChapter()
                 let state = "width \(width), scrolling \(scrolling)"
                 XCTAssertTrue(ReaderTaggedWordTests.findTextView(in: hosting.view) === view, state)
                 XCTAssertEqual(coordinator.parent.isUserScrolling, scrolling, state)
                 XCTAssertEqual(view.bounds.size, measured, state)
+                XCTAssertGreaterThan(coordinator.sizeCacheHits, hits, state)
                 XCTAssertEqual(coordinator.sizeCacheMisses, misses, state)
+                XCTAssertEqual(positionCalls, initialPositionCalls, state)
             }
 
             XCTAssertEqual(container.size, expectedContainer, "width \(width)")
@@ -406,20 +422,23 @@ final class ReaderMarkerDrawingTests: XCTestCase {
             XCTAssertGreaterThan(layout.numberOfGlyphs, 0)
             XCTAssertEqual(layout.glyphRange(for: container).upperBound, layout.numberOfGlyphs)
 
-            // SwiftUI can skip a measurement or round the proposal before it reaches us.
-            // Exercise the original fraction directly, including after a container reset.
-            let proposal = ProposedViewSize(width: width, height: 900)
-            func checkFit() {
+            // Exercise the exact proposal even if SwiftUI rounds it.
+            func checkFit(_ offeredWidth: CGFloat) async {
+                let proposal = ProposedViewSize(width: offeredWidth, height: 900)
                 let again = hosting.rootView.reader.measuredSize(
                     for: proposal, uiView: view, coordinator: coordinator
                 )
-                XCTAssertEqual(again, measured, "width \(width)")
-                XCTAssertEqual(container.size, expectedContainer, "width \(width)")
-                XCTAssertEqual(coordinator.sizeCacheMisses, misses, "width \(width)")
+                await drainPositionCallbacks()
+                XCTAssertEqual(again, measured, "width \(offeredWidth)")
+                XCTAssertEqual(container.size, expectedContainer, "width \(offeredWidth)")
+                XCTAssertEqual(coordinator.sizeCacheMisses, misses, "width \(offeredWidth)")
+                XCTAssertEqual(positionCalls, initialPositionCalls, "width \(offeredWidth)")
             }
-            checkFit()
+            await checkFit(width)
+            // The nearest value below the pixel boundary should reuse the same fit.
+            await checkFit(expectedWidth.nextDown)
             container.size = CGSize(width: expectedContainer.width - 1, height: measured.height)
-            checkFit()
+            await checkFit(width)
             XCTAssertEqual(layout.glyphRange(for: container).upperBound, layout.numberOfGlyphs)
         }
     }
