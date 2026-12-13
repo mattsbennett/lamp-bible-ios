@@ -43,6 +43,7 @@ enum LibraryConversionPreflight {
 
     static func atLaunch(
         modules: URL, settings: SyncSettings, availableBytes: (URL) -> Int64? = capacity(at:),
+        stdout: (String) -> Void = { print($0) },
         log: (LogLine) -> Void = { $0.write() }
     ) {
         let start = DispatchTime.now().uptimeNanoseconds
@@ -54,7 +55,7 @@ enum LibraryConversionPreflight {
             let reports = try read(database, source: source, availableBytes: availableBytes(modules))
             let elapsed = milliseconds
             for report in reports {
-                report.log(backend: backend, milliseconds: elapsed, to: log)
+                report.log(backend: backend, milliseconds: elapsed, stdout: stdout, to: log)
             }
         } catch {
             // The error and the record source can both contain the endpoint.
@@ -151,7 +152,7 @@ enum LibraryConversionPreflight {
         var editableBooks: [String] { modules.filter(\.editableBook).map(\.id) }
         var notSynced: [String] { modules.filter(\.notSynced).map(\.id) }
 
-        func log(backend: SyncBackend, milliseconds: UInt64, to emit: (LogLine) -> Void) {
+        func log(backend: SyncBackend, milliseconds: UInt64, stdout: (String) -> Void, to emit: (LogLine) -> Void) {
             let prefix = "LIBRARY PREFLIGHT \(kind.rawValue)"
             let available = availableBytes.map(String.init) ?? "unknown"
             let reasons = Set(blockers)
@@ -168,6 +169,8 @@ enum LibraryConversionPreflight {
             // At launch every unrecorded file at an endpoint needs the same
             // check. List those IDs just once, with their other flags below.
             if waiting > 0 { line += " needsPassMeaning=unknownUntilPass" }
+            // devicectl captures stdout. Keep module details in Logger only.
+            stdout(line)
             emit(LogLine(publicText: line))
             for module in modules {
                 let flags = module.flags
