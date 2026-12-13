@@ -2860,9 +2860,18 @@ struct UserDictionarySenseView: View {
 // MARK: - Lexicon Lookup Helper
 
 struct LexiconLookup {
-    /// Returns all available lexicon entries for a Strong's number: those of
-    /// every lexicon the bundle carries in its language, then the user's.
-    static func allEntries(for num: String) -> [LexiconEntry] {
+    /// Headers and hit counts omit padding but keep a distinguishing suffix.
+    /// An article's own key supplies its header and buttons unchanged.
+    static func displayKey(_ key: String) -> String {
+        guard let normalized = LampStrongsKey.typedKey(key) else { return key }
+        if let suffix = key.trimmingCharacters(in: .whitespacesAndNewlines).last, suffix.isLowercase {
+            return String(normalized.dropLast()) + String(suffix)
+        }
+        return normalized
+    }
+
+    static func allEntries(for key: String, database: ModuleDatabase = .shared) -> [LexiconEntry] {
+        let num = displayKey(key)
         var entries: [LexiconEntry] = []
         let bundledDb = BundledModuleDatabase.shared
         let language = BundledModuleDatabase.Lexicon.language(ofStrongs: num)
@@ -2870,16 +2879,21 @@ struct LexiconLookup {
         // A lexicon keyed by Strong's has the number's own entry; one keyed
         // otherwise, as BDB, the entries the bundle's mappings lead to.
         var mappedKeys: [String]?
-        for lexicon in bundledDb.lexicons() where lexicon.language == language {
+        for lexicon in bundledDb.lexicons() where lexicon.language == language && lexicon.answers(num) {
             if lexicon.isKeyedByStrongs {
-                if lexicon.answers(num),
-                   let entry = try? bundledDb.getDictionaryEntry(moduleId: lexicon.moduleId, key: num) {
+                if let entry = try? bundledDb.read({ db in
+                    try DictionaryEntry.strongsEntry(for: key, in: lexicon.moduleId, keyType: lexicon.keyType, db: db)
+                }) {
                     entries.append(bundledEntry(entry, in: lexicon, strongsId: num))
                 }
                 continue
             }
             if mappedKeys == nil {
-                mappedKeys = (try? bundledDb.getLexiconMappings(sourceKey: num)) ?? []
+                let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+                mappedKeys = (try? bundledDb.getLexiconMappings(sourceKey: trimmed)) ?? []
+                if mappedKeys?.isEmpty == true, let normalized = LampStrongsKey.typedKey(key), normalized != trimmed {
+                    mappedKeys = (try? bundledDb.getLexiconMappings(sourceKey: normalized)) ?? []
+                }
             }
             for key in mappedKeys ?? [] where lexicon.answers(key) {
                 if let entry = try? bundledDb.getDictionaryEntry(moduleId: lexicon.moduleId, key: key) {
@@ -2889,7 +2903,7 @@ struct LexiconLookup {
         }
 
         // Also check user dictionaries from SQLite
-        entries.append(contentsOf: userDictionaryEntries(for: num))
+        entries.append(contentsOf: userDictionaryEntries(for: key, database: database))
 
         return entries
     }
@@ -2942,17 +2956,18 @@ struct LexiconLookup {
     }
 
     /// Look up entries in user dictionary modules
-    private static func userDictionaryEntries(for num: String) -> [LexiconEntry] {
+    static func userDictionaryEntries(for key: String, database: ModuleDatabase) -> [LexiconEntry] {
+        let num = displayKey(key)
         var entries: [LexiconEntry] = []
-        let database = ModuleDatabase.shared
 
         do {
             // Get all dictionary modules
             let modules = try database.getAllModules(type: .dictionary)
 
             for module in modules where DictionaryKeyRule.answers(num, keyType: module.keyType) {
-                // Look up entry by key (Strong's number)
-                if let dictEntry = try database.getDictionaryEntry(moduleId: module.id, key: num) {
+                if let dictEntry = try database.read({ db in
+                    try DictionaryEntry.strongsEntry(for: key, in: module.id, keyType: module.keyType, db: db)
+                }) {
                     // Always pass sensesJson to ensure references are available for annotated parsing
                     entries.append(LexiconEntry(
                         id: "\(num)-user-\(module.id)",
@@ -3620,7 +3635,8 @@ class LexiconLoader: ObservableObject {
         hiddenHebrewLexicons: String = "",
         hiddenGreekLexicons: String = "",
         translationId: String? = nil,  // For counting hits (GRDB translation ID)
-        subKeys: [String] = []  // The word's lettered numbers, which say where each page opens
+        subKeys: [String] = [],  // The word's lettered numbers, which say where each page opens
+        database: ModuleDatabase? = nil
     ) {
         loadGeneration &+= 1
         let generation = loadGeneration
@@ -3629,8 +3645,9 @@ class LexiconLoader: ObservableObject {
         // entry for every number, and each user dictionary's) and the parse of
         // their senses. On the main thread they held up the sheet as it opened.
         lexiconParsingQueue.async { [weak self] in
+            // Keep each link's original spelling through the dictionary lookup.
             let entriesByNumber = Dictionary(
-                strongs.map { ($0, LexiconLookup.allEntries(for: $0)) },
+                strongs.map { ($0, LexiconLookup.allEntries(for: $0, database: database ?? .shared)) },
                 uniquingKeysWith: { first, _ in first }
             )
             let lexicons = Self.computeAvailableLexicons(
@@ -3685,7 +3702,7 @@ class LexiconLoader: ObservableObject {
 
                 // Step 4: Load hit counts asynchronously (after UI update)
                 if let translationId = translationId {
-                    self.loadHitCounts(for: strongs, translationId: translationId)
+                    self.loadHitCounts(for: strongs.map(LexiconLookup.displayKey), translationId: translationId)
                 }
             }
         }
@@ -3720,10 +3737,12 @@ class LexiconLoader: ObservableObject {
         hiddenGreekLexicons: String = ""
     ) -> [String] {
         if let restricted = restrictToLexicon {
-            return [restricted]
+            return entriesByNumber.values.contains { entries in
+                entries.contains { $0.lexiconKey == restricted }
+            } ? [restricted] : []
         }
 
-        let isHebrew = strongs.first?.hasPrefix("H") ?? false
+        let isHebrew = strongs.first.map(LexiconLookup.displayKey)?.hasPrefix("H") ?? false
         let hiddenString = isHebrew ? hiddenHebrewLexicons : hiddenGreekLexicons
         let hiddenKeys = parseHiddenLexiconKeys(hiddenString)
 
@@ -4111,97 +4130,5 @@ struct LexiconSheetView: View {
                 )
             }
         }
-    }
-}
-
-// MARK: - Lexicon Popover Content (simplified, single lexicon)
-
-struct LexiconPopoverContent: View {
-    let word: String
-    let strongs: [String]
-    let morphology: String?
-
-    private var userSettings: UserSettings {
-        UserDatabase.shared.getSettings()
-    }
-
-    private var greekLexiconOrder: String { userSettings.greekLexiconOrder }
-    private var hebrewLexiconOrder: String { userSettings.hebrewLexiconOrder }
-    private var hiddenGreekLexicons: String { userSettings.hiddenGreekLexicons }
-    private var hiddenHebrewLexicons: String { userSettings.hiddenHebrewLexicons }
-
-    /// Base font size at 90% of user's reader font size
-    private var scaledBaseFontSize: CGFloat {
-        CGFloat(userSettings.readerFontSize) * 0.92
-    }
-
-    // Scaled fonts
-    private var headlineFont: Font { .system(size: scaledBaseFontSize * 1.1, design: LampToolText.current.design) }
-    private var captionFont: Font { .system(size: scaledBaseFontSize * 0.76, design: LampToolText.current.design) }
-
-    // Parse senses from JSON based on entry type
-    private func parseSenses(for entry: LexiconEntry) -> [DictionarySense] {
-        return parseSensesForEntry(entry)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            // Header
-            HStack {
-                Text(word)
-                    .font(headlineFont)
-                Spacer()
-                Text(strongs.joined(separator: ", "))
-                    .font(captionFont)
-                    .foregroundStyle(.secondary)
-            }
-            .padding()
-
-            Divider()
-
-            // Entries (preferred lexicon only for popover)
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 16) {
-                    ForEach(strongs, id: \.self) { num in
-                        let isHebrew = num.hasPrefix("H")
-                        let orderString = isHebrew ? hebrewLexiconOrder : greekLexiconOrder
-                        let hiddenString = isHebrew ? hiddenHebrewLexicons : hiddenGreekLexicons
-                        let entries = visibleLexiconEntries(for: num, orderString: orderString, hiddenString: hiddenString)
-                        if let entry = entries.first {
-                            LexiconEntryView(
-                                entry: entry,
-                                senses: parseSenses(for: entry),
-                                baseFontSize: scaledBaseFontSize
-                            )
-
-                            if num != strongs.last {
-                                Divider()
-                            }
-                        } else {
-                            Text("Entry not found: \(num)")
-                                .font(captionFont)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    // Morphology section
-                    if let morph = morphology, !morph.isEmpty {
-                        Divider()
-
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Morphology")
-                                .font(captionFont)
-                                .foregroundStyle(.secondary)
-                            Text(morph)
-                                .font(captionFont.monospaced())
-                        }
-                    }
-                }
-                .padding()
-            }
-        }
-        .frame(minWidth: 280, maxWidth: 350)
-        .frame(maxHeight: 400)
-        .presentationCompactAdaptation(.popover)
     }
 }

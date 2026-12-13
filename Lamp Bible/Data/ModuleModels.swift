@@ -781,14 +781,23 @@ extension LampDictionarySense {
     }
 }
 
-/// Which keys a dictionary is asked for, by core's rule for its own lookups:
-/// a Bible dictionary keyed by headword never answers a key that reads as a
-/// Strong's number, padded forms too, so a lookup of G26 can't open an
-/// article that happens to be keyed so. Any other key opens one, and every
-/// other dictionary answers every key.
+/// A Strong's lookup skips headword dictionaries and dictionaries keyed
+/// in the other language. A dictionary with no declared language can still
+/// answer a key whose stored spelling supplies the prefix.
 enum DictionaryKeyRule {
+    static func strongsPrefix(for keyType: String?) -> Character? {
+        switch keyType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "strongs-greek", "greek": return "G"
+        case "strongs-hebrew", "hebrew": return "H"
+        default: return nil
+        }
+    }
+
     static func answers(_ key: String, keyType: String?) -> Bool {
-        !(LampDictionaryKeyType.isHeadword(keyType) && LampStrongsKeyShape.typedKey(key) != nil)
+        guard let number = LampStrongsKey.typedKey(key) else { return true }
+        guard !LampDictionaryKeyType.isHeadword(keyType) else { return false }
+        guard let prefix = strongsPrefix(for: keyType), !number.hasPrefix("TH") else { return true }
+        return number.first == prefix
     }
 }
 
@@ -867,6 +876,40 @@ struct DictionaryEntry: Codable, FetchableRecord, PersistableRecord, Identifiabl
             senses: [sense],
             metadata: metadata
         )
+    }
+
+    /// A letter's case can distinguish people (H2148z and H2148Z). Try the
+    /// link's spelling first, then the normalized number, before scanning
+    /// stored keys for other spellings.
+    static func strongsEntry(
+        for key: String, in moduleID: String, keyType: String?, db: Database
+    ) throws -> DictionaryEntry? {
+        guard let normalized = LampStrongsKey.typedKey(key) else {
+            return try matching(key: key, in: moduleID).fetchOne(db)
+        }
+        let entries = DictionaryEntry.filter(Column("module_id") == moduleID)
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let exact = try entries.filter(Column("key") == trimmed).fetchOne(db) { return exact }
+        if normalized != trimmed,
+           let entry = try entries.filter(Column("key") == normalized).fetchOne(db) { return entry }
+        let allowsBareNumber = DictionaryKeyRule.strongsPrefix(for: keyType) == normalized.first
+        let candidates = try String.fetchCursor(db, sql: """
+            SELECT key FROM dictionary_entries
+            WHERE module_id = ? AND key LIKE ?
+            ORDER BY key
+            """, arguments: [moduleID, LampStrongsSearch.sqlPrefilterPattern(for: normalized)])
+        var bareNumber: String?
+        while let stored = try candidates.next() {
+            if LampStrongsKey.normalized(stored) == normalized {
+                return try entries.filter(Column("key") == stored).fetchOne(db)
+            }
+            // Only the dictionary can tell us whether "26" means G26 or H26.
+            if allowsBareNumber, bareNumber == nil, LampStrongsKey.matches(stored, normalized) {
+                bareNumber = stored
+            }
+        }
+        guard let bareNumber else { return nil }
+        return try entries.filter(Column("key") == bareNumber).fetchOne(db)
     }
 
     /// A module's entry by its key in any case, the exact spelling first, as
@@ -1824,7 +1867,7 @@ extension AnnotatedText {
         let offsets = LampVerseOffsets(text)
         var given: NSRange?
         if annotation.start >= 0, annotation.start < annotation.end, annotation.end <= offsets.scalarCount {
-            given = offsets.utf16RangeCoveringCharacters(from: annotation.start, to: annotation.end)
+            given = offsets.utf16Range(fromScalar: annotation.start, to: annotation.end)
         }
         guard byText, let expected = annotation.text, !expected.isEmpty else { return given }
         let string = text as NSString
@@ -2440,13 +2483,21 @@ extension VerseAnnotationData {
 
 /// Inline annotation within verse text. `start` and `end` count code points
 /// (Unicode scalars), as core's collector writes them: place them through
-/// `LampVerseOffsets` (`TranslationVerseText`), never by Character.
+/// `LampVerseOffsets`, never by Character.
 struct VerseAnnotation: Codable {
     var type: VerseAnnotationType
     var start: Int              // Code-point offset where the words start in clean text
     var end: Int                // Code-point offset where they end
     var text: String?           // The annotated text itself
     var data: VerseAnnotationData?
+
+    var readerAnnotation: LampVerseAnnotation {
+        LampVerseAnnotation(
+            kind: type.rawValue, startOffset: start, endOffset: end, text: text,
+            strongs: data?.strongs, morphology: data?.morphology, lemma: data?.lemma,
+            gloss: data?.gloss, subKey: data?.subKey
+        )
+    }
 }
 
 /// Footnote for a verse
@@ -2859,6 +2910,32 @@ struct TranslationVerse: Codable, FetchableRecord, PersistableRecord, Identifiab
     var poetry: VersePoetry? {
         guard let json = poetryJson, let data = json.data(using: .utf8) else { return nil }
         return try? JSONDecoder().decode(VersePoetry.self, from: data)
+    }
+
+    /// Where the verse's poetry lines begin, read through core as every
+    /// reader reads them (`LampVerseLines.lines(fromJSON:)`), and only where
+    /// they can be drawn over the verse's text (`LampVerseLines.usable`); nil
+    /// otherwise, when the verse is drawn by its `poetry.indent` alone, as
+    /// before lines. `VersePoetry` passes over them.
+    var poetryLines: [LampVerseLine]? {
+        guard let json = poetryJson, let data = json.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let lines = LampVerseLines.lines(fromJSON: object["lines"]),
+              LampVerseLines.usable(lines, in: text)
+        else { return nil }
+        return lines
+    }
+
+    /// Only explicit poetry lines with a break inside the verse change the
+    /// phone's paragraphs. Otherwise the verse keeps its own indent.
+    var readerLineLayout: LampReaderVerseLayout? {
+        guard let lines = poetryLines else { return nil }
+        let style = poetry
+        let layout = LampReaderVerseLayout(
+            offsets: LampVerseOffsets(text),
+            poetry: LampVersePoetry(indent: style?.indent ?? 0, stanzaBreak: style?.stanzaBreak ?? false, lines: lines)
+        )
+        return layout.lines.isEmpty ? nil : layout
     }
 
     /// Check if verse has Strong's annotations

@@ -3264,29 +3264,17 @@ enum StrongsSeptuagint {
     /// text read here leaves the verse unmarked rather than cut wrongly.
     static func marked(_ greek: String, at spans: [LampSeptuagintSection.Span]) -> String {
         let offsets = LampVerseOffsets(greek)
-        // A span inside a Character takes in the whole of it: a mark
-        // between a letter and its accent would part them.
-        let wanted = spans
-            .filter { $0.start >= 0 && $0.end > $0.start && $0.end <= offsets.scalarCount }
-            .compactMap { offsets.scalarsCoveringCharacters(from: $0.start, to: $0.end) }
-            .sorted { $0.lowerBound < $1.lowerBound }
-        // Spans that overlap, as two meeting inside a letter do once
-        // rounded, are marked as one.
-        var merged: [Range<Int>] = []
-        for span in wanted {
-            if let last = merged.last, span.lowerBound < last.upperBound {
-                merged[merged.count - 1] = last.lowerBound..<max(last.upperBound, span.upperBound)
-            } else {
-                merged.append(span)
-            }
-        }
+        let merged = offsets.wholeCharacterSpans(spans.compactMap {
+            $0.start < $0.end ? $0.start..<$0.end : nil
+        })
         var marked = ""
         var cursor = 0
         for span in merged {
-            marked += offsets.string(cursor..<span.lowerBound) + "<mark>" + offsets.string(span) + "</mark>"
+            marked += offsets.substring(fromScalar: cursor, to: span.lowerBound) ?? ""
+            marked += "<mark>" + (offsets.substring(fromScalar: span.lowerBound, to: span.upperBound) ?? "") + "</mark>"
             cursor = span.upperBound
         }
-        return marked + offsets.string(cursor..<offsets.scalarCount)
+        return marked + (offsets.substring(fromScalar: cursor, to: offsets.scalarCount) ?? "")
     }
 
     /// A piece of an English row: plain, the word marked, or a word-order
@@ -3312,21 +3300,13 @@ enum StrongsSeptuagint {
         isInterlinear: Bool
     ) -> [EnglishPiece] {
         let offsets = LampVerseOffsets(text)
-        var ranges: [Range<Int>] = []
-        for span in marks.sorted(by: { $0.start < $1.start })
-        where span.start >= 0 && span.end > span.start && span.end <= offsets.scalarCount {
-            // The Characters the span touches, every one of them whole
-            guard let scalars = offsets.scalarsCoveringCharacters(from: span.start, to: span.end),
-                  let lower = offsets.characterOffset(ofScalar: scalars.lowerBound),
-                  let upper = offsets.characterOffset(ofScalar: scalars.upperBound),
-                  upper > lower else { continue }
-            // One overlapping the last, as two meeting inside a letter do
-            // once rounded, is marked with it.
-            if let last = ranges.last, lower < last.upperBound {
-                ranges[ranges.count - 1] = last.lowerBound..<max(last.upperBound, upper)
-            } else {
-                ranges.append(lower..<upper)
-            }
+        let spans = offsets.wholeCharacterSpans(marks.compactMap {
+            $0.start < $0.end ? $0.start..<$0.end : nil
+        })
+        let ranges = spans.compactMap { span -> Range<Int>? in
+            guard let lower = offsets.characterOffset(ofScalar: span.lowerBound),
+                  let upper = offsets.characterOffset(ofScalar: span.upperBound) else { return nil }
+            return lower..<upper
         }
         let runs = isInterlinear
             ? LampSeptuagintSection.interlinearRuns(in: text)

@@ -23,53 +23,63 @@ final class WordSubMeaningTests: XCTestCase {
         XCTAssertNil(odd.subKey)
     }
 
-    /// A word's gloss and lettered numbers ride on its run, placed by code
-    /// point: in pointed Hebrew, Gen 1:1's second word keeps its own.
+    /// In pointed Hebrew, Gen 1:1's second word keeps its own English and
+    /// lettered number, including after conversion from Character offsets.
+    @MainActor
     func testARunCarriesItsWordsGlossAndLetteredNumbers() {
         let first = "בְּרֵאשִׁית", second = "בָּרָא"
         let text = first + " " + second
-        let annotations = [
-            VerseAnnotation(type: .strongs, start: 0, end: first.unicodeScalars.count,
-                            data: VerseAnnotationData(strongs: "H9003,H7225", gloss: "in beginning", subKey: ",H7225G")),
-            VerseAnnotation(type: .strongs, start: first.unicodeScalars.count + 1, end: text.unicodeScalars.count,
-                            data: VerseAnnotationData(strongs: "H1254", gloss: "he created", subKey: "H1254A")),
-        ]
-        let words = TranslationVerseText.runs(of: text, annotations: annotations).filter {
-            if case .strongs = $0.kind { return true } else { return false }
+        for legacy in [false, true] {
+            let end = legacy ? first.count : first.unicodeScalars.count
+            let annotations = [
+                VerseAnnotation(type: .strongs, start: 0, end: end, text: legacy ? first : nil,
+                                data: VerseAnnotationData(strongs: "H9003,H7225", gloss: "in beginning", subKey: ",H7225G")),
+                VerseAnnotation(type: .strongs, start: end + 1, end: legacy ? text.count : text.unicodeScalars.count,
+                                text: legacy ? second : nil,
+                                data: VerseAnnotationData(strongs: "H1254", gloss: "he created", subKey: "H1254A")),
+            ]
+            let words = ReaderTaggedWordTests.drawn(text, annotations: annotations).compactMap(\.word)
+            XCTAssertEqual(words.map(\.text), [first, second])
+            XCTAssertEqual(words.map(\.strongs), [["H9003", "H7225"], ["H1254"]])
+            XCTAssertEqual(words.map(\.gloss), ["in beginning", "he created"])
+            XCTAssertEqual(words.map(\.subKeys), [["H7225G"], ["H1254A"]])
         }
-        XCTAssertEqual(words.map(\.text), [first, second])
-        XCTAssertEqual(words.map(\.gloss), ["in beginning", "he created"])
-        XCTAssertEqual(words.map(\.subKeys), [["H7225G"], ["H1254A"]])
         // A word the text doesn't letter carries none.
-        let plain = TranslationVerseText.runs(of: "God", annotations: [
+        let plain = ReaderTaggedWordTests.drawn("God", annotations: [
             VerseAnnotation(type: .strongs, start: 0, end: 3, data: VerseAnnotationData(strongs: "H430")),
-        ])
+        ]).compactMap(\.word)
         XCTAssertEqual(plain.map(\.subKeys), [[]])
         XCTAssertEqual(plain.map(\.gloss), [nil])
     }
 
     /// A tapped word opens its keys apart; one whose only key is H853 opens
     /// nothing, rather than an empty sheet.
+    @MainActor
     func testARunsWordOpensItsKeysAndAnH853WordOpensNothing() {
-        let runs = TranslationVerseText.runs(of: "x y", annotations: [
+        let runs = ReaderTaggedWordTests.drawn("x y", annotations: [
             VerseAnnotation(type: .strongs, start: 0, end: 1,
                             data: VerseAnnotationData(strongs: "H9002,H1719", gloss: "and Dedan", subKey: ",H1719A")),
             VerseAnnotation(type: .strongs, start: 2, end: 3, data: VerseAnnotationData(strongs: "H853")),
-        ]).filter { $0.text != " " }
-        let word = runs.first?.readerWord
+        ])
+        let word = runs.first?.word
         XCTAssertEqual(word?.strongs, ["H9002", "H1719"])
         XCTAssertEqual(word?.subKeys, ["H1719A"])
         XCTAssertEqual(word?.gloss, "and Dedan")
-        XCTAssertEqual(runs.count, 2)
-        XCTAssertNil(runs.last?.readerWord)
+        XCTAssertEqual(runs.map(\.text), ["x", " y"])
+        XCTAssertNil(runs.last?.word)
     }
 
-    /// Each key apart, less H853, as written.
-    func testAWordsKeysAreLookedUpApartAndAsWritten() {
-        XCTAssertEqual(readerWordKeys("H9002,H1719"), ["H9002", "H1719"])
-        XCTAssertEqual(readerWordKeys("H853, H1254"), ["H1254"])
-        XCTAssertEqual(readerWordKeys("G0026"), ["G0026"])
-        XCTAssertEqual(readerWordKeys(nil), [])
+    @MainActor
+    func testAWordsKeysAreNormalizedAndLookedUpOnceEach() {
+        func keys(_ raw: String?) -> [String] {
+            let tag = VerseAnnotation(type: .strongs, start: 0, end: 1, data: VerseAnnotationData(strongs: raw))
+            return ReaderTaggedWordTests.drawn("x", annotations: [tag]).first?.word?.strongs ?? []
+        }
+        XCTAssertEqual(keys("H9002,H1719"), ["H9002", "H1719"])
+        XCTAssertEqual(keys("H853, H1254"), ["H1254"])
+        XCTAssertEqual(keys("G0026"), ["G26"])
+        XCTAssertEqual(keys("H0853,H01254,h1254; G3056|G3588a, G03056 ,"), ["H1254", "G3056", "G3588A"])
+        XCTAssertEqual(keys(nil), [])
     }
 
     func testASenseListsItsLetteredNumbers() throws {
