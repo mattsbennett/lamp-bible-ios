@@ -97,7 +97,7 @@ final class PhoneLibraryTests: XCTestCase {
         let databases = phone.library.rootURL.appendingPathComponent("Databases")
         let urls = try FileManager.default.contentsOfDirectory(at: databases, includingPropertiesForKeys: nil)
         let paths = urls.filter { $0.pathExtension == "sqlite" }.map { $0.standardizedFileURL.path }
-        XCTAssertEqual(paths, [PhoneLibrary.databaseURL(for: file, rootURL: phone.library.rootURL).standardizedFileURL.path])
+        XCTAssertEqual(paths, [try XCTUnwrap(phone.library.installedDatabaseURL(moduleID: file.module.id)).standardizedFileURL.path])
     }
 
     func testLoadOnlyStatsListedFiles() async throws {
@@ -105,7 +105,7 @@ final class PhoneLibraryTests: XCTestCase {
         try await install("start", in: phone)
         let files = try await phone.library.installedModuleFiles()
         let file = try XCTUnwrap(files.first)
-        let database = PhoneLibrary.databaseURL(for: file, rootURL: phone.library.rootURL)
+        let database = try XCTUnwrap(phone.library.installedDatabaseURL(moduleID: file.module.id))
         for url in [file.fileURL, database] {
             try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: url.path)
             XCTAssertThrowsError(try FileHandle(forReadingFrom: url))
@@ -123,7 +123,7 @@ final class PhoneLibraryTests: XCTestCase {
         for library in [phone, other] { try await install("start", in: library) }
         let files = try await other.library.installedModuleFiles()
         let file = try XCTUnwrap(files.first)
-        let database = PhoneLibrary.databaseURL(for: file, rootURL: phone.library.rootURL)
+        let database = try XCTUnwrap(phone.library.installedDatabaseURL(moduleID: file.module.id))
         XCTAssertEqual(database.deletingLastPathComponent().standardizedFileURL.path,
                        phone.library.rootURL.appendingPathComponent("Databases").standardizedFileURL.path)
         try await phone.load { files }
@@ -135,7 +135,7 @@ final class PhoneLibraryTests: XCTestCase {
         for id in ["bad", "good"] { try await install(id, in: phone) }
         let files = try await phone.library.installedModuleFiles()
         let bad = try XCTUnwrap(files.first { $0.module.id == "bad" })
-        try FileManager.default.removeItem(at: PhoneLibrary.databaseURL(for: bad, rootURL: phone.library.rootURL))
+        try FileManager.default.removeItem(at: try XCTUnwrap(phone.library.installedDatabaseURL(moduleID: bad.module.id)))
         try await phone.load { files }
         XCTAssertEqual(phone.installedModuleFiles?.map { $0.module.id }, ["good"])
         XCTAssertEqual(try name("good", in: phone), "Plan good")
@@ -240,7 +240,7 @@ final class PhoneLibraryTests: XCTestCase {
         try await install("start", in: phone)
         _ = try name("start", in: phone)
         let file = try XCTUnwrap(phone.installedModuleFiles?.first)
-        let database = PhoneLibrary.databaseURL(for: file, rootURL: phone.library.rootURL)
+        let database = try XCTUnwrap(phone.library.installedDatabaseURL(moduleID: file.module.id))
         try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: database.path)
         XCTAssertThrowsError(try name("start", in: phone)) {
             XCTAssertEqual($0 as? LampLibraryError, .moduleNotFound("start"))

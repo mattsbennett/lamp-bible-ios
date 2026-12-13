@@ -32,10 +32,13 @@ final class PhoneLibrary: Sendable {
         let listedIdentity: LampFileIdentity
         let opening = OSAllocatedUnfairLock()
 
-        init(file: LampInstalledModuleFile, rootURL: URL) throws {
+        init(file: LampInstalledModuleFile, library: LampLibrary) throws {
             kind = file.module.kind
             archive = file.fileURL
-            database = PhoneLibrary.databaseURL(for: file, rootURL: rootURL)
+            guard let url = library.installedDatabaseURL(moduleID: file.module.id) else {
+                throw LampLibraryError.moduleNotFound(file.module.id)
+            }
+            database = url
             _ = try LampFileIdentity(regularFileAt: archive)
             listedIdentity = try LampFileIdentity(regularFileAt: database)
         }
@@ -59,8 +62,8 @@ final class PhoneLibrary: Sendable {
         // Least recently used first.
         let readers = OSAllocatedUnfairLock(initialState: [Reader]())
 
-        init(files: [LampInstalledModuleFile], rootURL: URL) {
-            let modules = rootURL.appendingPathComponent("Modules", isDirectory: true).standardizedFileURL.path
+        init(files: [LampInstalledModuleFile], library: LampLibrary) {
+            let modules = library.rootURL.appendingPathComponent("Modules", isDirectory: true).standardizedFileURL.path
             for file in files {
                 guard file.fileURL.isFileURL,
                       file.fileURL.deletingLastPathComponent().standardizedFileURL.path == modules else {
@@ -68,7 +71,7 @@ final class PhoneLibrary: Sendable {
                     continue
                 }
                 do {
-                    let location = try Location(file: file, rootURL: rootURL)
+                    let location = try Location(file: file, library: library)
                     self.files.append(file)
                     locations[LampExactID(file.module.id)] = location
                 } catch {
@@ -132,12 +135,14 @@ final class PhoneLibrary: Sendable {
         return "\(type(of: error)) code \(ns.code)"
     }
 
-    // TODO: Use core's installedDatabaseURL(moduleID:) when it is available.
-    static func databaseURL(for file: LampInstalledModuleFile, rootURL: URL) -> URL {
-        rootURL
-            .appendingPathComponent("Databases", isDirectory: true)
-            .appendingPathComponent(file.fileURL.deletingPathExtension().lastPathComponent)
-            .appendingPathExtension("sqlite")
+    /// Core keys by ID alone. Never remove a different kind, especially
+    /// a plan: core also records a deselection when it removes one.
+    @concurrent func remove(moduleID: String, kind: LampModuleKind) async throws {
+        guard try installedModules().contains(where: {
+            $0.module.kind == kind && LampExactID.same($0.module.id, moduleID)
+        }) else { throw LampLibraryError.moduleNotFound(moduleID) }
+        try await library.remove(moduleID: moduleID)
+        try await load()
     }
 
     /// Refresh after installs and removals. Only a successful refresh can
@@ -164,7 +169,7 @@ final class PhoneLibrary: Sendable {
         return Task.detached(executorPreference: Loader.shared, priority: .userInitiated) { [self] in
             let result: Result<Listing, Error>
             do {
-                result = .success(Listing(files: try await files(), rootURL: library.rootURL))
+                result = .success(Listing(files: try await files(), library: library))
             } catch {
                 result = .failure(error)
             }

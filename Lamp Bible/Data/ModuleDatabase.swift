@@ -52,6 +52,14 @@ class ModuleDatabase {
     let readOnly: Bool
     private(set) var setAsideFolder: URL?
     let isAppDatabase: Bool
+    // Conversion, the pass and hand edits must see the same inventory.
+    // A fixture owns its own library, including across a simulated relaunch.
+    let phone: PhoneLibrary
+
+    private static func phoneLibrary(for url: URL) -> PhoneLibrary {
+        if url.standardizedFileURL.path == defaultURL.standardizedFileURL.path { return .shared }
+        return PhoneLibrary(rootURL: url.deletingLastPathComponent().appendingPathComponent("Support/Library"))
+    }
     private let migrate: ((DatabaseQueue) throws -> Void)?
 
     private var dbQueue: DatabaseQueue!
@@ -107,6 +115,7 @@ class ModuleDatabase {
 
     init(at url: URL, migrate: ((DatabaseQueue) throws -> Void)? = nil) throws {
         fileURL = url
+        phone = Self.phoneLibrary(for: url)
         readOnly = false
         isAppDatabase = url.standardizedFileURL.path == Self.defaultURL.standardizedFileURL.path
         self.migrate = migrate
@@ -117,6 +126,7 @@ class ModuleDatabase {
     /// migrate or recover a database just to inspect it.
     init(readOnlyAt url: URL) throws {
         fileURL = url
+        phone = Self.phoneLibrary(for: url)
         readOnly = true
         isAppDatabase = false
         migrate = nil
@@ -365,7 +375,9 @@ class ModuleDatabase {
         try dbQueue.writeWithoutTransaction(block)
     }
 
-    /// Force reset the database - deletes all data and recreates
+    /// Reset usermodules.db, including claims and records. Leave library
+    /// files alone: they can be the only copies. Conversion blocks a kind
+    /// with library-only files after a reset, even with an empty old store.
     func forceResetDatabase() throws {
         precondition(!readOnly)
         print("[ModuleDatabase] Force resetting database...")
@@ -2077,35 +2089,51 @@ class ModuleDatabase {
         return (row["type"] as String?) == ModuleType.devotional.rawValue && (row["is_editable"] as Int?) == 1
     }
 
-    /// Whether a module of a kind other than `type` holds `id` here, in any
-    /// registry: the modules, or the books or quizzes, which are kept apart
-    /// from them but share their IDs.
-    /// Every module ID held here as a kind other than `type`: the IDs whose
-    /// media folder in the shared cache a `type` module mustn't write into
-    /// (`LampBookMediaFiles.installURL(forRemotePath:folders:otherModules:)`).
-    /// The sync pass names the same modules, and this takes the bundled
-    /// translations too, which only ever keeps more out.
+    /// During staging the old store still owns the kind. After the flip
+    /// those rows are stale, including IDs since removed from the library.
+    func claimedModules() throws -> [LampInstalledModuleFile] {
+        let claims = ownership.withLock { $0.claims }
+        guard !claims.isEmpty else { return [] }
+        let files = try phone.installedModuleFiles ?? phone.installedModules()
+        return files.filter { claims.contains($0.module.kind) }
+    }
+
+    private static let separateRegistries: [(String, ModuleType)] = [
+        ("translations", .translation), ("plans", .plan),
+        ("book_modules", .book), ("quiz_modules", .quiz)
+    ]
+
+    /// Other modules whose media folders a module of this type must avoid.
     func moduleIDs(otherThan type: ModuleType) throws -> Set<String> {
-        try read { db in
-            var ids = Set(try String.fetchAll(db, sql: "SELECT id FROM modules WHERE type != ?", arguments: [type.rawValue]))
-            for (table, kind) in [
-                ("translations", ModuleType.translation), ("plans", .plan),
-                ("book_modules", .book), ("quiz_modules", .quiz),
-            ] where kind != type {
+        var ids = try read { db in
+            var ids = Set<String>()
+            for row in try Row.fetchAll(db, sql: "SELECT id, type FROM modules WHERE type != ?", arguments: [type.rawValue]) {
+                if let kind = ModuleType(rawValue: row["type"]), isClaimed(kind) { continue }
+                ids.insert(row["id"])
+            }
+            for (table, kind) in Self.separateRegistries where kind != type && !isClaimed(kind) {
                 guard try db.tableExists(table) else { continue }
                 ids.formUnion(try String.fetchAll(db, sql: "SELECT id FROM \(table)"))
             }
             return ids
         }
+        for file in try claimedModules() where file.module.kind != type { ids.insert(file.module.id) }
+        return ids
     }
 
     func holdsAnotherKindOfModule(id: String, than type: ModuleType) -> Bool {
-        (try? read { db in
+        if let files = try? claimedModules(), files.contains(where: {
+            $0.module.kind != type && LampExactID.same($0.module.id, id)
+        }) { return true }
+        return (try? read { db in
             if let held = try String.fetchOne(db, sql: "SELECT type FROM modules WHERE id = ?", arguments: [id]),
-               held != type.rawValue {
+               held != type.rawValue, ModuleType(rawValue: held).map(isClaimed) != true {
                 return true
             }
-            for (table, kind) in [("book_modules", ModuleType.book), ("quiz_modules", ModuleType.quiz)] where kind != type {
+            for (table, kind) in Self.separateRegistries where kind != type && !isClaimed(kind) {
+                // Plans and translations have separate ID spaces in the
+                // old store. Only a library install needs those checks too.
+                if (kind == .translation || kind == .plan) && !isClaimed(type) { continue }
                 guard try db.tableExists(table) else { continue }
                 if try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM \(table) WHERE id = ?)", arguments: [id]) == true {
                     return true
