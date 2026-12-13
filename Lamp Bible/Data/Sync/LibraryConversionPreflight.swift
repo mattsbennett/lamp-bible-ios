@@ -88,7 +88,7 @@ enum LibraryConversionPreflight {
     enum Blocker: String {
         case backendTransition, pendingPublication, pendingManifestChange, hasStoredWork
         case missingAgeGroups, duplicateQuestions
-        case missingDuration, missingReadingsJSON, notRebuildable
+        case missingDuration, missingReadingsJSON, notRebuildable, editableBook
         case idCollision, invalidID, pathMismatch, pendingRevision, tombstoned, listedWithoutRecord, missingOnServer, lowSpace
 
         var settlesByPass: Bool {
@@ -125,7 +125,7 @@ enum LibraryConversionPreflight {
         var missingColumn: String?
         var collisions: [String] = []
         var unexpectedPath: String?
-        var editableBook = false
+        var editableBook: Bool { blockers.contains(.editableBook) }
         var notSynced = false
         var noRecord = false
         var needsPass = false
@@ -134,7 +134,6 @@ enum LibraryConversionPreflight {
             var flags = blockers.map(\.rawValue)
             if let missingColumn { flags.append("column=\(missingColumn)") }
             if !collisions.isEmpty { flags.append("with=" + collisions.map(field).joined(separator: ",")) }
-            if editableBook { flags.append("editableBook") }
             if notSynced { flags.append("notSynced") }
             if noRecord { flags.append("noRecord") }
             return flags
@@ -247,7 +246,7 @@ enum LibraryConversionPreflight {
 
             // Even a row the pass skips owns its ID and takes space.
             let rows = try Row.fetchAll(db, sql: """
-                SELECT m.id, m.type, b.is_editable AS editable
+                SELECT m.id, m.type, (b.is_editable != 0 OR m.is_editable != 0) AS editable
                 FROM modules m LEFT JOIN book_modules b ON b.id = m.id
                 UNION ALL SELECT id, 'translation', 0 FROM translations
                 UNION ALL SELECT id, 'plan', 0 FROM plans
@@ -261,7 +260,15 @@ enum LibraryConversionPreflight {
                     let id: String = row["id"]
                     let key = LampExactID(id)
                     var module = ModuleCheck(id: id)
-                    module.editableBook = kind == .book && (row["editable"] as Int? ?? 0) != 0
+                    // A claim covers the entire kind. Editable books stay in
+                    // the old store until editable modules can move together.
+                    if kind == .book {
+                        if (row["editable"] as Int? ?? 0) != 0 { module.blockers.append(.editableBook) }
+                        if let column = try ModuleRebuild.missingBookColumn(id, in: db, schema: "main") {
+                            module.missingColumn = column
+                            module.blockers.append(.notRebuildable)
+                        }
+                    }
                     for owner in owners[key] ?? [] {
                         let other: String = owner["type"]
                         if other != kind.rawValue { module.collisions.append(other) }

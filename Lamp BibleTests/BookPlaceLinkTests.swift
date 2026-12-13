@@ -374,12 +374,12 @@ final class BookPlaceLinkTests: XCTestCase {
         """.utf8).write(to: json)
         try await ModuleSyncManager.shared.importDocument(ModuleSyncManager.readDocument(at: json))
 
-        let sections = try ModuleDatabase.shared.getBookSections(moduleId: book)
-        let keys = try ModuleDatabase.shared.getBookSectionKeys(moduleId: book)
+        let sections = try ModuleDatabase.shared.books.getBookSections(moduleId: book)
+        let keys = try ModuleDatabase.shared.books.getBookSectionKeys(moduleId: book)
         XCTAssertEqual(keys, sections.map(BookSectionKey.init))
         XCTAssertEqual(keys.map(\.sectionId).sorted(), ["one", "three", "two"])
         XCTAssertFalse(keys.contains { $0.id == $0.sectionId }, "a row ID is the module's and the section's together")
-        XCTAssertEqual(try ModuleDatabase.shared.getBookSectionKeys(moduleId: "no-such-book"), [])
+        XCTAssertEqual(try ModuleDatabase.shared.books.getBookSectionKeys(moduleId: "no-such-book"), [])
         // As a link from another book or a commentary reads it, off main.
         let found = try await BookPlaces.readPlaceBook(moduleID: book)
         XCTAssertEqual(found?.title, "Keys")

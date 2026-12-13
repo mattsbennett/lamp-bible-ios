@@ -11,12 +11,13 @@ enum ConversionInventory {
         let header: String
         let other: String
         switch kind {
-        case .dictionary:
-            return try String.fetchAll(db, sql: "SELECT id FROM modules WHERE type = 'dictionary' ORDER BY id")
-                .map(LampExactID.init) == ids && Int.fetchOne(db, sql: """
-                    SELECT COUNT(*) FROM modules WHERE type = 'dictionary' AND id IN
+        case .book, .dictionary:
+            return try String.fetchAll(db, sql: "SELECT id FROM modules WHERE type = ? ORDER BY id",
+                                       arguments: [kind.rawValue]).map(LampExactID.init) == ids
+                && Int.fetchOne(db, sql: """
+                    SELECT COUNT(*) FROM modules WHERE type = ? AND id IN
                     (SELECT id FROM quiz_modules UNION ALL SELECT id FROM translations UNION ALL SELECT id FROM plans)
-                    """) == 0
+                    """, arguments: [kind.rawValue]) == 0
         case .quiz: (header, other) = ("quiz_modules", "plans")
         case .plan: (header, other) = ("plans", "quiz_modules")
         default: throw LibraryConversion.Failure.unsupported
@@ -33,6 +34,14 @@ enum ConversionInventory {
         encoder.outputFormatting = .sortedKeys
         var hash = SHA256()
         switch kind {
+        case .book:
+            guard let header = try BookModule.fetchOne(db, key: id), header.isEditable == 0,
+                  let registry = try ModuleRegistry.oldModule(id: id, excluding: [], in: db),
+                  registry.type == .book, !registry.isEditable else { throw LibraryConversion.Failure.changed }
+            hash.update(data: try encoder.encode(registry))
+            hash.update(data: try encoder.encode(header))
+            let rows = try BookSection.filter(Column("module_id") == id).order(Column.rowID).fetchCursor(db)
+            while let row = try rows.next() { hash.update(data: try encoder.encode(row)) }
         case .dictionary:
             // Include the bibliography, derived search text, article order
             // and media. The phone's Codable records omit several of these.
@@ -72,8 +81,28 @@ enum ConversionInventory {
         return Data(hash.finalize()).base64EncodedString()
     }
 
+    // A server copy can disagree with the old registration. Check it
+    // before installing anything or placing any pictures.
+    static func editableBook(at url: URL, id: String) throws -> Bool {
+        var configuration = Configuration()
+        configuration.readonly = true
+        let queue = try DatabaseQueue(path: url.path, configuration: configuration)
+        return try queue.read { db in
+            guard let book = try BookModule.fetchOne(db, key: id) else { throw LibraryConversion.Failure.identity }
+            return book.isEditable != 0
+        }
+    }
+
     static func checkCounts(in database: ModuleDatabase, phone: PhoneLibrary, kind: ModuleType, id: String) throws {
         switch kind {
+        case .book:
+            let count = try database.read { try BookSection.filter(Column("module_id") == id).fetchCount($0) }
+            try phone.read(moduleID: id, kind: .book) { db in
+                guard try BookModule.fetchCount(db) == 1, try BookModule.fetchOne(db, key: id)?.isEditable == 0,
+                      try BookSection.fetchCount(db) == count,
+                      try BookSection.filter(Column("module_id") == id).fetchCount(db) == count
+                else { throw LibraryConversion.Failure.counts }
+            }
         case .dictionary:
             func counts(_ db: Database) throws -> [Int] {
                 try ["dictionary_entries", "dictionary_articles"].map { table in

@@ -26,9 +26,9 @@ enum UserModulesFixture {
     /// Keep the other endpoint's agreement, but none of the invented
     /// revisions or unfinished work at the endpoint the pass will use.
     static func settled(
-        in test: XCTestCase, compiled: (ModuleCompilationResult) throws -> Void = { _ in }
+        in test: XCTestCase, editableBook: Bool = true, compiled: (ModuleCompilationResult) throws -> Void = { _ in }
     ) throws -> ModuleDatabase {
-        let store = try make(in: test, compiled: compiled)
+        let store = try make(in: test, editableBook: editableBook, compiled: compiled)
         try store.write { db in
             try db.execute(sql: """
                 DELETE FROM sync_backend_transition;
@@ -42,10 +42,10 @@ enum UserModulesFixture {
     }
 
     static func make(
-        in test: XCTestCase, compiled: (ModuleCompilationResult) throws -> Void = { _ in }
+        in test: XCTestCase, editableBook: Bool = true, compiled: (ModuleCompilationResult) throws -> Void = { _ in }
     ) throws -> ModuleDatabase {
         let store = try empty(in: test)
-        try installedModules(in: store, compiled: compiled)
+        try installedModules(in: store, editableBook: editableBook, compiled: compiled)
         try notes(in: store)
         try writings(in: store)
         try readOnlyCollections(in: store)
@@ -59,14 +59,15 @@ enum UserModulesFixture {
     // Mirror the private saveImportedModuleMetadata and commentary registry
     // writes here, including which dates and bibliography fields they leave NULL.
     private static func installedModules(
-        in store: ModuleDatabase, compiled: (ModuleCompilationResult) throws -> Void
+        in store: ModuleDatabase, editableBook: Bool, compiled: (ModuleCompilationResult) throws -> Void
     ) throws {
         let folder = store.fileURL.deletingLastPathComponent().appendingPathComponent("build")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: folder) }
+        let guide = editableBook ? book : book.replacingOccurrences(of: #""isEditable":true"#, with: #""isEditable":false"#)
         for (id, json) in [
             ("HEB1", translation), ("roots", roots), ("terms", terms), ("beginnings", volume),
-            ("guide", book), ("start", plan), ("review", quiz), ("practice", practice)
+            ("guide", guide), ("start", plan), ("review", quiz), ("practice", practice)
         ] {
             let result = try LampModuleCompiler().compile(
                 data: Data(json.utf8), sourceFilename: "\(id).json",

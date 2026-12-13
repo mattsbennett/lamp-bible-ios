@@ -978,10 +978,10 @@ final class Lamp_BibleTests: XCTestCase {
             ModuleSyncManager.readDocument(at: jsonURL)
         )
 
-        XCTAssertEqual(try ModuleDatabase.shared.getBookModule(id: moduleID)?.title, "Imported Book")
-        XCTAssertEqual(try ModuleDatabase.shared.getBookModule(id: moduleID)?.genre, "first-principles")
-        XCTAssertEqual(try ModuleDatabase.shared.getBookSections(moduleId: moduleID).count, 1)
-        let mediaRef = try XCTUnwrap(try ModuleDatabase.shared.getBookModule(id: moduleID)?.coverMediaReference)
+        XCTAssertEqual(try ModuleDatabase.shared.books.getBookModule(id: moduleID)?.title, "Imported Book")
+        XCTAssertEqual(try ModuleDatabase.shared.books.getBookModule(id: moduleID)?.genre, "first-principles")
+        XCTAssertEqual(try ModuleDatabase.shared.books.getBookSections(moduleId: moduleID).count, 1)
+        let mediaRef = try XCTUnwrap(try ModuleDatabase.shared.books.getBookModule(id: moduleID)?.coverMediaReference)
         XCTAssertNotNil(ModuleMediaStorage.shared.getMediaURL(for: mediaRef, moduleId: moduleID))
     }
 
@@ -3324,8 +3324,8 @@ final class CompiledModuleLandingTests: XCTestCase {
         XCTAssertNil(before)
 
         try await ModuleSyncManager.shared.importModuleFromFile(url: renamed, moduleType: .book)
-        XCTAssertEqual(try database.getBookModule(id: id)?.title, "B")
-        XCTAssertNil(try database.getBookModule(id: "\(id) 2"))
+        XCTAssertEqual(try database.books.getBookModule(id: id)?.title, "B")
+        XCTAssertNil(try database.books.getBookModule(id: "\(id) 2"))
         let again = try await ModuleSyncManager.readDocument(at: renamed)
         let after = await ModuleSyncManager.shared.existingModuleName(of: again)
         XCTAssertEqual(after, "B")
@@ -3421,8 +3421,8 @@ final class CompiledModuleLandingTests: XCTestCase {
         try Data(try XCTUnwrap(Self.minimalSource(.book, id: second)).utf8).write(to: json)
 
         try await ModuleSyncManager.shared.importDocument(document)
-        XCTAssertNotNil(try database.getBookModule(id: first))
-        XCTAssertNil(try database.getBookModule(id: second))
+        XCTAssertNotNil(try database.books.getBookModule(id: first))
+        XCTAssertNil(try database.books.getBookModule(id: second))
     }
 
     // MARK: Media a module carries (P2 of the media-carrying lamp plan)
@@ -3504,7 +3504,7 @@ final class CompiledModuleLandingTests: XCTestCase {
         XCTAssertEqual(report.files.map(\.outcome), [.placed, .placed])
         XCTAssertEqual(try Self.bookPicture("figures/one.png", of: id).map { try Data(contentsOf: $0) }, Self.firstPicture)
         XCTAssertEqual(try Self.bookPicture("two.png", of: id).map { try Data(contentsOf: $0) }, Self.secondPicture)
-        XCTAssertEqual(try database.getBookModule(id: id)?.title, "B")
+        XCTAssertEqual(try database.books.getBookModule(id: id)?.title, "B")
         let gathered = LampBookMediaFiles.outgoing(
             books: [id], otherModules: try database.moduleIDs(otherThan: .book), remotePaths: [],
             folders: ModuleMediaStorage.shared.bookFolders(for:)
@@ -3542,7 +3542,7 @@ final class CompiledModuleLandingTests: XCTestCase {
 
         XCTAssertEqual(report.files.map(\.outcome), [.placed, .leftAlone(.otherBytes)])
         XCTAssertEqual(try Data(contentsOf: place), theirs)
-        XCTAssertEqual(try database.getBookModule(id: id)?.title, "B")
+        XCTAssertEqual(try database.books.getBookModule(id: id)?.title, "B")
         let toast = LampToast.imported(title: "T", message: "Book", media: report)
         XCTAssertEqual(toast.message, """
             Book
@@ -3586,7 +3586,7 @@ final class CompiledModuleLandingTests: XCTestCase {
 
         XCTAssertNil(Self.bookPicture("figures/one.png", of: id))
         XCTAssertNil(Self.bookPicture("two.png", of: id))
-        XCTAssertNil(try database.getBookModule(id: id))
+        XCTAssertNil(try database.books.getBookModule(id: id))
     }
 
     /// The rich commentary example, under an ID of this test's own.
@@ -4979,11 +4979,11 @@ extension UserModulesFixture {
     /// publish the editable collections. With no app archive digest shortcut,
     /// this reinstalls every compiled module through the real importer. Use
     /// settled() or make() for tests of the rows copied by hand.
-    @MainActor static func agreed(in test: XCTestCase) async throws -> (
+    @MainActor static func agreed(in test: XCTestCase, editableBook: Bool = true) async throws -> (
         store: ModuleDatabase, server: LibraryServer, pass: LibrarySyncPass
     ) {
         var files: [(String, Data)] = []
-        let store = try settled(in: test) { result in
+        let store = try settled(in: test, editableBook: editableBook) { result in
             let path = try LampSyncFolderLayout.modulePath(kind: .init(result.kind), moduleID: result.moduleID)
             files.append((path, try Data(contentsOf: result.outputURL)))
         }
@@ -5003,7 +5003,8 @@ extension UserModulesFixture {
         XCTAssertEqual(seed.sent, [
             "Notes/notes.lamp", "Notes/\(extraNotes).lamp", "Writing/writing.lamp",
             "Highlights/personal-highlights-HEB1.lamp", "Highlights/verbs.lamp", "Highlights/heb1-highlights-2.lamp",
-            "NoteMedia/notes/1001001/map.png", "WritingMedia/writing/Café/map.png", "CommentaryMedia/beginnings/map.png"
+            "NoteMedia/notes/1001001/map.png", "WritingMedia/writing/Café/map.png", "CommentaryMedia/beginnings/map.png",
+            "BookMedia/guide/map.png"
         ].sorted())
         XCTAssertEqual(seed.missing, [:])
         XCTAssertEqual(seed.deletedHere, [])
@@ -5075,14 +5076,10 @@ final class SettledLibraryPassTests: XCTestCase {
 
     func testSettledPassIsQuietWhenTheBookIsRegisteredReadOnly() async throws {
         let (store, server, pass) = try await UserModulesFixture.agreed(in: self)
-        // Control for the editable book below. Once the gather sees
-        // the book it also sees its picture, which goes up once.
+        // A read-only registration holds the same agreed file and picture.
         try store.write { db in
             try db.execute(sql: "UPDATE modules SET is_editable = 0 WHERE id = 'guide'")
         }
-        guard case .synced(_, let first) = try await pass.run() else { return XCTFail("Expected a synced pass") }
-        XCTAssertEqual(first.sent, ["BookMedia/guide/map.png"])
-        await server.resetLog()
 
         guard case .synced(_, let report) = try await pass.run() else { return XCTFail("Expected a synced pass") }
         let writes = await server.attempts
@@ -5095,7 +5092,28 @@ final class SettledLibraryPassTests: XCTestCase {
         XCTAssertEqual(report.line, "nothing to do")
     }
 
-    func testSettledPassFetchesOnlyTheEditableBookAgain() async throws {
+    func testAgreedEditableBookIsNeitherFetchedNorRewrittenOnSuccessivePasses() async throws {
+        let (store, server, pass) = try await UserModulesFixture.agreed(in: self)
+        let path = "Books/guide.lamp"
+        XCTAssertEqual(try store.registry.getModule(id: "guide")?.isEditable, true)
+        try store.write { db in
+            try db.execute(sql: """
+                CREATE TABLE rewritten(section TEXT);
+                CREATE TRIGGER observeGuide AFTER INSERT ON book_sections WHEN NEW.module_id = 'guide'
+                BEGIN INSERT INTO rewritten VALUES (NEW.id); END;
+                """)
+        }
+        for _ in 0..<2 {
+            await server.resetLog()
+            guard case .synced(_, let report) = try await pass.run() else { return XCTFail("Expected a synced pass") }
+            let gets = await server.fetches.filter { $0 == path }
+            XCTAssertEqual(gets, [])
+            XCTAssertFalse(report.fetchedAgain.contains(path))
+            XCTAssertEqual(try store.read { try String.fetchAll($0, sql: "SELECT section FROM rewritten") }, [])
+        }
+    }
+
+    func testSettledPassHoldsTheEditableBookAndItsPicture() async throws {
         let (store, server, pass) = try await UserModulesFixture.agreed(in: self)
         let source = UserModulesFixture.source
         let guide = "Books/guide.lamp"
@@ -5118,8 +5136,7 @@ final class SettledLibraryPassTests: XCTestCase {
         let other = try store.syncFileRecord(source: UserModulesFixture.otherSource, path: "Quizzes/review.lamp")
         XCTAssertEqual(other?.lastRevision, "other-q")
 
-        // An editable book falls between the editable collections and the
-        // read-only installs. Count the actual GET as well as the report.
+        XCTAssertNotNil(records.record("BookMedia/guide/map.png", in: source))
         guard case .synced(_, let report) = try await pass.run() else { return XCTFail("Expected a synced pass") }
         let writes = await server.attempts
         let fetches = await server.fetches.filter { $0 != LampSyncSettingsStore.path }
@@ -5127,10 +5144,10 @@ final class SettledLibraryPassTests: XCTestCase {
         XCTAssertEqual(report.missing, [:])
         XCTAssertEqual(writes, [])
         XCTAssertEqual(deletes, [])
-        XCTAssertEqual(fetches, [guide])
-        XCTAssertEqual(report.broughtDown, [guide])
-        XCTAssertEqual(report.fetchedAgain, [guide])
-        XCTAssertEqual(report.line, "brought down 1: \(guide); fetched again, though held here 1: \(guide)")
+        XCTAssertEqual(fetches, [])
+        XCTAssertEqual(report.broughtDown, [])
+        XCTAssertEqual(report.fetchedAgain, [])
+        XCTAssertEqual(report.line, "nothing to do")
     }
 }
 
@@ -17692,10 +17709,7 @@ final class LibraryConversionPreflightTests: XCTestCase {
     private let other = UserModulesFixture.otherSource
 
     private func settled() throws -> ModuleDatabase {
-        let store = try UserModulesFixture.settled(in: self)
-        try store.write { db in
-            try db.execute(sql: "UPDATE modules SET is_editable = 0 WHERE id = 'guide'")
-        }
+        let store = try UserModulesFixture.settled(in: self, editableBook: false)
         var records = LampSyncFileRecords()
         for path in [
             "Quizzes/review.lamp", "Quizzes/practice.lamp", "Plans/start.lamp",
@@ -17759,7 +17773,8 @@ final class LibraryConversionPreflightTests: XCTestCase {
                 options: .regularExpression
             ), line)
             let revision = kind == .plan ? ",pendingRevision" : ""
-            XCTAssertTrue(line.contains(" blockers=backendTransition,hasStoredWork,pendingManifestChange,pendingPublication\(revision) "))
+            let editable = kind == .book ? ",editableBook" : ""
+            XCTAssertTrue(line.contains(" blockers=backendTransition\(editable),hasStoredWork,pendingManifestChange,pendingPublication\(revision) "))
             XCTAssertTrue(line.contains(" settlesByPass=hasStoredWork,pendingManifestChange,pendingPublication\(revision) "))
         }
         let quiz = try XCTUnwrap(summaries.first)
@@ -17768,7 +17783,7 @@ final class LibraryConversionPreflightTests: XCTestCase {
         XCTAssertEqual(lines.filter { $0.moduleID == "practice" }.map(\.publicText),
                        ["LIBRARY PREFLIGHT quiz module noRecord"])
         XCTAssertTrue(lines.contains(.init(publicText: "LIBRARY PREFLIGHT plan module pendingRevision", moduleID: "start")))
-        XCTAssertTrue(lines.contains(.init(publicText: "LIBRARY PREFLIGHT book module editableBook notSynced noRecord", moduleID: "guide")))
+        XCTAssertTrue(lines.contains(.init(publicText: "LIBRARY PREFLIGHT book module editableBook noRecord", moduleID: "guide")))
         XCTAssertFalse(lines.contains { $0.publicText.contains("guide") || $0.publicText.contains("practice") })
 
         let cloud = launch(store.fileURL, with: SyncSettings(backend: .icloudDrive)).map(\.publicText)
@@ -17883,7 +17898,8 @@ final class LibraryConversionPreflightTests: XCTestCase {
             ["practice"], [], ["roots", "terms"], ["guide"], ["beginnings", "origins"], ["HEB1"]
         ])
         for report in all {
-            XCTAssertEqual(report.blockers, [.backendTransition, .pendingPublication, .pendingManifestChange, .hasStoredWork])
+            XCTAssertEqual(report.blockers, [.backendTransition, .pendingPublication, .pendingManifestChange, .hasStoredWork]
+                + (report.kind == .book ? [.editableBook] : []))
             XCTAssertEqual(report.needsPass, report.unrecorded)
             XCTAssertEqual(report.editableBooks, report.kind == .book ? ["guide"] : [])
             XCTAssertGreaterThan(report.estimatedBytes, Int64(report.count) * (64 << 10))
@@ -17952,7 +17968,7 @@ final class LibraryConversionPreflightTests: XCTestCase {
                 XCTAssertEqual(report.modules.filter { $0.blockers.contains(.missingOnServer) }.map(\.id), ["practice"])
             case .book:
                 XCTAssertEqual(report.blockers, [.tombstoned])
-                XCTAssertEqual(report.modules.first?.flags, ["tombstoned", "editableBook", "noRecord"])
+                XCTAssertEqual(report.modules.first?.flags, ["tombstoned", "noRecord"])
             case .dictionary:
                 XCTAssertEqual(report.blockers, [.listedWithoutRecord])
                 XCTAssertEqual(report.modules.filter { !$0.flags.isEmpty }.map(\.flags), [["listedWithoutRecord", "noRecord"]])
@@ -18006,8 +18022,8 @@ final class LibraryConversionPreflightTests: XCTestCase {
                 """)
         }
         let all = try reports(store)
-        XCTAssertEqual(all.flatMap(\.notSynced), ["start", "roots", "guide", "HEB1", "local"])
-        XCTAssertEqual(all.flatMap(\.blockers), [.pendingRevision])
+        XCTAssertEqual(all.flatMap(\.notSynced), ["start", "roots", "HEB1", "local"])
+        XCTAssertEqual(all.flatMap(\.blockers), [.editableBook, .pendingRevision])
         XCTAssertEqual(all.flatMap(\.unrecorded), ["local"])
         XCTAssertEqual(all.flatMap(\.needsPass), ["local"])
         XCTAssertEqual(all.flatMap(\.editableBooks), ["guide"])

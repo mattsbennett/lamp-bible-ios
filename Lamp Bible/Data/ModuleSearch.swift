@@ -492,6 +492,7 @@ class ModuleSearch {
         translations: @escaping () throws -> [String]
     ) -> LampModuleSearchSources<ModuleSearchResult> {
         let bundled = BundledModuleDatabase.shared
+        let books = self.database.books
         let dictionaries = self.database.dictionaries
         func database(_ id: String, of kind: ModuleType) -> LampModuleSearchDatabase {
             LampModuleSearchDatabase(
@@ -505,9 +506,12 @@ class ModuleSearch {
             databases: { kind in
                 if kind == .dictionary { return try dictionaries.searchDatabases(filter: filter) }
                 // The user's, then the bundled one where it holds the kind.
-                var databases = kind == .quiz
-                    ? try self.userQuizDatabases(filter: filter)
-                    : [database("user", of: kind)]
+                var databases: [LampModuleSearchDatabase]
+                switch kind {
+                case .book: databases = try books.searchDatabases(filter: filter)
+                case .quiz: databases = try self.userQuizDatabases(filter: filter)
+                default: databases = [database("user", of: kind)]
+                }
                 let inBundle = switch kind {
                 case .commentary, .quiz: bundled.available
                 case .book: bundled.hasBookModulesTable()
@@ -605,8 +609,7 @@ class ModuleSearch {
             // The dictionary sources already carry their own header.
             return []
         case .book:
-            guard try db.tableExists("book_modules") else { return [] }
-            rows = try Row.fetchAll(db, sql: "SELECT id, title AS name FROM book_modules ORDER BY title")
+            return try BookReads.searchedModules(in: db, filter: filter)
         case .quiz:
             // Match the searchable list and dictionary branch byte for byte.
             let chosen = filter.moduleIds.map { Set($0.map(LampExactID.init)) }
@@ -690,7 +693,7 @@ class ModuleSearch {
     static func bookResult(_ hit: LampModuleSearchResult) -> ModuleSearchResult {
         ModuleSearchResult(
             // The section, as the book opens at it.
-            id: String(hit.id.dropFirst("book:\(hit.moduleID):".count)),
+            id: String(decoding: hit.id.utf8.dropFirst("book:\(hit.moduleID):".utf8.count), as: UTF8.self),
             moduleId: hit.moduleID,
             moduleName: hit.moduleName,
             moduleType: .book,

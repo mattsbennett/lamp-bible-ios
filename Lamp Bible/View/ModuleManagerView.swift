@@ -1580,11 +1580,6 @@ struct ModuleManagerView: View {
                 try database.renameHighlightSets(forModule: module.id, name: module.name, description: module.description)
             }
 
-            // Verify save
-            if let savedModule = try database.registry.getModule(id: module.id) {
-                print("[ModuleManager] Verified saved: name=\(savedModule.name), description=\(savedModule.description ?? "nil")")
-            }
-
             // Export to sync the updated metadata to cloud
             try await syncManager.exportModule(id: module.id)
 
@@ -1599,8 +1594,7 @@ struct ModuleManagerView: View {
 
     private func createModule(_ module: Module) async {
         do {
-            // Save the module to database
-            try database.saveModule(module)
+            try await database.insertModule(module)
 
             // Export to iCloud
             try await syncManager.exportModule(id: module.id)
@@ -2538,7 +2532,7 @@ struct MarkdownImportModuleSelectorView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Import") {
-                        performImport()
+                        Task { await performImport() }
                     }
                     .disabled(!canImport)
                 }
@@ -2554,7 +2548,7 @@ struct MarkdownImportModuleSelectorView: View {
         }
     }
 
-    private func performImport() {
+    private func performImport() async {
         if createNewModule {
             // Create new module first with lowercase-hyphenated ID
             let trimmedName = newModuleName.trimmingCharacters(in: .whitespaces)
@@ -2572,7 +2566,7 @@ struct MarkdownImportModuleSelectorView: View {
                 isEditable: true
             )
             do {
-                try database.saveModule(module)
+                try await database.insertModule(module)
                 onImport?(module.id, newModuleType)
             } catch {
                 print("Failed to create module: \(error)")

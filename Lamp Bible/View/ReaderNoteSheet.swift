@@ -352,8 +352,8 @@ enum ReaderFootnoteText {
         return styler(translationID: translationID, fontSize: fontSize).styled(resolved)
     }
 
-    /// Which of `modules` are installed, the bundled database and then the
-    /// user's each read once. Off the main actor; nil once cancelled, which
+    /// Which of `modules` are installed, checking the bundle first.
+    /// Off the main actor; nil once cancelled, which
     /// is never taken for "not installed". A database that can't be read
     /// holds none.
     @concurrent nonisolated static func installed(
@@ -362,27 +362,32 @@ enum ReaderFootnoteText {
         user: ModuleDatabase = .shared
     ) async -> Set<LinkedModule>? {
         guard !modules.isEmpty else { return [] }
-        func held(_ modules: Set<LinkedModule>, in db: Database, bundled isBundled: Bool) -> Set<LinkedModule> {
-            modules.filter { module in
-                switch module.kind {
-                case .book:
-                    // Bound, an id holding a NUL would end at it.
-                    guard !module.moduleID.string.utf8.contains(0) else { return false }
-                    return (try? Bool.fetchOne(db, sql: """
-                        SELECT 1 FROM book_modules WHERE id = ? COLLATE BINARY
-                        """, arguments: [module.moduleID.string])) == true
-                case .commentary(let bookNumber):
-                    let book = isBundled
-                        ? try? BundledModuleDatabase.commentaryBook(moduleID: module.moduleID.string, bookNumber: bookNumber, in: db)
-                        : try? ModuleDatabase.commentaryBook(moduleID: module.moduleID.string, bookNumber: bookNumber, in: db)
-                    return book != nil
-                }
+        let books = user.books
+        var found: Set<LinkedModule> = []
+        for module in modules where module.kind == .book {
+            if Task.isCancelled { return nil }
+            let id = module.moduleID.string
+            guard !id.utf8.contains(0) else { continue }
+            if (bundled.isReady && (try? bundled.getBookModule(id: id)) != nil)
+                || (try? books.getBookModule(id: id)) != nil {
+                found.insert(module)
             }
         }
-        var found: Set<LinkedModule> = bundled.isReady
-            ? ((try? bundled.read { held(modules, in: $0, bundled: true) }) ?? []) : []
+        func held(_ modules: Set<LinkedModule>, in db: Database, bundled isBundled: Bool) -> Set<LinkedModule> {
+            modules.filter { module in
+                guard case .commentary(let bookNumber) = module.kind else { return false }
+                let book = isBundled
+                    ? try? BundledModuleDatabase.commentaryBook(moduleID: module.moduleID.string, bookNumber: bookNumber, in: db)
+                    : try? ModuleDatabase.commentaryBook(moduleID: module.moduleID.string, bookNumber: bookNumber, in: db)
+                return book != nil
+            }
+        }
+        let commentaries = modules.filter { $0.kind != .book }
+        if !commentaries.isEmpty, bundled.isReady {
+            found.formUnion((try? bundled.read { held(commentaries, in: $0, bundled: true) }) ?? [])
+        }
         if Task.isCancelled { return nil }
-        let rest = modules.subtracting(found)
+        let rest = commentaries.subtracting(found)
         if !rest.isEmpty {
             found.formUnion((try? user.read { held(rest, in: $0, bundled: false) }) ?? [])
         }
