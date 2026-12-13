@@ -519,7 +519,7 @@ enum UserModulesFixture {
 }
 
 final class UserModulesFixtureTests: XCTestCase {
-    func testV48Contents() throws {
+    func testCurrentSchemaContents() throws {
         let store = try UserModulesFixture.make(in: self)
         XCTAssertNil(store.setAsideFolder)
         try store.read { db in
@@ -527,7 +527,7 @@ final class UserModulesFixtureTests: XCTestCase {
             try checkInstallations(db)
             XCTAssertTrue(try Row.fetchAll(db, sql: "PRAGMA foreign_key_check").isEmpty)
             let migrations = try String.fetchSet(db, sql: "SELECT identifier FROM grdb_migrations")
-            XCTAssertTrue(migrations.contains("v48_dictionary_articles"))
+            XCTAssertTrue(migrations.contains("v49_library_claims"))
             let types = try String.fetchSet(db, sql: """
                 SELECT type FROM modules
                 UNION SELECT 'translation' FROM translations

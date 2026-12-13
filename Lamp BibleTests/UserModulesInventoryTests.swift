@@ -176,6 +176,57 @@ final class LibraryClaimsTests: XCTestCase {
         XCTAssertFalse(ModuleType.allCases.contains(where: store.isClaimed))
     }
 
+    func testMigrationKeepsClaimsFromAnEarlierIdentifier() throws {
+        let store = try UserModulesFixture.empty(in: self)
+        try store.write { db in
+            try db.execute(sql: """
+                INSERT INTO library_claims VALUES ('quiz', 1);
+                UPDATE grdb_migrations SET identifier = 'draft_library_claims'
+                WHERE identifier = 'v49_library_claims'
+                """)
+        }
+
+        let reopened = try ModuleDatabase(at: store.fileURL)
+        XCTAssertNil(reopened.setAsideFolder)
+        XCTAssertTrue(reopened.isClaimed(.quiz))
+        XCTAssertTrue(try reopened.read { try reopened.migrator.hasCompletedMigrations($0) })
+    }
+
+    func testCorruptClaimsAreSetAsideOnOpen() throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let url = store.documentsURL.appendingPathComponent("corrupt.db")
+        try store.writeWithoutTransaction { db in
+            try db.execute(sql: "INSERT INTO library_claims VALUES ('quiz', 1)")
+            try db.execute(sql: "VACUUM INTO ?", arguments: [url.path])
+        }
+
+        // Damage only the claims B-trees in the closed copy. SQLite can
+        // read kind from either the table or its covering primary key index.
+        let queue = try DatabaseQueue(path: url.path)
+        let offsets = try queue.read { db in
+            let size = try XCTUnwrap(Int.fetchOne(db, sql: "PRAGMA page_size"))
+            let pages = try Int.fetchAll(db, sql: """
+                SELECT rootpage FROM sqlite_master WHERE tbl_name = 'library_claims' AND rootpage > 0
+                """)
+            return pages.map { UInt64(($0 - 1) * size) }
+        }
+        try queue.close()
+        let file = try FileHandle(forWritingTo: url)
+        for offset in offsets {
+            try file.seek(toOffset: offset)
+            try file.write(contentsOf: Data([0]))
+        }
+        try file.close()
+
+        XCTAssertThrowsError(try ModuleDatabase(readOnlyAt: url)) { error in
+            XCTAssertEqual((error as? GRDB.DatabaseError)?.resultCode, .SQLITE_CORRUPT)
+        }
+        let reopened = try ModuleDatabase(at: url)
+        XCTAssertNotNil(reopened.setAsideFolder)
+        XCTAssertFalse(reopened.isClaimed(.quiz))
+        XCTAssertTrue(try reopened.read { try $0.tableExists("library_claims") })
+    }
+
     func testSetupLoadsClaimsAndOnlyThePostCommitUpdateChangesMemory() throws {
         let store = try UserModulesFixture.empty(in: self)
         try store.write { db in
@@ -206,11 +257,19 @@ final class LibraryClaimsTests: XCTestCase {
         XCTAssertFalse(store.isClaimed(.quiz))
     }
 
+    func testReadOnlyPreflightLoadsExistingClaims() throws {
+        let store = try UserModulesFixture.empty(in: self)
+        try store.write { try $0.execute(sql: "INSERT INTO library_claims VALUES ('quiz', 1)") }
+        let reader = try ModuleDatabase(readOnlyAt: store.fileURL)
+        XCTAssertTrue(reader.isClaimed(.quiz))
+        XCTAssertFalse(reader.isClaimed(.plan))
+    }
+
     func testReadOnlyPreflightCanOpenBeforeClaimsExist() throws {
         let store = try UserModulesFixture.empty(in: self)
         let url = store.fileURL.deletingLastPathComponent().appendingPathComponent("old.db")
         let queue = try DatabaseQueue(path: url.path)
-        try store.migratorBeforeLibraryClaims.migrate(queue)
+        try store.migrator.migrate(queue, upTo: "v49_dictionary_article_media")
         try queue.close()
 
         let reader = try ModuleDatabase(readOnlyAt: url)
@@ -228,25 +287,38 @@ final class LibraryClaimsTests: XCTestCase {
         defer { try? queue.close() }
         let quiz = "SELECT name FROM quiz_modules WHERE id = 'q'"
         let claim = "SELECT claimed_at FROM library_claims WHERE kind = 'quiz'"
-        let v48 = store.migratorThroughV48
-        XCTAssertEqual(v48.migrations.last, "v48_dictionary_articles")
-        for old in [v48, store.migratorBeforeLibraryClaims] {
+        // All earlier migrations have already run. Only the identifiers
+        // matter when GRDB decides whether an older build can reopen this file.
+        let identifiers = store.migrator.migrations
+        func through(_ last: String) throws -> DatabaseMigrator {
+            let end = try XCTUnwrap(identifiers.firstIndex(of: last))
+            var old = DatabaseMigrator()
+            for identifier in identifiers[...end] {
+                old.registerMigration(identifier) { _ in }
+            }
+            return old
+        }
+
+        let v48 = try through("v48_dictionary_articles")
+        for old in [v48, try through("v49_dictionary_article_media")] {
             XCTAssertFalse(old.migrations.contains("v49_library_claims"))
             try old.migrate(queue)
             try queue.read { db in
                 XCTAssertEqual(try String.fetchOne(db, sql: quiz), "Keep me")
                 XCTAssertEqual(try Int.fetchOne(db, sql: claim), 123)
-                XCTAssertTrue(try old.appliedIdentifiers(db).contains("v49_library_claims"))
+                XCTAssertTrue(try old.hasBeenSuperseded(db))
             }
+            let upgraded = try ModuleDatabase(at: store.fileURL)
+            XCTAssertNil(upgraded.setAsideFolder)
+            XCTAssertTrue(upgraded.isClaimed(.quiz))
         }
 
-        // Negative control: the same v48 migrator with erasure enabled
-        // rebuilds its own tables empty and loses the newer table entirely.
+        // With erasure enabled the identifier-only migrations rebuild neither table.
         var destructive = v48
         destructive.eraseDatabaseOnSchemaChange = true
         try destructive.migrate(queue)
         try queue.read { db in
-            XCTAssertNil(try String.fetchOne(db, sql: quiz))
+            XCTAssertFalse(try db.tableExists("quiz_modules"))
             XCTAssertFalse(try db.tableExists("library_claims"))
         }
     }

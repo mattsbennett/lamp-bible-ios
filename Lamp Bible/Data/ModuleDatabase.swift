@@ -105,6 +105,7 @@ class ModuleDatabase {
         var config = Configuration()
         config.readonly = readOnly
         dbQueue = try DatabaseQueue(path: url.path, configuration: config)
+        try loadLibraryClaims()
     }
 
     private var sidecars: [URL] {
@@ -166,12 +167,23 @@ class ModuleDatabase {
         }
         // An injected migration can leave a test database without the app schema.
         if migrate == nil {
-            let kinds = try dbQueue.read { db in
-                try String.fetchAll(db, sql: "SELECT kind FROM library_claims")
+            do {
+                try loadLibraryClaims()
+            } catch let error as GRDB.DatabaseError
+                where error.resultCode == .SQLITE_CORRUPT || error.resultCode == .SQLITE_NOTADB {
+                print("[ModuleDatabase] Failed to load library claims: \(error)")
+                return try recoverCorruptedDatabase()
             }
-            let claims = Set(kinds.compactMap(ModuleType.init(rawValue:)))
-            libraryClaims.withLock { $0 = claims }
         }
+    }
+
+    private func loadLibraryClaims() throws {
+        let kinds = try dbQueue.read { db -> [String] in
+            if readOnly, try !db.tableExists("library_claims") { return [] }
+            return try String.fetchAll(db, sql: "SELECT kind FROM library_claims")
+        }
+        let claims = Set(kinds.compactMap(ModuleType.init(rawValue:)))
+        libraryClaims.withLock { $0 = claims }
     }
 
     private func openDatabase() throws {
@@ -360,9 +372,7 @@ class ModuleDatabase {
         print("[ModuleDatabase] Database reset complete")
     }
 
-    // Keep the older registration lists available to test opening a newer
-    // database with a migrator that doesn't know the later identifiers.
-    var migratorThroughV48: DatabaseMigrator {
+    var migrator: DatabaseMigrator {
         var migrator = DatabaseMigrator()
         let updatePreferences = isAppDatabase
 
@@ -1859,11 +1869,6 @@ class ModuleDatabase {
         migrator.registerMigration("v48_dictionary_articles") { db in
             try Self.createDictionaryArticles(in: db)
         }
-        return migrator
-    }
-
-    var migratorBeforeLibraryClaims: DatabaseMigrator {
-        var migrator = migratorThroughV48
 
         // As with commentaries at v46, this adds no media to existing rows.
         // Dictionaries installed before C6 show no pictures until their file changes.
@@ -1871,17 +1876,12 @@ class ModuleDatabase {
             guard try !db.columns(in: "dictionary_articles").contains(where: { $0.name == "media_json" }) else { return }
             try db.execute(sql: "ALTER TABLE dictionary_articles ADD COLUMN media_json TEXT")
         }
-        return migrator
-    }
-
-    private var migrator: DatabaseMigrator {
-        var migrator = migratorBeforeLibraryClaims
 
         // GRDB identifies migrations by the full name. The dictionary
         // migration above already shipped with the same numeric prefix.
         migrator.registerMigration("v49_library_claims") { db in
             try db.execute(sql: """
-                CREATE TABLE library_claims (
+                CREATE TABLE IF NOT EXISTS library_claims (
                     kind TEXT PRIMARY KEY,
                     claimed_at INTEGER NOT NULL
                 )
