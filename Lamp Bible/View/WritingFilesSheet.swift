@@ -22,80 +22,90 @@ enum WritingDocuments {
     }
 
     /// Writes the editor's text over what it opened (`opened`, nil for a new
-    /// file). False, writing nothing, where the file changed meanwhile.
+    /// file). Returns the bytes written, or nil if the file changed meanwhile.
     ///
     /// The document's marks are carried onto what's written, from the texts
     /// of it held here (`LampWritingDocumentReview.carry`): without that,
     /// the first word typed after a mark would stray every one.
     @MainActor
-    static func save(_ text: String, writingID: String, name: String, opened: Data?) async throws -> Bool {
+    static func save(_ text: String, writingID: String, name: String, opened: Data?) async throws -> Data? {
         if let opened {
             WritingReviewTexts.shared.remember(String(decoding: opened, as: UTF8.self), for: writingID, document: name)
         }
         let known = WritingReviewTexts.shared.known(for: writingID, document: name)
-        let (saved, carried) = try await Task.detached(priority: .userInitiated) {
+        let (written, carried) = try await Task.detached(priority: .userInitiated) { () throws -> (Data?, Bool) in
             // Written and carried as one, under the lock a pass takes a
             // download in under: a body sync put in between would have its
             // marks carried onto text that's no longer the document's.
             try LibrarySyncPass.documentChanges.withLock {
-                let saved = try LibrarySyncPass.documentStore.write(
-                    Data(text.utf8), writingID: writingID, name: name, replacing: opened
-                )
-                guard saved else { return (false, false) }
+                let bytes = Data(text.utf8)
+                guard try LibrarySyncPass.documentStore.write(
+                    bytes, writingID: writingID, name: name, replacing: opened
+                ) else { return (nil, false) }
                 let carried = (try? LampWritingDocumentReview.carry(
                     text, ofDocument: name, writingID: writingID, from: known, in: LibrarySyncPass.reviewStore
                 )) ?? false
-                return (true, carried)
+                return (bytes, carried)
             }
         }.value
-        if saved {
+        if written != nil {
             WritingReviewTexts.shared.remember(text, for: writingID, document: name)
             if carried { NotificationCenter.default.post(name: .writingReviewsDidChange, object: nil) }
             await ModuleSyncManager.shared.scheduleLibraryPass()
         }
-        return saved
+        return written
     }
 
     /// A restore the page made, written over the file as it was stored
     /// (`opened`) and recorded with it, under the lock a pass takes a
     /// download in under, the file's other marks carried onto it as a save
-    /// carries them. False where the file changed meanwhile, or the record
-    /// couldn't be written, in which case the file is put back.
+    /// carries them. Returns the bytes written, or nil if the restore failed.
     @MainActor
     static func saveRestored(
         _ restored: String, writingID: String, name: String, opened: Data,
         plan: LampWritingReview.RestorePlan, base: String, known: [String]
-    ) async -> Bool {
-        let saved = await Task.detached(priority: .userInitiated) { () -> Bool in
-            let reviews = LibrarySyncPass.reviewStore
-            return (try? LibrarySyncPass.documentChanges.withLock { () -> Bool in
-                guard try LibrarySyncPass.documentStore.write(
-                    Data(restored.utf8), writingID: writingID, name: name, replacing: opened
-                ) else { return false }
-                do {
-                    _ = try reviews.update(writingID: writingID, document: name) {
-                        $0.restoringWording(plan, from: base, to: restored, carryingFrom: known)
-                    }
-                } catch {
-                    // Not recorded: the file put back as it was, so what's
-                    // kept and what's recorded agree.
-                    _ = try? LibrarySyncPass.documentStore.write(
-                        opened, writingID: writingID, name: name, replacing: Data(restored.utf8)
-                    )
-                    return false
-                }
-                _ = try? LampWritingDocumentReview.carry(
-                    restored, ofDocument: name, writingID: writingID, from: known + [base], in: reviews
-                )
-                return true
-            }) ?? false
+    ) async -> Data? {
+        let written = await Task.detached(priority: .userInitiated) {
+            try? writeRestored(
+                restored, writingID: writingID, name: name, opened: opened,
+                plan: plan, base: base, known: known
+            )
         }.value
-        if saved {
+        if written != nil {
             WritingReviewTexts.shared.remember(restored, for: writingID, document: name)
             NotificationCenter.default.post(name: .writingReviewsDidChange, object: nil)
             await ModuleSyncManager.shared.scheduleLibraryPass()
         }
-        return saved
+        return written
+    }
+
+    /// Both views put back the exact file they opened if recording fails.
+    /// The plain view also reports the error to the writer.
+    fileprivate static func writeRestored(
+        _ restored: String, writingID: String, name: String, opened: Data,
+        plan: LampWritingReview.RestorePlan, base: String, known: [String]
+    ) throws -> Data? {
+        let reviews = LibrarySyncPass.reviewStore
+        return try LibrarySyncPass.documentChanges.withLock {
+            let bytes = Data(restored.utf8)
+            guard try LibrarySyncPass.documentStore.write(
+                bytes, writingID: writingID, name: name, replacing: opened
+            ) else { return nil }
+            do {
+                _ = try reviews.update(writingID: writingID, document: name) {
+                    $0.restoringWording(plan, from: base, to: restored, carryingFrom: known)
+                }
+            } catch {
+                _ = try? LibrarySyncPass.documentStore.write(
+                    opened, writingID: writingID, name: name, replacing: bytes
+                )
+                throw error
+            }
+            _ = try? LampWritingDocumentReview.carry(
+                restored, ofDocument: name, writingID: writingID, from: known + [base], in: reviews
+            )
+            return bytes
+        }
     }
 
     /// The writer's text kept beside a file that changed while they edited
@@ -706,12 +716,12 @@ struct WritingDocumentPage: View {
             while saving { try? await Task.sleep(for: .milliseconds(50)) }
             saving = true
             defer { saving = false }
-            let saved = await WritingDocuments.saveRestored(
+            let written = await WritingDocuments.saveRestored(
                 restored, writingID: writingID, name: name, opened: from,
                 plan: plan, base: base, known: known
             )
-            if saved {
-                opened = Data(restored.utf8)
+            if let written {
+                opened = written
                 baseline = restored
                 NotificationCenter.default.post(name: .writingDocumentsDidChange, object: nil)
                 // Typed meanwhile: saved after.
@@ -720,7 +730,7 @@ struct WritingDocumentPage: View {
                 // On the page, not recorded: recorded by the save that writes it.
                 unrecordedRestore = (plan, base, restored, known)
             }
-            return saved
+            return written != nil
         }
     }
 
@@ -758,8 +768,8 @@ struct WritingDocumentPage: View {
         saving = true
         defer { saving = false }
         do {
-            if try await WritingDocuments.save(writing, writingID: writingID, name: name, opened: opened) {
-                self.opened = Data(writing.utf8)
+            if let written = try await WritingDocuments.save(writing, writingID: writingID, name: name, opened: opened) {
+                self.opened = written
                 baseline = writing
                 // Saved here while Delete was being asked: still what was seen.
                 if deleteSeen != nil { deleteSeen = self.opened }
@@ -1168,7 +1178,6 @@ struct WritingFileView: View {
         let writingID = writingID
         let name = name
         let text = document.text
-        let opened = document.data
         let wanted = LampWritingReview.Change.marks(in: change.id)
         let known = WritingReviewTexts.shared.known(for: writingID, document: name)
         working = true
@@ -1186,29 +1195,11 @@ struct WritingFileView: View {
             }
             let restored = plan.applied(to: text)
             do {
-                return try LibrarySyncPass.documentChanges.withLock {
-                    guard try LibrarySyncPass.documentStore.write(
-                        Data(restored.utf8), writingID: writingID, name: name, replacing: opened
-                    ) else { return .failure(.with(WritingRestoreRefusal.moved)) }
-                    do {
-                        _ = try reviews.update(writingID: writingID, document: name) {
-                            $0.restoringWording(plan, from: text, to: restored, carryingFrom: known)
-                        }
-                    } catch {
-                        // Not recorded: the file put back as it was, so what's
-                        // shown and what's recorded agree.
-                        _ = try? LibrarySyncPass.documentStore.write(
-                            Data(text.utf8), writingID: writingID, name: name, replacing: Data(restored.utf8)
-                        )
-                        throw error
-                    }
-                    // The other marks carried onto the text written, as a save
-                    // carries them.
-                    _ = try? LampWritingDocumentReview.carry(
-                        restored, ofDocument: name, writingID: writingID, from: known + [text], in: reviews
-                    )
-                    return .success(restored)
-                }
+                guard try WritingDocuments.writeRestored(
+                    restored, writingID: writingID, name: name, opened: document.data,
+                    plan: plan, base: text, known: known
+                ) != nil else { return .failure(.with(WritingRestoreRefusal.moved)) }
+                return .success(restored)
             } catch {
                 return .failure(.with(error.localizedDescription))
             }
@@ -1705,7 +1696,7 @@ struct WritingDocumentEditor: View {
         do {
             if try await WritingDocuments.save(
                 text, writingID: editing.writingID, name: fileName, opened: editing.document?.data
-            ) {
+            ) != nil {
                 onChange()
                 dismiss()
             } else if isNew {

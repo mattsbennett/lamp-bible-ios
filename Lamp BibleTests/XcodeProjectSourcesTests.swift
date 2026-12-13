@@ -34,6 +34,14 @@ final class XcodeProjectSourcesTests: XCTestCase {
 
     // MARK: - The guards
 
+    /// Rebuilding the page's opened bytes from text can pass a round trip
+    /// while the writer uses plain UTF-8. Keep the save's result instead.
+    func testWritingPageDoesNotRebuildOpenedBytes() throws {
+        let file = repositoryRoot.appendingPathComponent("Lamp Bible/View/WritingFilesSheet.swift")
+        let source = try String(contentsOf: file, encoding: .utf8)
+        XCTAssertTrue(try capture(#"\bopened\s*=\s*Data\s*\("#, in: source).isEmpty)
+    }
+
     /// Core owns the work line and the session's poll and draws.
     func testTheAppDoesNotDeclareItsOwnWritingReviewWork() throws {
         let compiled = try compiledFiles(in: projectFile())

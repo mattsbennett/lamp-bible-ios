@@ -14308,6 +14308,46 @@ final class WritingDocumentTextTests: XCTestCase {
 
 @MainActor
 final class WritingDocumentMarksTests: XCTestCase {
+    func testOpenedBytesMatchDiskAfterSaveRestoreAndRollback() async throws {
+        let writingID = "doc-marks-\(UUID().uuidString)"
+        let name = "outline.md"
+        let store = LibrarySyncPass.documentStore
+        let reviews = LibrarySyncPass.reviewStore
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: store.folderURL(writingID: writingID))
+            try? reviews.remove(writingID: writingID, document: name)
+        }
+        let url = try store.url(writingID: writingID, name: name)
+        let saved = try await WritingDocuments.save("\u{FEFF}One new word.", writingID: writingID, name: name, opened: nil)
+        let opened = try XCTUnwrap(saved)
+        XCTAssertEqual(opened, try Data(contentsOf: url))
+        let refused = try await WritingDocuments.save("Other.", writingID: writingID, name: name, opened: nil)
+        XCTAssertNil(refused)
+
+        // The page has unsaved typing. If the review can't be recorded,
+        // rollback must put back the opened bytes, not the page's text.
+        let base = "One new word. More."
+        let review = LampWritingReview(writingID: writingID, document: name)
+            .markingAssistantChange(from: "One old word. More.", to: base)
+        let range = try XCTUnwrap(review.highlightedRanges(in: base).first)
+        let plan = try XCTUnwrap(review.restorePlan(for: range, in: base))
+        let restored = plan.applied(to: base)
+        try reviews.save(review)
+        try Data([0xFF]).write(to: reviews.url(writingID: writingID, document: name))
+        let failed = await WritingDocuments.saveRestored(
+            restored, writingID: writingID, name: name, opened: opened, plan: plan, base: base, known: [base]
+        )
+        XCTAssertNil(failed)
+        XCTAssertEqual(opened, try Data(contentsOf: url))
+
+        try reviews.save(review)
+        let written = await WritingDocuments.saveRestored(
+            restored, writingID: writingID, name: name, opened: opened, plan: plan, base: base, known: [base]
+        )
+        XCTAssertEqual(written, try Data(contentsOf: url))
+        XCTAssertNotEqual(written, opened)
+    }
+
     /// A document saved from the Files sheet carries its marks onto what was
     /// written: typed before the marked words, they're still marked, and
     /// found in the saved text as it is.
@@ -14328,7 +14368,7 @@ final class WritingDocumentMarksTests: XCTestCase {
 
         let typed = "First, a word. " + body
         let saved = try await WritingDocuments.save(typed, writingID: writingID, name: "outline.md", opened: Data(body.utf8))
-        XCTAssertTrue(saved)
+        XCTAssertEqual(saved, Data(typed.utf8))
 
         let carried = try LibrarySyncPass.reviewStore.review(writingID: writingID, document: "outline.md")
         XCTAssertNotEqual(carried, review, "carried, not left anchored in the old text")
@@ -14343,7 +14383,7 @@ final class WritingDocumentMarksTests: XCTestCase {
         let store = LibrarySyncPass.documentStore
         addTeardownBlock { try? FileManager.default.removeItem(at: store.folderURL(writingID: writingID)) }
         let saved = try await WritingDocuments.save("Notes.", writingID: writingID, name: "notes.md", opened: nil)
-        XCTAssertTrue(saved)
+        XCTAssertEqual(saved, Data("Notes.".utf8))
         let url = try LibrarySyncPass.reviewStore.url(writingID: writingID, document: "notes.md")
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
     }
