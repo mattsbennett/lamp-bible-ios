@@ -9,6 +9,8 @@
 //
 
 import Foundation
+import LampCore
+import LampModuleKit
 import UIKit
 import UniformTypeIdentifiers
 
@@ -20,51 +22,18 @@ extension NSAttributedString.Key {
     static let readerMarker = NSAttributedString.Key("LampReaderMarker")
 }
 
-/// One marker to draw in a verse, as the app hands it to `ChapterTextView`.
-struct ReaderMarker: Hashable, Sendable {
-    enum Kind: Int, Hashable, Comparable, Sendable {
-        case footnote
-        case crossReference
-
-        static func < (lhs: Kind, rhs: Kind) -> Bool { lhs.rawValue < rhs.rawValue }
-    }
-
-    let kind: Kind
-    /// Which of the verse's notes of its kind: an index into its apparatus's
-    /// `footnoteReferences` for a footnote, `crossReferences` for a
-    /// cross-reference, as core's `LampVerseLayout.Mark.index` is.
-    let index: Int
-    /// Where it is drawn, in UTF-16 into the verse's text as stored. One
-    /// inside a Character is drawn at that Character's end, and one past the
-    /// text not at all.
-    let utf16Offset: Int
-    /// A cross-reference's printed label, drawn as it is; nil draws a
-    /// dagger. A footnote's is not read: footnotes are numbered 1, 2, … in
-    /// the order drawn in the verse.
-    let label: String?
-
-    init(kind: Kind, index: Int, utf16Offset: Int, label: String? = nil) {
-        self.kind = kind
-        self.index = index
-        self.utf16Offset = utf16Offset
-        self.label = label
-    }
-}
-
 /// The note a marker opens: a verse, a kind and which of its notes of that
 /// kind. What a marker's `.readerMarker` attribute holds.
 struct ReaderNoteID: Hashable, Identifiable, Sendable {
     let ref: Int
-    let kind: ReaderMarker.Kind
+    let kind: LampVerseLayout.Mark.Kind
     let index: Int
 
     var id: Self { self }
 }
 
-/// Where a verse's markers are drawn and what each shows.
-enum ReaderMarkerLayout {
-    /// The dagger a cross-reference with no label of its own shows.
-    static let dagger = "\u{2020}"
+/// UIKit draws core's insertions back to front so earlier offsets stay valid.
+enum ReaderMarkerDrawing {
     /// The bidi isolate a right-to-left verse holds each label in.
     static let firstStrongIsolate = "\u{2068}"
     static let popDirectionalIsolate = "\u{2069}"
@@ -123,54 +92,15 @@ enum ReaderMarkerLayout {
         }
     }
 
-    struct Drawn: Equatable {
-        let kind: ReaderMarker.Kind
-        let index: Int
-        /// In UTF-16 into the verse's text, on a Character boundary.
-        let utf16Offset: Int
-        let label: String
+    /// Both kinds are laid out off main. Hiding cross-references leaves the
+    /// footnotes' places and numbers alone, but can leave a marker by itself.
+    static func visible(
+        _ markers: [LampReaderFootnoteMarks.Insertion], showsCrossReferences: Bool
+    ) -> [LampReaderFootnoteMarks.Insertion] {
+        showsCrossReferences ? markers : markers.filter { $0.kind == .footnote }
     }
 
-    /// The markers of `verseText` to draw, in the order drawn: by place, and
-    /// at one place footnotes before cross-references, each in the order
-    /// given. Cross-references are left out unless `showsCrossReferences`.
-    /// Footnotes are numbered 1, 2, … in that order; a cross-reference shows
-    /// its label, or a dagger.
-    static func drawn(_ markers: [ReaderMarker], in verseText: String, showsCrossReferences: Bool) -> [Drawn] {
-        let shown = markers.filter { showsCrossReferences || $0.kind != .crossReference }
-        guard !shown.isEmpty else { return [] }
-        let length = verseText.utf16.count
-        // Each Character's end, in UTF-16: a marker inside one goes there.
-        var ends: [Int] = [0]
-        var end = 0
-        for character in verseText {
-            end += character.utf16.count
-            ends.append(end)
-        }
-        let placed = shown.compactMap { marker -> (ReaderMarker, Int)? in
-            guard marker.utf16Offset >= 0, marker.utf16Offset <= length,
-                  let place = ends.first(where: { $0 >= marker.utf16Offset }) else { return nil }
-            return (marker, place)
-        }
-        .sorted { lhs, rhs in
-            (lhs.1, lhs.0.kind, lhs.0.index) < (rhs.1, rhs.0.kind, rhs.0.index)
-        }
-        var footnotes = 0
-        return placed.map { marker, place in
-            let label: String
-            switch marker.kind {
-            case .footnote:
-                footnotes += 1
-                label = String(footnotes)
-            case .crossReference:
-                label = marker.label.flatMap { $0.isEmpty ? nil : $0 } ?? dagger
-            }
-            return Drawn(kind: marker.kind, index: marker.index, utf16Offset: place, label: label)
-        }
-    }
-
-    /// Puts `drawn` into `result`, whose verse text starts at `verseStart`,
-    /// from the back, so each goes where the verse's own text puts it. A
+    /// Puts core's verse-relative insertions into the text at `verseStart`. A
     /// marker takes only the paragraph style of the character before it
     /// (the one at its place when it is first in the verse), then
     /// `attributes` and its `.readerMarker`: never a word's tag, its hint or
@@ -184,16 +114,19 @@ enum ReaderMarkerLayout {
     /// numerals, and 2 drew to the right of 1, read first (core's rule for
     /// both apps; TAHOT 1 Sam 9:1).
     static func insert(
-        _ drawn: [Drawn],
+        _ insertions: [LampReaderFootnoteMarks.Insertion],
         into result: NSMutableAttributedString,
         verseStart: Int,
         ref: Int,
         fallbackStyle: NSParagraphStyle,
         rightToLeft: Bool = false,
-        attributes: (Drawn) -> [NSAttributedString.Key: Any]
+        attributes: (LampReaderFootnoteMarks.Insertion) -> [NSAttributedString.Key: Any]
     ) {
-        for marker in drawn.reversed() {
-            let location = verseStart + marker.utf16Offset
+        let grouped = rightToLeft ? LampReaderFootnoteMarks.groupLeads(insertions) : [:]
+        // At a shared location, insert the later marker first so it reads last.
+        let lastFirst = insertions.sorted { ($0.location, $0.order) > ($1.location, $1.order) }
+        for marker in lastFirst {
+            let location = verseStart + marker.location
             guard location <= result.length else { continue }
             let source = location > verseStart ? location - 1 : location
             let style = source < result.length
@@ -209,7 +142,7 @@ enum ReaderMarkerLayout {
             // and only where another marker shares its place: a lone one
             // draws as it always has
             let isolate = rightToLeft && !marker.label.isEmpty
-                && drawn.contains(where: { $0 != marker && $0.utf16Offset == marker.utf16Offset })
+                && grouped[marker.order] != nil
                 && endsRightToLeft((result.string as NSString).substring(with: NSRange(location: verseStart, length: location - verseStart))) != false
             let label = NSMutableAttributedString(
                 string: isolate ? firstStrongIsolate + marker.label + popDirectionalIsolate : marker.label,
@@ -221,7 +154,7 @@ enum ReaderMarkerLayout {
             // verse's first word, which would otherwise touch it ("2I").
             let beforeMarker = location < result.length
                 && result.attribute(.readerMarker, at: location, effectiveRange: nil) != nil
-            let beforeFirstWord = marker.utf16Offset == 0 && location < result.length
+            let beforeFirstWord = marker.location == 0 && location < result.length
                 && !(result.string as NSString).substring(with: NSRange(location: location, length: 1))
                     .unicodeScalars.allSatisfy(CharacterSet.whitespacesAndNewlines.contains)
             if beforeMarker || beforeFirstWord, label.length > 0 {

@@ -2926,15 +2926,19 @@ struct TranslationVerse: Codable, FetchableRecord, PersistableRecord, Identifiab
         return lines
     }
 
-    /// Only explicit poetry lines with a break inside the verse change the
-    /// phone's paragraphs. Otherwise the verse keeps its own indent.
-    var readerLineLayout: LampReaderVerseLayout? {
+    /// The phone only breaks lines explicitly supplied by the translation.
+    /// Give core the same lines for markers and paragraphs so it never counts
+    /// a break inferred from a quotation that the phone does not draw.
+    var readerLinePoetry: LampVersePoetry? {
         guard let lines = poetryLines else { return nil }
         let style = poetry
-        let layout = LampReaderVerseLayout(
-            offsets: LampVerseOffsets(text),
-            poetry: LampVersePoetry(indent: style?.indent ?? 0, stanzaBreak: style?.stanzaBreak ?? false, lines: lines)
-        )
+        return LampVersePoetry(indent: style?.indent ?? 0, stanzaBreak: style?.stanzaBreak ?? false, lines: lines)
+    }
+
+    /// Without a break inside the verse it keeps its own indent.
+    var readerLineLayout: LampReaderVerseLayout? {
+        guard let poetry = readerLinePoetry else { return nil }
+        let layout = LampReaderVerseLayout(offsets: LampVerseOffsets(text), poetry: poetry)
         return layout.lines.isEmpty ? nil : layout
     }
 

@@ -29,7 +29,7 @@ enum ReaderMarkerSettings {
 /// Decoded with the reading's verses, off main, by `decoding(_:translationID:)`.
 struct ReaderChapterApparatus: Equatable {
     var apparatus: [Int: LampVerseApparatus] = [:]
-    var markers: [Int: [ReaderMarker]] = [:]
+    var markers: [Int: [LampReaderFootnoteMarks.Insertion]] = [:]
 
     static let none = ReaderChapterApparatus()
 
@@ -44,9 +44,8 @@ struct ReaderChapterApparatus: Equatable {
     ///
     /// Each verse through core: `LampVerseApparatus.decode`, which reads a
     /// missing or malformed column as none and places a footnote no
-    /// reference names at the verse's end; then its markers from
-    /// `LampVerseLayout.runs`, which holds each inside the line it belongs
-    /// to and moves one inside a Character to its end.
+    /// reference names at the verse's end. `LampReaderVerseLayout` places
+    /// and numbers the markers using the verse's tags and poetry lines.
     static func decoding(_ verses: [TranslationVerse], translationID: String) -> ReaderChapterApparatus {
         var held = ReaderChapterApparatus()
         for verse in verses {
@@ -59,7 +58,7 @@ struct ReaderChapterApparatus: Equatable {
 
     /// One verse's apparatus and the markers drawn from it; nil for a verse
     /// with none.
-    static func decoding(_ verse: TranslationVerse, translationID: String) -> (LampVerseApparatus, [ReaderMarker])? {
+    static func decoding(_ verse: TranslationVerse, translationID: String) -> (LampVerseApparatus, [LampReaderFootnoteMarks.Insertion])? {
         // Most verses have no column at all: nothing to decode.
         guard verse.footnotesJson != nil || verse.footnoteRefsJson != nil || verse.crossReferencesJson != nil
         else { return nil }
@@ -73,32 +72,12 @@ struct ReaderChapterApparatus: Equatable {
             reference: verse.ref
         )
         guard !apparatus.isEmpty else { return nil }
-        let offsets = LampVerseOffsets(verse.text)
-        let poetry = verse.poetry
-        let runs = LampVerseLayout.runs(
-            offsets, lines: verse.poetryLines,
-            indent: poetry?.indent ?? 0, stanzaBreak: poetry?.stanzaBreak ?? false,
-            apparatus: apparatus
+        let words = LampVerse(
+            id: verse.ref, number: verse.verse, text: verse.text, beginsParagraph: verse.paragraph,
+            annotations: (verse.annotations ?? []).map(\.readerAnnotation), poetry: verse.readerLinePoetry
         )
-        let markers = runs.flatMap(\.marks).compactMap { mark -> ReaderMarker? in
-            guard let utf16Offset = offsets.utf16Offset(ofScalar: mark.offset) else { return nil }
-            switch mark.kind {
-            case .footnote:
-                // A reference naming no footnote the verse has opens
-                // nothing: not drawn, nor counted in the numbering. Its
-                // index is kept, so the others still name theirs (found
-                // by Codex).
-                guard ReaderNote.footnote(at: mark.index, in: apparatus) != nil else { return nil }
-                return ReaderMarker(kind: .footnote, index: mark.index, utf16Offset: utf16Offset)
-            case .crossReference:
-                guard apparatus.crossReferences.indices.contains(mark.index) else { return nil }
-                return ReaderMarker(
-                    kind: .crossReference, index: mark.index, utf16Offset: utf16Offset,
-                    label: apparatus.crossReferences[mark.index].label
-                )
-            }
-        }
-        return (apparatus, markers)
+        let layout = LampReaderVerseLayout(verse: words, apparatus: apparatus)
+        return (apparatus, layout.insertions())
     }
 }
 
