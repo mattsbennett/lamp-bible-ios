@@ -282,6 +282,58 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertTrue(store.isClaimed(.quiz))
     }
 
+    func testRebuildBlockersAreCountedAndKeepQuizzesOnOldStore() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        try store.write { db in
+            try db.execute(sql: """
+                UPDATE quiz_modules SET age_groups_json = NULL WHERE id = 'practice';
+                UPDATE quiz_questions SET question_index = 0 WHERE quiz_module_id = 'review';
+                """)
+        }
+        var lines: [LibraryConversionPreflight.LogLine] = []
+        var summaries: [String] = []
+        LibraryConversionPreflight.atLaunch(modules: store.fileURL, settings: .default, availableBytes: { _ in .max },
+                                            stdout: { summaries.append($0) }, log: { lines.append($0) })
+        let summary = try XCTUnwrap(summaries.first { $0.hasPrefix("LIBRARY PREFLIGHT quiz count=") })
+        XCTAssertTrue(summary.contains("missingAgeGroups=1"))
+        XCTAssertTrue(summary.contains("duplicateQuestions=1"))
+        XCTAssertFalse(summaries.contains { $0.contains("practice") || $0.contains("review") })
+        XCTAssertTrue(lines.contains(.init(publicText: "LIBRARY PREFLIGHT quiz module missingAgeGroups", moduleID: "practice")))
+        XCTAssertTrue(lines.contains(.init(publicText: "LIBRARY PREFLIGHT quiz module duplicateQuestions", moduleID: "review")))
+
+        let stale = ModuleRebuild.temporaryRoot.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: stale, withIntermediateDirectories: true)
+        try Data().write(to: stale.appendingPathComponent("module.sqlite-wal"))
+        var job = conversion(store)
+        job.hook = { XCTFail("Conversion passed a blocker: \($0)") }
+        await job.run(source: nil, server: nil)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stale.path))
+        XCTAssertFalse(store.isClaimed(.quiz))
+    }
+
+    func testRefusalAfterPreflightBlocksOnceAndLeavesKindUnclaimed() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        var job = conversion(store)
+        var lines: [LibraryConversionPreflight.LogLine] = []
+        job.logBlocker = { lines.append($0) }
+        job.hook = { step in
+            if step == .preflight {
+                try store.write {
+                    try $0.execute(sql: "UPDATE quiz_modules SET age_groups_json = NULL WHERE id = 'review'")
+                }
+            }
+        }
+        await job.run(source: nil, server: nil)
+        XCTAssertEqual(lines, [.init(publicText: "Library conversion quiz blocked: notRebuildable age_groups_json",
+                                     moduleID: "review")])
+        XCTAssertFalse(store.isClaimed(.quiz))
+        XCTAssertNotNil(try store.getQuizModule(id: "practice"))
+        job.hook = { XCTFail("Retried a blocked rebuild: \($0)") }
+        await job.run(source: nil, server: nil)
+        XCTAssertEqual(lines.last, .init(publicText: "Library conversion quiz blocked: missingAgeGroups", moduleID: "review"))
+        XCTAssertFalse(store.isClaimed(.quiz))
+    }
+
     func testPreflightBlockers() async throws {
         for reason in ["transition", "publication", "manifest", "work", "collision", "invalid", "path",
                        "pending", "lowSpace", "listed", "tombstone", "revision", "otherSource"] {

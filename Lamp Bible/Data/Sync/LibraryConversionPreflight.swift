@@ -87,6 +87,7 @@ enum LibraryConversionPreflight {
 
     enum Blocker: String {
         case backendTransition, pendingPublication, pendingManifestChange, hasStoredWork
+        case missingAgeGroups, duplicateQuestions
         case idCollision, invalidID, pathMismatch, pendingRevision, tombstoned, listedWithoutRecord, lowSpace
 
         var settlesByPass: Bool {
@@ -163,6 +164,12 @@ enum LibraryConversionPreflight {
             let settling: Set<Blocker> = backend.usesRemoteStorage ? reasons.filter(\.settlesByPass) : []
             var line = "\(prefix) count=\(count) neededBytes=\(neededBytes) availableBytes=\(available)"
             line += " blockers=\(names(reasons)) source=\(backend.rawValue) ms=\(milliseconds)"
+            if kind == .quiz {
+                for blocker in [Blocker.missingAgeGroups, .duplicateQuestions] {
+                    let count = modules.filter { $0.blockers.contains(blocker) }.count
+                    line += " \(blocker.rawValue)=\(count)"
+                }
+            }
             line += " settlesByPass=\(names(settling))"
             line += " noRecord=\(unrecorded.count) needsPass=\(waiting) editableBooks=\(editableBooks.count)"
             line += " notSynced=\(notSynced.count)"
@@ -236,6 +243,14 @@ enum LibraryConversionPreflight {
                     }
                     if !module.collisions.isEmpty { module.blockers.append(.idCollision) }
                     if !LampModuleIdentifier.isValid(id) { module.blockers.append(.invalidID) }
+                    if kind == .quiz {
+                        if try ModuleRebuild.missingAgeGroups(id, in: db, schema: "main") {
+                            module.blockers.append(.missingAgeGroups)
+                        }
+                        if try ModuleRebuild.duplicateQuestions(id, in: db, schema: "main") {
+                            module.blockers.append(.duplicateQuestions)
+                        }
+                    }
                     let bytes = try estimate(db, kind: kind, id: id)
                     report.estimatedBytes += bytes
                     report.largestBytes = max(report.largestBytes, bytes)

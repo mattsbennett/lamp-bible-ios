@@ -100,6 +100,7 @@ struct LibraryConversion {
     let support: URL
     var kinds = enabledKinds
     var availableBytes: (URL) -> Int64? = LibraryConversionPreflight.capacity(at:)
+    var logBlocker: (LibraryConversionPreflight.LogLine) -> Void = { $0.write() }
     var hook: (Step) throws -> Void = { _ in }
     var clock: () -> ContinuousClock.Instant = { .now }
 
@@ -186,6 +187,10 @@ struct LibraryConversion {
                 try await convert(kind, source: source, server: server, deadline: deadline)
             } catch Failure.blocked {
                 // Preflight logged the blocker.
+            } catch ModuleRebuild.Failure.notRebuildable(let kind, let id, let column) {
+                // The source changed after preflight. Leave the whole kind unclaimed.
+                logBlocker(.init(publicText: "Library conversion \(kind.rawValue) blocked: notRebuildable \(column)",
+                                 moduleID: id))
             } catch {
                 Logger().error("Library conversion \(kind.rawValue, privacy: .public) deferred: \(PhoneLibrary.errorCase(error), privacy: .public)")
             }
@@ -223,6 +228,7 @@ struct LibraryConversion {
     ) async throws {
         try database.conversionGate.begin(kind)
         defer { database.conversionGate.end() }
+        try ModuleRebuild.clearTemporaryFiles()
         var note = load()
         let claimed = database.isClaimed(kind)
         if claimed {
@@ -249,10 +255,10 @@ struct LibraryConversion {
         )
         guard let report = reports.first(where: { $0.kind == kind }) else { throw Failure.unsupported }
         if let blocker = report.blockers.first {
-            LibraryConversionPreflight.LogLine(
+            logBlocker(.init(
                 publicText: "Library conversion \(kind.rawValue) blocked: \(blocker.rawValue)",
                 moduleID: report.modules.first { $0.blockers.contains(blocker) }?.id
-            ).write()
+            ))
             throw Failure.blocked
         }
         let installed = try await library.installedModuleFiles()
