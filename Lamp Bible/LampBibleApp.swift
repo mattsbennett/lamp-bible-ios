@@ -389,6 +389,11 @@ private struct ContentBootstrapView: View {
             let personal = Task.detached(priority: .userInitiated) {
                 _ = UserDatabase.shared
                 _ = ModuleDatabase.shared
+                do {
+                    try await PhoneLibrary.shared.load()
+                } catch {
+                    print("[PhoneLibrary] Could not list installed modules: \(type(of: error))")
+                }
             }
             let bundled = Task.detached(priority: .userInitiated) {
                 _ = BundledModuleDatabase.shared
