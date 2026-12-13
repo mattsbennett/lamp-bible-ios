@@ -137,99 +137,72 @@ class HighlightManager: ObservableObject {
         }
     }
 
-    /// Create a new highlight set for the current translation
-    /// - Parameters:
-    ///   - name: Optional name for the set. If nil, defaults to "My [ABBREV] Highlights"
-    ///   - description: Optional description
-    func createHighlightSet(name: String? = nil, description: String? = nil, translationId: String? = nil) throws -> HighlightSet {
+    private var firstSets: [LampExactID: Task<HighlightSet, Error>] = [:]
+
+    /// A cold library may have to list its files before it can rule out
+    /// a dictionary with this ID. Only publish the choice back on main.
+    func createHighlightSet(
+        name: String? = nil, description: String? = nil, translationId: String? = nil,
+        database: ModuleDatabase = .shared
+    ) async throws -> HighlightSet {
         guard let translationId = translationId ?? currentTranslationId else {
             throw HighlightError.noTranslationSelected
         }
+        let previousSet = activeSetId
+        let set = try await Self.makeSet(name: name, description: description, translationId: translationId, database: database)
+        guard database.isAppDatabase else { return set }
 
-        // Get translation abbreviation for readable module ID and default name
-        let translationAbbrev: String
-        let translationAbbrevUpper: String
-        if let translation = try? TranslationDatabase.shared.getTranslation(id: translationId) {
-            translationAbbrev = translation.abbreviation.lowercased()
-            translationAbbrevUpper = translation.abbreviation.uppercased()
-        } else {
-            translationAbbrev = translationId.lowercased()
-            translationAbbrevUpper = translationId.uppercased()
+        // Include the new set without taking the reader away from a choice
+        // made while the library was loading.
+        if LampExactID.same(translationId, currentTranslationId) {
+            if !availableSets.contains(where: { $0.id == set.id }) {
+                let index = availableSets.firstIndex { LampExactID(set.name) < LampExactID($0.name) }
+                availableSets.insert(set, at: index ?? availableSets.endIndex)
+            }
+            if LampExactID.same(activeSetId, previousSet) {
+                activeSetId = set.id
+                highlightsByVerse = [:]
+                cachedChapters = shownChapters
+                cachedSetId = set.id
+                savePreferences()
+            }
         }
 
-        // Use provided name or generate default with translation abbreviation
-        let setName = name ?? "My \(translationAbbrevUpper) Highlights"
-
-        // Create module ID like "kjv-highlights" or "kjv-highlights-2" if one exists
-        var moduleId = "\(translationAbbrev)-highlights"
-        var counter = 1
-        while try ModuleDatabase.shared.registry.contains(id: moduleId) {
-            counter += 1
-            moduleId = "\(translationAbbrev)-highlights-\(counter)"
-        }
-
-        let now = Int(Date().timeIntervalSince1970)
-
-        let module = Module(
-            id: moduleId,
-            type: .highlights,
-            name: setName,
-            description: description,
-            author: nil,
-            version: nil,
-            filePath: "\(moduleId).lamp",
-            fileHash: nil,
-            lastSynced: nil,
-            isEditable: true,
-            keyType: nil,
-            seriesFull: nil,
-            seriesAbbrev: nil,
-            seriesId: nil,
-            createdAt: now,
-            updatedAt: now
-        )
-
-        try ModuleDatabase.shared.saveModule(module)
-
-        // Create highlight set
-        let set = HighlightSet(
-            id: UUID().uuidString,
-            moduleId: moduleId,
-            name: setName,
-            description: description,
-            // The ID the translation had first, as every device records it,
-            // so a set made here and one made on the Mac agree (core's rule).
-            translationId: LampTranslationID.original(translationId),
-            created: now,
-            lastModified: now
-        )
-
-        try ModuleDatabase.shared.saveHighlightSet(set)
-
-        // Refresh available sets and make it the active one, if the reader
-        // is still in the translation it was made for
-        if translationId == currentTranslationId {
-            loadSetsForTranslation(translationId)
-            activeSetId = set.id
-            // Nothing in it yet: the shown chapter's highlights are those
-            // added from here on.
-            highlightsByVerse = [:]
-            cachedChapters = shownChapters
-            cachedSetId = set.id
-            savePreferences()
-        }
-
-        // Sync the new module to cloud
         Task {
             do {
-                try await ModuleSyncManager.shared.exportModule(id: moduleId)
-                print("[HighlightManager] Synced new highlights module: \(moduleId)")
+                try await ModuleSyncManager.shared.exportModule(id: set.moduleId)
+                print("[HighlightManager] Synced new highlights module: \(set.moduleId)")
             } catch {
                 print("[HighlightManager] Failed to sync new highlights module: \(error)")
             }
         }
-
         return set
+    }
+
+    @concurrent nonisolated private static func makeSet(
+        name: String?, description: String?, translationId: String, database: ModuleDatabase
+    ) async throws -> HighlightSet {
+        let translation = try? database.isAppDatabase
+            ? TranslationDatabase.shared.getTranslation(id: translationId)
+            : database.getTranslation(id: translationId)
+        let abbreviation = translation?.abbreviation ?? translationId
+        let setName = name ?? "My \(abbreviation.uppercased()) Highlights"
+        let base = "\(abbreviation.lowercased())-highlights"
+        while true {
+            let moduleId = try await database.registry.availableID(base: base)
+            let now = Int(Date().timeIntervalSince1970)
+            let module = Module(
+                id: moduleId, type: .highlights, name: setName, description: description,
+                filePath: "\(moduleId).lamp", isEditable: true, createdAt: now, updatedAt: now
+            )
+            // Both devices record the translation's original ID.
+            let set = HighlightSet(
+                moduleId: moduleId, name: setName, description: description,
+                translationId: LampTranslationID.original(translationId), created: now, lastModified: now
+            )
+            try Task.checkCancellation()
+            if try database.createHighlightSet(set, module: module) { return set }
+        }
     }
 
     /// Delete a highlight set
@@ -336,26 +309,30 @@ class HighlightManager: ObservableObject {
 
     /// The target with a set to save to, made for its translation if it
     /// has none: several highlights saved together go to one set.
-    func resolved(_ target: Target) throws -> Target {
+    func resolved(_ target: Target) async throws -> Target {
         if target.setId != nil { return target }
-        let set = try createHighlightSet(translationId: target.translationId)
-        return Target(setId: set.id, translationId: target.translationId)
-    }
-
-    /// Add a highlight to the active set (auto-creates a default set if none exists)
-    @discardableResult
-    func addHighlight(ref: Int, startChar: Int, endChar: Int, to target: Target? = nil) throws -> HighlightEntry {
-        try addHighlight(ref: ref, startChar: startChar, endChar: endChar, style: selectedStyle, color: selectedColor, to: target)
-    }
-
-    /// Add a highlight with explicit style and color (used when splitting
-    /// highlights), to the target's set, or the active one
-    @discardableResult
-    func addHighlight(ref: Int, startChar: Int, endChar: Int, style: HighlightStyle, color: HighlightColor, to target: Target? = nil) throws -> HighlightEntry {
-        // Auto-create a default highlight set if none exists
-        guard let setId = try resolved(target ?? self.target).setId else {
-            throw HighlightError.noActiveSet
+        guard let translationId = target.translationId else { throw HighlightError.noTranslationSelected }
+        // Two marks made while the library loads belong to the same first set.
+        let key = LampExactID(translationId)
+        let creation: Task<HighlightSet, Error>
+        if let pending = firstSets[key] {
+            creation = pending
+        } else {
+            creation = Task {
+                defer { firstSets[key] = nil }
+                return try await createHighlightSet(translationId: translationId)
+            }
+            firstSets[key] = creation
         }
+        let set = try await creation.value
+        return Target(setId: set.id, translationId: translationId)
+    }
+
+    /// A split always stays in the original highlight's set. New marks
+    /// resolve their target once before making any changes.
+    @discardableResult
+    func addHighlight(ref: Int, startChar: Int, endChar: Int, style: HighlightStyle, color: HighlightColor, to target: Target) throws -> HighlightEntry {
+        guard let setId = target.setId else { throw HighlightError.noActiveSet }
 
         var highlight = HighlightEntry(
             setId: setId,
@@ -386,8 +363,7 @@ class HighlightManager: ObservableObject {
     /// drawn over; one that only overlaps it stays beneath (the Mac's rule).
     @discardableResult
     func mark(_ spans: [HighlightSpan], style: HighlightStyle, color: HighlightColor, to target: Target) throws -> [HighlightEntry] {
-        guard let setId = try resolved(target).setId else { throw HighlightError.noActiveSet }
-        let target = Target(setId: setId, translationId: target.translationId)
+        guard let setId = target.setId else { throw HighlightError.noActiveSet }
         var made: [HighlightEntry] = []
         for span in spans {
             for covered in try highlights(setId: setId, ref: span.ref) where covered.sc >= span.sc && covered.ec <= span.ec {
@@ -429,30 +405,38 @@ class HighlightManager: ObservableObject {
         }
         guard textLength > 0 else { return }
 
-        do {
-            // Check for existing highlights on this verse, in the target's
-            // set: the cache may show another by now
-            let resolvedTarget = try resolved(target)
-            let existing: [HighlightEntry]
-            if resolvedTarget.setId == cachedSetId {
-                existing = highlightsByVerse[ref] ?? []
-            } else {
-                let (_, chapter, book) = splitVerseId(ref)
-                existing = try ModuleDatabase.shared
-                    .getHighlights(setId: resolvedTarget.setId ?? "", book: book, chapter: chapter)
-                    .filter { $0.ref == ref }
+        let style = selectedStyle
+        let color = selectedColor
+        Task {
+            do {
+                let resolvedTarget = try await resolved(target)
+                try toggleVerse(ref, length: textLength, style: style, color: color, target: resolvedTarget)
+            } catch {
+                print("[HighlightManager] Error highlighting verse: \(error)")
             }
-            if existing.contains(where: { $0.sc == 0 && $0.ec >= textLength - 1 }) {
-                // Already fully highlighted - remove it (toggle behavior)
-                for highlight in existing.filter({ $0.sc == 0 && $0.ec >= textLength - 1 }) {
-                    try removeHighlight(highlight)
-                }
-            } else {
-                // Add highlight for entire verse
-                try addHighlight(ref: ref, startChar: 0, endChar: textLength, to: resolvedTarget)
+        }
+    }
+
+    private func toggleVerse(_ ref: Int, length textLength: Int, style: HighlightStyle, color: HighlightColor, target resolvedTarget: Target) throws {
+        // Check for existing highlights on this verse, in the target's
+        // set: the cache may show another by now
+        let existing: [HighlightEntry]
+        if resolvedTarget.setId == cachedSetId {
+            existing = highlightsByVerse[ref] ?? []
+        } else {
+            let (_, chapter, book) = splitVerseId(ref)
+            existing = try ModuleDatabase.shared
+                .getHighlights(setId: resolvedTarget.setId ?? "", book: book, chapter: chapter)
+                .filter { $0.ref == ref }
+        }
+        if existing.contains(where: { $0.sc == 0 && $0.ec >= textLength - 1 }) {
+            // Already fully highlighted - remove it (toggle behavior)
+            for highlight in existing.filter({ $0.sc == 0 && $0.ec >= textLength - 1 }) {
+                try removeHighlight(highlight)
             }
-        } catch {
-            print("[HighlightManager] Error highlighting verse: \(error)")
+        } else {
+            // Add highlight for entire verse
+            try addHighlight(ref: ref, startChar: 0, endChar: textLength, style: style, color: color, to: resolvedTarget)
         }
     }
 

@@ -1454,7 +1454,7 @@ class ModuleSyncManager: ObservableObject {
             try db.execute(sql: "DELETE FROM translations WHERE id = ?", arguments: [id])
 
         case .commentary:
-            let oldSeriesID = try Module.fetchOne(db, key: id)?.seriesId
+            let oldSeriesID = try ModuleRegistry.oldModule(id: id, excluding: [], in: db)?.seriesId
             let seriesMemberCount = try oldSeriesID.flatMap { seriesID in
                 try Int.fetchOne(
                     db,
@@ -1471,7 +1471,7 @@ class ModuleSyncManager: ObservableObject {
             }
 
         case .dictionary, .book:
-            if try Module.fetchOne(db, key: id) == nil {
+            if try ModuleRegistry.oldModule(id: id, excluding: [], in: db) == nil {
                 try Module(
                     id: id, type: type, name: id, filePath: filePath,
                     fileHash: nil, isEditable: false

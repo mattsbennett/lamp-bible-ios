@@ -14,6 +14,7 @@ import os
 /// Bundled modules have their own registry in BundledModuleDatabase.
 struct ModuleRegistry {
     let database: ModuleDatabase
+    private static let logger = Logger(subsystem: "com.neus.Lamp-Bible", category: "ModuleRegistry")
 
     func getModule(id: String) throws -> Module? {
         let dictionaries = database.dictionaries
@@ -22,9 +23,12 @@ struct ModuleRegistry {
     }
 
     func oldModule(id: String, excluding claims: Set<ModuleType>) throws -> Module? {
-        try database.read { db in
-            try Module.filter(Column("id") == id && !claims.map(\.rawValue).contains(Column("type"))).fetchOne(db)
-        }
+        try database.read { try Self.oldModule(id: id, excluding: claims, in: $0) }
+    }
+
+    // Replacement needs the row it is about to change in the same transaction.
+    static func oldModule(id: String, excluding claims: Set<ModuleType>, in db: Database) throws -> Module? {
+        try Module.filter(Column("id") == id && !claims.map(\.rawValue).contains(Column("type"))).fetchOne(db)
     }
 
     func getAllModules(type: ModuleType? = nil) throws -> [Module] {
@@ -33,11 +37,19 @@ struct ModuleRegistry {
             return try database.read { try Module.filter(Column("type") == type.rawValue).fetchAll($0) }
         }
         let dictionaries = database.dictionaries
-        return try oldModules(excluding: [.dictionary]) + dictionaries.getAllModules()
+        var modules = try oldModules(excluding: [.dictionary])
+        do {
+            modules += try dictionaries.getAllModules()
+        } catch {
+            if error is CancellationError { throw error }
+            try Task.checkCancellation()
+            Self.logger.error("Could not list dictionaries: \(PhoneLibrary.errorCase(error), privacy: .public)")
+        }
+        try Task.checkCancellation()
+        return modules
     }
 
-    // A creation check needs IDs, even if an installed database is
-    // unreadable. A main-thread editor may use the published file list.
+    // A creation check needs IDs, even if an installed database is unreadable.
     func contains(id: String) throws -> Bool {
         let claims = database.claimedKinds
         if claims.contains(.dictionary), try database.claimedModules(in: claims).contains(where: {
@@ -46,6 +58,19 @@ struct ModuleRegistry {
         return try database.read { db in
             try Module.filter(Column("id") == id && !claims.map(\.rawValue).contains(Column("type"))).fetchCount(db) > 0
         }
+    }
+
+    @concurrent func availableID(base: String) async throws -> String {
+        try Task.checkCancellation()
+        var id = base
+        var counter = 1
+        while try contains(id: id) {
+            try Task.checkCancellation()
+            counter += 1
+            id = "\(base)-\(counter)"
+        }
+        try Task.checkCancellation()
+        return id
     }
 
     // The pass gathers claimed files separately. Preflight must be able
@@ -4038,6 +4063,20 @@ class ModuleDatabase {
     }
 
     // MARK: - Highlight Set CRUD
+
+    /// Publish the module and its first set together. If another writer
+    /// took the ID during the search, choose again instead of overwriting it.
+    func createHighlightSet(_ set: HighlightSet, module: Module) throws -> Bool {
+        try dbQueue.write { db in
+            guard try ModuleRegistry.oldModule(id: module.id, excluding: claimedKinds, in: db) == nil else {
+                return false
+            }
+            try module.save(db)
+            try set.insert(db)
+            try Self.recordPersonalPresence(db, .highlightSet, set.id)
+            return true
+        }
+    }
 
     /// Save a highlight set
     func saveHighlightSet(_ set: HighlightSet) throws {

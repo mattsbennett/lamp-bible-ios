@@ -178,6 +178,75 @@ final class DictionaryReadsTests: XCTestCase {
         }
     }
 
+    @MainActor func testHighlightCreationBeforeFirstListingAvoidsClaimedDictionary() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let json = #"""
+            {"meta":{"schemaVersion":"3.1","id":"demo-highlights","type":"dictionary",
+                     "name":"Themes","keyType":"headword","language":"english"},
+             "entries":[{"key":"light","lemma":"Light",
+                         "blocks":[{"type":"paragraph","content":{"text":"The first light."}}]}]}
+            """#
+        let compiled = try LampModuleCompiler().compile(
+            data: Data(json.utf8), sourceFilename: "demo-highlights.json",
+            destinationURL: store.documentsURL.appendingPathComponent("demo-highlights.lamp")
+        )
+        _ = try await store.phone.conversionLibrary.install(from: compiled.outputURL)
+        try store.write { try store.recordClaim(.dictionary, in: $0) }
+        try store.saveModule(Module(id: "demo-highlights-2", type: .notes, name: "Notes", filePath: "notes.lamp"))
+        XCTAssertNil(store.phone.installedModuleFiles)
+        XCTAssertTrue(store.isClaimed(.dictionary))
+        let set = try await HighlightManager.shared.createHighlightSet(translationId: "DEMO", database: store)
+        XCTAssertEqual(set.moduleId, "demo-highlights-3")
+        XCTAssertEqual(try store.getHighlightSet(id: set.id)?.moduleId, set.moduleId)
+        let module = try XCTUnwrap(store.registry.getModule(id: set.moduleId))
+        XCTAssertEqual(module.type, .highlights)
+        var competing = set
+        competing.id = UUID().uuidString
+        XCTAssertFalse(try store.createHighlightSet(competing, module: module))
+        XCTAssertNil(try store.getHighlightSet(id: competing.id))
+    }
+
+    private func brokenListing() throws -> ModuleDatabase {
+        let store = try UserModulesFixture.empty(in: self)
+        try store.write { try store.recordClaim(.dictionary, in: $0) }
+        let root = store.phone.library.rootURL
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try Data().write(to: root.appendingPathComponent("Modules"))
+        return store
+    }
+
+    func testFailedDictionaryListingKeepsOtherModuleKinds() async throws {
+        let store = try brokenListing()
+        try store.saveModule(Module(id: "study", type: .notes, name: "Study", filePath: "study.lamp"))
+        try store.saveModule(Module(id: "daily", type: .devotional, name: "Daily", filePath: "daily.lamp"))
+        XCTAssertThrowsError(try store.registry.getAllModules(type: .dictionary))
+        XCTAssertEqual(try store.registry.getAllModules().map(\.id).sorted(), ["daily", "study"])
+    }
+
+    @MainActor func testCreateModuleReportsFailedCheckAndChangedDetails() async throws {
+        let draft = CreateModuleView.Draft(type: .notes, name: "Study", description: "Café")
+        let broken = try brokenListing()
+        do {
+            _ = try await draft.checkedModule(database: broken) { draft }
+            XCTFail("Created without checking installed IDs")
+        } catch {
+            XCTAssertFalse(error.localizedDescription.isEmpty)
+        }
+        let store = try UserModulesFixture.empty(in: self)
+        for changed in [
+            CreateModuleView.Draft(type: .devotional, name: draft.name, description: draft.description),
+            CreateModuleView.Draft(type: .notes, name: "Other", description: draft.description),
+            CreateModuleView.Draft(type: .notes, name: draft.name, description: "Cafe\u{301}")
+        ] {
+            do {
+                _ = try await draft.checkedModule(database: store) { changed }
+                XCTFail("Used an ID checked for different details")
+            } catch CreateModuleView.CreationError.detailsChanged {}
+        }
+        let module = try await draft.checkedModule(database: store) { draft }
+        XCTAssertEqual(module.id, "study")
+    }
+
     @MainActor func testLexiconAndStrongsDefinitionLoadOffMain() async throws {
         let store = try UserModulesFixture.settled(in: self)
         try await convert(store)
@@ -234,6 +303,7 @@ final class DictionaryReadsTests: XCTestCase {
             hook = { throw CancellationError() }
         }
         XCTAssertThrowsError(try reopened.dictionaries.getAllModules()) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertThrowsError(try reopened.registry.getAllModules()) { XCTAssertTrue($0 is CancellationError) }
         let search = ModuleSearch(database: reopened)
         XCTAssertThrowsError(try search.search(query: "light", filter: .init(types: [.dictionary]))) {
             XCTAssertTrue($0 is CancellationError)
