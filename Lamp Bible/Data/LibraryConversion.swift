@@ -13,7 +13,12 @@ import os
 /// resumes with the same server. We rejected marker-based refetch because an
 /// interrupted replacement could upload the stripped copy back to the server.
 struct LibraryConversion {
-    static let enabledKinds: [ModuleType] = []
+    // XCTest launches the app against its shared stores. Only fixtures should convert there.
+    static func productionKinds(in environment: [String: String]) -> [ModuleType] {
+        environment["XCTestConfigurationFilePath"] == nil ? [.quiz] : []
+    }
+
+    static let enabledKinds = productionKinds(in: ProcessInfo.processInfo.environment)
     static let live = LibraryConversion(
         database: .shared, phone: .shared,
         support: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0],

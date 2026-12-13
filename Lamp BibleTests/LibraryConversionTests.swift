@@ -112,18 +112,22 @@ final class LibraryConversionTests: XCTestCase {
         }
     }
 
-    func testProductionDoesNothing() async throws {
+    func testXCTestHostDisablesLaunchAndSettledPassConversion() {
         XCTAssertTrue(LibraryConversion.enabledKinds.isEmpty)
-        let (store, server, evidence) = try await agreed()
-        let support = store.documentsURL.appendingPathComponent("Unused")
-        var job = LibraryConversion(database: store, phone: PhoneLibrary(rootURL: support), support: support)
-        job.hook = { XCTFail("Unexpected step \($0)") }
-        await job.run(nil)
-        await job.synced(source: source, storage: evidence.storage, manifest: evidence.manifest)
-        XCTAssertFalse(store.isClaimed(.quiz))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: support.path))
-        let fetches = await server.fetches
-        XCTAssertEqual(fetches, [])
+        XCTAssertTrue(LibraryConversion.live.kinds.isEmpty)
+    }
+
+    func testProductionConvertsOnlyQuiz() async throws {
+        let kinds = LibraryConversion.productionKinds(in: [:])
+        XCTAssertEqual(kinds, [.quiz])
+        let (store, server, _) = try await agreed()
+        let support = store.documentsURL.appendingPathComponent("Support")
+        let job = LibraryConversion(database: store, phone: store.phone, support: support, kinds: kinds,
+                                    availableBytes: { _ in .max })
+        let before = try answers(job)
+        try await migrated(job, server)
+        XCTAssertEqual(store.claimedKinds, [.quiz])
+        try await verify(job, server: server, expected: before)
     }
 
     func testFetchAndRebuild() async throws {
