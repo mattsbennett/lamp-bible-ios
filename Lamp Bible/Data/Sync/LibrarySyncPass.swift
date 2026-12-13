@@ -1822,6 +1822,16 @@ extension LibrarySyncPass {
         passAgain = true
     }
 
+    // A refresh that found the gate occupied waits for two completions,
+    // including the launch conversion if that was holding it.
+    static func releaseGate(_ modules: ModuleSyncManager, schedule: () -> Void) {
+        modules.isSyncing = false
+        passesEnded += 1
+        guard passAgain else { return }
+        passAgain = false
+        schedule()
+    }
+
     /// The bundle revision this device last read or wrote at an endpoint, or
     /// nil while the endpoint still holds the archive.
     static func bundleRevision(for source: String, defaults: UserDefaults = .standard) -> String? {
@@ -1863,20 +1873,9 @@ extension LibrarySyncPass {
         }
         modules.isSyncing = true
         runningPassSettled = false
-        defer {
-            modules.isSyncing = false
-            passesEnded += 1
-            if passAgain {
-                passAgain = false
-                schedule(on: storage, after: 0)
-            }
-        }
+        defer { releaseGate(modules) { schedule(on: storage, after: 0) } }
 
         var pass = LibrarySyncPass(storage: storage, source: storage.librarySource)
-        var settledManifest: LampSyncLibraryManifest?
-        if !LibraryConversion.enabledKinds.isEmpty {
-            pass.onSettled = { settledManifest = $0 }
-        }
         pass.makeParticipants = { bundle, versions in
             try UserSettingsSyncManager.shared.bundleParticipants(
                 for: bundle, versions: versions.map(\.bundle), storage: storage
@@ -1888,25 +1887,38 @@ extension LibrarySyncPass {
         // Every pass, scheduled and polled ones too, says whether it got as
         // far as checking the library's files, for the missing-module marks.
         SyncCoordinator.shared.libraryCheckStarted(source: pass.source)
+        return try await pass.runIfMigrated(conversion: .live, knownArchiveRevision: archiveRevision)
+    }
+
+    // Keep the same pass and conversion wiring for a fixture with its own
+    // database, defaults, library and enabled kinds.
+    func runIfMigrated(conversion: LibraryConversion, knownArchiveRevision: String? = nil) async throws -> Outcome {
+        precondition(conversion.database === database)
+        var pass = self
+        var settledManifest: LampSyncLibraryManifest?
+        if !conversion.kinds.isEmpty {
+            pass.onSettled = { settledManifest = $0 }
+        }
         let outcome: Outcome
         do {
-            outcome = try await pass.run(knownArchiveRevision: archiveRevision)
+            try await conversion.recoverRefetches()
+            outcome = try await pass.run(knownArchiveRevision: knownArchiveRevision)
         } catch {
-            SyncCoordinator.shared.libraryCheckFailed(source: pass.source, reason: error.localizedDescription)
-            if !LibraryConversion.enabledKinds.isEmpty {
-                await LibraryConversion.live.failed(source: pass.source, error: error)
+            if database.isAppDatabase {
+                SyncCoordinator.shared.libraryCheckFailed(source: source, reason: error.localizedDescription)
             }
+            await conversion.failed(source: source, error: error)
             throw error
         }
         // What it installed or changed is in the indexes, not yet their lists.
-        await SearchIndexMaintenance.refreshWordLists()
+        if database.isAppDatabase { SearchIndexMaintenance.refreshWordLists() }
         switch outcome {
         case .synced(let revision, _):
-            remember(revision, for: pass.source)
+            Self.remember(revision, for: source, defaults: defaults)
             if let manifest = settledManifest {
-                await LibraryConversion.live.synced(source: pass.source, storage: storage, manifest: manifest)
+                await conversion.synced(source: source, storage: storage, manifest: manifest)
             }
-        case .notMigrated, .phoneLibrary: remember(nil, for: pass.source)
+        case .notMigrated, .phoneLibrary: Self.remember(nil, for: source, defaults: defaults)
         }
         print("[LibrarySync] \(outcome)")
         return outcome

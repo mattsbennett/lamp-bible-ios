@@ -58,10 +58,14 @@ class ModuleDatabase {
 
     /// A row in library_claims gives the library ownership of the kind.
     /// Readers can check ownership even from inside a database operation.
-    private let libraryClaims = OSAllocatedUnfairLock(initialState: Set<ModuleType>())
+    private struct Ownership {
+        var generation = UUID()
+        var claims: Set<ModuleType> = []
+    }
+    private let ownership = OSAllocatedUnfairLock(initialState: Ownership())
 
     func isClaimed(_ kind: ModuleType) -> Bool {
-        libraryClaims.withLock { $0.contains(kind) }
+        ownership.withLock { $0.claims.contains(kind) }
     }
 
     let conversionGate = LibraryConversion.Gate()
@@ -69,14 +73,18 @@ class ModuleDatabase {
     func recordClaim(_ kind: ModuleType, in db: Database) throws {
         try db.execute(sql: "INSERT INTO library_claims (kind, claimed_at) VALUES (?, ?)",
                        arguments: [kind.rawValue, Self.nowMilliseconds()])
+        let generation = self.generation
         db.afterNextTransaction(onCommit: { [weak self] _ in
-            self?.didCommitLibraryClaim(kind)
+            self?.didCommitLibraryClaim(kind, generation: generation)
         })
     }
 
     /// Call only after the transaction inserting the claim has committed.
-    func didCommitLibraryClaim(_ kind: ModuleType) {
-        libraryClaims.withLock { _ = $0.insert(kind) }
+    func didCommitLibraryClaim(_ kind: ModuleType, generation: UUID) {
+        ownership.withLock {
+            guard $0.generation == generation else { return }
+            $0.claims.insert(kind)
+        }
     }
 
     /// Writings deleted on this device since it launched, as the person
@@ -95,7 +103,7 @@ class ModuleDatabase {
     /// altogether. The change counters start again from zero with the file,
     /// and the same few writes reproduce the same count, so a count alone
     /// cannot tell a caller that. Found by a Codex review.
-    private(set) var generation = UUID()
+    var generation: UUID { ownership.withLock { $0.generation } }
 
     init(at url: URL, migrate: ((DatabaseQueue) throws -> Void)? = nil) throws {
         fileURL = url
@@ -193,7 +201,7 @@ class ModuleDatabase {
             return try String.fetchAll(db, sql: "SELECT kind FROM library_claims")
         }
         let claims = Set(kinds.compactMap(ModuleType.init(rawValue:)))
-        libraryClaims.withLock { $0 = claims }
+        ownership.withLock { $0.claims = claims }
     }
 
     private func openDatabase() throws {
@@ -207,9 +215,8 @@ class ModuleDatabase {
         // import's word lists, refreshed as it ends, set that up.
         config.defaultTransactionKind = .immediate
 
-        generation = UUID()
-        // Recovery and reset both start a new file with no claims.
-        libraryClaims.withLock { $0.removeAll() }
+        // A late commit from the old queue cannot claim the new file.
+        ownership.withLock { $0 = Ownership() }
         dbQueue = try DatabaseQueue(path: fileURL.path, configuration: config)
         try dbQueue.writeWithoutTransaction { db in
             try db.execute(sql: "PRAGMA journal_mode = WAL")

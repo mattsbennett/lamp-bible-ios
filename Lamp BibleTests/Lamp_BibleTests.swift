@@ -17749,7 +17749,7 @@ final class LibraryConversionPreflightTests: XCTestCase {
         XCTAssertEqual(lines.filter { $0.moduleID == "practice" }.map(\.publicText),
                        ["LIBRARY PREFLIGHT quiz module noRecord"])
         XCTAssertTrue(lines.contains(.init(publicText: "LIBRARY PREFLIGHT plan module pendingRevision", moduleID: "start")))
-        XCTAssertTrue(lines.contains(.init(publicText: "LIBRARY PREFLIGHT book module editableBook notSynced", moduleID: "guide")))
+        XCTAssertTrue(lines.contains(.init(publicText: "LIBRARY PREFLIGHT book module editableBook notSynced noRecord", moduleID: "guide")))
         XCTAssertFalse(lines.contains { $0.publicText.contains("guide") || $0.publicText.contains("practice") })
 
         let cloud = launch(store.fileURL, with: SyncSettings(backend: .icloudDrive)).map(\.publicText)
@@ -17968,7 +17968,7 @@ final class LibraryConversionPreflightTests: XCTestCase {
         }
     }
 
-    func testSkippedInstallationsDoNotNeedPathsOrRecords() throws {
+    func testSkippedInstallationsCheckCanonicalPaths() throws {
         let store = try settled()
         try store.write { db in
             try db.execute(sql: """
@@ -17983,10 +17983,20 @@ final class LibraryConversionPreflightTests: XCTestCase {
         }
         let all = try reports(store)
         XCTAssertEqual(all.flatMap(\.notSynced), ["start", "roots", "guide", "HEB1", "local"])
-        XCTAssertTrue(all.flatMap(\.blockers).isEmpty)
-        XCTAssertTrue(all.flatMap(\.unrecorded).isEmpty)
-        XCTAssertTrue(all.flatMap(\.needsPass).isEmpty)
+        XCTAssertEqual(all.flatMap(\.blockers), [.pendingRevision])
+        XCTAssertEqual(all.flatMap(\.unrecorded), ["local"])
+        XCTAssertEqual(all.flatMap(\.needsPass), ["local"])
         XCTAssertEqual(all.flatMap(\.editableBooks), ["guide"])
+
+        let path = "Translations/local.lamp"
+        let deleted = try LampSyncLibraryManifest().removing(path, at: 123, revision: "old")
+        for (server, reason) in [
+            (Preflight.Server(manifest: deleted, listedPaths: []), Preflight.Blocker.tombstoned),
+            (Preflight.Server(manifest: .init(), listedPaths: [LampExactID(path)]), .listedWithoutRecord)
+        ] {
+            let reports = try reports(store, server: server)
+            XCTAssertEqual(reports.first { $0.kind == .translation }?.blockers, [reason])
+        }
     }
 
     func testRecordsUseNewestCanonicalSpellingWhilePathsStayExact() throws {
