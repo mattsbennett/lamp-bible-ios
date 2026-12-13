@@ -950,7 +950,7 @@ struct DevotionalView: View {
         .task(id: moduleId) {
             let id = moduleId
             writingIsEditable = await Task.detached(priority: .utility) {
-                (try? ModuleDatabase.shared.getModule(id: id))?.isEditable ?? false
+                (try? ModuleDatabase.shared.registry.getModule(id: id))?.isEditable ?? false
             }.value
         }
         .onReceive(NotificationCenter.default.publisher(for: .presentationDecksDidChange)) { _ in

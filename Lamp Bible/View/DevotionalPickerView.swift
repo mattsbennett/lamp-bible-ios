@@ -432,7 +432,7 @@ struct DevotionalPickerView: View {
         Task {
             do {
                 let pending = try await WritingImporter.plan(urls, access: access)
-                if let modules = try? ModuleDatabase.shared.getAllModules(type: .devotional) {
+                if let modules = try? ModuleDatabase.shared.registry.getAllModules(type: .devotional) {
                     devotionalModules = modules
                 }
                 pendingWritingImport = pending
@@ -835,7 +835,7 @@ struct DevotionalPickerView: View {
                 try await ModuleSyncManager.shared.ensureDefaultDevotionalsModule()
 
                 let loaded = try await Task.detached(priority: .userInitiated) {
-                    let modules = try ModuleDatabase.shared.getAllModules(type: .devotional)
+                    let modules = try ModuleDatabase.shared.registry.getAllModules(type: .devotional)
                     // If the selected module doesn't exist, fall back to first available
                     let moduleId = modules.contains(where: { $0.id == requestedModuleId })
                         ? requestedModuleId

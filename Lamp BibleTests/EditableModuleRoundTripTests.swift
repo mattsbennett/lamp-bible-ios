@@ -221,7 +221,7 @@ final class EditableModuleRoundTripTests: XCTestCase {
         for (offset, id) in ["note-a", "note-b", "note-c"].enumerated() {
             try saveNote(id: id, verseId: 43_001_001 + offset)
         }
-        let module = try XCTUnwrap(database.getModule(id: moduleId))
+        let module = try XCTUnwrap(database.registry.getModule(id: moduleId))
         let export = { [self] in digest(try ModuleSyncManager.shared.exportNoteModuleToSQLite(module)) }
         let first = try export()
         XCTAssertEqual(try export(), first)
@@ -244,7 +244,7 @@ final class EditableModuleRoundTripTests: XCTestCase {
         // Three that start at the same place, which the old order left to storage.
         let tied = try database.saveHighlight(HighlightEntry(setId: setId, ref: 43_003_016, sc: 0, ec: 4))
         _ = try database.saveHighlight(HighlightEntry(setId: setId, ref: 43_003_016, sc: 0, ec: 30))
-        let module = try XCTUnwrap(database.getModule(id: moduleId))
+        let module = try XCTUnwrap(database.registry.getModule(id: moduleId))
         let export = { [self] in digest(try ModuleSyncManager.shared.exportHighlightModuleToSQLite(module)) }
         let first = try export()
         XCTAssertEqual(try export(), first)

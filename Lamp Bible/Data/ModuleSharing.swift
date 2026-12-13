@@ -194,7 +194,7 @@ enum ModuleSharing {
         let database = ModuleDatabase.shared
         let records = try database.libraryRecords(source: endpoint.librarySource)
         let recorded = records.sources[endpoint.librarySource]?.files ?? [:]
-        return Library(store: endpoint, recorded: Array(recorded.keys), installed: database,
+        return Library(store: endpoint, recorded: Array(recorded.keys), installed: database.registry,
                        folder: FileManager.default.temporaryDirectory)
     }
 
@@ -448,7 +448,15 @@ enum ModuleSharing {
     }
 }
 
-extension ModuleDatabase: ModuleSharing.InstalledFiles {}
+extension ModuleRegistry: ModuleSharing.InstalledFiles {
+    func getAllTranslations(bundledOnly: Bool?) throws -> [TranslationModule] {
+        try database.getAllTranslations(bundledOnly: bundledOnly)
+    }
+
+    func installedPlanFiles() throws -> [(id: String, filePath: String, fileHash: String?)] {
+        try database.installedPlanFiles()
+    }
+}
 
 /// Shares one module or a whole series from the list or a detail sheet.
 @MainActor

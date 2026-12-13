@@ -2963,7 +2963,7 @@ struct LexiconLookup {
 
         do {
             // Get all dictionary modules
-            let modules = try database.getAllModules(type: .dictionary)
+            let modules = try database.registry.getAllModules(type: .dictionary)
 
             for module in modules where DictionaryKeyRule.answers(num, keyType: module.keyType) {
                 if let dictEntry = try database.read({ db in
@@ -3017,7 +3017,7 @@ struct LexiconLookup {
     /// Look up a user dictionary entry by its lexicon ID (e.g., "CWSD_G1234" or entry ID)
     static func lookupUserDictionary(_ lexiconId: String, in source: String? = nil) -> LexiconEntry? {
         let db = ModuleDatabase.shared
-        let userModules = (try? db.getAllModules(type: .dictionary)) ?? []
+        let userModules = (try? db.registry.getAllModules(type: .dictionary)) ?? []
         let bundledDb = BundledModuleDatabase.shared
         let bundled = bundledDb.lexicons()
 

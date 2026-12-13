@@ -1302,7 +1302,7 @@ struct ModuleManagerView: View {
         var userDictionariesBySeries: [String: [DisplayModule]] = [:]
 
         do {
-            let userModules = try database.getAllModules()
+            let userModules = try database.registry.getAllModules()
             for module in userModules {
                 // Skip commentary modules - they're shown grouped by series
                 if module.type == .commentary {
@@ -1471,7 +1471,7 @@ struct ModuleManagerView: View {
             let sets = try database.getAllHighlightSets()
             for set in sets {
                 // Get the module for this highlight set
-                guard let module = try database.getModule(id: set.moduleId) else { continue }
+                guard let module = try database.registry.getModule(id: set.moduleId) else { continue }
 
                 // Get translation name
                 let translationName: String
@@ -1570,7 +1570,7 @@ struct ModuleManagerView: View {
             }
 
             // Verify save
-            if let savedModule = try database.getModule(id: module.id) {
+            if let savedModule = try database.registry.getModule(id: module.id) {
                 print("[ModuleManager] Verified saved: name=\(savedModule.name), description=\(savedModule.description ?? "nil")")
             }
 
@@ -3145,7 +3145,7 @@ struct CreateModuleView: View {
             // Check if ID exists and increment if needed
             var moduleId = baseId
             var counter = 1
-            while (try? ModuleDatabase.shared.getModule(id: moduleId)) != nil {
+            while (try? ModuleDatabase.shared.registry.getModule(id: moduleId)) != nil {
                 counter += 1
                 moduleId = "\(baseId)-\(counter)"
             }

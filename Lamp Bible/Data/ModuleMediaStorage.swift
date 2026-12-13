@@ -18,13 +18,17 @@ class ModuleMediaStorage {
 
     private let fileManager = FileManager.default
 
-    private init() {}
+    private let documentsURL: URL?
+
+    init(documentsURL: URL? = nil) {
+        self.documentsURL = documentsURL
+    }
 
     // MARK: - Directory Management
 
     /// Base directory for all module media cache
     private var mediaBaseDirectory: URL {
-        let docs = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let docs = documentsURL ?? fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
         return docs.appendingPathComponent("ModuleMediaCache")
     }
 

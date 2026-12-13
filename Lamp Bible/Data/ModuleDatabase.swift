@@ -11,7 +11,31 @@ import LampCore
 import LampModuleKit
 import os
 
+/// The registry of user modules, in the order the store returns them.
+/// Bundled modules have their own registry in BundledModuleDatabase.
+struct ModuleRegistry {
+    let database: ModuleDatabase
+
+    func getModule(id: String) throws -> Module? {
+        try database.read { db in
+            try Module.fetchOne(db, key: id)
+        }
+    }
+
+    func getAllModules(type: ModuleType? = nil) throws -> [Module] {
+        try database.read { db in
+            if let type = type {
+                return try Module.filter(Column("type") == type.rawValue).fetchAll(db)
+            } else {
+                return try Module.fetchAll(db)
+            }
+        }
+    }
+}
+
 class ModuleDatabase {
+    var registry: ModuleRegistry { ModuleRegistry(database: self) }
+
     private static let defaultURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("usermodules.db")
     static let shared: ModuleDatabase = {
@@ -24,9 +48,10 @@ class ModuleDatabase {
 
     /// Where the database lives, for maintenance that works on its own connection.
     let fileURL: URL
+    var documentsURL: URL { fileURL.deletingLastPathComponent() }
     let readOnly: Bool
     private(set) var setAsideFolder: URL?
-    private let isAppDatabase: Bool
+    let isAppDatabase: Bool
     private let migrate: ((DatabaseQueue) throws -> Void)?
 
     private var dbQueue: DatabaseQueue!
@@ -2632,22 +2657,6 @@ class ModuleDatabase {
             try Self.deleteAllEntriesForModule(moduleId: id, in: db)
             try Self.deleteModule(id: id, in: db)
             return true
-        }
-    }
-
-    func getModule(id: String) throws -> Module? {
-        try dbQueue.read { db in
-            try Module.fetchOne(db, key: id)
-        }
-    }
-
-    func getAllModules(type: ModuleType? = nil) throws -> [Module] {
-        try dbQueue.read { db in
-            if let type = type {
-                return try Module.filter(Column("type") == type.rawValue).fetchAll(db)
-            } else {
-                return try Module.fetchAll(db)
-            }
         }
     }
 

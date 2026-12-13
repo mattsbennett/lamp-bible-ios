@@ -211,7 +211,7 @@ struct HighlightThemesListView: View {
 
     private func scheduleSyncForSet() {
         // Trigger sync for the highlight module
-        if let module = try? ModuleDatabase.shared.getModule(id: set.moduleId) {
+        if let module = try? ModuleDatabase.shared.registry.getModule(id: set.moduleId) {
             Task {
                 try? await ModuleSyncManager.shared.exportModule(id: module.id)
             }

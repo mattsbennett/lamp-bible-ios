@@ -234,7 +234,7 @@ final class DevotionalModuleRoundTripTests: XCTestCase {
 
         try await publishAndPullBack()
 
-        let module = try XCTUnwrap(try database.getModule(id: moduleId))
+        let module = try XCTUnwrap(try database.registry.getModule(id: moduleId))
         XCTAssertEqual(module.name, "Round trip")
         XCTAssertEqual(module.description, "A module that goes out and comes back")
         XCTAssertTrue(module.isEditable)
@@ -249,7 +249,7 @@ final class DevotionalModuleRoundTripTests: XCTestCase {
             // Untitled drafts on one date: tied on everything a reader sorts by.
             try saveEntry(id: id, title: "", contentJson: body)
         }
-        let module = try XCTUnwrap(database.getModule(id: moduleId))
+        let module = try XCTUnwrap(database.registry.getModule(id: moduleId))
         let digest = { (data: Data) in SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
         let export = { digest(try ModuleSyncManager.shared.exportDevotionalModuleToSQLite(module)) }
         let first = try export()

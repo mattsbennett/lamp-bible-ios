@@ -308,7 +308,7 @@ struct ContentView: View {
               dropFolderImport == nil, !showingDevotionalImport, deepLinkManager.moduleImports.isIdle else { return }
         do {
             try await ModuleSyncManager.shared.ensureDefaultDevotionalsModule()
-            devotionalModules = try ModuleDatabase.shared.getAllModules(type: .devotional)
+            devotionalModules = try ModuleDatabase.shared.registry.getAllModules(type: .devotional)
         } catch {
             devotionalModules = []
         }
@@ -323,7 +323,7 @@ struct ContentView: View {
     @concurrent nonisolated private static func writingDestinations() async -> [Module] {
         do {
             try await ModuleSyncManager.shared.ensureDefaultDevotionalsModule()
-            return try ModuleDatabase.shared.getAllModules(type: .devotional)
+            return try ModuleDatabase.shared.registry.getAllModules(type: .devotional)
         } catch {
             return []
         }

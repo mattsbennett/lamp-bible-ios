@@ -235,7 +235,7 @@ class ModuleSearch {
         }
 
         do {
-            let userModules = try database.getAllModules()
+            let userModules = try database.registry.getAllModules()
 
             // Get series info for commentary modules
             let commentarySeriesInfo = getCommentarySeriesInfo()

@@ -223,7 +223,7 @@ struct ModuleSettingsView: View {
             .map { (key: $0.lexiconKey, name: $0.shortName) }
 
         // Discover user dictionary modules with matching keyType
-        if let modules = try? ModuleDatabase.shared.getAllModules(type: .dictionary) {
+        if let modules = try? ModuleDatabase.shared.registry.getAllModules(type: .dictionary) {
             for module in modules {
                 if module.keyType == "strongs-\(language)" {
                     available.append((key: "user-\(module.id)", name: module.name))

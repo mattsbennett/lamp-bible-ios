@@ -125,7 +125,7 @@ extension ModuleSyncManager {
     /// Puts this device's export of an editable module on the shelf, with any
     /// attachments its writings name, as the pass sends them.
     func publish(moduleId: String, to storage: ShelfStorage) async throws {
-        guard let module = try ModuleDatabase.shared.getModule(id: moduleId) else {
+        guard let module = try ModuleDatabase.shared.registry.getModule(id: moduleId) else {
             throw ModuleSyncError.moduleNotFound(moduleId)
         }
         let data: Data
