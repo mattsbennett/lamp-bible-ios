@@ -88,6 +88,7 @@ enum LibraryConversionPreflight {
     enum Blocker: String {
         case backendTransition, pendingPublication, pendingManifestChange, hasStoredWork
         case missingAgeGroups, duplicateQuestions
+        case missingDuration, missingReadingsJSON
         case idCollision, invalidID, pathMismatch, pendingRevision, tombstoned, listedWithoutRecord, missingOnServer, lowSpace
 
         var settlesByPass: Bool {
@@ -272,6 +273,9 @@ enum LibraryConversionPreflight {
                         if try ModuleRebuild.duplicateQuestions(id, in: db, schema: "main") {
                             module.blockers.append(.duplicateQuestions)
                         }
+                    }
+                    if kind == .plan, let column = try ModuleRebuild.missingPlanColumn(id, in: db, schema: "main") {
+                        module.blockers.append(column == "duration" ? .missingDuration : .missingReadingsJSON)
                     }
                     let bytes = try estimate(db, kind: kind, id: id)
                     report.estimatedBytes += bytes

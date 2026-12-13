@@ -6,12 +6,13 @@
 //
 
 import SwiftUI
+import LampModuleKit
 
 /// Which plans are followed, and the user's own plans made, kept and
 /// deleted: Lamp's plans in one group, the user's in another.
 struct PlanPickerView: View {
     @Environment(\.dismiss) var dismiss
-    @State private var userSettings = UserDatabase.shared.getSettings()
+    @State private var userSettings = UserSettings()
     @State private var bundledPlans: [Plan] = []
     @State private var userPlans: [Plan] = []
     @State private var showsNewPlan = false
@@ -23,7 +24,7 @@ struct PlanPickerView: View {
     @State private var completedReadingIds: Set<String> = []
     /// How many readings each plan has on each day of this week, Monday
     /// first, read with the plans rather than with every render of a card.
-    @State private var weekReadingCounts: [String: [Int]] = [:]
+    @State private var weekReadingCounts: [LampExactID: [Int]] = [:]
     /// The Monday the counts are for: a picker left open into a new week
     /// mustn't lay last week's counts over this week's days.
     @State private var weekReadingCountsStart: Date?
@@ -53,8 +54,7 @@ struct PlanPickerView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .userDatabaseDidChange)) { _ in
-            userSettings = UserDatabase.shared.getSettings()
-            Task { await reloadCompletedReadings() }
+            Task { await reloadProgress() }
         }
         .navigationDestination(isPresented: $showsNewPlan) {
             NewPlanView { _ in
@@ -63,7 +63,7 @@ struct PlanPickerView: View {
             }
         }
         .sheet(item: $infoPlan) { plan in
-            PlanInfoSheet(plan: plan)
+            PlanInfoSheet(plan: plan, isFollowed: userSettings.isPlanSelected(plan.id))
         }
         .confirmationDialog(
             "Delete “\(planToDelete?.name ?? "")”?",
@@ -105,7 +105,7 @@ struct PlanPickerView: View {
         List {
             // Worded and marked as modules and search mark them.
             Section {
-                ForEach(bundledPlans, id: \.id) { plan in
+                ForEach(bundledPlans, id: \.exactID) { plan in
                     row(plan)
                 }
             } header: {
@@ -114,7 +114,7 @@ struct PlanPickerView: View {
             }
 
             Section {
-                ForEach(userPlans, id: \.id) { plan in
+                ForEach(userPlans, id: \.exactID) { plan in
                     row(plan)
                 }
                 .onDelete { offsets in
@@ -328,7 +328,7 @@ struct PlanPickerView: View {
     /// This week, Monday first: each day's readings and how many are ticked.
     private func week(of plan: Plan) -> [PlanWeekStrip.Day] {
         let (dates, today) = Self.weekDates()
-        let counts = dates.first == weekReadingCountsStart ? weekReadingCounts[plan.id] ?? [] : []
+        let counts = dates.first == weekReadingCountsStart ? weekReadingCounts[LampExactID(plan.id)] ?? [] : []
         return dates.enumerated().map { offset, date in
             let dayNum = plan.getPlanDay(date: date)
             let year = Calendar.iso8601.component(.year, from: date)
@@ -349,10 +349,12 @@ struct PlanPickerView: View {
         Binding(
             get: { userSettings.isPlanSelected(plan.id) },
             set: { isOn in
-                try? UserDatabase.shared.updateSettings {
-                    if isOn { $0.addPlan(plan.id) } else { $0.removePlan(plan.id) }
-                }
-                userSettings = UserDatabase.shared.getSettings()
+                do {
+                    try UserDatabase.shared.updateSettings {
+                        if isOn { $0.addPlan(plan.id) } else { $0.removePlan(plan.id) }
+                    }
+                } catch { return }
+                if isOn { userSettings.addPlan(plan.id) } else { userSettings.removePlan(plan.id) }
                 WidgetDataService.shared.refreshWidget()
             }
         )
@@ -374,37 +376,40 @@ struct PlanPickerView: View {
     private func reload() async {
         loadGeneration &+= 1
         let generation = loadGeneration
-        userSettings = UserDatabase.shared.getSettings()
         completedGeneration &+= 1
         let completedRead = completedGeneration
         let weekDays = Self.weekDates().dates
         let loaded = await Task.detached(priority: .userInitiated) {
             let plans = ReadingPlanLibrary.plansBySource()
             let counts = Dictionary(
-                (plans.bundled + plans.user).map { ($0.id, Self.weekReadingCounts(of: $0, dates: weekDays)) },
+                (plans.bundled + plans.user).map { ($0.exactID, Self.weekReadingCounts(of: $0, dates: weekDays)) },
                 uniquingKeysWith: { first, _ in first }
             )
-            return (plans, counts, UserDatabase.shared.getCompletedReadingIds())
+            return (plans, counts, UserDatabase.shared.getCompletedReadingIds(), UserDatabase.shared.getSettings())
         }.value
         guard generation == loadGeneration else { return }
         bundledPlans = loaded.0.bundled
         userPlans = loaded.0.user
         weekReadingCounts = loaded.1
         weekReadingCountsStart = weekDays.first
-        if completedRead == completedGeneration { completedReadingIds = loaded.2 }
+        if completedRead == completedGeneration {
+            completedReadingIds = loaded.2
+            userSettings = loaded.3
+        }
         hasLoaded = true
         if userPlans.isEmpty { editMode = .inactive }
     }
 
-    /// The ticks alone, after a reading is marked somewhere else.
-    private func reloadCompletedReadings() async {
+    /// The ticks and selection, after a change elsewhere.
+    private func reloadProgress() async {
         completedGeneration &+= 1
         let generation = completedGeneration
-        let ids = await Task.detached(priority: .userInitiated) {
-            UserDatabase.shared.getCompletedReadingIds()
+        let (ids, settings) = await Task.detached(priority: .userInitiated) {
+            (UserDatabase.shared.getCompletedReadingIds(), UserDatabase.shared.getSettings())
         }.value
         guard generation == completedGeneration else { return }
         completedReadingIds = ids
+        userSettings = settings
     }
 }
 

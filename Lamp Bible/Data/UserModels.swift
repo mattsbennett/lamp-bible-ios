@@ -95,7 +95,7 @@ struct UserSettings: Codable, Equatable, FetchableRecord, PersistableRecord, Ide
 
     /// Check if a plan is selected
     func isPlanSelected(_ planId: String) -> Bool {
-        planIds.contains(planId)
+        planIds.contains { LampExactID.same($0, planId) }
     }
 
     /// Add a plan to selections
@@ -111,7 +111,7 @@ struct UserSettings: Codable, Equatable, FetchableRecord, PersistableRecord, Ide
     /// Remove a plan from selections
     mutating func removePlan(_ planId: String) {
         var ids = planIds
-        ids.removeAll { $0 == planId }
+        ids.removeAll { LampExactID.same($0, planId) }
         selectedPlanIds = ids.joined(separator: ",")
     }
 

@@ -21,6 +21,18 @@ enum ModuleRebuild {
         catch CocoaError.fileNoSuchFile { }
     }
 
+    // These two columns are nullable only on the phone. Use the same checks
+    // for the launch report and inside the rebuild's attached snapshot.
+    static func missingPlanColumn(_ id: String, in db: Database, schema: String) throws -> String? {
+        let source = schema.quotedDatabaseIdentifier
+        return try String.fetchOne(db, sql: """
+            SELECT CASE
+                WHEN EXISTS (SELECT 1 FROM \(source).plans WHERE id = ? AND duration IS NULL) THEN 'duration'
+                WHEN EXISTS (SELECT 1 FROM \(source).plan_days WHERE plan_id = ? AND readings_json IS NULL) THEN 'readings_json'
+            END
+            """, arguments: [id, id])
+    }
+
     static func missingAgeGroups(_ id: String, in db: Database, schema: String) throws -> Bool {
         try Bool.fetchOne(db, sql: """
             SELECT EXISTS(SELECT 1 FROM \(schema.quotedDatabaseIdentifier).quiz_modules
@@ -111,6 +123,13 @@ enum ModuleRebuild {
         }
         let selection: String
         switch (kind, shape.table) {
+        case (.plan, "plans"):
+            if let column = try missingPlanColumn(moduleID, in: db, schema: "phone") {
+                throw Failure.notRebuildable(kind, moduleID, column)
+            }
+            selection = "WHERE id = ?"
+        case (.plan, "plan_days"):
+            selection = "WHERE plan_id = ? ORDER BY day"
         case (.quiz, "quiz_modules"):
             if try missingAgeGroups(moduleID, in: db, schema: "phone") {
                 throw Failure.notRebuildable(kind, moduleID, "age_groups_json")

@@ -6178,7 +6178,7 @@ final class LibrarySyncPassTests: XCTestCase {
             )
         }
         _ = try await pass().run()
-        XCTAssertEqual(try database.getPlan(id: moduleId)?.name, "Made on the Mac")
+        XCTAssertEqual(try database.plans.getPlan(id: moduleId)?.name, "Made on the Mac")
         XCTAssertEqual(try planDayCount(), 8)
         return (path, revision)
     }
@@ -6218,7 +6218,7 @@ final class LibrarySyncPassTests: XCTestCase {
         }
         _ = try await pass().run()
 
-        XCTAssertNil(try database.getPlan(id: moduleId))
+        XCTAssertNil(try database.plans.getPlan(id: moduleId))
         XCTAssertEqual(try planDayCount(), 0, "its days go with it")
     }
 
@@ -6236,7 +6236,7 @@ final class LibrarySyncPassTests: XCTestCase {
         try await server.delete(path, condition: .ifRevision(revision))
         _ = try await pass().run()
 
-        XCTAssertNil(try database.getPlan(id: moduleId))
+        XCTAssertNil(try database.plans.getPlan(id: moduleId))
         XCTAssertEqual(try planDayCount(), 0, "its days go with it")
     }
 
@@ -6296,7 +6296,7 @@ final class LibrarySyncPassTests: XCTestCase {
         try await server.delete(path, condition: .ifRevision(revision))
         guard case .synced(_, let report) = try await pass().run() else { return XCTFail("expected a synced pass") }
 
-        XCTAssertNotNil(try database.getPlan(id: moduleId))
+        XCTAssertNotNil(try database.plans.getPlan(id: moduleId))
         XCTAssertEqual(report.deletionsNotCarriedOut, [path])
         XCTAssertTrue(report.line.contains("deleted elsewhere, but kept here 1: \(path)"))
     }
@@ -17801,11 +17801,11 @@ final class LibraryConversionPreflightTests: XCTestCase {
         let ids = (1...100).map { "reading-plan-\($0)" }
         try store.write { db in
             for id in ids {
-                try db.execute(sql: "INSERT INTO plans (id, name, file_path) VALUES (?, 'Plan', 'wrong.lamp')",
+                try db.execute(sql: "INSERT INTO plans (duration, id, name, file_path) VALUES (1, ?, 'Plan', 'wrong.lamp')",
                                arguments: [id])
             }
             let long = String(repeating: "字", count: 500)
-            try db.execute(sql: "INSERT INTO plans (id, name, file_path) VALUES (?, 'Plan', ?)",
+            try db.execute(sql: "INSERT INTO plans (duration, id, name, file_path) VALUES (1, ?, 'Plan', ?)",
                            arguments: [long, long])
         }
         let lines = launch(store.fileURL, with: webdav).filter { $0.publicText.hasPrefix("LIBRARY PREFLIGHT plan ") }
@@ -17825,7 +17825,7 @@ final class LibraryConversionPreflightTests: XCTestCase {
         let store = try UserModulesFixture.empty(in: self)
         try store.write { db in
             try db.execute(sql: """
-                INSERT INTO plans (id, name, file_path) VALUES ('My Plan noRecord=1,%', 'Plan', 'a b=1,%\n.lamp')
+                INSERT INTO plans (duration, id, name, file_path) VALUES (1, 'My Plan noRecord=1,%', 'Plan', 'a b=1,%\n.lamp')
                 """)
         }
         return store
@@ -17974,7 +17974,7 @@ final class LibraryConversionPreflightTests: XCTestCase {
                 UPDATE modules SET file_path = 'Guide.lamp' WHERE id = 'guide';
                 UPDATE sync_file_records SET path = 'Books/Guide.lamp', pending_revision = 'waiting'
                     WHERE path = 'Books/guide.lamp';
-                INSERT INTO plans (id, name, file_path) VALUES ('Café', 'Spelling', 'Cafe\u{301}.lamp');
+                INSERT INTO plans (duration, id, name, file_path) VALUES (1, 'Café', 'Spelling', 'Cafe\u{301}.lamp');
                 """)
         }
         for report in try reports(store) {
@@ -18032,7 +18032,7 @@ final class LibraryConversionPreflightTests: XCTestCase {
         let store = try settled()
         try store.write { db in
             try db.execute(sql: """
-                INSERT INTO plans (id, name, file_path) VALUES ('Café', 'Spelling', 'Café.lamp')
+                INSERT INTO plans (duration, id, name, file_path) VALUES (1, 'Café', 'Spelling', 'Café.lamp')
                 """)
             try SyncFileRecord(source: source, path: "Plans/Café.lamp", updatedAt: 1).insert(db)
             try SyncFileRecord(source: source, path: "Plans/Cafe\u{301}.lamp", updatedAt: 2,
@@ -18052,9 +18052,9 @@ final class LibraryConversionPreflightTests: XCTestCase {
         try store.write { db in
             try db.execute(sql: """
                 UPDATE translations SET is_bundled = 1 WHERE id = 'HEB1';
-                INSERT INTO plans (id, name, file_path) VALUES ('HEB1', 'Translation', 'HEB1.lamp');
+                INSERT INTO plans (duration, id, name, file_path) VALUES (1, 'HEB1', 'Translation', 'HEB1.lamp');
                 INSERT INTO quiz_modules (id, plan_id, name, age_groups_json) VALUES ('guide', 'start', 'Book', '[]');
-                INSERT INTO plans (id, name, file_path) VALUES ('class', 'Notes', 'class.lamp');
+                INSERT INTO plans (duration, id, name, file_path) VALUES (1, 'class', 'Notes', 'class.lamp');
                 """)
         }
         for report in try reports(store) {

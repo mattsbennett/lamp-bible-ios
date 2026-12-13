@@ -117,17 +117,43 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertTrue(LibraryConversion.live.kinds.isEmpty)
     }
 
-    func testProductionConvertsOnlyQuiz() async throws {
+    func testProductionConvertsOnlyQuizAndPlan() async throws {
         let kinds = LibraryConversion.productionKinds(in: [:])
-        XCTAssertEqual(kinds, [.quiz])
+        XCTAssertEqual(kinds, [.quiz, .plan])
         let (store, server, _) = try await agreed()
         let support = store.documentsURL.appendingPathComponent("Support")
         let job = LibraryConversion(database: store, phone: store.phone, support: support, kinds: kinds,
                                     availableBytes: { _ in .max })
         let before = try answers(job)
         try await migrated(job, server)
-        XCTAssertEqual(store.claimedKinds, [.quiz])
+        XCTAssertEqual(store.claimedKinds, [.quiz, .plan])
+        XCTAssertEqual(try store.plans.getPlan(id: "start")?.name, "Beginnings")
+        try await quiet(store, server)
         try await verify(job, server: server, expected: before)
+    }
+
+    func testPlanRollbackAndQuietRetry() async throws {
+        for fetch in [true, false] {
+            let (store, server, evidence) = try await agreed()
+            var job = conversion(store)
+            job.kinds = [.plan]
+            var reached = false
+            job.hook = { step in
+                if step == .beforeCommit { reached = true; throw Stop() }
+            }
+            await job.run(fetch ? evidence : nil)
+            XCTAssertTrue(reached)
+            let reopened = try ModuleDatabase(at: store.fileURL)
+            try await reopened.phone.load()
+            XCTAssertFalse(reopened.isClaimed(.plan))
+            XCTAssertEqual(try reopened.plans.getPlan(id: "start")?.name, "Beginnings")
+            var next = conversion(reopened)
+            next.kinds = [.plan]
+            await next.run(fetch ? evidence : nil)
+            XCTAssertEqual(reopened.claimedKinds, [.plan])
+            XCTAssertEqual(try reopened.plans.getPlanDay(planId: "start", day: 1)?.readings.first?.sv, 1_001_001)
+            try await quiet(reopened, server)
+        }
     }
 
     func testFetchAndRebuild() async throws {
@@ -622,7 +648,8 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertEqual(report.deletedHere, [path])
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.fileURL.path))
         XCTAssertTrue(try store.phone.installedModules().isEmpty)
-        XCTAssertNotNil(try store.getPlan(id: "start"))
+        XCTAssertNotNil(try store.read { try Plan.fetchOne($0, key: "start") })
+        XCTAssertNil(try store.plans.getPlan(id: "start"))
         XCTAssertNil(try store.syncFileRecord(source: source, path: path))
         try await quiet(store, server)
     }

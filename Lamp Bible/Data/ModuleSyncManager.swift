@@ -2133,7 +2133,7 @@ class ModuleSyncManager: ObservableObject {
         if !claims.contains(.book), let existing = try? database.getBookModule(id: moduleId) {
             return existing.title
         }
-        if !claims.contains(.plan), let existing = try? database.getPlan(id: moduleId) {
+        if !claims.contains(.plan), let existing = try? database.plans.getPlan(id: moduleId) {
             return existing.name
         }
         if !claims.contains(.quiz), let existing = try? database.quizzes.getQuizModule(id: moduleId) {

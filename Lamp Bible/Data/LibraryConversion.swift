@@ -15,7 +15,7 @@ import os
 struct LibraryConversion {
     // XCTest launches the app against its shared stores. Only fixtures should convert there.
     static func productionKinds(in environment: [String: String]) -> [ModuleType] {
-        environment["XCTestConfigurationFilePath"] == nil ? [.quiz] : []
+        environment["XCTestConfigurationFilePath"] == nil ? [.quiz, .plan] : []
     }
 
     static let enabledKinds = productionKinds(in: ProcessInfo.processInfo.environment)
@@ -295,7 +295,7 @@ struct LibraryConversion {
                 }
                 method = .rebuilt
             }
-            let fingerprint = try database.read { try QuizInventory.fingerprint(kind, id: module.id, in: $0) }
+            let fingerprint = try database.read { try ConversionInventory.fingerprint(kind, id: module.id, in: $0) }
             planned.append(Entry(id: module.id, path: path, endpoint: source.map(endpoint), recorded: record != nil,
                                  revision: revision, method: method, fingerprint: fingerprint, digest: ""))
         }
@@ -373,7 +373,7 @@ struct LibraryConversion {
             guard let installed = file(entry.id, kind, in: files),
                   try LampFileIdentity(regularFileAt: installed.fileURL) == identities[LampExactID(entry.id)]
             else { throw Failure.incomplete }
-            try QuizInventory.checkCounts(in: database, phone: phone, kind: kind, id: entry.id)
+            try ConversionInventory.checkCounts(in: database, phone: phone, kind: kind, id: entry.id)
         }
         try hook(.checked)
         try checkpoint(deadline)
@@ -474,9 +474,9 @@ struct LibraryConversion {
     private func flip(_ kind: ModuleType, _ staged: [Entry], source: String?, generation: UUID) throws {
         try database.writeWithoutTransaction { db in
             try db.inTransaction(.immediate) {
-                guard kind == .quiz, database.generation == generation,
+                guard database.generation == generation,
                       try LibraryConversionPreflight.blockers(in: db, source: source).isEmpty,
-                      try QuizInventory.matches(staged.map { LampExactID($0.id) }, in: db) else { throw Failure.changed }
+                      try ConversionInventory.matches(kind, staged.map { LampExactID($0.id) }, in: db) else { throw Failure.changed }
                 try requireExactRecords(staged.map(\.path), in: db)
                 if let source {
                     let records = try ModuleDatabase.libraryRecords(source: source, in: db)
@@ -491,7 +491,7 @@ struct LibraryConversion {
                     }
                 }
                 for entry in staged {
-                    guard try QuizInventory.fingerprint(kind, id: entry.id, in: db) == entry.fingerprint else { throw Failure.changed }
+                    guard try ConversionInventory.fingerprint(kind, id: entry.id, in: db) == entry.fingerprint else { throw Failure.changed }
                     try rebase(entry.path, digest: entry.digest, in: db)
                 }
                 try database.recordClaim(kind, in: db)

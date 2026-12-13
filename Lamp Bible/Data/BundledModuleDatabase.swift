@@ -1075,54 +1075,6 @@ class BundledModuleDatabase {
         return ordered
     }
 
-    // MARK: - Plan Queries
-
-    /// Get all available plans
-    func getAllPlans() throws -> [Plan] {
-        guard isAvailable else { return [] }
-        return try read { db in
-            try Plan.order(Column("name")).fetchAll(db)
-        }
-    }
-
-    /// Get a specific plan by ID
-    func getPlan(id: String) throws -> Plan? {
-        guard isAvailable else { return nil }
-        return try read { db in
-            try Plan.fetchOne(db, key: id)
-        }
-    }
-
-    /// Get a plan day for a specific plan and day number
-    func getPlanDay(planId: String, day: Int) throws -> PlanDay? {
-        guard isAvailable else { return nil }
-        return try read { db in
-            try PlanDay
-                .filter(Column("plan_id") == planId)
-                .filter(Column("day") == day)
-                .fetchOne(db)
-        }
-    }
-
-    /// Get all days for a plan
-    func getPlanDays(planId: String) throws -> [PlanDay] {
-        guard isAvailable else { return [] }
-        return try read { db in
-            try PlanDay
-                .filter(Column("plan_id") == planId)
-                .order(Column("day"))
-                .fetchAll(db)
-        }
-    }
-
-    /// Get the count of plans
-    func getPlanCount() throws -> Int {
-        guard isAvailable else { return 0 }
-        return try read { db in
-            try Plan.fetchCount(db)
-        }
-    }
-
     // MARK: - Bible Metadata Queries
 
     /// Cached books loaded from JSON (fallback when not in database)

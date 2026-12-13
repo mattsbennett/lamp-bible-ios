@@ -454,7 +454,7 @@ extension ModuleRegistry: ModuleSharing.InstalledFiles {
     }
 
     func installedPlanFiles() throws -> [(id: String, filePath: String, fileHash: String?)] {
-        try database.installedPlanFiles()
+        try database.plans.installedPlanFiles()
     }
 }
 

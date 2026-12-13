@@ -6,6 +6,43 @@ import XCTest
 @testable import Lamp_Bible
 
 final class ModuleRebuildTests: XCTestCase {
+    func testPlanRoundTrip() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let original = folder.appendingPathComponent("original.sqlite")
+        let store = try UserModulesFixture.settled(in: self) { result in
+            if result.kind == .plan { try LampZlib.decompress(fileAt: result.outputURL, to: original) }
+        }
+        let library = LampLibrary(rootURL: folder.appendingPathComponent("Library"), bundledModulesArchiveURL: nil)
+        try await ModuleRebuild.withDatabase(kind: .plan, moduleID: "start", from: store.fileURL) { url in
+            let queue = try DatabaseQueue(path: url.path)
+            try await queue.writeWithoutTransaction { db in
+                try db.execute(sql: "ATTACH DATABASE ? AS original", arguments: [original.path])
+                var nullableOnPhone: Set<String> = []
+                for shape in LampModuleCompiledSchema.tables(for: .plan) {
+                    let compiled = try db.columns(in: shape.table)
+                    XCTAssertEqual(compiled.map(\.name), shape.columns)
+                    let held = try store.read { try $0.columns(in: shape.table) }
+                    for column in compiled where column.isNotNull {
+                        let phone = try XCTUnwrap(held.first { $0.name == column.name })
+                        if !phone.isNotNull { nullableOnPhone.insert("\(shape.table).\(column.name)") }
+                    }
+                    let order = shape.table == "plans" ? "id" : "day"
+                    func rows(_ schema: String) throws -> [Row] {
+                        try Row.fetchAll(db, sql: "SELECT * FROM \(schema).\(shape.table) ORDER BY \(order)")
+                    }
+                    XCTAssertEqual(try rows("main"), try rows("original"), shape.table)
+                }
+                XCTAssertEqual(nullableOnPhone, ["plans.duration", "plan_days.readings_json"])
+            }
+            try queue.close()
+            let installed = try await library.installReporting(compiledDatabaseAt: url)
+            XCTAssertEqual(installed.module.id, "start")
+            XCTAssertEqual(installed.module.kind, .plan)
+        }
+    }
+
     func testQuizRoundTrip() async throws {
         // The fixture compiles both quizzes and lands them through copyCompiled.
         // Save the originals before the fixture removes its build directory.
