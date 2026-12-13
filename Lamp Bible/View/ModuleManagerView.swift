@@ -456,6 +456,8 @@ struct ModuleDeletion: Sendable {
     /// after the last target. Only the storage lookup needs the main actor.
     fileprivate func perform() async throws {
         let database = ModuleDatabase.shared
+        try database.conversionGate.beginEdit(type)
+        defer { database.conversionGate.endEdit(type) }
         switch type {
         case .plan:
             // Includes library removal and unfollowing the plan.

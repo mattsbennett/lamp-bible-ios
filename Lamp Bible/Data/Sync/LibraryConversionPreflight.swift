@@ -18,7 +18,7 @@ enum LibraryConversionPreflight {
         atLaunch(modules: ModuleDatabase.shared.fileURL, settings: UserDatabase.shared.getSyncSettings() ?? .default)
     }
 
-    private static func capacity(at url: URL) -> Int64? {
+    static func capacity(at url: URL) -> Int64? {
         try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
             .volumeAvailableCapacityForImportantUsage
     }
@@ -181,6 +181,24 @@ enum LibraryConversionPreflight {
         }
     }
 
+    static func blockers(in db: Database, source: String?) throws -> [Blocker] {
+        var common: [Blocker] = []
+        if try Bool.fetchOne(db, sql: "SELECT EXISTS (SELECT 1 FROM sync_backend_transition)") == true {
+            common.append(.backendTransition)
+        }
+        // Publications have no source column. The pass carries them to
+        // the active endpoint. Manifest changes belong to just one.
+        if try Bool.fetchOne(db, sql: "SELECT EXISTS (SELECT 1 FROM sync_pending_module_publications)") == true {
+            common.append(.pendingPublication)
+        }
+        if let source, try Bool.fetchOne(db, sql: """
+            SELECT EXISTS (SELECT 1 FROM sync_pending_manifest_changes WHERE source = ?)
+            """, arguments: [source]) == true {
+            common.append(.pendingManifestChange)
+        }
+        return common
+    }
+
     static func read(
         _ database: ModuleDatabase, source: String?, availableBytes: Int64?, server: Server? = nil
     ) throws -> [Report] {
@@ -192,20 +210,7 @@ enum LibraryConversionPreflight {
             installed[kind, default: [:]][LampExactID(id)] = file
         }
         return try database.read { db in
-            var common: [Blocker] = []
-            if try Bool.fetchOne(db, sql: "SELECT EXISTS (SELECT 1 FROM sync_backend_transition)") == true {
-                common.append(.backendTransition)
-            }
-            // Publications have no source column. The pass carries them to
-            // the active endpoint. Manifest changes belong to just one.
-            if try Bool.fetchOne(db, sql: "SELECT EXISTS (SELECT 1 FROM sync_pending_module_publications)") == true {
-                common.append(.pendingPublication)
-            }
-            if let source, try Bool.fetchOne(db, sql: """
-                SELECT EXISTS (SELECT 1 FROM sync_pending_manifest_changes WHERE source = ?)
-                """, arguments: [source]) == true {
-                common.append(.pendingManifestChange)
-            }
+            var common = try blockers(in: db, source: source)
             if storedWork { common.append(.hasStoredWork) }
 
             // Even a row the pass skips owns its ID and takes space.

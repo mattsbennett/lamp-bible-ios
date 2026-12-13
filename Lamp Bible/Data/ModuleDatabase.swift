@@ -64,6 +64,16 @@ class ModuleDatabase {
         libraryClaims.withLock { $0.contains(kind) }
     }
 
+    let conversionGate = LibraryConversion.Gate()
+
+    func recordClaim(_ kind: ModuleType, in db: Database) throws {
+        try db.execute(sql: "INSERT INTO library_claims (kind, claimed_at) VALUES (?, ?)",
+                       arguments: [kind.rawValue, Self.nowMilliseconds()])
+        db.afterNextTransaction(onCommit: { [weak self] _ in
+            self?.didCommitLibraryClaim(kind)
+        })
+    }
+
     /// Call only after the transaction inserting the claim has committed.
     func didCommitLibraryClaim(_ kind: ModuleType) {
         libraryClaims.withLock { _ = $0.insert(kind) }
@@ -4038,6 +4048,8 @@ class ModuleDatabase {
 
     /// Delete a quiz module by ID
     func deleteQuizModule(id: String) throws {
+        try conversionGate.beginEdit(.quiz)
+        defer { conversionGate.endEdit(.quiz) }
         try dbQueue.write { db in
             _ = try QuizModule.deleteOne(db, key: id)
         }
@@ -4796,15 +4808,17 @@ extension ModuleDatabase {
 
     /// This endpoint's records as core's pass engine keeps them.
     func libraryRecords(source: String) throws -> LampSyncFileRecords {
+        try read { try Self.libraryRecords(source: source, in: $0) }
+    }
+
+    static func libraryRecords(source: String, in db: Database) throws -> LampSyncFileRecords {
         var records = LampSyncFileRecords()
         var files: [String: LampSyncFileRecords.Record] = [:]
         // Core has one String key per canonical spelling group. Take the
         // newest whole row (binary path order breaks ties) so the path,
         // digest and revisions always come from the same file.
-        let rows = try read {
-            try SyncFileRecord.filter(Column("source") == source)
-                .order(Column("updated_at").desc, Column("path")).fetchAll($0)
-        }
+        let rows = try SyncFileRecord.filter(Column("source") == source)
+            .order(Column("updated_at").desc, Column("path")).fetchAll(db)
         for row in rows where files[row.path] == nil {
             files[row.path] = LampSyncFileRecords.Record(
                 uploadedDigest: row.uploadedDigest,

@@ -537,6 +537,8 @@ class ModuleSyncManager: ObservableObject {
         workFolder: URL,
         integrityChecked: Bool = false
     ) async throws -> CarriedMediaImport {
+        try database.conversionGate.beginEdit(type)
+        defer { database.conversionGate.endEdit(type) }
         defer {
             // The reader's highlights are cached by chapter: what this
             // wrote isn't in them.
@@ -726,7 +728,7 @@ class ModuleSyncManager: ObservableObject {
     /// its folder is another kind of module's here; a commentary's in its
     /// own, told apart from the commentaries here and those the library
     /// names (`libraryPaths`). Never over anything (`LampExclusivePlacement`).
-    private func placeCarriedMedia(
+    func placeCarriedMedia(
         _ prepared: LampModuleMedia.Prepared,
         of id: String,
         type: ModuleType,
@@ -2074,6 +2076,9 @@ class ModuleSyncManager: ObservableObject {
     private func importLamp(
         _ document: ModuleDocument, snapshot: URL, databaseURL: URL, digest: String, inspected: Bool
     ) async throws -> LampModuleMediaReport {
+        // Keep the edit open through publication too.
+        try database.conversionGate.beginEdit(document.type)
+        defer { database.conversionGate.endEdit(document.type) }
         // The document's own folder, which it removes when it is let go.
         let folder = snapshot.deletingLastPathComponent()
         let fileName = "\(document.id).lamp"

@@ -46,6 +46,8 @@ enum ReadingPlanLibrary {
     /// stops following it and drops its ticked readings, as the Mac does,
     /// unless a bundled plan of the same ID stands in.
     static func delete(planId: String) async throws {
+        try ModuleDatabase.shared.conversionGate.beginEdit(.plan)
+        defer { ModuleDatabase.shared.conversionGate.endEdit(.plan) }
         try ModuleDatabase.shared.deletePlan(id: planId)
         await ModuleSyncManager.shared.removeFromLibrary(
             type: .plan, moduleId: planId, storage: await ModuleSyncManager.shared.getStorage()
