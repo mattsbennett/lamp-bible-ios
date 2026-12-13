@@ -393,8 +393,7 @@ struct WritingDocumentMarks: Equatable, Sendable {
         let live = review.carryingToText(text, from: known)
         let drawing = live.drawing(in: text)
         guard let marked = drawing.markedMarkdown else { return nil }
-        let changes = WritingReviewSession.changes(of: live, drawing)
-        return Self(text: text, marked: marked, ranges: drawing.ranges, changes: changes, count: drawing.ranges.count)
+        return Self(text: text, marked: marked, ranges: drawing.ranges, changes: drawing.changes, count: drawing.ranges.count)
     }
 }
 
