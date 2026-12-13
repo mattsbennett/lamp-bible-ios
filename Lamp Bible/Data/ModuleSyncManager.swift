@@ -692,7 +692,7 @@ class ModuleSyncManager: ObservableObject {
         }
 
         if type == .translation {
-            PlanMetaDataCache.shared.invalidate()
+            PlanMetaDataCache.shared.invalidate(translationID: fileInfo.id)
         }
         return false
     }

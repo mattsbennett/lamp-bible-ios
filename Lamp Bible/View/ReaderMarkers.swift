@@ -16,20 +16,10 @@ import UniformTypeIdentifiers
 
 extension NSAttributedString.Key {
     /// A footnote's or cross-reference's marker drawn among a verse's words:
-    /// its value the `ReaderNoteID` a tap on it opens. Characters carrying it
+    /// its value the `LampReaderNoteLink` a tap on it opens. Characters carrying it
     /// are the reader's, not the translation's: highlights, selections,
     /// Copy and Search leave them out (`ReaderVerseBody`).
     static let readerMarker = NSAttributedString.Key("LampReaderMarker")
-}
-
-/// The note a marker opens: a verse, a kind and which of its notes of that
-/// kind. What a marker's `.readerMarker` attribute holds.
-struct ReaderNoteID: Hashable, Identifiable, Sendable {
-    let ref: Int
-    let kind: LampVerseLayout.Mark.Kind
-    let index: Int
-
-    var id: Self { self }
 }
 
 /// UIKit draws core's insertions back to front so earlier offsets stay valid.
@@ -134,7 +124,7 @@ enum ReaderMarkerDrawing {
                 : fallbackStyle
             var markerAttributes = attributes(marker)
             markerAttributes[.paragraphStyle] = style
-            markerAttributes[.readerMarker] = ReaderNoteID(ref: ref, kind: marker.kind, index: marker.index)
+            markerAttributes[.readerMarker] = LampReaderNoteLink(verse: ref, kind: marker.kind, index: marker.index)
             // Isolated only after right-to-left words (or at the start of
             // the verse): after a Latin word in a Hebrew verse the label
             // joins that word's run, which keeps it at the word's end

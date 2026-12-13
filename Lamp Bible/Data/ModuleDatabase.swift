@@ -3502,7 +3502,7 @@ class ModuleDatabase {
             _ = try TranslationModule.deleteOne(db, key: id)
         }
         // Plan metadata is keyed by translation id, which can't see content changes
-        PlanMetaDataCache.shared.invalidate()
+        PlanMetaDataCache.shared.invalidate(translationID: id)
     }
 
     func getTranslation(id: String) throws -> TranslationModule? {
@@ -3831,7 +3831,7 @@ class ModuleDatabase {
             }
         }
         // Plan metadata is keyed by translation id, which can't see content changes
-        PlanMetaDataCache.shared.invalidate()
+        PlanMetaDataCache.shared.invalidate(translationID: translation.id)
     }
 
     // MARK: - Plan Queries (User Plans)

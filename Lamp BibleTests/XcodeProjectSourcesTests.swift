@@ -51,8 +51,8 @@ final class XcodeProjectSourcesTests: XCTestCase {
         XCTAssertEqual(checked, app)
     }
 
-    /// Reader offsets, tag grouping, search marks, lines and marker layout belong to
-    /// core. Check declarations wherever a copy might move in the app target.
+    /// Reader offsets, tag grouping, search marks, lines, markers and notes
+    /// belong to core. Check declarations anywhere in the app target.
     func testReaderOffsetAndStrongsCopiesStayDeleted() throws {
         let compiled = Set(try XCTUnwrap(compiledFiles(in: projectFile())["Lamp Bible"]))
         XCTAssertGreaterThan(compiled.count, 50)
@@ -69,13 +69,19 @@ final class XcodeProjectSourcesTests: XCTestCase {
         let source = ##"""
         // struct TranslationVerseRun
         // enum ReaderMarkerLayout
+        // struct ReaderChapterApparatus
         /* func readerWordKeys() */
+        /* func note(for id: ReaderNoteID) */
         let example = "quoted \"var readerWord: AnnotatedWord?\""
         let raw = #"a "word" and func drawnIndent()"#
         let lines = """
         enum TranslationVerseText
         struct ReaderMarker
+        struct ReaderNote
+        struct ReaderNoteID
         """
+        func lookUp(_ key: String) {}
+        func note(for verse: Int) {}
         struct Drawn: Identifiable, Equatable { let slot: Slot }
         func drawn(rows: [LampBookTableRow]) {}
         var readerWord: String
@@ -99,6 +105,25 @@ final class XcodeProjectSourcesTests: XCTestCase {
         ])
     }
 
+    func testReaderGuardCatchesNoteCopies() throws {
+        let source = """
+        struct ReaderNoteID {}
+        struct ReaderChapterApparatus {
+            static func decoding(_ verses: [TranslationVerse], translationID: String) {}
+            static func decoding(_ verse: TranslationVerse, translationID: String) {}
+            func note(for id: ReaderNoteID) {}
+        }
+        struct ReaderNote {
+            static func lookUp(_ id: LampReaderNoteLink, in apparatus: [Int: LampVerseApparatus]) {}
+            static func footnote(at index: Int, in verse: LampVerseApparatus) {}
+        }
+        """
+        XCTAssertEqual(try readerDeclarations(in: source), [
+            "struct ReaderNoteID", "struct ReaderChapterApparatus", "func decoding", "func decoding",
+            "func note", "struct ReaderNote", "func lookUp", "func footnote",
+        ])
+    }
+
     private func readerDeclarations(in source: String) throws -> [String] {
         // Match comments and strings together so a URL in a string can't
         // swallow code, or a quote in a comment start a literal.
@@ -113,6 +138,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
         let types = [
             "TranslationVerseRun", "TranslationVerseText", "TranslationVerseLineLayout",
             "ReaderMarker", "ReaderMarkerLayout",
+            "ReaderChapterApparatus", "ReaderNote", "ReaderNoteID",
         ]
         let functions = [
             "readerWordKeys", "scalarsCoveringCharacters", "utf16RangeCoveringCharacters",
@@ -126,6 +152,9 @@ final class XcodeProjectSourcesTests: XCTestCase {
             #"\bfunc\s+(?:runs|pieces)\s*\(\s*of\b"#,
             #"\bstruct\s+Drawn\b(?=[^{]*\{[^}]*\bkind\s*:\s*(?:ReaderMarker|LampVerseLayout\.Mark)\.Kind\b)"#,
             #"\bfunc\s+drawn\b(?=\s*\(\s*_\s+\w+\s*:\s*\[\s*ReaderMarker\s*\])"#,
+            #"\bfunc\s+decoding\b(?=\s*\(\s*_\s+\w+\s*:\s*\[?\s*TranslationVerse\b)"#,
+            #"\bfunc\s+(?:note|lookUp)\b(?=\s*\(\s*(?:for|_)\s+\w+\s*:\s*(?:ReaderNoteID|LampReaderNoteLink)\b)"#,
+            #"\bfunc\s+footnote\b(?=\s*\(\s*at\s+\w+\s*:\s*Int\s*,\s*in\s+\w+\s*:\s*LampVerseApparatus\b)"#,
             #"\bfunc\s+string\s*\(\s*_\s+\w+\s*:\s*Range\s*<\s*Int\s*>"#,
             #"\bfunc\s+clamped\s*\(\s*_\s+\w+\s*:\s*Int\b"#,
             #"\b(?:let|var)\s+(?:deepestIndent|dagger)\b"#,

@@ -11,47 +11,88 @@ final class ReaderNoteSheetTests: XCTestCase {
 
     /// Two footnotes stored in the other order from their references, a
     /// reference naming no footnote, and two cross-references.
-    private static let apparatus: [Int: LampVerseApparatus] = [
-        ref: LampVerseApparatus(
-            translationID: "TEST",
-            reference: ref,
-            footnotes: [
-                LampVerseFootnote(id: "b", content: "Or the Word"),
-                LampVerseFootnote(id: "a", content: "Greek logos"),
-            ],
-            footnoteReferences: [
-                LampVerseFootnoteReference(footnoteID: "a", offset: 3),
-                LampVerseFootnoteReference(footnoteID: "b", offset: 9),
-                LampVerseFootnoteReference(footnoteID: "missing", offset: 12),
-            ],
-            crossReferences: [
-                LampVerseCrossReference(label: "a", offset: 3, references: [
-                    LampTranslationPassage(translationID: "TEST", startReference: 1_001_001),
-                ]),
-                LampVerseCrossReference(offset: 9, references: [], text: "See Gen 1:1"),
-            ]
-        ),
-    ]
-
-    func testANoteIsFoundByItsVerseKindAndIndex() {
-        let held = ReaderChapterApparatus(apparatus: Self.apparatus)
-        // A footnote through its reference's id, not its place among the footnotes
-        XCTAssertEqual(held.note(for: ReaderNoteID(ref: Self.ref, kind: .footnote, index: 0))?.content,
-                       .footnote(LampVerseFootnote(id: "a", content: "Greek logos")))
-        XCTAssertEqual(held.note(for: ReaderNoteID(ref: Self.ref, kind: .footnote, index: 1))?.content,
-                       .footnote(LampVerseFootnote(id: "b", content: "Or the Word")))
-        XCTAssertEqual(held.note(for: ReaderNoteID(ref: Self.ref, kind: .crossReference, index: 1))?.content,
-                       .crossReference(LampVerseCrossReference(offset: 9, references: [], text: "See Gen 1:1")))
+    private static func firstVerse() -> TranslationVerse {
+        var row = TranslationVerse(
+            translationId: "TEST", ref: ref, book: 43, chapter: 1, verse: 1, text: "In the beginning was the Word"
+        )
+        row.footnotesJson = #"[{"id":"b","content":"Or the Word"},{"id":"a","content":"Greek logos"}]"#
+        row.footnoteRefsJson = #"[{"id":"a","offset":3},{"id":"b","offset":9},{"id":"missing","offset":12}]"#
+        row.crossReferencesJson = #"""
+            [{"label":"a","offset":3,"refs":[{"sv":1001001},{"sv":62001001,"ev":62001002}]},
+             {"offset":9,"refs":[],"text":"See Gen 1:1"}]
+            """#
+        return row
     }
 
-    func testAReferenceNamingNoNoteFindsNone() {
-        let held = ReaderChapterApparatus(apparatus: Self.apparatus)
-        XCTAssertNil(held.note(for: ReaderNoteID(ref: Self.ref, kind: .footnote, index: 2)), "names no footnote")
-        XCTAssertNil(held.note(for: ReaderNoteID(ref: Self.ref, kind: .footnote, index: 3)), "past the references")
-        XCTAssertNil(held.note(for: ReaderNoteID(ref: Self.ref, kind: .crossReference, index: 2)), "past the cross-references")
-        XCTAssertNil(held.note(for: ReaderNoteID(ref: Self.ref, kind: .footnote, index: -1)))
-        XCTAssertNil(held.note(for: ReaderNoteID(ref: Self.ref + 1, kind: .footnote, index: 0)), "a verse not held")
-        XCTAssertNil(ReaderChapterApparatus.none.note(for: ReaderNoteID(ref: Self.ref, kind: .footnote, index: 0)))
+    func testANoteIsFoundByItsVerseKindAndIndex() async throws {
+        let held = try await ReaderView.LoadedVerses([Self.firstVerse()], translationId: "TEST")
+        // A footnote through its reference's id, not its place among the footnotes
+        let first = LampReaderNoteLink(verse: Self.ref, kind: .footnote, index: 0)
+        let opened = try XCTUnwrap(held.openedNote(first, showsCrossReferences: true))
+        XCTAssertEqual(opened.id, first)
+        XCTAssertEqual(opened.content, .footnote(number: 1, LampVerseFootnote(id: "a", content: "Greek logos")))
+        let text = try XCTUnwrap(opened.footnoteText(fontSize: 17, installed: []))
+        XCTAssertEqual(String(text.characters), "Greek logos")
+        let second = LampReaderNoteLink(verse: Self.ref, kind: .footnote, index: 1)
+        XCTAssertEqual(held.openedNote(second, showsCrossReferences: true)?.content,
+                       .footnote(number: 2, LampVerseFootnote(id: "b", content: "Or the Word")))
+        let printed = LampReaderNoteLink(verse: Self.ref, kind: .crossReference, index: 1)
+        XCTAssertEqual(held.openedNote(printed, showsCrossReferences: true)?.content,
+                       .crossReference(label: "†", LampVerseCrossReference(offset: 9, references: [], text: "See Gen 1:1")))
+    }
+
+    func testACrossReferenceOpensItsPassagesOnlyWhileShown() async throws {
+        let held = try await ReaderView.LoadedVerses([Self.firstVerse()], translationId: "TEST")
+        let link = LampReaderNoteLink(verse: Self.ref, kind: .crossReference, index: 0)
+        let passages = [
+            LampTranslationPassage(translationID: "TEST", startReference: 1_001_001),
+            LampTranslationPassage(translationID: "TEST", startReference: 62_001_001, endReference: 62_001_002),
+        ]
+        XCTAssertEqual(held.openedNote(link, showsCrossReferences: true)?.content,
+                       .crossReference(label: "a", LampVerseCrossReference(label: "a", offset: 3, references: passages)))
+        XCTAssertNil(held.openedNote(link, showsCrossReferences: false))
+        XCTAssertNil(held.openedNote(.init(verse: Self.ref, kind: .crossReference, index: 1), showsCrossReferences: false))
+        XCTAssertNotNil(held.openedNote(.init(verse: Self.ref, kind: .footnote, index: 0), showsCrossReferences: false))
+    }
+
+    func testAReferenceNamingNoNoteFindsNone() async throws {
+        let held = try await ReaderView.LoadedVerses([Self.firstVerse()], translationId: "TEST")
+        for index in [2, 3, -1] { // missing id, past the references, negative
+            XCTAssertNil(held.openedNote(.init(verse: Self.ref, kind: .footnote, index: index), showsCrossReferences: true))
+        }
+        XCTAssertNil(held.openedNote(.init(verse: Self.ref, kind: .crossReference, index: 2), showsCrossReferences: true))
+        XCTAssertNil(held.openedNote(.init(verse: Self.ref + 1, kind: .footnote, index: 0), showsCrossReferences: true))
+        let first = LampReaderNoteLink(verse: Self.ref, kind: .footnote, index: 0)
+        XCTAssertNil(ReaderView.LoadedVerses.empty.openedNote(first, showsCrossReferences: true))
+    }
+
+    func testNotesAcrossAReadingStayWithTheirVerses() async throws {
+        var last = TranslationVerse(
+            translationId: "TEST", ref: 43_002_001, book: 43, chapter: 2, verse: 1, text: "On the third day"
+        )
+        last.footnotesJson = #"[{"id":"a","content":"That is, the Tuesday"}]"#
+        let held = try await ReaderView.LoadedVerses([Self.firstVerse(), last], translationId: "TEST")
+        for (ref, words) in [(Self.ref, "Greek logos"), (last.ref, "That is, the Tuesday")] {
+            let link = LampReaderNoteLink(verse: ref, kind: .footnote, index: 0)
+            XCTAssertEqual(held.openedNote(link, showsCrossReferences: true)?.content,
+                           .footnote(number: 1, LampVerseFootnote(id: "a", content: words)))
+        }
+    }
+
+    func testReplacingATranslationUnderItsIDChangesWhatTheSameMarkerOpens() async throws {
+        let request = ReaderView.VerseFetch.chapter(translationId: "TEST", book: 43, chapter: 1)
+        XCTAssertTrue(request.affected(by: "TEST"))
+        XCTAssertFalse(request.affected(by: "OTHER"))
+        var row = Self.firstVerse()
+        let before = try await ReaderView.LoadedVerses([row], translationId: "TEST")
+        row.footnotesJson = #"[{"id":"b","content":"Or the Word"},{"id":"a","content":"Or the Logos"}]"#
+        let after = try await ReaderView.LoadedVerses([row], translationId: "TEST")
+        XCTAssertEqual(before.markers, after.markers)
+        let link = LampReaderNoteLink(verse: row.ref, kind: .footnote, index: 0)
+        XCTAssertEqual(before.openedNote(link, showsCrossReferences: true)?.content,
+                       .footnote(number: 1, LampVerseFootnote(id: "a", content: "Greek logos")))
+        XCTAssertEqual(after.openedNote(link, showsCrossReferences: true)?.content,
+                       .footnote(number: 1, LampVerseFootnote(id: "a", content: "Or the Logos")))
     }
 
     /// Each passage is previewed in the translation it names, unmapped, the
@@ -196,16 +237,18 @@ final class ReaderFootnoteTextTests: XCTestCase {
     /// A note's passages are in the translation whose apparatus it is, not
     /// the reader's, which a switch changes before the old markers go
     /// (found by Codex).
-    func testANotesPassagesAreInItsOwnTranslation() throws {
-        let note = try footnote("See Psalm 21:1.", [
-            ["type": "scripture", "start": 4, "end": 14, "data": ["sv": 19_021_001]],
-        ])
+    func testANotesPassagesAreInItsOwnTranslation() async throws {
         let ref = 19_022_001
-        let apparatus = LampVerseApparatus(
-            translationID: "LXX", reference: ref, footnotes: [note],
-            footnoteReferences: [LampVerseFootnoteReference(footnoteID: "a", offset: 0)], crossReferences: []
-        )
-        let found = try XCTUnwrap(ReaderNote.lookUp(ReaderNoteID(ref: ref, kind: .footnote, index: 0), in: [ref: apparatus]))
+        var row = TranslationVerse(translationId: "LXX", ref: ref, book: 19, chapter: 22, verse: 1, text: "The Lord")
+        row.footnotesJson = #"""
+            [{"id":"a","content":{"text":"See Psalm 21:1.","annotations":[
+                {"type":"scripture","start":4,"end":14,"data":{"sv":19021001}}
+            ]}}]
+            """#
+        row.footnoteRefsJson = #"[{"id":"a","offset":0}]"#
+        let held = try await ReaderView.LoadedVerses([row], translationId: "LXX")
+        let link = LampReaderNoteLink(verse: ref, kind: .footnote, index: 0)
+        let found = try XCTUnwrap(held.openedNote(link, showsCrossReferences: true))
         XCTAssertEqual(found.translationID, "LXX")
         let text = try XCTUnwrap(found.footnoteText(fontSize: 17, installed: []))
         XCTAssertEqual(text[try range(of: "Psalm 21:1", in: text)].link.map(ModuleTextLink.init),
