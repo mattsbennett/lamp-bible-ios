@@ -497,10 +497,11 @@ struct LibrarySyncPass {
     /// locks each file, so a save in the editor and a pass taking a download
     /// in never write over each other.
     nonisolated static var documentStore: LampWritingDocumentStore {
-        LampWritingDocumentStore(
-            rootURL: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-                .appendingPathComponent("WritingWorkspaces", isDirectory: true)
-        )
+        documentStore(in: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0])
+    }
+
+    private nonisolated static func documentStore(in documents: URL) -> LampWritingDocumentStore {
+        LampWritingDocumentStore(rootURL: documents.appendingPathComponent("WritingWorkspaces", isDirectory: true))
     }
 
     /// Held while a document is deleted here and while a pass takes one in.
@@ -796,7 +797,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
                 seeds.append((remotePath(type: module.type, fileName: "\(module.id).lamp"), revision))
             }
         }
-        for (type, _, fileName, fileHash) in (try? installedReadOnlyModules()) ?? [] {
+        for (type, _, fileName, fileHash) in (try? Self.installedReadOnlyModules(in: database)) ?? [] {
             if let revision = folderRevision(fileHash) {
                 seeds.append((remotePath(type: type, fileName: fileName), revision))
             }
@@ -871,7 +872,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             heldModules[path] = (module.type, module.id)
         }
 
-        for (type, id, fileName, _) in try installedReadOnlyModules() {
+        for (type, id, fileName, _) in try Self.installedReadOnlyModules(in: database) {
             let path = remotePath(type: type, fileName: fileName)
             guard heldModules[path] == nil else { continue }
             gathered.heldWithoutAFile.insert(path)
@@ -1596,7 +1597,9 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         return read
     }
 
-    private func installedReadOnlyModules() throws -> [(ModuleType, String, String, String?)] {
+    nonisolated static func installedReadOnlyModules(
+        in database: ModuleDatabase
+    ) throws -> [(ModuleType, String, String, String?)] {
         let translations = try database.getAllTranslations(bundledOnly: false).compactMap {
             translation -> (ModuleType, String, String, String?)? in
             guard let filePath = translation.filePath, !filePath.isEmpty else { return nil }
@@ -1944,21 +1947,22 @@ extension LibrarySyncPass {
 
     /// A module waiting to go up, a membership change, or a writing's
     /// document or marks unlike what was last sent.
-    nonisolated static func hasStoredWork(librarySource: String) -> Bool {
-        let database = ModuleDatabase.shared
+    nonisolated static func hasStoredWork(librarySource: String, database: ModuleDatabase = .shared) -> Bool {
         if ModuleType.allCases.contains(where: {
             !((try? database.pendingModulePublications(type: $0).isEmpty) ?? true)
         }) { return true }
         if !((try? database.pendingManifestChanges(source: librarySource).isEmpty) ?? true) { return true }
-        return hasUnsentReviews(source: librarySource) || hasUnsentDocuments(source: librarySource)
+        return hasUnsentReviews(source: librarySource, database: database)
+            || hasUnsentDocuments(source: librarySource, database: database)
     }
 
     /// A writing's document unlike what this device last sent or took in for
     /// it, written here or kept as a copy beside a download, or sent but not
     /// yet in a bundle the other devices read.
-    nonisolated static func hasUnsentDocuments(source: String) -> Bool {
-        guard let held = try? documentStore.held(), !held.isEmpty,
-              let records = try? ModuleDatabase.shared.libraryRecords(source: source) else { return false }
+    nonisolated static func hasUnsentDocuments(source: String, database: ModuleDatabase = .shared) -> Bool {
+        let documents = documentStore(in: database.fileURL.deletingLastPathComponent())
+        guard let held = try? documents.held(), !held.isEmpty,
+              let records = try? database.libraryRecords(source: source) else { return false }
         return held.contains { path, url in
             guard let digest = try? LampSyncContentRevision.digest(forFileAt: url) else { return false }
             let record = records.record(path, in: source)
@@ -1969,10 +1973,10 @@ extension LibrarySyncPass {
     /// A writing's review marks unlike what this device last sent or took in
     /// for them: a clear or a mark made here, or a merge of a download with
     /// marks the server lacked, which goes back up.
-    nonisolated static func hasUnsentReviews(source: String) -> Bool {
-        let reviews = reviewStore
+    nonisolated static func hasUnsentReviews(source: String, database: ModuleDatabase = .shared) -> Bool {
+        let reviews = LampWritingReviewStore(rootURL: database.fileURL.deletingLastPathComponent())
         guard let paths = try? reviews.paths(), !paths.isEmpty,
-              let records = try? ModuleDatabase.shared.libraryRecords(source: source) else { return false }
+              let records = try? database.libraryRecords(source: source) else { return false }
         return paths.contains { path in
             guard let digest = try? LampSyncContentRevision.digest(forFileAt: reviews.rootURL.appendingPathComponent(path))
             else { return false }

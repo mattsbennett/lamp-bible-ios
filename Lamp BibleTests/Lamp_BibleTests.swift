@@ -17294,3 +17294,401 @@ final class ModuleImportQueueTests: XCTestCase {
         XCTAssertEqual(try finish().confirmation?.message, String(repeating: "👩🏽‍💻", count: 99) + "…")
     }
 }
+
+final class LibraryConversionPreflightTests: XCTestCase {
+    private typealias Preflight = LibraryConversionPreflight
+    private let source = UserModulesFixture.source
+    private let other = UserModulesFixture.otherSource
+
+    private func settled() throws -> ModuleDatabase {
+        let store = try UserModulesFixture.make(in: self)
+        try store.write { db in
+            try db.execute(sql: """
+                UPDATE modules SET is_editable = 0 WHERE id = 'guide';
+                DELETE FROM sync_backend_transition;
+                DELETE FROM sync_pending_module_publications;
+                DELETE FROM sync_pending_manifest_changes;
+                """)
+        }
+        var records = LampSyncFileRecords()
+        for path in [
+            "Quizzes/review.lamp", "Quizzes/practice.lamp", "Plans/start.lamp",
+            "Dictionaries/roots.lamp", "Dictionaries/terms.lamp", "Books/guide.lamp",
+            "Commentaries/beginnings.lamp", "Commentaries/origins.lamp", "Translations/HEB1.lamp"
+        ] {
+            records.recordInstall(path, in: source, revision: "installed", digest: nil)
+        }
+        try store.saveLibraryRecords(records, source: source)
+        return store
+    }
+
+    private func reports(
+        _ store: ModuleDatabase, available: Int64 = .max, server: Preflight.Server? = nil
+    ) throws -> [Preflight.Report] {
+        try Preflight.read(store, source: source, availableBytes: available, server: server)
+    }
+
+    private let webdav = SyncSettings(
+        backend: .webdav, webdavURL: "https://fixture.invalid/Lamp", webdavUsername: "reader"
+    )
+
+    private func launch(_ modules: URL, with settings: SyncSettings) -> [Preflight.LogLine] {
+        var lines: [Preflight.LogLine] = []
+        Preflight.atLaunch(modules: modules, settings: settings, availableBytes: { _ in .max }) { lines.append($0) }
+        for line in lines {
+            let text = [line.publicText, line.moduleID, line.path].compactMap { $0 }.joined(separator: " ")
+            XCTAssertFalse(text.contains("fixture.invalid"), text)
+            XCTAssertFalse(text.contains("reader"), text)
+            XCTAssertLessThan(text.utf8.count, 768, text)
+        }
+        return lines
+    }
+
+    func testLaunchSource() {
+        XCTAssertNil(Preflight.librarySource(for: .default))
+        XCTAssertEqual(Preflight.librarySource(for: SyncSettings(backend: .icloudDrive)), ICloudLibraryStorage.librarySource)
+        XCTAssertEqual(Preflight.librarySource(for: webdav), source)
+    }
+
+    func testLaunchUsesActiveEndpointAndReportsTemporaryBlockers() throws {
+        let store = try UserModulesFixture.make(in: self)
+        try store.write { db in
+            try db.execute(sql: """
+                UPDATE sync_file_records SET pending_revision = 'waiting'
+                WHERE source = ? AND path = 'Plans/start.lamp'
+                """, arguments: [source])
+        }
+        let lines = launch(store.fileURL, with: webdav)
+        let summaries = lines.map(\.publicText).filter { $0.contains(" count=") }
+        XCTAssertEqual(summaries.count, Preflight.kinds.count)
+        for (kind, line) in zip(Preflight.kinds, summaries) {
+            XCTAssertTrue(line.hasPrefix("LIBRARY PREFLIGHT \(kind.rawValue) count="))
+            XCTAssertNotNil(line.range(
+                of: #" count=\d+ neededBytes=\d+ availableBytes=\#(Int64.max) blockers=\S+ source=webdav ms=\d+ "#,
+                options: .regularExpression
+            ), line)
+            let revision = kind == .plan ? ",pendingRevision" : ""
+            XCTAssertTrue(line.contains(" blockers=backendTransition,hasStoredWork,pendingManifestChange,pendingPublication\(revision) "))
+            XCTAssertTrue(line.contains(" settlesByPass=hasStoredWork,pendingManifestChange,pendingPublication\(revision) "))
+        }
+        let quiz = try XCTUnwrap(summaries.first)
+        XCTAssertTrue(quiz.contains(" noRecord=1 needsPass=1 editableBooks=0 notSynced=0"))
+        XCTAssertTrue(quiz.hasSuffix(" notSynced=0 needsPassMeaning=unknownUntilPass"))
+        XCTAssertEqual(lines.filter { $0.moduleID == "practice" }.map(\.publicText),
+                       ["LIBRARY PREFLIGHT quiz module noRecord"])
+        XCTAssertTrue(lines.contains(.init(publicText: "LIBRARY PREFLIGHT plan module pendingRevision", moduleID: "start")))
+        XCTAssertTrue(lines.contains(.init(publicText: "LIBRARY PREFLIGHT book module editableBook notSynced", moduleID: "guide")))
+        XCTAssertFalse(lines.contains { $0.publicText.contains("guide") || $0.publicText.contains("practice") })
+
+        let cloud = launch(store.fileURL, with: SyncSettings(backend: .icloudDrive)).map(\.publicText)
+        let local = launch(store.fileURL, with: .default).map(\.publicText)
+        XCTAssertTrue(cloud.contains { $0.contains("quiz count=2") && $0.contains(" source=icloud ")
+            && $0.contains(" noRecord=2 needsPass=2 ") })
+        XCTAssertTrue(local.contains { $0.contains("quiz count=2") && $0.contains(" source=none ")
+            && $0.contains(" settlesByPass=none noRecord=0 needsPass=0 ") })
+        XCTAssertFalse(local.contains { $0.contains("needsPassMeaning=") || $0.hasPrefix("LIBRARY PREFLIGHT quiz module ") })
+    }
+
+    func testLaunchFailureDoesNotCreateDatabaseOrLogEndpoint() throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let missing = store.fileURL.deletingLastPathComponent().appendingPathComponent("fixture.invalid-reader.db")
+        let lines = launch(missing, with: webdav).map(\.publicText)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: missing.path))
+        XCTAssertEqual(lines.count, Preflight.kinds.count)
+        for (kind, line) in zip(Preflight.kinds, lines) {
+            XCTAssertTrue(line.hasPrefix("LIBRARY PREFLIGHT \(kind.rawValue) readFailed="), line)
+            XCTAssertTrue(line.contains(" source=webdav ms="), line)
+        }
+    }
+
+    func testLaunchListsEachModuleOnceEvenWithLongBlockerLists() throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let ids = (1...100).map { "reading-plan-\($0)" }
+        try store.write { db in
+            for id in ids {
+                try db.execute(sql: "INSERT INTO plans (id, name, file_path) VALUES (?, 'Plan', 'wrong.lamp')",
+                               arguments: [id])
+            }
+            let long = String(repeating: "字", count: 500)
+            try db.execute(sql: "INSERT INTO plans (id, name, file_path) VALUES (?, 'Plan', ?)",
+                           arguments: [long, long])
+        }
+        let lines = launch(store.fileURL, with: webdav).filter { $0.publicText.hasPrefix("LIBRARY PREFLIGHT plan ") }
+        let summary = try XCTUnwrap(lines.first?.publicText)
+        XCTAssertTrue(summary.contains(" count=101 "))
+        XCTAssertTrue(summary.contains(" blockers=pathMismatch "))
+        XCTAssertTrue(summary.contains(" noRecord=101 needsPass=101 "))
+        XCTAssertFalse(lines.contains { $0.publicText.contains("reading-plan-") || $0.publicText.contains("wrong.lamp") })
+        XCTAssertEqual(lines.count, 102)
+        for id in ids {
+            XCTAssertTrue(lines.contains(.init(publicText: "LIBRARY PREFLIGHT plan module pathMismatch noRecord",
+                                               moduleID: id, path: "Plans/wrong.lamp")))
+        }
+    }
+
+    func testLaunchKeepsEncodedIDAndPathOutOfPublicFlags() throws {
+        let store = try UserModulesFixture.empty(in: self)
+        try store.write { db in
+            try db.execute(sql: """
+                INSERT INTO plans (id, name, file_path) VALUES ('My Plan noRecord=1,%', 'Plan', 'a b=1,%\n.lamp')
+                """)
+        }
+        let lines = launch(store.fileURL, with: .default)
+        XCTAssertEqual(lines.filter { $0.moduleID != nil }, [
+            .init(publicText: "LIBRARY PREFLIGHT plan module invalidID pathMismatch",
+                  moduleID: "My%20Plan%20noRecord%3D1%2C%25", path: "Plans/a%20b%3D1%2C%25%0A.lamp")
+        ])
+        XCTAssertFalse(lines.contains { $0.publicText.contains("My") || $0.publicText.contains("Plans/") })
+    }
+
+    func testLaunchStartsOnceAfterSplashWithoutWaiting() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let app = try String(contentsOf: root.appendingPathComponent("Lamp Bible/LampBibleApp.swift"), encoding: .utf8)
+        let scan = try String(contentsOf: root.appendingPathComponent("Lamp Bible/Data/Sync/LibraryConversionPreflight.swift"),
+                              encoding: .utf8)
+        let ready = try XCTUnwrap(app.range(of: "isReady = true"))
+        XCTAssertFalse(app[..<ready.lowerBound].contains("LibraryConversionPreflight"))
+        XCTAssertEqual(app.components(separatedBy: "LibraryConversionPreflight").count, 2)
+        XCTAssertTrue(app[ready.upperBound...].split(separator: "\n").contains {
+            $0.trimmingCharacters(in: .whitespaces) == "_ = LibraryConversionPreflight.launchTask"
+        })
+        XCTAssertTrue(scan.contains("static let launchTask: Void = DispatchQueue.global(qos: .utility).async"))
+        XCTAssertTrue(scan.contains("UserDatabase.shared.getSyncSettings()"))
+        XCTAssertFalse(scan.contains("DatabaseQueue("))
+    }
+
+    func testUnsettledFixtureAndEditableBook() throws {
+        let store = try UserModulesFixture.make(in: self)
+        // The file's own flag survives a change to the registration.
+        try store.write { db in
+            try db.execute(sql: """
+                UPDATE modules SET is_editable = 0 WHERE id = 'guide';
+                UPDATE book_modules SET is_editable = -2 WHERE id = 'guide';
+                """)
+        }
+        let all = try reports(store)
+        XCTAssertEqual(all.map(\.kind), [.quiz, .plan, .dictionary, .book, .commentary, .translation])
+        XCTAssertEqual(all.map(\.count), [2, 1, 2, 1, 2, 1])
+        XCTAssertEqual(all.map(\.unrecorded), [
+            ["practice"], [], ["roots", "terms"], ["guide"], ["beginnings", "origins"], ["HEB1"]
+        ])
+        for report in all {
+            XCTAssertEqual(report.blockers, [.backendTransition, .pendingPublication, .pendingManifestChange, .hasStoredWork])
+            XCTAssertEqual(report.needsPass, report.unrecorded)
+            XCTAssertEqual(report.editableBooks, report.kind == .book ? ["guide"] : [])
+            XCTAssertGreaterThan(report.estimatedBytes, Int64(report.count) * (64 << 10))
+        }
+        XCTAssertEqual(all[3].modules.first?.flags, ["editableBook", "noRecord"])
+    }
+
+    func testStoredWorkWithoutPendingRows() throws {
+        let store = try settled()
+        let folder = store.fileURL.deletingLastPathComponent()
+        let documents = LampWritingDocumentStore(rootURL: folder.appendingPathComponent("WritingWorkspaces"))
+        XCTAssertTrue(try documents.write(Data("draft".utf8), writingID: "morning", name: "outline.md", replacing: nil))
+        for report in try reports(store) {
+            XCTAssertEqual(report.blockers, [.hasStoredWork])
+        }
+    }
+
+    func testOnlyActiveSourceBlocks() throws {
+        let store = try settled()
+        try store.recordSyncLocalDeletion(source: other, path: "Books/old.lamp")
+        try store.write { db in
+            try db.execute(sql: """
+                UPDATE sync_file_records SET pending_revision = 'waiting' WHERE source = ?
+                """, arguments: [other])
+            try db.execute(sql: """
+                DELETE FROM sync_file_records WHERE source = ? AND path = 'Quizzes/review.lamp'
+                """, arguments: [source])
+        }
+        let all = try reports(store)
+        XCTAssertTrue(all.allSatisfy { $0.blockers.isEmpty })
+        XCTAssertEqual(all.flatMap(\.unrecorded), ["review"])
+        XCTAssertEqual(all.flatMap(\.needsPass), ["review"])
+        let local = try Preflight.read(store, source: nil, availableBytes: .max)
+        XCTAssertTrue(local.allSatisfy { $0.unrecorded.isEmpty && $0.needsPass.isEmpty && $0.blockers.isEmpty })
+        try store.write { db in
+            try db.execute(sql: """
+                UPDATE sync_file_records SET pending_revision = 'waiting' WHERE source = ? AND path = 'Plans/start.lamp'
+                """, arguments: [source])
+        }
+        for report in try reports(store) {
+            XCTAssertEqual(report.blockers, report.kind == .plan ? [.pendingRevision] : [])
+        }
+    }
+
+    func testListingAndTombstoneNameOnlyUnrecordedModules() throws {
+        let store = try settled()
+        try store.write { db in
+            try db.execute(sql: """
+                DELETE FROM sync_file_records WHERE source = ? AND path IN
+                    ('Books/guide.lamp', 'Dictionaries/terms.lamp', 'Plans/start.lamp')
+                """, arguments: [source])
+        }
+        let manifest = try LampSyncLibraryManifest().removing("Books/guide.lamp", at: 123, revision: "old")
+        let server = Preflight.Server(manifest: manifest, listedPaths: [
+            LampExactID("Dictionaries/terms.lamp"), LampExactID("Quizzes/review.lamp")
+        ])
+        let all = try reports(store, server: server)
+        XCTAssertEqual(all.flatMap(\.unrecorded), ["start", "terms", "guide"])
+        XCTAssertTrue(all.flatMap(\.needsPass).isEmpty)
+        for report in all {
+            switch report.kind {
+            case .book:
+                XCTAssertEqual(report.blockers, [.tombstoned])
+                XCTAssertEqual(report.modules.first?.flags, ["tombstoned", "editableBook", "noRecord"])
+            case .dictionary:
+                XCTAssertEqual(report.blockers, [.listedWithoutRecord])
+                XCTAssertEqual(report.modules.filter { !$0.flags.isEmpty }.map(\.flags), [["listedWithoutRecord", "noRecord"]])
+            default: XCTAssertEqual(report.blockers, [])
+            }
+        }
+    }
+
+    func testInvalidIDAndExactPaths() throws {
+        let store = try settled()
+        try store.write { db in
+            try db.execute(sql: """
+                INSERT INTO quiz_modules (id, plan_id, name, age_groups_json) VALUES ('bad+id', 'start', 'Bad', '[]');
+                UPDATE translations SET file_path = NULL WHERE id = 'HEB1';
+                UPDATE modules SET file_path = 'Guide.lamp' WHERE id = 'guide';
+                UPDATE sync_file_records SET path = 'Books/Guide.lamp', pending_revision = 'waiting'
+                    WHERE path = 'Books/guide.lamp';
+                INSERT INTO plans (id, name, file_path) VALUES ('Café', 'Spelling', 'Cafe\u{301}.lamp');
+                """)
+        }
+        for report in try reports(store) {
+            switch report.kind {
+            case .quiz:
+                XCTAssertEqual(report.modules.filter { $0.blockers.contains(.invalidID) }.map(\.id), ["bad+id"])
+            case .translation:
+                XCTAssertEqual(report.notSynced, ["HEB1"])
+                XCTAssertTrue(report.blockers.isEmpty && report.unrecorded.isEmpty)
+            case .book:
+                XCTAssertEqual(report.blockers, [.pathMismatch, .pendingRevision])
+                XCTAssertEqual(report.modules.first?.unexpectedPath, "Books/Guide.lamp")
+                XCTAssertEqual(report.unrecorded, [])
+            case .plan:
+                XCTAssertEqual(report.blockers, [.pathMismatch])
+                XCTAssertTrue(LampExactID.same(report.modules.first?.unexpectedPath, "Plans/Cafe\u{301}.lamp"))
+            default: XCTAssertEqual(report.blockers, [])
+            }
+        }
+    }
+
+    func testSkippedInstallationsDoNotNeedPathsOrRecords() throws {
+        let store = try settled()
+        try store.write { db in
+            try db.execute(sql: """
+                UPDATE translations SET is_bundled = 1, file_path = 'wrong.lamp' WHERE id = 'HEB1';
+                INSERT INTO translations (id, name, abbreviation, language, file_path)
+                    VALUES ('local', 'Local', 'L', 'en', '');
+                UPDATE plans SET file_path = '' WHERE id = 'start';
+                UPDATE modules SET file_path = '' WHERE id = 'roots';
+                UPDATE modules SET is_editable = 1 WHERE id = 'guide';
+                UPDATE sync_file_records SET pending_revision = 'waiting' WHERE path = 'Books/guide.lamp';
+                """)
+        }
+        let all = try reports(store)
+        XCTAssertEqual(all.flatMap(\.notSynced), ["start", "roots", "guide", "HEB1", "local"])
+        XCTAssertTrue(all.flatMap(\.blockers).isEmpty)
+        XCTAssertTrue(all.flatMap(\.unrecorded).isEmpty)
+        XCTAssertTrue(all.flatMap(\.needsPass).isEmpty)
+        XCTAssertEqual(all.flatMap(\.editableBooks), ["guide"])
+    }
+
+    func testRecordsUseNewestCanonicalSpellingWhilePathsStayExact() throws {
+        let store = try settled()
+        try store.write { db in
+            try db.execute(sql: """
+                INSERT INTO plans (id, name, file_path) VALUES ('Café', 'Spelling', 'Café.lamp')
+                """)
+            try SyncFileRecord(source: source, path: "Plans/Café.lamp", updatedAt: 1).insert(db)
+            try SyncFileRecord(source: source, path: "Plans/Cafe\u{301}.lamp", updatedAt: 2,
+                               pendingRevision: "waiting").insert(db)
+        }
+        let plan = try XCTUnwrap(reports(store).first { $0.kind == .plan })
+        XCTAssertEqual(plan.blockers, [.pendingRevision])
+        XCTAssertEqual(plan.modules.filter { !$0.flags.isEmpty }.map(\.id), ["Café"])
+        XCTAssertTrue(launch(store.fileURL, with: webdav).contains(
+            .init(publicText: "LIBRARY PREFLIGHT plan module pendingRevision", moduleID: "Caf%C3%A9")
+        ))
+        XCTAssertTrue(plan.unrecorded.isEmpty && plan.needsPass.isEmpty)
+    }
+
+    func testCollisionsAcrossAllRegistries() throws {
+        let store = try settled()
+        try store.write { db in
+            try db.execute(sql: """
+                UPDATE translations SET is_bundled = 1 WHERE id = 'HEB1';
+                INSERT INTO plans (id, name, file_path) VALUES ('HEB1', 'Translation', 'HEB1.lamp');
+                INSERT INTO quiz_modules (id, plan_id, name, age_groups_json) VALUES ('guide', 'start', 'Book', '[]');
+                INSERT INTO plans (id, name, file_path) VALUES ('class', 'Notes', 'class.lamp');
+                """)
+        }
+        for report in try reports(store) {
+            switch report.kind {
+            case .quiz: XCTAssertEqual(report.modules.first?.collisions, ["book"])
+            case .book: XCTAssertEqual(report.modules.first?.collisions, ["quiz"])
+            case .translation:
+                XCTAssertEqual(report.notSynced, ["HEB1"])
+                XCTAssertEqual(report.blockers, [.idCollision])
+                XCTAssertEqual(report.modules.first?.collisions, ["plan"])
+            case .plan:
+                XCTAssertEqual(report.blockers, [.idCollision, .idCollision])
+                XCTAssertEqual(report.modules.filter { !$0.flags.isEmpty }.map(\.flags), [
+                    ["idCollision", "with=translation", "noRecord"], ["idCollision", "with=notes", "noRecord"]
+                ])
+            default: XCTAssertEqual(report.blockers, [])
+            }
+        }
+    }
+
+    func testEmptyKindsNeedNoSpace() throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let all = try reports(store, available: 0)
+        XCTAssertEqual(all.count, Preflight.kinds.count)
+        for report in all {
+            XCTAssertEqual(report.count, 0)
+            XCTAssertEqual(report.neededBytes, 0)
+            XCTAssertFalse(report.blockers.contains(.lowSpace))
+        }
+    }
+
+    func testSpaceThresholdPerKind() throws {
+        let store = try settled()
+        let baseline = try reports(store)
+        XCTAssertTrue(baseline.allSatisfy { $0.blockers.isEmpty && $0.unrecorded.isEmpty })
+        let quiz = try XCTUnwrap(baseline.first { $0.kind == .quiz })
+        XCTAssertGreaterThan(quiz.estimatedBytes, quiz.largestBytes)
+        let threshold = quiz.estimatedBytes + 3 * quiz.largestBytes + (64 << 20)
+        XCTAssertEqual(quiz.neededBytes, threshold)
+        for available in [threshold - 1, threshold] {
+            for report in try reports(store, available: available) {
+                let needed = report.estimatedBytes + 3 * report.largestBytes + (64 << 20)
+                XCTAssertEqual(report.blockers, available < needed ? [.lowSpace] : [], report.kind.rawValue)
+            }
+        }
+    }
+
+    func testDatabaseAndWALUnchanged() throws {
+        let store = try UserModulesFixture.make(in: self)
+        let files = [store.fileURL, URL(fileURLWithPath: store.fileURL.path + "-wal")]
+        func times() throws -> [Date] {
+            try files.map { file in
+                let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+                return try XCTUnwrap(attributes[.modificationDate] as? Date)
+            }
+        }
+        let before = try files.map { try Data(contentsOf: $0) }
+        let modified = try times()
+        let reader = try ModuleDatabase(readOnlyAt: store.fileURL)
+        XCTAssertFalse(store.readOnly)
+        XCTAssertTrue(reader.readOnly)
+        XCTAssertThrowsError(try reader.write { try $0.execute(sql: "DELETE FROM plans WHERE 0") })
+        _ = launch(store.fileURL, with: webdav)
+        XCTAssertEqual(try files.map { try Data(contentsOf: $0) }, before)
+        XCTAssertEqual(try times(), modified)
+    }
+}
