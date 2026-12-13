@@ -425,8 +425,7 @@ class NotesImportExportManager {
 
     /// Ensure the user notes module exists
     private func ensureNotesModuleExists(id: String, name: String) async throws {
-        let existingModules = try ModuleDatabase.shared.registry.getAllModules()
-        if !existingModules.contains(where: { $0.id == id }) {
+        if try !ModuleDatabase.shared.registry.contains(id: id) {
             let module = Module(
                 id: id,
                 type: .notes,

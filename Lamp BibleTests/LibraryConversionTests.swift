@@ -117,19 +117,63 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertTrue(LibraryConversion.live.kinds.isEmpty)
     }
 
-    func testProductionConvertsOnlyQuizAndPlan() async throws {
+    func testProductionConvertsQuizPlanAndDictionary() async throws {
         let kinds = LibraryConversion.productionKinds(in: [:])
-        XCTAssertEqual(kinds, [.quiz, .plan])
+        XCTAssertEqual(kinds, [.quiz, .plan, .dictionary])
         let (store, server, _) = try await agreed()
         let support = store.documentsURL.appendingPathComponent("Support")
         let job = LibraryConversion(database: store, phone: store.phone, support: support, kinds: kinds,
                                     availableBytes: { _ in .max })
         let before = try answers(job)
         try await migrated(job, server)
-        XCTAssertEqual(store.claimedKinds, [.quiz, .plan])
+        XCTAssertEqual(store.claimedKinds, [.quiz, .plan, .dictionary])
         XCTAssertEqual(try store.plans.getPlan(id: "start")?.name, "Beginnings")
         try await quiet(store, server)
         try await verify(job, server: server, expected: before)
+    }
+
+    func testDictionaryRollbackAndQuietRetry() async throws {
+        for fetch in [true, false] {
+            let (store, server, evidence) = try await agreed()
+            var job = conversion(store, kind: .dictionary)
+            var reached = false
+            job.hook = { step in
+                if step == .beforeCommit { reached = true; throw Stop() }
+            }
+            await job.run(fetch ? evidence : nil)
+            XCTAssertTrue(reached)
+            let reopened = try ModuleDatabase(at: store.fileURL)
+            try await reopened.phone.load()
+            XCTAssertFalse(reopened.isClaimed(.dictionary))
+            XCTAssertEqual(try reopened.dictionaries.getAllModules().map(\.id), ["roots", "terms"])
+            await conversion(reopened, kind: .dictionary).run(fetch ? evidence : nil)
+            XCTAssertEqual(reopened.claimedKinds, [.dictionary])
+            XCTAssertEqual(try reopened.dictionaries.media(moduleID: "terms").map(\.filename), ["dawn.png"])
+            try await quiet(reopened, server)
+        }
+    }
+
+    func testDictionaryPrunesOnlyItsUnchangedStage() async throws {
+        for replace in [false, true] {
+            let store = try UserModulesFixture.settled(in: self)
+            var job = conversion(store, kind: .dictionary)
+            job.hook = { if $0 == .staged("terms") { throw Stop() } }
+            await job.run(nil)
+            XCTAssertFalse(store.isClaimed(.dictionary))
+            if replace {
+                try store.write { try $0.execute(sql: "UPDATE modules SET name = 'Replacement' WHERE id = 'terms'") }
+                try await ModuleRebuild.withDatabase(kind: .dictionary, moduleID: "terms", from: store.fileURL) {
+                    _ = try await store.phone.library.installReporting(compiledDatabaseAt: $0)
+                }
+            }
+            try store.deleteModuleAndEntries(id: "terms")
+            let reopened = try ModuleDatabase(at: store.fileURL)
+            await conversion(reopened, kind: .dictionary).run(nil)
+            XCTAssertEqual(reopened.isClaimed(.dictionary), !replace)
+            let files = try reopened.phone.installedModules()
+            XCTAssertEqual(files.map(\.module.id).sorted(), replace ? ["roots", "terms"] : ["roots"])
+            if replace { XCTAssertEqual(files.first { $0.module.id == "terms" }?.module.name, "Replacement") }
+        }
     }
 
     func testPlanRollbackAndQuietRetry() async throws {
@@ -408,25 +452,34 @@ final class LibraryConversionTests: XCTestCase {
     }
 
     func testRebuiltUnrecordedQuizUploadsOnce() async throws {
+        try await checkUploadOnce(kind: .quiz, path: review)
+    }
+
+    func testRebuiltUnrecordedDictionaryUploadsOnce() async throws {
+        try await checkUploadOnce(kind: .dictionary, path: "Dictionaries/roots.lamp")
+    }
+
+    private func checkUploadOnce(kind: ModuleType, path: String) async throws {
         let (store, server, _) = try await agreed()
-        try await tombstone(review, on: server)
+        try await tombstone(path, on: server)
         // No evidence of this path at this endpoint, even in the manifest.
         let snapshot = try await LampSyncSettingsStore.update(in: LibraryServerStorage(server: server)) { bundle in
             bundle.manifest = bundle.manifest.pruned(now: .max, present: [])
         }
-        XCTAssertNil(snapshot.bundle.manifest.entry(at: review))
+        XCTAssertNil(snapshot.bundle.manifest.entry(at: path))
         try store.write { db in
-            try db.execute(sql: "DELETE FROM sync_file_records WHERE source = ? AND path = ?", arguments: [source, review])
+            try db.execute(sql: "DELETE FROM sync_file_records WHERE source = ? AND path = ?", arguments: [source, path])
         }
-        await conversion(store).synced(source: source, storage: LibraryServerStorage(server: server),
-                                       manifest: snapshot.bundle.manifest)
-        XCTAssertTrue(store.isClaimed(.quiz))
-        let file = try installed("review", in: store)
+        await conversion(store, kind: kind).synced(
+            source: source, storage: LibraryServerStorage(server: server), manifest: snapshot.bundle.manifest
+        )
+        XCTAssertTrue(store.isClaimed(kind))
+        let file = try XCTUnwrap(store.phone.installedModules().first { try $0.syncPath() == path })
         let report = try await runPass(store, server)
-        XCTAssertEqual(report.sent, [review])
+        XCTAssertEqual(report.sent, [path])
         let attempts = await server.attempts.filter { $0 != LampSyncSettingsStore.path }
-        XCTAssertEqual(attempts, [review])
-        let body = await server.file(review)
+        XCTAssertEqual(attempts, [path])
+        let body = await server.file(path)
         XCTAssertEqual(body?.data, try Data(contentsOf: file.fileURL))
         try await quiet(store, server)
     }
@@ -746,7 +799,8 @@ final class LibraryConversionTests: XCTestCase {
         let body = await server.file(path)
         let url = store.documentsURL.appendingPathComponent("terms.lamp")
         try XCTUnwrap(body).data.write(to: url)
-        XCTAssertEqual(try store.registry.getModule(id: "terms")?.type, .dictionary)
+        XCTAssertNil(try store.registry.getModule(id: "terms"))
+        XCTAssertTrue(try store.registry.oldModules(excluding: []).contains { $0.id == "terms" })
         let side = PhonePassLibrary(storage: LibraryServerStorage(server: server), source: source,
                                     deviceName: "Phone", database: store)
         XCTAssertTrue(side.reconcilesIndependently(path))
@@ -768,17 +822,24 @@ final class LibraryConversionTests: XCTestCase {
         try store.write { db in
             try store.recordClaim(.quiz, in: db)
             try store.recordClaim(.plan, in: db)
+            try store.recordClaim(.dictionary, in: db)
         }
         XCTAssertFalse(side.reconcilesIndependently(review))
         let gathered = try await side.gather()
         XCTAssertTrue(gathered.heldWithoutAFile.contains(review))
         XCTAssertTrue(gathered.heldWithoutAFile.contains("Plans/start.lamp"))
+        XCTAssertTrue(gathered.heldWithoutAFile.contains("Dictionaries/terms.lamp"))
         let replacement = try quizFile(in: store, id: "review", name: "Replacement")
         _ = try await side.install(review, from: replacement)
         await side.finishInstalling()
         await side.cleanUp()
         XCTAssertEqual(try oldQuiz(in: store, id: "review")?.name, "Replacement")
         XCTAssertTrue(try store.phone.installedModules().isEmpty)
+
+        // Even a later preflight of the old inventory must see its actual filename.
+        try store.write { try $0.execute(sql: "UPDATE modules SET file_path = 'old.lamp' WHERE id = 'terms'") }
+        let reports = try LibraryConversionPreflight.read(store, kind: .dictionary, source: nil, availableBytes: .max)
+        XCTAssertEqual(reports.first?.modules.first { $0.id == "terms" }?.unexpectedPath, "Dictionaries/old.lamp")
     }
 
     @MainActor func testUnloadedClaimedInventoryCannotAuthorizeReplacementOnMain() async throws {

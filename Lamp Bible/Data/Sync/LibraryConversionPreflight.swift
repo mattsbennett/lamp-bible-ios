@@ -88,7 +88,7 @@ enum LibraryConversionPreflight {
     enum Blocker: String {
         case backendTransition, pendingPublication, pendingManifestChange, hasStoredWork
         case missingAgeGroups, duplicateQuestions
-        case missingDuration, missingReadingsJSON
+        case missingDuration, missingReadingsJSON, notRebuildable
         case idCollision, invalidID, pathMismatch, pendingRevision, tombstoned, listedWithoutRecord, missingOnServer, lowSpace
 
         var settlesByPass: Bool {
@@ -122,6 +122,7 @@ enum LibraryConversionPreflight {
         let id: String
         var path: String?
         var blockers: [Blocker] = []
+        var missingColumn: String?
         var collisions: [String] = []
         var unexpectedPath: String?
         var editableBook = false
@@ -131,6 +132,7 @@ enum LibraryConversionPreflight {
 
         var flags: [String] {
             var flags = blockers.map(\.rawValue)
+            if let missingColumn { flags.append("column=\(missingColumn)") }
             if !collisions.isEmpty { flags.append("with=" + collisions.map(field).joined(separator: ",")) }
             if editableBook { flags.append("editableBook") }
             if notSynced { flags.append("notSynced") }
@@ -236,7 +238,7 @@ enum LibraryConversionPreflight {
         let storedWork = source.map { LibrarySyncPass.hasStoredWork(librarySource: $0, database: database) } ?? false
         let records = try source.map { try database.libraryRecords(source: $0) }
         var installed: [ModuleType: [LampExactID: String]] = [:]
-        for (kind, id, file, _) in try PhonePassLibrary.installedReadOnlyModules(in: database) where selected.contains(kind) {
+        for (kind, id, file, _) in try PhonePassLibrary.installedReadOnlyModules(in: database, claims: []) where selected.contains(kind) {
             installed[kind, default: [:]][LampExactID(id)] = file
         }
         return try database.read { db in
@@ -276,6 +278,10 @@ enum LibraryConversionPreflight {
                     }
                     if kind == .plan, let column = try ModuleRebuild.missingPlanColumn(id, in: db, schema: "main") {
                         module.blockers.append(column == "duration" ? .missingDuration : .missingReadingsJSON)
+                    }
+                    if kind == .dictionary, let column = try ModuleRebuild.missingDictionaryColumn(id, in: db, schema: "main") {
+                        module.missingColumn = column
+                        module.blockers.append(.notRebuildable)
                     }
                     let bytes = try estimate(db, kind: kind, id: id)
                     report.estimatedBytes += bytes

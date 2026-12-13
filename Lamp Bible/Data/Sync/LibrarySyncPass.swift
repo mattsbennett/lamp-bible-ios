@@ -270,6 +270,7 @@ struct LibrarySyncPass {
     private func sync(
         _ library: PhonePassLibrary, touched: TouchedModuleTypes, initial: LampSyncLibraryManifest
     ) async throws -> Outcome {
+        let claims = library.claims
         let stored = try database.libraryRecords(source: source)
         var records = await library.seeded(stored, comparingWith: initial)
         var blocked = PhonePassLibrary.Blocked()
@@ -387,13 +388,13 @@ struct LibrarySyncPass {
                 confirmByReading: { Self.confirmsByReading($0) },
                 patience: patience,
                 receiving: { snapshot in
-                    try receive(snapshot.bundle, touched: touched)
+                    try receive(snapshot.bundle, touched: touched, claims: claims)
                     // This device's deletions, read here because the update's
                     // change only computes and may run again on a newer bundle.
                     ledger = DeletionLedgerParticipant(
                         source: source, database: database,
                         contribution: .init(personal: try database.personalDeletionLedger()),
-                        touched: { touched.types.formUnion(PhonePassLibrary.moduleTypes(of: $0, in: database)) }
+                        touched: { touched.types.formUnion(PhonePassLibrary.moduleTypes(of: $0, in: database, claims: claims)) }
                     )
                     if openedManifest == nil { openedManifest = snapshot.bundle.manifest }
                     await library.open(snapshot.bundle)
@@ -507,7 +508,7 @@ struct LibrarySyncPass {
         // marked, so the pass its edit asks for still has it to send.
         for type in [ModuleType.notes, .devotional, .highlights] {
             for id in try database.pendingModulePublications(type: type) {
-                guard let module = try database.registry.getModule(id: id) else {
+                guard let module = try database.registry.oldModule(id: id, excluding: claims) else {
                     try database.clearPendingModulePublication(moduleId: id)
                     continue
                 }
@@ -530,11 +531,11 @@ struct LibrarySyncPass {
     /// Deletions made elsewhere, before anything here is gathered: a library
     /// read before them would publish what it had just been told was gone.
     /// One no device can read is skipped, as the Mac skips it.
-    private func receive(_ bundle: LampSyncSettingsBundle, touched: TouchedModuleTypes) throws {
+    private func receive(_ bundle: LampSyncSettingsBundle, touched: TouchedModuleTypes, claims: Set<ModuleType>) throws {
         if let ledger = LampSyncBundleLedgers.personalDeletions(in: bundle) {
             try database.mergePersonalDeletionLedger(ledger)
             let removed = try database.applyPersonalDeletionLedger()
-            touched.types.formUnion(PhonePassLibrary.moduleTypes(of: removed, in: database))
+            touched.types.formUnion(PhonePassLibrary.moduleTypes(of: removed, in: database, claims: claims))
         }
         try Self.settleEmptiedHighlightModules(source: source, database: database)
     }
@@ -753,7 +754,7 @@ struct LibrarySyncPass {
     /// manifest.
     func unsuppliedAttachments(manifest: LampSyncLibraryManifest) throws -> [String] {
         let modules = ModuleSyncManager.forPass(in: database)
-        return try database.registry.getAllModules()
+        return try database.registry.oldModules(excluding: [.dictionary])
             .filter { [.devotional, .notes].contains($0.type) && $0.isEditable }
             .flatMap {
                 try $0.type == .notes
@@ -891,10 +892,10 @@ actor PhonePassLibrary: LampSyncPassLibrary {
 
     /// The kinds of the modules whose entries another device's deletions
     /// removed here, looked up now, while each is still here.
-    nonisolated static func moduleTypes(of ids: [String], in database: ModuleDatabase) -> Set<ModuleType> {
+    nonisolated static func moduleTypes(of ids: [String], in database: ModuleDatabase, claims: Set<ModuleType>) -> Set<ModuleType> {
         var types: Set<ModuleType> = []
         for id in ids {
-            if let type = try? database.registry.getModule(id: id)?.type { types.insert(type) }
+            if let type = try? database.registry.oldModule(id: id, excluding: claims)?.type { types.insert(type) }
         }
         return types
     }
@@ -961,7 +962,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             return LampSyncDirectoryStore.revision(forDigest: hash.lowercased())
         }
         var seeds: [(String, String)] = []
-        for module in (try? database.registry.getAllModules()) ?? [] where module.isEditable && !claims.contains(module.type) {
+        for module in (try? database.registry.oldModules(excluding: claims, editableOnly: true)) ?? [] {
             if let revision = folderRevision(module.fileHash) {
                 seeds.append((remotePath(type: module.type, fileName: "\(module.id).lamp"), revision))
             }
@@ -1004,8 +1005,8 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         gatheredChanges = [:]
         gatheredEditable = []
 
-        for module in try database.registry.getAllModules() where module.isEditable && !claims.contains(module.type)
-            && [.notes, .devotional, .highlights].contains(module.type) {
+        for module in try database.registry.oldModules(excluding: claims, editableOnly: true)
+            where [.notes, .devotional, .highlights].contains(module.type) {
             // A highlights module whose set has gone has nothing to send.
             if module.type == .highlights, try database.getHighlightSets(forModule: module.id).isEmpty {
                 continue
@@ -1581,7 +1582,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             // collection to re-export, even if its registry row remains.
             if reconcilesIndependently(path) { continue }
             guard let id = heldModules[path]?.id ?? LampSyncFolderLayout.remoteModuleID(of: path),
-                  let module = try database.registry.getModule(id: id) else { continue }
+                  let module = try database.registry.oldModule(id: id, excluding: claims) else { continue }
             let merged = scratch.appendingPathComponent("\(UUID().uuidString).lamp")
             try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
             try exportedBytes(module).write(to: merged)
@@ -1690,7 +1691,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         // it is replaced only while still at it, since an edit made here
         // after the export read it would be erased.
         var agreedAt: Int64?
-        if !merging, editable, let gathered = gatheredDigests[path], let module = try database.registry.getModule(id: id) {
+        if !merging, editable, let gathered = gatheredDigests[path], let module = try database.registry.oldModule(id: id, excluding: claims) {
             agreedAt = try? database.devotionalCollectionChanges(moduleID: id)
             editedDuringPass = try exportDigest(module) != gathered
         } else if !merging, type == .highlights, gatheredDigests[path] == nil {
@@ -1717,7 +1718,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         // as sent. Read before the publication check, so an edit whose rows
         // landed before its mark is caught by the count either way.
         let changesBefore = try? database.devotionalCollectionChanges(moduleID: id)
-        guard let module = try database.registry.getModule(id: id),
+        guard let module = try database.registry.oldModule(id: id, excluding: claims),
               !(try database.pendingModulePublications(type: type).contains(id)) else { return nil }
         // This device spells the same content its own way; recording the
         // other device's bytes as what it holds would have it send its own
@@ -1786,7 +1787,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         // which would cache this collection's entries with the metadata they
         // had beforehand, under the new count, and keep it. Found by a Codex
         // review. The caller's copy was fetched earlier still.
-        let current = (try? database.registry.getModule(id: module.id)) ?? module
+        let current = (try? database.registry.oldModule(id: module.id, excluding: claims)) ?? module
         let bytes: Data = switch current.type {
         case .notes: try modules.exportNoteModuleToSQLite(current)
         case .devotional: try modules.exportDevotionalModuleToSQLite(current)
@@ -1870,10 +1871,16 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         let quizzes: [Installed] = claims.contains(.quiz) ? [] : try database.read { db in
             try String.fetchAll(db, sql: "SELECT id FROM quiz_modules ORDER BY name")
         }.map { (ModuleType.quiz, $0, "\($0).lamp", String?.none) }
-        let others = try database.registry.getAllModules().compactMap { module -> Installed? in
-            guard !claims.contains(module.type), !module.isEditable,
-                  module.type != .translation, !module.filePath.isEmpty else { return nil }
-            return (module.type, module.id, module.filePath, module.fileHash)
+        // Inventory needs no display metadata. A weak legacy column
+        // (e.g. a NULL dictionary name) belongs to the preflight report.
+        let others = try database.read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT id, type, file_path, file_hash FROM modules
+                WHERE is_editable = 0 AND file_path != '' AND type != 'translation'
+                """).compactMap { row -> Installed? in
+                    guard let type = ModuleType(rawValue: row["type"]), !claims.contains(type) else { return nil }
+                    return (type, row["id"], row["file_path"], row["file_hash"])
+                }
         }
         return translations + plans + quizzes + others
     }

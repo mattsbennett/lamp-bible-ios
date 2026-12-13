@@ -11,24 +11,50 @@ import LampCore
 import LampModuleKit
 import os
 
-/// The registry of user modules, in the order the store returns them.
 /// Bundled modules have their own registry in BundledModuleDatabase.
 struct ModuleRegistry {
     let database: ModuleDatabase
 
     func getModule(id: String) throws -> Module? {
+        let dictionaries = database.dictionaries
+        if let other = try oldModule(id: id, excluding: [.dictionary]) { return other }
+        return try dictionaries.getModule(id: id)
+    }
+
+    func oldModule(id: String, excluding claims: Set<ModuleType>) throws -> Module? {
         try database.read { db in
-            try Module.fetchOne(db, key: id)
+            try Module.filter(Column("id") == id && !claims.map(\.rawValue).contains(Column("type"))).fetchOne(db)
         }
     }
 
     func getAllModules(type: ModuleType? = nil) throws -> [Module] {
+        if type == .dictionary { return try database.dictionaries.getAllModules() }
+        if let type {
+            return try database.read { try Module.filter(Column("type") == type.rawValue).fetchAll($0) }
+        }
+        let dictionaries = database.dictionaries
+        return try oldModules(excluding: [.dictionary]) + dictionaries.getAllModules()
+    }
+
+    // A creation check needs IDs, even if an installed database is
+    // unreadable. A main-thread editor may use the published file list.
+    func contains(id: String) throws -> Bool {
+        let claims = database.claimedKinds
+        if claims.contains(.dictionary), try database.claimedModules(in: claims).contains(where: {
+            $0.module.kind == .dictionary && LampExactID.same($0.module.id, id)
+        }) { return true }
+        return try database.read { db in
+            try Module.filter(Column("id") == id && !claims.map(\.rawValue).contains(Column("type"))).fetchCount(db) > 0
+        }
+    }
+
+    // The pass gathers claimed files separately. Preflight must be able
+    // to inspect the old inventory without ever opening the library.
+    func oldModules(excluding claims: Set<ModuleType>, editableOnly: Bool = false) throws -> [Module] {
         try database.read { db in
-            if let type = type {
-                return try Module.filter(Column("type") == type.rawValue).fetchAll(db)
-            } else {
-                return try Module.fetchAll(db)
-            }
+            var query = Module.filter(!claims.map(\.rawValue).contains(Column("type")))
+            if editableOnly { query = query.filter(Column("is_editable") == 1) }
+            return try query.fetchAll(db)
         }
     }
 }
@@ -3235,40 +3261,6 @@ class ModuleDatabase {
             sql: "UPDATE dictionary_entries SET search_text = ? WHERE id = ?",
             arguments: [DictionarySearchText.text(fromSensesJSON: entry.sensesJson), entry.id]
         )
-    }
-
-    func getDictionaryEntry(moduleId: String, key: String) throws -> DictionaryEntry? {
-        try dbQueue.read { db in
-            try DictionaryEntry
-                .filter(Column("module_id") == moduleId)
-                .filter(Column("key") == key)
-                .fetchOne(db)
-        }
-    }
-
-    /// An entry by its key in any case, as a lexicon's own reference names
-    /// one: keys match without regard to case.
-    func getDictionaryEntry(moduleId: String, matchingKey key: String) throws -> DictionaryEntry? {
-        try dbQueue.read { db in
-            try DictionaryEntry.matching(key: key, in: moduleId).fetchOne(db)
-        }
-    }
-
-    func getDictionaryEntry(id: String) throws -> DictionaryEntry? {
-        try dbQueue.read { db in
-            try DictionaryEntry
-                .filter(Column("id") == id)
-                .fetchOne(db)
-        }
-    }
-
-    func getDictionaryEntries(moduleId: String, keys: [String]) throws -> [DictionaryEntry] {
-        try dbQueue.read { db in
-            try DictionaryEntry
-                .filter(Column("module_id") == moduleId)
-                .filter(keys.contains(Column("key")))
-                .fetchAll(db)
-        }
     }
 
     // MARK: - Devotional Entry CRUD

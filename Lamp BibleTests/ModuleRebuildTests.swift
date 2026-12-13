@@ -6,6 +6,54 @@ import XCTest
 @testable import Lamp_Bible
 
 final class ModuleRebuildTests: XCTestCase {
+    func testDictionaryRoundTrip() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = try UserModulesFixture.settled(in: self) { result in
+            guard result.kind == .dictionary else { return }
+            try LampZlib.decompress(fileAt: result.outputURL, to: folder.appendingPathComponent(result.moduleID))
+        }
+        let library = LampLibrary(rootURL: folder.appendingPathComponent("Library"), bundledModulesArchiveURL: nil)
+        for id in ["roots", "terms"] {
+            try await ModuleRebuild.withDatabase(kind: .dictionary, moduleID: id, from: store.fileURL) { url in
+                let queue = try DatabaseQueue(path: url.path)
+                try await queue.writeWithoutTransaction { db in
+                    try db.execute(sql: "ATTACH DATABASE ? AS original", arguments: [folder.appendingPathComponent(id).path])
+                    for shape in LampModuleCompiledSchema.tables(for: .dictionary) {
+                        let landing = try XCTUnwrap(CompiledModuleLanding.table(shape.table, of: .dictionary))
+                        let compiled = try db.columns(in: shape.table)
+                        let held = try store.read { try $0.columns(in: landing.destination) }
+                        for column in compiled where column.isNotNull {
+                            XCTAssertTrue(try XCTUnwrap(held.first { $0.name == column.name }).isNotNull, column.name)
+                        }
+                        let names = shape.columns.filter { landing.notKept[$0] == nil }.joined(separator: ", ")
+                        func rows(_ schema: String) throws -> [Row] {
+                            try Row.fetchAll(db, sql: "SELECT \(names) FROM \(schema).\(shape.table) ORDER BY rowid")
+                        }
+                        XCTAssertEqual(try rows("main"), try rows("original"), shape.table)
+                    }
+                    XCTAssertNil(try String.fetchOne(db, sql: "SELECT schema_version FROM main.module_metadata"))
+                    XCTAssertEqual(try String.fetchOne(db, sql: "SELECT type FROM main.module_metadata"), "dictionary")
+                    if id == "terms" {
+                        let hits = try LampModuleSearch.dictionaryArticles(
+                            in: db, modules: [.init(id: id, name: "Themes", isHeadwordDictionary: true)],
+                            query: LampSearchQuery("first"), limit: 5
+                        )
+                        XCTAssertEqual(hits.map(\.entryKey), ["light"])
+                        XCTAssertTrue(try XCTUnwrap(String.fetchOne(db, sql: """
+                            SELECT media_json FROM main.dictionary_articles WHERE key = 'light'
+                            """)).contains("dawn.png"))
+                    }
+                }
+                try queue.close()
+                let installed = try await library.installReporting(compiledDatabaseAt: url)
+                XCTAssertEqual(installed.module.id, id)
+                XCTAssertEqual(installed.module.kind, .dictionary)
+            }
+        }
+    }
+
     func testPlanRoundTrip() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)

@@ -215,7 +215,7 @@ final class DictionaryArticlePagesTests: XCTestCase {
                 VALUES ('one', ?, 'one', 'One', 0, ?, ?);
                 """, arguments: [id, "\(id).lamp", id, id, blocks, media])
         }
-        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let documents = user.documentsURL
         let folder = documents.appendingPathComponent("DictionaryMediaCache/\(id)", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -314,9 +314,11 @@ final class DictionaryArticlePagesTests: XCTestCase {
     func testDeferredSnippetKeepsTheArticlePlace() throws {
         let user = try database()
         try user.write { try insert($0, key: "wheel") }
-        try user.read { db in
+        let sources = try user.dictionaries.searchDatabases(filter: .init(moduleIds: ["sample"]))
+        let source = try XCTUnwrap(sources.first)
+        try source.read { db in
             let query = LampSearchQuery("spindle")
-            let modules = try ModuleSearch.searchedModules(of: .dictionary, in: db, filter: .default)
+            let modules = try source.modules(db)
             let hits = try LampModuleSearch.dictionaryArticles(in: db, modules: modules, query: query, limit: 1, snippets: false)
             let filled = try ModuleSearch.snippets(for: hits, in: db, query: query)
             let hit = try XCTUnwrap(filled.first)
@@ -347,6 +349,16 @@ final class DictionaryArticlePagesTests: XCTestCase {
         filter.includeBundledDictionaries = false
         let all = try search.search(query: "cogwheel", filter: filter)
         XCTAssertEqual(Set(all.map(\.moduleName)), ["Volume 0", "Volume 1"])
+        let both = LexiconLoader()
+        both.load(strongs: ["cogwheel"], restrictToLexicon: nil,
+                  hebrewLexiconOrder: "", greekLexiconOrder: "", database: user)
+        for await loading in both.$isLoading.values where !loading {
+            for (index, id) in ids.enumerated() {
+                let key = LampExactID("user-\(id)")
+                XCTAssertEqual(both.cachedParsedData[key]?.first?.entry.lemma, "Cogwheel \(index)")
+            }
+            break
+        }
         for (index, id) in ids.enumerated() {
             filter.moduleIds = [id]
             let hits = try search.search(query: "cogwheel", filter: filter)
@@ -356,7 +368,7 @@ final class DictionaryArticlePagesTests: XCTestCase {
             loader.load(strongs: ["cogwheel"], restrictToLexicon: lexicon,
                         hebrewLexiconOrder: "", greekLexiconOrder: "", database: user)
             for await loading in loader.$isLoading.values where !loading {
-                let entries = try XCTUnwrap(loader.cachedParsedData[lexicon])
+                let entries = try XCTUnwrap(loader.cachedParsedData[LampExactID(lexicon)])
                 XCTAssertEqual(entries.map { $0.entry.lemma }, ["Cogwheel \(index)"])
                 break
             }

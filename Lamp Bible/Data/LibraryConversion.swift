@@ -15,7 +15,7 @@ import os
 struct LibraryConversion {
     // XCTest launches the app against its shared stores. Only fixtures should convert there.
     static func productionKinds(in environment: [String: String]) -> [ModuleType] {
-        environment["XCTestConfigurationFilePath"] == nil ? [.quiz, .plan] : []
+        environment["XCTestConfigurationFilePath"] == nil ? [.quiz, .plan, .dictionary] : []
     }
 
     static let enabledKinds = productionKinds(in: ProcessInfo.processInfo.environment)
@@ -213,9 +213,11 @@ struct LibraryConversion {
 
     private func requireClear(_ report: LibraryConversionPreflight.Report) throws {
         if let blocker = report.blockers.first {
+            let module = report.modules.first { $0.blockers.contains(blocker) }
+            let reason = blocker == .notRebuildable ? module?.missingColumn.map { " \($0)" } ?? "" : ""
             logBlocker(.init(
-                publicText: "Library conversion \(report.kind.rawValue) blocked: \(blocker.rawValue)",
-                moduleID: report.modules.first { $0.blockers.contains(blocker) }?.id
+                publicText: "Library conversion \(report.kind.rawValue) blocked: \(blocker.rawValue)\(reason)",
+                moduleID: module?.id
             ))
             throw Failure.blocked
         }

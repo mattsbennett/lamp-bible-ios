@@ -33,6 +33,25 @@ enum ModuleRebuild {
             """, arguments: [id, id])
     }
 
+    // The current phone schema enforces the compiled NOT NULLs too.
+    // Older tables may be weaker. SQLite also permits NULL in TEXT PRIMARY
+    // KEY columns, which can't identify an entry or article after a rebuild.
+    static func missingDictionaryColumn(_ id: String, in db: Database, schema: String) throws -> String? {
+        for (table, owner, columns) in [
+            ("modules", "id", ["name"]),
+            ("dictionary_entries", "module_id", ["id", "key", "lemma"]),
+            ("dictionary_articles", "module_id", ["id", "key", "title", "order_index", "blocks_json", "search_text"])
+        ] {
+            let missing = columns.map { "WHEN \($0) IS NULL THEN '\(table).\($0)'" }.joined(separator: " ")
+            let condition = columns.map { "\($0) IS NULL" }.joined(separator: " OR ")
+            if let column = try String.fetchOne(db, sql: """
+                SELECT CASE \(missing) END FROM \(schema.quotedDatabaseIdentifier).\(table)
+                WHERE \(owner) = ? AND (\(condition)) LIMIT 1
+                """, arguments: [id]) { return column }
+        }
+        return nil
+    }
+
     static func missingAgeGroups(_ id: String, in db: Database, schema: String) throws -> Bool {
         try Bool.fetchOne(db, sql: """
             SELECT EXISTS(SELECT 1 FROM \(schema.quotedDatabaseIdentifier).quiz_modules
@@ -123,6 +142,15 @@ enum ModuleRebuild {
         }
         let selection: String
         switch (kind, shape.table) {
+        case (.dictionary, "module_metadata"):
+            if let column = try missingDictionaryColumn(moduleID, in: db, schema: "phone") {
+                throw Failure.notRebuildable(kind, moduleID, column)
+            }
+            // The landing kept type and all five bibliography columns.
+            // schema_version alone was discarded and defaults to NULL.
+            selection = "WHERE id = ? AND type = 'dictionary'"
+        case (.dictionary, "dictionary_entries"), (.dictionary, "dictionary_articles"):
+            selection = "WHERE module_id = ? ORDER BY rowid"
         case (.plan, "plans"):
             if let column = try missingPlanColumn(moduleID, in: db, schema: "phone") {
                 throw Failure.notRebuildable(kind, moduleID, column)

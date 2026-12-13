@@ -17,13 +17,22 @@ struct ModuleInfoSheet: View {
     let module: DisplayModule
 
     @Environment(\.dismiss) private var dismiss
-    @State private var info: ModuleInfo?
+    private struct Request: Hashable {
+        let id: LampExactID
+        let type: ModuleType
+        let bundled: Bool
+    }
+    private var request: Request {
+        Request(id: LampExactID(module.id), type: module.type, bundled: module.isBundled)
+    }
+    @State private var loaded: (request: Request, info: ModuleInfo)?
     @AppStorage("moduleInfoShowsDetails") private var showsDetails = false
 
     var body: some View {
         NavigationStack {
             List {
-                if let info {
+                if let loaded, loaded.request == request {
+                    let info = loaded.info
                     Section {
                         ForEach(info.about) { row in
                             ModuleInfoRow(row: row)
@@ -50,12 +59,14 @@ struct ModuleInfoSheet: View {
                 }
             }
         }
-        .task {
+        .task(id: request) {
             // The sync endpoint is the coordinator's, read here; the
             // records are read off the main thread.
             let storage = SyncCoordinator.shared.activeStorage
             let module = module
-            info = await Task.detached { ModuleInfo.read(module, storage: storage) }.value
+            let info = await Task.detached { ModuleInfo.read(module, storage: storage) }.value
+            guard !Task.isCancelled else { return }
+            loaded = (request, info)
         }
     }
 }
@@ -190,9 +201,8 @@ struct ModuleInfo {
         return info
     }
 
-    /// Core's record of the module: a built-in one from the bundle's
-    /// database, one of the person's from the phone's own, both in the
-    /// shared layout core reads.
+    /// Core reads the record in the layout that owns the module, including
+    /// its archive and database paths once a dictionary is installed.
     private nonisolated static func record(
         of module: DisplayModule, id: String, database: ModuleDatabase
     ) throws -> LampModuleRecord? {
@@ -207,10 +217,23 @@ struct ModuleInfo {
             // Strong's lexicons are listed by their search IDs
             // ("strongs-greek"); the bundle keeps them by their own.
             let stored = module.type == .dictionary
-                ? bundled.lexicons().first { $0.searchId == id }?.moduleId ?? id
+                ? bundled.lexicons().first { LampExactID.same($0.searchId, id) }?.moduleId ?? id
                 : id
             let tables = try bundled.read { try LampModuleRecord.tables(sharedLayoutIn: $0, kind: module.type, id: stored) }
             return LampModuleRecord(module: installed, storage: .bundled(database: file(at: URL(fileURLWithPath: path))), tables: tables)
+        }
+        if module.type == .dictionary {
+            let reads = database.dictionaries
+            let tables = try reads.recordTables(id: id)
+            if reads.claimed {
+                guard !tables.isEmpty, let url = database.phone.library.installedDatabaseURL(moduleID: id),
+                      let archive = try database.phone.installedModules().first(where: {
+                          $0.module.kind == .dictionary && LampExactID.same($0.module.id, id)
+                      }) else { return nil }
+                return LampModuleRecord(module: installed,
+                    storage: .installed(moduleFile: file(at: archive.fileURL), database: file(at: url)), tables: tables)
+            }
+            return LampModuleRecord(module: installed, storage: .shared(database: file(at: database.fileURL)), tables: tables)
         }
         let tables = try database.read { try LampModuleRecord.tables(sharedLayoutIn: $0, kind: module.type, id: id) }
         return LampModuleRecord(module: installed, storage: .shared(database: file(at: database.fileURL)), tables: tables)

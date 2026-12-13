@@ -52,6 +52,7 @@ struct ModuleSearchResult: Identifiable {
     /// id names no unit.
     var frontMatterPlace: CommentaryFrontMatterPlace? = nil
     var articlePlace: DictionaryArticlePlace? = nil
+    var bundledLexiconKey: String? = nil
     var quizPosition: QuizSearchPosition? = nil
 
     // For navigation
@@ -491,6 +492,7 @@ class ModuleSearch {
         translations: @escaping () throws -> [String]
     ) -> LampModuleSearchSources<ModuleSearchResult> {
         let bundled = BundledModuleDatabase.shared
+        let dictionaries = self.database.dictionaries
         func database(_ id: String, of kind: ModuleType) -> LampModuleSearchDatabase {
             LampModuleSearchDatabase(
                 id: id,
@@ -501,6 +503,7 @@ class ModuleSearch {
         return LampModuleSearchSources(
             shape: Self.resultShape,
             databases: { kind in
+                if kind == .dictionary { return try dictionaries.searchDatabases(filter: filter) }
                 // The user's, then the bundled one where it holds the kind.
                 var databases = kind == .quiz
                     ? try self.userQuizDatabases(filter: filter)
@@ -527,13 +530,9 @@ class ModuleSearch {
                 return try self.searchTranslationsByStrongs(filter: named, limit: limit)
             },
             dictionaries: { limit in
-                var results: [ModuleSearchResult] = []
-                // The user's dictionaries (SQLite), by the words, else the key.
-                if request.hasWords {
-                    results += try self.searchDictionaries(query: LampSearchQuery(query), filter: filter, limit: limit)
-                } else if filter.strongsKey != nil {
-                    results += try self.searchDictionariesByKey(filter: filter, limit: limit)
-                }
+                var results = try dictionaries.searchEntries(
+                    query: request.hasWords ? request.parsedQuery : nil, filter: filter, limit: limit
+                )
                 if filter.includeBundledDictionaries {
                     results += self.searchBundledDictionaries(query: query, filter: filter, limit: limit)
                 }
@@ -603,16 +602,8 @@ class ModuleSearch {
         let rows: [Row]
         switch kind {
         case .dictionary:
-            let chosen = filter.moduleIds.map { Set($0.map(LampExactID.init)) }
-            return try Row.fetchAll(db, sql: """
-                SELECT id, name, key_type FROM modules WHERE type = 'dictionary' ORDER BY name
-                """).compactMap { row in
-                    let id: String = row["id"]
-                    guard chosen?.contains(LampExactID(id)) != false else { return nil }
-                    return LampSearchedModule(
-                        id: id, name: row["name"], isHeadwordDictionary: LampDictionaryKeyType.isHeadword(row["key_type"])
-                    )
-                }
+            // The dictionary sources already carry their own header.
+            return []
         case .book:
             guard try db.tableExists("book_modules") else { return [] }
             rows = try Row.fetchAll(db, sql: "SELECT id, title AS name FROM book_modules ORDER BY title")
@@ -711,31 +702,9 @@ class ModuleSearch {
         )
     }
 
-    /// The user's dictionaries, searched as core searches the Mac's and the
-    /// bundle's (`LampModuleSearch.dictionaryEntries`): the entry keyed or
-    /// headed by what was typed first, each dictionary keeping its own best
-    /// for the merge to cut.
-    private func searchDictionaries(query: LampSearchQuery, filter: ModuleSearchFilter, limit: Int) throws -> [ModuleSearchResult] {
-        try database.read { db in
-            try Self.dictionaryResults(in: db, query: query, filter: filter, limit: limit)
-        }
-    }
-
     static func dictionaryResults(
-        in db: Database,
-        query: LampSearchQuery,
-        filter: ModuleSearchFilter,
-        limit: Int
-    ) throws -> [ModuleSearchResult] {
-        var dictionaries = try Row.fetchAll(db, sql: "SELECT id, name FROM modules WHERE type = 'dictionary' ORDER BY name")
-            .map { (id: $0["id"] as String, name: $0["name"] as String) }
-        if let moduleIds = filter.moduleIds {
-            // Only bundled dictionaries chosen: none of the user's.
-            let chosen = Set(Self.userDictionaryIDs(in: moduleIds).map(LampExactID.init))
-            dictionaries = dictionaries.filter { chosen.contains(LampExactID($0.id)) }
-        }
-        guard !dictionaries.isEmpty else { return [] }
-        let names = Dictionary(dictionaries.map { (LampExactID($0.id), $0.name) }, uniquingKeysWith: { first, _ in first })
+        _ hits: [LampDictionarySearchHit], name: String, query: LampSearchQuery
+    ) -> [ModuleSearchResult] {
         let searchTerms = query.terms.map { $0.text.lowercased() }
         // The text at any level that holds a search term, else the first
         // there is (an outline may open with a heading that says nothing):
@@ -747,13 +716,11 @@ class ModuleSearch {
                 .compactMap { $0 }.filter { !$0.isEmpty }
             return texts.first { text in searchTerms.contains { text.lowercased().contains($0) } } ?? texts.first
         }
-        return try LampModuleSearch.dictionaryEntries(
-            in: db, dictionaries: dictionaries.map(\.id), query: query, limit: limit
-        ).map { hit in
+        return hits.map { hit in
             ModuleSearchResult(
                 id: hit.entryID,
                 moduleId: hit.moduleID,
-                moduleName: names[LampExactID(hit.moduleID)] ?? hit.moduleID,
+                moduleName: name,
                 moduleType: .dictionary,
                 title: "\(hit.lemma) (\(hit.key))",
                 snippet: definition(hit.sensesJSON) ?? "",
@@ -764,73 +731,6 @@ class ModuleSearch {
                 glosses: LampModuleSearch.glossNames(of: LampDictionarySense.everySense(fromJSON: hit.sensesJSON)),
                 transliteration: hit.transliteration
             )
-        }
-    }
-
-    /// The chosen modules that aren't a bundled dictionary, which the filter
-    /// lists under their own IDs.
-    private static func userDictionaryIDs(in moduleIds: Set<String>) -> [String] {
-        let bundled = Set(BundledModuleDatabase.shared.lexicons().map(\.searchId))
-        return moduleIds.filter { !bundled.contains($0) }.sorted()
-    }
-
-    /// Search user dictionaries by key only (no FTS)
-    private func searchDictionariesByKey(filter: ModuleSearchFilter, limit: Int) throws -> [ModuleSearchResult] {
-        guard let key = filter.strongsKey else { return [] }
-
-        return try database.read { db in
-            var conditions = ["d.key = ?"]
-            var arguments: [DatabaseValueConvertible] = [key]
-
-            // A headword dictionary isn't asked for a Strong's number.
-            let unasked = try Module.filter(Column("type") == ModuleType.dictionary.rawValue).fetchAll(db)
-                .filter { !DictionaryKeyRule.answers(key, keyType: $0.keyType) }.map(\.id)
-            if !unasked.isEmpty {
-                conditions.append("d.module_id NOT IN (\(unasked.map { _ in "?" }.joined(separator: ", ")))")
-                arguments.append(contentsOf: unasked)
-            }
-
-            // Module filter
-            if let moduleIds = filter.moduleIds {
-                let userModuleIds = Self.userDictionaryIDs(in: moduleIds)
-                // Only bundled dictionaries chosen: none of the user's.
-                guard !userModuleIds.isEmpty else { return [] }
-                let placeholders = userModuleIds.map { _ in "?" }.joined(separator: ", ")
-                conditions.append("d.module_id IN (\(placeholders))")
-                arguments.append(contentsOf: userModuleIds)
-            }
-
-            let whereClause = conditions.joined(separator: " AND ")
-            let sql = """
-                SELECT
-                    d.id, d.module_id, d.key, d.lemma, d.senses_json,
-                    m.name as module_name
-                FROM dictionary_entries d
-                JOIN modules m ON d.module_id = m.id
-                WHERE \(whereClause)
-                LIMIT ?
-            """
-            arguments.append(limit)
-
-            return try Row.fetchAll(db, sql: sql, arguments: StatementArguments(arguments)).map { row in
-                var shortDef: String? = nil
-                if let first = DictionarySense.senses(fromJSON: row["senses_json"]).first {
-                    shortDef = first.shortDefinitionText ?? first.gloss
-                }
-
-                let entryKey: String = row["key"]
-                return ModuleSearchResult(
-                    id: row["id"],
-                    moduleId: row["module_id"],
-                    moduleName: row["module_name"],
-                    moduleType: .dictionary,
-                    title: "\(row["lemma"] as String) (\(entryKey))",
-                    snippet: shortDef ?? "",
-                    verseId: nil,
-                    rank: 10.0,  // High rank for exact key match
-                    strongsKey: entryKey
-                )
-            }
         }
     }
 
@@ -848,7 +748,7 @@ class ModuleSearch {
         }
         let searchAll = filter.moduleIds == nil
 
-        for lexicon in bundledDb.lexicons() where searchAll || filter.moduleIds?.contains(lexicon.searchId) == true {
+        for lexicon in bundledDb.lexicons() where searchAll || filter.moduleIds?.contains(where: { LampExactID.same($0, lexicon.searchId) }) == true {
             // A headword dictionary isn't asked for a Strong's number.
             if let key = filter.strongsKey, !lexicon.answers(key) { continue }
             // Use LRM (Left-to-Right Mark) to prevent RTL reordering of a Hebrew key.
@@ -884,7 +784,8 @@ class ModuleSearch {
                             strongsKey: hit.key,
                             holdsPhrase: parsedQuery.holdsPhrase(hit.text),
                             glosses: hit.glosses,
-                            transliteration: hit.transliteration
+                            transliteration: hit.transliteration,
+                            bundledLexiconKey: lexicon.lexiconKey
                         ))
                     }
                 } else if let key = filter.strongsKey {
@@ -906,7 +807,8 @@ class ModuleSearch {
                             snippet: String(senseDef.prefix(200)),
                             verseId: nil,
                             rank: 10.0,
-                            strongsKey: strongsNum.isEmpty ? entry.key : strongsNum
+                            strongsKey: strongsNum.isEmpty ? entry.key : strongsNum,
+                            bundledLexiconKey: lexicon.lexiconKey
                         ))
                     } else {
                         var entries: [DictionaryEntry] = []
@@ -929,7 +831,8 @@ class ModuleSearch {
                                 snippet: String(senseDef.prefix(200)),
                                 verseId: nil,
                                 rank: 10.0,
-                                strongsKey: key
+                                strongsKey: key,
+                                bundledLexiconKey: lexicon.lexiconKey
                             ))
                         }
                     }
@@ -954,7 +857,8 @@ class ModuleSearch {
                             strongsKey: strongsNum.isEmpty ? hit.key : strongsNum,
                             holdsPhrase: parsedQuery.holdsPhrase(hit.text),
                             glosses: hit.glosses,
-                            transliteration: hit.transliteration
+                            transliteration: hit.transliteration,
+                            bundledLexiconKey: lexicon.lexiconKey
                         ))
                     }
                 }

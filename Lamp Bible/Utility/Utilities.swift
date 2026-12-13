@@ -8,6 +8,7 @@
 import Foundation
 import GRDB
 import LampCore
+import LampModuleKit
 
 func countWords(source: String) -> Int {
     LampReadingTimeEstimator.wordCount(in: source)
@@ -44,8 +45,8 @@ func parseHiddenTranslationIds(_ hiddenString: String) -> Set<String> {
 }
 
 /// Parses a comma-separated string of hidden lexicon keys into a Set
-func parseHiddenLexiconKeys(_ hiddenString: String) -> Set<String> {
-    Set(LampModuleSelection.identifiers(in: hiddenString))
+func parseHiddenLexiconKeys(_ hiddenString: String) -> Set<LampExactID> {
+    Set(LampModuleSelection.identifiers(in: hiddenString).map(LampExactID.init))
 }
 
 /// Returns visible translations (excluding hidden ones), optionally ordered - uses GRDB
@@ -65,13 +66,13 @@ func visibleLexiconEntries(
 ) -> [LexiconEntry] {
     let hiddenKeys = parseHiddenLexiconKeys(hiddenString)
     let allEntries = LexiconLookup.sortedEntries(for: strongsNum, orderString: orderString)
-    return allEntries.filter { !hiddenKeys.contains($0.lexiconKey) }
+    return allEntries.filter { !hiddenKeys.contains(LampExactID($0.lexiconKey)) }
 }
 
 /// Returns whether a lexicon key is hidden
 func isLexiconHidden(_ lexiconKey: String, hiddenString: String) -> Bool {
     let hiddenKeys = parseHiddenLexiconKeys(hiddenString)
-    return hiddenKeys.contains(lexiconKey)
+    return hiddenKeys.contains(LampExactID(lexiconKey))
 }
 
 // MARK: - Temporary Files

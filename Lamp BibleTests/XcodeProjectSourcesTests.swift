@@ -49,6 +49,10 @@ final class XcodeProjectSourcesTests: XCTestCase {
         try checkParityCalls("PlanReads")
     }
 
+    func testEveryDictionaryAccessorHasAParityCall() throws {
+        try checkParityCalls("DictionaryReads")
+    }
+
     private func checkParityCalls(_ facade: String) throws {
         let files = try swiftFiles(under: "Lamp Bible")
         var accessors: [String] = []
@@ -67,7 +71,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
                     return depth > 0
                 }
                 let visible = String(body).replacingOccurrences(
-                    of: #"\bprivate\s+func\s+(?:read|modules|installedPlans)\b"#, with: "", options: .regularExpression
+                    of: #"\bprivate\s+func\s+(?:read|modules|installedPlans|header)\b"#, with: "", options: .regularExpression
                 )
                 accessors += try accessorSignatures(in: visible, declarations: true)
             }
@@ -84,7 +88,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
     // arguments. Keep duplicate declarations so a type-only overload fails
     // closed until it has its own parity check.
     private func accessorSignatures(in source: String, declarations: Bool) throws -> [String] {
-        let prefix = declarations ? #"\bfunc\s+"# : #"\b(?:reads|QuizReads|PlanReads)\s*\.\s*"#
+        let prefix = declarations ? #"\bfunc\s+"# : #"\b(?:reads|QuizReads|PlanReads|DictionaryReads)\s*\.\s*"#
         let function = prefix + #"(\w+)\s*(?:<[^>]+>)?\s*\(((?:[^()]|\([^()]*\))*)\)"#
         return try capture(function, in: source).map { match in
             let arguments = match[2].trimmingCharacters(in: .whitespacesAndNewlines)
@@ -168,6 +172,67 @@ final class XcodeProjectSourcesTests: XCTestCase {
         for file in files where !["PlanReads.swift", "ModuleRebuild.swift", "ConversionInventory.swift"].contains(file.lastPathComponent) {
             var source = try String(contentsOf: file, encoding: .utf8)
             guard source.localizedCaseInsensitiveContains("plan") else { continue }
+            source = try strippingTrivia(source, keepingStrings: true)
+            for allowed in exceptions[file.lastPathComponent] ?? [] {
+                source = source.replacingOccurrences(of: allowed, with: "")
+            }
+            XCTAssertEqual(try capture(reads.joined(separator: "|"), in: source).map { $0[0] }, [], file.lastPathComponent)
+        }
+    }
+
+    func testDictionaryTablesAreReadOnlyThroughDictionaryReadsRebuildAndInventory() throws {
+        // Allow the existing landing, migrations and search index maintenance.
+        let exceptions: [String: [String]] = [
+            "ModuleDatabase.swift": [
+                #"db.create(table: "dictionary_entries""#, #"on: "dictionary_entries""#,
+                #"t.add(column: "key_type""#, "content='dictionary_entries'",
+                "ON dictionary_entries BEGIN", "references_json, metadata_json\n                FROM dictionary_entries",
+                "SELECT rowid, lemma, senses_json FROM dictionary_entries", "DROP TABLE dictionary_entries",
+                "RENAME TO dictionary_entries", #"db.tableExists("dictionary_entries")"#,
+                #"db.columns(in: "dictionary_entries")"#, "ALTER TABLE dictionary_entries",
+                #"db.columns(in: "dictionary_articles")"#, "ALTER TABLE dictionary_articles",
+                #"db.tableExists("dictionary_articles")"#, "CREATE TABLE dictionary_articles",
+                "ON dictionary_articles(", "UPDATE dictionary_entries SET search_text",
+                "DELETE FROM dictionary_entries", "DELETE FROM dictionary_articles", "DELETE FROM dictionary_fts",
+                #"content: "dictionary_entries""#, #"content: "dictionary_articles""#,
+                #"$0.content == "dictionary_entries""#, "$0.tableExists(\"dictionary_entries\")",
+                "SELECT rowid, senses_json FROM dictionary_entries"
+            ],
+            "ModuleModels.swift": [
+                #"tables.contains("dictionary_entries")"#, #"databaseTableName = "dictionary_entries""#,
+                #"case keyType = "key_type""#, #"container["key_type"]"#, #"keyType = row["key_type"]"#,
+                "let entries = DictionaryEntry.filter", "SELECT key FROM dictionary_entries",
+                "DictionaryEntry\n            .filter(Column(\"module_id\") == moduleId)"
+            ],
+            "ModuleSyncManager.swift": [
+                "name = 'dictionary_articles'", #"copyCompiled("dictionary_articles""#,
+                #"copyCompiled("dictionary_entries""#, #"keyType = row["key_type"]"#,
+                #"(.dictionary, "dictionary_entries")"#, #"(.dictionary, "dictionary_articles")"#
+            ],
+            "LibraryConversionPreflight.swift": [
+                #"size("dictionary_entries", "module_id", ["lemma", "senses_json", "metadata_json"])"#,
+                #"size("dictionary_articles", "module_id", ["blocks_json", "search_text"])"#
+            ],
+            "LexiconView.swift": ["bundledDb.read({ db in\n                    try DictionaryEntry.strongsEntry"],
+            "ModuleSearch.swift": ["case .dictionary: try LampModuleSearch.dictionaryArticleSnippets(for: hits, in: db, query: query)"]
+        ]
+        let reads = [
+            #"(?i:\bdictionary_(?:entries|articles|article_media)\b|\bkey_type\b|\b(?:FROM|JOIN)\s+module_metadata\b)"#,
+            #"(?i:\b(?:FROM|JOIN)\s+dictionary_(?:articles_)?fts\b)"#,
+            #"\bread(?:ForListing)?\s*\(\s*moduleID:[^,]+,\s*kind:\s*\.dictionary\b"#,
+            #"\bModule\s*\.\s*filter\s*\([^;\n]*?(?:\.dictionary\b|"dictionary")"#,
+            #"\bDictionaryEntry\s*\."#,
+            #"\bLampDictionaryReader\s*\.\s*(?:media|resolve|articles?)\b"#,
+            #"\bLampModuleSearch\s*\.\s*dictionary(?:Entries|Articles|ArticleSnippets)\b"#,
+            #":\s*(?:\[\s*DictionaryEntry\s*\]|DictionaryEntry\s*\?)\s*=\s*[^;}]*?\bfetch(?:All|One)\s*\("#,
+            #"(?i:\b(?:FROM|JOIN)\s+modules\b[^"\n]*\btype\s*=\s*'dictionary')"#
+        ]
+        let files = try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared")
+        let owners = ["DictionaryReads.swift", "ModuleRebuild.swift", "ConversionInventory.swift", "BundledModuleDatabase.swift"]
+        for file in files where !owners.contains(file.lastPathComponent) {
+            var source = try String(contentsOf: file, encoding: .utf8)
+            guard source.localizedCaseInsensitiveContains("dictionary") || source.contains("key_type")
+                    || source.contains("module_metadata") else { continue }
             source = try strippingTrivia(source, keepingStrings: true)
             for allowed in exceptions[file.lastPathComponent] ?? [] {
                 source = source.replacingOccurrences(of: allowed, with: "")
