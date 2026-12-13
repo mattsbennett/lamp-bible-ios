@@ -2035,6 +2035,15 @@ private struct PlanSpeechInputs: Equatable {
     }
 }
 
+private let LOADING_NEXT_CHAPTER = "next_chapter"
+private let LOADING_PREV_CHAPTER = "prev_chapter"
+private let LOADING_NEXT_BOOK = "next_book"
+private let LOADING_PREV_BOOK = "prev_book"
+private let LOADING_CURRENT = "current"
+private let LOADING_TRANSLATION = "translation"
+private let LOADING_READING = "reading"
+private let LOADING_HISTORY = "history"
+
 struct ReaderView: View {
     /// Serif or sans for scripture, under the key the Mac reader uses.
     @AppStorage("reader.typeface") private var readerTypeface = LampProseTypeface.serif.rawValue
@@ -2124,15 +2133,6 @@ struct ReaderView: View {
     @State private var themeEditStyle: HighlightStyle = .highlight
     @State private var themeEditExisting: HighlightTheme?
     @State private var showingThemeEditor: Bool = false
-
-    let LOADING_NEXT_CHAPTER = "next_chapter"
-    let LOADING_PREV_CHAPTER = "prev_chapter"
-    let LOADING_NEXT_BOOK = "next_book"
-    let LOADING_PREV_BOOK = "prev_book"
-    let LOADING_CURRENT = "current"
-    let LOADING_TRANSLATION = "translation"
-    let LOADING_READING = "reading"
-    let LOADING_HISTORY = "history"
 
     @State private var isHistoryNavigation: Bool = false
     /// Bumped by each read of the day's plan readings and of a reading's
@@ -2539,32 +2539,39 @@ struct ReaderView: View {
         }
 
         /// A reset can remove both the selection and the saved default.
-        /// Resolve each default only if the preceding lookup failed.
+        /// Only a confirmed absence warrants trying the next translation.
         func translationAfterChange(
             preferred: @autoclosure () -> String, defaultID: @autoclosure () -> String,
             lookup: (String) throws -> TranslationModule?
-        ) rethrows -> TranslationChange {
-            if let selected = try lookup(place.translationId) { return .reload(selected) }
-            if let fallback = try lookup(preferred()) ?? lookup(defaultID()) { return .switchTo(fallback) }
-            return .reload(nil)
+        ) -> TranslationChange {
+            func resolve() throws -> TranslationChange {
+                if let selected = try lookup(place.translationId) { return .reload(selected) }
+                if let fallback = try lookup(preferred()) ?? lookup(defaultID()) { return .switchTo(fallback) }
+                return .reload(nil)
+            }
+            // A metadata error at any step leaves the passage readable.
+            return (try? resolve()) ?? .reload(nil)
         }
 
-        @concurrent nonisolated func read(refreshTranslation: Bool) async -> Read {
+        @concurrent nonisolated func read(
+            refreshTranslation: Bool,
+            lookup: @Sendable (String) throws -> TranslationModule? = { try TranslationDatabase.shared.getTranslation(id: $0) }
+        ) async -> Read {
             let database = TranslationDatabase.shared
-            let loaded: LoadedVerses
             var translation: TranslationModule?
-            do {
-                if refreshTranslation {
-                    switch try translationAfterChange(
-                        preferred: UserDatabase.shared.getSettings().readerTranslation,
-                        defaultID: UserSettings().readerTranslation, lookup: database.getTranslation(id:)
-                    ) {
-                    case .reload(let selected):
-                        translation = selected
-                    case .switchTo(let fallback):
-                        return .removed(fallback: fallback, fetch: switching(to: fallback.id))
-                    }
+            if refreshTranslation {
+                switch translationAfterChange(
+                    preferred: UserDatabase.shared.getSettings().readerTranslation,
+                    defaultID: UserSettings().readerTranslation, lookup: lookup
+                ) {
+                case .reload(let selected):
+                    translation = selected
+                case .switchTo(let fallback):
+                    return .removed(fallback: fallback, fetch: switching(to: fallback.id))
                 }
+            }
+            let loaded: LoadedVerses
+            do {
                 loaded = try await run()
             } catch {
                 print("ReaderView: Error loading verses: \(error)")
@@ -2572,6 +2579,19 @@ struct ReaderView: View {
             }
             let missing = loaded.verses.isEmpty && !database.covers(place.book, translationId: place.translationId)
             return .passage(loaded, missingBook: missing ? place.book : nil, translation: translation)
+        }
+
+        /// Keep a pending scroll only when the new translation can land there.
+        func navigationAfterRemoval(to next: VerseFetch, pending: Navigation, currentVerseId: Int) -> Navigation {
+            switch (self, next) {
+            case let (.chapter(_, book, chapter), .chapter(_, newBook, newChapter)):
+                guard book == newBook, chapter == newChapter else { return .chapterOrRange(LOADING_TRANSLATION, nil) }
+                return pending.isRefresh ? .chapterOrRange(LOADING_HISTORY, currentVerseId) : pending
+            case (_, .planReading):
+                return pending.isRefresh ? .plan(scrollToEnd: false) : pending
+            default:
+                return .chapterOrRange(LOADING_READING, nil)
+            }
         }
 
         /// Keep a reading's exact bounds. A chapter uses the usual landing
@@ -2652,7 +2672,7 @@ struct ReaderView: View {
         }
     }
 
-    enum Navigation {
+    enum Navigation: Equatable {
         case chapterOrRange(String, Int?)
         case plan(scrollToEnd: Bool)
         case refresh
@@ -2744,11 +2764,18 @@ struct ReaderView: View {
             guard loadState.finish(result, generation: generation, translationId: translationId) else { return }
             switch result {
             case let .removed(fallback, next):
+                let landing = fetch.navigationAfterRemoval(to: next, pending: navigation, currentVerseId: currentVerseId)
+                if case .planReading = next {
+                    planSpeech.stop()
+                    scrollContainerId = UUID()
+                } else if navigation.isRefresh, case .chapterOrRange(LOADING_HISTORY, _) = landing {
+                    animateScroll = false
+                }
                 translationAbbreviation = fallback.abbreviation
                 translationName = fallback.name
                 translationId = fallback.id
                 HighlightManager.shared.loadSetsForTranslation(fallback.id)
-                load(next, navigation: navigationAfterRemoval(from: fetch, to: next, pending: navigation))
+                load(next, navigation: landing)
                 return
             case let .passage(_, missing, translation):
                 if let translation {
@@ -2767,19 +2794,6 @@ struct ReaderView: View {
             case .refresh:
                 break
             }
-        }
-    }
-
-    /// Keep a pending scroll only when the new translation can land there.
-    private func navigationAfterRemoval(from old: VerseFetch, to new: VerseFetch, pending: Navigation) -> Navigation {
-        switch (old, new) {
-        case let (.chapter(_, book, chapter), .chapter(_, newBook, newChapter)):
-            if !pending.isRefresh, book == newBook, chapter == newChapter { return pending }
-            return .chapterOrRange(LOADING_TRANSLATION, nil)
-        case (_, .planReading):
-            return pending.isRefresh ? .plan(scrollToEnd: false) : pending
-        default:
-            return .chapterOrRange(LOADING_READING, nil)
         }
     }
 

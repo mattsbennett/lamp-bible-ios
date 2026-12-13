@@ -216,6 +216,29 @@ final class ReaderLoadTests: XCTestCase {
         XCTAssertNil(state.pendingScrollVerseId)
     }
 
+    func testRefreshReloadsTheSelectedTranslationWithoutConsultingDefaults() {
+        let selected = TranslationModule(id: "TEST", name: "Updated", abbreviation: "T", language: "en")
+        let fetch = ReaderView.VerseFetch.chapter(translationId: selected.id, book: 1, chapter: 1)
+        let change = fetch.translationAfterChange(preferred: "SAVED", defaultID: "BUNDLED") { id in
+            XCTAssertEqual(id, selected.id)
+            return selected
+        }
+        guard case .reload(let translation) = change else { return XCTFail("Switched away from the selection") }
+        XCTAssertEqual(translation?.id, selected.id)
+        XCTAssertEqual(translation?.name, selected.name)
+    }
+
+    func testRefreshWithNoTranslationAvailableReloadsWithoutMetadata() {
+        let fetch = ReaderView.VerseFetch.chapter(translationId: "REMOVED", book: 1, chapter: 1)
+        var lookedUp: [String] = []
+        let change = fetch.translationAfterChange(preferred: "SAVED", defaultID: "BUNDLED") { id in
+            lookedUp.append(id)
+            return nil
+        }
+        guard case .reload(nil) = change else { return XCTFail("Found a translation in an empty library") }
+        XCTAssertEqual(lookedUp, ["REMOVED", "SAVED", "BUNDLED"])
+    }
+
     func testResetWithTheSelectedTranslationGoneLoadsTheSettingsDefault() {
         let fetch = ReaderView.VerseFetch.chapter(translationId: "REMOVED", book: 1, chapter: 1)
         let saved = TranslationModule(id: "SAVED", name: "Saved", abbreviation: "S", language: "en")
@@ -227,6 +250,70 @@ final class ReaderLoadTests: XCTestCase {
             guard case .switchTo(let fallback) = change else { return XCTFail("Reloaded the removed translation") }
             XCTAssertEqual(fallback.id, expected)
         }
+    }
+
+    func testLookupErrorDoesNotMeanTheTranslationWasRemoved() {
+        let fetch = ReaderView.VerseFetch.chapter(translationId: "TEST", book: 1, chapter: 1)
+        let ids = ["TEST", "SAVED", "BUNDLED"]
+        for index in ids.indices {
+            var lookedUp: [String] = []
+            let change = fetch.translationAfterChange(preferred: ids[1], defaultID: ids[2]) { id in
+                lookedUp.append(id)
+                if id == ids[index] { throw CocoaError(.fileReadUnknown) }
+                return nil
+            }
+            guard case .reload(nil) = change else { return XCTFail("Switched on a lookup error") }
+            XCTAssertEqual(lookedUp, Array(ids[...index]))
+        }
+    }
+
+    func testLookupErrorDuringRefreshStillReadsThePassage() async throws {
+        try XCTSkipUnless(BundledModuleDatabase.shared.available, "No bundled database in this build")
+        let fetch = ReaderView.VerseFetch.chapter(translationId: "BSB", book: 19, chapter: 34)
+        let result = await fetch.read(refreshTranslation: true) { _ in throw CocoaError(.fileReadUnknown) }
+        guard case let .passage(loaded, missing, translation) = result else { return XCTFail("Switched translations") }
+        XCTAssertNil(translation)
+        XCTAssertNil(missing)
+        XCTAssertTrue(loaded.verses.contains { $0.ref == 19_034_001 })
+    }
+
+    func testRemovalInTheSameChapterKeepsTheCurrentVerseOrPendingTarget() {
+        let fetch = ReaderView.VerseFetch.chapter(translationId: "OLD", book: 43, chapter: 3)
+        let next = ReaderView.VerseFetch.chapter(translationId: "NEW", book: 43, chapter: 3)
+        XCTAssertEqual(fetch.navigationAfterRemoval(to: next, pending: .refresh, currentVerseId: 43_003_016),
+                       .chapterOrRange("history", 43_003_016))
+        let pending = ReaderView.Navigation.chapterOrRange("history", 43_003_018)
+        XCTAssertEqual(fetch.navigationAfterRemoval(to: next, pending: pending, currentVerseId: 43_003_016), pending)
+    }
+
+    func testRemovalDropsTheVerseWhenTheLandingMoves() {
+        let fetch = ReaderView.VerseFetch.chapter(translationId: "OLD", book: 43, chapter: 3)
+        for (book, chapter) in [(1, 3), (43, 1)] {
+            let next = ReaderView.VerseFetch.chapter(translationId: "NEW", book: book, chapter: chapter)
+            for pending in [ReaderView.Navigation.refresh, .chapterOrRange("history", 43_003_018)] {
+                XCTAssertEqual(fetch.navigationAfterRemoval(to: next, pending: pending, currentVerseId: 43_003_016),
+                               .chapterOrRange("translation", nil))
+            }
+        }
+    }
+
+    func testRemovalReloadsARangeAsAReading() {
+        let fetch = ReaderView.VerseFetch.range(translationId: "OLD", startRef: 43_003_014, endRef: 43_003_018)
+        XCTAssertEqual(fetch.navigationAfterRemoval(to: fetch.switching(to: "NEW"), pending: .refresh,
+                                                    currentVerseId: 43_003_016), .chapterOrRange("reading", nil))
+    }
+
+    func testRemovalReloadsAPlanReadingFromTheStart() {
+        let fetch = ReaderView.VerseFetch.planReading(translationId: "OLD", startRef: 43_003_014, endRef: 43_003_018)
+        XCTAssertEqual(fetch.navigationAfterRemoval(to: fetch.switching(to: "NEW"), pending: .refresh,
+                                                    currentVerseId: 43_003_016), .plan(scrollToEnd: false))
+    }
+
+    func testRemovalKeepsAPendingScrollToTheEndOfAPlanReading() {
+        let fetch = ReaderView.VerseFetch.planReading(translationId: "OLD", startRef: 43_003_014, endRef: 43_003_018)
+        let pending = ReaderView.Navigation.plan(scrollToEnd: true)
+        XCTAssertEqual(fetch.navigationAfterRemoval(to: fetch.switching(to: "NEW"), pending: pending,
+                                                    currentVerseId: 43_003_016), pending)
     }
 }
 
