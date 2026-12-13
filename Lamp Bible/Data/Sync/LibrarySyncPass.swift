@@ -183,6 +183,7 @@ struct LibrarySyncPass {
 
     private let database: ModuleDatabase
     private let defaults: UserDefaults
+    private var onSettled: ((LampSyncLibraryManifest) -> Void)?
 
     init(storage: Store, source: String) {
         self.init(storage: storage, source: source, database: .shared, defaults: .standard)
@@ -466,6 +467,7 @@ struct LibrarySyncPass {
             }
         }
         guard failures.isEmpty else { throw LibrarySyncError.incomplete(failures) }
+        onSettled?(written.bundle.manifest)
         return .synced(bundleRevision: written.revision, report: report)
     }
 
@@ -1869,6 +1871,10 @@ extension LibrarySyncPass {
         }
 
         var pass = LibrarySyncPass(storage: storage, source: storage.librarySource)
+        var settledManifest: LampSyncLibraryManifest?
+        if !LibraryConversion.enabledKinds.isEmpty {
+            pass.onSettled = { settledManifest = $0 }
+        }
         pass.makeParticipants = { bundle, versions in
             try UserSettingsSyncManager.shared.bundleParticipants(
                 for: bundle, versions: versions.map(\.bundle), storage: storage
@@ -1885,12 +1891,19 @@ extension LibrarySyncPass {
             outcome = try await pass.run(knownArchiveRevision: archiveRevision)
         } catch {
             SyncCoordinator.shared.libraryCheckFailed(source: pass.source, reason: error.localizedDescription)
+            if !LibraryConversion.enabledKinds.isEmpty {
+                await LibraryConversion.live.failed(source: pass.source, error: error)
+            }
             throw error
         }
         // What it installed or changed is in the indexes, not yet their lists.
         await SearchIndexMaintenance.refreshWordLists()
         switch outcome {
-        case .synced(let revision, _): remember(revision, for: pass.source)
+        case .synced(let revision, _):
+            remember(revision, for: pass.source)
+            if let manifest = settledManifest {
+                await LibraryConversion.live.synced(source: pass.source, storage: storage, manifest: manifest)
+            }
         case .notMigrated, .phoneLibrary: remember(nil, for: pass.source)
         }
         print("[LibrarySync] \(outcome)")
@@ -2001,9 +2014,14 @@ extension LibrarySyncPass {
     /// it, written here or kept as a copy beside a download, or sent but not
     /// yet in a bundle the other devices read.
     nonisolated static func hasUnsentDocuments(source: String, database: ModuleDatabase = .shared) -> Bool {
+        hasUnsentDocuments(source: source, database: database, records: try? database.libraryRecords(source: source))
+    }
+
+    nonisolated static func hasUnsentDocuments(
+        source: String, database: ModuleDatabase, records: @autoclosure () -> LampSyncFileRecords?
+    ) -> Bool {
         let documents = documentStore(in: database.fileURL.deletingLastPathComponent())
-        guard let held = try? documents.held(), !held.isEmpty,
-              let records = try? database.libraryRecords(source: source) else { return false }
+        guard let held = try? documents.held(), !held.isEmpty, let records = records() else { return false }
         return held.contains { path, url in
             guard let digest = try? LampSyncContentRevision.digest(forFileAt: url) else { return false }
             let record = records.record(path, in: source)
@@ -2015,9 +2033,14 @@ extension LibrarySyncPass {
     /// for them: a clear or a mark made here, or a merge of a download with
     /// marks the server lacked, which goes back up.
     nonisolated static func hasUnsentReviews(source: String, database: ModuleDatabase = .shared) -> Bool {
+        hasUnsentReviews(source: source, database: database, records: try? database.libraryRecords(source: source))
+    }
+
+    nonisolated static func hasUnsentReviews(
+        source: String, database: ModuleDatabase, records: @autoclosure () -> LampSyncFileRecords?
+    ) -> Bool {
         let reviews = LampWritingReviewStore(rootURL: database.fileURL.deletingLastPathComponent())
-        guard let paths = try? reviews.paths(), !paths.isEmpty,
-              let records = try? database.libraryRecords(source: source) else { return false }
+        guard let paths = try? reviews.paths(), !paths.isEmpty, let records = records() else { return false }
         return paths.contains { path in
             guard let digest = try? LampSyncContentRevision.digest(forFileAt: reviews.rootURL.appendingPathComponent(path))
             else { return false }

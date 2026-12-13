@@ -407,6 +407,7 @@ private struct ContentBootstrapView: View {
             withAnimation { isReady = true }
             _ = PhoneLibrary.launchTask
             _ = LibraryConversionPreflight.launchTask
+            if !LibraryConversion.enabledKinds.isEmpty { _ = LibraryConversion.launchTask }
 
             // The note editor's page, loaded once the app is up rather than
             // when someone first opens a note.
