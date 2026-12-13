@@ -13275,110 +13275,313 @@ final class WritingReviewSessionTests: XCTestCase {
         XCTAssertTrue(WritingReviewTexts.shared.known(for: id).isEmpty)
     }
 
-    /// The page takes a ✓'s marks off as it's pressed, and can't always
-    /// tell at a block's edge what the record keeps: so every clear it makes
-    /// is answered with the marks as they stand, even when the record didn't
-    /// change or the clear placed nowhere.
+    /// Run settles immediately. Each poll runs one step inside its wait,
+    /// then either the notice cancels it or the clock releases the interval.
+    /// With no step left, end the follow even if a wake was missed.
     @MainActor
-    func testAClearFromThePageIsAlwaysAnsweredWithTheMarks() async throws {
-        let id = "review-answer-\(UUID().uuidString)"
-        let store = LibrarySyncPass.reviewStore
-        addTeardownBlock { try? LibrarySyncPass.reviewStore.remove(writingID: id) }
-        let before = "# Title\n\nOpening."
-        let saved = "# Title\n\nOpening. The shepherd calls his own sheep by name."
-        try store.save(LampWritingReview(writingID: id).markingAssistantChange(from: before, to: saved))
+    private final class Clock {
+        var polls = 0
+        var onPoll: (@MainActor () async throws -> Void)?
 
-        let session = WritingReviewSession()
-        var sent: [String?] = []
-        session.onMarksChanged = { marked, _ in sent.append(marked) }
-        let following = Task { await session.follow(writingID: id, text: saved, isShown: true) }
-        defer { following.cancel() }
-        for _ in 0..<50 where session.count == 0 { try await Task.sleep(for: .milliseconds(50)) }
-        XCTAssertEqual(session.count, 1)
-        let drawn = try XCTUnwrap(sent.last ?? nil)
-        let start = String(LampWritingReview.markStart), end = String(LampWritingReview.markEnd)
-
-        // A clear of the heading, which holds no mark: the record is as it
-        // was, and the marks go back all the same.
-        var count = sent.count
-        session.clear(markedMarkdown: "\(start)# Title\(end)\n\nOpening. The shepherd calls his own sheep by name.", pageText: nil, answersPage: true)
-        for _ in 0..<50 where sent.count == count { try await Task.sleep(for: .milliseconds(50)) }
-        XCTAssertEqual(sent.count, count + 1, "answered though nothing changed")
-        XCTAssertEqual(sent.last, drawn)
-        XCTAssertEqual(session.count, 1)
-
-        // A clear placed nowhere: answered at once.
-        count = sent.count
-        session.clear(markedMarkdown: "\(start)Some other text\(end)", pageText: nil, answersPage: true)
-        for _ in 0..<50 where sent.count == count { try await Task.sleep(for: .milliseconds(50)) }
-        XCTAssertEqual(sent.count, count + 1, "answered though placed nowhere")
-        XCTAssertEqual(sent.last, drawn)
-
-        // Typed into alongside: the answer still arrives. (The race where
-        // typing settles mid-draw is held by `needsResend` staying owed until
-        // a draw publishes; too quick to catch here.)
-        count = sent.count
-        session.clear(markedMarkdown: "\(start)Some other text\(end)", pageText: nil, answersPage: true)
-        session.textChanged(saved + " Amen.")
-        for _ in 0..<60 where sent.count == count { try await Task.sleep(for: .milliseconds(50)) }
-        XCTAssertGreaterThan(sent.count, count, "answered though typing overtook the draw")
-
-        // The page ahead of the text held here: answered in the page's text,
-        // not the older one.
-        let ahead = saved + " Amen. More words."
-        count = sent.count
-        session.clear(markedMarkdown: ahead.replacingOccurrences(of: "# Title", with: "\(start)# Title\(end)"), pageText: ahead, answersPage: true)
-        for _ in 0..<60 where sent.count == count { try await Task.sleep(for: .milliseconds(50)) }
-        XCTAssertGreaterThan(sent.count, count)
-        XCTAssertTrue((sent.last ?? nil)?.contains("More words.") == true, "drawn in the page's text")
-
-        // The selection's action takes nothing off the page: a clear of it
-        // that changes nothing sends nothing.
-        for _ in 0..<60 { try await Task.sleep(for: .milliseconds(50)) }
-        count = sent.count
-        session.clear(markedMarkdown: "\(start)Some other text\(end)", pageText: nil)
-        try await Task.sleep(for: .milliseconds(500))
-        XCTAssertEqual(sent.count, count, "nothing sent for the selection's no-op")
+        func sleep(_ duration: Duration) async throws {
+            if duration == LampWritingReviewSession.settleDelay { return }
+            XCTAssertEqual(duration, LampWritingReviewSession.checkInterval)
+            polls += 1
+            guard let onPoll else { throw CancellationError() }
+            try await onPoll()
+            try Task.checkCancellation()
+        }
     }
 
-    /// The owner's footnote (2026-11-26), as on the Mac: a passage reaching
-    /// into a footnote through its label, and the footnote opening with
-    /// bold, are cleared whole by the footnote's ✓, which the page asks from
-    /// inside the `**`, after the label it draws apart. The same ask as a
-    /// selection doesn't reach over the label.
-    @MainActor
+    private func follow(
+        _ id: String, _ text: String, document: String? = nil,
+        store: LampWritingReviewStore = LibrarySyncPass.reviewStore,
+        work: LampWritingReviewWork? = nil,
+        texts: LampWritingReviewTexts = LampWritingReviewTexts(),
+        onWrite: @escaping @MainActor () -> Void = {},
+        hold: @escaping LampWritingReviewSession.Hold = WritingReviewMarks.hold,
+        betweenPolls steps: [@MainActor (WritingReviewSession) async throws -> Void] = [],
+        file: StaticString = #filePath, line: UInt = #line
+    ) async -> WritingReviewSession {
+        let clock = Clock()
+        let session = WritingReviewSession(
+            root: store.rootURL, work: work ?? WritingReviewMarks.work, texts: texts,
+            cleared: WritingRestoreObligations.shared.cleared(for:), onWrite: onWrite, hold: hold, sleep: clock.sleep
+        )
+        var remaining = steps[...]
+        clock.onPoll = {
+            guard let step = remaining.popFirst() else { throw CancellationError() }
+            await session.engine.drawn()
+            do { try await step(session) } catch {
+                XCTFail("\(error)", file: file, line: line)
+                throw error
+            }
+        }
+        defer { clock.onPoll = nil }
+        await session.follow(writingID: id, document: document, text: text, isShown: true)
+        await session.engine.drawn()
+        XCTAssertEqual(clock.polls, steps.count + 1, file: file, line: line)
+        return session
+    }
+
+    private func finish(
+        _ write: LampWritingReviewSession.Write?, in session: WritingReviewSession,
+        file: StaticString = #filePath, line: UInt = #line
+    ) async {
+        let written = await write?.value
+        XCTAssertEqual(written, true, file: file, line: line)
+        await session.engine.drawn()
+    }
+
+    private func temporaryStore() -> LampWritingReviewStore {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        return LampWritingReviewStore(rootURL: root)
+    }
+
+    private func marking(_ words: String, in text: String) -> String {
+        text.replacingOccurrences(of: words, with: "\(LampWritingReview.markStart)\(words)\(LampWritingReview.markEnd)")
+    }
+
+    func testAProseCheckHoldsOnce() async throws {
+        try await checkHold()
+    }
+
+    func testADocumentCheckHoldsOnceAcrossAReservation() async throws {
+        try await checkHold(document: "notes.md")
+    }
+
+    func testAFailedCheckEndsItsOneHold() async throws {
+        try await checkHold(failWrite: true)
+    }
+
+    private func checkHold(document: String? = nil, failWrite: Bool = false) async throws {
+        let store = temporaryStore()
+        let text = "One alpha two."
+        try store.save(LampWritingReview(writingID: "w", document: document)
+            .markingAssistantChange(from: "One two.", to: text))
+        let work = LampWritingReviewWork()
+        var begins = 0
+        var ends = 0
+        let session = await follow("w", text, document: document, store: store, work: work, hold: {
+            begins += 1
+            return { ends += 1 }
+        })
+        XCTAssertEqual(session.count, 1)
+        if failWrite {
+            // The store refuses to overwrite an unreadable record.
+            try Data("broken".utf8).write(to: store.url(writingID: "w", document: document))
+        }
+        let place = document == nil ? nil : work.reserve()
+        let write = session.clear(
+            markedMarkdown: marking("alpha", in: text), pageText: text, answersPage: true, wholeBlock: true
+        )
+        XCTAssertEqual(begins, 1)
+        XCTAssertEqual(ends, 0)
+        place?.giveUp()
+        let written = await write?.value
+        XCTAssertEqual(written, !failWrite)
+        XCTAssertEqual(begins, 1)
+        XCTAssertEqual(ends, 1)
+    }
+
+    func testANoticeWakesTheFollowWithoutReleasingAnInterval() async throws {
+        let store = temporaryStore()
+        let text = "One alpha two."
+        let session = await follow("w", text, store: store, betweenPolls: [{ session in
+            XCTAssertEqual(session.count, 0)
+            try store.save(LampWritingReview(writingID: "w").markingAssistantChange(from: "One two.", to: text))
+            NotificationCenter.default.post(name: .writingReviewsDidChange, object: nil)
+            XCTAssertTrue(Task.isCancelled, "the notice ended this wait")
+        }])
+        XCTAssertEqual(session.count, 1)
+        XCTAssertNotNil(session.markedMarkdown)
+    }
+
+    func testANoticeAndAPollDuringADocumentClearCannotPutItsMarkBack() async throws {
+        let store = temporaryStore()
+        let text = "One alpha two."
+        let document = "notes.md"
+        try store.save(LampWritingReview(writingID: "w", document: document)
+            .markingAssistantChange(from: "One two.", to: text))
+        let work = LampWritingReviewWork()
+        let place = work.reserve()
+        defer { place.giveUp() }
+        var write: LampWritingReviewSession.Write?
+        var sent: [String?] = []
+        var writes = 0
+        let pressed = marking("alpha", in: text)
+        let session = await follow(
+            "w", text, document: document, store: store, work: work, onWrite: { writes += 1 },
+            betweenPolls: [{ session in
+                XCTAssertEqual(session.count, 1)
+                XCTAssertNotNil(session.markedMarkdown)
+                session.onMarksChanged = { marked, _ in sent.append(marked) }
+                write = session.clear(markedMarkdown: pressed, pageText: text, answersPage: true, wholeBlock: true)
+                // A fresh record of the same words would put the mark back
+                // if the notice read and drew it independently of the poll.
+                try store.save(LampWritingReview(writingID: "w", document: document)
+                    .markingAssistantChange(from: "One two.", to: text))
+                let url = try store.url(writingID: "w", document: document)
+                try FileManager.default.setAttributes(
+                    [.modificationDate: Date(timeIntervalSince1970: 42)], ofItemAtPath: url.path
+                )
+                NotificationCenter.default.post(name: .writingReviewsDidChange, object: nil)
+                XCTAssertTrue(Task.isCancelled)
+            }, { _ in
+                XCTAssertTrue(sent.isEmpty)
+                // Release one ordinary interval as well.
+            }, { session in
+                XCTAssertTrue(sent.isEmpty)
+                XCTAssertEqual(writes, 0)
+                place.giveUp()
+                await self.finish(write, in: session)
+                XCTAssertEqual(writes, 1)
+                XCTAssertTrue(Task.isCancelled, "the document write posts a notice for the Files list")
+            }]
+        )
+        XCTAssertEqual(sent, [nil])
+        XCTAssertEqual(session.count, 0)
+    }
+
+    func testClearsAndRestoresHoldOnlyThisEditorsTexts() async throws {
+        let store = temporaryStore()
+        let texts = LampWritingReviewTexts()
+        let place = LampWritingReviewPlace(writingID: "w")
+        let other = "Another editor's draft."
+        let text = "One alpha two.\n\nClosing."
+        let page = text + " More."
+        let pressed = page + " Still more."
+        try store.save(LampWritingReview(writingID: "w").markingAssistantChange(from: "One two.\n\nClosing.", to: text))
+        let peer = await follow("w", other, store: store, texts: texts)
+        let session = await follow("w", text, store: store, texts: texts)
+        XCTAssertEqual(session.engine.texts, [text])
+        await finish(session.clear(markedMarkdown: marking("More.", in: page), pageText: page, answersPage: true),
+                     in: session)
+        XCTAssertEqual(session.engine.texts, [text, page])
+        session.applyRestore = { _, expected in
+            XCTAssertEqual(expected, pressed)
+            return nil
+        }
+        let id = try XCTUnwrap(session.markedChanges.first??.id)
+        let restore = try XCTUnwrap(session.restore(changeID: id, pageText: pressed))
+        XCTAssertEqual(session.engine.texts, [text, page, pressed])
+        XCTAssertEqual(texts.known(for: place), [other, text, page, pressed])
+        await restore.value
+        await session.engine.settled()
+        XCTAssertEqual(session.restoreRefusal, WritingRestoreRefusal.moved)
+        XCTAssertEqual(peer.engine.texts, [other])
+        // The refusal's settle remembers the editor's text again.
+        XCTAssertEqual(Set(session.engine.texts), [text, page, pressed])
+        XCTAssertEqual(Set(texts.known(for: place)), [other, text, page, pressed])
+    }
+
+    /// The page takes a ✓'s marks off as it's pressed. Answer even if the
+    /// record didn't change or the clear placed nowhere.
+    func testAClearFromThePageIsAlwaysAnsweredWithTheMarks() async throws {
+        let store = temporaryStore()
+        let saved = "# Title\n\nOpening. The shepherd calls his own sheep by name."
+        try store.save(LampWritingReview(writingID: "w").markingAssistantChange(from: "# Title\n\nOpening.", to: saved))
+        let session = await follow("w", saved, store: store)
+        XCTAssertEqual(session.count, 1)
+        let drawn = try XCTUnwrap(session.markedMarkdown)
+        var sent: [String?] = []
+        session.onMarksChanged = { marked, _ in sent.append(marked) }
+
+        // The heading holds no marks.
+        await finish(session.clear(markedMarkdown: marking("# Title", in: saved), answersPage: true), in: session)
+        XCTAssertEqual(sent, [drawn])
+        XCTAssertEqual(session.count, 1)
+
+        let elsewhere = marking("Other", in: "Other text")
+        XCTAssertNil(session.clear(markedMarkdown: elsewhere, answersPage: true))
+        await session.engine.drawn()
+        XCTAssertEqual(sent, [drawn, drawn])
+
+        // Typing can overtake the answer, but cannot swallow it.
+        sent.removeAll()
+        session.clear(markedMarkdown: elsewhere, answersPage: true)
+        let held = saved + " Amen."
+        session.textChanged(held)
+        await session.engine.settled()
+        XCTAssertFalse(sent.isEmpty)
+
+        // The clear uses the page's newer words. The answer uses the
+        // editor's last report, as on the Mac.
+        sent.removeAll()
+        let ahead = held + " More words."
+        await finish(session.clear(markedMarkdown: marking("# Title", in: ahead), pageText: ahead, answersPage: true),
+                     in: session)
+        XCTAssertEqual(sent, [drawn + " Amen."])
+        XCTAssertEqual(session.engine.text, held)
+    }
+
+    func testASelectionsNoOpSendsNothing() async throws {
+        let store = temporaryStore()
+        let text = "One alpha two.\n\nClosing."
+        try store.save(LampWritingReview(writingID: "w").markingAssistantChange(from: "One two.\n\nClosing.", to: text))
+        let session = await follow("w", text, store: store)
+        XCTAssertEqual(session.count, 1)
+        var sent = 0
+        session.onMarksChanged = { _, _ in sent += 1 }
+        await finish(session.clear(markedMarkdown: marking("Closing.", in: text), pageText: text), in: session)
+        XCTAssertNil(session.clear(markedMarkdown: marking("Other", in: "Other text")))
+        await session.engine.drawn()
+        XCTAssertEqual(session.count, 1)
+        XCTAssertEqual(sent, 0)
+    }
+
+    func testTypingPublishesTheCountButOnlyDeliveriesChangeThePage() async throws {
+        let store = temporaryStore()
+        let old = "One two."
+        let text = "One alpha two."
+        try store.save(LampWritingReview(writingID: "w").markingAssistantChange(from: old, to: text))
+        let session = await follow("w", text, store: store)
+        XCTAssertEqual(session.count, 1)
+        let drawn = try XCTUnwrap(session.markedMarkdown)
+        let changes = session.markedChanges
+        XCTAssertNotNil(changes.first ?? nil)
+        var sent: [String?] = []
+        session.onMarksChanged = { marked, _ in sent.append(marked) }
+        session.marksPartlyDrawn(unshown: 1)
+        session.textChanged(old)
+        await session.engine.settled()
+        XCTAssertEqual(session.count, 0)
+        XCTAssertTrue(sent.isEmpty)
+        XCTAssertEqual(session.markedMarkdown, drawn)
+        XCTAssertEqual(session.markedChanges, changes)
+        XCTAssertTrue(session.canRestore)
+        XCTAssertEqual(session.unshownMarks, 1)
+
+        session.refreshMarks()
+        await session.engine.settled()
+        XCTAssertEqual(sent, [nil])
+        XCTAssertNil(session.markedMarkdown)
+        XCTAssertTrue(session.markedChanges.isEmpty)
+        XCTAssertFalse(session.canRestore)
+        XCTAssertEqual(session.unshownMarks, 0)
+    }
+
+    /// The footnote's ✓ reaches over its label and opening emphasis.
+    /// The same range as a selection leaves part of the mark.
     func testAFootnotesCheckClearsItsLabelAndOpeningEmphasis() async throws {
-        let before = "Body here."
+        let store = temporaryStore()
         let saved = "Body here.\n\n[^1]: **Note** on it."
         let line = (saved as NSString).range(of: "[^1]: **Note** on it.")
-        let start = String(LampWritingReview.markStart), end = String(LampWritingReview.markEnd)
-        // What the page sends for the footnote's block: its words, from
-        // inside the bold.
-        let pressed = "Body here.\n\n[^1]: **\(start)Note** on it.\(end)"
-        let store = LibrarySyncPass.reviewStore
+        let pressed = marking("Note** on it.", in: saved)
 
         func marksLeftOnTheLine(wholeBlock: Bool) async throws -> [NSRange] {
-            let id = "review-footnote-\(UUID().uuidString)"
-            defer { try? store.remove(writingID: id) }
-            try store.save(LampWritingReview(writingID: id).markingAssistantChange(from: before, to: saved))
-            let session = WritingReviewSession()
+            let id = UUID().uuidString
+            try store.save(LampWritingReview(writingID: id).markingAssistantChange(from: "Body here.", to: saved))
+            let session = await follow(id, saved, store: store)
+            XCTAssertEqual(session.count, 1)
             var answers = 0
             session.onMarksChanged = { _, _ in answers += 1 }
-            let following = Task { await session.follow(writingID: id, text: saved, isShown: true) }
-            defer { following.cancel() }
-            for _ in 0..<50 where session.count == 0 { try await Task.sleep(for: .milliseconds(50)) }
-            XCTAssertEqual(session.count, 1)
-            let answered = answers
-            session.clear(markedMarkdown: pressed, pageText: saved, answersPage: true, wholeBlock: wholeBlock)
-            for _ in 0..<60 where answers == answered { try await Task.sleep(for: .milliseconds(50)) }
-            XCTAssertGreaterThan(answers, answered, "the clear was answered")
-            func left() throws -> [NSRange] {
-                try store.review(writingID: id).highlightedRanges(in: saved)
-                    .filter { NSIntersectionRange($0, line).length > 0 }
-            }
-            // The record is written off the main actor: given a moment.
-            for _ in 0..<40 where try !left().isEmpty && wholeBlock { try await Task.sleep(for: .milliseconds(50)) }
-            return try left()
+            await finish(session.clear(markedMarkdown: pressed, pageText: saved, answersPage: true, wholeBlock: wholeBlock),
+                         in: session)
+            XCTAssertEqual(answers, 1)
+            return try store.review(writingID: id).highlightedRanges(in: saved)
+                .filter { NSIntersectionRange($0, line).length > 0 }
         }
 
         let afterCheck = try await marksLeftOnTheLine(wholeBlock: true)
@@ -13387,57 +13590,22 @@ final class WritingReviewSessionTests: XCTestCase {
         XCTAssertFalse(afterSelection.isEmpty, "a selection doesn't reach over the label")
     }
 
-    func testClearsAheadOfTheirTextLandAsTypingGoesOn() async throws {
-        let id = "review-session-\(UUID().uuidString)"
-        let store = LibrarySyncPass.reviewStore
-        addTeardownBlock { try? LibrarySyncPass.reviewStore.remove(writingID: id) }
-        let first = "The shepherd calls his own sheep by name."
-        let second = "They follow him, for they know his voice."
-        let before = "Opening.\n\nClosing."
-        let saved = "Opening. \(first)\n\nClosing. \(second)"
-        try store.save(LampWritingReview(writingID: id).markingAssistantChange(from: before, to: saved))
-        XCTAssertEqual(try store.review(writingID: id).located(in: saved).count, 2)
-
-        let session = WritingReviewSession()
-        let following = Task { await session.follow(writingID: id, text: saved, isShown: true) }
-        defer { following.cancel() }
-        for _ in 0..<50 where session.count == 0 { try await Task.sleep(for: .milliseconds(50)) }
-        XCTAssertEqual(session.count, 2)
-
-        // Typed ahead of the session's text each time, then a ✓ pressed.
-        let start = String(LampWritingReview.markStart), end = String(LampWritingReview.markEnd)
-        let typedOnce = "Opening. \(first) Truly.\n\nClosing. \(second)"
-        session.clear(markedMarkdown: "\(start)Opening. \(first) Truly.\(end)\n\nClosing. \(second)", pageText: typedOnce)
-        let typedTwice = "Opening. \(first) Truly.\n\nClosing. \(second) Amen."
-        session.clear(markedMarkdown: "Opening. \(first) Truly.\n\n\(start)Closing. \(second) Amen.\(end)", pageText: typedTwice)
-        let later = typedTwice + "\n\nMore."
-        session.textChanged(later)
-        await WritingReviewMarks.work.drained()
-
-        let review = try store.review(writingID: id)
-        let known = WritingReviewTexts.shared.known(for: id)
-        XCTAssertTrue(known.contains(typedOnce) && known.contains(typedTwice), "each clear's text is kept to carry from")
-        XCTAssertEqual(review.carryingToText(later, from: known).located(in: later).count, 0, "both clears landed")
-    }
-
-    /// A page that sends no text of its own clears only where it matches
-    /// the writing here: never in its marked Markdown with the markers out.
-    func testAClearAheadOfItsTextWithNoPageTextChangesNothing() async throws {
-        let id = "review-session-\(UUID().uuidString)"
-        let store = LibrarySyncPass.reviewStore
-        addTeardownBlock { try? LibrarySyncPass.reviewStore.remove(writingID: id) }
-        let saved = "Opening. The shepherd calls his own sheep by name."
-        try store.save(LampWritingReview(writingID: id).markingAssistantChange(from: "Opening.", to: saved))
-
-        let session = WritingReviewSession()
-        let following = Task { await session.follow(writingID: id, text: saved, isShown: true) }
-        defer { following.cancel() }
-        for _ in 0..<50 where session.count == 0 { try await Task.sleep(for: .milliseconds(50)) }
-        let start = String(LampWritingReview.markStart), end = String(LampWritingReview.markEnd)
-        session.clear(markedMarkdown: "\(start)\(saved) Truly.\(end)")
-        await WritingReviewMarks.work.drained()
-
-        XCTAssertEqual(try store.review(writingID: id).located(in: saved).count, 1, "nothing cleared")
+    func testAnEmptyChangeIDIsIgnoredWithoutARefusal() async throws {
+        let store = temporaryStore()
+        let text = "One alpha two."
+        try store.save(LampWritingReview(writingID: "w").markingAssistantChange(from: "One two.", to: text))
+        let session = await follow("w", text, store: store)
+        XCTAssertTrue(session.canRestore)
+        session.applyRestore = { _, _ in
+            XCTFail("No marks were named")
+            return nil
+        }
+        for id in ["", "not-a-uuid"] {
+            let restore = session.restore(changeID: id, pageText: text)
+            XCTAssertNil(restore)
+            await restore?.value
+            XCTAssertNil(session.restoreRefusal)
+        }
     }
 
     /// A restore pressed on the page: the text with the old wording back is
@@ -13452,7 +13620,7 @@ final class WritingReviewSessionTests: XCTestCase {
         let saved = "One alpha two."
         try store.save(LampWritingReview(writingID: id).markingAssistantChange(from: old, to: saved))
 
-        let session = WritingReviewSession()
+        let session = await follow(id, saved)
         var handed: [(String, String)] = []
         session.applyRestore = { text, expected in
             handed.append((text, expected))
@@ -13462,16 +13630,13 @@ final class WritingReviewSessionTests: XCTestCase {
             await WritingRestoreObligations.shared.settle(writingID: id, saved: old)
             return true
         }
-        let following = Task { await session.follow(writingID: id, text: saved, isShown: true) }
-        defer { following.cancel() }
-        for _ in 0..<50 where !session.canRestore { try await Task.sleep(for: .milliseconds(50)) }
         XCTAssertTrue(session.canRestore)
         XCTAssertEqual(session.markedChanges.compactMap { $0?.before }, [""], "what comes back is nothing: the words were put in")
         XCTAssertEqual(session.markedChanges.compactMap { $0?.now.trimmingCharacters(in: .whitespaces) }, ["alpha"])
         let changeID = try XCTUnwrap(session.markedChanges.first??.id)
 
-        session.restore(changeID: changeID, pageText: saved)
-        for _ in 0..<50 where handed.isEmpty { try await Task.sleep(for: .milliseconds(50)) }
+        let restore = try XCTUnwrap(session.restore(changeID: changeID, pageText: saved))
+        await restore.value
         await WritingReviewMarks.work.drained()
 
         XCTAssertEqual(handed.map(\.0), [old], "the page is handed the text as it was, spaces and all")
@@ -13495,7 +13660,7 @@ final class WritingReviewSessionTests: XCTestCase {
         let saved = "Begin here. One alpha two. End there."
         try store.save(LampWritingReview(writingID: id).markingAssistantChange(from: old, to: saved))
 
-        let session = WritingReviewSession()
+        let session = await follow(id, saved)
         var restored: String?
         session.applyRestore = { text, _ in
             restored = text
@@ -13507,12 +13672,9 @@ final class WritingReviewSessionTests: XCTestCase {
             await WritingRestoreObligations.shared.settle(writingID: id, saved: saved, current: restored)
             return true
         }
-        let following = Task { await session.follow(writingID: id, text: saved, isShown: true) }
-        defer { following.cancel() }
-        for _ in 0..<50 where !session.canRestore { try await Task.sleep(for: .milliseconds(50)) }
-        session.restore(changeID: try XCTUnwrap(session.markedChanges.first??.id), pageText: saved)
-        for _ in 0..<50 where restored == nil { try await Task.sleep(for: .milliseconds(50)) }
-        try await Task.sleep(for: .milliseconds(100))
+        let change = try XCTUnwrap(session.markedChanges.first??.id)
+        let restore = try XCTUnwrap(session.restore(changeID: change, pageText: saved))
+        await restore.value
         await WritingReviewMarks.work.drained()
         XCTAssertTrue(try store.review(writingID: id).restorations.isEmpty, "not by a save without it")
 
@@ -13540,18 +13702,16 @@ final class WritingReviewSessionTests: XCTestCase {
         let saved = "One alpha two."
         try store.save(LampWritingReview(writingID: id).markingAssistantChange(from: old, to: saved))
 
-        let session = WritingReviewSession()
+        let session = await follow(id, saved)
         var handed: [String] = []
         session.applyRestore = { text, _ in
             handed.append(text)
             return text
         }
         session.saveRestored = { false }
-        let following = Task { await session.follow(writingID: id, text: saved, isShown: true) }
-        defer { following.cancel() }
-        for _ in 0..<50 where !session.canRestore { try await Task.sleep(for: .milliseconds(50)) }
-        session.restore(changeID: try XCTUnwrap(session.markedChanges.first??.id), pageText: saved)
-        for _ in 0..<50 where !session.restoreUnsaved { try await Task.sleep(for: .milliseconds(50)) }
+        let change = try XCTUnwrap(session.markedChanges.first??.id)
+        let restore = try XCTUnwrap(session.restore(changeID: change, pageText: saved))
+        await restore.value
         XCTAssertTrue(session.restoreUnsaved)
         XCTAssertEqual(handed, [old], "handed once, and never handed back")
         await WritingReviewMarks.work.drained()
@@ -13562,10 +13722,43 @@ final class WritingReviewSessionTests: XCTestCase {
         XCTAssertEqual(try store.review(writingID: id).restorations.map(\.restored), [""])
     }
 
-    /// A restore holds its place in line until its save: a clear asked for
-    /// meanwhile comes after its record, so a mark it makes on unread words
-    /// it put back is cleared too, not made again after the clear.
-    func testAClearDuringARestoresSaveComesAfterIt() async throws {
+    func testAPassageClearWhileThePageAppliesARestoreLeavesItsUnreadWordsCleared() async throws {
+        let id = "review-session-\(UUID().uuidString)"
+        let store = LibrarySyncPass.reviewStore
+        defer { try? store.remove(writingID: id) }
+        let first = "One alpha two."
+        let saved = "One beta two."
+        try store.save(LampWritingReview(writingID: id)
+            .markingAssistantChange(from: "One two.", to: first)
+            .markingAssistantChange(from: first, to: saved))
+
+        let session = await follow(id, saved)
+        let pressed = marking("beta", in: saved)
+        session.applyRestore = { [unowned session] restored, _ in
+            XCTAssertEqual(restored, first)
+            // The ✓ lands before the page answers and the restore is owed.
+            await self.finish(session.clear(
+                markedMarkdown: pressed, pageText: saved, answersPage: true, wholeBlock: true
+            ), in: session)
+            XCTAssertEqual(session.count, 0)
+            return restored
+        }
+        session.saveRestored = {
+            await WritingRestoreObligations.shared.settle(writingID: id, saved: first)
+            return true
+        }
+        let change = try XCTUnwrap(session.markedChanges.first??.id)
+        let restore = try XCTUnwrap(session.restore(changeID: change, pageText: saved))
+        await restore.value
+        await WritingReviewMarks.work.drained()
+        let review = try store.review(writingID: id)
+        XCTAssertEqual(review.restorations.count, 1)
+        XCTAssertTrue(review.marks.isEmpty)
+    }
+
+    /// Prose can be cleared while the restore still holds its place in
+    /// line. Recording the restore must leave the words it put back clear.
+    func testAClearDuringARestoresSaveLeavesItsUnreadWordsCleared() async throws {
         let id = "review-session-\(UUID().uuidString)"
         let store = LibrarySyncPass.reviewStore
         addTeardownBlock { try? LibrarySyncPass.reviewStore.remove(writingID: id) }
@@ -13583,23 +13776,20 @@ final class WritingReviewSessionTests: XCTestCase {
         XCTAssertFalse(marked.restoringWording(plan, from: saved, to: old).marks.isEmpty, "and is marked again")
         try store.save(marked)
 
-        let session = WritingReviewSession()
+        let session = await follow(id, saved)
         session.applyRestore = { text, _ in text }
-        session.saveRestored = {
-            // Cleared while the save is made.
-            session.clearAll()
-            try? await Task.sleep(for: .milliseconds(100))
+        session.saveRestored = { [unowned session] in
+            let written = await session.clearAll()?.value
+            XCTAssertEqual(written, true)
+            await session.engine.drawn()
+            XCTAssertEqual(session.count, 0)
             await WritingRestoreObligations.shared.settle(writingID: id, saved: old)
             return true
         }
-        let following = Task { await session.follow(writingID: id, text: saved, isShown: true) }
-        defer { following.cancel() }
-        for _ in 0..<50 where !session.canRestore { try await Task.sleep(for: .milliseconds(50)) }
-        session.restore(changeID: try XCTUnwrap(session.markedChanges.first??.id), pageText: saved)
-        for _ in 0..<100 { 
-            if try store.review(writingID: id).restorations.count == 1 { break }
-            try await Task.sleep(for: .milliseconds(50))
-        }
+        let change = try XCTUnwrap(session.markedChanges.first??.id)
+        let restore = try XCTUnwrap(session.restore(changeID: change, pageText: saved))
+        await restore.value
+        // The clear already landed. Wait for the restore's record.
         await WritingReviewMarks.work.drained()
         let review = try store.review(writingID: id)
         XCTAssertEqual(review.restorations.count, 1)
@@ -13609,33 +13799,63 @@ final class WritingReviewSessionTests: XCTestCase {
 
     /// A restore whose save failed, recorded by a later save after every
     /// mark was cleared meanwhile, leaves the unread words it put back
-    /// cleared too; a save that committed before it was made records none.
+    /// cleared too.
     func testARestoreRecordedAfterAClearAllLeavesItCleared() async throws {
+        let review = try await recordingAfterClear { session, _ in session.clearAll() }
+        XCTAssertTrue(review.marks.isEmpty)
+    }
+
+    func testAPassageClearWhileARestoreIsOwedLeavesItsUnreadWordsCleared() async throws {
+        let review = try await recordingAfterClear { session, text in
+            session.clear(markedMarkdown: self.marking("beta", in: text), pageText: text, answersPage: true)
+        }
+        XCTAssertTrue(review.marks.isEmpty)
+    }
+
+    func testADocumentClearLeavesTheProseRestoreOwedAndUnread() async throws {
+        let review = try await recordingAfterClear(document: "notes.md") { session, _ in session.clearAll() }
+        XCTAssertEqual(review.located(in: "One alpha two.").count, 1)
+    }
+
+    private func recordingAfterClear(
+        document: String? = nil, clear: (WritingReviewSession, String) -> LampWritingReviewSession.Write?
+    ) async throws -> LampWritingReview {
         let id = "review-session-\(UUID().uuidString)"
         let store = LibrarySyncPass.reviewStore
-        addTeardownBlock { try? LibrarySyncPass.reviewStore.remove(writingID: id) }
+        defer {
+            try? store.remove(writingID: id)
+            if let document { try? store.remove(writingID: id, document: document) }
+        }
         let first = "One alpha two."
         let saved = "One beta two."
         try store.save(LampWritingReview(writingID: id)
             .markingAssistantChange(from: "One two.", to: first)
             .markingAssistantChange(from: first, to: saved))
 
-        let session = WritingReviewSession()
+        let session = await follow(id, saved)
         session.applyRestore = { text, _ in text }
         session.saveRestored = { false }
-        let following = Task { await session.follow(writingID: id, text: saved, isShown: true) }
-        defer { following.cancel() }
-        for _ in 0..<50 where !session.canRestore { try await Task.sleep(for: .milliseconds(50)) }
-        session.restore(changeID: try XCTUnwrap(session.markedChanges.first??.id), pageText: saved)
-        for _ in 0..<50 where !session.restoreUnsaved { try await Task.sleep(for: .milliseconds(50)) }
-        session.clearAll()
-        await WritingReviewMarks.work.drained()
+        let change = try XCTUnwrap(session.markedChanges.first??.id)
+        let restore = try XCTUnwrap(session.restore(changeID: change, pageText: saved))
+        await restore.value
+        XCTAssertTrue(session.restoreUnsaved)
+        let clearing: WritingReviewSession
+        if let document {
+            try store.save(LampWritingReview(writingID: id, document: document)
+                .markingAssistantChange(from: first, to: saved))
+            clearing = await follow(id, saved, document: document)
+        } else {
+            clearing = session
+        }
+        XCTAssertEqual(clearing.count, 1)
+        await finish(clear(clearing, saved), in: clearing)
+        XCTAssertEqual(clearing.count, 0)
 
         await WritingRestoreObligations.shared.settle(writingID: id, saved: first)
         await WritingReviewMarks.work.drained()
         let review = try store.review(writingID: id)
         XCTAssertEqual(review.restorations.count, 1)
-        XCTAssertTrue(review.located(in: first).isEmpty, "cleared, as the clear would have")
+        return review
     }
 
     /// A save whose writer's text isn't known takes nothing as undone.
@@ -13652,7 +13872,7 @@ final class WritingReviewSessionTests: XCTestCase {
         XCTAssertTrue(WritingRestoreObligations.shared.isOwed(owed, for: id))
     }
 
-    /// A restore the writer undid before any save held it, and that their    /// A restore the writer undid before any save held it, and that their
+    /// A restore the writer undid before any save held it, and that their
     /// text no longer holds either, is owed no longer: nothing recorded.
     func testARestoreUndoneBeforeItsSaveIsOwedNoLonger() async throws {
         let id = "review-session-\(UUID().uuidString)"
@@ -13673,7 +13893,7 @@ final class WritingReviewSessionTests: XCTestCase {
         XCTAssertTrue(try store.review(writingID: id).restorations.isEmpty)
     }
 
-    /// The same marks restored again while the first is still owed (undone    /// The same marks restored again while the first is still owed (undone
+    /// The same marks restored again while the first is still owed (undone
     /// and made again) are owed once.
     func testARestoreMadeAgainIsOwedOnce() throws {
         let old = "One two."
@@ -13710,33 +13930,28 @@ final class WritingReviewSessionTests: XCTestCase {
         let saved = "Alpha uno here. Beta dos there."
         try store.save(LampWritingReview(writingID: id).markingAssistantChange(from: old, to: saved))
 
-        let session = WritingReviewSession()
+        let session = await follow(id, saved)
         var handed = 0
-        var answer: CheckedContinuation<String?, Never>?
-        session.applyRestore = { _, _ in
-            handed += 1
-            return await withCheckedContinuation { answer = $0 }
-        }
-        session.saveRestored = { true }
-        let following = Task { await session.follow(writingID: id, text: saved, isShown: true) }
-        defer { following.cancel() }
-        for _ in 0..<50 where session.markedChanges.compactMap({ $0 }).count < 2 { try await Task.sleep(for: .milliseconds(50)) }
         let ids = session.markedChanges.compactMap { $0?.id }
-        XCTAssertEqual(ids.count, 2)
-        session.restore(changeID: ids[0], pageText: saved)
-        for _ in 0..<50 where answer == nil { try await Task.sleep(for: .milliseconds(50)) }
-        session.restore(changeID: ids[1], pageText: saved)
-        try await Task.sleep(for: .milliseconds(300))
+        guard ids.count == 2 else { return XCTFail("Expected two changes") }
+        session.applyRestore = { [unowned session] _, _ in
+            handed += 1
+            if handed == 1 {
+                XCTAssertNil(session.restore(changeID: ids[1], pageText: saved))
+            }
+            return nil
+        }
+        let first = try XCTUnwrap(session.restore(changeID: ids[0], pageText: saved))
+        await first.value
+        await session.engine.settled()
         XCTAssertEqual(handed, 1)
-        answer?.resume(returning: nil)
-        for _ in 0..<50 where session.restoreRefusal == nil { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertEqual(session.restoreRefusal, WritingRestoreRefusal.moved)
 
         // Answered: the next press goes through.
-        answer = nil
-        session.restore(changeID: ids[1], pageText: saved)
-        for _ in 0..<50 where answer == nil { try await Task.sleep(for: .milliseconds(50)) }
+        let second = try XCTUnwrap(session.restore(changeID: ids[1], pageText: saved))
+        await second.value
+        await session.engine.settled()
         XCTAssertEqual(handed, 2)
-        answer?.resume(returning: nil)
     }
 
     /// A page that has moved on refuses the text, and nothing is recorded.
@@ -13748,14 +13963,16 @@ final class WritingReviewSessionTests: XCTestCase {
         let stored = LampWritingReview(writingID: id).markingAssistantChange(from: "One two.", to: saved)
         try store.save(stored)
 
-        let session = WritingReviewSession()
-        session.applyRestore = { _, _ in nil }
-        let following = Task { await session.follow(writingID: id, text: saved, isShown: true) }
-        defer { following.cancel() }
-        for _ in 0..<50 where !session.canRestore { try await Task.sleep(for: .milliseconds(50)) }
-        let start = String(LampWritingReview.markStart), end = String(LampWritingReview.markEnd)
-        session.restore(markedMarkdown: "One \(start)alpha\(end) two.", pageText: saved)
-        for _ in 0..<50 where session.restoreRefusal == nil { try await Task.sleep(for: .milliseconds(50)) }
+        let session = await follow(id, saved)
+        var handed = false
+        session.applyRestore = { _, _ in
+            handed = true
+            return nil
+        }
+        let restore = try XCTUnwrap(session.restore(markedMarkdown: marking("alpha", in: saved), pageText: saved))
+        await restore.value
+        await session.engine.settled()
+        XCTAssertTrue(handed)
         await WritingReviewMarks.work.drained()
 
         XCTAssertEqual(session.restoreRefusal, WritingRestoreRefusal.moved)

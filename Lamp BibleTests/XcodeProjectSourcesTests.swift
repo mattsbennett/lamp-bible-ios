@@ -34,17 +34,26 @@ final class XcodeProjectSourcesTests: XCTestCase {
 
     // MARK: - The guards
 
-    /// Saves, clears and restores must all join the same line in LampCore.
+    /// Core owns the work line and the session's poll and draws.
     func testTheAppDoesNotDeclareItsOwnWritingReviewWork() throws {
         let compiled = try compiledFiles(in: projectFile())
         let app = Set(try XCTUnwrap(compiled["Lamp Bible"]))
         let files = try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared")
         let declaration = #"\b(?:class|struct|enum|actor|protocol|typealias)\s+`?(WritingReviewWork|Reservation|Carry)\b"#
+        let session = #"\b(?:func|let|var)\s+`?(reloadIfMoved|drawGeneration|scheduleDraw)\b"#
         var checked: Set<String> = []
         for file in files where app.contains(file.lastPathComponent) {
             let source = try String(contentsOf: file, encoding: .utf8)
             for match in try capture(declaration, in: source) {
                 XCTFail("\(file.lastPathComponent) declares \(match[1]). Use LampWritingReviewWork in LampCore.")
+            }
+            for match in try capture(session, in: source) {
+                XCTFail("\(file.lastPathComponent) declares \(match[1]). Use LampWritingReviewSession in LampCore.")
+            }
+            if file.lastPathComponent == "WritingReviewSession.swift" {
+                // Even a read that never reaches the page bypasses the poll's write guard.
+                let reads = try capture(#"\.\s*(snapshot|review)\s*\(\s*writingID\s*:"#, in: source)
+                XCTAssertTrue(reads.isEmpty, "A notice should wake the engine with checkNow()")
             }
             checked.insert(file.lastPathComponent)
         }
