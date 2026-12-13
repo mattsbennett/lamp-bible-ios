@@ -48,7 +48,12 @@ enum ReadingPlanLibrary {
     static func delete(planId: String) async throws {
         try ModuleDatabase.shared.conversionGate.beginEdit(.plan)
         defer { ModuleDatabase.shared.conversionGate.endEdit(.plan) }
-        try ModuleDatabase.shared.deletePlan(id: planId)
+        if ModuleDatabase.shared.isClaimed(.plan) {
+            // Only the person's explicit removal can also deselect a plan.
+            try await ModuleDatabase.shared.phone.remove(moduleID: planId, kind: .plan)
+        } else {
+            try ModuleDatabase.shared.deletePlan(id: planId)
+        }
         await ModuleSyncManager.shared.removeFromLibrary(
             type: .plan, moduleId: planId, storage: await ModuleSyncManager.shared.getStorage()
         )

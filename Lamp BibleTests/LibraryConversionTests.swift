@@ -15,8 +15,7 @@ final class LibraryConversionTests: XCTestCase {
 
     private func conversion(_ store: ModuleDatabase) -> LibraryConversion {
         let support = store.documentsURL.appendingPathComponent("Support")
-        let phone = PhoneLibrary(rootURL: support.appendingPathComponent("Library"))
-        return LibraryConversion(database: store, phone: phone, support: support, kinds: [.quiz],
+        return LibraryConversion(database: store, phone: store.phone, support: support, kinds: [.quiz],
                                  availableBytes: { _ in .max })
     }
 
@@ -33,14 +32,21 @@ final class LibraryConversionTests: XCTestCase {
         return (store, server, .init(source: source, storage: LibraryServerStorage(server: server), manifest: manifest))
     }
 
-    @MainActor private func quiet(_ store: ModuleDatabase, _ server: LibraryServer) async throws {
+    @MainActor private func runPass(
+        _ store: ModuleDatabase, _ server: LibraryServer, endpoint: String? = nil
+    ) async throws -> LibrarySyncPass.Report {
         await server.resetLog()
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let pass = LibrarySyncPass(storage: LibraryServerStorage(server: server), source: source,
+        let pass = LibrarySyncPass(storage: LibraryServerStorage(server: server), source: endpoint ?? source,
                                    database: store, defaults: defaults)
-        guard case .synced(_, let report) = try await pass.run() else { return XCTFail("Expected migrated library") }
+        guard case .synced(_, let report) = try await pass.run() else { throw Stop() }
+        return report
+    }
+
+    private func quiet(_ store: ModuleDatabase, _ server: LibraryServer, endpoint: String? = nil) async throws {
+        let report = try await runPass(store, server, endpoint: endpoint)
         let writes = await server.attempts.filter { $0 != LampSyncSettingsStore.path }
         let fetches = await server.fetches.filter { $0 != LampSyncSettingsStore.path }
         let deletes = await server.deleteAttempts
@@ -124,8 +130,303 @@ final class LibraryConversionTests: XCTestCase {
             let gets = await server.fetches.sorted()
             XCTAssertEqual(gets, fetch ? [practice, review] : [])
             try await verify(job, server: fetch ? server : nil, expected: before)
+            let side = PhonePassLibrary(storage: LibraryServerStorage(server: server), source: source,
+                                        deviceName: "Phone", database: store)
+            _ = try await side.seeded(store.libraryRecords(source: source))
+            let gathered = try await side.gather()
+            await side.cleanUp()
+            let quizzes = gathered.local.filter { $0.kind == .module(.quizzes) }
+            XCTAssertEqual(quizzes.map(\.path).sorted(), [practice, review])
+            for quiz in quizzes {
+                XCTAssertFalse(gathered.heldWithoutAFile.contains(quiz.path))
+                XCTAssertEqual(quiz.digest, try LampSyncContentRevision.digest(forFileAt: quiz.url))
+            }
             try await quiet(store, server)
+
+            // Give the other endpoint the same agreements for everything
+            // except its own review revision, retained across conversion.
+            var second = try store.libraryRecords(source: other)
+            let first = try store.libraryRecords(source: source)
+            for (path, record) in first.sources[source]?.files ?? [:] where path != review {
+                second.sources[other, default: .init()].files[path] = record
+            }
+            try store.saveLibraryRecords(second, source: other)
+            let original = await server.file(review)
+            await server.restore(review, .init(data: try XCTUnwrap(original).data, revision: "other-q"))
+            try await quiet(store, server, endpoint: other)
         }
+    }
+
+    func testClaimedICloudSeedDoesNotAuthorizeDeletion() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        await conversion(store).run(nil)
+        let url = try quizFile(in: store, id: "review", name: "Local")
+        try await ModuleSyncManager.forPass(in: store).importModuleFromFile(url: url, moduleType: .quiz)
+        let root = store.documentsURL.appendingPathComponent("Cloud")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let storage = ICloudLibraryStorage(store: LampSyncDirectoryStore(root: root))
+        let side = PhonePassLibrary(storage: storage, source: storage.librarySource, deviceName: "Phone", database: store)
+        let records = try await side.seeded(.init())
+        let seed = try XCTUnwrap(records.record(review, in: storage.librarySource))
+        let digest = try LampSyncContentRevision.digest(forFileAt: installed("review", in: store).fileURL)
+        XCTAssertEqual(seed.uploadedDigest, digest)
+        XCTAssertEqual(seed.installedRevision, LampSyncDirectoryStore.revision(forDigest: digest))
+        let manifest = try LampSyncLibraryManifest().removing(review, at: ModuleDatabase.nowMilliseconds(), revision: "old")
+        await side.open(.init(manifest: manifest))
+        let gathered = try await side.gather()
+        await side.cleanUp()
+        let blocked = await side.blocked
+        XCTAssertEqual(blocked.paths, [review])
+        XCTAssertFalse(gathered.local.contains { $0.kind == .module(.quizzes) })
+
+        // Persisting the synthetic seed would let the very next pass delete it.
+        _ = try await LampSyncSettingsStore.update(in: storage) { $0.manifest = manifest }
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let pass = await LibrarySyncPass(storage: storage, source: storage.librarySource, database: store, defaults: defaults)
+        for _ in 0..<2 {
+            guard case .synced(_, let report) = try await pass.run() else { throw Stop() }
+            XCTAssertEqual(report.missing, [review: .notOnServer])
+            XCTAssertNil(try store.syncFileRecord(source: storage.librarySource, path: review))
+            XCTAssertEqual(try installed("review", in: store).module.name, "Local")
+        }
+    }
+
+    private func quizFile(in store: ModuleDatabase, id: String, name: String) throws -> URL {
+        let json = #"""
+            {"meta":{"schemaVersion":"1.0","id":"\#(id)","type":"quiz","planId":"start","name":"\#(name)",
+              "questionsPerReading":1,"ageGroups":[{"id":"adult","label":"Adult","ageRange":"18+"}]},
+             "days":[{"day":1,"readings":[{"sv":1001001,"ev":1001001,"quizzes":{"adult":[
+              {"question":"Who created the heavens?","answer":"God.","theme":"narrative",
+               "christFocused":false,"references":[1001001]}]}}]}]}
+            """#
+        // Local and server copies can share an ID. Give each its own
+        // folder so the compiler can name both files after the module.
+        let folder = store.documentsURL.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let url = folder.appendingPathComponent("\(id).lamp")
+        let compiled = try LampModuleCompiler().compile(
+            data: Data(json.utf8), sourceFilename: "\(id).json", destinationURL: url
+        )
+        // An empty, non-final DEFLATE block gives the same database a
+        // different encoding. Repacking it loses the server's exact bytes.
+        let original = try Data(contentsOf: compiled.outputURL)
+        try (Data([0, 0, 0, 255, 255]) + original).write(to: compiled.outputURL)
+        return compiled.outputURL
+    }
+
+    private func installed(_ id: String, in store: ModuleDatabase) throws -> LampInstalledModuleFile {
+        try XCTUnwrap(store.phone.installedModules().first { $0.module.kind == .quiz && $0.module.id == id })
+    }
+
+    private func tombstone(_ path: String, on server: LibraryServer) async throws {
+        let file = await server.file(path)
+        let revision = try XCTUnwrap(file?.revision)
+        _ = try await LampSyncSettingsStore.update(in: LibraryServerStorage(server: server)) { bundle in
+            let written = try XCTUnwrap(bundle.manifest.entry(at: path)?.presentSince)
+            bundle.manifest = try bundle.manifest.removing(path, at: written + 1, revision: revision)
+        }
+        try await server.delete(path, condition: .ifRevision(revision))
+    }
+
+    func testClaimedQuizTakesServerReplacementAndOnlyAnExplicitDeletion() async throws {
+        let (store, server, evidence) = try await agreed()
+        await conversion(store).run(evidence)
+        let oldName = try store.getQuizModule(id: "review")?.name
+        let update = try Data(contentsOf: quizFile(in: store, id: "review", name: "Updated"))
+        let revision = await server.seed(review, update)
+        let first = try await runPass(store, server)
+        XCTAssertEqual(first.broughtDown, [review])
+        XCTAssertEqual(first.sent, [])
+        let file = try installed("review", in: store)
+        XCTAssertEqual(file.module.name, "Updated")
+        XCTAssertEqual(try Data(contentsOf: file.fileURL), update)
+        XCTAssertEqual(try store.getQuizModule(id: "review")?.name, oldName)
+        XCTAssertEqual(try store.syncFileRecord(source: source, path: review)?.lastRevision, revision)
+        try await quiet(store, server)
+
+        try await server.delete(review, condition: .unconditional)
+        let absent = try await runPass(store, server)
+        XCTAssertEqual(absent.missing, [review: .notOnServer])
+        XCTAssertEqual(absent.deletedHere, [])
+        XCTAssertEqual(absent.sent, [])
+        XCTAssertEqual(try Data(contentsOf: file.fileURL), update)
+        await server.restore(review, .init(data: update, revision: revision))
+        try await tombstone(review, on: server)
+        let deleted = try await runPass(store, server)
+        XCTAssertEqual(deleted.deletedHere, [review])
+        XCTAssertEqual(deleted.missing, [:])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.fileURL.path))
+        XCTAssertNil(store.phone.library.installedDatabaseURL(moduleID: "review"))
+        XCTAssertEqual(try store.phone.installedModules().map { $0.module.id }, ["practice"])
+        XCTAssertNil(try store.syncFileRecord(source: source, path: review))
+        XCTAssertEqual(try store.getQuizModule(id: "review")?.name, oldName)
+        try await quiet(store, server)
+    }
+
+    func testClaimedHandImportPublishesOnPassAndHandRemovalTombstonesIt() async throws {
+        let (store, server, evidence) = try await agreed()
+        await conversion(store).run(evidence)
+        let path = "Quizzes/local.lamp"
+        let url = try quizFile(in: store, id: "local", name: "Local")
+        let bytes = try Data(contentsOf: url)
+        try await ModuleSyncManager.forPass(in: store).importModuleFromFile(url: url, moduleType: .quiz)
+        let file = try installed("local", in: store)
+        XCTAssertEqual(try Data(contentsOf: file.fileURL), bytes)
+        XCTAssertNil(try store.getQuizModule(id: "local"))
+        XCTAssertNil(try store.syncFileRecord(source: source, path: path))
+        let before = await server.file(path)
+        XCTAssertNil(before)
+        let imported = try await runPass(store, server)
+        XCTAssertEqual(imported.sent, [path])
+        let uploaded = await server.file(path)
+        XCTAssertEqual(uploaded?.data, bytes)
+        try await quiet(store, server)
+
+        let target = ModuleDeletion(type: .quiz, moduleID: "local", name: "Local")
+        try await target.perform(in: store) {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.fileURL.path))
+            ModuleSyncManager.recordModuleRemoval(type: .quiz, moduleId: "local", source: self.source, database: store)
+        }
+        XCTAssertEqual(try store.pendingManifestChanges(source: source).map(\.path), [path])
+        let removed = try await runPass(store, server)
+        XCTAssertEqual(removed.deletionsSent, [path])
+        let gone = await server.file(path)
+        XCTAssertNil(gone)
+        let bundle = await server.file(LampSyncSettingsStore.path)
+        let entry = try LampSyncSettingsBundle.decode(XCTUnwrap(bundle).data).manifest.entry(at: path)
+        XCTAssertNotNil(entry?.deletedAt)
+        XCTAssertEqual(entry?.isMember, false)
+        try await quiet(store, server)
+    }
+
+    func testRebuiltUnrecordedQuizUploadsOnce() async throws {
+        let (store, server, _) = try await agreed()
+        try await tombstone(review, on: server)
+        // No evidence of this path at this endpoint, even in the manifest.
+        let snapshot = try await LampSyncSettingsStore.update(in: LibraryServerStorage(server: server)) { bundle in
+            bundle.manifest = bundle.manifest.pruned(now: .max, present: [])
+        }
+        XCTAssertNil(snapshot.bundle.manifest.entry(at: review))
+        try store.write { db in
+            try db.execute(sql: "DELETE FROM sync_file_records WHERE source = ? AND path = ?", arguments: [source, review])
+        }
+        await conversion(store).synced(source: source, storage: LibraryServerStorage(server: server),
+                                       manifest: snapshot.bundle.manifest)
+        XCTAssertTrue(store.isClaimed(.quiz))
+        let file = try installed("review", in: store)
+        let report = try await runPass(store, server)
+        XCTAssertEqual(report.sent, [review])
+        let attempts = await server.attempts.filter { $0 != LampSyncSettingsStore.path }
+        XCTAssertEqual(attempts, [review])
+        let body = await server.file(review)
+        XCTAssertEqual(body?.data, try Data(contentsOf: file.fileURL))
+        try await quiet(store, server)
+    }
+
+    func testUnrecordedTombstoneMarksModuleAndBlocksTheWholeClaimedKind() async throws {
+        let (store, server, _) = try await agreed()
+        try store.write { db in
+            try db.execute(sql: "DELETE FROM sync_file_records WHERE source = ? AND path = ?", arguments: [source, review])
+        }
+        await conversion(store).run(nil)
+        let before = try answers(conversion(store))
+        try await tombstone(review, on: server)
+        // A different quiz would be fetched if only the disputed path were withheld.
+        await server.seed(practice, try Data(contentsOf: quizFile(in: store, id: "practice", name: "Later")))
+        for _ in 0..<2 {
+            let report = try await runPass(store, server)
+            XCTAssertEqual(report.missing, [review: .notOnServer])
+            XCTAssertEqual(report.deletedHere, [])
+            XCTAssertEqual(report.broughtDown, [])
+            let attempts = await server.attempts.filter { $0 != LampSyncSettingsStore.path }
+            let fetches = await server.fetches.filter { $0 != LampSyncSettingsStore.path }
+            let deletes = await server.deleteAttempts
+            XCTAssertEqual(attempts + fetches + deletes, [])
+            XCTAssertNil(try store.syncFileRecord(source: source, path: review))
+            XCTAssertEqual(try answers(conversion(store)), before)
+        }
+    }
+
+    func testClaimedInstallInterruptedBeforeRecordAgreesWithoutWritingBack() async throws {
+        let (store, server, evidence) = try await agreed()
+        await conversion(store).run(evidence)
+        let original = try XCTUnwrap(store.syncFileRecord(source: source, path: review))
+        let url = try quizFile(in: store, id: "review", name: "From server")
+        let bytes = try Data(contentsOf: url)
+        let revision = await server.seed(review, bytes)
+        // Run exactly through the install callback. The engine's next
+        // instruction would record the return value or the download digest.
+        let side = PhonePassLibrary(storage: LibraryServerStorage(server: server), source: source,
+                                    deviceName: "Phone", database: store)
+        _ = try await side.seeded(store.libraryRecords(source: source))
+        let result = try await side.install(review, from: url, agreedDigest: original.uploadedDigest)
+        XCTAssertNil(result)
+        XCTAssertEqual(try installed("review", in: store).module.name, "From server")
+        XCTAssertEqual(try store.syncFileRecord(source: source, path: review)?.lastRevision, original.lastRevision)
+        let reopened = try ModuleDatabase(at: store.fileURL)
+        let report = try await runPass(reopened, server)
+        XCTAssertEqual(report.sent, [])
+        let writes = await server.attempts.filter { $0 != LampSyncSettingsStore.path }
+        XCTAssertEqual(writes, [])
+        let record = try XCTUnwrap(reopened.syncFileRecord(source: source, path: review))
+        XCTAssertEqual(record.lastRevision, revision)
+        XCTAssertEqual(record.uploadedDigest, LibrarySyncPass.digest(bytes))
+        XCTAssertEqual(try Data(contentsOf: installed("review", in: reopened).fileURL), bytes)
+        try await quiet(reopened, server)
+    }
+
+    func testClaimedReconciliationKeepsOnlyTheServerCopy() async throws {
+        let (store, server, evidence) = try await agreed()
+        await conversion(store).run(evidence)
+        let manager = ModuleSyncManager.forPass(in: store)
+        let local = try quizFile(in: store, id: "review", name: "Local")
+        try await manager.importModuleFromFile(url: local, moduleType: .quiz)
+        let remote = try Data(contentsOf: quizFile(in: store, id: "review", name: "Remote"))
+        await server.seed(review, remote)
+        let report = try await runPass(store, server)
+        XCTAssertEqual(report.broughtDown, [review])
+        XCTAssertEqual(report.sent, [])
+        let file = try installed("review", in: store)
+        XCTAssertEqual(try Data(contentsOf: file.fileURL), remote)
+        XCTAssertEqual(file.module.name, "Remote")
+        try await quiet(store, server)
+    }
+
+    func testClaimedIDsIncludeLibraryOnlyModulesAndIgnoreRemovedRows() async throws {
+        let (store, _, evidence) = try await agreed()
+        await conversion(store).run(evidence)
+        let url = try quizFile(in: store, id: "local", name: "Local")
+        try await ModuleSyncManager.forPass(in: store).importModuleFromFile(url: url, moduleType: .quiz)
+        let manager = ModuleSyncManager.forPass(in: store)
+        XCTAssertEqual(manager.existingModuleName(id: "local"), "Local")
+        XCTAssertTrue(store.holdsAnotherKindOfModule(id: "local", than: .book))
+        XCTAssertFalse(store.holdsAnotherKindOfModule(id: "local", than: .quiz))
+        XCTAssertTrue(try store.moduleIDs(otherThan: .book).contains("local"))
+        XCTAssertFalse(try store.moduleIDs(otherThan: .quiz).contains("local"))
+        try await store.phone.remove(moduleID: "review", kind: .quiz)
+        XCTAssertNotNil(try store.getQuizModule(id: "review"))
+        XCTAssertNil(manager.existingModuleName(id: "review"))
+        XCTAssertFalse(store.holdsAnotherKindOfModule(id: "review", than: .book))
+        XCTAssertFalse(try store.moduleIDs(otherThan: .book).contains("review"))
+    }
+
+    func testResetLeavesClaimedFilesAndBlocksAnEmptyFlip() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        var job = conversion(store)
+        await job.run(nil)
+        XCTAssertTrue(store.isClaimed(.quiz))
+        let files = try store.claimedModules()
+        XCTAssertEqual(files.count, 2)
+        let before = try files.map { try Data(contentsOf: $0.fileURL) }
+        try store.forceResetDatabase()
+        var lines: [LibraryConversionPreflight.LogLine] = []
+        job.logBlocker = { lines.append($0) }
+        await job.run(nil)
+        XCTAssertFalse(store.isClaimed(.quiz))
+        XCTAssertEqual(lines.map(\.publicText), ["Library conversion quiz blocked: libraryOnly"])
+        XCTAssertEqual(try files.map { try Data(contentsOf: $0.fileURL) }, before)
     }
 
     func testMissingOnServerBlocksTheKind() async throws {

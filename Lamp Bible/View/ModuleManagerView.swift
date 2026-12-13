@@ -276,8 +276,9 @@ enum ModuleListRow: Identifiable {
             return group.isBundled ? [] : group.books.map { group.deletion(for: $0) }
         case .plan(let plan, let bundled):
             return bundled ? [] : [.init(type: .plan, moduleID: plan.id, name: plan.name)]
-        case .quiz:
-            return []
+        case .quiz(let quiz, let bundled):
+            guard !bundled, ModuleDatabase.shared.isClaimed(.quiz) else { return [] }
+            return [.init(type: .quiz, moduleID: quiz.id, name: quiz.name)]
         }
     }
 
@@ -455,7 +456,13 @@ struct ModuleDeletion: Sendable {
     /// Shared by the row menus and the selection. The caller reloads once
     /// after the last target. Only the storage lookup needs the main actor.
     fileprivate func perform() async throws {
-        let database = ModuleDatabase.shared
+        try await perform(in: .shared) {
+            let sync = ModuleSyncManager.shared
+            await sync.removeFromLibrary(type: type, moduleId: moduleID, storage: await sync.getStorage())
+        }
+    }
+
+    func perform(in database: ModuleDatabase, removed: () async -> Void) async throws {
         try database.conversionGate.beginEdit(type)
         defer { database.conversionGate.endEdit(type) }
         switch type {
@@ -467,7 +474,11 @@ struct ModuleDeletion: Sendable {
             // Resolve the default while this translation can still answer to it.
             let settings = UserDatabase.shared.getSettings()
             let wasDefault = LampExactID.same(settings.readerTranslation, moduleID)
-            try database.deleteTranslation(id: moduleID)
+            if database.isClaimed(type) {
+                try await database.phone.remove(moduleID: moduleID, kind: type)
+            } else {
+                try database.deleteTranslation(id: moduleID)
+            }
             if wasDefault {
                 try? UserDatabase.shared.updateSettings {
                     if LampExactID.same($0.readerTranslationId, settings.readerTranslationId) {
@@ -475,17 +486,19 @@ struct ModuleDeletion: Sendable {
                     }
                 }
             }
-        case .highlights:
-            try database.deleteModule(id: moduleID)
-        case .commentary, .dictionary, .book, .notes, .devotional:
-            // Its entries clear the commentary book, units and front matter too.
-            try database.deleteModuleAndEntries(id: moduleID)
-        case .quiz:
-            throw ModuleSyncError.moduleNotEditable(moduleID)
+        case .highlights, .commentary, .dictionary, .book, .notes, .devotional, .quiz:
+            if database.isClaimed(type) {
+                try await database.phone.remove(moduleID: moduleID, kind: type)
+            } else if type == .highlights {
+                try database.deleteModule(id: moduleID)
+            } else if type == .quiz {
+                throw ModuleSyncError.moduleNotEditable(moduleID)
+            } else {
+                // Its entries clear the commentary book, units and front matter too.
+                try database.deleteModuleAndEntries(id: moduleID)
+            }
         }
-
-        let sync = ModuleSyncManager.shared
-        await sync.removeFromLibrary(type: type, moduleId: moduleID, storage: await sync.getStorage())
+        await removed()
     }
 }
 

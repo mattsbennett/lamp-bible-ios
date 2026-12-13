@@ -60,6 +60,7 @@ enum LibrarySyncError: LocalizedError, Equatable {
     case incomplete([String])
     /// A deletion of a whole collection, which this device never carries out.
     case collectionKept(String)
+    case planKept(String)
     /// A picture that arrived with nowhere here core lets it be kept, such
     /// as through a link: never recorded as taken, so it is tried again.
     case mediaNotKept(String)
@@ -85,6 +86,8 @@ enum LibrarySyncError: LocalizedError, Equatable {
                 : "Some of the library didn't sync: \(first)"
         case .collectionKept(let path):
             return "\(path) holds a whole collection, so it is kept here."
+        case .planKept(let path):
+            return "Kept \(path) because removing it would also change your reading progress."
         case .mediaNotKept(let path):
             return "\(path) has nowhere on this device it can be kept."
         case .mediaNameTaken(let path, let held):
@@ -137,8 +140,10 @@ struct LibrarySyncPass {
         /// deleted elsewhere is still on this phone pass after pass.
         var deletionsNotCarriedOut: [String] = []
 
-        init(_ outcome: LampSyncBundlePass.Outcome) {
-            missing = outcome.missing
+        init(_ outcome: LampSyncBundlePass.Outcome, blocked: Set<String> = []) {
+            var missing = outcome.missing
+            for path in blocked { missing[path] = .notOnServer }
+            self.missing = missing
             deletedHere = outcome.deletedLocally.sorted()
             broughtDown = (outcome.installed + outcome.reconciled).sorted()
             sent = outcome.uploaded.sorted()
@@ -257,13 +262,25 @@ struct LibrarySyncPass {
 
     /// The pass once the library has moved, with this pass's library.
     private func sync(_ library: PhonePassLibrary, touched: TouchedModuleTypes) async throws -> Outcome {
-        var records = try database.libraryRecords(source: source)
-        records = await library.seeded(records)
+        let stored = try database.libraryRecords(source: source)
+        var records = try await library.seeded(stored)
+        var blocked = PhonePassLibrary.Blocked()
         // The records as the pass began, for the modules it leaves though
         // another device deleted them: core forgets a path it asked to have
         // deleted, and forgotten, an edit made here would read as nothing
         // this device held.
         let recordsAtStart = records
+        // A comparison seed cannot give an unrecorded file a history
+        // under a tombstone, even if the pass stopped before gathering.
+        func discardUnconfirmedSeeds(failed: Bool) {
+            guard storage is ICloudLibraryStorage else { return }
+            for (path, seed) in recordsAtStart.sources[source]?.files ?? [:]
+            where stored.record(path, in: source) == nil && records.record(path, in: source) == seed {
+                if blocked.contains(path) || (failed && seed.uploadedDigest != nil) {
+                    records.forget(path, in: source)
+                }
+            }
+        }
         // A document made again here under a name deleted here, before the
         // deletion went up, replaces the copy the deletion took: planned as
         // changed since that copy, whatever its bytes, so it goes up over it
@@ -304,6 +321,7 @@ struct LibrarySyncPass {
             outcome = try await engine.run(
                 gathering: {
                     var gathered = try await library.gather()
+                    blocked = await library.blocked
                     // A writing's documents change in place, and no folder
                     // listing reaches them: the manifest names each, and
                     // each is asked for in turn, as the Mac asks. Core asks
@@ -332,7 +350,7 @@ struct LibrarySyncPass {
                     }
                     try bundle.merge(version: version.bundle)
                 },
-                plannedKinds: { Self.isPlanned($0) },
+                plannedKinds: { Self.isPlanned($0) && !blocked.kinds.contains($0) },
                 // Notes, writings, highlights and attachments are small, and
                 // a write the server took must be seen back before it is
                 // recorded; the Synology can answer with the body from before.
@@ -353,9 +371,9 @@ struct LibrarySyncPass {
                 },
                 contributing: { bundle in
                     let now = ModuleDatabase.nowMilliseconds()
-                    // A module file imported here goes up when it is chosen,
-                    // outside any pass; the manifest learns of it now.
-                    for write in carried {
+                    // The old store publishes hand imports immediately.
+                    // The manifest learns of those writes now.
+                    for write in carried where !blocked.contains(write.path) {
                         bundle.manifest = try bundle.manifest.recordingWrite(
                             write.path, revision: write.revision, replacing: write.replacing,
                             at: max(write.at, now)
@@ -374,12 +392,14 @@ struct LibrarySyncPass {
             // What was written before it stopped is real; keep its records.
             settleDocumentRecords(await library.deletedWhileTakenIn)
             restoreKeptRecords(await library.keptThoughDeletedElsewhere)
+            discardUnconfirmedSeeds(failed: true)
             try? database.saveLibraryRecords(records, source: source)
             throw error
         }
         settleDocumentRecords(await library.deletedWhileTakenIn)
         let kept = await library.keptThoughDeletedElsewhere
         restoreKeptRecords(kept)
+        discardUnconfirmedSeeds(failed: !outcome.failures.isEmpty)
         try database.saveLibraryRecords(records, source: source)
 
         guard let written = outcome.written else { throw LampSyncSettingsStore.StoreError.tooManyAttempts }
@@ -391,11 +411,13 @@ struct LibrarySyncPass {
         // reap that failed, or found nothing, would otherwise leave it naming
         // a file deleted here as one kept here against a deletion elsewhere.
         let deferred = Set(outcome.deferred)
-        let cleared = await library.carriedDeletions.filter { !deferred.contains($0.path) }
+        let cleared = await library.carriedDeletions.filter { !deferred.contains($0.path) && !blocked.contains($0.path) }
         let heldNow = try documents.held()
-        try database.clearPendingManifestChanges(carried + cleared, forgetting: cleared.filter {
+        let writes = carried.filter { !blocked.contains($0.path) }
+        try database.clearPendingManifestChanges(writes + cleared, forgetting: cleared.filter {
             LampSyncFolderLayout.kind(of: $0.path) == .writingDocument && heldNow[$0.path] == nil
         })
+        var report = Report(outcome, blocked: blocked.paths)
         if database.isAppDatabase {
             Self.markPassSettled()
 
@@ -409,8 +431,8 @@ struct LibrarySyncPass {
             // name need not be its ID.
             let heldModules = await library.heldModules
             SyncCoordinator.shared.recordMissingModules(
-                outcome.missing, source: source,
-                moduleIDs: outcome.missing.keys.reduce(into: [:]) { ids, path in ids[path] = heldModules[path]?.id }
+                report.missing, source: source,
+                moduleIDs: report.missing.keys.reduce(into: [:]) { ids, path in ids[path] = heldModules[path]?.id }
             )
         }
 
@@ -436,7 +458,6 @@ struct LibrarySyncPass {
         } catch {
             failures.append("mirroring decks: \(error.localizedDescription)")
         }
-        var report = Report(outcome)
         // Core counts as deleted what it asked to have deleted; one kept for
         // an edit made while the pass ran is said as such.
         let keptHere = report.deletedHere.filter(kept.contains)
@@ -718,8 +739,8 @@ struct LibrarySyncPass {
 /// The phone's library as core's pass sees it: what it holds, as files with
 /// digests, and how a file from the server becomes part of it. Editable
 /// collections live in the database, so each pass exports them to files of
-/// its own; installed modules keep no file at all, and are held by what the
-/// records say was taken.
+/// its own. Claimed modules have real files. Only the old store relies
+/// on a record alone to say what was taken.
 actor PhonePassLibrary: LampSyncPassLibrary {
     let storage: LibrarySyncPass.Store
     let source: String
@@ -761,13 +782,38 @@ actor PhonePassLibrary: LampSyncPassLibrary {
     private(set) var keptThoughDeletedElsewhere: Set<String> = []
     /// Paths with a record before this pass: a first install is the only one
     /// that may be answered from the archive the device already installed.
-    private var recordedPaths: Set<String> = []
+    private var recordedPaths: Set<LampExactID> = []
+
+    /// A tombstone without a previous agreement needs a person's choice.
+    /// Stop the whole kind, including its pictures and pending changes,
+    /// while the rest of the library continues to sync.
+    struct Blocked {
+        var paths: Set<String> = []
+        var kinds: Set<LampSyncFileKind> = []
+
+        mutating func block(_ path: String, type: ModuleType) {
+            paths.insert(path)
+            kinds.insert(.module(.init(type)))
+            switch type {
+            case .book: kinds.insert(.bookMedia)
+            case .commentary: kinds.insert(.commentaryMedia)
+            case .dictionary: kinds.insert(.dictionaryMedia)
+            default: break
+            }
+        }
+
+        func contains(_ path: String) -> Bool {
+            LampSyncFolderLayout.kind(of: path).map(kinds.contains) ?? false
+        }
+    }
+    private(set) var blocked = Blocked()
     /// The records as the pass began, which say what was last sent of each
     /// path (`savedAt`).
     private var seededRecords = LampSyncFileRecords()
     private let scratch: URL
 
     private let database: ModuleDatabase
+    private nonisolated let independentKinds: Set<ModuleType>
     private lazy var modules = ModuleSyncManager.forPass(in: database)
     private let moduleMedia: ModuleMediaStorage
     private let documentStore: LampWritingDocumentStore
@@ -778,6 +824,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         self.source = source
         self.deviceName = deviceName
         self.database = database
+        independentKinds = Set(ModuleType.allCases.filter(database.isClaimed))
         moduleMedia = ModuleMediaStorage(documentsURL: database.documentsURL)
         documentStore = LibrarySyncPass.documentStore(in: database.documentsURL)
         reviewStore = LampWritingReviewStore(rootURL: database.documentsURL)
@@ -814,21 +861,45 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         return changedModuleTypes
     }
 
+    private func claimedFiles(checking manifest: LampSyncLibraryManifest? = nil) throws -> LampSyncLocalFiles.Described {
+        let installed = LampSyncLocalFiles.installedModules(try database.claimedModules(), here: deviceName)
+        // Check the whole inventory before reading any file. An unreadable
+        // archive still owns its path and can block the kind.
+        if let manifest {
+            for file in installed.candidates {
+                guard let info = Self.moduleFileInfo(for: file.path) else { continue }
+                heldModules[file.path] = (info.type, info.id)
+                if !recordedPaths.contains(LampExactID(file.path)),
+                   let entry = manifest.entry(at: file.path), !entry.isMember, entry.deletedAt != nil {
+                    blocked.block(file.path, type: info.type)
+                }
+            }
+        }
+        let candidates = installed.candidates.filter {
+            manifest == nil ? !recordedPaths.contains(LampExactID($0.path)) : !blocked.contains($0.path)
+        }
+        var described = LampSyncLocalFiles.describe(
+            candidates, digests: Self.digestCache(forLibraryAt: database.documentsURL)
+        )
+        described.unreadable += installed.unplaceable
+        return described
+    }
+
     /// On iCloud Drive a file's revision is the digest of its bytes, which is
     /// what the earlier iCloud sync recorded for each module. Taken as the
     /// revision of a module with no record yet, the first pass compares most
     /// files without reading them.
-    func seeded(_ records: LampSyncFileRecords) -> LampSyncFileRecords {
+    func seeded(_ records: LampSyncFileRecords) throws -> LampSyncFileRecords {
         var records = records
         defer { seededRecords = records }
-        recordedPaths = Set(records.sources[source]?.files.keys.map { $0 } ?? [])
+        recordedPaths = Set(records.sources[source]?.files.keys.map(LampExactID.init) ?? [])
         guard storage is ICloudLibraryStorage else { return records }
         let folderRevision: (String?) -> String? = { hash in
             guard let hash, hash.count == 64, hash.allSatisfy(\.isHexDigit) else { return nil }
             return LampSyncDirectoryStore.revision(forDigest: hash.lowercased())
         }
         var seeds: [(String, String)] = []
-        for module in (try? database.registry.getAllModules()) ?? [] where module.isEditable {
+        for module in (try? database.registry.getAllModules()) ?? [] where module.isEditable && !database.isClaimed(module.type) {
             if let revision = folderRevision(module.fileHash) {
                 seeds.append((remotePath(type: module.type, fileName: "\(module.id).lamp"), revision))
             }
@@ -837,6 +908,10 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             if let revision = folderRevision(fileHash) {
                 seeds.append((remotePath(type: type, fileName: fileName), revision))
             }
+        }
+        for file in try claimedFiles().files where records.record(file.path, in: source) == nil {
+            records.recordInstall(file.path, in: source,
+                                  revision: LampSyncDirectoryStore.revision(forDigest: file.digest), digest: file.digest)
         }
         for (path, revision) in seeds where records.record(path, in: source) == nil {
             records.recordInstall(path, in: source, revision: revision, digest: nil)
@@ -914,6 +989,11 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             gathered.heldWithoutAFile.insert(path)
             heldModules[path] = (type, id)
         }
+
+        blocked = Blocked()
+        let claimed = try claimedFiles(checking: manifest)
+        for refusal in claimed.unreadable { gathered.refused[refusal.path] = refusal.reason }
+        gathered.local += claimed.files
 
         // Media only for modules in the library.
         let libraryModules = Set(heldModules.keys).union(manifest.members.map(\.path))
@@ -1339,6 +1419,12 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         }
     }
 
+    // A claimed archive is live, unlike a pass's scratch export. Core
+    // rechecks it before replacing it and reconciles it independently.
+    nonisolated func reconcilesIndependently(_ path: String) -> Bool {
+        LibrarySyncPass.moduleType(of: path).map(independentKinds.contains) ?? false
+    }
+
     /// Both sides changed: each is merged by value into the library, and
     /// what the merge leaves goes back up, as the Mac sends back its own.
     func reconcile(_ downloaded: [String: URL]) async throws -> [String: URL] {
@@ -1373,6 +1459,9 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             }
             if let type = LibrarySyncPass.moduleType(of: path) { changedModuleTypes.insert(type) }
             _ = try await installModule(path, from: url, merging: true)
+            // An installed module takes the server copy. There is no
+            // collection to re-export and nothing to publish back.
+            if reconcilesIndependently(path) { continue }
             guard let id = heldModules[path]?.id ?? LampSyncFolderLayout.remoteModuleID(of: path),
                   let module = try database.registry.getModule(id: id) else { continue }
             let merged = scratch.appendingPathComponent("\(UUID().uuidString).lamp")
@@ -1397,6 +1486,14 @@ actor PhonePassLibrary: LampSyncPassLibrary {
                 throw LibrarySyncError.collectionKept(path)
             }
             guard let held = heldModules[path] else { return }
+            if database.isClaimed(held.type) {
+                // Core's remove writes a plan deselection. A remote deletion
+                // must never publish a new choice on this device.
+                guard held.type != .plan else { throw LibrarySyncError.planKept(path) }
+                try await database.phone.remove(moduleID: held.id, kind: held.type)
+                changedModuleTypes.insert(held.type)
+                return
+            }
             if gatheredEditable.contains(path) {
                 // Gathered, then edited here while the pass ran, which the
                 // plan couldn't see: kept, and its record put back, so the
@@ -1462,7 +1559,8 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         // module arrives once. Most are the very bytes the archive already
         // installed; reinstalling would rewrite every verse and its search
         // index for nothing.
-        if database.isAppDatabase, !editable, !recordedPaths.contains(path), heldModules[path] != nil,
+        if database.isAppDatabase, !database.isClaimed(type), !editable,
+           !recordedPaths.contains(LampExactID(path)), heldModules[path] != nil,
            let installed = Self.archivedDigests()[id], installed == LibrarySyncPass.digest(data) {
             return nil
         }
@@ -1503,7 +1601,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         if type == .dictionary, !dictionaryIDs.ids.contains(where: { LampExactID.same($0, id) }) {
             dictionaryIDs = .init(dictionaries: dictionaryIDs.ids + [id], remotePaths: manifestPaths)
         }
-        guard editable, !editedDuringPass else { return nil }
+        guard !database.isClaimed(type), editable, !editedDuringPass else { return nil }
         // The collection's change count around the export: an edit made
         // meanwhile, here off the main thread or there, would be recorded
         // as sent. Read before the publication check, so an edit whose rows
@@ -1642,14 +1740,15 @@ actor PhonePassLibrary: LampSyncPassLibrary {
     nonisolated static func installedReadOnlyModules(
         in database: ModuleDatabase
     ) throws -> [(ModuleType, String, String, String?)] {
-        let translations = try database.getAllTranslations(bundledOnly: false).compactMap {
-            translation -> (ModuleType, String, String, String?)? in
-            guard let filePath = translation.filePath, !filePath.isEmpty else { return nil }
-            return (.translation, translation.id, filePath, translation.fileHash)
-        }
+        typealias Installed = (ModuleType, String, String, String?)
+        let translations: [Installed] = database.isClaimed(.translation) ? [] : try database
+            .getAllTranslations(bundledOnly: false).compactMap { translation -> Installed? in
+                guard let filePath = translation.filePath, !filePath.isEmpty else { return nil }
+                return (.translation, translation.id, filePath, translation.fileHash)
+            }
         // Unclaimed, a plan was downloaded again on every pass, and a
         // deletion elsewhere never reached it.
-        let plans = try database.installedPlanFiles().map {
+        let plans: [Installed] = database.isClaimed(.plan) ? [] : try database.installedPlanFiles().map {
             (ModuleType.plan, $0.id, $0.filePath, $0.fileHash)
         }
         // Quizzes neither, and they keep no file of their own: each is held
@@ -1657,11 +1756,12 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         // honours that only where an install was recorded there.
         // Inventory needs only IDs. Decoding QuizModule here would fail
         // before preflight could report a legacy NULL age_groups_json.
-        let quizzes = try database.read { db in
+        let quizzes: [Installed] = database.isClaimed(.quiz) ? [] : try database.read { db in
             try String.fetchAll(db, sql: "SELECT id FROM quiz_modules ORDER BY name")
         }.map { (ModuleType.quiz, $0, "\($0).lamp", String?.none) }
-        let others = try database.registry.getAllModules().compactMap { module -> (ModuleType, String, String, String?)? in
-            guard !module.isEditable, module.type != .translation, !module.filePath.isEmpty else { return nil }
+        let others = try database.registry.getAllModules().compactMap { module -> Installed? in
+            guard !database.isClaimed(module.type), !module.isEditable,
+                  module.type != .translation, !module.filePath.isEmpty else { return nil }
             return (module.type, module.id, module.filePath, module.fileHash)
         }
         return translations + plans + quizzes + others
@@ -2191,8 +2291,8 @@ extension ModuleSyncManager {
 // MARK: - A module imported here
 
 extension ModuleSyncManager {
-    /// A module file the user chose to import here goes up while its bytes
-    /// are in hand: an installed module keeps no file of its own, so this is
+    /// A module file imported into the old store goes up while its bytes
+    /// are in hand: that store keeps no file of its own, so this is
     /// the only time this device could send it. Importing is a choice to use
     /// this copy, so it replaces whatever the server has at the path, written
     /// under the revision there now. The upload is recorded for the manifest.
