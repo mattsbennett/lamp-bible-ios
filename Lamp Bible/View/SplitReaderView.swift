@@ -193,7 +193,7 @@ struct SplitReaderView: View {
         let loaded: (notes: [Module], series: [String], devotionals: [Module]) =
             await withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
-                    let notes = (try? ModuleDatabase.shared.getAllModules(type: .notes)) ?? []
+                    let notes = (try? ModuleDatabase.shared.registry.getAllModules(type: .notes)) ?? []
 
                     // Commentary series (bundled + user modules)
                     var allSeries = (try? BundledModuleDatabase.shared.getBundledCommentarySeriesNames()) ?? []
@@ -203,7 +203,7 @@ struct SplitReaderView: View {
                         }
                     }
 
-                    let devotionals = (try? ModuleDatabase.shared.getAllModules(type: .devotional)) ?? []
+                    let devotionals = (try? ModuleDatabase.shared.registry.getAllModules(type: .devotional)) ?? []
                     continuation.resume(returning: (notes, allSeries, devotionals))
                 }
             }

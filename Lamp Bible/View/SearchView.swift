@@ -1678,7 +1678,7 @@ struct SearchView: View {
               let entry = try? ModuleDatabase.shared.getHighlight(id: id),
               entry.setId == result.moduleId,
               let set = try? ModuleDatabase.shared.getHighlightSet(id: entry.setId),
-              (try? ModuleDatabase.shared.getModule(id: set.moduleId))?.isEditable == true
+              (try? ModuleDatabase.shared.registry.getModule(id: set.moduleId))?.isEditable == true
         else { return }
         do {
             try HighlightManager.shared.removeHighlight(entry)

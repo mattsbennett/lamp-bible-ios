@@ -390,7 +390,7 @@ final class PhoneWritingImportStore: LampWritingImportStore {
     /// The collections the person can edit, by id, with their names.
     private func editableModuleNames() throws -> [String: String] {
         Dictionary(
-            try database.getAllModules(type: .devotional).filter(\.isEditable).map { ($0.id, $0.name) },
+            try database.registry.getAllModules(type: .devotional).filter(\.isEditable).map { ($0.id, $0.name) },
             uniquingKeysWith: { first, _ in first }
         )
     }

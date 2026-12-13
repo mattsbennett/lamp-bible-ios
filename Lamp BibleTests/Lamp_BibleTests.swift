@@ -1394,8 +1394,8 @@ final class Lamp_BibleTests: XCTestCase {
         localOnly.backend = .none
         localOnly.backendSelectionWasExplicit = true
         let database = ModuleDatabase.shared
-        let hadNotes = try database.getModule(id: "notes") != nil
-        let hadDevotionals = try database.getModule(id: WritingCollection.id) != nil
+        let hadNotes = try database.registry.getModule(id: "notes") != nil
+        let hadDevotionals = try database.registry.getModule(id: WritingCollection.id) != nil
 
         var workError: Error?
         do {
@@ -1408,8 +1408,8 @@ final class Lamp_BibleTests: XCTestCase {
                 ModuleSyncManager.shared.ensureDefaultDevotionalsModule()
             try await firstDevotionalSetup
             try await secondDevotionalSetup
-            XCTAssertFalse(try database.getAllModules(type: .notes).isEmpty)
-            XCTAssertTrue(try database.getAllModules(type: .devotional)
+            XCTAssertFalse(try database.registry.getAllModules(type: .notes).isEmpty)
+            XCTAssertTrue(try database.registry.getAllModules(type: .devotional)
                 .contains(where: { $0.isEditable }))
         } catch {
             workError = error
@@ -1446,7 +1446,7 @@ final class Lamp_BibleTests: XCTestCase {
             setId: setID, ref: 43003016, sc: 0, ec: 3
         ))
 
-        let module = try XCTUnwrap(database.getModule(id: moduleID))
+        let module = try XCTUnwrap(database.registry.getModule(id: moduleID))
         let body = try ModuleSyncManager.shared.exportHighlightModuleToSQLite(module)
         XCTAssertEqual(try LampPortableModuleInspector.inspect(
             compressedData: body, requireImportSchema: true
@@ -1598,7 +1598,7 @@ final class Lamp_BibleTests: XCTestCase {
             try DictionaryEntry.filter(Column("module_id") == moduleId).fetchAll(db)
         }
         XCTAssertEqual(entries.map(\.lemma), ["installed entry"])
-        XCTAssertEqual(try database.getModule(id: moduleId)?.fileHash, "installed-revision")
+        XCTAssertEqual(try database.registry.getModule(id: moduleId)?.fileHash, "installed-revision")
 
     }
 
@@ -1646,7 +1646,7 @@ final class Lamp_BibleTests: XCTestCase {
             try DictionaryEntry.filter(Column("module_id") == moduleId).fetchAll(db)
         }
         XCTAssertEqual(entries.map(\.lemma), ["installed entry"])
-        XCTAssertEqual(try database.getModule(id: moduleId)?.fileHash, "installed-revision")
+        XCTAssertEqual(try database.registry.getModule(id: moduleId)?.fileHash, "installed-revision")
 
         try await source.write { db in
             try db.execute(sql: """
@@ -1673,7 +1673,7 @@ final class Lamp_BibleTests: XCTestCase {
             try DictionaryEntry.filter(Column("module_id") == moduleId).fetchAll(db)
         }
         XCTAssertEqual(replaced.map(\.lemma), ["replacement entry"])
-        XCTAssertEqual(try database.getModule(id: moduleId)?.fileHash, "repaired-revision")
+        XCTAssertEqual(try database.registry.getModule(id: moduleId)?.fileHash, "repaired-revision")
     }
 
     func testFailedSQLiteMetadataSaveRollsBackCopiedRows() async throws {
@@ -1742,7 +1742,7 @@ final class Lamp_BibleTests: XCTestCase {
                 try DictionaryEntry.filter(Column("module_id") == moduleId).fetchAll(db)
             }
             XCTAssertEqual(entries.map(\.lemma), ["installed entry"])
-            XCTAssertEqual(try database.getModule(id: moduleId)?.fileHash, "installed-revision")
+            XCTAssertEqual(try database.registry.getModule(id: moduleId)?.fileHash, "installed-revision")
         }
 
         try database.writeWithoutTransaction { db in
@@ -1753,7 +1753,7 @@ final class Lamp_BibleTests: XCTestCase {
             try DictionaryEntry.filter(Column("module_id") == moduleId).fetchAll(db)
         }
         XCTAssertEqual(replacement.map(\.lemma), ["replacement entry"])
-        XCTAssertEqual(try database.getModule(id: moduleId)?.fileHash, "replacement-revision")
+        XCTAssertEqual(try database.registry.getModule(id: moduleId)?.fileHash, "replacement-revision")
     }
 
     func testFailedCommentarySQLiteCopyRestoresModuleAndBook() async throws {
@@ -1795,7 +1795,7 @@ final class Lamp_BibleTests: XCTestCase {
         } catch {
             // Verify rollback below.
         }
-        XCTAssertEqual(try database.getModule(id: moduleId)?.fileHash, "installed-revision")
+        XCTAssertEqual(try database.registry.getModule(id: moduleId)?.fileHash, "installed-revision")
         let books = try database.read { db in
             try CommentaryBook.filter(Column("module_id") == moduleId).fetchAll(db)
         }
@@ -1867,7 +1867,7 @@ final class Lamp_BibleTests: XCTestCase {
                 try DictionaryEntry.filter(Column("module_id") == id).fetchAll(db)
             }
             XCTAssertEqual(entries.map(\.lemma), [expectedLemma])
-            XCTAssertEqual(try database.getModule(id: id)?.fileHash, "installed-revision")
+            XCTAssertEqual(try database.registry.getModule(id: id)?.fileHash, "installed-revision")
         }
 
         // The owner now matches, but the source reuses a primary key owned by
@@ -1897,7 +1897,7 @@ final class Lamp_BibleTests: XCTestCase {
                 try DictionaryEntry.filter(Column("module_id") == id).fetchAll(db)
             }
             XCTAssertEqual(entries.map(\.lemma), [expectedLemma])
-            XCTAssertEqual(try database.getModule(id: id)?.fileHash, "installed-revision")
+            XCTAssertEqual(try database.registry.getModule(id: id)?.fileHash, "installed-revision")
         }
     }
 
@@ -1977,7 +1977,7 @@ final class Lamp_BibleTests: XCTestCase {
                 try NoteEntry.filter(Column("module_id") == id).fetchAll(db)
             }
             XCTAssertEqual(entries.map(\.content), [expected])
-            XCTAssertEqual(try database.getModule(id: id)?.fileHash, "installed-revision")
+            XCTAssertEqual(try database.registry.getModule(id: id)?.fileHash, "installed-revision")
         }
         XCTAssertFalse(try database.pendingModulePublications(type: .notes).contains(selectedID))
     }
@@ -3598,7 +3598,7 @@ final class CompiledModuleLandingTests: XCTestCase {
     /// A commentary's own media folder here, to remove after: never the
     /// folder all commentaries share, which an ID with none would give.
     private func commentaryFolder(_ id: String) throws -> (folder: URL, commentaries: [String]) {
-        let commentaries = try database.getAllModules().filter { $0.type == .commentary }.map(\.id) + [id]
+        let commentaries = try database.registry.getAllModules().filter { $0.type == .commentary }.map(\.id) + [id]
         let folder = ModuleMediaStorage.shared.commentaryFolders(for: id, among: commentaries).install
         try XCTSkipUnless(folder.lastPathComponent == id, "\(id) has no folder of its own here")
         return (folder, commentaries)
@@ -4251,7 +4251,7 @@ final class ModuleDatabaseWriteTests: XCTestCase {
             )
             try db.execute(sql: insert, arguments: [ids[0]])
         }
-        XCTAssertNotNil(try database.getModule(id: ids[0]))
+        XCTAssertNotNil(try database.registry.getModule(id: ids[0]))
     }
 }
 
@@ -4747,7 +4747,7 @@ final class LibrarySyncPathTests: XCTestCase {
 
 /// A WebDAV server holding the library as files, with strong revisions and
 /// conditional writes and deletes, as the Synology serves them.
-private actor LibraryServer {
+actor LibraryServer {
     private(set) var files: [String: LampSyncRemoteFile] = [:]
     private var next = 0
     private(set) var writes: [String] = []
@@ -4757,6 +4757,21 @@ private actor LibraryServer {
 
     /// Downloads, by path, as a device's reads.
     private(set) var fetches: [String] = []
+
+    var moduleFetches: [String] {
+        fetches.filter {
+            if case .module? = LampSyncFolderLayout.kind(of: $0) { return true }
+            return false
+        }
+    }
+
+    func resetLog() {
+        attempts = []
+        writes = []
+        fetches = []
+        deletes = []
+    }
+
     func fetch(_ path: String) -> LampSyncRemoteFile? {
         fetches.append(path)
         whileFetching.removeValue(forKey: path)?()
@@ -4879,9 +4894,10 @@ private actor LibraryServer {
         }
         let prefix = directory.hasSuffix("/") ? directory : directory + "/"
         return files.keys.sorted().compactMap { path in
-            guard path.hasPrefix(prefix), let file = visible(path) else { return nil }
-            let name = String(path.dropFirst(prefix.count))
-            guard !name.contains("/") else { return nil }
+            // A leading combining mark belongs to the file name, even
+            // when Swift groups it with the preceding slash.
+            guard let name = LampPath.removingPrefix(prefix, from: path),
+                  !name.utf8.contains(0x2F), let file = visible(path) else { return nil }
             return LampSyncRemoteEntry(
                 path: path, name: name, isDirectory: false,
                 revision: file.revision, modifiedAt: nil, size: Int64(file.data.count)
@@ -4890,7 +4906,7 @@ private actor LibraryServer {
     }
 }
 
-private struct LibraryServerStorage: ModuleStorage, LampSyncRemoteStore {
+struct LibraryServerStorage: ModuleStorage, LampSyncRemoteStore {
     let server: LibraryServer
 
     func isAvailable() async -> Bool { true }
@@ -4938,6 +4954,92 @@ private struct LibraryServerStorage: ModuleStorage, LampSyncRemoteStore {
     func ensureDirectoryExists(type: ModuleType) async throws {}
     func directoryURL(for type: ModuleType) -> URL? { nil }
     func getSyncStatus(type: ModuleType, fileName: String) async -> ModuleSyncStatus { .notAvailable }
+}
+
+extension UserModulesFixture {
+    /// The old store has no files to send for installed modules. Give the
+    /// server their original bytes, then let a real pass adopt them and
+    /// publish the editable collections. Only that pass makes the records.
+    @MainActor static func agreed(in test: XCTestCase) async throws -> (store: ModuleDatabase, server: LibraryServer) {
+        var files: [(String, Data)] = []
+        let store = try settled(in: test) { result in
+            let path = try LampSyncFolderLayout.modulePath(kind: .init(result.kind), moduleID: result.moduleID)
+            files.append((path, try Data(contentsOf: result.outputURL)))
+        }
+        let server = LibraryServer()
+        await server.seed(LampSyncSettingsStore.path, try LampSyncSettingsBundle().encoded())
+        for (path, data) in files { await server.seed(path, data) }
+        let pass = LibrarySyncPass(storage: LibraryServerStorage(server: server), source: source, database: store)
+        guard case .synced = try await pass.run() else {
+            throw LibrarySyncError.incomplete(["Expected a migrated library"])
+        }
+        await server.resetLog()
+        return (store, server)
+    }
+}
+
+@MainActor
+final class SettledLibraryPassTests: XCTestCase {
+    func testSettledPassIsQuietWhenTheBookIsRegisteredReadOnly() async throws {
+        let (store, server) = try await UserModulesFixture.agreed(in: self)
+        // Control for the editable book below. Once the gather sees
+        // the book it also sees its picture, which goes up once.
+        try store.write { db in
+            try db.execute(sql: "UPDATE modules SET is_editable = 0 WHERE id = 'guide'")
+        }
+        let pass = LibrarySyncPass(
+            storage: LibraryServerStorage(server: server), source: UserModulesFixture.source, database: store
+        )
+        guard case .synced = try await pass.run() else { return XCTFail("Expected a synced pass") }
+        await server.resetLog()
+
+        guard case .synced(_, let report) = try await pass.run() else { return XCTFail("Expected a synced pass") }
+        let writes = await server.attempts
+        let fetches = await server.moduleFetches
+        let deletes = await server.deletes
+        XCTAssertEqual(writes, [])
+        XCTAssertEqual(fetches, [])
+        XCTAssertEqual(deletes, [])
+        XCTAssertEqual(report.line, "nothing to do")
+    }
+
+    func testSettledPassFetchesOnlyTheEditableBookAgain() async throws {
+        let (store, server) = try await UserModulesFixture.agreed(in: self)
+        let source = UserModulesFixture.source
+        let guide = "Books/guide.lamp"
+        XCTAssertEqual(try store.registry.getModule(id: "guide")?.isEditable, true)
+        XCTAssertFalse(LibrarySyncPass.hasStoredWork(librarySource: source, database: store))
+        let records = try store.libraryRecords(source: source)
+        for path in [
+            guide, "Quizzes/review.lamp", "Quizzes/practice.lamp", "Plans/start.lamp",
+            "Dictionaries/roots.lamp", "Dictionaries/terms.lamp", "Commentaries/beginnings.lamp",
+            "Commentaries/origins.lamp", "Translations/HEB1.lamp", "Notes/notes.lamp", "Writing/writing.lamp",
+            "Notes/\(UserModulesFixture.extraNotes).lamp", "Highlights/verbs.lamp"
+        ] {
+            let file = await server.file(path)
+            let agreed = try XCTUnwrap(file, path)
+            let record = try XCTUnwrap(records.record(path, in: source), path)
+            XCTAssertEqual(record.installedRevision, agreed.revision, path)
+            XCTAssertEqual(record.uploadedDigest, LibrarySyncPass.digest(agreed.data), path)
+            XCTAssertNil(record.pendingRevision, path)
+        }
+        let other = try store.syncFileRecord(source: UserModulesFixture.otherSource, path: "Quizzes/review.lamp")
+        XCTAssertEqual(other?.lastRevision, "other-q")
+
+        // An editable book falls between the editable collections and the
+        // read-only installs. Count the actual GET as well as the report.
+        let pass = LibrarySyncPass(storage: LibraryServerStorage(server: server), source: source, database: store)
+        guard case .synced(_, let report) = try await pass.run() else { return XCTFail("Expected a synced pass") }
+        let writes = await server.attempts
+        let fetches = await server.moduleFetches
+        let deletes = await server.deletes
+        XCTAssertEqual(writes, [])
+        XCTAssertEqual(deletes, [])
+        XCTAssertEqual(fetches, [guide])
+        XCTAssertEqual(report.broughtDown, [guide])
+        XCTAssertEqual(report.fetchedAgain, [guide])
+        XCTAssertEqual(report.line, "brought down 1: \(guide); fetched again, though held here 1: \(guide)")
+    }
 }
 
 @MainActor
@@ -5913,7 +6015,7 @@ final class LibrarySyncPassTests: XCTestCase {
             id: "b", moduleId: moduleId, verseId: 43_001_002, title: nil, content: "Note b",
             verseRefs: nil, lastModified: 1_788_132_300, footnotes: nil
         ))
-        let module = try XCTUnwrap(database.getModule(id: moduleId))
+        let module = try XCTUnwrap(database.registry.getModule(id: moduleId))
         let theirs = try ModuleSyncManager.shared.exportNoteModuleToSQLite(module)
         try database.write { db in
             try db.execute(sql: "DELETE FROM note_entries WHERE id = 'b' AND module_id = ?", arguments: [moduleId])
@@ -5949,7 +6051,7 @@ final class LibrarySyncPassTests: XCTestCase {
 
         let outcome = try await pass().run()
 
-        XCTAssertNil(try database.getModule(id: moduleId))
+        XCTAssertNil(try database.registry.getModule(id: moduleId))
         let reaped = await server.file(notesPath)
         XCTAssertNil(reaped, "the tombstoned copy is reaped")
         guard case .synced(_, let report) = outcome else { return XCTFail("expected a synced pass") }
@@ -6459,7 +6561,7 @@ final class LibrarySyncPassTests: XCTestCase {
 
         let outcome = try await pass().run()
 
-        XCTAssertNotNil(try database.getModule(id: moduleId), "the set edited during the pass is kept")
+        XCTAssertNotNil(try database.registry.getModule(id: moduleId), "the set edited during the pass is kept")
         XCTAssertEqual(try storedHighlightRefs(), [43_003_016, 43_003_018], "with the highlight made here")
         guard case .synced(_, let report) = outcome else { return XCTFail("expected a synced pass") }
         XCTAssertEqual(report.deletedHere, [], "not said to be deleted")
@@ -6482,7 +6584,7 @@ final class LibrarySyncPassTests: XCTestCase {
 
         _ = try await pass().run()
 
-        XCTAssertNil(try database.getModule(id: moduleId), "deleted with its set")
+        XCTAssertNil(try database.registry.getModule(id: moduleId), "deleted with its set")
     }
 
     /// A copy as it was last sent, saved in the same second as its deletion
@@ -6493,7 +6595,7 @@ final class LibrarySyncPassTests: XCTestCase {
 
         _ = try await pass().run()
 
-        XCTAssertNil(try database.getModule(id: moduleId), "deleted, not put back")
+        XCTAssertNil(try database.registry.getModule(id: moduleId), "deleted, not put back")
     }
 
     /// The same deletion, with nothing done here since the pass gathered
@@ -6503,7 +6605,7 @@ final class LibrarySyncPassTests: XCTestCase {
 
         let outcome = try await pass().run()
 
-        XCTAssertNil(try database.getModule(id: moduleId))
+        XCTAssertNil(try database.registry.getModule(id: moduleId))
         XCTAssertEqual(try storedHighlightRefs(), [], "its highlights go with it")
         guard case .synced(_, let report) = outcome else { return XCTFail("expected a synced pass") }
         XCTAssertEqual(report.deletedHere, [path])
@@ -6632,7 +6734,7 @@ final class LibrarySyncPassTests: XCTestCase {
     /// note here: the file is kept, the pass reads clean, and the next edit
     /// supersedes the deletion.
     func testTheDefaultNotesOutliveADeletionElsewhere() async throws {
-        let existed = try database.getModule(id: "notes") != nil
+        let existed = try database.registry.getModule(id: "notes") != nil
         if !existed {
             try database.saveModule(Module(
                 id: "notes", type: .notes, name: "Notes", filePath: "notes.lamp", isEditable: true
@@ -6687,7 +6789,7 @@ final class LibrarySyncPassTests: XCTestCase {
         try database.resetPersonalModule(moduleId: moduleId)
 
         XCTAssertEqual(try storedNoteIDs(), [])
-        XCTAssertNotNil(try database.getModule(id: moduleId), "the module itself stays")
+        XCTAssertNotNil(try database.registry.getModule(id: moduleId), "the module itself stays")
         let ledger = try database.personalDeletionLedger()
         XCTAssertNotNil(ledger.entry(.note, "a")?.deletedAt)
         XCTAssertNotNil(ledger.entry(.note, "b")?.deletedAt)
@@ -7026,7 +7128,7 @@ final class LibrarySyncPassTests: XCTestCase {
         XCTAssertFalse(fetches.contains("Notes/bible-notes.lamp"))
         let manifest = try await bundle().manifest
         XCTAssertNil(manifest.entry(at: "Notes/bible-notes.lamp"))
-        XCTAssertNil(try database.getModule(id: "bible-notes"))
+        XCTAssertNil(try database.registry.getModule(id: "bible-notes"))
         let file = await server.file("Notes/bible-notes.lamp")
         XCTAssertNotNil(file, "nothing old is deleted")
     }
@@ -7182,7 +7284,7 @@ final class LibrarySyncPassTests: XCTestCase {
         _ = try await pass().run()
         _ = try await pass().run()
 
-        XCTAssertNil(try database.getModule(id: moduleId))
+        XCTAssertNil(try database.registry.getModule(id: moduleId))
         let after = try await bundle().manifest.entry(at: path)
         XCTAssertEqual(after?.isMember, false, "the set's file should be tombstoned")
     }
@@ -7259,7 +7361,7 @@ final class LibrarySyncPassTests: XCTestCase {
 
         _ = try await pass().run()
 
-        XCTAssertNotNil(try database.getModule(id: moduleId), "an older deletion took a module saved after it")
+        XCTAssertNotNil(try database.registry.getModule(id: moduleId), "an older deletion took a module saved after it")
         XCTAssertEqual(try storedNoteIDs(), ["a"])
     }
 
@@ -7347,7 +7449,7 @@ final class ICloudLibraryPassTests: XCTestCase {
             id: "a", moduleId: moduleId, verseId: 43_001_001, title: nil, content: "In the beginning",
             verseRefs: nil, lastModified: 1_788_132_249, footnotes: nil
         ))
-        let module = try XCTUnwrap(database.getModule(id: moduleId))
+        let module = try XCTUnwrap(database.registry.getModule(id: moduleId))
         let notes = root.appendingPathComponent("Notes", isDirectory: true)
         try FileManager.default.createDirectory(at: notes, withIntermediateDirectories: true)
         try ModuleSyncManager.shared.exportNoteModuleToSQLite(module)
@@ -10331,7 +10433,7 @@ extension LibrarySyncPassTests {
         var note = original
         try change(&note)
         try database.write { db in try note.update(db) }
-        let module = try XCTUnwrap(database.getModule(id: moduleId))
+        let module = try XCTUnwrap(database.registry.getModule(id: moduleId))
         let theirs = try ModuleSyncManager.shared.exportNoteModuleToSQLite(module)
         try database.write { db in try original.update(db) }
         try await publishElsewhere(notesPath, theirs)
@@ -11066,7 +11168,7 @@ extension LibrarySyncPassTests {
 
         _ = try await pass().run()
 
-        XCTAssertEqual(try database.getModule(id: study)?.type, .commentary, "installed")
+        XCTAssertEqual(try database.registry.getModule(id: study)?.type, .commentary, "installed")
         let fetches = await server.fetches.filter { $0 == plate }
         XCTAssertEqual(fetches, [], "no picture fetched into a folder it would share")
     }
@@ -11083,7 +11185,7 @@ extension LibrarySyncPassTests {
 
         guard case .synced(_, let report) = try await pass().run() else { return XCTFail("the pass syncs") }
 
-        XCTAssertEqual(try database.getModule(id: study)?.type, .commentary, "installed")
+        XCTAssertEqual(try database.registry.getModule(id: study)?.type, .commentary, "installed")
         let found = ModuleMediaStorage.shared.commentaryMediaURL(filename: "plate.jpg", moduleId: study, among: [study])
         XCTAssertEqual(try found.map { try Data(contentsOf: $0) }, Data("the plate".utf8))
         let fetches = await server.fetches.filter { $0 == plate }
@@ -11106,7 +11208,7 @@ extension LibrarySyncPassTests {
             storage: storage
         )
 
-        XCTAssertEqual(try database.getModule(id: etude)?.type, .commentary, "installed")
+        XCTAssertEqual(try database.registry.getModule(id: etude)?.type, .commentary, "installed")
         let fetches = await server.fetches
         XCTAssertEqual(fetches, [], "no picture asked for")
     }
@@ -12269,7 +12371,7 @@ final class HighlightSetFileTests: XCTestCase {
             try database.saveHighlightSet(HighlightSet(id: setID, moduleId: moduleID, name: "Mine", translationId: "NASB"))
             try database.saveHighlight(HighlightEntry(setId: setID, ref: 43_003_016, sc: 0, ec: 3, color: HighlightColor(hex: "FFCC00")))
             try database.saveHighlightTheme(HighlightTheme(setId: setID, color: "FFCC00", style: 0, name: "Promise"))
-            let body = try ModuleSyncManager.shared.exportHighlightModuleToSQLite(XCTUnwrap(database.getModule(id: moduleID)))
+            let body = try ModuleSyncManager.shared.exportHighlightModuleToSQLite(XCTUnwrap(database.registry.getModule(id: moduleID)))
             try database.deleteAllEntriesForModule(moduleId: moduleID)
             try database.deleteModule(id: moduleID)
 
@@ -12840,7 +12942,7 @@ final class ModuleInfoTests: XCTestCase {
         let database = ModuleDatabase.shared
         try database.saveModule(Module(id: id, type: .devotional, name: "Info Test", description: "Kept here", author: "A. Reader", filePath: "\(id).lamp", isEditable: true))
         defer { try? database.deleteModule(id: id) }
-        let module = DisplayModule(from: try XCTUnwrap(database.getModule(id: id)))
+        let module = DisplayModule(from: try XCTUnwrap(database.registry.getModule(id: id)))
         let info = ModuleInfo.read(module, storage: nil)
         XCTAssertTrue(info.details.contains { $0.label == "Library Database" && $0.value == "usermodules.db" })
         XCTAssertTrue(info.details.contains { $0.isHeading && $0.label == "modules" })
@@ -17500,14 +17602,9 @@ final class LibraryConversionPreflightTests: XCTestCase {
     private let other = UserModulesFixture.otherSource
 
     private func settled() throws -> ModuleDatabase {
-        let store = try UserModulesFixture.make(in: self)
+        let store = try UserModulesFixture.settled(in: self)
         try store.write { db in
-            try db.execute(sql: """
-                UPDATE modules SET is_editable = 0 WHERE id = 'guide';
-                DELETE FROM sync_backend_transition;
-                DELETE FROM sync_pending_module_publications;
-                DELETE FROM sync_pending_manifest_changes;
-                """)
+            try db.execute(sql: "UPDATE modules SET is_editable = 0 WHERE id = 'guide'")
         }
         var records = LampSyncFileRecords()
         for path in [

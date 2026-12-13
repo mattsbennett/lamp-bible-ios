@@ -3235,7 +3235,7 @@ struct ToolPanelView: View {
     /// Load notes modules for the picker
     private func loadNotesModules() async {
         do {
-            let modules = try moduleDatabase.getAllModules(type: .notes)
+            let modules = try moduleDatabase.registry.getAllModules(type: .notes)
             notesModules = modules.map { ($0.id, $0.name) }
 
             // If no modules exist yet, the default will be created on first use
@@ -3251,7 +3251,7 @@ struct ToolPanelView: View {
     /// Load devotionals modules for the picker
     private func loadDevotionalsModules() async {
         do {
-            let modules = try moduleDatabase.getAllModules(type: .devotional)
+            let modules = try moduleDatabase.registry.getAllModules(type: .devotional)
             devotionalsModules = modules.map { ($0.id, $0.name) }
 
             // If no modules exist yet, the default will be created on first use
@@ -3264,7 +3264,7 @@ struct ToolPanelView: View {
             if devotionalsModules.isEmpty {
                 try await ModuleSyncManager.shared.ensureDefaultDevotionalsModule()
                 // Reload after creating default
-                let updatedModules = try moduleDatabase.getAllModules(type: .devotional)
+                let updatedModules = try moduleDatabase.registry.getAllModules(type: .devotional)
                 devotionalsModules = updatedModules.map { ($0.id, $0.name) }
             }
         } catch {

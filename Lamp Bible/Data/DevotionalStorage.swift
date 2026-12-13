@@ -9,6 +9,16 @@ import Foundation
 import GRDB
 import LampCore
 
+extension ModuleDatabase {
+    /// The ID of every writing held here, in any module, in capitals: they are
+    /// UUIDs, which one platform may spell in capitals and another not.
+    func getAllWritingIDs() throws -> Set<String> {
+        try read { db in
+            Set(try DevotionalEntry.select(Column("id"), as: String.self).fetchAll(db).map { $0.uppercased() })
+        }
+    }
+}
+
 // MARK: - Devotional Storage
 
 /// High-level storage operations for devotionals
@@ -29,12 +39,8 @@ class DevotionalStorage {
         return entry.toDevotional()
     }
 
-    /// The ID of every writing held here, in any module, in capitals: they are
-    /// UUIDs, which one platform may spell in capitals and another not.
     func getAllWritingIDs() throws -> Set<String> {
-        try db.read { db in
-            Set(try DevotionalEntry.select(Column("id"), as: String.self).fetchAll(db).map { $0.uppercased() })
-        }
+        try db.getAllWritingIDs()
     }
 
     /// Every writing's title, by its ID in capitals, so a deck can name the

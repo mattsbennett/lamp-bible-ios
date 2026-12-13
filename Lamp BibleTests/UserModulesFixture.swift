@@ -22,9 +22,29 @@ enum UserModulesFixture {
         return try ModuleDatabase(at: folder.appendingPathComponent("usermodules.db"))
     }
 
-    static func make(in test: XCTestCase) throws -> ModuleDatabase {
+    /// Keep the other endpoint's agreement, but none of the invented
+    /// revisions or unfinished work at the endpoint the pass will use.
+    static func settled(
+        in test: XCTestCase, compiled: (ModuleCompilationResult) throws -> Void = { _ in }
+    ) throws -> ModuleDatabase {
+        let store = try make(in: test, compiled: compiled)
+        try store.write { db in
+            try db.execute(sql: """
+                DELETE FROM sync_backend_transition;
+                DELETE FROM sync_pending_module_conflicts;
+                DELETE FROM sync_pending_module_publications;
+                DELETE FROM sync_pending_manifest_changes;
+                DELETE FROM sync_file_records WHERE source = ?;
+                """, arguments: [source])
+        }
+        return store
+    }
+
+    static func make(
+        in test: XCTestCase, compiled: (ModuleCompilationResult) throws -> Void = { _ in }
+    ) throws -> ModuleDatabase {
         let store = try empty(in: test)
-        try installedModules(in: store)
+        try installedModules(in: store, compiled: compiled)
         try notes(in: store)
         try writings(in: store)
         try readOnlyCollections(in: store)
@@ -33,11 +53,13 @@ enum UserModulesFixture {
         return store
     }
 
-    // The instance importer owns ModuleDatabase.shared and can publish files.
+    // A hand import can publish files.
     // Compile real sources and call its static copiers on this store instead.
     // Mirror the private saveImportedModuleMetadata and commentary registry
     // writes here, including which dates and bibliography fields they leave NULL.
-    private static func installedModules(in store: ModuleDatabase) throws {
+    private static func installedModules(
+        in store: ModuleDatabase, compiled: (ModuleCompilationResult) throws -> Void
+    ) throws {
         let folder = store.fileURL.deletingLastPathComponent().appendingPathComponent("build")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -50,8 +72,11 @@ enum UserModulesFixture {
                 destinationURL: folder.appendingPathComponent("\(id).lamp")
             )
             try copy(result, into: store)
+            try compiled(result)
         }
-        try copy(compileSeries(in: folder), into: store)
+        let series = try compileSeries(in: folder)
+        try copy(series, into: store)
+        try compiled(series)
         let cache = store.fileURL.deletingLastPathComponent().appendingPathComponent("ModuleMediaCache")
         for (id, kind) in [("guide", LampBookMediaFiles.Kind.book), ("beginnings", .commentary)] {
             let folders = LampBookMediaFiles.cacheFolders(
@@ -626,7 +651,7 @@ final class UserModulesFixtureTests: XCTestCase {
     }
 
     private func checkContents(_ store: ModuleDatabase) throws {
-        let extra = try XCTUnwrap(store.getModule(id: "\u{301}study\u{200D}group\u{600}"))
+        let extra = try XCTUnwrap(store.registry.getModule(id: "\u{301}study\u{200D}group\u{600}"))
         XCTAssertTrue(extra.isEditable)
         XCTAssertNil(extra.fileHash)
         XCTAssertNil(extra.lastSynced)
@@ -636,9 +661,9 @@ final class UserModulesFixtureTests: XCTestCase {
         XCTAssertEqual(local.content, "Read together.")
         XCTAssertNil(local.mediaJson)
         XCTAssertEqual(try store.getNoteEntry(id: "personal-notes:1001003")?.mediaJson, "[]")
-        XCTAssertEqual(try store.getModule(id: "class")?.isEditable, false)
+        XCTAssertEqual(try store.registry.getModule(id: "class")?.isEditable, false)
         XCTAssertEqual(try store.getNoteEntry(id: "class:1001001")?.content, "Opening words.")
-        XCTAssertEqual(try store.getModule(id: "daily")?.isEditable, false)
+        XCTAssertEqual(try store.registry.getModule(id: "daily")?.isEditable, false)
         let imported = try XCTUnwrap(store.getDevotionalEntry(id: "morning"))
         XCTAssertEqual(imported.moduleId, "daily")
         XCTAssertFalse(imported.isFromSubscription)

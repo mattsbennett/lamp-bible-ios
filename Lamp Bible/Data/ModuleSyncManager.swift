@@ -68,7 +68,12 @@ enum ModuleDocumentError: LocalizedError, Equatable {
 }
 
 class ModuleSyncManager: ObservableObject {
-    static let shared = ModuleSyncManager()
+    static let shared = ModuleSyncManager(database: .shared)
+
+    /// Imports and exports must use the same store as the pass's records.
+    static func forPass(in database: ModuleDatabase) -> ModuleSyncManager {
+        database.isAppDatabase ? shared : ModuleSyncManager(database: database)
+    }
 
     /// Get the explicitly configured remote storage provider.
     @MainActor
@@ -76,7 +81,8 @@ class ModuleSyncManager: ObservableObject {
         SyncCoordinator.shared.activeStorage
     }
 
-    private let database = ModuleDatabase.shared
+    private let database: ModuleDatabase
+    private let moduleMedia: ModuleMediaStorage
 
     /// One pass at a time, archive or library.
     var isSyncing = false
@@ -94,7 +100,9 @@ class ModuleSyncManager: ObservableObject {
     /// Module ID for pending devotional conflicts
     @Published var devotionalConflictModuleId: String? = nil
 
-    private init() {
+    private init(database: ModuleDatabase) {
+        self.database = database
+        moduleMedia = ModuleMediaStorage(documentsURL: database.documentsURL)
         do {
             // Before anyone is shown them: a stored conflict whose two sides
             // say the same thing has nothing to choose.
@@ -346,7 +354,7 @@ class ModuleSyncManager: ObservableObject {
     func translationImportLibrary() throws -> TranslationImportLibrary {
         let imported = try database.getAllTranslations(bundledOnly: false)
         let bundled = try BundledModuleDatabase.shared.getAllTranslations()
-        let modules = try database.getAllModules()
+        let modules = try database.registry.getAllModules()
         let translations = bundled + imported
         return TranslationImportLibrary(
             replaceableTranslationIDs: Set(imported.map(\.id)),
@@ -532,12 +540,12 @@ class ModuleSyncManager: ObservableObject {
         defer {
             // The reader's highlights are cached by chapter: what this
             // wrote isn't in them.
-            if type == .highlights {
+            if type == .highlights, database.isAppDatabase {
                 Task { @MainActor in HighlightManager.shared.reloadAfterExternalChange() }
             }
             // A writing open now may have a newer copy: the assistant's
             // change, or another device's.
-            if type == .devotional {
+            if type == .devotional, database.isAppDatabase {
                 Task { @MainActor in NotificationCenter.default.post(name: .writingsDidChange, object: nil) }
             }
         }
@@ -692,7 +700,7 @@ class ModuleSyncManager: ObservableObject {
             throw error
         }
 
-        if type == .translation {
+        if type == .translation, database.isAppDatabase {
             PlanMetaDataCache.shared.invalidate(translationID: fileInfo.id)
         }
         return false
@@ -735,25 +743,25 @@ class ModuleSyncManager: ObservableObject {
         switch type {
         case .book:
             let otherModules = try database.moduleIDs(otherThan: .book)
-            destination = { path in
+            destination = { [moduleMedia] path in
                 guard let remotePath = try? LampSyncFolderLayout.bookMediaPath(moduleID: id, path: path) else { return nil }
                 return LampBookMediaFiles.installURL(
-                    forRemotePath: remotePath, folders: ModuleMediaStorage.shared.bookFolders(for:),
+                    forRemotePath: remotePath, folders: moduleMedia.bookFolders(for:),
                     otherModules: otherModules
                 )
             }
         case .commentary:
-            let commentaries = try database.getAllModules().filter { $0.type == .commentary }.map(\.id)
+            let commentaries = try database.registry.getAllModules().filter { $0.type == .commentary }.map(\.id)
             let ids = LampBookMediaFiles.CommentaryIDs(
                 commentaries: commentaries.contains(where: { $0.utf8.elementsEqual(id.utf8) }) ? commentaries : commentaries + [id],
                 remotePaths: libraryPaths
             )
-            destination = { path in
+            destination = { [moduleMedia] path in
                 guard let remotePath = try? LampSyncFolderLayout.commentaryMediaPath(moduleID: id, filename: path)
                 else { return nil }
                 return LampBookMediaFiles.installURL(
                     forCommentaryRemotePath: remotePath, ids: ids,
-                    folders: ModuleMediaStorage.shared.commentaryFolders(for:among:)
+                    folders: moduleMedia.commentaryFolders(for:among:)
                 )
             }
         default:
@@ -2029,7 +2037,7 @@ class ModuleSyncManager: ObservableObject {
     /// The name of the module installed under `moduleId`, if any: books,
     /// plans and quizzes are kept in tables of their own.
     func existingModuleName(id moduleId: String) -> String? {
-        if let existing = try? database.getModule(id: moduleId) {
+        if let existing = try? database.registry.getModule(id: moduleId) {
             return existing.name ?? moduleId
         }
         if let existing = try? database.getTranslation(id: moduleId) {
@@ -2111,7 +2119,7 @@ class ModuleSyncManager: ObservableObject {
     /// Marks an edited module for the library pass to publish, and asks for
     /// a pass. A library that has not moved yet keeps the mark until it has.
     func exportModule(id: String) async throws {
-        guard let module = try database.getModule(id: id) else {
+        guard let module = try database.registry.getModule(id: id) else {
             throw ModuleSyncError.moduleNotFound(id)
         }
         try database.markPendingModulePublication(moduleId: id, type: module.type)
@@ -2292,7 +2300,7 @@ class ModuleSyncManager: ObservableObject {
     func ensureDefaultNotesModule() async throws {
         // A fixed ID: a library already holding "notes" merges with this one
         // by value on the next pass rather than gaining a second.
-        let notesModules = try database.getAllModules(type: .notes)
+        let notesModules = try database.registry.getAllModules(type: .notes)
         print("[Notes] Found \(notesModules.count) notes modules: \(notesModules.map { $0.id })")
 
         if notesModules.isEmpty {
@@ -2377,7 +2385,7 @@ class ModuleSyncManager: ObservableObject {
         // Coalesce the first pull and default creation. A failed creation or
         // export must leave the whole operation available for a later retry.
         try await initialDevotionalSync.run {
-            let devotionalModules = try self.database.getAllModules(type: .devotional)
+            let devotionalModules = try self.database.registry.getAllModules(type: .devotional)
             guard !devotionalModules.contains(where: { $0.isEditable }) else { return }
 
             let defaultModule = Module(
@@ -2462,7 +2470,7 @@ class ModuleSyncManager: ObservableObject {
         }
         return try book.mediaReferences.map { mediaRef in
             guard let relative = LampBookMediaFiles.relativePath(forFilename: mediaRef.filename),
-                  let localURL = ModuleMediaStorage.shared.bookMediaInstallURL(for: mediaRef, moduleId: moduleId)
+                  let localURL = moduleMedia.bookMediaInstallURL(for: mediaRef, moduleId: moduleId)
             else {
                 throw ModuleSyncError.importFailed("Invalid book media filename: \(mediaRef.filename)")
             }
@@ -2523,7 +2531,7 @@ class ModuleSyncManager: ObservableObject {
         let pictures = LampBookMediaFiles.referencedMedia(
             ofDictionary: moduleId, media: media,
             ids: .init(dictionaries: dictionaries, remotePaths: libraryPaths),
-            folders: ModuleMediaStorage.shared.dictionaryFolders(for:among:)
+            folders: moduleMedia.dictionaryFolders(for:among:)
         )
         try await downloadPictures(pictures, from: storage)
     }
@@ -2583,7 +2591,7 @@ class ModuleSyncManager: ObservableObject {
         return LampBookMediaFiles.referencedMedia(
             ofCommentary: moduleId, media: media,
             ids: LampBookMediaFiles.CommentaryIDs(commentaries: commentaries, remotePaths: libraryPaths),
-            folders: ModuleMediaStorage.shared.commentaryFolders(for:among:)
+            folders: moduleMedia.commentaryFolders(for:among:)
         )
     }
 
@@ -2631,15 +2639,11 @@ class ModuleSyncManager: ObservableObject {
                     : ModuleSyncError.importFailed("Invalid devotional media in \(entry.id): \(error)")
             }
             for filename in filenames {
+                let path = try LampPortableDevotionalMedia.iOSRemotePath(
+                    moduleID: moduleId, devotionalID: entry.id, filename: filename
+                )
                 items.append(LampSyncReferencedMedia.Item(
-                    remotePath: try LampPortableDevotionalMedia.iOSRemotePath(
-                        moduleID: moduleId,
-                        devotionalID: entry.id,
-                        filename: filename
-                    ),
-                    localURL: DevotionalMediaStorage.shared
-                        .mediaDirectory(devotionalId: entry.id, moduleId: moduleId)
-                        .appendingPathComponent(filename)
+                    remotePath: path, localURL: database.documentsURL.appendingPathComponent(path)
                 ))
             }
         }
@@ -2676,7 +2680,7 @@ class ModuleSyncManager: ObservableObject {
                 ) else { return nil }
                 return LampSyncReferencedMedia.Item(
                     remotePath: remotePath,
-                    localURL: NoteMedia.expectedURL(filename: filename, moduleId: moduleId, verseId: entry.verseId)
+                    localURL: database.documentsURL.appendingPathComponent(remotePath)
                 )
             }
         }

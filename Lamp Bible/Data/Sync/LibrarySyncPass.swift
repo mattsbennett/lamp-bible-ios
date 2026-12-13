@@ -178,8 +178,13 @@ struct LibrarySyncPass {
     /// write: prepare again against what is there now.
     struct BundleMoved: Error {}
 
-    private var database: ModuleDatabase { .shared }
-    private var modules: ModuleSyncManager { .shared }
+    private let database: ModuleDatabase
+
+    init(storage: Store, source: String, database: ModuleDatabase = .shared) {
+        self.storage = storage
+        self.source = source
+        self.database = database
+    }
 
     func run(knownArchiveRevision: String? = nil) async throws -> Outcome {
         // The server calls the writing collection `writing`. Until it has that
@@ -189,7 +194,7 @@ struct LibrarySyncPass {
             throw LibrarySyncError.writingCollectionNotRenamed
         }
         DevotionalMediaStorage.moveFormatThreeWritingMedia(
-            renamingTheCollectionsFolder: database.writingCollectionHasItsNewName()
+            renamingTheCollectionsFolder: database.writingCollectionHasItsNewName(), documents: database.documentsURL
         )
         // Whether the library has moved, asked first and cheaply: while the
         // archive is still there, at the revision this device imported, one
@@ -208,7 +213,9 @@ struct LibrarySyncPass {
 
         // The library is an actor of its own, so what it reads and writes
         // runs off the main thread; the pass and its records stay here.
-        let library = PhonePassLibrary(storage: storage, source: source, deviceName: Self.deviceName)
+        let library = PhonePassLibrary(
+            storage: storage, source: source, deviceName: Self.deviceName, database: database
+        )
         let touched = TouchedModuleTypes()
         let result: Result<Outcome, Error>
         do {
@@ -220,7 +227,7 @@ struct LibrarySyncPass {
         // what was taken in before a failure is in the library all the same.
         // Before the scratch goes.
         let changed = touched.types.union(await library.takeChangedModuleTypes())
-        if !changed.isEmpty {
+        if database.isAppDatabase, !changed.isEmpty {
             NotificationCenter.default.post(
                 name: .libraryModulesDidChange, object: nil,
                 userInfo: [LibraryModulesChange.typesKey: changed]
@@ -251,7 +258,8 @@ struct LibrarySyncPass {
         // deletion went up, replaces the copy the deletion took: planned as
         // changed since that copy, whatever its bytes, so it goes up over it
         // rather than being taken for it or by an edit made elsewhere.
-        let heldDocuments = try LibrarySyncPass.documentStore.held()
+        let documents = Self.documentStore(in: database.documentsURL)
+        let heldDocuments = try documents.held()
         for change in try database.pendingManifestChanges(source: source)
         where change.change == .delete && LampSyncFolderLayout.kind(of: change.path) == .writingDocument
             && heldDocuments[change.path] != nil {
@@ -276,7 +284,7 @@ struct LibrarySyncPass {
             }
         }
         let carried = try database.pendingManifestWrites(source: source)
-        var ledger = DeletionLedgerParticipant(source: source, contribution: .init(personal: .init()))
+        var ledger = DeletionLedgerParticipant(source: source, database: database, contribution: .init(personal: .init()))
         var participants: [any SettingsBundleParticipant] = []
         var prepared: Set<String> = []
 
@@ -325,9 +333,9 @@ struct LibrarySyncPass {
                     // This device's deletions, read here because the update's
                     // change only computes and may run again on a newer bundle.
                     ledger = DeletionLedgerParticipant(
-                        source: source,
+                        source: source, database: database,
                         contribution: .init(personal: try database.personalDeletionLedger()),
-                        touched: { touched.types.formUnion(PhonePassLibrary.moduleTypes(of: $0)) }
+                        touched: { touched.types.formUnion(PhonePassLibrary.moduleTypes(of: $0, in: database)) }
                     )
                     await library.open(snapshot.bundle)
                     prepared = Set(snapshot.versions.map(\.revision))
@@ -374,25 +382,27 @@ struct LibrarySyncPass {
         // a file deleted here as one kept here against a deletion elsewhere.
         let deferred = Set(outcome.deferred)
         let cleared = await library.carriedDeletions.filter { !deferred.contains($0.path) }
-        let heldNow = try LibrarySyncPass.documentStore.held()
+        let heldNow = try documents.held()
         try database.clearPendingManifestChanges(carried + cleared, forgetting: cleared.filter {
             LampSyncFolderLayout.kind(of: $0.path) == .writingDocument && heldNow[$0.path] == nil
         })
-        Self.runningPassSettled = true
+        if database.isAppDatabase {
+            Self.runningPassSettled = true
 
-        if await olderDeviceIsWriting() {
-            SyncCoordinator.shared.olderDeviceSyncing = true
+            if await olderDeviceIsWriting() {
+                SyncCoordinator.shared.olderDeviceSyncing = true
+            }
+            if let unsupplied = try? unsuppliedAttachments(manifest: written.bundle.manifest) {
+                SyncCoordinator.shared.unsuppliedAttachments = unsupplied
+            }
+            // By the module each path is held as here: a read-only module's file
+            // name need not be its ID.
+            let heldModules = await library.heldModules
+            SyncCoordinator.shared.recordMissingModules(
+                outcome.missing, source: source,
+                moduleIDs: outcome.missing.keys.reduce(into: [:]) { ids, path in ids[path] = heldModules[path]?.id }
+            )
         }
-        if let unsupplied = try? unsuppliedAttachments(manifest: written.bundle.manifest) {
-            SyncCoordinator.shared.unsuppliedAttachments = unsupplied
-        }
-        // By the module each path is held as here: a read-only module's file
-        // name need not be its ID.
-        let heldModules = await library.heldModules
-        SyncCoordinator.shared.recordMissingModules(
-            outcome.missing, source: source,
-            moduleIDs: outcome.missing.keys.reduce(into: [:]) { ids, path in ids[path] = heldModules[path]?.id }
-        )
 
         var failures = outcome.failures
         do {
@@ -400,12 +410,13 @@ struct LibrarySyncPass {
             let decks = try await PresentationDeckSync.pull(
                 from: storage,
                 deletions: written.bundle.deckDeletions,
-                libraryHas: { manifest.entry(at: $0)?.isMember == true }
+                libraryHas: { manifest.entry(at: $0)?.isMember == true },
+                into: database.isAppDatabase ? .shared : PresentationDeckStorage(documentsURL: database.documentsURL)
             )
             // Files a deck wanted that couldn't be fetched don't fail the
             // pass, which would leave its revision unremembered and the poll
             // running it again every 30 seconds: they're retried on their own.
-            PresentationDeckSync.recordUnfetched(decks.unfetched)
+            if database.isAppDatabase { PresentationDeckSync.recordUnfetched(decks.unfetched) }
             if !decks.unfetched.isEmpty {
                 print("[LibrarySync] decks: \(decks.unfetched.count) file(s) not fetched, tried again later: \(decks.unfetched.sorted().joined(separator: ", "))")
             }
@@ -427,7 +438,7 @@ struct LibrarySyncPass {
         // marked, so the pass its edit asks for still has it to send.
         for type in [ModuleType.notes, .devotional, .highlights] {
             for id in try database.pendingModulePublications(type: type) {
-                guard let module = try database.getModule(id: id) else {
+                guard let module = try database.registry.getModule(id: id) else {
                     try database.clearPendingModulePublication(moduleId: id)
                     continue
                 }
@@ -452,9 +463,10 @@ struct LibrarySyncPass {
     private func receive(_ bundle: LampSyncSettingsBundle, touched: TouchedModuleTypes) throws {
         if let ledger = LampSyncBundleLedgers.personalDeletions(in: bundle) {
             try database.mergePersonalDeletionLedger(ledger)
-            touched.types.formUnion(PhonePassLibrary.moduleTypes(of: try database.applyPersonalDeletionLedger()))
+            let removed = try database.applyPersonalDeletionLedger()
+            touched.types.formUnion(PhonePassLibrary.moduleTypes(of: removed, in: database))
         }
-        try Self.settleEmptiedHighlightModules(source: source)
+        try Self.settleEmptiedHighlightModules(source: source, database: database)
     }
 
     private static let settingsFileRevisionsKey = "LibrarySync.settingsFileRevisions.v1"
@@ -500,7 +512,7 @@ struct LibrarySyncPass {
         documentStore(in: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0])
     }
 
-    private nonisolated static func documentStore(in documents: URL) -> LampWritingDocumentStore {
+    fileprivate nonisolated static func documentStore(in documents: URL) -> LampWritingDocumentStore {
         LampWritingDocumentStore(rootURL: documents.appendingPathComponent("WritingWorkspaces", isDirectory: true))
     }
 
@@ -554,8 +566,8 @@ struct LibrarySyncPass {
     }
 
     /// The record held here at a review path, read as it stands.
-    nonisolated static func heldReview(at path: String) -> LampWritingReview? {
-        let url = reviewStore.rootURL.appendingPathComponent(path)
+    nonisolated static func heldReview(at path: String, in reviews: LampWritingReviewStore) -> LampWritingReview? {
+        let url = reviews.rootURL.appendingPathComponent(path)
         return (try? Data(contentsOf: url)).flatMap { try? LampWritingReview.decoded(from: $0) }
     }
 
@@ -588,8 +600,8 @@ struct LibrarySyncPass {
 
     /// The writing a workspace folder is named for, among those with marks
     /// kept here (`LampWritingWorkspaceLayout.writingID(ofFolder:among:)`).
-    nonisolated static func markedWriting(ofFolder folder: String) -> String? {
-        LampWritingWorkspaceLayout.writingID(ofFolder: folder, among: (try? reviewStore.writingIDs()) ?? [])
+    nonisolated static func markedWriting(ofFolder folder: String, in reviews: LampWritingReviewStore) -> String? {
+        LampWritingWorkspaceLayout.writingID(ofFolder: folder, among: (try? reviews.writingIDs()) ?? [])
     }
 
     static func confirmsByReading(_ kind: LampSyncFileKind) -> Bool {
@@ -667,7 +679,8 @@ struct LibrarySyncPass {
     /// nothing to fix. The Mac reports by the same rule, from the same
     /// manifest.
     func unsuppliedAttachments(manifest: LampSyncLibraryManifest) throws -> [String] {
-        try database.getAllModules()
+        let modules = ModuleSyncManager.forPass(in: database)
+        return try database.registry.getAllModules()
             .filter { [.devotional, .notes].contains($0.type) && $0.isEditable }
             .flatMap {
                 try $0.type == .notes
@@ -738,13 +751,19 @@ actor PhonePassLibrary: LampSyncPassLibrary {
     private let scratch: URL
 
     private let database: ModuleDatabase
-    private var modules: ModuleSyncManager { .shared }
+    private lazy var modules = ModuleSyncManager.forPass(in: database)
+    private let moduleMedia: ModuleMediaStorage
+    private let documentStore: LampWritingDocumentStore
+    private let reviewStore: LampWritingReviewStore
 
     init(storage: LibrarySyncPass.Store, source: String, deviceName: String, database: ModuleDatabase = .shared) {
         self.storage = storage
         self.source = source
         self.deviceName = deviceName
         self.database = database
+        moduleMedia = ModuleMediaStorage(documentsURL: database.documentsURL)
+        documentStore = LibrarySyncPass.documentStore(in: database.documentsURL)
+        reviewStore = LampWritingReviewStore(rootURL: database.documentsURL)
         scratch = FileManager.default.temporaryDirectory
             .appendingPathComponent("lamp-\(UUID().uuidString)", isDirectory: true)
     }
@@ -763,10 +782,10 @@ actor PhonePassLibrary: LampSyncPassLibrary {
 
     /// The kinds of the modules whose entries another device's deletions
     /// removed here, looked up now, while each is still here.
-    nonisolated static func moduleTypes(of ids: [String]) -> Set<ModuleType> {
+    nonisolated static func moduleTypes(of ids: [String], in database: ModuleDatabase) -> Set<ModuleType> {
         var types: Set<ModuleType> = []
         for id in ids {
-            if let type = try? ModuleDatabase.shared.getModule(id: id)?.type { types.insert(type) }
+            if let type = try? database.registry.getModule(id: id)?.type { types.insert(type) }
         }
         return types
     }
@@ -792,7 +811,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             return LampSyncDirectoryStore.revision(forDigest: hash.lowercased())
         }
         var seeds: [(String, String)] = []
-        for module in (try? database.getAllModules()) ?? [] where module.isEditable {
+        for module in (try? database.registry.getAllModules()) ?? [] where module.isEditable {
             if let revision = folderRevision(module.fileHash) {
                 seeds.append((remotePath(type: module.type, fileName: "\(module.id).lamp"), revision))
             }
@@ -824,7 +843,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         gatheredChanges = [:]
         gatheredEditable = []
 
-        for module in try database.getAllModules() where module.isEditable
+        for module in try database.registry.getAllModules() where module.isEditable
             && [.notes, .devotional, .highlights].contains(module.type) {
             // A highlights module whose set has gone has nothing to send.
             if module.type == .highlights, try database.getHighlightSets(forModule: module.id).isEmpty {
@@ -881,9 +900,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
 
         // Media only for modules in the library.
         let libraryModules = Set(heldModules.keys).union(manifest.members.map(\.path))
-        let mediaDigests = PhonePassLibrary.digestCache(
-            forLibraryAt: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        )
+        let mediaDigests = PhonePassLibrary.digestCache(forLibraryAt: database.documentsURL)
         for (path, url) in localMedia() {
             guard manifest.entry(at: path) != nil
                     || LibrarySyncPass.modulePath(forMedia: path).map(libraryModules.contains) == true,
@@ -922,7 +939,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             books: Set(held.filter { $0.type == .book }.map(\.id)),
             otherModules: otherModuleIDs,
             remotePaths: manifest.members.map(\.path),
-            folders: ModuleMediaStorage.shared.bookFolders(for:)
+            folders: moduleMedia.bookFolders(for:)
         )
         for file in pictures.files {
             guard let digest = PhonePassLibrary.digest(
@@ -979,11 +996,11 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         }
         try gatherPictures(
             .commentaryMedia, held: commentaries, ids: commentaryIDs,
-            folders: ModuleMediaStorage.shared.commentaryFolders(for:among:)
+            folders: moduleMedia.commentaryFolders(for:among:)
         )
         try gatherPictures(
             .dictionaryMedia, held: dictionaries, ids: dictionaryIDs,
-            folders: ModuleMediaStorage.shared.dictionaryFolders(for:among:)
+            folders: moduleMedia.dictionaryFolders(for:among:)
         )
 
         carriedDeletions = try database.pendingManifestChanges(source: source).filter { $0.change == .delete }
@@ -994,13 +1011,13 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         // Each writing's review marks. A deleted writing's go with it
         // everywhere, swept first, so a file removed here isn't also offered
         // for upload.
-        let reviews = LibrarySyncPass.reviewStore
+        let reviews = reviewStore
         let ledger = try database.personalDeletionLedger()
         let reviewDeletions = try reviews.deletions(
             // Only deletions that still stand: a writing saved again under its
             // id after one keeps it beside the newer save.
             deleted: LampWritingReviewStore.deletedWritings(in: ledger),
-            held: try DevotionalStorage.shared.getAllWritingIDs(),
+            held: try database.getAllWritingIDs(),
             members: Dictionary(manifest.members.map { ($0.path, $0.presentSince ?? 0) }, uniquingKeysWith: max),
             now: Int64(Date().timeIntervalSince1970 * 1_000)
         )
@@ -1012,7 +1029,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         // running behind can't let that write bring them back. A deleted
         // writing's are core's sweep's, above.
         let written = Dictionary(manifest.members.map { ($0.path, $0.presentSince ?? 0) }, uniquingKeysWith: max)
-        let documentsHeld = try LibrarySyncPass.documentStore.held()
+        let documentsHeld = try documentStore.held()
         // The write a deletion here deleted is the one it names, or, deleted
         // while its own upload ran, the one that upload made, which this
         // device's records keep and no deletion named yet.
@@ -1028,7 +1045,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             .compactMap { LampWritingWorkspaceLayout.document(ofPath: $0) }
         for path in Set(written.keys).union(gathered.deletedLocally.keys) where reviewDeletions[path] == nil {
             guard let target = LampSyncFolderLayout.reviewTarget(ofPath: path), let key = target.documentKey else { continue }
-            let named = LampWritingDocumentReview.place(of: path, record: LibrarySyncPass.heldReview(at: path))?.document
+            let named = LampWritingDocumentReview.place(of: path, record: LibrarySyncPass.heldReview(at: path, in: reviewStore))?.document
                 ?? documentsKnown.first {
                     LampWritingWorkspaceLayout.directoryName(for: target.writingID) == $0.folder
                         && LampSyncFolderLayout.reviewDocumentKey(writingID: target.writingID, document: $0.name) == key
@@ -1074,7 +1091,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         }
         // The writing's own and each document's beside it, a file each.
         for path in try reviews.paths() {
-            guard let place = LampWritingDocumentReview.place(of: path, record: LibrarySyncPass.heldReview(at: path))
+            guard let place = LampWritingDocumentReview.place(of: path, record: LibrarySyncPass.heldReview(at: path, in: reviewStore))
             else { continue }
             // Sent from a copy, read under the file's lock: a clear landing
             // while the pass runs can't leave the bytes sent unlike the
@@ -1090,11 +1107,11 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         // marks do; one the writer deleted here is dated never before the
         // write the manifest holds for it, so a clock running behind can't
         // let that write bring it back.
-        let documents = LibrarySyncPass.documentStore
+        let documents = documentStore
         let members = Dictionary(manifest.members.map { ($0.path, $0.presentSince ?? 0) }, uniquingKeysWith: max)
         let documentDeletions = try documents.deletions(
             deleted: LampWritingReviewStore.deletedWritings(in: ledger),
-            held: try DevotionalStorage.shared.getAllWritingIDs(),
+            held: try database.getAllWritingIDs(),
             members: members,
             now: Int64(Date().timeIntervalSince1970 * 1_000)
         )
@@ -1150,7 +1167,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         // dated when they were written, so a document that outlived a
         // deletion keeps them though their own upload failed.
         for path in (try? reviews.paths()) ?? [] {
-            guard let place = LampWritingDocumentReview.place(of: path, record: LibrarySyncPass.heldReview(at: path)),
+            guard let place = LampWritingDocumentReview.place(of: path, record: LibrarySyncPass.heldReview(at: path, in: reviewStore)),
                   let name = place.document,
                   let documentPath = try? LampWritingWorkspaceLayout.documentPath(writingID: place.writingID, name: name),
                   heldDocuments[documentPath] != nil else { continue }
@@ -1192,12 +1209,15 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         // Removed, and its marks moved or swept, as one under the lock a
         // save from the Files sheet writes and carries under.
         try LibrarySyncPass.documentChanges.withLock {
-            let kept = try LibrarySyncPass.documentStore.remove(
+            let kept = try documentStore.remove(
                 path: path, agreedDigest: agreedDigest, localDevice: deviceName
             )
             if let document = LampWritingWorkspaceLayout.document(ofPath: path),
-               let writingID = LibrarySyncPass.markedWriting(ofFolder: document.folder) {
-                try LibrarySyncPass.documentMarks(writingID: writingID, document: document.name, keptAs: kept, source: source)
+               let writingID = LibrarySyncPass.markedWriting(ofFolder: document.folder, in: reviewStore) {
+                try LibrarySyncPass.documentMarks(
+                    writingID: writingID, document: document.name, keptAs: kept, source: source,
+                    reviews: reviewStore, database: database
+                )
             }
         }
         await MainActor.run { NotificationCenter.default.post(name: .writingDocumentsDidChange, object: nil) }
@@ -1221,7 +1241,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             deletedWhileTakenIn.insert(path)
             return false
         }
-        let decision = try LibrarySyncPass.documentStore.takeIn(
+        let decision = try documentStore.takeIn(
             downloaded: try Data(contentsOf: url), path: path,
             agreedDigest: agreedDigest, localDevice: deviceName
         )
@@ -1289,7 +1309,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             let arrived = try Data(contentsOf: url)
             guard let place = LampWritingDocumentReview.place(of: path, record: try? LampWritingReview.decoded(from: arrived))
             else { return nil }
-            try LibrarySyncPass.reviewStore.takeIn(downloaded: arrived, writingID: place.writingID, document: place.document)
+            try reviewStore.takeIn(downloaded: arrived, writingID: place.writingID, document: place.document)
             await MainActor.run { NotificationCenter.default.post(name: .writingReviewsDidChange, object: nil) }
             return nil
         default:
@@ -1314,7 +1334,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             if LampSyncFolderLayout.kind(of: path) == .writingReview {
                 // Merged by `takeIn`; what goes back up is the merge, and only
                 // when this device had marks or clears the download lacked.
-                let reviews = LibrarySyncPass.reviewStore
+                let reviews = reviewStore
                 let arrived = try Data(contentsOf: url)
                 guard let place = LampWritingDocumentReview.place(of: path, record: try? LampWritingReview.decoded(from: arrived))
                 else { continue }
@@ -1332,7 +1352,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             if let type = LibrarySyncPass.moduleType(of: path) { changedModuleTypes.insert(type) }
             _ = try await installModule(path, from: url, merging: true)
             guard let id = heldModules[path]?.id ?? LampSyncFolderLayout.remoteModuleID(of: path),
-                  let module = try database.getModule(id: id) else { continue }
+                  let module = try database.registry.getModule(id: id) else { continue }
             let merged = scratch.appendingPathComponent("\(UUID().uuidString).lamp")
             try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
             try exportedBytes(module).write(to: merged)
@@ -1383,9 +1403,9 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         case .writingReview:
             // The file at that path only: a document's record gone elsewhere
             // isn't the writing's own.
-            guard let place = LampWritingDocumentReview.place(of: path, record: LibrarySyncPass.heldReview(at: path))
+            guard let place = LampWritingDocumentReview.place(of: path, record: LibrarySyncPass.heldReview(at: path, in: reviewStore))
             else { return }
-            try LibrarySyncPass.reviewStore.remove(writingID: place.writingID, document: place.document)
+            try reviewStore.remove(writingID: place.writingID, document: place.document)
             await MainActor.run { NotificationCenter.default.post(name: .writingReviewsDidChange, object: nil) }
         default:
             return
@@ -1420,7 +1440,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         // module arrives once. Most are the very bytes the archive already
         // installed; reinstalling would rewrite every verse and its search
         // index for nothing.
-        if !editable, !recordedPaths.contains(path), heldModules[path] != nil,
+        if database.isAppDatabase, !editable, !recordedPaths.contains(path), heldModules[path] != nil,
            let installed = Self.archivedDigests()[id], installed == LibrarySyncPass.digest(data) {
             return nil
         }
@@ -1433,7 +1453,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         // it is replaced only while still at it, since an edit made here
         // after the export read it would be erased.
         var agreedAt: Int64?
-        if !merging, editable, let gathered = gatheredDigests[path], let module = try database.getModule(id: id) {
+        if !merging, editable, let gathered = gatheredDigests[path], let module = try database.registry.getModule(id: id) {
             agreedAt = try? database.devotionalCollectionChanges(moduleID: id)
             editedDuringPass = try exportDigest(module) != gathered
         } else if !merging, type == .highlights, gatheredDigests[path] == nil {
@@ -1467,7 +1487,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         // as sent. Read before the publication check, so an edit whose rows
         // landed before its mark is caught by the count either way.
         let changesBefore = try? database.devotionalCollectionChanges(moduleID: id)
-        guard let module = try database.getModule(id: id),
+        guard let module = try database.registry.getModule(id: id),
               !(try database.pendingModulePublications(type: type).contains(id)) else { return nil }
         // This device spells the same content its own way; recording the
         // other device's bytes as what it holds would have it send its own
@@ -1536,7 +1556,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         // which would cache this collection's entries with the metadata they
         // had beforehand, under the new count, and keep it. Found by a Codex
         // review. The caller's copy was fetched earlier still.
-        let current = (try? database.getModule(id: module.id)) ?? module
+        let current = (try? database.registry.getModule(id: module.id)) ?? module
         let bytes: Data = switch current.type {
         case .notes: try modules.exportNoteModuleToSQLite(current)
         case .devotional: try modules.exportDevotionalModuleToSQLite(current)
@@ -1616,7 +1636,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         let quizzes = try database.getAllQuizModules().map {
             (ModuleType.quiz, $0.id, "\($0.id).lamp", String?.none)
         }
-        let others = try database.getAllModules().compactMap { module -> (ModuleType, String, String, String?)? in
+        let others = try database.registry.getAllModules().compactMap { module -> (ModuleType, String, String, String?)? in
             guard !module.isEditable, module.type != .translation, !module.filePath.isEmpty else { return nil }
             return (module.type, module.id, module.filePath, module.fileHash)
         }
@@ -1626,7 +1646,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
     /// Writings' and notes' media present on this device, by server path.
     /// A book's pictures are gathered by core's rules instead.
     private func localMedia() -> [String: URL] {
-        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let documents = database.documentsURL
         var media: [String: URL] = [:]
         for directory in [LampSyncFolderLayout.devotionalMediaDirectory, LampSyncFolderLayout.noteMediaDirectory] {
             media.merge(LibrarySyncPass.mediaFiles(in: documents, directory: directory)) { kept, _ in kept }
@@ -1635,24 +1655,24 @@ actor PhonePassLibrary: LampSyncPassLibrary {
     }
 
     private func localURL(forMedia path: String) -> URL? {
-        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let documents = database.documentsURL
         switch LampSyncFolderLayout.kind(of: path) {
         case .devotionalMedia, .noteMedia:
             return documents.appendingPathComponent(path)
         case .bookMedia:
             return LampBookMediaFiles.installURL(
-                forRemotePath: path, folders: ModuleMediaStorage.shared.bookFolders(for:),
+                forRemotePath: path, folders: moduleMedia.bookFolders(for:),
                 otherModules: otherModuleIDs
             )
         case .commentaryMedia:
             return LampBookMediaFiles.installURL(
                 forCommentaryRemotePath: path, ids: commentaryIDs,
-                folders: ModuleMediaStorage.shared.commentaryFolders(for:among:)
+                folders: moduleMedia.commentaryFolders(for:among:)
             )
         case .dictionaryMedia:
             return LampBookMediaFiles.installURL(
                 forDictionaryRemotePath: path, ids: dictionaryIDs,
-                folders: ModuleMediaStorage.shared.dictionaryFolders(for:among:)
+                folders: moduleMedia.dictionaryFolders(for:among:)
             )
         default:
             return nil
@@ -1677,7 +1697,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
     /// A book's picture that core keeps out of the cache only because its
     /// book's ID, as the volume compares names, is another module's here.
     private func keptOffForAnotherModule(_ path: String) -> Bool {
-        let folders = ModuleMediaStorage.shared.bookFolders(for:)
+        let folders = moduleMedia.bookFolders(for:)
         return LampSyncFolderLayout.kind(of: path) == .bookMedia
             && LampBookMediaFiles.installURL(forRemotePath: path, folders: folders, otherModules: otherModuleIDs) == nil
             && LampBookMediaFiles.installURL(forRemotePath: path, folders: folders) != nil
@@ -1698,9 +1718,9 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         guard let id = LampSyncFolderLayout.remoteModuleID(of: path) else { return false }
         switch LampSyncFolderLayout.kind(of: path) {
         case .commentaryMedia:
-            return ModuleMediaStorage.shared.commentaryFolders(for: id, among: commentaryIDs.ids).read.isEmpty
+            return moduleMedia.commentaryFolders(for: id, among: commentaryIDs.ids).read.isEmpty
         case .dictionaryMedia:
-            return ModuleMediaStorage.shared.dictionaryFolders(for: id, among: dictionaryIDs.ids).read.isEmpty
+            return moduleMedia.dictionaryFolders(for: id, among: dictionaryIDs.ids).read.isEmpty
         default: return false
         }
     }
@@ -1737,6 +1757,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
 @MainActor
 struct DeletionLedgerParticipant: SettingsBundleParticipant {
     let source: String
+    let database: ModuleDatabase
     /// This device's own records, read before the update.
     let contribution: LampSyncBundleLedgers.Contribution
     /// Told the modules whose notes, writings or highlights the ledger
@@ -1749,9 +1770,9 @@ struct DeletionLedgerParticipant: SettingsBundleParticipant {
 
     func committed(_ written: LampSyncSettingsStore.Snapshot) throws {
         guard let ledger = LampSyncBundleLedgers.personalDeletions(in: written.bundle) else { return }
-        try ModuleDatabase.shared.mergePersonalDeletionLedger(ledger)
-        touched(try ModuleDatabase.shared.applyPersonalDeletionLedger())
-        try LibrarySyncPass.settleEmptiedHighlightModules(source: source)
+        try database.mergePersonalDeletionLedger(ledger)
+        touched(try database.applyPersonalDeletionLedger())
+        try LibrarySyncPass.settleEmptiedHighlightModules(source: source, database: database)
     }
 }
 
@@ -1860,11 +1881,11 @@ extension LibrarySyncPass {
     /// ledger, which leaves its module behind with nothing in it. The module
     /// goes too, and its file is tombstoned if this device synced it, so the
     /// library agrees the set has gone rather than offering it back.
-    static func settleEmptiedHighlightModules(source: String) throws {
-        for id in try ModuleDatabase.shared.removeHighlightModulesWithoutSets() {
+    static func settleEmptiedHighlightModules(source: String, database: ModuleDatabase) throws {
+        for id in try database.removeHighlightModulesWithoutSets() {
             let path = "\(LampSyncContentKind.highlights.folder)/\(id).lamp"
-            if try ModuleDatabase.shared.syncFileRecord(source: source, path: path) != nil {
-                try ModuleDatabase.shared.recordSyncLocalDeletion(source: source, path: path)
+            if try database.syncFileRecord(source: source, path: path) != nil {
+                try database.recordSyncLocalDeletion(source: source, path: path)
             }
         }
     }
@@ -1994,7 +2015,7 @@ extension LibrarySyncPass {
         _ writingID: String, inModule moduleID: String, source: String
     ) -> Bool {
         let database = ModuleDatabase.shared
-        guard let module = try? database.getModule(id: moduleID) else { return false }
+        guard let module = try? database.registry.getModule(id: moduleID) else { return false }
         guard let records = try? database.libraryRecords(source: source),
               let queued = try? database.pendingManifestChanges(source: source),
               let exported = exportDigest(ofCollection: module.id)
@@ -2047,7 +2068,7 @@ extension LibrarySyncPass {
         let kept = collectionDigestsByID[moduleID]
         collectionDigests.unlock()
         if let kept, kept.changes == changes, kept.generation == generation { return kept.digest }
-        guard let module = try? database.getModule(id: moduleID),
+        guard let module = try? database.registry.getModule(id: moduleID),
               let exported = try? ModuleSyncManager.shared.exportDevotionalModuleToSQLite(module)
         else { return nil }
         let taken = digest(exported)
@@ -2129,7 +2150,7 @@ extension ModuleSyncManager {
                 translation.fileHash = revision
                 try ModuleDatabase.shared.saveTranslation(translation)
             }
-        } else if var module = try ModuleDatabase.shared.getModule(id: moduleId) {
+        } else if var module = try ModuleDatabase.shared.registry.getModule(id: moduleId) {
             module.fileHash = revision
             try ModuleDatabase.shared.saveModule(module)
         }

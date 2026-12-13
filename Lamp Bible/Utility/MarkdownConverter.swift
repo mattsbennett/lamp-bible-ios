@@ -23,7 +23,7 @@ struct MarkdownConverter {
                 .fetchAll(db)
         }
 
-        guard let module = try database.getModule(id: moduleId) else {
+        guard let module = try database.registry.getModule(id: moduleId) else {
             throw MarkdownError.moduleNotFound
         }
 
@@ -185,7 +185,7 @@ struct MarkdownConverter {
                 .fetchAll(db)
         }
 
-        guard let module = try database.getModule(id: moduleId) else {
+        guard let module = try database.registry.getModule(id: moduleId) else {
             throw MarkdownError.moduleNotFound
         }
 
