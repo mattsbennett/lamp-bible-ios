@@ -15597,15 +15597,18 @@ final class ModuleShareSelectionTests: XCTestCase {
         QuizModule(id: id, planId: "some-plan", name: "Quiz", ageGroupsJson: "[]")
     }
 
-    func testEligibility() {
-        let builtIn = module(.dictionary, "Built In", bundled: true)
-        let mixed = dictionaries("Mixed", [builtIn, module(.dictionary, "mine")])
-        let plan = Plan(id: "reading", name: "Plan")
-        let highlight = HighlightSetDisplay(
+    private var highlight: HighlightSetDisplay {
+        HighlightSetDisplay(
             id: "set", set: HighlightSet(id: "set", moduleId: "h", name: "Set", translationId: "t"),
             module: Module(id: "h", type: .highlights, name: "Highlights", filePath: "h.lamp"),
             translationName: "Translation", highlightCount: 1
         )
+    }
+
+    func testEligibility() {
+        let builtIn = module(.dictionary, "Built In", bundled: true)
+        let mixed = dictionaries("Mixed", [builtIn, module(.dictionary, "mine")])
+        let plan = Plan(id: "reading", name: "Plan")
         let library = ModuleLibrarySnapshot(
             modules: [
                 module(.translation, "translation-t"), module(.dictionary, "d"), module(.book, "b"),
@@ -15630,19 +15633,64 @@ final class ModuleShareSelectionTests: XCTestCase {
         for row in rows { selection.toggle(row) }
         let checked = rows.filter { selection.contains($0) }
         XCTAssertEqual(checked.map(\.id), [
+            .highlight(LampExactID("set")),
             .module(.translation, LampExactID("translation-t"), bundled: false),
             .dictionaries(LampExactID("user-Mixed")),
             .module(.dictionary, LampExactID("d"), bundled: false),
             .commentaries(LampExactID("user-legacy-Series"), legacy: true),
             .module(.book, LampExactID("b"), bundled: false),
             .plan(LampExactID("reading"), bundled: false),
-            .quiz(LampExactID("q"), bundled: false)
+            .module(.devotional, LampExactID("w"), bundled: false),
+            .quiz(LampExactID("q"), bundled: false),
+            .module(.notes, LampExactID("n"), bundled: false)
         ])
-        let requests = selection.batch(in: sections).requests
+        let batch = selection.batch(in: sections)
+        let requests = batch.requests
         XCTAssertEqual(requests.map(\.type), [.translation, .dictionary, .dictionary, .commentary, .book, .plan, .quiz])
         XCTAssertEqual(requests.map(\.moduleID), ["t", "mine", "d", "c", "b", "reading", "q"])
+        XCTAssertEqual(batch.deletions.map(\.type), [
+            .highlights, .translation, .dictionary, .dictionary, .commentary, .book, .plan, .devotional, .notes
+        ])
+        XCTAssertEqual(batch.deletions.map(\.moduleID), ["h", "t", "mine", "d", "c", "b", "reading", "w", "n"])
+        XCTAssertFalse(batch.canShare)
+        XCTAssertFalse(batch.canDelete)
         for row in checked { selection.toggle(row) }
         XCTAssertFalse(selection.batch(in: sections).canShare)
+        XCTAssertFalse(selection.batch(in: sections).canDelete)
+    }
+
+    func testActionsRequireEveryVisibleSelectionToSupportThem() {
+        let book = ModuleListRow.module(module(.book, "book"))
+        let questions = ModuleListRow.quiz(quiz("q"), isBundled: false)
+        let personal: [ModuleListRow] = [
+            .highlight(highlight), .module(module(.notes, "n")), .module(module(.devotional, "w"))
+        ]
+        let sections = [ModuleListSection(title: "All", rows: [book, questions] + personal)]
+        var selection = ModuleShareSelection()
+        selection.toggle(book)
+        selection.toggle(questions)
+        let withQuiz = selection.batch(in: sections)
+        XCTAssertTrue(withQuiz.canShare)
+        XCTAssertFalse(withQuiz.canDelete)
+        selection.toggle(questions)
+        for row in personal {
+            selection.toggle(row)
+            let mixed = selection.batch(in: sections)
+            XCTAssertFalse(mixed.canShare)
+            XCTAssertTrue(mixed.canDelete)
+            XCTAssertEqual(mixed.title, "2 Selected")
+            let filtered = selection.batch(in: [ModuleListSection(title: "Books", rows: [book])])
+            XCTAssertTrue(filtered.canShare)
+            XCTAssertEqual(filtered.deletions.map(\.moduleID), ["book"])
+            selection.toggle(row)
+        }
+        selection.toggle(book)
+        selection.toggle(.highlight(highlight))
+        let onlySet = selection.batch(in: sections)
+        XCTAssertFalse(onlySet.canShare)
+        XCTAssertTrue(onlySet.canDelete)
+        XCTAssertEqual(onlySet.title, "1 Selected")
+        XCTAssertEqual(onlySet.deleteTitle, "Delete “Set”?")
     }
 
     func testExactRowAndFileIdentity() {
@@ -15676,8 +15724,9 @@ final class ModuleShareSelectionTests: XCTestCase {
         XCTAssertEqual(requests.suffix(3).map(\.type), [.book, .plan, .quiz])
     }
 
-    func testBatchFollowsListOrderAndSharesEachFileOnce() {
+    func testBatchFollowsListOrderAndTargetsEachFileOncePerKind() {
         let member = module(.dictionary, "café")
+        let builtIn = module(.dictionary, "built-in", bundled: true)
         let library = ModuleLibrarySnapshot(
             modules: [
                 module(.book, member.id), module(.dictionary, "cafe\u{301}"), member,
@@ -15685,7 +15734,7 @@ final class ModuleShareSelectionTests: XCTestCase {
             ],
             commentarySeriesGroups: [commentaries("A", ["z", "z", "a"]), commentaries("B", ["a", "a", "b"])],
             dictionarySeriesGroups: [
-                dictionaries("First", [member, member]), dictionaries("Second", [member, module(.dictionary, "d")])
+                dictionaries("First", [builtIn, member, member]), dictionaries("Second", [member, module(.dictionary, "d")])
             ],
             userPlans: [Plan(id: "reading", name: "Plan")], userQuizzes: [quiz("quiz")]
         )
@@ -15694,10 +15743,15 @@ final class ModuleShareSelectionTests: XCTestCase {
         XCTAssertEqual(rows.count, 9)
         var selection = ModuleShareSelection()
         for row in rows.reversed() { selection.toggle(row) }
-        let requests = selection.batch(in: sections).requests
+        let batch = selection.batch(in: sections)
+        let requests = batch.requests
         let ids = ["t", "café", "d", "cafe\u{301}", "z", "a", "b", "café", "reading", "quiz"]
         XCTAssertEqual(requests.map { LampExactID($0.moduleID) }, ids.map { LampExactID($0) })
         XCTAssertEqual(requests.first { $0.moduleID == "a" }?.name, "a")
+        XCTAssertEqual(batch.deletions.map { LampExactID($0.moduleID) }, ids.dropLast().map { LampExactID($0) })
+        XCTAssertEqual(batch.deletions.map(\.type), [
+            .translation, .dictionary, .dictionary, .dictionary, .commentary, .commentary, .commentary, .book, .plan
+        ])
     }
 
     func testFiltersKeepChecksAndReloadUsesCurrentMembers() throws {
@@ -15714,6 +15768,8 @@ final class ModuleShareSelectionTests: XCTestCase {
         XCTAssertFalse(selection.contains(disabled))
         selection.toggle(disabled)
         XCTAssertFalse(selection.batch(in: hidden).canShare)
+        XCTAssertFalse(selection.batch(in: hidden).canDelete)
+        XCTAssertEqual(selection.batch(in: hidden).title, "Select Modules")
         XCTAssertEqual(selection.batch(in: library.sections(type: .book)).requests.map(\.moduleID), ["book"])
         XCTAssertEqual(selection.batch(in: library.sections(source: .user)).requests.map(\.moduleID), ["old", "book"])
         XCTAssertTrue(original.flatMap(\.rows).allSatisfy { selection.contains($0) })
@@ -15721,14 +15777,17 @@ final class ModuleShareSelectionTests: XCTestCase {
         library.modules = []
         library.dictionarySeriesGroups = [dictionaries("Mixed", [builtIn, module(.dictionary, "new")])]
         selection.reconcile(with: library)
-        XCTAssertEqual(selection.batch(in: library.sections()).requests.map(\.moduleID), ["new"])
+        let updated = selection.batch(in: library.sections())
+        XCTAssertEqual(updated.requests.map(\.moduleID), ["new"])
+        XCTAssertEqual(updated.deletions.map(\.moduleID), ["new"])
+        XCTAssertEqual(updated.deleteTitle, "Delete “Mixed”?")
         XCTAssertEqual(selection.batch(in: original).requests.map(\.moduleID), ["old"])
         library.dictionarySeriesGroups = [dictionaries("Mixed", [builtIn])]
         selection.reconcile(with: library)
         XCTAssertFalse(selection.batch(in: original).canShare)
     }
 
-    func testTitleAndShareCountDistinctVisibleFiles() throws {
+    func testTitleCountsVisibleRowsAndShareCountsDistinctFiles() throws {
         let library = ModuleLibrarySnapshot(
             commentarySeriesGroups: [commentaries("Whole", ["one", "one", "one"]), commentaries("Parts", ["a", "b"])]
         )
@@ -15738,17 +15797,34 @@ final class ModuleShareSelectionTests: XCTestCase {
         let empty = selection.batch(in: sections)
         XCTAssertEqual(empty.title, "Select Modules")
         XCTAssertFalse(empty.canShare)
+        XCTAssertFalse(empty.canDelete)
         selection.toggle(try XCTUnwrap(rows.first))
         let single = selection.batch(in: sections)
         XCTAssertEqual(single.title, "1 Selected")
+        XCTAssertEqual(single.deleteTitle, "Delete “Whole”?")
         XCTAssertEqual(single.name, "Whole")
         XCTAssertTrue(single.canShare)
         selection.toggle(try XCTUnwrap(rows.last))
         let many = selection.batch(in: sections)
-        XCTAssertEqual(many.title, "3 Selected")
+        XCTAssertEqual(many.title, "2 Selected")
+        XCTAssertEqual(many.deleteTitle, "Delete 2 Modules?")
         XCTAssertEqual(many.name, "3 modules")
         XCTAssertTrue(many.canShare)
+        XCTAssertTrue(many.canDelete)
         XCTAssertEqual(selection.batch(in: library.sections(type: .book)).title, "Select Modules")
+    }
+
+    func testDeletionReportsEachFailureAndContinuesInOrder() async {
+        let targets = ["A", "B", "C", "D"].map { ModuleDeletion(type: .book, moduleID: "id-\($0)", name: $0) }
+        var attempted: [String] = []
+        let failures = await ModuleDeletion.run(targets) { target in
+            attempted.append(target.moduleID)
+            if target.name == "A" || target.name == "C" {
+                throw NSError(domain: "fixture", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed \(target.moduleID)"])
+            }
+        }
+        XCTAssertEqual(attempted, ["id-A", "id-B", "id-C", "id-D"])
+        XCTAssertEqual(failures, ["Couldn't delete “A”: Failed id-A", "Couldn't delete “C”: Failed id-C"])
     }
 }
 

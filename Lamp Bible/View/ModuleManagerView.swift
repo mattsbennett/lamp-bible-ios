@@ -53,6 +53,11 @@ struct CommentarySeriesGroup: Identifiable {
         bookNamesByNumber[book.bookNumber] ?? "Unknown"
     }
 
+    func deletion(for book: CommentaryBook) -> ModuleDeletion {
+        ModuleDeletion(type: .commentary, moduleID: book.moduleId,
+                       name: book.title ?? bookNamesByNumber[book.bookNumber] ?? displayName)
+    }
+
     var bookNames: String {
         books.prefix(3).compactMap { bookNamesByNumber[$0.bookNumber] }.joined(separator: ", ")
             + (books.count > 3 ? "..." : "")
@@ -203,12 +208,18 @@ struct DisplayModule: Identifiable {
         (type == .notes && id == LampSyncLocalDeletion.notesCollectionID)
             || (type == .devotional && id == LampSyncLocalDeletion.writingCollectionID)
     }
+
+    var deletion: ModuleDeletion? {
+        // Plans and quizzes are deleted through their own rows, never as a module.
+        guard !isBundled, !isDefaultCollection, userModule != nil, type != .quiz, type != .plan else { return nil }
+        return ModuleDeletion(type: type, moduleID: ModuleInfo.moduleID(of: self), name: name)
+    }
 }
 
-// MARK: - Module list and sharing selection
+// MARK: - Module list and selection
 
 /// A group has its own identity even when it shares a file with another
-/// group. Only the requests carry the IDs of the files to send.
+/// group. Share and Delete each resolve those rows to distinct targets.
 enum ModuleListRow: Identifiable {
     case module(DisplayModule)
     case highlight(HighlightSetDisplay)
@@ -234,6 +245,37 @@ enum ModuleListRow: Identifiable {
         case .commentaries(let group): .commentaries(LampExactID(group.id), legacy: group.series == nil)
         case .plan(let plan, let bundled): .plan(LampExactID(plan.id), bundled: bundled)
         case .quiz(let quiz, let bundled): .quiz(LampExactID(quiz.id), bundled: bundled)
+        }
+    }
+
+    var name: String {
+        switch self {
+        case .module(let module): module.name
+        case .highlight(let set): set.set.name
+        case .dictionaries(let group): group.displayName
+        case .commentaries(let group): group.displayName
+        case .plan(let plan, _): plan.name
+        case .quiz(let quiz, _): quiz.name
+        }
+    }
+
+    var isSelectable: Bool { !shareRequests.isEmpty || !deletions.isEmpty }
+
+    var deletions: [ModuleDeletion] {
+        switch self {
+        case .module(let module):
+            return module.deletion.map { [$0] } ?? []
+        case .highlight(let set):
+            // Deleting the owning module cascades to its sets and highlights.
+            return [.init(type: .highlights, moduleID: set.module.id, name: set.set.name)]
+        case .dictionaries(let group):
+            return group.modules.compactMap(\.deletion)
+        case .commentaries(let group):
+            return group.isBundled ? [] : group.books.map { group.deletion(for: $0) }
+        case .plan(let plan, let bundled):
+            return bundled ? [] : [.init(type: .plan, moduleID: plan.id, name: plan.name)]
+        case .quiz:
+            return []
         }
     }
 
@@ -340,11 +382,11 @@ struct ModuleShareSelection {
     private var checked: Set<ModuleListRow.ID> = []
 
     func contains(_ row: ModuleListRow) -> Bool {
-        checked.contains(row.id) && !row.shareRequests.isEmpty
+        checked.contains(row.id) && row.isSelectable
     }
 
     mutating func toggle(_ row: ModuleListRow) {
-        guard !row.shareRequests.isEmpty else { return }
+        guard row.isSelectable else { return }
         if !checked.insert(row.id).inserted { checked.remove(row.id) }
     }
 
@@ -356,15 +398,90 @@ struct ModuleShareSelection {
 
     struct Batch {
         let requests: [ModuleSharing.Request]
+        let deletions: [ModuleDeletion]
+        let canShare: Bool
+        let canDelete: Bool
+        let title: String
+        let deleteTitle: String
+        let deleteMessage: String
 
-        var canShare: Bool { !requests.isEmpty }
-        var title: String { canShare ? "\(requests.count) Selected" : "Select Modules" }
         var name: String { requests.count == 1 ? requests[0].name : "\(requests.count) modules" }
+
+        init(rows: [ModuleListRow]) {
+            let shares = rows.map(\.shareRequests)
+            let targets = rows.map(\.deletions)
+            canShare = !rows.isEmpty && shares.allSatisfy { !$0.isEmpty }
+            canDelete = !rows.isEmpty && targets.allSatisfy { !$0.isEmpty }
+            requests = ModuleSharing.Request.distinct(shares.flatMap { $0 })
+            deletions = ModuleDeletion.distinct(targets.flatMap { $0 })
+            title = rows.isEmpty ? "Select Modules" : "\(rows.count) Selected"
+            deleteTitle = rows.count == 1 ? "Delete “\(rows[0].name)”?" : "Delete \(rows.count) Modules?"
+            deleteMessage = rows.count == 1
+                ? "This will permanently delete it and all its entries. This cannot be undone."
+                : "This will permanently delete them and all their entries. This cannot be undone."
+        }
     }
 
     func batch(in sections: [ModuleListSection]) -> Batch {
-        let rows = sections.flatMap(\.rows).filter { checked.contains($0.id) }
-        return Batch(requests: ModuleSharing.Request.distinct(rows.flatMap(\.shareRequests)))
+        Batch(rows: sections.flatMap(\.rows).filter { contains($0) })
+    }
+}
+
+/// The ID used by the database and sync, which can differ from the row ID.
+struct ModuleDeletion: Sendable {
+    let type: ModuleType
+    let moduleID: String
+    let name: String
+
+    static func distinct(_ targets: [Self]) -> [Self] {
+        var seen: [ModuleType: Set<LampExactID>] = [:]
+        return targets.filter { seen[$0.type, default: []].insert(LampExactID($0.moduleID)).inserted }
+    }
+
+    static func run(_ targets: [Self], delete: (Self) async throws -> Void) async -> [String] {
+        var failures: [String] = []
+        for target in targets {
+            do {
+                try await delete(target)
+            } catch {
+                failures.append("Couldn't delete “\(target.name)”: \(error.localizedDescription)")
+            }
+        }
+        return failures
+    }
+
+    /// Shared by the row menus and the selection. The caller reloads once
+    /// after the last target. Only the storage lookup needs the main actor.
+    fileprivate func perform() async throws {
+        let database = ModuleDatabase.shared
+        switch type {
+        case .plan:
+            // Includes library removal and unfollowing the plan.
+            try await ReadingPlanLibrary.delete(planId: moduleID)
+            return
+        case .translation:
+            // Resolve the default while this translation can still answer to it.
+            let settings = UserDatabase.shared.getSettings()
+            let wasDefault = LampExactID.same(settings.readerTranslation, moduleID)
+            try database.deleteTranslation(id: moduleID)
+            if wasDefault {
+                try? UserDatabase.shared.updateSettings {
+                    if LampExactID.same($0.readerTranslationId, settings.readerTranslationId) {
+                        $0.readerTranslationId = UserSettings().readerTranslationId
+                    }
+                }
+            }
+        case .highlights:
+            try database.deleteModule(id: moduleID)
+        case .commentary, .dictionary, .book, .notes, .devotional:
+            // Its entries clear the commentary book, units and front matter too.
+            try database.deleteModuleAndEntries(id: moduleID)
+        case .quiz:
+            throw ModuleSyncError.moduleNotEditable(moduleID)
+        }
+
+        let sync = ModuleSyncManager.shared
+        await sync.removeFromLibrary(type: type, moduleId: moduleID, storage: await sync.getStorage())
     }
 }
 
@@ -373,6 +490,10 @@ struct ModuleManagerView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var library = ModuleLibrarySnapshot()
     @State private var selection: ModuleShareSelection? = nil
+    @State private var pendingDeletion: ModuleShareSelection.Batch?
+    @State private var isDeleting = false
+    /// Covers the reload after a deletion, so no deleted row can be opened.
+    @State private var isReloadingAfterDeletion = false
     @State private var selectedType: ModuleType? = nil
     @State private var selectedSource: ModuleSource = .all
     @State private var isLoading: Bool = true
@@ -423,9 +544,6 @@ struct ModuleManagerView: View {
 
     private let database = ModuleDatabase.shared
     private let syncManager = ModuleSyncManager.shared
-    private var storage: ModuleStorage? {
-        get async { await ModuleSyncManager.shared.getStorage() }
-    }
 
     var body: some View {
         let sections = library.sections(type: selectedType, source: selectedSource)
@@ -625,8 +743,8 @@ struct ModuleManagerView: View {
                 Text(request.prompt)
             }
             .overlay {
-                if let bibleImportProgress {
-                    ProgressView(bibleImportProgress)
+                if let progress = (isDeleting || isReloadingAfterDeletion) ? "Deleting…" : bibleImportProgress {
+                    ProgressView(progress)
                         .padding(24)
                         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
                 }
@@ -647,6 +765,7 @@ struct ModuleManagerView: View {
                 )
             }
         }
+        .disabled(isDeleting || isReloadingAfterDeletion)
     }
 
     @ToolbarContentBuilder
@@ -655,13 +774,38 @@ struct ModuleManagerView: View {
             ToolbarItem(placement: .topBarLeading) {
                 Button("Cancel") { selection = nil }
             }
-            ToolbarItem(placement: .bottomBar) {
+            ToolbarItemGroup(placement: .bottomBar) {
                 Button("Share", systemImage: "square.and.arrow.up") {
                     ModuleSharePresenter.share(name: batch.name, requests: batch.requests) {
                         selection = nil
                     }
                 }
                 .disabled(!batch.canShare)
+
+                Spacer()
+
+                Button(role: .destructive) {
+                    pendingDeletion = batch
+                } label: {
+                    Label("Delete", systemImage: "trash")
+                }
+                .disabled(!batch.canDelete)
+                .confirmationDialog(
+                    pendingDeletion?.deleteTitle ?? "",
+                    isPresented: Binding(
+                        get: { pendingDeletion != nil },
+                        set: { if !$0 { pendingDeletion = nil } }
+                    ),
+                    titleVisibility: .visible,
+                    presenting: pendingDeletion
+                ) { confirmed in
+                    Button("Delete", role: .destructive) {
+                        delete(confirmed.deletions)
+                    }
+                    Button("Cancel", role: .cancel) {}
+                } message: { confirmed in
+                    Text(confirmed.deleteMessage)
+                }
             }
         } else {
             ToolbarItem(placement: .topBarLeading) {
@@ -675,8 +819,7 @@ struct ModuleManagerView: View {
                 Button("Select") {
                     selection = ModuleShareSelection()
                 }
-                // Nothing to choose from: only built-in and personal modules.
-                .disabled(isLoading || !library.sections().contains { $0.rows.contains { !$0.shareRequests.isEmpty } })
+                .disabled(isLoading || !library.sections().contains { $0.rows.contains(where: \.isSelectable) })
 
                 Menu {
                     Button {
@@ -902,12 +1045,12 @@ struct ModuleManagerView: View {
         .refreshableBySync { await loadModules() }
         .sheet(item: $selectedCommentarySeries) { series in
             CommentarySeriesDetailView(series: series, onDelete: series.isBundled ? nil : { book in
-                Task { await deleteCommentaryBook(book) }
+                delete([series.deletion(for: book)])
             })
         }
         .sheet(item: $selectedDictionarySeries) { series in
             DictionarySeriesDetailView(series: series, onDelete: { module in
-                Task { await deleteDictionaryModule(module) }
+                if let target = module.deletion { delete([target]) }
             })
         }
         .sheet(item: $selectedQuiz) { item in
@@ -925,7 +1068,7 @@ struct ModuleManagerView: View {
 
     private func rowSelection(for row: ModuleListRow) -> ModuleRowSelection? {
         guard let selection else { return nil }
-        guard !row.shareRequests.isEmpty else {
+        guard row.isSelectable else {
             return ModuleRowSelection(isSelected: false, toggle: nil)
         }
         return ModuleRowSelection(isSelected: selection.contains(row)) {
@@ -943,7 +1086,7 @@ struct ModuleManagerView: View {
             HighlightSetModuleRow(
                 highlightSet: set,
                 onEdit: { moduleToEdit = set.module },
-                onDelete: { Task { await deleteHighlightSet(set) } },
+                onDelete: { delete(row.deletions) },
                 missing: missing(.highlights, set.module.id),
                 selection: check
             )
@@ -970,7 +1113,7 @@ struct ModuleManagerView: View {
             PlanRow(
                 plan: plan, isBundled: bundled,
                 onShare: ModuleSharePresenter.action(moduleID: plan.id, type: .plan, name: plan.name, isBundled: bundled),
-                onDelete: bundled ? nil : { Task { await deletePlan(plan) } },
+                onDelete: bundled ? nil : { delete(row.deletions) },
                 missing: bundled ? nil : missing(.plan, plan.id),
                 selection: check
             )
@@ -1005,11 +1148,7 @@ struct ModuleManagerView: View {
                 moduleID: ModuleInfo.moduleID(of: displayModule), type: displayModule.type,
                 name: displayModule.name, isBundled: displayModule.isBundled
             ),
-            onDelete: (displayModule.isBundled || displayModule.isDefaultCollection) ? nil : {
-                if let userModule = displayModule.userModule {
-                    Task { await deleteModule(userModule) }
-                }
-            },
+            onDelete: displayModule.deletion.map { target in { delete([target]) } },
             onReset: displayModule.isDefaultCollection ? {
                 if let userModule = displayModule.userModule {
                     Task { await resetModule(userModule) }
@@ -1037,6 +1176,8 @@ struct ModuleManagerView: View {
     /// that a later one overtakes drops its result.
     @MainActor
     private func loadModules() async {
+        // A sync notification during a batch mustn't publish a partial list.
+        guard !isDeleting else { return }
         loadGeneration &+= 1
         let generation = loadGeneration
         if library.modules.isEmpty { isLoading = true }
@@ -1355,76 +1496,29 @@ struct ModuleManagerView: View {
         }
     }
 
-    private func deleteCommentaryBook(_ book: CommentaryBook) async {
-        do {
-            // Delete the commentary book and its units from database
-            try database.deleteCommentaryBook(moduleId: book.moduleId)
-            // Also delete the module record
-            try database.deleteModule(id: book.moduleId)
-            await syncManager.removeFromLibrary(
-                type: .commentary, moduleId: book.moduleId, storage: await storage
-            )
-            await loadModules()
+    @MainActor
+    private func delete(_ targets: [ModuleDeletion]) {
+        guard !isDeleting, !targets.isEmpty else { return }
+        isDeleting = true
+        loadGeneration &+= 1  // Discard any read started before the deletion.
+        Task {
+            let failures = await Task.detached(priority: .userInitiated) {
+                await ModuleDeletion.run(targets) { try await $0.perform() }
+            }.value
+
+            // After a failure the rows that stay stay checked, to try again.
+            if failures.isEmpty { selection = nil }
             selectedCommentarySeries = nil
-        } catch {
-            alertMessage = "Failed to delete: \(error.localizedDescription)"
-            showingAlert = true
-        }
-    }
-
-    private func deleteDictionaryModule(_ displayModule: DisplayModule) async {
-        guard let userModule = displayModule.userModule else { return }
-
-        do {
-            // Delete from database
-            try database.deleteAllEntriesForModule(moduleId: userModule.id)
-            try database.deleteModule(id: userModule.id)
-
-            await syncManager.removeFromLibrary(
-                type: .dictionary, moduleId: userModule.id, storage: await storage
-            )
-
-            await loadModules()
             selectedDictionarySeries = nil
-        } catch {
-            alertMessage = "Failed to delete: \(error.localizedDescription)"
-            showingAlert = true
-        }
-    }
-
-    private func deleteModule(_ module: Module) async {
-        do {
-            // An imported translation is listed as "translation-<id>" but
-            // kept, and synced, under its own id.
-            if let translationId = DisplayModule.translationID(from: module.id, type: module.type) {
-                // Read before the deletion: after it, a default that only
-                // this module answered to resolves to nothing.
-                let wasDefault = UserDatabase.shared.getSettings().readerTranslation == translationId
-                try database.deleteTranslation(id: translationId)
-                if wasDefault {
-                    try? UserDatabase.shared.updateSettings {
-                        $0.readerTranslationId = UserSettings().readerTranslationId
-                    }
-                }
-                await syncManager.removeFromLibrary(
-                    type: .translation, moduleId: translationId, storage: await storage
-                )
-                await loadModules()
-                return
-            }
-
-            // Delete from database
-            try database.deleteAllEntriesForModule(moduleId: module.id)
-            try database.deleteModule(id: module.id)
-
-            await syncManager.removeFromLibrary(
-                type: module.type, moduleId: module.id, storage: await storage
-            )
-
+            // The list stays in place under the overlay until the reload.
+            isReloadingAfterDeletion = true
+            isDeleting = false
             await loadModules()
-        } catch {
-            alertMessage = "Failed to delete: \(error.localizedDescription)"
-            showingAlert = true
+            isReloadingAfterDeletion = false
+            if !failures.isEmpty {
+                alertMessage = failures.joined(separator: "\n")
+                showingAlert = true
+            }
         }
     }
 
@@ -1485,34 +1579,6 @@ struct ModuleManagerView: View {
             showingAlert = true
         } catch {
             alertMessage = "Failed to create module: \(error.localizedDescription)"
-            showingAlert = true
-        }
-    }
-
-    private func deletePlan(_ plan: Plan) async {
-        do {
-            // Unfollowed too, as the plan list deletes one.
-            try await ReadingPlanLibrary.delete(planId: plan.id)
-
-            await loadModules()
-        } catch {
-            alertMessage = "Failed to delete: \(error.localizedDescription)"
-            showingAlert = true
-        }
-    }
-
-    private func deleteHighlightSet(_ highlightSet: HighlightSetDisplay) async {
-        do {
-            // Delete the module (cascade will delete set and highlights)
-            try database.deleteModule(id: highlightSet.module.id)
-
-            await syncManager.removeFromLibrary(
-                type: .highlights, moduleId: highlightSet.module.id, storage: await storage
-            )
-
-            await loadModules()
-        } catch {
-            alertMessage = "Failed to delete: \(error.localizedDescription)"
             showingAlert = true
         }
     }
@@ -1639,8 +1705,7 @@ struct FilterChipLabel: View {
     }
 }
 
-/// Nil on a browsing row. While selecting, a nil toggle marks a row
-/// that has no files to share.
+/// Nil on a browsing row. A nil toggle means neither action is available.
 struct ModuleRowSelection {
     let isSelected: Bool
     let toggle: (() -> Void)?
