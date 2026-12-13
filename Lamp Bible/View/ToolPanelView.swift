@@ -1223,6 +1223,8 @@ struct CommentaryUnitCell: View {
     var onCommentaryPlace: ((LampApplicationLink) -> Void)? = nil
     /// A place in a book tapped in the unit's blocks.
     var onBookPlace: ((BookPlaceLink) -> Void)? = nil
+    var onDictionaryPlace: ((LampApplicationLink) -> Void)? = nil
+    var hostPlaces: ModulePlaceOpener? = nil
     /// The volume's front matter, as its entry names it: given only to the
     /// panel's first row, above its trail.
     var frontMatterTitle: String? = nil
@@ -1280,7 +1282,9 @@ struct CommentaryUnitCell: View {
             },
             onPassageTap: onPassageTap,
             onCommentaryPlace: onCommentaryPlace,
-            onBookPlace: onBookPlace
+            onBookPlace: onBookPlace,
+            dictionaryLanding: onDictionaryPlace.map { land in { land } },
+            hostPlaces: hostPlaces
         )
     }
 }
@@ -1809,10 +1813,8 @@ struct ToolPanelView: View {
     @State private var commentaryFootnote: CommentaryFootnote? = nil
     /// The note sheet a commentary link in the panel opened.
     @State private var commentaryLinkPage: CommentaryLinkPage? = nil
-    /// Reads where a commentary link tapped in the panel goes, off main.
-    @State private var commentaryLinks = CommentaryLinkOpener()
-    /// Reads another book a commentary's link names.
-    @State private var commentaryBookPlaces = BookPlaceOpener()
+    @State private var commentaryArticle: DictionaryArticlePlace?
+    @State private var commentaryPlaces = ModulePlaceOpener()
     /// A book a commentary's link opened, over the panel.
     @State private var commentaryLinkedBook: BookLinkedBook? = nil
     /// A commentary link's place that isn't here.
@@ -2757,6 +2759,12 @@ struct ToolPanelView: View {
         .sheet(item: $commentaryFootnote) { footnote in
             commentaryFootnoteSheetContent(footnote: footnote)
         }
+        .onChange(of: commentaryRequest) { commentaryPlaces.cancelDictionary() }
+        .onDisappear { commentaryPlaces.cancel() }
+        .dictionaryArticleSheet(
+            $commentaryArticle, translationID: userSettings.readerTranslation,
+            readerTranslationID: readerTranslationId, onNavigateToVerse: onNavigateToVerse
+        )
         .sheet(item: $commentaryLinkPage) { page in
             CommentaryLinkSheet(
                 root: page,
@@ -2797,6 +2805,8 @@ struct ToolPanelView: View {
                     },
                     onCommentaryPlace: openCommentaryPlace,
                     onBookPlace: openCommentaryBookPlace,
+                    onDictionaryPlace: { commentaryArticle = DictionaryArticlePlace($0) },
+                    hostPlaces: commentaryPlaces,
                     frontMatterTitle: row.index == 0 ? currentFrontMatterEntry?.contents?.entryTitle : nil,
                     onFrontMatterTap: row.index == 0 ? currentFrontMatterEntry.map { entry in { openFrontMatter(entry) } } : nil
                 )
@@ -3018,6 +3028,7 @@ struct ToolPanelView: View {
     /// pages' links push onto it.
     private func openFrontMatter(_ entry: CommentaryFrontMatterEntry) {
         guard let place = entry.place else { return }
+        commentaryPlaces.cancel()
         commentaryLinkPage = .frontMatter(place)
     }
 
@@ -3070,7 +3081,7 @@ struct ToolPanelView: View {
     /// installed, in the panel's preview, stepping through the chapter's
     /// citations, in Lamp's numbering (the preview's `namedByLamp`).
     private func openCommentaryPlace(_ link: LampApplicationLink) {
-        commentaryLinks.open(link, fontSize: Double(toolFontSize)) { opening in
+        commentaryPlaces.commentaries.open(link, fontSize: Double(toolFontSize)) { opening in
             if let page = opening.page {
                 commentaryLinkPage = page
             } else if let alert = opening.alert {
@@ -3084,7 +3095,7 @@ struct ToolPanelView: View {
     /// A place in a book a commentary links to: the book over the panel, or
     /// the alert saying what isn't there.
     private func openCommentaryBookPlace(_ place: BookPlaceLink) {
-        commentaryBookPlaces.open(place) { opening in
+        commentaryPlaces.books.open(place) { opening in
             switch opening {
             case .book(let linked): commentaryLinkedBook = linked
             case .alert(let alert): commentaryPlaceAlert = alert

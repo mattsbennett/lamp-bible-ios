@@ -30,8 +30,12 @@ struct CommentaryFrontMatterPageView: View {
     let onCommentaryPlace: (LampApplicationLink) -> Void
     /// A place in a book tapped.
     let onBookPlace: (BookPlaceLink) -> Void
+    let dictionaryLanding: (() -> (LampApplicationLink) -> Void)?
+    let hostPlaces: ModulePlaceOpener?
 
     @State private var place: CommentaryFrontMatterPlace
+    @State private var articlePlace: DictionaryArticlePlace?
+    @State private var localPlaces = ModulePlaceOpener()
     @State private var loaded: Loaded?
     @State private var loads = 0
     @State private var landedLoad = 0
@@ -43,7 +47,9 @@ struct CommentaryFrontMatterPageView: View {
         onPreview: @escaping (PreviewSheetState) -> Void,
         onStrongs: @escaping (String) -> Void,
         onCommentaryPlace: @escaping (LampApplicationLink) -> Void = { _ in },
-        onBookPlace: @escaping (BookPlaceLink) -> Void = { _ in }
+        onBookPlace: @escaping (BookPlaceLink) -> Void = { _ in },
+        dictionaryLanding: (() -> (LampApplicationLink) -> Void)? = nil,
+        hostPlaces: ModulePlaceOpener? = nil
     ) {
         _place = State(initialValue: place)
         self.text = text
@@ -52,6 +58,8 @@ struct CommentaryFrontMatterPageView: View {
         self.onStrongs = onStrongs
         self.onCommentaryPlace = onCommentaryPlace
         self.onBookPlace = onBookPlace
+        self.dictionaryLanding = dictionaryLanding
+        self.hostPlaces = hostPlaces
     }
 
     /// A load and the request it answers, numbered so a page lands on its
@@ -71,6 +79,8 @@ struct CommentaryFrontMatterPageView: View {
             .task(id: request) { await load(request) }
             .navigationTitle(navigationTitle)
             .navigationBarTitleDisplayMode(.inline)
+            .dictionaryArticleFallback($articlePlace, enabled: dictionaryLanding == nil)
+            .onDisappear { localPlaces.cancel() }
             .environment(\.openURL, OpenURLAction { open($0) })
     }
 
@@ -127,7 +137,10 @@ struct CommentaryFrontMatterPageView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 CommentaryFrontMatterPageBody(
-                    page: page, text: text, onOpen: onOpen, onStep: { place = $0 }
+                    page: page, text: text, onOpen: onOpen, onStep: {
+                        (hostPlaces ?? localPlaces).cancelDictionary()
+                        place = $0
+                    }
                 )
                 .padding(.horizontal, 20)
                 .padding(.top, 16)
@@ -177,6 +190,8 @@ struct CommentaryFrontMatterPageView: View {
     /// through the page's other passages; a Strong's number its lexicon; a
     /// commentary or book place whatever the host opens for it.
     private func open(_ url: URL) -> OpenURLAction.Result {
+        let places = hostPlaces ?? localPlaces
+        places.cancelDictionary()
         if let index = CommentaryFrontMatterPageBody.trailIndex(in: url) {
             if case .page(let page)? = loaded?.load {
                 let trail = page.contents.ancestors(of: page.section.sectionID)
@@ -194,6 +209,12 @@ struct CommentaryFrontMatterPageView: View {
             return .handled
         case .strongs(let key):
             onStrongs(key)
+            return .handled
+        case .dictionaryPlace(let link):
+            places.openDictionary(
+                link, url: url, onDictionaryPlace: dictionaryLanding?(),
+                local: { articlePlace = $0 }, web: { UIApplication.shared.open($0) }
+            )
             return .handled
         case .commentaryPlace(let link):
             onCommentaryPlace(link)

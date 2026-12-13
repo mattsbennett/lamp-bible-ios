@@ -65,19 +65,47 @@ final class BookTextStylerTests: XCTestCase {
         XCTAssertEqual(BookTextStyler.settingSmallCaps(in: plain, font: .system(size: 20)), plain)
     }
 
+    func testPrintedMarkersAndFallbacks() {
+        XCTAssertEqual(BookListMarker.text(label: "1.2.", index: 4, numbered: true), "1.2.")
+        XCTAssertEqual(BookListMarker.text(label: "§"), "§")
+        XCTAssertEqual(BookListMarker.text(label: nil, index: 4, numbered: true), "5.")
+        XCTAssertEqual(BookListMarker.text(label: nil, index: 4), "•")
+        XCTAssertEqual(BookListMarker.text(label: nil), "◦")
+    }
+
+    @MainActor
+    func testSuperscriptKeepsFaceAndWeightAtTheDrawnScale() {
+        let style = BookTextStyle(fontSize: 20, lineSpacing: 4, typeface: .serif)
+        let text = styler.text(BookAnnotatedText(text: "x2", annotations: [
+            LampBookAnnotation(type: "superscript", start: 1, end: 2)
+        ]))
+        let drawn = BookInlineText(text: text, style: style, scale: 1.25, weight: .bold).drawnText
+        let raised = attributes(of: "2", in: drawn)
+        XCTAssertEqual(raised?.font, Font.system(size: 25 * 0.68, weight: .bold, design: .serif))
+        XCTAssertEqual(raised?.baselineOffset, 25 * 0.3)
+        XCTAssertNil(attributes(of: "x", in: drawn)?.font)
+        XCTAssertNil(attributes(of: "x", in: drawn)?.baselineOffset)
+    }
+
+    func testTextWithoutSuperscriptsIsUnchanged() {
+        let text = styler.text(sample)
+        XCTAssertEqual(BookTextStyler.settingSuperscripts(in: text, pointSize: 20, raisedFont: .body), text)
+    }
+
     /// Drawn, the marked capitals come out smaller than written ones: the
     /// font reaches the letters. Measured against the same styled text drawn
     /// as a plain `Text`, since its runs alone change the width a little.
     @MainActor
     func testSmallCapitalsDrawNarrowerThanCapitals() throws {
-        let font = Font.system(size: 40, design: .serif)
+        let style = BookTextStyle(fontSize: 20, lineSpacing: 4, typeface: .serif)
+        let font = style.font(2)
         let styled = styler.text(lord)
         func width(_ view: some View) throws -> CGFloat {
             let renderer = ImageRenderer(content: view.fixedSize())
             renderer.scale = 1
             return try XCTUnwrap(renderer.uiImage).size.width
         }
-        let small = try width(BookInlineText(text: styled, font: font))
+        let small = try width(BookInlineText(text: styled, style: style, scale: 2))
         let capitals = try width(Text(styled).font(font))
         // "ORD" in small capitals at 40 points is about 12 points narrower.
         XCTAssertLessThan(small, capitals - 6, "small capitals \(small), capitals \(capitals)")
@@ -206,19 +234,20 @@ final class BookTextStylerTests: XCTestCase {
                 LampBookAnnotation(type: "italic", start: 21, end: 38),
             ]
         )
-        let rows: [(String, Font)] = [
-            ("Body, serif", .system(size: 17, design: .serif)),
-            ("Heading, bold", .system(size: 17 * 1.25, weight: .bold, design: .serif)),
-            ("Table header", .system(size: 17 * 0.88, weight: .semibold, design: .serif)),
-            ("Footnote, sans", .system(size: 17 * 0.85)),
+        let rows: [(String, LampProseTypeface, Double, Font.Weight)] = [
+            ("Body, serif", .serif, 1, .regular),
+            ("Heading, bold", .serif, 1.25, .bold),
+            ("Table header", .serif, 0.88, .semibold),
+            ("Footnote, sans", .sansSerif, 0.85, .regular),
         ]
         let styler = styler
         let view = VStack(alignment: .leading, spacing: 14) {
-            ForEach(rows, id: \.0) { label, font in
+            ForEach(rows, id: \.0) { label, face, scale, weight in
+                let style = BookTextStyle(fontSize: 17, lineSpacing: 4, typeface: face)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(label).font(.caption).foregroundStyle(.secondary)
-                    BookInlineText(text: styler.text(quoted), font: font)
-                    BookInlineText(text: styler.text(BookAnnotatedText(text: quoted.text)), font: font)
+                    BookInlineText(text: styler.text(quoted), style: style, scale: scale, weight: weight)
+                    BookInlineText(text: styler.text(BookAnnotatedText(text: quoted.text)), style: style, scale: scale, weight: weight)
                         .foregroundStyle(.secondary)
                 }
             }

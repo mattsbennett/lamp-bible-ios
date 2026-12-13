@@ -485,6 +485,7 @@ struct SearchView: View {
     @State private var colorSearchTranslationId: String? = nil  // Filter by translation in color search mode
 
     // Module result sheets
+    @State private var selectedArticle: DictionaryArticlePlace?
     @State private var selectedLexiconEntry: ModuleSearchResult? = nil
     @State private var selectedDevotional: ModuleSearchResult? = nil
     @State private var selectedNote: ModuleSearchResult? = nil
@@ -1560,6 +1561,12 @@ struct SearchView: View {
             }
         }
         .listStyle(.plain)
+        .dictionaryArticleSheet(
+            $selectedArticle, translationID: translationId, readerTranslationID: resultsReader(shown: nil).translationID
+        ) { verse in
+            let reader = resultsReader(shown: nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { reader.open(verse) }
+        }
         .sheet(item: $selectedLexiconEntry) { result in
             if let strongsKey = result.strongsKey {
                 LexiconSheetView(
@@ -1582,7 +1589,10 @@ struct SearchView: View {
             NoteEntrySheet(moduleId: result.moduleId, entryId: result.id, verseId: result.verseId, searchQuery: currentSearchText)
         }
         .sheet(item: $selectedCommentary) { result in
-            CommentaryEntrySheet(moduleId: result.moduleId, entryId: result.id, verseId: result.verseId, searchQuery: currentSearchText, translationId: translationId)
+            CommentaryEntrySheet(
+                moduleId: result.moduleId, entryId: result.id, verseId: result.verseId,
+                searchQuery: currentSearchText, translationId: translationId, reader: resultsReader(shown: nil)
+            )
         }
         .sheet(item: $selectedCommentaryPage) { page in
             // Its passages open in the reader a result opens, mapped into
@@ -1692,7 +1702,11 @@ struct SearchView: View {
         case .translation:
             selectedTranslation = result
         case .dictionary:
-            selectedLexiconEntry = result
+            if let place = result.articlePlace {
+                selectedArticle = place
+            } else {
+                selectedLexiconEntry = result
+            }
         case .devotional:
             selectedDevotional = result
         case .notes:
@@ -1995,9 +2009,10 @@ struct SearchView: View {
         let moduleSearch = moduleSearch
         let limit = resultLimit
         let filterToSearch = filter
-        let outcome = await Task.detached(priority: .userInitiated) {
+        let read = Task.detached(priority: .userInitiated) {
             Result { try moduleSearch.searchByKind(query: searchQuery, filter: filterToSearch, limit: limit) }
-        }.value
+        }
+        let outcome = await withTaskCancellationHandler { await read.value } onCancel: { read.cancel() }
         guard !Task.isCancelled else { return }
 
         do {
@@ -3496,6 +3511,8 @@ struct CommentaryEntrySheet: View {
     let verseId: Int?
     var searchQuery: String? = nil
     var translationId: String = "BSBs"
+    let reader: ReaderDestination
+    @State private var articlePlace: DictionaryArticlePlace?
     @Environment(\.dismiss) private var dismiss
     @State private var preciseMatchOffset: CGFloat? = nil
     @State private var hasScrolledToMatch: Bool = false
@@ -3593,6 +3610,7 @@ struct CommentaryEntrySheet: View {
                                     onFootnoteTap: { _, footnote in
                                         footnoteItem = footnote
                                     },
+                                    onDictionaryPlace: { articlePlace = DictionaryArticlePlace($0) },
                                     hideVerseReference: true,  // Already shown above
                                     shouldReportMatchOffset: !searchTerms.isEmpty,
                                     scrollCoordinateSpace: scrollCoordinateSpaceName
@@ -3678,6 +3696,13 @@ struct CommentaryEntrySheet: View {
                     Button { dismiss() } label: { Image(systemName: "xmark") }
                 }
             }
+        }
+        .dictionaryArticleSheet(
+            $articlePlace, translationID: translationId, readerTranslationID: reader.translationID
+        ) { verse in
+            articlePlace = nil
+            dismiss()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { reader.open(verse) }
         }
         // Scripture reference sheet
         .sheet(item: $previewState) { _ in

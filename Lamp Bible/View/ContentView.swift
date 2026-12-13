@@ -92,6 +92,13 @@ struct ContentView: View {
                     onNavigateToVerse: { verse in deepLinkManager.openReader(at: verse, translationID: reader) }
                 )
             }
+            .sheet(item: $deepLinkManager.pendingArticle) { place in
+                let reader = linkReaderTranslationID
+                DictionaryArticleSheet(
+                    root: .article(place), translationID: reader, readerTranslationID: reader,
+                    onNavigateToVerse: { deepLinkManager.openReader(at: $0, translationID: reader) }
+                )
+            }
             .bookPlaceAlert($deepLinkManager.pendingCommentaryAlert)
             .sheet(item: $linkedWriting) { linked in
                 LinkedWritingSheet(linked: linked)
@@ -149,7 +156,7 @@ struct ContentView: View {
     private var anotherPresentation: Bool {
         showingImportAlert || dropFolderImport != nil || linkedWriting != nil
             || deepLinkManager.pendingReaderChat != nil || deepLinkManager.pendingCommentaryPage != nil
-            || deepLinkManager.pendingCommentaryAlert != nil
+            || deepLinkManager.pendingCommentaryAlert != nil || deepLinkManager.pendingArticle != nil
     }
 
     /// Only the scene in front takes files, so a question or preview never

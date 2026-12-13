@@ -149,6 +149,8 @@ struct DisplayModule: Identifiable {
     let series: String?  // For grouping (e.g., "Greek", "Hebrew" for dictionaries)
     /// A translation whose words carry Strong's numbers, badged as such.
     var isStrongsTagged = false
+    var hasDictionaryArticles = false
+    var exactID: LampExactID { LampExactID(id) }
 
     // Reference to underlying user module (nil for bundled)
     let userModule: Module?
@@ -497,6 +499,7 @@ struct ModuleManagerView: View {
     @State private var selectedType: ModuleType? = nil
     @State private var selectedSource: ModuleSource = .all
     @State private var isLoading: Bool = true
+    @State private var libraryRead: Task<ModuleLibrarySnapshot, Never>?
     @State private var loadGeneration: Int = 0
     @State private var isSyncing: Bool = false
     @State private var showingImportSheet: Bool = false
@@ -518,6 +521,7 @@ struct ModuleManagerView: View {
     @State private var duplicateModuleName: String = ""
     @State private var selectedCommentarySeries: CommentarySeriesGroup? = nil
     @State private var selectedDictionarySeries: DictionarySeriesGroup? = nil
+    @State private var selectedDictionary: DisplayModule?
     @State private var selectedBookModule: DisplayModule? = nil
     private struct ListedQuiz: Identifiable {
         let quiz: QuizModule
@@ -1056,6 +1060,7 @@ struct ModuleManagerView: View {
         .sheet(item: $selectedQuiz) { item in
             QuizDetailView(quiz: item.quiz, isBundled: item.isBundled)
         }
+        .dictionaryBrowseSheet($selectedDictionary)
         .fullScreenCover(item: $selectedBookModule) { module in
             BookModuleView(moduleId: module.id)
         }
@@ -1158,7 +1163,8 @@ struct ModuleManagerView: View {
             onSync: displayModule.isBundled ? nil : {
                 syncAllModules()
             },
-            onOpen: displayModule.type == .book ? { selectedBookModule = displayModule } : nil,
+            onOpen: displayModule.hasDictionaryArticles ? { selectedDictionary = displayModule }
+                : displayModule.type == .book ? { selectedBookModule = displayModule } : nil,
             selection: selection
         )
     }
@@ -1186,13 +1192,17 @@ struct ModuleManagerView: View {
         let missing = SyncCoordinator.shared.missingModules
         let missingIDs = SyncCoordinator.shared.missingModuleIDs
         let storage = SyncCoordinator.shared.activeStorage
-        let snapshot = await Task.detached(priority: .userInitiated) {
+        libraryRead?.cancel()
+        let read = Task.detached(priority: .userInitiated) {
             var snapshot = Self.readLibrary(database: database)
             snapshot.missing = MissingModule.index(missing, moduleIDs: missingIDs, storage: storage)
             return snapshot
-        }.value
-
+        }
+        libraryRead = read
+        let snapshot = await withTaskCancellationHandler { await read.value } onCancel: { read.cancel() }
         guard generation == loadGeneration else { return }
+        libraryRead = nil
+        guard !Task.isCancelled, !read.isCancelled else { return }
         library = snapshot
         selection?.reconcile(with: snapshot)
         isLoading = false
@@ -1304,7 +1314,16 @@ struct ModuleManagerView: View {
                     continue
                 }
 
-                let displayModule = DisplayModule(from: module)
+                guard !Task.isCancelled else { return snapshot }
+                var displayModule = DisplayModule(from: module)
+                if module.type == .dictionary {
+                    displayModule.hasDictionaryArticles = (try? database.read { db in
+                        let dictionary = LampDictionaryReader.Module(
+                            id: module.id, name: module.name, isHeadword: LampDictionaryKeyType.isHeadword(module.keyType)
+                        )
+                        return try !DictionaryArticlePages.browse(in: db, module: dictionary).divisions.isEmpty
+                    }) ?? false
+                }
 
                 // Group user dictionaries by series if they have one
                 if module.type == .dictionary, let series = module.seriesFull {
@@ -1500,6 +1519,7 @@ struct ModuleManagerView: View {
     private func delete(_ targets: [ModuleDeletion]) {
         guard !isDeleting, !targets.isEmpty else { return }
         isDeleting = true
+        libraryRead?.cancel()
         loadGeneration &+= 1  // Discard any read started before the deletion.
         Task {
             let failures = await Task.detached(priority: .userInitiated) {
@@ -2856,13 +2876,14 @@ struct DictionarySeriesDetailView: View {
     var onDelete: ((DisplayModule) -> Void)?
 
     @Environment(\.dismiss) private var dismiss
+    @State private var selectedDictionary: DisplayModule?
     @State private var moduleToDelete: DisplayModule? = nil
 
     var body: some View {
         NavigationStack {
             List {
-                ForEach(Array(series.modules.enumerated()), id: \.element.id) { index, module in
-                    DictionaryModuleRow(module: module, onDelete: onDelete == nil ? nil : {
+                ForEach(Array(series.modules.enumerated()), id: \.element.exactID) { index, module in
+                    DictionaryModuleRow(module: module, onOpen: { selectedDictionary = module }, onDelete: onDelete == nil ? nil : {
                         moduleToDelete = module
                     })
                     .listRowSeparator(index == series.modules.count - 1 ? .hidden : .visible, edges: .bottom)
@@ -2880,6 +2901,7 @@ struct DictionarySeriesDetailView: View {
                     }
                 }
             }
+            .dictionaryBrowseSheet($selectedDictionary)
             .confirmationDialog(
                 "Delete Dictionary",
                 isPresented: Binding(
@@ -2910,41 +2932,49 @@ struct DictionarySeriesDetailView: View {
 
 struct DictionaryModuleRow: View {
     let module: DisplayModule
+    let onOpen: () -> Void
     var onDelete: (() -> Void)? = nil
+
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(module.name)
+                .font(.headline)
+            HStack(spacing: 6) {
+                // Source badge
+                Text(module.isBundled ? "Built In" : "User")
+                    .font(.caption2)
+                    .fontWeight(.medium)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(module.isBundled ? Color.purple : Color.green)
+                    .clipShape(Capsule())
+                if let count = module.entryCount {
+                    Text("\(count) entries")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            if let description = module.description, !description.isEmpty {
+                Text(description)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+        }
+    }
 
     var body: some View {
         HStack {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(module.name)
-                    .font(.headline)
-
-                HStack(spacing: 6) {
-                    // Source badge
-                    Text(module.isBundled ? "Built In" : "User")
-                        .font(.caption2)
-                        .fontWeight(.medium)
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(module.isBundled ? Color.purple : Color.green)
-                        .clipShape(Capsule())
-
-                    if let count = module.entryCount {
-                        Text("\(count) entries")
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
-                    }
+            if module.hasDictionaryArticles {
+                Button(action: onOpen) {
+                    details.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                 }
-
-                if let description = module.description, !description.isEmpty {
-                    Text(description)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                }
+                .buttonStyle(.plain)
+            } else {
+                details
+                Spacer()
             }
-
-            Spacer()
 
             if !module.isBundled {
                 Menu {

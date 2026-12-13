@@ -169,7 +169,7 @@ enum CommentaryLinkRead {
 @MainActor
 final class CommentaryLinkOpener {
     private var request = 0
-    private var task: Task<Void, Never>?
+    private(set) var task: Task<Void, Never>?
 
     /// Reads where `link` opens and gives it to `present`, unless asked
     /// again first. A read that fails gives nothing.
@@ -182,6 +182,7 @@ final class CommentaryLinkOpener {
         let request = request
         task?.cancel()
         task = Task { [weak self] in
+            guard !Task.isCancelled else { return }
             guard let opening = try? await Self.read(link, fontSize: fontSize),
                   let self, !Task.isCancelled, request == self.request else { return }
             self.task = nil

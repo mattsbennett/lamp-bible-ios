@@ -51,6 +51,7 @@ struct ModuleSearchResult: Identifiable {
     /// A commentary's front-matter section, which opens by its place: its
     /// id names no unit.
     var frontMatterPlace: CommentaryFrontMatterPlace? = nil
+    var articlePlace: DictionaryArticlePlace? = nil
 
     // For navigation
     var book: Int? { verseId.map { $0 / 1000000 } }
@@ -172,9 +173,11 @@ struct SearchableModule: Identifiable {
 class ModuleSearch {
     static let shared = ModuleSearch()
 
-    private let database = ModuleDatabase.shared
+    private let database: ModuleDatabase
 
-    private init() {}
+    init(database: ModuleDatabase = .shared) {
+        self.database = database
+    }
 
     // MARK: - Available Modules
 
@@ -467,7 +470,8 @@ class ModuleSearch {
             preferredTranslationID: filter.translationIds == nil ? filter.preferredTranslationId : nil,
             // A commentary's front matter is found with its units, as on the
             // Mac, and opens by its place.
-            includesCommentaryFrontMatter: true
+            includesCommentaryFrontMatter: true,
+            includesDictionaryArticles: true
         )
     }
 
@@ -557,7 +561,8 @@ class ModuleSearch {
                 var result = result
                 result.snippet = snippet
                 return result
-            }
+            },
+            entryKey: \.strongsKey
         )
     }
 
@@ -565,6 +570,17 @@ class ModuleSearch {
     static func searchedModules(of kind: ModuleType, in db: Database, filter: ModuleSearchFilter) throws -> [LampSearchedModule] {
         let rows: [Row]
         switch kind {
+        case .dictionary:
+            let chosen = filter.moduleIds.map { Set($0.map(LampExactID.init)) }
+            return try Row.fetchAll(db, sql: """
+                SELECT id, name, key_type FROM modules WHERE type = 'dictionary' ORDER BY name
+                """).compactMap { row in
+                    let id: String = row["id"]
+                    guard chosen?.contains(LampExactID(id)) != false else { return nil }
+                    return LampSearchedModule(
+                        id: id, name: row["name"], isHeadwordDictionary: LampDictionaryKeyType.isHeadword(row["key_type"])
+                    )
+                }
         case .book:
             guard try db.tableExists("book_modules") else { return [] }
             rows = try Row.fetchAll(db, sql: "SELECT id, title AS name FROM book_modules ORDER BY title")
@@ -589,6 +605,15 @@ class ModuleSearch {
         source: String
     ) throws -> [ModuleSearchResult] {
         switch kind {
+        case .dictionary:
+            hits.map { hit in
+                ModuleSearchResult(
+                    id: hit.id, moduleId: hit.moduleID, moduleName: hit.moduleName, moduleType: .dictionary,
+                    title: hit.title, snippet: hit.snippet, verseId: nil, rank: 0,
+                    strongsKey: hit.entryKey, holdsPhrase: hit.holdsPhrase,
+                    articlePlace: hit.opensDictionaryArticle ? hit.place.flatMap(DictionaryArticlePlace.init) : nil
+                )
+            }
         case .commentary: hits.map { commentaryResult($0) }
         case .book: hits.map { bookResult($0) }
         case .notes: hits.map { noteResult($0) }
@@ -606,6 +631,7 @@ class ModuleSearch {
     ) throws -> [LampModuleSearchResult] {
         try Dictionary(grouping: hits, by: \.kind).flatMap { kind, hits in
             switch kind {
+            case .dictionary: try LampModuleSearch.dictionaryArticleSnippets(for: hits, in: db, query: query)
             case .commentary: try LampModuleSearch.commentarySnippets(for: hits, in: db, query: query)
             case .book: try LampModuleSearch.bookSnippets(for: hits, in: db, query: query)
             case .notes: try LampModuleSearch.noteSnippets(for: hits, in: db, query: query)
@@ -670,11 +696,11 @@ class ModuleSearch {
             .map { (id: $0["id"] as String, name: $0["name"] as String) }
         if let moduleIds = filter.moduleIds {
             // Only bundled dictionaries chosen: none of the user's.
-            let chosen = Set(Self.userDictionaryIDs(in: moduleIds))
-            dictionaries = dictionaries.filter { chosen.contains($0.id) }
+            let chosen = Set(Self.userDictionaryIDs(in: moduleIds).map(LampExactID.init))
+            dictionaries = dictionaries.filter { chosen.contains(LampExactID($0.id)) }
         }
         guard !dictionaries.isEmpty else { return [] }
-        let names = Dictionary(dictionaries.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+        let names = Dictionary(dictionaries.map { (LampExactID($0.id), $0.name) }, uniquingKeysWith: { first, _ in first })
         let searchTerms = query.terms.map { $0.text.lowercased() }
         // The text at any level that holds a search term, else the first
         // there is (an outline may open with a heading that says nothing):
@@ -692,7 +718,7 @@ class ModuleSearch {
             ModuleSearchResult(
                 id: hit.entryID,
                 moduleId: hit.moduleID,
-                moduleName: names[hit.moduleID] ?? hit.moduleID,
+                moduleName: names[LampExactID(hit.moduleID)] ?? hit.moduleID,
                 moduleType: .dictionary,
                 title: "\(hit.lemma) (\(hit.key))",
                 snippet: definition(hit.sensesJSON) ?? "",

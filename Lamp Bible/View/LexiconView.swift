@@ -8,6 +8,7 @@
 import SwiftUI
 import GRDB
 import LampCore
+import struct LampModuleKit.LampExactID
 
 // MARK: - First Match Scroll Offset
 
@@ -3738,7 +3739,7 @@ class LexiconLoader: ObservableObject {
     ) -> [String] {
         if let restricted = restrictToLexicon {
             return entriesByNumber.values.contains { entries in
-                entries.contains { $0.lexiconKey == restricted }
+                entries.contains { LampExactID.same($0.lexiconKey, restricted) }
             } ? [restricted] : []
         }
 
@@ -3769,12 +3770,12 @@ class LexiconLoader: ObservableObject {
         entriesByNumber: [String: [LexiconEntry]]
     ) -> [LexiconEntry] {
         var result: [LexiconEntry] = []
-        var seenIds = Set<String>()
+        var seenIds = Set<LampExactID>()
         // A lexicon reached through a mapping, as BDB, may have several
         // entries for one number; the rest have one.
         for num in strongs {
-            for entry in entriesByNumber[num] ?? [] where entry.lexiconKey == lexiconKey {
-                if seenIds.insert(entry.id).inserted {
+            for entry in entriesByNumber[num] ?? [] where LampExactID.same(entry.lexiconKey, lexiconKey) {
+                if seenIds.insert(LampExactID(entry.id)).inserted {
                     result.append(entry)
                 }
             }

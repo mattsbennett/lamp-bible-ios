@@ -558,7 +558,7 @@ struct BookTextStyle: Equatable {
     var paragraphSpacing: Double { fontSize * 0.8 }
 }
 
-private extension LampProseTypeface {
+extension LampProseTypeface {
     var title: String {
         switch self {
         case .serif: "Serif"
@@ -634,14 +634,11 @@ struct BookModuleView: View {
     @State private var linkedBook: BookLinkedBook?
     /// A link's place that isn't here: its book, or its section.
     @State private var placeAlert: BookPlaceAlert?
-    /// Reads another book a link names. A later link or a section picked
-    /// cancels it, so a lookup a later tap overtook opens nothing over where
-    /// the reader went since.
-    @State private var bookPlaces = BookPlaceOpener()
-    /// Reads where a commentary link goes ("see note on…").
-    @State private var commentaryLinks = CommentaryLinkOpener()
+    /// A later link or section picked supersedes any pending place.
+    @State private var places = ModulePlaceOpener()
     /// The note sheet a commentary link opened.
     @State private var linkPage: CommentaryLinkPage?
+    @State private var articlePlace: DictionaryArticlePlace?
     /// The first block on screen, or -1 for the section's heading.
     @State private var topBlock = -1
     @State private var scrollRequest: BookScrollRequest?
@@ -755,6 +752,7 @@ struct BookModuleView: View {
                 }
             )
         }
+        .dictionaryArticleSheet($articlePlace) { openReader(at: $0) }
         .sheet(item: $linkPage) { page in
             CommentaryLinkSheet(root: page, translationID: translationID) { openReader(at: $0) }
         }
@@ -793,6 +791,7 @@ struct BookModuleView: View {
             // reader would otherwise lose their place by changing it.
             requestScroll(to: topBlock)
         }
+        .onDisappear { places.cancel() }
         .environment(\.openURL, OpenURLAction { open($0) })
     }
 
@@ -997,7 +996,7 @@ struct BookModuleView: View {
     private func select(sectionID: String, block: Int = -1, child: Int? = nil) {
         // Going somewhere outruns another book's lookup still pending, from
         // Contents or the footer as from a link. Found by Codex.
-        bookPlaces.cancel()
+        places.cancel()
         resumedPosition = nil
         pendingBlock = nil
         if sectionID == selectedSectionId {
@@ -1042,6 +1041,7 @@ struct BookModuleView: View {
     /// A link tapped in the section, read as every module's text reads one
     /// (`ModuleTextLink`): only a web link leaves the app.
     private func open(_ url: URL) -> OpenURLAction.Result {
+        places.cancelDictionary()
         let link = ModuleTextLink(url)
         switch link {
         case .footnote(let id):
@@ -1051,6 +1051,8 @@ struct BookModuleView: View {
             openPlace(place)
         case .passage(let reference, let endReference, let translationID):
             showPassage(reference, through: endReference, translationID: translationID.map(TranslationDatabase.shared.held))
+        case .dictionaryPlace(let link):
+            places.openDictionary(link, url: url, local: { articlePlace = $0 }, web: { UIApplication.shared.open($0) })
         case .commentaryPlace(let place):
             openCommentaryPlace(place)
         case .strongs(let key):
@@ -1071,7 +1073,7 @@ struct BookModuleView: View {
     /// missing, rather than the link opening somewhere else or nothing.
     private func openPlace(_ place: BookPlaceLink) {
         if BookPlaces.otherBook(of: place, from: moduleId) != nil {
-            bookPlaces.open(place) { opening in
+            places.books.open(place) { opening in
                 switch opening {
                 case .book(let linked): linkedBook = linked
                 case .alert(let alert): placeAlert = alert
@@ -1079,7 +1081,7 @@ struct BookModuleView: View {
             }
             return
         }
-        bookPlaces.cancel()
+        places.cancel()
         switch BookPlaces.resolve(place, in: sections.map(BookSectionKey.init)) {
         case .section(let rowID, let blockID):
             if let document, document.sectionID == rowID {
@@ -1102,7 +1104,7 @@ struct BookModuleView: View {
     /// no unit there or isn't installed, in the verse preview, in Lamp's
     /// numbering, as the book's own citations open.
     private func openCommentaryPlace(_ link: LampApplicationLink) {
-        commentaryLinks.open(link, fontSize: Double(LampToolText.current.size)) { opening in
+        places.commentaries.open(link, fontSize: Double(LampToolText.current.size)) { opening in
             if let page = opening.page {
                 linkPage = page
             } else if let alert = opening.alert {
@@ -1595,7 +1597,7 @@ struct BookBlockView: View {
                 ForEach(Array(block.items.enumerated()), id: \.offset) { itemIndex, item in
                     BookListItemView(
                         item: item,
-                        marker: block.listType == "numbered" ? "\(itemIndex + 1)." : "•",
+                        marker: BookListMarker.text(label: item.label, index: itemIndex, numbered: block.listType == "numbered"),
                         document: document,
                         style: style
                     )
@@ -1632,7 +1634,7 @@ struct BookBlockView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     media(mediaRef, caption: nil)
                     if let caption {
-                        BookInlineText(text: document.text(for: caption), font: style.font(0.85))
+                        BookInlineText(text: document.text(for: caption), style: style, scale: 0.85)
                             .lineSpacing(style.lineSpacing * 0.8)
                             .tint(.lampLink)
                             .foregroundStyle(.secondary)
@@ -1701,7 +1703,7 @@ struct BookBlockView: View {
         // Each link run that names its own colour keeps it; the tint covers
         // any that doesn't, which would otherwise take the accent.
         let text = document.text(for: content)
-        return BookInlineText(text: leadIn ? withSmallCapLeadIn(text) : text, font: style.font(scale, weight: weight))
+        return BookInlineText(text: leadIn ? withSmallCapLeadIn(text) : text, style: style, scale: scale, weight: weight)
             .lineSpacing(style.lineSpacing * (scale > 1 ? 0.5 : 1))
             .tint(.lampLink)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1717,6 +1719,15 @@ struct BookBlockView: View {
     }
 }
 
+enum BookListMarker {
+    /// Nested items have no top-level index.
+    static func text(label: String?, index: Int? = nil, numbered: Bool = false) -> String {
+        if let label { return label }
+        guard let index else { return "◦" }
+        return numbered ? "\(index + 1)." : "•"
+    }
+}
+
 private struct BookListItemView: View {
     let item: BookListItem
     let marker: String
@@ -1726,18 +1737,18 @@ private struct BookListItemView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: style.fontSize * 0.4) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(marker)
+                Text(verbatim: marker)
                     .font(style.font())
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
                     .frame(minWidth: style.fontSize * 1.2, alignment: .trailing)
-                BookInlineText(text: document.text(for: item.content), font: style.font())
+                BookInlineText(text: document.text(for: item.content), style: style)
                     .lineSpacing(style.lineSpacing)
                     .tint(.lampLink)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             ForEach(Array(item.children.enumerated()), id: \.offset) { _, child in
-                BookListItemView(item: child, marker: "◦", document: document, style: style)
+                BookListItemView(item: child, marker: BookListMarker.text(label: child.label), document: document, style: style)
                     .padding(.leading, style.fontSize * 1.4)
             }
         }
@@ -1981,7 +1992,7 @@ private struct BookTableBand: View, Equatable {
         let isHeader = cell?.isHeader == true
         return BookInlineText(
             text: cell.map { document.text(for: $0.content) } ?? AttributedString(),
-            font: style.font(0.88, weight: isHeader ? .semibold : .regular)
+            style: style, scale: 0.88, weight: isHeader ? .semibold : .regular
         )
             .lineSpacing(style.lineSpacing * 0.6)
             .tint(.lampLink)
@@ -2112,7 +2123,7 @@ private struct BookSectionFootnotesView: View {
                                 .monospacedDigit()
                                 .foregroundStyle(.secondary)
                                 .frame(minWidth: style.fontSize * 1.6, alignment: .trailing)
-                            BookInlineText(text: document.styler.text(footnote.content.annotatedText), font: style.font(0.85))
+                            BookInlineText(text: document.styler.text(footnote.content.annotatedText), style: style, scale: 0.85)
                                 .lineSpacing(style.lineSpacing * 0.8)
                                 .tint(.lampLink)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -2545,16 +2556,17 @@ private struct BookFootnoteSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var preview: PreviewSheetState?
     @State private var strongs: BookStrongsDestination?
-    @State private var commentaryLinks = CommentaryLinkOpener()
+    @State private var places = ModulePlaceOpener()
     /// The note sheet a commentary link in the footnote opened, over it.
     @State private var linkPage: CommentaryLinkPage?
+    @State private var articlePlace: DictionaryArticlePlace?
     /// A front-matter section a link names that isn't here.
     @State private var placeAlert: BookPlaceAlert?
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                BookInlineText(text: styler.text(footnote.content.annotatedText), font: style.font(0.94))
+                BookInlineText(text: styler.text(footnote.content.annotatedText), style: style, scale: 0.94)
                     .lineSpacing(style.lineSpacing)
                     .tint(.lampLink)
                     .textSelection(.enabled)
@@ -2570,17 +2582,21 @@ private struct BookFootnoteSheet: View {
                 }
             }
         }
+        .onDisappear { places.cancel() }
         .environment(\.openURL, OpenURLAction { url in
+            places.cancelDictionary()
             let link = ModuleTextLink(url)
             switch link {
             case .bookPlace(let place):
                 openPlace(place)
             case .passage(let reference, let endReference, let translationID):
                 showPassage(reference, through: endReference, translationID: translationID.map(TranslationDatabase.shared.held))
+            case .dictionaryPlace(let link):
+                places.openDictionary(link, url: url, local: { articlePlace = $0 }, web: { UIApplication.shared.open($0) })
             case .commentaryPlace(let place):
                 // Its note over the footnote; its passage in the footnote's
                 // preview, in Lamp's numbering.
-                commentaryLinks.open(place, fontSize: Double(LampToolText.current.size)) { opening in
+                places.commentaries.open(place, fontSize: Double(LampToolText.current.size)) { opening in
                     if let page = opening.page {
                         linkPage = page
                     } else if let alert = opening.alert {
@@ -2602,6 +2618,7 @@ private struct BookFootnoteSheet: View {
         .sheet(item: $preview) { _ in
             PreviewSheet(state: $preview, translationId: translationID, onNavigateToVerse: openReader, namedByLamp: true)
         }
+        .dictionaryArticleSheet($articlePlace, translationID: translationID, onNavigateToVerse: openReader)
         .sheet(item: $linkPage) { page in
             CommentaryLinkSheet(root: page, translationID: translationID, onNavigateToVerse: openReader)
         }

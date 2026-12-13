@@ -65,12 +65,14 @@ struct ReaderNoteSheet: View {
     @State private var bookPlaces = BookPlaceOpener()
     /// A commentary's note or front matter a link opened, over the sheet.
     @State private var linkPage: CommentaryLinkPage?
+    @State private var articlePlace: DictionaryArticlePlace?
     /// A book a link opened.
     @State private var linkedBook: BookLinkedBook?
     /// A link's place that isn't here.
     @State private var placeAlert: BookPlaceAlert?
     /// Read once: the settings can't be changed under a sheet.
     private let toolText = LampToolText.current
+    @ScaledMetric private var bodySize: Double = 17
 
     /// Where the preview's arrow takes the reader.
     enum Destination: Equatable {
@@ -143,6 +145,9 @@ struct ReaderNoteSheet: View {
                 namedByLamp: true
             )
         }
+        .dictionaryArticleSheet(
+            $articlePlace, translationID: translationId, readerTranslationID: translationId, onNavigateToVerse: onNavigateToVerse
+        )
         .sheet(item: $linkPage) { page in
             CommentaryLinkSheet(
                 root: page, translationID: translationId ?? "", readerTranslationID: translationId,
@@ -195,6 +200,8 @@ struct ReaderNoteSheet: View {
                 translationId: translationID
             )
             previewState = PreviewSheetState(currentItem: item, allItems: [item])
+        case .dictionaryPlace(let link):
+            articlePlace = DictionaryArticlePlace(link)
         case .commentaryPlace(let link):
             commentaryLinks.open(link, fontSize: Double(toolText.size)) { opening in
                 if let page = opening.page {
@@ -225,7 +232,7 @@ struct ReaderNoteSheet: View {
     private var content: some View {
         switch note.content {
         case .footnote:
-            BookInlineText(text: footnoteText, font: .body)
+            BookInlineText(text: footnoteText, bodySize: bodySize)
                 .tint(.lampLink)
                 .textSelection(.enabled)
         case .crossReference(_, let crossReference):
