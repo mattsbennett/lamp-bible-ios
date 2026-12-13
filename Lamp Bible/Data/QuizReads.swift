@@ -43,7 +43,7 @@ enum QuizReads {
         // Decode the phone record directly. The compiled column is nullable
         // and an omitted questions_per_reading must remain unknown.
         let fetch = { (db: Database) throws -> [QuizModule] in
-            var query = QuizModule.order(Column("name"))
+            var query = QuizModule.order(Column("name"), Column("id"))
             if let planId { query = query.filter(Column("plan_id") == planId) }
             return try query.fetchAll(db)
         }
@@ -56,10 +56,17 @@ enum QuizReads {
             guard store.isClaimed(.quiz) else { return try store.read(fetch) }
             var modules: [QuizModule] = []
             for file in try store.phone.installedModules() where file.module.kind == .quiz {
-                modules += try store.phone.read(moduleID: file.module.id, kind: .quiz, fetch)
+                do {
+                    modules += try store.phone.read(moduleID: file.module.id, kind: .quiz, fetch)
+                } catch LampLibraryError.moduleNotFound {
+                    // Sync can remove a file after the listing was published.
+                    continue
+                }
             }
-            // Match ORDER BY name (SQLite BINARY), including accented names.
-            return modules.sorted { $0.name.utf8.lexicographicallyPrecedes($1.name.utf8) }
+            // Match ORDER BY name, id (SQLite BINARY), including accented names.
+            return modules.sorted {
+                (LampExactID($0.name), LampExactID($0.id)) < (LampExactID($1.name), LampExactID($1.id))
+            }
         }
     }
 
@@ -147,7 +154,7 @@ enum QuizReads {
     /// Search needs only these columns, including for older quiz headers.
     static func searchedModules(in db: Database) throws -> [LampSearchedModule] {
         guard try db.tableExists("quiz_modules") else { return [] }
-        return try Row.fetchAll(db, sql: "SELECT id, name FROM quiz_modules ORDER BY name")
+        return try Row.fetchAll(db, sql: "SELECT id, name FROM quiz_modules ORDER BY name, id")
             .map { LampSearchedModule(id: $0["id"], name: $0["name"]) }
     }
 }
