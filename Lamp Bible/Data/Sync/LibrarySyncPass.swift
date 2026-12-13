@@ -1655,9 +1655,11 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         // Quizzes neither, and they keep no file of their own: each is held
         // at the path its id spells, as the compiler names the file. Core
         // honours that only where an install was recorded there.
-        let quizzes = try database.getAllQuizModules().map {
-            (ModuleType.quiz, $0.id, "\($0.id).lamp", String?.none)
-        }
+        // Inventory needs only IDs. Decoding QuizModule here would fail
+        // before preflight could report a legacy NULL age_groups_json.
+        let quizzes = try database.read { db in
+            try String.fetchAll(db, sql: "SELECT id FROM quiz_modules ORDER BY name")
+        }.map { (ModuleType.quiz, $0, "\($0).lamp", String?.none) }
         let others = try database.registry.getAllModules().compactMap { module -> (ModuleType, String, String, String?)? in
             guard !module.isEditable, module.type != .translation, !module.filePath.isEmpty else { return nil }
             return (module.type, module.id, module.filePath, module.fileHash)

@@ -1,47 +1,101 @@
 import Foundation
 import GRDB
 import LampModuleKit
+import os
 
 /// Reconstruct one compiled module from the rows copyCompiled landed.
 enum ModuleRebuild {
     enum Failure: Error {
         case unsupportedTable(ModuleType, String)
         case missingModule(String)
+        case notRebuildable(ModuleType, String, String)
+    }
+
+    static let temporaryRoot = FileManager.default.temporaryDirectory
+        .appendingPathComponent("ModuleRebuild", isDirectory: true)
+    private static let worker = DispatchQueue(label: "Lamp.ModuleRebuild", qos: .utility)
+
+    /// Called under the conversion gate to discard files left by a killed process.
+    static func clearTemporaryFiles() throws {
+        do { try FileManager.default.removeItem(at: temporaryRoot) }
+        catch CocoaError.fileNoSuchFile { }
+    }
+
+    static func missingAgeGroups(_ id: String, in db: Database, schema: String) throws -> Bool {
+        try Bool.fetchOne(db, sql: """
+            SELECT EXISTS(SELECT 1 FROM \(schema.quotedDatabaseIdentifier).quiz_modules
+                          WHERE id = ? AND age_groups_json IS NULL)
+            """, arguments: [id]) == true
+    }
+
+    static func duplicateQuestions(_ id: String, in db: Database, schema: String) throws -> Bool {
+        try Bool.fetchOne(db, sql: """
+            SELECT EXISTS(SELECT 1 FROM \(schema.quotedDatabaseIdentifier).quiz_questions
+                          WHERE quiz_module_id = ?
+                          GROUP BY quiz_module_id, day, sv, ev, age_group, question_index
+                          HAVING COUNT(*) > 1)
+            """, arguments: [id]) == true
     }
 
     /// The closed database and any sidecars live only for the duration of the call.
+    /// Only code-owned SQL expressions belong in selecting, keyed by table then column.
     static func withDatabase<Result>(
-        kind: ModuleType, moduleID: String, from storeURL: URL,
+        kind: ModuleType, moduleID: String, from storeURL: URL, asSeries: Bool = false,
+        selecting: [String: [String: String]] = [:],
         _ use: (URL) async throws -> Result
     ) async throws -> Result {
         let files = FileManager.default
-        let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        let folder = temporaryRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try files.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? files.removeItem(at: folder) }
-
         let url = folder.appendingPathComponent("module.sqlite")
-        let compiler = LampModuleCompiler()
-        try compiler.makeEmptyDatabase(kind: kind, moduleID: moduleID, at: url)
-        try copy(kind: kind, moduleID: moduleID, from: storeURL, to: url)
-        try compiler.finishDatabase(at: url)
+
+        // Dispatch and GRDB callbacks have no current Swift task. Forward
+        // cancellation and wait for the writer to close before removing files.
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                worker.async {
+                    continuation.resume(with: Swift.Result {
+                        let compiler = LampModuleCompiler()
+                        try compiler.makeEmptyDatabase(kind: kind, moduleID: moduleID, at: url, asSeries: asSeries)
+                        try copy(kind: kind, moduleID: moduleID, from: storeURL, to: url, selecting: selecting) {
+                            if cancelled.withLock({ $0 }) { throw CancellationError() }
+                        }
+                        try compiler.finishDatabase(at: url)
+                    })
+                }
+            }
+        } onCancel: {
+            cancelled.withLock { $0 = true }
+        }
+        try Task.checkCancellation()
         return try await use(url)
     }
 
-    private static func copy(kind: ModuleType, moduleID: String, from storeURL: URL, to url: URL) throws {
+    static func copy(
+        kind: ModuleType, moduleID: String, from storeURL: URL, to url: URL,
+        selecting: [String: [String: String]], checkCancellation: () throws -> Void
+    ) throws {
         // ATTACH would otherwise create an empty store at a missing path.
         guard storeURL.isFileURL, FileManager.default.fileExists(atPath: storeURL.path) else {
             throw CocoaError(.fileNoSuchFile, userInfo: [NSFilePathErrorKey: storeURL.path])
         }
-        let queue = try DatabaseQueue(path: url.path)
+        var configuration = Configuration()
+        configuration.busyMode = .timeout(5)
+        let queue = try DatabaseQueue(path: url.path, configuration: configuration)
         try queue.writeWithoutTransaction { db in
             try db.execute(sql: "PRAGMA main.journal_mode = DELETE")
             try db.execute(sql: "ATTACH DATABASE ? AS phone", arguments: [storeURL.path])
             // A deferred transaction writes only main and holds one WAL read
             // snapshot of the phone across the header and all its children.
             try db.inTransaction(.deferred) {
-                for shape in LampModuleCompiledSchema.tables(for: kind) {
-                    try insert(shape, kind: kind, moduleID: moduleID, in: db)
+                for (index, shape) in LampModuleCompiledSchema.tables(for: kind).enumerated() {
+                    try checkCancellation()
+                    try insert(shape, kind: kind, moduleID: moduleID, selecting: selecting[shape.table] ?? [:], in: db)
+                    if index == 0, db.changesCount != 1 { throw Failure.missingModule(moduleID) }
                 }
+                try checkCancellation()
                 return .commit
             }
         }
@@ -49,7 +103,8 @@ enum ModuleRebuild {
     }
 
     private static func insert(
-        _ shape: LampModuleTableShape, kind: ModuleType, moduleID: String, in db: Database
+        _ shape: LampModuleTableShape, kind: ModuleType, moduleID: String,
+        selecting: [String: String], in db: Database
     ) throws {
         guard let landing = CompiledModuleLanding.table(shape.table, of: kind) else {
             throw Failure.unsupportedTable(kind, shape.table)
@@ -57,24 +112,26 @@ enum ModuleRebuild {
         let selection: String
         switch (kind, shape.table) {
         case (.quiz, "quiz_modules"):
-            // Leave an unknown questions_per_reading NULL. The compiled
-            // NOT NULL constraint refuses a phone row missing age_groups_json.
+            if try missingAgeGroups(moduleID, in: db, schema: "phone") {
+                throw Failure.notRebuildable(kind, moduleID, "age_groups_json")
+            }
             selection = "WHERE id = ?"
         case (.quiz, "quiz_questions"):
+            if try duplicateQuestions(moduleID, in: db, schema: "phone") {
+                throw Failure.notRebuildable(kind, moduleID, "question_index")
+            }
             // The new file assigns its own IDs in the original question order.
             selection = "WHERE quiz_module_id = ? ORDER BY id"
         default:
             throw Failure.unsupportedTable(kind, shape.table)
         }
 
-        let columns = shape.columns.filter { landing.notKept[$0] == nil }
-            .map(\.quotedDatabaseIdentifier).joined(separator: ", ")
+        let names = shape.columns.filter { landing.notKept[$0] == nil || selecting[$0] != nil }
+        let columns = names.map(\.quotedDatabaseIdentifier).joined(separator: ", ")
+        let expressions = names.map { selecting[$0] ?? $0.quotedDatabaseIdentifier }.joined(separator: ", ")
         try db.execute(sql: """
             INSERT INTO main.\(shape.table.quotedDatabaseIdentifier) (\(columns))
-            SELECT \(columns) FROM phone.\(landing.destination.quotedDatabaseIdentifier) \(selection)
+            SELECT \(expressions) FROM phone.\(landing.destination.quotedDatabaseIdentifier) \(selection)
             """, arguments: [moduleID])
-        if shape.table == "quiz_modules", db.changesCount != 1 {
-            throw Failure.missingModule(moduleID)
-        }
     }
 }

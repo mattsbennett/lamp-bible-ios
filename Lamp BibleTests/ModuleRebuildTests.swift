@@ -16,8 +16,15 @@ final class ModuleRebuildTests: XCTestCase {
             guard result.kind == .quiz else { return }
             try LampZlib.decompress(fileAt: result.outputURL, to: folder.appendingPathComponent(result.moduleID))
         }
+        try addRichQuiz(at: folder.appendingPathComponent("rich"), to: store)
+        // data_version is comparable only on the same connection, including in WAL mode.
+        let observer = try DatabaseQueue(path: store.fileURL.path)
+        func version() throws -> Int {
+            try observer.read { try XCTUnwrap(Int.fetchOne($0, sql: "PRAGMA data_version")) }
+        }
+        let before = try version()
         let library = LampLibrary(rootURL: folder.appendingPathComponent("Library"), bundledModulesArchiveURL: nil)
-        for (id, word) in [("practice", "earth"), ("review", "beginning")] {
+        for (id, word) in [("practice", "earth"), ("review", "beginning"), ("rich", "light")] {
             let original = folder.appendingPathComponent(id)
             let temporary = try await ModuleRebuild.withDatabase(kind: .quiz, moduleID: id, from: store.fileURL) { url in
                 try self.checkQuiz(url, against: original, store: store, id: id, word: word)
@@ -26,7 +33,44 @@ final class ModuleRebuildTests: XCTestCase {
                 XCTAssertEqual(installed.module.kind, .quiz)
                 return url
             }
+            XCTAssertEqual(try version(), before, id)
+            XCTAssertEqual(temporary.deletingLastPathComponent().deletingLastPathComponent().standardizedFileURL.path,
+                           ModuleRebuild.temporaryRoot.standardizedFileURL.path)
             XCTAssertFalse(FileManager.default.fileExists(atPath: temporary.deletingLastPathComponent().path))
+        }
+    }
+
+    // The JSON compiler requires a nonempty theme. A compiled file can
+    // still hold an empty one, so populate core's schema directly.
+    private func addRichQuiz(at url: URL, to store: ModuleDatabase) throws {
+        let compiler = LampModuleCompiler()
+        try compiler.makeEmptyDatabase(kind: .quiz, moduleID: "rich", at: url)
+        let queue = try DatabaseQueue(path: url.path)
+        try queue.write { db in
+            try db.execute(sql: #"""
+                INSERT INTO quiz_modules (id, plan_id, name, questions_per_reading, age_groups_json)
+                VALUES ('rich', 'start', 'Creation', 1,
+                        '[{"id":"adult","label":"Adult","ageRange":"18+"},{"id":"child","label":"Child","ageRange":"6-9"}]');
+                INSERT INTO quiz_questions
+                    (quiz_module_id, day, sv, ev, age_group, question_index, question_json, answer_json, theme)
+                VALUES
+                    ('rich', 2, 1001003, 1001005, 'adult', 0, '"What is אוֹר 🌅?"', '"Light 🌅 אוֹר"', ''),
+                    ('rich', 2, 1001003, 1001005, 'child', 0, '"What came first?"', '"Day"', 'creation'),
+                    ('rich', 1, 1001001, 1001002, 'adult', 0, '"Who created?"', '"God"', 'creation'),
+                    ('rich', 1, 1001001, 1001002, 'child', 0, '"What was dark?"', '"The deep"', 'creation');
+                """#)
+        }
+        try queue.close()
+        try compiler.finishDatabase(at: url)
+        try store.writeWithoutTransaction { db in
+            try db.execute(sql: "ATTACH DATABASE ? AS compiled", arguments: [url.path])
+            defer { try? db.execute(sql: "DETACH DATABASE compiled") }
+            try db.inTransaction {
+                for shape in LampModuleCompiledSchema.tables(for: .quiz) {
+                    try ModuleSyncManager.copyCompiled(shape.table, of: .quiz, from: "compiled", order: "id", in: db)
+                }
+                return .commit
+            }
         }
     }
 
@@ -55,7 +99,7 @@ final class ModuleRebuildTests: XCTestCase {
             let count = try Int.fetchOne(db, sql: "SELECT questions_per_reading FROM main.quiz_modules")
             XCTAssertEqual(count, id == "review" ? nil : 1)
             let ids = try Int.fetchAll(db, sql: "SELECT id FROM main.quiz_questions ORDER BY id")
-            XCTAssertEqual(ids, id == "review" ? [1, 2] : [1])
+            XCTAssertEqual(ids, id == "rich" ? [1, 2, 3, 4] : (id == "review" ? [1, 2] : [1]))
             let hits = try ModuleSearch.quizResults(
                 in: db, source: "user", query: LampSearchQuery(word), filter: ModuleSearchFilter(), limit: 10
             )
@@ -69,13 +113,80 @@ final class ModuleRebuildTests: XCTestCase {
         try store.write { db in
             try db.execute(sql: "UPDATE quiz_modules SET age_groups_json = NULL WHERE id = 'review'")
         }
+        try await assertRefused(store, column: "age_groups_json")
+    }
+
+    func testDuplicateQuizQuestionIsRefused() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        try store.write { db in
+            try db.execute(sql: "UPDATE quiz_questions SET question_index = 0 WHERE quiz_module_id = 'review'")
+        }
+        try await assertRefused(store, column: "question_index")
+    }
+
+    private func assertRefused(_ store: ModuleDatabase, column: String) async throws {
+        let files = FileManager.default
+        let root = ModuleRebuild.temporaryRoot
+        try files.createDirectory(at: root, withIntermediateDirectories: true)
+        let before = try files.contentsOfDirectory(atPath: root.path).sorted()
         do {
             try await ModuleRebuild.withDatabase(kind: .quiz, moduleID: "review", from: store.fileURL) { _ in
-                XCTFail("A quiz missing age groups cannot be rebuilt")
+                XCTFail("Handed off an invalid quiz")
             }
-        } catch let error as GRDB.DatabaseError {
-            XCTAssertEqual(error.extendedResultCode, .SQLITE_CONSTRAINT_NOTNULL)
-            XCTAssertTrue(error.message?.contains("quiz_modules.age_groups_json") == true)
+        } catch ModuleRebuild.Failure.notRebuildable(let kind, let id, let reason) {
+            XCTAssertEqual(kind, .quiz)
+            XCTAssertEqual(id, "review")
+            XCTAssertEqual(reason, column)
+        }
+        XCTAssertEqual(try files.contentsOfDirectory(atPath: root.path).sorted(), before)
+    }
+
+    func testMissingHeaderIsRefused() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        do {
+            try await ModuleRebuild.withDatabase(kind: .quiz, moduleID: "absent", from: store.fileURL) { _ in
+                XCTFail("Handed off a database without a header")
+            }
+        } catch ModuleRebuild.Failure.missingModule("absent") {}
+    }
+
+    func testSelectionAndBusyTimeout() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        try await ModuleRebuild.withDatabase(kind: .quiz, moduleID: "practice", from: store.fileURL, selecting: [
+            "quiz_modules": ["name": "upper(name)"],
+            "quiz_questions": ["theme": "CAST((SELECT timeout FROM pragma_busy_timeout) AS TEXT)"]
+        ]) { url in
+            let queue = try DatabaseQueue(path: url.path)
+            try await queue.read { db in
+                XCTAssertEqual(try String.fetchOne(db, sql: "SELECT name FROM quiz_modules"), "PRACTICE")
+                XCTAssertEqual(try String.fetchOne(db, sql: "SELECT theme FROM quiz_questions"), "5000")
+            }
+        }
+    }
+
+    func testSeriesFlagReachesCompiler() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        do {
+            try await ModuleRebuild.withDatabase(kind: .quiz, moduleID: "review", from: store.fileURL, asSeries: true) { _ in
+                XCTFail("Only commentary can be a series")
+            }
+        } catch ModuleCompilationError.invalidValue(path: "asSeries", expected: _) {}
+    }
+
+    func testCancellationBetweenTablesRollsBackHeader() throws {
+        let store = try UserModulesFixture.settled(in: self)
+        let url = store.documentsURL.appendingPathComponent("cancel.sqlite")
+        try LampModuleCompiler().makeEmptyDatabase(kind: .quiz, moduleID: "review", at: url)
+        var checks = 0
+        // Reaching the second INSERT would instead throw an SQL error.
+        XCTAssertThrowsError(try ModuleRebuild.copy(kind: .quiz, moduleID: "review", from: store.fileURL, to: url,
+                                                   selecting: ["quiz_questions": ["theme": "no_such_function()"]]) {
+            checks += 1
+            if checks == 2 { throw CancellationError() }
+        }) { XCTAssertTrue($0 is CancellationError) }
+        let queue = try DatabaseQueue(path: url.path)
+        try queue.read { db in
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM quiz_modules"), 0)
         }
     }
 }
