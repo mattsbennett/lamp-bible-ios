@@ -276,14 +276,16 @@ class ModuleSearch {
 
         // Reading plans and quizzes, the bundled ones and the user's; a user's
         // copy stands in for a bundled one of the same ID.
-        var plans: [String: SearchableModule] = [:]
-        for plan in (try? BundledModuleDatabase.shared.getAllPlans()) ?? [] {
-            plans[plan.id] = SearchableModule(id: plan.id, name: plan.name, type: .plan, isBundled: true)
+        var plans: [LampExactID: SearchableModule] = [:]
+        for plan in (try? PlanReads.bundled.getAllPlans()) ?? [] {
+            plans[LampExactID(plan.id)] = SearchableModule(id: plan.id, name: plan.name, type: .plan, isBundled: true)
         }
-        for plan in (try? database.getAllPlans()) ?? [] {
-            plans[plan.id] = SearchableModule(id: plan.id, name: plan.name, type: .plan, isBundled: false)
+        for plan in (try? database.plans.getAllPlans()) ?? [] {
+            plans[LampExactID(plan.id)] = SearchableModule(id: plan.id, name: plan.name, type: .plan, isBundled: false)
         }
-        modules.append(contentsOf: plans.values.sorted { $0.name < $1.name })
+        modules.append(contentsOf: plans.values.sorted {
+            ($0.name, LampExactID($0.id)) < ($1.name, LampExactID($1.id))
+        })
         // Like dictionary filtering, quiz identity follows SQLite's bytes.
         // A canonically equivalent ID must not displace a different quiz.
         var quizzes: [LampExactID: SearchableModule] = [:]
@@ -1224,13 +1226,13 @@ class ModuleSearch {
     /// Reading plans by their name, author and descriptions, the bundled ones
     /// and the user's, searched by core as the Mac searches its own.
     private func searchPlans(query: String, filter: ModuleSearchFilter, limit: Int) throws -> [ModuleSearchResult] {
-        var plans: [String: Plan] = [:]
-        for plan in (try? BundledModuleDatabase.shared.getAllPlans()) ?? [] { plans[plan.id] = plan }
-        for plan in try database.getAllPlans() { plans[plan.id] = plan }
+        var plans: [LampExactID: Plan] = [:]
+        for plan in (try? PlanReads.bundled.getAllPlans()) ?? [] { plans[LampExactID(plan.id)] = plan }
+        for plan in try database.plans.getAllPlans() { plans[LampExactID(plan.id)] = plan }
+        let chosen = filter.moduleIds.map { Set($0.map(LampExactID.init)) }
         let searched = plans.values
-            .filter { filter.moduleIds?.contains($0.id) ?? true }
-            .sorted { $0.name < $1.name }
-        let authors = Dictionary(searched.map { ($0.id, $0.author) }, uniquingKeysWith: { first, _ in first })
+            .filter { chosen?.contains(LampExactID($0.id)) != false }
+            .sorted { ($0.name, LampExactID($0.id)) < ($1.name, LampExactID($1.id)) }
         return LampModuleSearch.plans(
             searched.map { plan in
                 LampSearchedPlan(
@@ -1243,7 +1245,7 @@ class ModuleSearch {
             ModuleSearchResult(
                 id: hit.id,
                 moduleId: hit.moduleID,
-                moduleName: (authors[hit.moduleID] ?? nil) ?? "Reading Plan",
+                moduleName: hit.subtitle ?? "Reading Plan",
                 moduleType: .plan,
                 title: hit.title,
                 snippet: hit.snippet,

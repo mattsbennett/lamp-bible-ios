@@ -3193,6 +3193,8 @@ struct Plan: Codable, FetchableRecord, PersistableRecord, Identifiable {
         case readingsPerDay = "readings_per_day"
     }
 
+    var exactID: LampExactID { LampExactID(id) }
+
     /// Get the plan day number for a given date (handles leap year adjustment)
     func getPlanDay(date: Date) -> Int {
         let year = Calendar.iso8601.component(.year, from: date)

@@ -7,6 +7,7 @@
 
 import Foundation
 import LampCore
+import LampModuleKit
 
 class PlanMetaData {
     let id: String
@@ -166,7 +167,7 @@ final class PlanMetaDataCache {
     static let shared = PlanMetaDataCache()
 
     private struct Key: Hashable {
-        let planId: String
+        let planId: LampExactID
         let dayNum: Int
         let year: Int
         let translationId: String
@@ -183,7 +184,7 @@ final class PlanMetaDataCache {
 
     func metaData(for plan: Plan, date: Date, userSettings: UserSettings) -> PlanMetaData {
         let key = Key(
-            planId: plan.id,
+            planId: LampExactID(plan.id),
             dayNum: plan.getPlanDay(date: date),
             year: Calendar.iso8601.component(.year, from: date),
             translationId: userSettings.readerTranslation,

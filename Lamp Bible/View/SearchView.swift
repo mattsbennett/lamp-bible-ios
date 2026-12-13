@@ -4263,23 +4263,19 @@ struct TranslationSearchPreviewSheet: View {
 struct PlanSearchResultSheet: View {
     let planId: String
     @Environment(\.dismiss) private var dismiss
-    /// Set before the view appears, so opening the sheet changes nothing.
-    @State private var isFollowed: Bool
+    @State private var loaded: (id: LampExactID, plan: Plan?)?
+    @State private var isFollowed = false
 
-    init(planId: String) {
-        self.planId = planId
-        _isFollowed = State(initialValue: UserDatabase.shared.getSettings().isPlanSelected(planId))
-    }
-
-    private var plan: Plan? {
-        if let plan = (try? ModuleDatabase.shared.getPlan(id: planId)) ?? nil { return plan }
-        return (try? BundledModuleDatabase.shared.getAllPlans())?.first { $0.id == planId }
+    @concurrent nonisolated static func loadPlan(id: String, database: ModuleDatabase? = nil) async -> Plan? {
+        ReadingPlanLibrary.plan(id: id, database: database ?? .shared)
     }
 
     var body: some View {
         NavigationStack {
             List {
-                if let plan {
+                if loaded?.id != LampExactID(planId) {
+                    ProgressView()
+                } else if let plan = loaded?.plan {
                     Section {
                         VStack(alignment: .leading, spacing: 6) {
                             Text(plan.name).font(.title3.weight(.semibold))
@@ -4312,6 +4308,14 @@ struct PlanSearchResultSheet: View {
                     Button("Close", systemImage: "xmark") { dismiss() }.labelStyle(.iconOnly)
                 }
             }
+        }
+        .task(id: LampExactID(planId)) {
+            let plan = await Self.loadPlan(id: planId)
+            let id = planId
+            let followed = await Task.detached { UserDatabase.shared.getSettings().isPlanSelected(id) }.value
+            guard !Task.isCancelled else { return }
+            isFollowed = followed
+            loaded = (LampExactID(id), plan)
         }
         .presentationDetents([.medium, .large])
     }

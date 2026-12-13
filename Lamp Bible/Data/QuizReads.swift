@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import GRDB
 import LampCore
@@ -167,42 +166,5 @@ struct QuizSearchPosition: Comparable {
 
     static func < (lhs: Self, rhs: Self) -> Bool {
         (lhs.day, lhs.sv, lhs.group, lhs.index) < (rhs.day, rhs.sv, rhs.group, rhs.index)
-    }
-}
-
-/// Conversion compares both stores before it can claim the kind. Keep these
-/// checks on the caller's snapshot, including the transaction that flips it.
-enum QuizInventory {
-    static func matches(_ ids: [LampExactID], in db: Database) throws -> Bool {
-        try String.fetchAll(db, sql: "SELECT id FROM quiz_modules ORDER BY id").map(LampExactID.init) == ids
-            && Int.fetchOne(db, sql: """
-                SELECT COUNT(*) FROM quiz_modules q WHERE q.id IN
-                (SELECT id FROM modules UNION ALL SELECT id FROM translations UNION ALL SELECT id FROM plans)
-                """) == 0
-    }
-
-    // The old store can be reimported between passes without changing either
-    // the registry ID or the number of questions. Bind cached work to its rows.
-    static func fingerprint(_ kind: ModuleType, id: String, in db: Database) throws -> String {
-        guard kind == .quiz, let header = try QuizModule.fetchOne(db, key: id) else { throw LibraryConversion.Failure.changed }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .sortedKeys
-        var hash = SHA256()
-        hash.update(data: try encoder.encode(header))
-        let rows = try QuizQuestion.filter(Column("quiz_module_id") == id).order(Column("id")).fetchCursor(db)
-        while let row = try rows.next() { hash.update(data: try encoder.encode(row)) }
-        return Data(hash.finalize()).base64EncodedString()
-    }
-
-    static func checkCounts(in database: ModuleDatabase, phone: PhoneLibrary, kind: ModuleType, id: String) throws {
-        guard kind == .quiz else { throw LibraryConversion.Failure.unsupported }
-        let counts = try database.read { db in
-            (headers: try QuizModule.filter(Column("id") == id).fetchCount(db),
-             questions: try QuizQuestion.filter(Column("quiz_module_id") == id).fetchCount(db))
-        }
-        try phone.read(moduleID: id, kind: kind) { db in
-            guard try QuizModule.fetchCount(db) == counts.headers, try QuizModule.fetchOne(db, key: id) != nil,
-                  try QuizQuestion.fetchCount(db) == counts.questions else { throw LibraryConversion.Failure.counts }
-        }
     }
 }

@@ -5,12 +5,13 @@
 //  Created by Matthew Bennett on 2023-11-04.
 //
 import SwiftUI
+import LampModuleKit
 
 /// The inputs that actually change plan metadata. Anything else (marking a
 /// reading complete, changing the reader count, a sync touching an unrelated
 /// column) shouldn't trigger a rebuild.
 private struct PlanMetaDataInputs: Equatable {
-    let planIds: [String]
+    let planIds: [LampExactID]
     let translationId: String
     let wpm: Double
     let date: Date
@@ -24,13 +25,13 @@ struct PlanView: View {
     @State private var date = Date.now
     @State private var plansMetaData: PlansMetaData = PlansMetaData(plans: [], date: Date.now, userSettings: UserSettings())
     @State private var plans: [Plan] = []
-    @State private var isLoaded = false
     /// Inputs whose metadata was built from readable databases. Recorded only
     /// on success, so a build that raced a database opening is retried.
     @State private var metaDataInputs: PlanMetaDataInputs?
     /// Inputs currently being built, so concurrent refreshes don't duplicate work.
     @State private var buildingMetaDataInputs: PlanMetaDataInputs?
     @State private var metaDataRetryCount = 0
+    @State private var settingsGeneration = 0
     @State private var showingDeckLibrary = false
     @State private var deckImportError: String?
     @Environment(\.colorScheme) var colorScheme
@@ -56,14 +57,12 @@ struct PlanView: View {
         GeometryReader { geometry in
             NavigationStack {
                 mainContent(geometry: geometry)
-                    .task {
-                        guard !isLoaded else { return }
-                        isLoaded = true
-                        plans = ReadingPlanLibrary.allPlans()
-                        refreshMetaData()
-                    }
-                    .onChange(of: planViewRefreshId) {
-                        plans = ReadingPlanLibrary.allPlans()
+                    .task(id: planViewRefreshId) {
+                        let loaded = await Task.detached(priority: .userInitiated) {
+                            ReadingPlanLibrary.allPlans()
+                        }.value
+                        guard !Task.isCancelled else { return }
+                        plans = loaded
                         refreshMetaData()
                     }
                     .onReceive(NotificationCenter.default.publisher(for: .userDatabaseDidChange)) { _ in
@@ -179,14 +178,23 @@ struct PlanView: View {
     /// on actually moved. The build itself queries the bundled database once per
     /// reading, so it runs off the main thread.
     private func refreshMetaData() {
-        let settings = UserDatabase.shared.getSettings()
+        settingsGeneration &+= 1
+        let generation = settingsGeneration
+        Task {
+            let settings = await Task.detached(priority: .userInitiated) { UserDatabase.shared.getSettings() }.value
+            guard generation == settingsGeneration else { return }
+            refreshMetaData(using: settings)
+        }
+    }
+
+    private func refreshMetaData(using settings: UserSettings) {
         userSettings = settings
 
         // Metadata is only ever displayed for selected plans, so don't build the
         // rest.
         let selectedPlans = plans.filter { settings.isPlanSelected($0.id) }
         let inputs = PlanMetaDataInputs(
-            planIds: selectedPlans.map(\.id),
+            planIds: selectedPlans.map(\.exactID),
             translationId: settings.readerTranslation,
             wpm: settings.planWpm,
             date: date
@@ -357,7 +365,7 @@ struct PlanView: View {
             ScrollViewReader { proxy in
                 VStack(alignment: .leading, spacing: 0) {
                     plansHeader
-                    ForEach(plans) { plan in
+                    ForEach(plans, id: \.exactID) { plan in
                         planSection(plan: plan, geometry: geometry, proxy: proxy)
                     }
                     Spacer(minLength: 24)
@@ -403,7 +411,7 @@ struct PlanView: View {
         // Metadata can lag a plan-list change by a frame, so tolerate a miss
         // instead of trapping.
         if userSettings.isPlanSelected(plan.id),
-           let planMetaData = plansMetaData.planMetaData.first(where: { $0.id == plan.id }) {
+           let planMetaData = plansMetaData.planMetaData.first(where: { LampExactID.same($0.id, plan.id) }) {
             let readings = planMetaData.readingMetaData
 
             Color.clear.frame(height: 0).id(plan.name)

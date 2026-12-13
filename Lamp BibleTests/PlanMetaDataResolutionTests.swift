@@ -31,7 +31,7 @@ final class PlanMetaDataResolutionTests: XCTestCase {
     }
 
     func testTheMetaDataCacheRetriesUnresolvedBuildsAndReusesResolvedOnes() throws {
-        let plan = try XCTUnwrap(BundledModuleDatabase.shared.getAllPlans().first)
+        let plan = try XCTUnwrap(PlanReads.bundled.getAllPlans().first)
         let date = try XCTUnwrap(Calendar.iso8601.date(from:
             DateComponents(year: 2026, month: 1, day: 1)))
         var settings = UserSettings()

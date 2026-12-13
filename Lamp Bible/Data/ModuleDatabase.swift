@@ -3974,59 +3974,6 @@ class ModuleDatabase {
 
     // MARK: - Plan Queries (User Plans)
 
-    /// Get all user plans
-    func getAllPlans() throws -> [Plan] {
-        try dbQueue.read { db in
-            try Plan.order(Column("name")).fetchAll(db)
-        }
-    }
-
-    /// Plans taken in from a file, with that file: what the library holds of
-    /// them. A plan keeps its file in its own row, as a translation does,
-    /// and has no row in `modules`.
-    func installedPlanFiles() throws -> [(id: String, filePath: String, fileHash: String?)] {
-        try dbQueue.read { db in
-            try Row.fetchAll(db, sql: """
-                SELECT id, file_path, file_hash FROM plans
-                WHERE file_path IS NOT NULL AND file_path != ''
-                """).map { (id: $0["id"], filePath: $0["file_path"], fileHash: $0["file_hash"]) }
-        }
-    }
-
-    /// Get a specific plan by ID
-    func getPlan(id: String) throws -> Plan? {
-        try dbQueue.read { db in
-            try Plan.fetchOne(db, key: id)
-        }
-    }
-
-    /// Get a plan day for a specific plan and day number
-    func getPlanDay(planId: String, day: Int) throws -> PlanDay? {
-        try dbQueue.read { db in
-            try PlanDay
-                .filter(Column("plan_id") == planId)
-                .filter(Column("day") == day)
-                .fetchOne(db)
-        }
-    }
-
-    /// Get all days for a plan
-    func getPlanDays(planId: String) throws -> [PlanDay] {
-        try dbQueue.read { db in
-            try PlanDay
-                .filter(Column("plan_id") == planId)
-                .order(Column("day"))
-                .fetchAll(db)
-        }
-    }
-
-    /// Get the count of user plans
-    func getPlanCount() throws -> Int {
-        try dbQueue.read { db in
-            try Plan.fetchCount(db)
-        }
-    }
-
     /// Save a plan
     func savePlan(_ plan: Plan) throws {
         try dbQueue.write { db in

@@ -1361,10 +1361,10 @@ struct ModuleManagerView: View {
         snapshot.dictionarySeriesGroups += userDictGroups
 
         // Load plans from bundled database
-        snapshot.bundledPlans = (try? bundledDb.getAllPlans()) ?? []
+        snapshot.bundledPlans = (try? PlanReads.bundled.getAllPlans()) ?? []
 
         // Load user plans from user database
-        snapshot.userPlans = (try? database.getAllPlans()) ?? []
+        snapshot.userPlans = (try? database.plans.getAllPlans()) ?? []
 
         // Load quizzes from bundled database
         do {

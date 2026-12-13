@@ -42,14 +42,22 @@ final class XcodeProjectSourcesTests: XCTestCase {
     /// Count actual calls in the parity exercise, not a second hand-written
     /// list of names. Include extensions and flag overloads for explicit coverage.
     func testEveryQuizAccessorHasAParityCall() throws {
+        try checkParityCalls("QuizReads")
+    }
+
+    func testEveryPlanAccessorHasAParityCall() throws {
+        try checkParityCalls("PlanReads")
+    }
+
+    private func checkParityCalls(_ facade: String) throws {
         let files = try swiftFiles(under: "Lamp Bible")
         var accessors: [String] = []
         for file in files {
             let text = try String(contentsOf: file, encoding: .utf8)
-            guard text.contains("QuizReads") else { continue }
+            guard text.contains(facade) else { continue }
             let source = try strippingTrivia(text)
             // Stop at the matching brace, including one-line extensions.
-            let declaration = try NSRegularExpression(pattern: #"\b(?:enum|struct|class|extension)\s+QuizReads\b[^{]*\{"#)
+            let declaration = try NSRegularExpression(pattern: #"\b(?:enum|struct|class|extension)\s+\#(facade)\b[^{]*\{"#)
             for match in declaration.matches(in: source, range: NSRange(source.startIndex..., in: source)) {
                 let start = try XCTUnwrap(Range(match.range, in: source)).upperBound
                 var depth = 1
@@ -59,24 +67,24 @@ final class XcodeProjectSourcesTests: XCTestCase {
                     return depth > 0
                 }
                 let visible = String(body).replacingOccurrences(
-                    of: #"\bprivate\s+func\s+(?:read|modules)\b"#, with: "", options: .regularExpression
+                    of: #"\bprivate\s+func\s+(?:read|modules|installedPlans)\b"#, with: "", options: .regularExpression
                 )
-                accessors += try quizSignatures(in: visible, declarations: true)
+                accessors += try accessorSignatures(in: visible, declarations: true)
             }
         }
-        let test = repositoryRoot.appendingPathComponent("Lamp BibleTests/QuizReadsTests.swift")
+        let test = repositoryRoot.appendingPathComponent("Lamp BibleTests/\(facade)Tests.swift")
         let source = try strippingTrivia(String(contentsOf: test, encoding: .utf8))
         let list = try XCTUnwrap(capture(#"private func answers\b.*?\n    \}"#, in: source, acrossLines: true).first?[0])
-        let calls = try quizSignatures(in: list, declarations: false)
+        let calls = try accessorSignatures(in: list, declarations: false)
         XCTAssertFalse(accessors.isEmpty)
-        XCTAssertEqual(accessors.sorted(), Set(calls).sorted(), "Exercise each QuizReads function in answers")
+        XCTAssertEqual(accessors.sorted(), Set(calls).sorted(), "Exercise each \(facade) function in answers")
     }
 
     // Compare full Swift names, including external labels and defaulted
     // arguments. Keep duplicate declarations so a type-only overload fails
     // closed until it has its own parity check.
-    private func quizSignatures(in source: String, declarations: Bool) throws -> [String] {
-        let prefix = declarations ? #"\bfunc\s+"# : #"\b(?:reads|QuizReads)\s*\.\s*"#
+    private func accessorSignatures(in source: String, declarations: Bool) throws -> [String] {
+        let prefix = declarations ? #"\bfunc\s+"# : #"\b(?:reads|QuizReads|PlanReads)\s*\.\s*"#
         let function = prefix + #"(\w+)\s*(?:<[^>]+>)?\s*\(((?:[^()]|\([^()]*\))*)\)"#
         return try capture(function, in: source).map { match in
             let arguments = match[2].trimmingCharacters(in: .whitespacesAndNewlines)
@@ -118,7 +126,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
             ]
         ]
         let files = try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared")
-        for file in files where !["QuizReads.swift", "ModuleRebuild.swift"].contains(file.lastPathComponent) {
+        for file in files where !["QuizReads.swift", "ModuleRebuild.swift", "ConversionInventory.swift"].contains(file.lastPathComponent) {
             var source = try String(contentsOf: file, encoding: .utf8)
             guard source.localizedCaseInsensitiveContains("quiz") || source.contains("database") else { continue }
             source = try strippingTrivia(source, keepingStrings: true)
@@ -126,6 +134,45 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 source = source.replacingOccurrences(of: allowed, with: "")
             }
             XCTAssertEqual(try quizBypasses(in: source), [], file.lastPathComponent)
+        }
+    }
+
+    func testPlanTablesAreReadOnlyThroughPlanReadsRebuildAndInventory() throws {
+        let exceptions: [String: [String]] = [
+            "ICloudModuleStorage.swift": [#""Plans","#],
+            "LibraryConversionPreflight.swift": [
+                "UNION ALL SELECT id, 'plan', 0 FROM plans",
+                #"size("plan_days", "plan_id", ["readings_json"])"#
+            ],
+            "ModuleDatabase.swift": [
+                #"("plans", .plan)"#, #"db.create(table: "plans""#, #"db.create(table: "plan_days""#,
+                #".references("plans""#, #"on: "plan_days""#, #"("plans", "source""#, #"("plans", "license""#,
+                "Plan.deleteOne"
+            ],
+            "ModuleModels.swift": [
+                #"tables.contains("plans")"#, #"tables.contains("plan_days")"#,
+                #"databaseTableName = "plans""#, #"databaseTableName = "plan_days""#
+            ],
+            "ModuleSyncManager.swift": [
+                "INSERT INTO plans", "INSERT INTO plan_days", "DELETE FROM plans", "DELETE FROM plan_days",
+                #"tableNames.contains("plans")"#, #"tableNames.contains("plan_days")"#,
+                #""plans", of: .plan"#, #""plan_days", of: .plan"#, #"(.plan, "plans")"#, #"(.plan, "plan_days")"#
+            ]
+        ]
+        let reads = [
+            #"(?i:\bplan_days\b|["`\[]plans["`\]]|\b(?:FROM|JOIN)\s+(?:[\w.]+\.)?plans\b)"#,
+            #"\bPlan(?:Day)?\s*\."#,
+            #":\s*(?:\[\s*Plan(?:Day)?\s*\]|Plan(?:Day)?\s*\?)\s*=\s*[^;}]*?\bfetch(?:All|One)\s*\("#
+        ]
+        let files = try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared")
+        for file in files where !["PlanReads.swift", "ModuleRebuild.swift", "ConversionInventory.swift"].contains(file.lastPathComponent) {
+            var source = try String(contentsOf: file, encoding: .utf8)
+            guard source.localizedCaseInsensitiveContains("plan") else { continue }
+            source = try strippingTrivia(source, keepingStrings: true)
+            for allowed in exceptions[file.lastPathComponent] ?? [] {
+                source = source.replacingOccurrences(of: allowed, with: "")
+            }
+            XCTAssertEqual(try capture(reads.joined(separator: "|"), in: source).map { $0[0] }, [], file.lastPathComponent)
         }
     }
 
@@ -170,8 +217,8 @@ final class XcodeProjectSourcesTests: XCTestCase {
             reads.question(in: db, id: 1) // reads.question(in: db, row: 1)
             /* reads.question(in: db, row: 2) */
             """)
-        XCTAssertEqual(try quizSignatures(in: declarations, declarations: true), ["question(in:id:)", "question(in:row:)"])
-        XCTAssertEqual(try quizSignatures(in: calls, declarations: false), ["question(in:id:)"])
+        XCTAssertEqual(try accessorSignatures(in: declarations, declarations: true), ["question(in:id:)", "question(in:row:)"])
+        XCTAssertEqual(try accessorSignatures(in: calls, declarations: false), ["question(in:id:)"])
     }
 
     /// Opening the writing may be the only read before sync replaces a

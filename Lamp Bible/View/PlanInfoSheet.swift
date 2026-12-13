@@ -10,6 +10,7 @@ import SwiftUI
 /// A plan at more length than its row in the plan list has room for.
 struct PlanInfoSheet: View {
     let plan: Plan
+    let isFollowed: Bool
     @Environment(\.dismiss) private var dismiss
 
     /// A made plan has only its short description.
@@ -23,7 +24,7 @@ struct PlanInfoSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     HStack(alignment: .center, spacing: 16) {
-                        LampPlanArtwork(planId: plan.id, size: 72, isFollowed: UserDatabase.shared.getSettings().isPlanSelected(plan.id))
+                        LampPlanArtwork(planId: plan.id, size: 72, isFollowed: isFollowed)
                         VStack(alignment: .leading, spacing: 4) {
                             Text(plan.name)
                                 .font(.title2.weight(.bold))
@@ -65,5 +66,5 @@ struct PlanInfoSheet: View {
 }
 
 #Preview {
-    PlanInfoSheet(plan: (try? BundledModuleDatabase.shared.getAllPlans().first) ?? Plan(id: "preview", name: "Preview Plan", planDescription: "A preview plan", author: "Author", fullDescription: "Full description"))
+    PlanInfoSheet(plan: Plan(id: "preview", name: "Preview Plan", planDescription: "A preview plan", author: "Author", fullDescription: "Full description"), isFollowed: false)
 }
