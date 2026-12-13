@@ -323,9 +323,10 @@ final class ReaderMarkerDrawingTests: XCTestCase {
 
     private struct HostedChapter: View {
         var reader: ChapterTextView
+        let width: CGFloat
 
         var body: some View {
-            reader.frame(width: 390, height: 900)
+            reader.frame(width: width, height: 900)
         }
     }
 
@@ -334,6 +335,7 @@ final class ReaderMarkerDrawingTests: XCTestCase {
         highlights: [Int: [HighlightEntry]] = [:],
         markers: [Int: [LampReaderFootnoteMarks.Insertion]],
         showsCrossReferences: Bool = true,
+        width: CGFloat = 390,
         onPositionsCalculated: (([Int: CGFloat]) -> Void)? = nil,
         onShowStrongs: @escaping (AnnotatedWord) -> Void = { _ in }
     ) async throws -> (UIWindow, UITextView, ChapterTextView.Coordinator) {
@@ -347,8 +349,8 @@ final class ReaderMarkerDrawingTests: XCTestCase {
         )
         let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
         let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: UIScreen.main.bounds)
-        window.frame = CGRect(x: 0, y: 0, width: 390, height: 900)
-        let hosting = UIHostingController(rootView: HostedChapter(reader: reader))
+        window.frame = CGRect(x: 0, y: 0, width: width, height: 900)
+        let hosting = UIHostingController(rootView: HostedChapter(reader: reader, width: width))
         window.rootViewController = hosting
         window.makeKeyAndVisible()
         hosting.view.layoutIfNeeded()
@@ -356,6 +358,101 @@ final class ReaderMarkerDrawingTests: XCTestCase {
         let textView = try XCTUnwrap(ReaderTaggedWordTests.findTextView(in: hosting.view))
         let coordinator = try XCTUnwrap(textView.delegate as? ChapterTextView.Coordinator)
         return (window, textView, coordinator)
+    }
+
+    #if DEBUG
+    func testChapterSizeCacheSurvivesLayoutAndScrollingAtWholeAndFractionalWidths() async throws {
+        let verses = (1...8).map { verse($0) }
+        for width: CGFloat in [390, 390.3] {
+            let (window, view, coordinator) = try await host(verses, markers: [:], width: width)
+            defer { window.isHidden = true }
+            let hosting = try XCTUnwrap(window.rootViewController as? UIHostingController<HostedChapter>)
+            let container = view.textContainer
+            let scale = view.contentScaleFactor
+            let expectedWidth = floor(width * scale) / scale
+            let insets = view.textContainerInset
+            let expectedContainer = CGSize(
+                width: expectedWidth - insets.left - insets.right, height: .greatestFiniteMagnitude
+            )
+
+            func layoutChapter() {
+                hosting.view.setNeedsLayout()
+                hosting.view.layoutIfNeeded()
+                view.setNeedsLayout()
+                view.layoutIfNeeded()
+            }
+
+            layoutChapter()
+            let measured = view.bounds.size
+            let misses = coordinator.sizeCacheMisses
+            XCTAssertGreaterThan(misses, 0)
+            XCTAssertEqual(measured.width, expectedWidth)
+            XCTAssertFalse(container.widthTracksTextView)
+
+            for scrolling in [false, true, false, true] {
+                if scrolling != hosting.rootView.reader.isUserScrolling {
+                    hosting.rootView.reader.isUserScrolling = scrolling
+                }
+                layoutChapter()
+                let state = "width \(width), scrolling \(scrolling)"
+                XCTAssertTrue(ReaderTaggedWordTests.findTextView(in: hosting.view) === view, state)
+                XCTAssertEqual(coordinator.parent.isUserScrolling, scrolling, state)
+                XCTAssertEqual(view.bounds.size, measured, state)
+                XCTAssertEqual(coordinator.sizeCacheMisses, misses, state)
+            }
+
+            XCTAssertEqual(container.size, expectedContainer, "width \(width)")
+            let layout = view.layoutManager
+            XCTAssertGreaterThan(layout.numberOfGlyphs, 0)
+            XCTAssertEqual(layout.glyphRange(for: container).upperBound, layout.numberOfGlyphs)
+
+            // SwiftUI can skip a measurement or round the proposal before it reaches us.
+            // Exercise the original fraction directly, including after a container reset.
+            let proposal = ProposedViewSize(width: width, height: 900)
+            func checkFit() {
+                let again = hosting.rootView.reader.measuredSize(
+                    for: proposal, uiView: view, coordinator: coordinator
+                )
+                XCTAssertEqual(again, measured, "width \(width)")
+                XCTAssertEqual(container.size, expectedContainer, "width \(width)")
+                XCTAssertEqual(coordinator.sizeCacheMisses, misses, "width \(width)")
+            }
+            checkFit()
+            container.size = CGSize(width: expectedContainer.width - 1, height: measured.height)
+            checkFit()
+            XCTAssertEqual(layout.glyphRange(for: container).upperBound, layout.numberOfGlyphs)
+        }
+    }
+    #endif
+
+    func testQueuedVersePositionsUseTheLatestFitAfterAContainerReset() async throws {
+        let first = expectation(description: "Initial verse positions")
+        let updated = expectation(description: "Verse positions after resizing")
+        var next: XCTestExpectation? = first
+        let (window, view, coordinator) = try await host(
+            (1...8).map { verse($0) }, markers: [:],
+            onPositionsCalculated: { _ in
+                next?.fulfill()
+                next = nil
+            }
+        )
+        defer { window.isHidden = true }
+        await fulfillment(of: [first], timeout: 5)
+        let original = coordinator.verseYPositions
+        XCTAssertEqual(original.count, 8)
+
+        // Two proposals share one queued calculation. The last fit is the
+        // original width, even if the live container shrinks before it runs.
+        next = updated
+        let reader = coordinator.parent
+        for width: CGFloat in [200, 390] {
+            _ = reader.measuredSize(
+                for: ProposedViewSize(width: width, height: 900), uiView: view, coordinator: coordinator
+            )
+        }
+        view.textContainer.size = CGSize(width: 90, height: CGFloat.greatestFiniteMagnitude)
+        await fulfillment(of: [updated], timeout: 5)
+        XCTAssertEqual(coordinator.verseYPositions, original)
     }
 
     /// With the marks hidden, a cached fit could narrow the 390-point

@@ -408,7 +408,7 @@ struct ChapterTextView: UIViewRepresentable {
     let onScrollToPosition: ((CGFloat) -> Void)?
     let onPositionsCalculated: (([Int: CGFloat]) -> Void)?
     // True while scrolling (drag OR deceleration)
-    let isUserScrolling: Bool
+    var isUserScrolling: Bool
     /// Verse currently being read aloud, highlighted so you can follow along.
     /// Deliberately absent from `buildKey()` — see `applySpokenVerse`.
     var spokenVerseId: Int? = nil
@@ -548,8 +548,9 @@ struct ChapterTextView: UIViewRepresentable {
         AIFeatures.shared.govern(textView)
         textView.isSelectable = !isSimplifiedText
         textView.isScrollEnabled = false
-        // The chapter determines the frame's height. An earlier frame must
-        // never limit how many lines TextKit can lay out.
+        // Keep the measured wrapping width and unlimited height even
+        // when SwiftUI rounds the frame to screen pixels.
+        textView.textContainer.widthTracksTextView = false
         textView.textContainer.heightTracksTextView = false
         // Big scrolling text: keep it opaque to avoid expensive blending/compositing while scrolling.
         textView.backgroundColor = UIColor.lampReaderBackground
@@ -617,7 +618,7 @@ struct ChapterTextView: UIViewRepresentable {
                 textView.selectedRange = kept
             }
 
-            context.coordinator.markVersePositionsDirty()
+            context.coordinator.cachedFit = nil
             textView.invalidateIntrinsicContentSize()
         }
 
@@ -650,38 +651,56 @@ struct ChapterTextView: UIViewRepresentable {
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
-        guard let width = proposal.width, width.isFinite, width > 0 else { return nil }
+        measuredSize(for: proposal, uiView: uiView, coordinator: context.coordinator)
+    }
 
-        // Update parent reference
-        context.coordinator.parent = self
+    struct FitInputs: Equatable {
+        let width: CGFloat
+        let insets: UIEdgeInsets
+        let scale: CGFloat
 
+        var containerWidth: CGFloat { width - insets.left - insets.right }
+
+        func apply(to container: NSTextContainer) {
+            let size = CGSize(width: containerWidth, height: .greatestFiniteMagnitude)
+            if container.size != size { container.size = size }
+        }
+    }
+
+    func measuredSize(for proposal: ProposedViewSize, uiView: UITextView, coordinator: Coordinator) -> CGSize? {
+        guard let offeredWidth = proposal.width, offeredWidth.isFinite, offeredWidth > 0 else { return nil }
+        coordinator.parent = self
+
+        // Split panels can offer a fraction of a pixel. Use the same whole
+        // pixels for wrapping, the cache and the frame SwiftUI receives.
+        let scale = uiView.contentScaleFactor
+        let width = floor(offeredWidth * scale) / scale
         let insets = uiView.textContainerInset
         let container = uiView.textContainer
-        let containerWidth = width - insets.left - insets.right
-        let containerSize = CGSize(width: containerWidth, height: .greatestFiniteMagnitude)
-        if container.size != containerSize {
-            if container.size.width != containerWidth {
-                context.coordinator.markVersePositionsDirty()
-            }
-            container.size = containerSize
-        } else if let cached = context.coordinator.cachedSize, cached.width == width {
-            return cached
+        let inputs = FitInputs(width: width, insets: insets, scale: scale)
+        // UIKit can change the live container between identical proposals.
+        // Restore the wrapping area even when we already know the height.
+        inputs.apply(to: container)
+        if let fit = coordinator.cachedFit, fit.inputs == inputs {
+            return fit.size
         }
 
+        #if DEBUG
+        coordinator.sizeCacheMisses += 1
+        #endif
         // UIKit's fitted width can be narrower than the proposal. Returning
         // it on a cache hit rewraps the text at the old height.
         let layout = uiView.layoutManager
         layout.ensureLayout(for: container)
         let height = insets.top + layout.usedRect(for: container).maxY + insets.bottom
-        let scale = uiView.contentScaleFactor
         let size = CGSize(width: width, height: ceil(height * scale) / scale)
-        context.coordinator.cachedSize = size
+        coordinator.cachedFit = (inputs, size)
 
         // Verse positions are needed for scroll-to-verse and scroll sync, but calculating them
         // in sizeThatFits can be called repeatedly during scrolling and is expensive.
         // Coalesce to once per content/width change.
         if !isSimplifiedText {
-            context.coordinator.scheduleVersePositionCalculation(containerWidth: containerWidth)
+            coordinator.scheduleVersePositionCalculation()
         }
 
         return size
@@ -1325,12 +1344,13 @@ struct ChapterTextView: UIViewRepresentable {
             }
         }
 
-        private var versePositionsDirty: Bool = true
-        private var lastVersePositionsContainerWidth: CGFloat = 0
-        private var versePositionsWorkItem: DispatchWorkItem?
+        private var versePositionsScheduled = false
 
         // Cache size to prevent repeated calculations during scrolling
-        var cachedSize: CGSize?
+        var cachedFit: (inputs: FitInputs, size: CGSize)?
+        #if DEBUG
+        var sizeCacheMisses = 0
+        #endif
 
         init(_ parent: ChapterTextView) {
             self.parent = parent
@@ -1380,40 +1400,20 @@ struct ChapterTextView: UIViewRepresentable {
             return "\(parent.contentGeneration)-\(verseIds)-\(parent.fontSize)-\(parent.lineSpacingChoice ?? -1)-\(parent.typeface.rawValue)-\(parent.chapter)-\(parent.showStrongsHints)-\(highlights.finalize())-\(headings.finalize())-\(markers.finalize())"
         }
 
-        func markVersePositionsDirty() {
-            versePositionsDirty = true
-            cachedSize = nil // Content or wrapping width changed.
-        }
-
-        func scheduleVersePositionCalculation(containerWidth: CGFloat) {
-            guard versePositionsDirty || lastVersePositionsContainerWidth != containerWidth else { return }
-            guard versePositionsWorkItem == nil else { return }
-
-            let item = DispatchWorkItem { [weak self] in
+        func scheduleVersePositionCalculation() {
+            guard !versePositionsScheduled else { return }
+            versePositionsScheduled = true
+            DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.versePositionsWorkItem = nil
-                guard let textView = self.textView else { return }
-                guard !self.verseRanges.isEmpty else { return }
-
-                // If text container isn't sized yet, retry after a delay
-                if textView.textContainer.size.width <= 0 {
-                    self.versePositionsDirty = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-                        self?.scheduleVersePositionCalculation(containerWidth: containerWidth)
-                    }
-                    return
-                }
-
-                // If container width changed, it affects layout -> positions.
-                self.lastVersePositionsContainerWidth = containerWidth
-                self.versePositionsDirty = false
-
-                // Ensure layout once, then compute positions.
+                self.versePositionsScheduled = false
+                // Several proposals can share this turn. Use the latest fit
+                // and restore its wrapping area before reading glyph positions.
+                guard let textView = self.textView, !self.verseRanges.isEmpty,
+                      let fit = self.cachedFit, fit.inputs.containerWidth > 0 else { return }
+                fit.inputs.apply(to: textView.textContainer)
                 textView.layoutManager.ensureLayout(for: textView.textContainer)
                 self.calculateVersePositions()
             }
-            versePositionsWorkItem = item
-            DispatchQueue.main.async(execute: item)
         }
 
         func calculateVersePositionsLocal() {
