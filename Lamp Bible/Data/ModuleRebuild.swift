@@ -37,11 +37,25 @@ enum ModuleRebuild {
     // Older tables may be weaker. SQLite also permits NULL in TEXT PRIMARY
     // KEY columns, which can't identify an entry or article after a rebuild.
     static func missingDictionaryColumn(_ id: String, in db: Database, schema: String) throws -> String? {
-        for (table, owner, columns) in [
+        try missingColumn(id, in: db, schema: schema, required: [
             ("modules", "id", ["name"]),
             ("dictionary_entries", "module_id", ["id", "key", "lemma"]),
             ("dictionary_articles", "module_id", ["id", "key", "title", "order_index", "blocks_json", "search_text"])
-        ] {
+        ])
+    }
+
+    static func missingBookColumn(_ id: String, in db: Database, schema: String) throws -> String? {
+        try missingColumn(id, in: db, schema: schema, required: [
+            ("book_modules", "id", ["title", "language", "text_direction", "schema_version", "is_editable"]),
+            ("book_sections", "module_id", ["id", "section_id", "section_type", "title", "depth", "order_index",
+                                             "content_json", "search_text"])
+        ])
+    }
+
+    private static func missingColumn(
+        _ id: String, in db: Database, schema: String, required: [(String, String, [String])]
+    ) throws -> String? {
+        for (table, owner, columns) in required {
             let missing = columns.map { "WHEN \($0) IS NULL THEN '\(table).\($0)'" }.joined(separator: " ")
             let condition = columns.map { "\($0) IS NULL" }.joined(separator: " OR ")
             if let column = try String.fetchOne(db, sql: """
@@ -143,6 +157,16 @@ enum ModuleRebuild {
         let selection: String
         var selecting = selecting
         switch (kind, shape.table) {
+        case (.book, "book_modules"):
+            if let column = try missingBookColumn(moduleID, in: db, schema: "phone") {
+                throw Failure.notRebuildable(kind, moduleID, column)
+            }
+            // schema_version and media_json landed intact. makeEmptyDatabase
+            // already wrote the same module_format as the book compiler.
+            selection = "WHERE id = ?"
+        case (.book, "book_sections"):
+            // Both the compiler and landing put parents before their children.
+            selection = "WHERE module_id = ? ORDER BY rowid"
         case (.dictionary, "module_metadata"):
             if let column = try missingDictionaryColumn(moduleID, in: db, schema: "phone") {
                 throw Failure.notRebuildable(kind, moduleID, column)

@@ -657,7 +657,8 @@ class ModuleSyncManager: ObservableObject {
             case .devotional:
                 try await downloadDevotionalMedia(moduleId: fileInfo.id, from: mediaStorage)
             case .book:
-                try await downloadBookMedia(moduleId: fileInfo.id, from: mediaStorage)
+                if claimed { await pass?.finishInstalling() }
+                try await downloadBookMedia(moduleId: fileInfo.id, from: mediaStorage, claims: claims)
             case .commentary:
                 try await downloadCommentaryMedia(moduleId: fileInfo.id, from: mediaStorage, libraryPaths: libraryPaths)
             case .dictionary:
@@ -1475,7 +1476,7 @@ class ModuleSyncManager: ObservableObject {
                 try Module(
                     id: id, type: type, name: id, filePath: filePath,
                     fileHash: nil, isEditable: false
-                ).save(db)
+                ).insert(db)
             }
             try ModuleDatabase.deleteAllEntriesForModule(moduleId: id, in: db)
 
@@ -2134,7 +2135,7 @@ class ModuleSyncManager: ObservableObject {
         if !claims.contains(.translation), let existing = try? database.getTranslation(id: moduleId) {
             return existing.name
         }
-        if !claims.contains(.book), let existing = try? database.getBookModule(id: moduleId) {
+        if !claims.contains(.book), let existing = try? BookReads(store: database, claimed: false).getBookModule(id: moduleId) {
             return existing.title
         }
         if !claims.contains(.plan), let existing = try? database.plans.getPlan(id: moduleId) {
@@ -2407,7 +2408,7 @@ class ModuleSyncManager: ObservableObject {
                 isEditable: true,
                 createdAt: Int(Date().timeIntervalSince1970)
             )
-            try database.saveModule(defaultModule)
+            try await database.insertModule(defaultModule)
 
             try await exportModule(id: defaultModule.id)
         }
@@ -2491,7 +2492,7 @@ class ModuleSyncManager: ObservableObject {
                 isEditable: true,
                 createdAt: Int(Date().timeIntervalSince1970)
             )
-            try self.database.saveModule(defaultModule)
+            try await self.database.insertModule(defaultModule)
             try await self.exportModule(id: defaultModule.id)
         }
     }
@@ -2528,9 +2529,11 @@ class ModuleSyncManager: ObservableObject {
         print("[ModuleSync] \(path) not fetched: a folder on this device is where it would go.")
     }
 
-    func downloadBookMedia(moduleId: String, from storage: ModuleStorage) async throws {
+    @concurrent func downloadBookMedia(
+        moduleId: String, from storage: ModuleStorage, claims: Set<ModuleType>? = nil
+    ) async throws {
         guard await storage.isAvailable() else { throw ModuleStorageError.notAvailable }
-        let pictures = try bookMediaItems(moduleId: moduleId)
+        let pictures = try bookMediaItems(moduleId: moduleId, claims: claims)
         let earlier = Dictionary(
             pictures.map { ($0.item.remotePath, $0.earlierPath) }, uniquingKeysWith: { first, _ in first }
         )
@@ -2554,12 +2557,13 @@ class ModuleSyncManager: ObservableObject {
     /// it, and where it is kept here; with the path as the book writes the
     /// name, where earlier versions sent it.
     func bookMediaItems(
-        moduleId: String
+        moduleId: String, claims: Set<ModuleType>? = nil
     ) throws -> [(item: LampSyncReferencedMedia.Item, earlierPath: String)] {
         guard BookMediaPath.isSafeFilename(moduleId) else {
             throw ModuleSyncError.importFailed("Invalid media module ID: \(moduleId)")
         }
-        guard let book = try database.getBookModule(id: moduleId) else {
+        let reads = BookReads(store: database, claimed: (claims ?? database.claimedKinds).contains(.book))
+        guard let book = try reads.getBookModule(id: moduleId) else {
             throw ModuleSyncError.moduleNotFound(moduleId)
         }
         return try book.mediaReferences.map { mediaRef in

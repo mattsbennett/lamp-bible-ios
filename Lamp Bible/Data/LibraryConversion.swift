@@ -15,7 +15,7 @@ import os
 struct LibraryConversion {
     // XCTest launches the app against its shared stores. Only fixtures should convert there.
     static func productionKinds(in environment: [String: String]) -> [ModuleType] {
-        environment["XCTestConfigurationFilePath"] == nil ? [.quiz, .plan, .dictionary] : []
+        environment["XCTestConfigurationFilePath"] == nil ? [.quiz, .plan, .dictionary, .book] : []
     }
 
     static let enabledKinds = productionKinds(in: ProcessInfo.processInfo.environment)
@@ -418,6 +418,10 @@ struct LibraryConversion {
             try LampPortableModuleInspector.validateOwnership(
                 databaseURL: scratch, expectedID: entry.id, kind: kind, verifyIntegrity: false
             )
+            if kind == .book, try ConversionInventory.editableBook(at: scratch, id: entry.id) {
+                logBlocker(.init(publicText: "Library conversion book blocked: editableBook", moduleID: entry.id))
+                throw Failure.blocked
+            }
             let prepared = try LampModuleMedia.prepare(
                 databaseAt: scratch, moduleID: entry.id, kind: kind,
                 stagingFolder: folder.appendingPathComponent("media"),

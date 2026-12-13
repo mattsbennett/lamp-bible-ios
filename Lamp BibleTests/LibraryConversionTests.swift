@@ -25,13 +25,7 @@ final class LibraryConversionTests: XCTestCase {
     }
 
     private func agreed() async throws -> (ModuleDatabase, LibraryServer, LibraryConversion.Server) {
-        let (store, server, pass) = try await UserModulesFixture.agreed(in: self)
-        // The editable guide is fetched on every pass in the original fixture.
-        try store.write { try $0.execute(sql: "UPDATE modules SET is_editable = 0 WHERE id = 'guide'") }
-        // Its picture is now visible to gather. Publish it once before measuring.
-        guard case .synced(_, let report) = try await pass.run() else { throw Stop() }
-        XCTAssertEqual(report.sent, ["BookMedia/guide/map.png"])
-        await server.resetLog()
+        let (store, server, _) = try await UserModulesFixture.agreed(in: self, editableBook: false)
         let bundle = await server.file(LampSyncSettingsStore.path)
         let manifest = try LampSyncSettingsBundle.decode(XCTUnwrap(bundle).data).manifest
         return (store, server, .init(source: source, storage: LibraryServerStorage(server: server), manifest: manifest))
@@ -117,16 +111,16 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertTrue(LibraryConversion.live.kinds.isEmpty)
     }
 
-    func testProductionConvertsQuizPlanAndDictionary() async throws {
+    func testProductionConvertsQuizPlanDictionaryAndBook() async throws {
         let kinds = LibraryConversion.productionKinds(in: [:])
-        XCTAssertEqual(kinds, [.quiz, .plan, .dictionary])
+        XCTAssertEqual(kinds, [.quiz, .plan, .dictionary, .book])
         let (store, server, _) = try await agreed()
         let support = store.documentsURL.appendingPathComponent("Support")
         let job = LibraryConversion(database: store, phone: store.phone, support: support, kinds: kinds,
                                     availableBytes: { _ in .max })
         let before = try answers(job)
         try await migrated(job, server)
-        XCTAssertEqual(store.claimedKinds, [.quiz, .plan, .dictionary])
+        XCTAssertEqual(store.claimedKinds, [.quiz, .plan, .dictionary, .book])
         XCTAssertEqual(try store.plans.getPlan(id: "start")?.name, "Beginnings")
         try await quiet(store, server)
         try await verify(job, server: server, expected: before)
@@ -173,6 +167,50 @@ final class LibraryConversionTests: XCTestCase {
             let files = try reopened.phone.installedModules()
             XCTAssertEqual(files.map(\.module.id).sorted(), replace ? ["roots", "terms"] : ["roots"])
             if replace { XCTAssertEqual(files.first { $0.module.id == "terms" }?.module.name, "Replacement") }
+        }
+    }
+
+    func testBookRollbackAndQuietRetry() async throws {
+        for fetch in [true, false] {
+            let (store, server, evidence) = try await agreed()
+            var job = conversion(store, kind: .book)
+            var reached = false
+            job.hook = { step in
+                if step == .beforeCommit { reached = true; throw Stop() }
+            }
+            await job.run(fetch ? evidence : nil)
+            XCTAssertTrue(reached)
+            let reopened = try ModuleDatabase(at: store.fileURL)
+            try await reopened.phone.load()
+            XCTAssertFalse(reopened.isClaimed(.book))
+            XCTAssertEqual(try reopened.books.getAllModules().map(\.id), ["guide"])
+            await conversion(reopened, kind: .book).run(fetch ? evidence : nil)
+            XCTAssertEqual(reopened.claimedKinds, [.book])
+            XCTAssertEqual(try reopened.books.getBookModule(id: "guide")?.mediaReferences.map(\.filename), ["map.png"])
+            try await quiet(reopened, server)
+        }
+    }
+
+    func testBookPrunesOnlyItsUnchangedStage() async throws {
+        for replace in [false, true] {
+            let store = try UserModulesFixture.settled(in: self, editableBook: false)
+            var job = conversion(store, kind: .book)
+            job.hook = { if $0 == .staged("guide") { throw Stop() } }
+            await job.run(nil)
+            XCTAssertFalse(store.isClaimed(.book))
+            if replace {
+                try store.write { try $0.execute(sql: "UPDATE book_modules SET title = 'Replacement' WHERE id = 'guide'") }
+                try await ModuleRebuild.withDatabase(kind: .book, moduleID: "guide", from: store.fileURL) {
+                    _ = try await store.phone.library.installReporting(compiledDatabaseAt: $0)
+                }
+            }
+            try store.deleteModuleAndEntries(id: "guide")
+            let reopened = try ModuleDatabase(at: store.fileURL)
+            await conversion(reopened, kind: .book).run(nil)
+            XCTAssertEqual(reopened.isClaimed(.book), !replace)
+            let files = try reopened.phone.installedModules()
+            XCTAssertEqual(files.map(\.module.id).sorted(), replace ? ["guide"] : [])
+            if replace { XCTAssertEqual(files.first { $0.module.id == "guide" }?.module.name, "Replacement") }
         }
     }
 
@@ -457,6 +495,10 @@ final class LibraryConversionTests: XCTestCase {
 
     func testRebuiltUnrecordedDictionaryUploadsOnce() async throws {
         try await checkUploadOnce(kind: .dictionary, path: "Dictionaries/roots.lamp")
+    }
+
+    func testRebuiltUnrecordedBookUploadsOnce() async throws {
+        try await checkUploadOnce(kind: .book, path: "Books/guide.lamp")
     }
 
     private func checkUploadOnce(kind: ModuleType, path: String) async throws {
@@ -823,12 +865,18 @@ final class LibraryConversionTests: XCTestCase {
             try store.recordClaim(.quiz, in: db)
             try store.recordClaim(.plan, in: db)
             try store.recordClaim(.dictionary, in: db)
+            try store.recordClaim(.book, in: db)
         }
         XCTAssertFalse(side.reconcilesIndependently(review))
         let gathered = try await side.gather()
         XCTAssertTrue(gathered.heldWithoutAFile.contains(review))
         XCTAssertTrue(gathered.heldWithoutAFile.contains("Plans/start.lamp"))
         XCTAssertTrue(gathered.heldWithoutAFile.contains("Dictionaries/terms.lamp"))
+        XCTAssertTrue(gathered.heldWithoutAFile.contains("Books/guide.lamp"))
+        let book = await server.file("Books/guide.lamp")
+        let url = store.documentsURL.appendingPathComponent("guide.lamp")
+        try XCTUnwrap(book).data.write(to: url)
+        _ = try await side.install("Books/guide.lamp", from: url)
         let replacement = try quizFile(in: store, id: "review", name: "Replacement")
         _ = try await side.install(review, from: replacement)
         await side.finishInstalling()
@@ -837,7 +885,9 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertTrue(try store.phone.installedModules().isEmpty)
 
         // Even a later preflight of the old inventory must see its actual filename.
-        try store.write { try $0.execute(sql: "UPDATE modules SET file_path = 'old.lamp' WHERE id = 'terms'") }
+        try store.write { try $0.execute(sql: "UPDATE modules SET file_path = 'old.lamp' WHERE id IN ('terms', 'guide')") }
+        let books = try LibraryConversionPreflight.read(store, kind: .book, source: nil, availableBytes: .max)
+        XCTAssertEqual(books.first?.modules.first?.unexpectedPath, "Books/old.lamp")
         let reports = try LibraryConversionPreflight.read(store, kind: .dictionary, source: nil, availableBytes: .max)
         XCTAssertEqual(reports.first?.modules.first { $0.id == "terms" }?.unexpectedPath, "Dictionaries/old.lamp")
     }

@@ -88,7 +88,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
     // arguments. Keep duplicate declarations so a type-only overload fails
     // closed until it has its own parity check.
     private func accessorSignatures(in source: String, declarations: Bool) throws -> [String] {
-        let prefix = declarations ? #"\bfunc\s+"# : #"\b(?:reads|QuizReads|PlanReads|DictionaryReads)\s*\.\s*"#
+        let prefix = declarations ? #"\bfunc\s+"# : #"\b(?:reads|QuizReads|PlanReads|DictionaryReads|BookReads)\s*\.\s*"#
         let function = prefix + #"(\w+)\s*(?:<[^>]+>)?\s*\(((?:[^()]|\([^()]*\))*)\)"#
         return try capture(function, in: source).map { match in
             let arguments = match[2].trimmingCharacters(in: .whitespacesAndNewlines)
@@ -180,6 +180,63 @@ final class XcodeProjectSourcesTests: XCTestCase {
         }
     }
 
+    func testEveryBookAccessorHasAParityCall() throws {
+        try checkParityCalls("BookReads")
+    }
+
+    func testBookTablesAreReadOnlyThroughBookReadsRebuildAndInventory() throws {
+        let exceptions: [String: [String]] = [
+            "ModuleDatabase.swift": [
+                #"["book_modules", "quiz_modules"]"#, #"("book_modules", .book)"#,
+                #"db.create(table: "book_modules""#, #"db.create(table: "book_sections""#,
+                #".references("book_modules""#, #".references("book_sections""#, #"on: "book_sections""#,
+                #"db.tableExists("book_modules")"#, #"db.columns(in: "book_modules")"#, "ALTER TABLE book_modules",
+                "content='book_sections'", "ON book_sections BEGIN", "DELETE FROM book_sections", "DELETE FROM book_modules",
+                "CREATE VIRTUAL TABLE book_sections_fts", "INSERT INTO book_sections_fts(book_sections_fts",
+                "INSERT INTO book_sections_fts(rowid"
+            ],
+            "ModuleModels.swift": [
+                #"tables.contains("book_modules")"#, #"tables.contains("book_sections")"#,
+                #"databaseTableName = "book_modules""#, #"databaseTableName = "book_sections""#
+            ],
+            "ModuleSyncManager.swift": [
+                #""book_modules", of: .book"#, #""book_sections", of: .book"#,
+                #"(.book, "book_modules")"#, #"(.book, "book_sections")"#,
+                #"FROM \(dbAlias).book_modules WHERE id = ?"#
+            ],
+            "LibraryConversionPreflight.swift": [
+                "FROM modules m LEFT JOIN book_modules b ON b.id = m.id",
+                #"size("book_sections", "module_id", ["content_json", "search_text"])"#
+            ],
+            "ModuleSearch.swift": [
+                "LampModuleSearch.bookSnippets(for: hits, in: db, query: query)",
+                "LampModuleSearch.books(in: db, modules: modules, query: query, limit: limit, snippets: snippets)"
+            ]
+        ]
+        let files = try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared")
+        let owners = ["BookReads.swift", "ModuleRebuild.swift", "ConversionInventory.swift", "BundledModuleDatabase.swift"]
+        for file in files where !owners.contains(file.lastPathComponent) {
+            var source = try String(contentsOf: file, encoding: .utf8)
+            guard source.localizedCaseInsensitiveContains("book") else { continue }
+            source = try strippingTrivia(source, keepingStrings: true)
+            for allowed in exceptions[file.lastPathComponent] ?? [] {
+                source = source.replacingOccurrences(of: allowed, with: "")
+            }
+            source = removingOtherKinds(in: source)
+            let reads = [
+                #"\bdatabase\s*\(\s*"user"\s*,\s*of\s*:"#,
+                #"(?i:\bbook_(?:modules|sections(?:_fts)?)\b)"#,
+                #"\bBook(?:Module|Section)\s*\."#,
+                #":\s*(?:\[\s*Book(?:Module|Section)\s*\]|Book(?:Module|Section)\s*\?)\s*=\s*[^;}]*?\bfetch(?:All|One)\s*\("#,
+                #"\bread(?:ForListing)?\s*\(\s*moduleID:[^,]+,\s*kind:\s*\.book\b"#,
+                #"\bLampModuleSearch\s*\.\s*(?:books|bookSnippets)\b"#,
+                #"\bModule\s*\.\s*filter\s*\([^;\n]*?(?:\.book\b|"book")"#,
+                #"(?i:\b(?:FROM|JOIN)\s+modules\b[^"\n]*\btype\s*=\s*'book')"#
+            ]
+            XCTAssertEqual(try capture(reads.joined(separator: "|"), in: source).map { $0[0] }, [], file.lastPathComponent)
+        }
+    }
+
     func testDictionaryTablesAreReadOnlyThroughDictionaryReadsRebuildAndInventory() throws {
         // Allow the existing landing, migrations and search index maintenance.
         let exceptions: [String: [String]] = [
@@ -266,11 +323,17 @@ final class XcodeProjectSourcesTests: XCTestCase {
             """).isEmpty)
     }
 
+    // The general user database is legal only after the book and quiz
+    // branches have both selected their own sources.
+    private func removingOtherKinds(in source: String) -> String {
+        let otherKinds = #"\bswitch\s+kind\s*\{\s*case\s+\.book:\s*databases\s*=\s*try\s+books\.searchDatabases\(filter: filter\)"#
+            + #"\s*case\s+\.quiz:\s*databases\s*=\s*try\s+self\.userQuizDatabases\(filter: filter\)"#
+            + #"\s*default:\s*databases\s*=\s*\[database\("user", of: kind\)\]\s*\}"#
+        return source.replacingOccurrences(of: otherKinds, with: "", options: .regularExpression)
+    }
+
     private func quizBypasses(in source: String) throws -> [String] {
-        // The general user database is allowed only on the non-quiz branch.
-        let otherKinds = #"\bkind\s*==\s*\.quiz\s*\?\s*try\s+self\.userQuizDatabases\(\s*filter:\s*filter\s*\)"#
-            + #"\s*:\s*\[\s*database\(\s*"user"\s*,\s*of:\s*kind\s*\)\s*\]"#
-        let code = source.replacingOccurrences(of: otherKinds, with: "", options: .regularExpression)
+        let code = removingOtherKinds(in: source)
         let reads = [
             #"(?i:\bquiz_(?:modules|questions)\b)"#,
             #"\bQuiz(?:Module|Question)\s*\."#,

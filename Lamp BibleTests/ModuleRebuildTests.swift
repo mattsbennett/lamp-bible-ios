@@ -6,6 +6,45 @@ import XCTest
 @testable import Lamp_Bible
 
 final class ModuleRebuildTests: XCTestCase {
+    func testBookRoundTrip() async throws {
+        let original = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: original) }
+        let store = try UserModulesFixture.settled(in: self, editableBook: false) { result in
+            if result.kind == .book { try LampZlib.decompress(fileAt: result.outputURL, to: original) }
+        }
+        try await ModuleRebuild.withDatabase(kind: .book, moduleID: "guide", from: store.fileURL) { url in
+            let queue = try DatabaseQueue(path: url.path)
+            try await queue.writeWithoutTransaction { db in
+                try db.execute(sql: "ATTACH DATABASE ? AS original", arguments: [original.path])
+                for shape in LampModuleCompiledSchema.tables(for: .book) {
+                    let compiled = try db.columns(in: shape.table)
+                    let held = try store.read { try $0.columns(in: shape.table) }
+                    for column in compiled where column.isNotNull {
+                        XCTAssertTrue(try XCTUnwrap(held.first { $0.name == column.name }).isNotNull, column.name)
+                    }
+                    XCTAssertEqual(compiled.map(\.name), shape.columns)
+                }
+                for table in ["module_format", "book_modules", "book_sections"] {
+                    let rows = try Row.fetchAll(db, sql: "SELECT * FROM main.\(table) ORDER BY rowid")
+                    XCTAssertFalse(rows.isEmpty)
+                    XCTAssertEqual(rows, try Row.fetchAll(db, sql: "SELECT * FROM original.\(table) ORDER BY rowid"), table)
+                }
+                XCTAssertEqual(try String.fetchAll(db, sql: "SELECT id FROM main.book_sections ORDER BY rowid"),
+                               ["guide:first", "guide:read"])
+                XCTAssertEqual(try String.fetchOne(db, sql: "SELECT parent_id FROM main.book_sections WHERE depth = 1"),
+                               "guide:first")
+                XCTAssertTrue(try XCTUnwrap(String.fetchOne(db, sql: "SELECT media_json FROM main.book_modules")).contains("map.png"))
+                XCTAssertEqual(try Int.fetchOne(db, sql: """
+                    SELECT COUNT(*) FROM main.book_sections_fts WHERE book_sections_fts MATCH 'connections'
+                    """), 1)
+            }
+            try queue.close()
+            let installed = try await store.phone.library.installReporting(compiledDatabaseAt: url)
+            XCTAssertEqual(installed.module.id, "guide")
+            XCTAssertEqual(installed.module.kind, .book)
+        }
+    }
+
     func testDictionaryRoundTrip() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)

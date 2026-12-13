@@ -17,9 +17,14 @@ struct ModuleRegistry {
     private static let logger = Logger(subsystem: "com.neus.Lamp-Bible", category: "ModuleRegistry")
 
     func getModule(id: String) throws -> Module? {
-        let dictionaries = database.dictionaries
-        if let other = try oldModule(id: id, excluding: [.dictionary]) { return other }
-        return try dictionaries.getModule(id: id)
+        let claims = database.claimedKinds
+        if let other = try oldModule(id: id, excluding: [.dictionary, .book]) { return other }
+        let books = BookReads(store: database, claimed: claims.contains(.book))
+        let dictionaries = DictionaryReads(store: database, claimed: claims.contains(.dictionary))
+        // A missing library listing must not hide an old-store owner.
+        if !books.claimed, let book = try books.getModule(id: id) { return book }
+        if let dictionary = try dictionaries.getModule(id: id) { return dictionary }
+        return books.claimed ? try books.getModule(id: id) : nil
     }
 
     func oldModule(id: String, excluding claims: Set<ModuleType>) throws -> Module? {
@@ -32,16 +37,25 @@ struct ModuleRegistry {
     }
 
     func getAllModules(type: ModuleType? = nil) throws -> [Module] {
+        if type == .book { return try database.books.getAllModules() }
         if type == .dictionary { return try database.dictionaries.getAllModules() }
         if let type {
             return try database.read { try Module.filter(Column("type") == type.rawValue).fetchAll($0) }
         }
+        let books = database.books
         let dictionaries = database.dictionaries
-        var modules = try oldModules(excluding: [.dictionary])
+        var modules = try oldModules(excluding: [.dictionary, .book])
+        do {
+            modules += try books.getAllModules()
+        } catch {
+            if error is CancellationError || error is PhoneLibrary.ReadError { throw error }
+            try Task.checkCancellation()
+            Self.logger.error("Could not list books: \(PhoneLibrary.errorCase(error), privacy: .public)")
+        }
         do {
             modules += try dictionaries.getAllModules()
         } catch {
-            if error is CancellationError { throw error }
+            if error is CancellationError || error is PhoneLibrary.ReadError { throw error }
             try Task.checkCancellation()
             Self.logger.error("Could not list dictionaries: \(PhoneLibrary.errorCase(error), privacy: .public)")
         }
@@ -53,14 +67,15 @@ struct ModuleRegistry {
     // Unlike the list for display, a failed inventory must stop the import.
     func allIDs() throws -> [String] {
         let dictionaries = database.dictionaries
-        let others = try oldModules(excluding: [.dictionary]).map(\.id)
-        return try others + dictionaries.dictionaryIDs()
+        let books = database.books
+        let others = try oldModules(excluding: [.dictionary, .book]).map(\.id)
+        return try others + dictionaries.dictionaryIDs() + books.bookIDs()
     }
 
     func contains(id: String) throws -> Bool {
         let claims = database.claimedKinds
-        if claims.contains(.dictionary), try database.claimedModules(in: claims).contains(where: {
-            $0.module.kind == .dictionary && LampExactID.same($0.module.id, id)
+        if try database.claimedModules(in: claims).contains(where: {
+            LampExactID.same($0.module.id, id)
         }) { return true }
         return try database.read { db in
             try Module.filter(Column("id") == id && !claims.map(\.rawValue).contains(Column("type"))).fetchCount(db) > 0
@@ -2730,6 +2745,16 @@ class ModuleDatabase {
         }
     }
 
+    /// A new collection must never replace another module, including an
+    /// old registry row retained after its kind moved to the library.
+    @concurrent func insertModule(_ module: Module) async throws {
+        guard try !registry.contains(id: module.id) else {
+            throw ModuleSyncError.importFailed("Another module already uses \(module.id).")
+        }
+        try Task.checkCancellation()
+        try write { try module.insert($0) }
+    }
+
     func saveModule(_ module: Module) throws {
         try dbQueue.write { db in
             try module.save(db)
@@ -2775,55 +2800,6 @@ class ModuleDatabase {
             return true
         }
     }
-
-    // MARK: - Long-form Book CRUD
-
-    func getBookModules() throws -> [BookModule] {
-        try dbQueue.read { db in
-            try BookModule.order(Column("title").collating(.localizedCaseInsensitiveCompare)).fetchAll(db)
-        }
-    }
-
-    func getBookModule(id: String) throws -> BookModule? {
-        try dbQueue.read { db in
-            try BookModule.fetchOne(db, key: id)
-        }
-    }
-
-    func getBookSections(moduleId: String) throws -> [BookSection] {
-        try dbQueue.read { db in
-            try BookSection
-                .filter(Column("module_id") == moduleId)
-                .order(Column.rowID)
-                .fetchAll(db)
-        }
-    }
-
-    /// Each section's row ID and declared ID, without its text: what a link
-    /// into the book needs to know is there.
-    func getBookSectionKeys(moduleId: String) throws -> [BookSectionKey] {
-        try dbQueue.read { db in
-            try Row.fetchAll(
-                db, sql: "SELECT id, section_id FROM book_sections WHERE module_id = ? ORDER BY rowid",
-                arguments: [moduleId]
-            ).map { BookSectionKey(id: $0["id"], sectionId: $0["section_id"]) }
-        }
-    }
-
-    /// One section's title, without the text under it: naming where each
-    /// book was left would otherwise read every one of those sections whole.
-    func getBookSectionTitle(id: String) throws -> String? {
-        try dbQueue.read { db in
-            try String.fetchOne(db, sql: "SELECT title FROM book_sections WHERE id = ?", arguments: [id])
-        }
-    }
-
-    func getBookSection(id: String) throws -> BookSection? {
-        try dbQueue.read { db in
-            try BookSection.fetchOne(db, key: id)
-        }
-    }
-
 
     // MARK: - Note Entry CRUD
 

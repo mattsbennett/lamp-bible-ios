@@ -117,14 +117,25 @@ enum BookPlaces {
     @concurrent nonisolated static func readPlaceBook(
         moduleID: String, user: ModuleDatabase = .shared, bundled: BundledModuleDatabase = .shared
     ) async throws -> BookPlaceBook? {
-        if let book = try? user.getBookModule(id: moduleID) {
-            try Task.checkCancellation()
-            return BookPlaceBook(title: book.title, sections: (try? user.getBookSectionKeys(moduleId: moduleID)) ?? [])
+        let reads = user.books
+        do {
+            if let book = try reads.getBookModule(id: moduleID) {
+                try Task.checkCancellation()
+                let keys = try reads.getBookSectionKeys(moduleId: moduleID)
+                try Task.checkCancellation()
+                return BookPlaceBook(title: book.title, sections: keys)
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // An unreadable user copy can still have a bundled counterpart.
         }
         try Task.checkCancellation()
         if let book = try? bundled.getBookModule(id: moduleID) {
             try Task.checkCancellation()
-            return BookPlaceBook(title: book.title, sections: (try? bundled.getBookSectionKeys(moduleId: moduleID)) ?? [])
+            let keys = (try? bundled.getBookSectionKeys(moduleId: moduleID)) ?? []
+            try Task.checkCancellation()
+            return BookPlaceBook(title: book.title, sections: keys)
         }
         return nil
     }

@@ -424,8 +424,13 @@ class NotesImportExportManager {
     }
 
     /// Ensure the user notes module exists
-    private func ensureNotesModuleExists(id: String, name: String) async throws {
-        if try !ModuleDatabase.shared.registry.contains(id: id) {
+    @concurrent private func ensureNotesModuleExists(id: String, name: String) async throws {
+        let store = ModuleDatabase.shared
+        if try store.registry.contains(id: id) {
+            guard try store.registry.getModule(id: id)?.type == .notes else {
+                throw ModuleSyncError.importFailed("Another module already uses \(id).")
+            }
+        } else {
             let module = Module(
                 id: id,
                 type: .notes,
@@ -434,7 +439,7 @@ class NotesImportExportManager {
                 lastSynced: Int(Date().timeIntervalSince1970),
                 isEditable: true
             )
-            try ModuleDatabase.shared.saveModule(module)
+            try await store.insertModule(module)
         }
     }
 

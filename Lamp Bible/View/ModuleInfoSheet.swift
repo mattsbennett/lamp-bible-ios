@@ -202,7 +202,7 @@ struct ModuleInfo {
     }
 
     /// Core reads the record in the layout that owns the module, including
-    /// its archive and database paths once a dictionary is installed.
+    /// its archive and database paths once a dictionary or book is installed.
     private nonisolated static func record(
         of module: DisplayModule, id: String, database: ModuleDatabase
     ) throws -> LampModuleRecord? {
@@ -222,13 +222,15 @@ struct ModuleInfo {
             let tables = try bundled.read { try LampModuleRecord.tables(sharedLayoutIn: $0, kind: module.type, id: stored) }
             return LampModuleRecord(module: installed, storage: .bundled(database: file(at: URL(fileURLWithPath: path))), tables: tables)
         }
-        if module.type == .dictionary {
-            let reads = database.dictionaries
-            let tables = try reads.recordTables(id: id)
-            if reads.claimed {
+        if module.type == .dictionary || module.type == .book {
+            let claimed = database.isClaimed(module.type)
+            let tables = try module.type == .book
+                ? BookReads(store: database, claimed: claimed).recordTables(id: id)
+                : DictionaryReads(store: database, claimed: claimed).recordTables(id: id)
+            if claimed {
                 guard !tables.isEmpty, let url = database.phone.library.installedDatabaseURL(moduleID: id),
                       let archive = try database.phone.installedModules().first(where: {
-                          $0.module.kind == .dictionary && LampExactID.same($0.module.id, id)
+                          $0.module.kind == module.type && LampExactID.same($0.module.id, id)
                       }) else { return nil }
                 return LampModuleRecord(module: installed,
                     storage: .installed(moduleFile: file(at: archive.fileURL), database: file(at: url)), tables: tables)

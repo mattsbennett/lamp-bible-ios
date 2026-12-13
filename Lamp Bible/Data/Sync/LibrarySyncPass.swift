@@ -754,7 +754,7 @@ struct LibrarySyncPass {
     /// manifest.
     func unsuppliedAttachments(manifest: LampSyncLibraryManifest) throws -> [String] {
         let modules = ModuleSyncManager.forPass(in: database)
-        return try database.registry.oldModules(excluding: [.dictionary])
+        return try database.registry.oldModules(excluding: [.dictionary, .book])
             .filter { [.devotional, .notes].contains($0.type) && $0.isEditable }
             .flatMap {
                 try $0.type == .notes
@@ -962,7 +962,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             return LampSyncDirectoryStore.revision(forDigest: hash.lowercased())
         }
         var seeds: [(String, String)] = []
-        for module in (try? database.registry.oldModules(excluding: claims, editableOnly: true)) ?? [] {
+        for module in (try? database.registry.oldModules(excluding: claims, editableOnly: true)) ?? [] where module.type != .book {
             if let revision = folderRevision(module.fileHash) {
                 seeds.append((remotePath(type: module.type, fileName: "\(module.id).lamp"), revision))
             }
@@ -1871,12 +1871,15 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         let quizzes: [Installed] = claims.contains(.quiz) ? [] : try database.read { db in
             try String.fetchAll(db, sql: "SELECT id FROM quiz_modules ORDER BY name")
         }.map { (ModuleType.quiz, $0, "\($0).lamp", String?.none) }
+        // The phone has no book editor or exporter. Even a book flagged
+        // editable is held by revision, including its pictures. Otherwise
+        // neither loop gathers it and every pass installs it again.
         // Inventory needs no display metadata. A weak legacy column
         // (e.g. a NULL dictionary name) belongs to the preflight report.
         let others = try database.read { db in
             try Row.fetchAll(db, sql: """
                 SELECT id, type, file_path, file_hash FROM modules
-                WHERE is_editable = 0 AND file_path != '' AND type != 'translation'
+                WHERE (is_editable = 0 OR type = 'book') AND file_path != '' AND type != 'translation'
                 """).compactMap { row -> Installed? in
                     guard let type = ModuleType(rawValue: row["type"]), !claims.contains(type) else { return nil }
                     return (type, row["id"], row["file_path"], row["file_hash"])

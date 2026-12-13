@@ -13,8 +13,8 @@ struct BookLibraryView: View {
     @State private var books: [BookLibraryItem] = []
     @State private var genres: [LampBookGenre] = []
     @AppStorage("books.grouping") private var grouping: Grouping = .genre
-    @State private var positions: [String: LampBookReadingPosition] = [:]
-    @State private var sectionTitles: [String: String] = [:]
+    @State private var positions: [LampExactID: LampBookReadingPosition] = [:]
+    @State private var sectionTitles: [LampExactID: String] = [:]
     @State private var selectedBook: BookLibraryItem?
     @State private var searchText = ""
     @State private var showingImporter = false
@@ -126,7 +126,7 @@ struct BookLibraryView: View {
         // Full screen rather than a sheet: at the top of a section, a sheet
         // takes pulling the text down as a request to close the book.
         .fullScreenCover(item: $selectedBook, onDismiss: { Task { await loadPositions() } }) { item in
-            BookModuleView(moduleId: item.id)
+            BookModuleView(moduleId: item.book.id)
         }
         .fileImporter(
             isPresented: $showingImporter,
@@ -184,15 +184,15 @@ struct BookLibraryView: View {
         let generation = loadGeneration
         let (shown, shownGenres) = (books, genres)
         let (loaded, loadedGenres, changed) = await Task.detached(priority: .userInitiated) {
-            var byID: [String: BookLibraryItem] = [:]
+            var byID: [LampExactID: BookLibraryItem] = [:]
             if let bundled = try? BundledModuleDatabase.shared.getBookModules() {
                 for book in bundled {
-                    byID[book.id] = BookLibraryItem(book: book, isBundled: true)
+                    byID[LampExactID(book.id)] = BookLibraryItem(book: book, isBundled: true)
                 }
             }
-            if let installed = try? ModuleDatabase.shared.getBookModules() {
+            if let installed = try? ModuleDatabase.shared.books.getBookModules() {
                 for book in installed {
-                    byID[book.id] = BookLibraryItem(book: book, isBundled: false)
+                    byID[LampExactID(book.id)] = BookLibraryItem(book: book, isBundled: false)
                 }
             }
             // Two books of one title in the same order every read, or an
@@ -210,7 +210,7 @@ struct BookLibraryView: View {
             return (sorted, genres, changed)
         }.value
         // A read that a later one overtook would hide a book just imported.
-        guard generation == loadGeneration else { return }
+        guard !Task.isCancelled, generation == loadGeneration else { return }
         // Only what changed: a sync pass's poll reloads the shelf every time
         // the user database is written, nearly always to the same books, and
         // setting them anew had the shelf laid out again under the reader's
@@ -227,17 +227,22 @@ struct BookLibraryView: View {
     private func loadPositions() async {
         positionsGeneration &+= 1
         let generation = positionsGeneration
+        let shelf = loadGeneration
         let installed = Set(books.map(\.id))
-        let saved = BookReadingState.store().positions().filter { installed.contains($0.key) }
-        // Looked up, not kept with the position: a section renamed by a newer
-        // edition shows its current title, and the two apps can't disagree.
+        let saved = Dictionary(uniqueKeysWithValues: BookReadingState.store().positions().compactMap { id, position in
+            installed.contains(LampExactID(id)) ? (LampExactID(id), position) : nil
+        })
         let titles = await Task.detached(priority: .userInitiated) {
-            saved.compactMapValues { position in
-                (try? ModuleDatabase.shared.getBookSectionTitle(id: position.sectionID))
+            let reads = ModuleDatabase.shared.books
+            var titles: [LampExactID: String] = [:]
+            for (id, position) in saved {
+                titles[id] = (try? reads.getBookSectionTitle(id: position.sectionID, moduleId: id.string))
                     ?? (try? BundledModuleDatabase.shared.getBookSectionTitle(id: position.sectionID))
             }
+            return titles
         }.value
         guard generation == positionsGeneration else { return }
+        guard !Task.isCancelled, shelf == loadGeneration else { return }
         if saved != positions { positions = saved }
         if titles != sectionTitles { sectionTitles = titles }
     }
@@ -342,8 +347,8 @@ private struct BookShelves: View, Equatable {
     let found: [BookLibraryItem]?
     let genres: [LampBookGenre]
     let grouping: BookLibraryView.Grouping
-    let positions: [String: LampBookReadingPosition]
-    let sectionTitles: [String: String]
+    let positions: [LampExactID: LampBookReadingPosition]
+    let sectionTitles: [LampExactID: String]
     let isImporting: Bool
     let onSelect: (BookLibraryItem) -> Void
     let onImport: () -> Void
@@ -485,7 +490,7 @@ private struct BookShelves: View, Equatable {
 private struct BookLibraryItem: Identifiable, Equatable {
     let book: BookModule
     let isBundled: Bool
-    var id: String { book.id }
+    var id: LampExactID { LampExactID(book.id) }
 
     /// Whether two reads of the shelf hold the same books, to the byte where
     /// a byte matters: an id and a cover's reference name files and URLs, and
@@ -698,6 +703,25 @@ private enum BookReaderLayout {
     static let measure: CGFloat = 680
 }
 
+/// Reference labels and translation aliases used by the reader and its
+/// footnotes. Either cache can need a database read after a library change.
+private struct BookReaderReferences {
+    var names: [Int: String] = [:]
+    var translations: [String] = []
+    var preferred = UserSettings().readerTranslationId
+
+    func held(_ id: String) -> String {
+        LampTranslationID.held(id, among: translations) ?? id
+    }
+
+    @concurrent static func load() async -> Self {
+        let books = (try? BundledModuleDatabase.shared.getAllBooks()) ?? []
+        return Self(names: Dictionary(uniqueKeysWithValues: books.map { ($0.id, $0.name) }),
+                    translations: TranslationDatabase.shared.installedTranslationIDs(),
+                    preferred: UserDatabase.shared.getSettings().readerTranslationId)
+    }
+}
+
 /// Reader for bundled and user-installed long-form book modules.
 struct BookModuleView: View {
     let moduleId: String
@@ -762,11 +786,11 @@ struct BookModuleView: View {
     }
 
     private var selectedSection: BookSection? {
-        sections.first { $0.id == selectedSectionId }
+        sections.first { LampExactID.same($0.id, selectedSectionId) }
     }
 
     private var selectedIndex: Int? {
-        sections.firstIndex { $0.id == selectedSectionId }
+        sections.firstIndex { LampExactID.same($0.id, selectedSectionId) }
     }
 
     private var previousSection: BookSection? {
@@ -780,9 +804,9 @@ struct BookModuleView: View {
         return sections.indices.contains(nextIndex) ? sections[nextIndex] : nil
     }
 
-    private var translationID: String {
-        UserDatabase.shared.getSettings().readerTranslation
-    }
+    @State private var references = BookReaderReferences()
+    @State private var referenceGeneration = 0
+    private var translationID: String { references.held(references.preferred) }
 
     var body: some View {
         NavigationStack(path: $navigationPath) {
@@ -793,8 +817,8 @@ struct BookModuleView: View {
                         systemImage: "book.closed",
                         description: Text(loadError)
                     )
-                } else if let book, let section = selectedSection,
-                          let document, document.sectionID == section.id {
+                } else if let book, LampExactID.same(book.id, moduleId), let section = selectedSection,
+                          let document, LampExactID.same(document.sectionID, section.id) {
                     reader(book: book, section: section, document: document)
                 } else {
                     ProgressView()
@@ -807,7 +831,7 @@ struct BookModuleView: View {
                 SplitReaderView(
                     date: $readerDate,
                     initialVerseId: destination.reference,
-                    initialTranslationId: destination.translationID.map(TranslationDatabase.shared.held)
+                    initialTranslationId: destination.translationID.map(references.held)
                 )
             }
         }
@@ -844,7 +868,7 @@ struct BookModuleView: View {
                 number: footnoteNumbers[footnote.id],
                 styler: BookTextStyler(footnoteNumbers: footnoteNumbers, fontSize: style.fontSize, moduleID: moduleId),
                 style: style,
-                translationID: translationID,
+                references: references,
                 openReader: { verseID in
                     selectedFootnote = nil
                     openReader(at: verseID)
@@ -882,11 +906,22 @@ struct BookModuleView: View {
                 namedByLamp: true
             )
         }
-        .task(id: moduleId) { await loadBook() }
+        .task(id: LampExactID(moduleId)) { await loadBook() }
+        .task(id: referenceGeneration) {
+            let loaded = await BookReaderReferences.load()
+            guard !Task.isCancelled else { return }
+            references = loaded
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .userDatabaseDidChange)) { _ in
+            referenceGeneration &+= 1
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { notification in
+            if LibraryModulesChange.types(in: notification).contains(.translation) { referenceGeneration &+= 1 }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .bookReadingDidChange)) { _ in
             bookmarkIDs = BookReadingState.store().bookmarkIDs(for: moduleId)
         }
-        .task(id: BookDocumentKey(sectionID: selectedSectionId, fontSize: style.fontSize)) {
+        .task(id: BookDocumentKey(moduleID: LampExactID(moduleId), sectionID: selectedSectionId.map(LampExactID.init), fontSize: style.fontSize)) {
             await prepareDocument()
         }
         .onChange(of: style) { _, _ in
@@ -907,7 +942,7 @@ struct BookModuleView: View {
             ScrollView {
                 // Lazy: some books are a single section thousands of blocks long.
                 LazyVStack(alignment: .leading, spacing: style.paragraphSpacing) {
-                    BookSectionHeader(section: section, bookTitle: book.title, style: style)
+                    BookSectionHeader(section: section, bookTitle: book.title, style: style, names: references.names)
                         .id(-1)
 
                     if document.blocks.isEmpty {
@@ -947,7 +982,7 @@ struct BookModuleView: View {
                 .frame(maxWidth: .infinity)
                 .textSelection(.enabled)
             }
-            .id(section.id)
+            .id(LampExactID(section.id))
             .background(BookReaderLayout.paper.ignoresSafeArea())
             .environment(\.layoutDirection, book.textDirection == "rtl" ? .rightToLeft : .leftToRight)
             .onScrollTargetVisibilityChange(idType: Int.self, threshold: 0.1) { visible in
@@ -957,7 +992,7 @@ struct BookModuleView: View {
             }
             .task(id: scrollRequest) {
                 defer { isLanding = false }
-                guard let scrollRequest, scrollRequest.sectionID == section.id,
+                guard let scrollRequest, LampExactID.same(scrollRequest.sectionID, section.id),
                       scrollRequest.serial != landedSerial else { return }
                 await landOnBlock(scrollRequest.block, child: scrollRequest.child, with: proxy) {
                     landedSerial = scrollRequest.serial
@@ -968,7 +1003,7 @@ struct BookModuleView: View {
 
     @ViewBuilder
     private func emptySection(_ section: BookSection) -> some View {
-        let children = sections.filter { $0.parentId == section.id }
+        let children = sections.filter { LampExactID.same($0.parentId, section.id) }
         if children.isEmpty {
             Text("This section has no text of its own.")
                 .font(style.font())
@@ -1102,7 +1137,7 @@ struct BookModuleView: View {
         places.cancel()
         resumedPosition = nil
         pendingBlock = nil
-        if sectionID == selectedSectionId {
+        if LampExactID.same(sectionID, selectedSectionId) {
             requestScroll(to: block, child: child)
         } else {
             landingBlock = block
@@ -1128,7 +1163,7 @@ struct BookModuleView: View {
         guard let selectedSectionId else { return }
         // Anchored to the block's opening words, which find it again after a
         // rebuild; a section not yet decoded has only its top to give.
-        let blocks = document?.sectionID == selectedSectionId ? document?.blocks ?? [] : []
+        let blocks = LampExactID.same(document?.sectionID, selectedSectionId) ? document?.blocks ?? [] : []
         BookReadingState.store().save(
             position: LampBookReadingPosition(sectionID: selectedSectionId, blockIndex: topBlock, in: blocks),
             for: moduleId
@@ -1153,7 +1188,7 @@ struct BookModuleView: View {
         case .bookPlace(let place):
             openPlace(place)
         case .passage(let reference, let endReference, let translationID):
-            showPassage(reference, through: endReference, translationID: translationID.map(TranslationDatabase.shared.held))
+            showPassage(reference, through: endReference, translationID: translationID.map(references.held))
         case .dictionaryPlace(let link):
             places.openDictionary(link, url: url, local: { articlePlace = $0 }, web: { UIApplication.shared.open($0) })
         case .commentaryPlace(let place):
@@ -1187,7 +1222,7 @@ struct BookModuleView: View {
         places.cancel()
         switch BookPlaces.resolve(place, in: sections.map(BookSectionKey.init)) {
         case .section(let rowID, let blockID):
-            if let document, document.sectionID == rowID {
+            if let document, LampExactID.same(document.sectionID, rowID) {
                 let anchor = BookPlaces.anchor(of: blockID, in: document.blocks)
                 select(sectionID: rowID, block: anchor.block, child: anchor.child)
             } else {
@@ -1244,7 +1279,7 @@ struct BookModuleView: View {
 
     /// A book as the reader opens it: every section with its text, and the
     /// footnotes and media decoded from the module's JSON.
-    private struct LoadedBook {
+    struct LoadedBook {
         let book: BookModule
         let sections: [BookSection]
         let footnotesByID: [String: BookFootnote]
@@ -1254,12 +1289,15 @@ struct BookModuleView: View {
 
     /// Reads the whole book, every section's text included, so it runs off
     /// the main actor: on the main actor it held up the push into the reader.
-    private nonisolated static func readBook(moduleId: String) throws -> LoadedBook? {
+    @concurrent nonisolated static func readBook(
+        moduleId: String, user: ModuleDatabase = .shared
+    ) async throws -> LoadedBook? {
+        let reads = user.books
         let loaded: BookModule
         let loadedSections: [BookSection]
-        if let userBook = try ModuleDatabase.shared.getBookModule(id: moduleId) {
+        if let userBook = try reads.getBookModule(id: moduleId) {
             loaded = userBook
-            loadedSections = try ModuleDatabase.shared.getBookSections(moduleId: moduleId)
+            loadedSections = try reads.getBookSections(moduleId: moduleId)
         } else if let bundledBook = try BundledModuleDatabase.shared.getBookModule(id: moduleId) {
             loaded = bundledBook
             loadedSections = try BundledModuleDatabase.shared.getBookSections(moduleId: moduleId)
@@ -1284,10 +1322,13 @@ struct BookModuleView: View {
 
     private func loadBook() async {
         let moduleId = self.moduleId
+        book = nil
+        loadError = nil
+        sections = []
+        selectedSectionId = nil
+        document = nil
         do {
-            let result = try await Task.detached(priority: .userInitiated) {
-                try Self.readBook(moduleId: moduleId)
-            }.value
+            let result = try await Self.readBook(moduleId: moduleId)
             guard !Task.isCancelled else { return }
             guard let result else {
                 loadError = "The book module is no longer available."
@@ -1309,7 +1350,7 @@ struct BookModuleView: View {
             let saved = store.position(for: moduleId)
             bookmarkIDs = store.bookmarkIDs(for: moduleId)
             func exists(_ id: String?) -> Bool {
-                id.map { id in loadedSections.contains { $0.id == id } } ?? false
+                id.map { id in loadedSections.contains { LampExactID.same($0.id, id) } } ?? false
             }
             resumedPosition = nil
             pendingBlock = nil
@@ -1337,6 +1378,7 @@ struct BookModuleView: View {
                 placeAlert = .missingSection(in: result.book.title)
             }
         } catch {
+            guard !Task.isCancelled else { return }
             loadError = error.localizedDescription
         }
     }
@@ -1344,8 +1386,8 @@ struct BookModuleView: View {
     private func prepareDocument() async {
         guard let section = selectedSection else { return }
         let fontSize = style.fontSize
-        if let document, document.sectionID == section.id, document.fontSize == fontSize { return }
-        let keepsPlace = document?.sectionID == section.id
+        if let document, LampExactID.same(document.sectionID, section.id), document.fontSize == fontSize { return }
+        let keepsPlace = LampExactID.same(document?.sectionID, section.id)
         let sectionID = section.id
         let contentJSON = section.contentJson
         let keyScriptures = section.keyScriptures
@@ -1361,14 +1403,14 @@ struct BookModuleView: View {
                 moduleID: moduleID
             )
         }.value
-        guard !Task.isCancelled, selectedSectionId == sectionID else { return }
-        if !keepsPlace, let resumed = resumedPosition, resumed.sectionID == sectionID {
+        guard !Task.isCancelled, LampExactID.same(selectedSectionId, sectionID) else { return }
+        if !keepsPlace, let resumed = resumedPosition, LampExactID.same(resumed.sectionID, sectionID) {
             landingBlock = resumed.blockIndex(in: prepared.blocks)
             topBlock = landingBlock
             resumedPosition = nil
         }
         var landsOnLinkedBlock = false
-        if !keepsPlace, let pending = pendingBlock, pending.sectionID == sectionID {
+        if !keepsPlace, let pending = pendingBlock, LampExactID.same(pending.sectionID, sectionID) {
             let anchor = BookPlaces.anchor(of: pending.blockID, in: prepared.blocks)
             landingBlock = anchor.block
             landingChild = anchor.child
@@ -1402,7 +1444,8 @@ private struct BookStrongsDestination: Identifiable {
 }
 
 private struct BookDocumentKey: Equatable {
-    let sectionID: String?
+    let moduleID: LampExactID
+    let sectionID: LampExactID?
     let fontSize: Double
 }
 
@@ -1546,6 +1589,7 @@ private struct BookSectionHeader: View {
     let section: BookSection
     let bookTitle: String
     let style: BookTextStyle
+    let names: [Int: String]
 
     /// A chapter opens as a printed one does: the book's name as a running
     /// head, then the number large in the text's face, the title centred
@@ -1587,7 +1631,7 @@ private struct BookSectionHeader: View {
                         if let url = Self.url(for: reference) {
                             Link(destination: url) {
                                 Label(
-                                    reference.label ?? Self.formatReference(reference),
+                                    reference.label ?? formatReference(reference),
                                     systemImage: "book.pages"
                                 )
                             }
@@ -1609,12 +1653,12 @@ private struct BookSectionHeader: View {
         return URL(string: "lampbible://verse/\(range.sv)\(end)")
     }
 
-    private static func formatReference(_ range: BookScriptureRange) -> String {
+    private func formatReference(_ range: BookScriptureRange) -> String {
         func components(_ value: Int) -> (String, Int, Int) {
             let bookNumber = value / 1_000_000
             let chapter = (value % 1_000_000) / 1_000
             let verse = value % 1_000
-            let name = (try? BundledModuleDatabase.shared.getBook(id: bookNumber))?.name ?? "Book \(bookNumber)"
+            let name = names[bookNumber] ?? "Book \(bookNumber)"
             return (name, chapter, verse)
         }
 
@@ -1641,7 +1685,7 @@ struct BookContentBlockView: View, Equatable {
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.index == rhs.index && lhs.document === rhs.document
-            && lhs.moduleId == rhs.moduleId && lhs.style == rhs.style
+            && LampExactID.same(lhs.moduleId, rhs.moduleId) && lhs.style == rhs.style
     }
 
     var body: some View {
@@ -2365,7 +2409,7 @@ private struct BookContentsView: View {
                         Section {
                             ForEach(sections) { section in
                                 sectionRow(section, snippet: nil)
-                                if section.id == currentSectionID, !headings.isEmpty {
+                                if LampExactID.same(section.id, currentSectionID), !headings.isEmpty {
                                     if Self.isNumbered(section) {
                                         ForEach(headings, id: \.blockIndex) { headingRow($0) }
                                     } else {
@@ -2390,10 +2434,10 @@ private struct BookContentsView: View {
                 }
                 .listStyle(.plain)
                 .onAppear {
-                    let headingsShown = sections.first { $0.id == currentSectionID }.map(Self.isNumbered) ?? false
+                    let headingsShown = sections.first { LampExactID.same($0.id, currentSectionID) }.map(Self.isNumbered) ?? false
                     let target = (headingsShown ? currentHeading.map { "heading-\($0.blockIndex)" } : nil) ?? currentSectionID
                     guard let target else { return }
-                    DispatchQueue.main.async { proxy.scrollTo(target, anchor: .center) }
+                    DispatchQueue.main.async { proxy.scrollTo(LampExactID(target), anchor: .center) }
                 }
             }
             .navigationTitle("Contents")
@@ -2441,7 +2485,7 @@ private struct BookContentsView: View {
     }
 
     private func sectionRow(_ section: BookSection, snippet: AttributedString?) -> some View {
-        let isCurrent = section.id == currentSectionID
+        let isCurrent = LampExactID.same(section.id, currentSectionID)
         return Button {
             onSelect(section.id, -1)
         } label: {
@@ -2497,7 +2541,7 @@ private struct BookContentsView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .id(section.id)
+        .id(LampExactID(section.id))
         .accessibilityAddTraits(isCurrent ? .isSelected : [])
     }
 
@@ -2548,7 +2592,7 @@ private struct BookContentsView: View {
         // block rather than standing as chapters of their own.
         .listRowInsets(EdgeInsets(top: 2, leading: 20, bottom: 2, trailing: 20))
         .listRowSeparator(.hidden)
-        .id("heading-\(heading.blockIndex)")
+        .id(LampExactID("heading-\(heading.blockIndex)"))
         .accessibilityAddTraits(isCurrent ? .isSelected : [])
     }
 
@@ -2651,7 +2695,8 @@ private struct BookFootnoteSheet: View {
     let number: Int?
     let styler: BookTextStyler
     let style: BookTextStyle
-    let translationID: String
+    let references: BookReaderReferences
+    private var translationID: String { references.held(references.preferred) }
     let openReader: (Int) -> Void
     /// Hands a place a link in the footnote names to the reader, which
     /// closes the sheet to open it.
@@ -2694,7 +2739,7 @@ private struct BookFootnoteSheet: View {
             case .bookPlace(let place):
                 openPlace(place)
             case .passage(let reference, let endReference, let translationID):
-                showPassage(reference, through: endReference, translationID: translationID.map(TranslationDatabase.shared.held))
+                showPassage(reference, through: endReference, translationID: translationID.map(references.held))
             case .dictionaryPlace(let link):
                 places.openDictionary(link, url: url, local: { articlePlace = $0 }, web: { UIApplication.shared.open($0) })
             case .commentaryPlace(let place):
