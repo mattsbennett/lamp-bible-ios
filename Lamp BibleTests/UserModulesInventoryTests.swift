@@ -34,6 +34,10 @@ enum UserModulesInventory {
         var tables: [String: Destination] = [
             "grdb_migrations": .dropped("GRDB migration history describes only the phone schema."),
             "sqlite_sequence": .dropped("SQLite maintains each destination's own row ID counters."),
+            "library_claims": .stays("""
+                The phone needs to know which store owns each kind until the old store retires in stage 7.
+                The fixture represents the old store before conversion, so it has no claims.
+                """),
 
             "modules": .undecided("""
                 \(registry) Dictionary metadata goes to module_metadata. Other read-only kinds
@@ -155,10 +159,107 @@ enum UserModulesInventory {
     }
 }
 
+final class LibraryClaimsTests: XCTestCase {
+    func testMigrationCreatesEmptyClaimsTable() throws {
+        let store = try UserModulesFixture.empty(in: self)
+        try store.read { db in
+            let migrations = try String.fetchSet(db, sql: "SELECT identifier FROM grdb_migrations")
+            XCTAssertTrue(migrations.contains("v49_dictionary_article_media"))
+            XCTAssertTrue(migrations.contains("v49_library_claims"))
+            let columns = try db.columns(in: "library_claims")
+            XCTAssertEqual(columns.map(\.name), ["kind", "claimed_at"])
+            XCTAssertEqual(columns.map(\.type), ["TEXT", "INTEGER"])
+            XCTAssertEqual(try db.primaryKey("library_claims").columns, ["kind"])
+            XCTAssertTrue(try XCTUnwrap(columns.last).isNotNull)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM library_claims"), 0)
+        }
+        XCTAssertFalse(ModuleType.allCases.contains(where: store.isClaimed))
+    }
+
+    func testSetupLoadsClaimsAndOnlyThePostCommitUpdateChangesMemory() throws {
+        let store = try UserModulesFixture.empty(in: self)
+        try store.write { db in
+            try db.execute(sql: "INSERT INTO library_claims VALUES ('quiz', 1), ('plan', 2)")
+        }
+        XCTAssertFalse(store.isClaimed(.quiz))
+
+        let reopened = try ModuleDatabase(at: store.fileURL)
+        XCTAssertTrue(reopened.isClaimed(.quiz))
+        XCTAssertTrue(reopened.isClaimed(.plan))
+        XCTAssertFalse(reopened.isClaimed(.book))
+        try reopened.write { db in
+            try db.execute(sql: "INSERT INTO library_claims VALUES ('book', 3)")
+        }
+        XCTAssertFalse(reopened.isClaimed(.book))
+        reopened.didCommitLibraryClaim(.book)
+        XCTAssertTrue(reopened.isClaimed(.book))
+        XCTAssertTrue(reopened.isClaimed(.quiz))
+        XCTAssertFalse(store.isClaimed(.book))
+    }
+
+    func testResetForgetsClaims() throws {
+        let store = try UserModulesFixture.empty(in: self)
+        try store.write { try $0.execute(sql: "INSERT INTO library_claims VALUES ('quiz', 1)") }
+        store.didCommitLibraryClaim(.quiz)
+        XCTAssertTrue(store.isClaimed(.quiz))
+        try store.forceResetDatabase()
+        XCTAssertFalse(store.isClaimed(.quiz))
+    }
+
+    func testReadOnlyPreflightCanOpenBeforeClaimsExist() throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let url = store.fileURL.deletingLastPathComponent().appendingPathComponent("old.db")
+        let queue = try DatabaseQueue(path: url.path)
+        try store.migratorBeforeLibraryClaims.migrate(queue)
+        try queue.close()
+
+        let reader = try ModuleDatabase(readOnlyAt: url)
+        XCTAssertTrue(reader.readOnly)
+        XCTAssertFalse(try reader.read { try $0.tableExists("library_claims") })
+    }
+
+    func testOlderMigratorsPreserveUserRowsAndUnknownClaimsMigration() throws {
+        let store = try UserModulesFixture.empty(in: self)
+        try store.write { db in
+            try db.execute(sql: "INSERT INTO quiz_modules (id, plan_id, name) VALUES ('q', 'p', 'Keep me')")
+            try db.execute(sql: "INSERT INTO library_claims VALUES ('quiz', 123)")
+        }
+        let queue = try DatabaseQueue(path: store.fileURL.path)
+        defer { try? queue.close() }
+        let quiz = "SELECT name FROM quiz_modules WHERE id = 'q'"
+        let claim = "SELECT claimed_at FROM library_claims WHERE kind = 'quiz'"
+        let v48 = store.migratorThroughV48
+        XCTAssertEqual(v48.migrations.last, "v48_dictionary_articles")
+        for old in [v48, store.migratorBeforeLibraryClaims] {
+            XCTAssertFalse(old.migrations.contains("v49_library_claims"))
+            try old.migrate(queue)
+            try queue.read { db in
+                XCTAssertEqual(try String.fetchOne(db, sql: quiz), "Keep me")
+                XCTAssertEqual(try Int.fetchOne(db, sql: claim), 123)
+                XCTAssertTrue(try old.appliedIdentifiers(db).contains("v49_library_claims"))
+            }
+        }
+
+        // Negative control: the same v48 migrator with erasure enabled
+        // rebuilds its own tables empty and loses the newer table entirely.
+        var destructive = v48
+        destructive.eraseDatabaseOnSchemaChange = true
+        try destructive.migrate(queue)
+        try queue.read { db in
+            XCTAssertNil(try String.fetchOne(db, sql: quiz))
+            XCTAssertFalse(try db.tableExists("library_claims"))
+        }
+    }
+}
+
 final class UserModulesInventoryTests: XCTestCase {
     func testEveryMigratedTableHasAnInventoryEntry() throws {
         let store = try UserModulesFixture.empty(in: self)
-        _ = try store.read { try UserModulesInventory.checked(in: $0) }
+        let inventory = try store.read { try UserModulesInventory.checked(in: $0) }
+        guard case .stays(let reason)? = inventory["library_claims"] else {
+            return XCTFail("Claims must stay with the old store until stage 7")
+        }
+        XCTAssertFalse(reason.isEmpty)
     }
 
     func testInterruptedRepairLeavesOnlyDisposableTables() throws {

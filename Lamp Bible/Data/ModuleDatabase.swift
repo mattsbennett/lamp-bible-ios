@@ -9,6 +9,7 @@ import Foundation
 import GRDB
 import LampCore
 import LampModuleKit
+import os
 
 class ModuleDatabase {
     private static let defaultURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -29,6 +30,20 @@ class ModuleDatabase {
     private let migrate: ((DatabaseQueue) throws -> Void)?
 
     private var dbQueue: DatabaseQueue!
+
+    /// A row in library_claims gives the library ownership of the kind.
+    /// Readers can check ownership even from inside a database operation.
+    private let libraryClaims = OSAllocatedUnfairLock(initialState: Set<ModuleType>())
+
+    func isClaimed(_ kind: ModuleType) -> Bool {
+        libraryClaims.withLock { $0.contains(kind) }
+    }
+
+    /// Call only after the transaction inserting the claim has committed.
+    func didCommitLibraryClaim(_ kind: ModuleType) {
+        libraryClaims.withLock { _ = $0.insert(kind) }
+    }
+
     /// Writings deleted on this device since it launched, as the person
     /// deleted them, not as sync took them away, each with the second of the
     /// copy the deletion removed: a save from an editor holding that copy, or
@@ -124,6 +139,14 @@ class ModuleDatabase {
                 renamingTheCollectionsFolder: writingCollectionHasItsNewName()
             )
         }
+        // An injected migration can leave a test database without the app schema.
+        if migrate == nil {
+            let kinds = try dbQueue.read { db in
+                try String.fetchAll(db, sql: "SELECT kind FROM library_claims")
+            }
+            let claims = Set(kinds.compactMap(ModuleType.init(rawValue:)))
+            libraryClaims.withLock { $0 = claims }
+        }
     }
 
     private func openDatabase() throws {
@@ -138,6 +161,8 @@ class ModuleDatabase {
         config.defaultTransactionKind = .immediate
 
         generation = UUID()
+        // Recovery and reset both start a new file with no claims.
+        libraryClaims.withLock { $0.removeAll() }
         dbQueue = try DatabaseQueue(path: fileURL.path, configuration: config)
         try dbQueue.writeWithoutTransaction { db in
             try db.execute(sql: "PRAGMA journal_mode = WAL")
@@ -310,7 +335,9 @@ class ModuleDatabase {
         print("[ModuleDatabase] Database reset complete")
     }
 
-    private var migrator: DatabaseMigrator {
+    // Keep the older registration lists available to test opening a newer
+    // database with a migrator that doesn't know the later identifiers.
+    var migratorThroughV48: DatabaseMigrator {
         var migrator = DatabaseMigrator()
         let updatePreferences = isAppDatabase
 
@@ -1807,6 +1834,11 @@ class ModuleDatabase {
         migrator.registerMigration("v48_dictionary_articles") { db in
             try Self.createDictionaryArticles(in: db)
         }
+        return migrator
+    }
+
+    var migratorBeforeLibraryClaims: DatabaseMigrator {
+        var migrator = migratorThroughV48
 
         // As with commentaries at v46, this adds no media to existing rows.
         // Dictionaries installed before C6 show no pictures until their file changes.
@@ -1814,7 +1846,22 @@ class ModuleDatabase {
             guard try !db.columns(in: "dictionary_articles").contains(where: { $0.name == "media_json" }) else { return }
             try db.execute(sql: "ALTER TABLE dictionary_articles ADD COLUMN media_json TEXT")
         }
+        return migrator
+    }
 
+    private var migrator: DatabaseMigrator {
+        var migrator = migratorBeforeLibraryClaims
+
+        // GRDB identifies migrations by the full name. The dictionary
+        // migration above already shipped with the same numeric prefix.
+        migrator.registerMigration("v49_library_claims") { db in
+            try db.execute(sql: """
+                CREATE TABLE library_claims (
+                    kind TEXT PRIMARY KEY,
+                    claimed_at INTEGER NOT NULL
+                )
+                """)
+        }
         return migrator
     }
 
