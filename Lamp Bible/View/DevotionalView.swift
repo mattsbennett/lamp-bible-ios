@@ -545,7 +545,8 @@ struct DevotionalView: View {
     @State private var linkedDecks: [PresentationDeckEntry] = []
     /// The writing's other files, its outline and notes, kept beside it:
     /// whether there are any says whether the files button is shown.
-    @State private var documents: [WritingDocument] = []
+    @State private var documentCount = 0
+    @State private var documentReads = 0
     @State private var showingFiles = false
     @State private var openDeck: PresentationDeckEntry?
 
@@ -803,7 +804,11 @@ struct DevotionalView: View {
         }
         .task(id: devotional.meta.id) {
             #if DEBUG
-            if UserDefaults.standard.bool(forKey: "OtherFilesDemo") { seedOtherFilesDemo() }
+            if UserDefaults.standard.bool(forKey: "OtherFilesDemo") {
+                let id = devotional.meta.id
+                let marks = UserDefaults.standard.bool(forKey: "ReviewMarksDemo")
+                await Task.detached { Self.seedOtherFilesDemo(id: id, marks: marks) }.value
+            }
             #endif
             await reloadDocuments()
         }
@@ -1174,7 +1179,7 @@ struct DevotionalView: View {
     /// The writing's files, the way to its outline and notes: shown in every
     /// mode once it has any, and while it can be written, to add one.
     private var showsFilesButton: Bool {
-        !documents.isEmpty || (writingIsEditable && mode != .present)
+        documentCount > 0 || (writingIsEditable && mode != .present)
     }
 
     private var filesButton: some View {
@@ -1183,15 +1188,17 @@ struct DevotionalView: View {
                 .font(.body.weight(.semibold))
         }
         .accessibilityLabel("Files")
-        .accessibilityValue(documents.isEmpty ? "No other files" : "\(documents.count) other files")
+        .accessibilityValue(documentCount == 0 ? "No other files" : "\(documentCount) other files")
     }
 
     private func reloadDocuments() async {
         let id = devotional.meta.id
-        let loaded = await WritingDocuments.load(writingID: id)
-        // Not over another writing's, opened meanwhile.
-        guard id == devotional.meta.id else { return }
-        documents = loaded
+        documentReads += 1
+        let read = documentReads
+        // Count every file and remember its text before sync can replace it.
+        let count = await WritingDocuments.load(writingID: id).count
+        guard !Task.isCancelled, read == documentReads, id == devotional.meta.id else { return }
+        documentCount = count
     }
 
     private var tiptapWebView: some View {
@@ -2655,15 +2662,9 @@ struct DevotionalView: View {
     }
 
     #if DEBUG
-    /// For looking at the marks in the simulator, which has no Mac to make
-    /// them: launch with `-ReviewMarksDemo YES`, and the second sentence of
-    /// the writing's first long paragraph, or its last paragraph, reads as
-    /// the assistant's.
-    /// Two files and a kept copy beside the writing, as the Mac's workspace
-    /// would hold them, for a look at the section.
-    private func seedOtherFilesDemo() {
+    /// Files for the simulator's Files sheet with `-OtherFilesDemo YES`.
+    nonisolated private static func seedOtherFilesDemo(id: String, marks: Bool) {
         let store = LibrarySyncPass.documentStore
-        let id = devotional.meta.id
         guard (try? store.documents(writingID: id))?.isEmpty != false else { return }
         let outline = """
             # Outline
@@ -2687,13 +2688,28 @@ struct DevotionalView: View {
             John 10:11  ego eimi ho poimen ho kalos
             ```
             """
-        _ = try? store.write(Data(outline.utf8), writingID: id, name: "outline.md", replacing: nil)
-        _ = try? store.write(Data("John 10:1-18\nPsalm 23\nEzekiel 34".utf8), writingID: id, name: "sources.txt", replacing: nil)
+        func seed(_ name: String, _ text: String, signed: Bool = false) {
+            _ = try? store.write(
+                LampWritingDocumentText.encode(text, keepingSignature: signed), writingID: id, name: name, replacing: nil
+            )
+        }
+        seed("outline.md", outline)
+        seed("sources.txt", "John 10:1-18\nPsalm 23\nEzekiel 34")
         let copy = LampWritingWorkspaceLayout.keptCopyName(of: "outline.md", device: "iPhone", at: Date())
-        _ = try? store.write(Data("# Outline\n\n1. The shepherd knows his own".utf8), writingID: id, name: copy, replacing: nil)
-        // With `-ReviewMarksDemo YES` too, the outline as the assistant
-        // changed it: a point reworded, a cell rewritten, a line taken out.
-        guard UserDefaults.standard.bool(forKey: "ReviewMarksDemo") else { return }
+        seed(copy, "# Outline\n\n1. The shepherd knows his own")
+        let signed = "The shepherd calls his sheep by name.\n\nThey know his voice and follow him."
+        seed("signed.md", signed, signed: true)
+        // The same Latin-1 sample for both readers.
+        if let latin1 = "Café notes\n\nRésumé of John 10:1-18".data(using: .isoLatin1) {
+            for name in ["legacy.txt", "legacy.md"] {
+                _ = try? store.write(latin1, writingID: id, name: name, replacing: nil)
+            }
+        }
+        guard marks else { return }
+        let signedReview = LampWritingReview(writingID: id, document: "signed.md")
+            .markingAssistantChange(from: signed.replacingOccurrences(of: "calls", with: "knows"), to: signed)
+        _ = try? LibrarySyncPass.reviewStore.save(signedReview)
+        // The outline as the assistant changed it.
         let before = outline
             .replacingOccurrences(of: "2. The sheep *know* his voice", with: "2. The sheep hear his voice")
             .replacingOccurrences(of: "The only way in to the fold, and so to *life*", with: "The way in")
@@ -2703,6 +2719,10 @@ struct DevotionalView: View {
         _ = try? LibrarySyncPass.reviewStore.save(marked)
     }
 
+    /// For looking at the marks in the simulator, which has no Mac to make
+    /// them: launch with `-ReviewMarksDemo YES`, and the second sentence of
+    /// the writing's first long paragraph, or its last paragraph, reads as
+    /// the assistant's.
     private func seedReviewMarksDemo() {
         let store = LibrarySyncPass.reviewStore
         let id = devotional.meta.id

@@ -435,9 +435,11 @@ final class WritingReviewSession: ObservableObject {
         engine.onShown = { [weak self] in self?.publish($0) }
     }
 
-    func follow(writingID: String, document: String? = nil, text: String, isShown: Bool) async {
+    func follow(
+        writingID: String, document: String? = nil, text: String, isShown: Bool, hasMarks: Bool = true
+    ) async {
         await engine.follow(
-            writingID: writingID, document: document, text: text, libraryRootURL: root, isShown: isShown
+            writingID: writingID, document: document, text: text, libraryRootURL: root, isShown: isShown, hasMarks: hasMarks
         )
     }
 

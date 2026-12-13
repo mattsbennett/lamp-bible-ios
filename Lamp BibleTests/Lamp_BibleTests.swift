@@ -5064,7 +5064,7 @@ final class LibrarySyncPassTests: XCTestCase {
 
     private func documents(of writingID: String) throws -> [String: String] {
         Dictionary(uniqueKeysWithValues: try LibrarySyncPass.documentStore.documents(writingID: writingID)
-            .map { ($0.name, $0.text) })
+            .map { ($0.name, try XCTUnwrap($0.text)) })
     }
 
     /// Another device's write of a document, as its pass would make it.
@@ -5742,7 +5742,7 @@ final class LibrarySyncPassTests: XCTestCase {
 
         _ = try await pass().run()
 
-        XCTAssertEqual(try store.documents(writingID: writingID).map(\.text), [again], "the document outlived it")
+        XCTAssertEqual(try store.documents(writingID: writingID).map { try XCTUnwrap($0.text) }, [again], "the document outlived it")
         XCTAssertFalse(try LibrarySyncPass.reviewStore.review(writingID: writingID, document: "outline.md").isEmpty,
                        "and its marks")
     }
@@ -14291,7 +14291,7 @@ final class WritingDocumentTextTests: XCTestCase {
         let plain = "# kept\n- as typed"
         let file = try document("sources.txt", plain)
         XCTAssertFalse(WritingDocumentText.isMarkdown(file.name))
-        XCTAssertEqual(WritingDocumentText.plain(file.text, fontSize: 18).string, plain)
+        XCTAssertEqual(WritingDocumentText.plain(try XCTUnwrap(file.text), fontSize: 18).string, plain)
 
         let (start, end) = (LampWritingReview.markStart, LampWritingReview.markEnd)
         let marked = LampWritingReviewMarkdown.numbered("See https://example.com/\(start)new\(end) or https://plain.example.")
@@ -14308,6 +14308,162 @@ final class WritingDocumentTextTests: XCTestCase {
 
 @MainActor
 final class WritingDocumentMarksTests: XCTestCase {
+    private func newWriting() -> String {
+        let id = "doc-marks-\(UUID().uuidString)"
+        let store = LibrarySyncPass.documentStore
+        let reviews = LibrarySyncPass.reviewStore
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: store.folderURL(writingID: id))
+            try? reviews.remove(writingID: id, document: "outline.md")
+        }
+        return id
+    }
+
+    func testSignedSaveAndKeptCopyKeepTheOriginalSignature() async throws {
+        let id = newWriting()
+        let store = LibrarySyncPass.documentStore
+        let name = "outline.md"
+        let signature = Data([0xEF, 0xBB, 0xBF])
+        let original = signature + Data("Outline.".utf8)
+        XCTAssertTrue(try store.write(original, writingID: id, name: name, replacing: nil))
+        let files = await WritingDocuments.load(writingID: id)
+        let file = try XCTUnwrap(files.first)
+        let source = try XCTUnwrap(file.contents.decoded)
+        XCTAssertEqual(source.text, "Outline.")
+        let saved = try await WritingDocuments.save("Outline, more.", writingID: id, name: name, opened: file.contents)
+        let url = try store.url(writingID: id, name: name)
+        XCTAssertEqual(saved?.decoded?.text, "Outline, more.")
+        XCTAssertEqual(saved?.bytes, signature + Data("Outline, more.".utf8))
+        XCTAssertEqual(saved?.bytes, try Data(contentsOf: url))
+
+        // A different, unsigned version is now at the old name.
+        XCTAssertTrue(try store.write(Data("Theirs.".utf8), writingID: id, name: name, replacing: saved?.bytes))
+        let copy = try await WritingDocuments.saveAsCopy("Mine.", writingID: id, of: name, source: source)
+        XCTAssertEqual(try Data(contentsOf: store.url(writingID: id, name: copy)), signature + Data("Mine.".utf8))
+        XCTAssertEqual(try Data(contentsOf: url), Data("Theirs.".utf8))
+    }
+
+    func testLiteralLeadingMarkReopensOnPhoneAndMac() async throws {
+        let id = newWriting()
+        let store = LibrarySyncPass.documentStore
+        let name = "outline.md"
+        let text = "\u{FEFF}Notes."
+        let saved = try await WritingDocuments.save(text, writingID: id, name: name, opened: nil)
+        let file = try XCTUnwrap(store.documents(writingID: id).first)
+        XCTAssertEqual(file.data, Data("\u{FEFF}\u{FEFF}Notes.".utf8))
+        XCTAssertEqual(saved?.bytes, file.data)
+        XCTAssertEqual(file.text, text)
+        let snapshot = try LampWorkspaceTextFileStore.openableSnapshot(
+            at: store.url(writingID: id, name: name), in: store.folderURL(writingID: id)
+        )
+        XCTAssertEqual(snapshot.contents, text)
+    }
+
+    func testRefusingNonTextOrNullInAnEditLeavesExactlyTheOpenedBytes() async throws {
+        let store = LibrarySyncPass.documentStore
+        let name = "outline.md"
+        let cases: [(Data, String, CocoaError.Code)] = [
+            (Data([0xFF, 0x41]), "Edit.", .fileReadInapplicableStringEncoding),
+            (Data("A\0B".utf8), "Edit.", .fileReadInapplicableStringEncoding),
+            (Data("Notes.".utf8), "New\0notes.", .fileWriteInapplicableStringEncoding),
+        ]
+        for (bytes, edit, code) in cases {
+            let id = newWriting()
+            XCTAssertTrue(try store.write(bytes, writingID: id, name: name, replacing: nil))
+            let opened = WritingDocumentContents(bytes)
+            do {
+                _ = try await WritingDocuments.save(edit, writingID: id, name: name, opened: opened)
+                XCTFail("Expected a refusal for \(bytes) and \(edit.debugDescription)")
+            } catch {
+                XCTAssertEqual((error as? CocoaError)?.code, code)
+            }
+            let file = try XCTUnwrap(store.documents(writingID: id).first)
+            XCTAssertEqual(file.data, bytes)
+            XCTAssertEqual(file.text, code == .fileReadInapplicableStringEncoding ? nil : "Notes.")
+
+            guard code == .fileReadInapplicableStringEncoding else { continue }
+            // A valid restore plan for the earlier text must not overwrite a non-text copy.
+            let reviews = LibrarySyncPass.reviewStore
+            let base = "One new word."
+            let review = LampWritingReview(writingID: id, document: name)
+                .markingAssistantChange(from: "One old word.", to: base)
+            try reviews.save(review)
+            let before = try reviews.review(writingID: id, document: name)
+            let range = try XCTUnwrap(before.highlightedRanges(in: base).first)
+            let plan = try XCTUnwrap(before.restorePlan(for: range, in: base))
+            do {
+                _ = try await WritingDocuments.saveRestored(
+                    plan.applied(to: base), writingID: id, name: name, opened: opened,
+                    plan: plan, base: base, known: [base]
+                )
+                XCTFail("Expected restore over non-text bytes to throw")
+            } catch {
+                XCTAssertEqual((error as? CocoaError)?.code, .fileReadInapplicableStringEncoding)
+            }
+            XCTAssertEqual(try Data(contentsOf: store.url(writingID: id, name: name)), bytes)
+            XCTAssertEqual(try reviews.review(writingID: id, document: name), before)
+        }
+    }
+
+    func testSignedReviewUsesTheMacsOffsetsAndCarriesToTheSavedText() async throws {
+        let id = newWriting()
+        let name = "outline.md"
+        let store = LibrarySyncPass.documentStore
+        let reviews = LibrarySyncPass.reviewStore
+        let bytes = Data("\u{FEFF}📖 One new word.".utf8)
+        XCTAssertTrue(try store.write(bytes, writingID: id, name: name, replacing: nil))
+        let url = try store.url(writingID: id, name: name)
+        let mac = try LampWorkspaceTextFileStore.openableSnapshot(at: url, in: store.folderURL(writingID: id)).contents
+        let review = LampWritingReview(writingID: id, document: name)
+            .markingAssistantChange(from: "📖 One old word.", to: mac)
+        try reviews.save(review)
+        let files = await WritingDocuments.load(writingID: id)
+        let opened = try XCTUnwrap(files.first?.contents)
+        let text = try XCTUnwrap(opened.decoded?.text)
+        let known = WritingReviewTexts.shared.known(for: id, document: name)
+        XCTAssertEqual(known, [mac])
+        let piece = try XCTUnwrap(review.marks.first?.pieces.first)
+        XCTAssertEqual(piece.anchoredIn, LampWritingReview.digest(of: text))
+        let marks = try XCTUnwrap(WritingDocumentMarks.load(writingID: id, document: name, text: text, known: known))
+        XCTAssertEqual(marks.ranges, review.drawing(in: mac).ranges)
+        XCTAssertEqual(marks.ranges, [(mac as NSString).range(of: "new")])
+
+        let edited = "First. " + text
+        let saved = try await WritingDocuments.save(edited, writingID: id, name: name, opened: opened)
+        XCTAssertEqual(saved?.bytes, LampWritingDocumentText.signature + Data(edited.utf8))
+        XCTAssertEqual(saved?.bytes, try Data(contentsOf: url))
+        let carried = try reviews.review(writingID: id, document: name)
+        let moved = try XCTUnwrap(carried.marks.first?.pieces.first)
+        XCTAssertEqual(moved.anchoredIn, LampWritingReview.digest(of: edited))
+        XCTAssertEqual(moved.hint, (edited as NSString).range(of: "new").location)
+    }
+
+    func testViewOnlyPageNeverHoldsAnEdit() async throws {
+        let id = newWriting()
+        let name = "outline.md"
+        let bytes = Data([0xFF, 0x41])
+        let store = LibrarySyncPass.documentStore
+        XCTAssertTrue(try store.write(bytes, writingID: id, name: name, replacing: nil))
+        let files = await WritingDocuments.load(writingID: id)
+        let file = try XCTUnwrap(files.first)
+        XCTAssertNil(file.contents.decoded)
+        XCTAssertNil(WritingDocumentEditing(writingID: id, file: file))
+        let session = WritingReviewSession()
+        await session.follow(
+            writingID: id, document: name, text: "", isShown: false, hasMarks: file.contents.editable(canEdit: true)
+        )
+        XCTAssertTrue(WritingReviewTexts.shared.known(for: id, document: name).isEmpty)
+        for candidate in ["", LampWritingDocumentText.shown(bytes), "Typing"] {
+            XCTAssertFalse(file.contents.isEdit(candidate, baseline: nil, canEdit: true))
+        }
+
+        let valid = WritingDocumentContents(Data("Notes.".utf8))
+        XCTAssertFalse(valid.isEdit("Notes.", baseline: nil, canEdit: true))
+        XCTAssertFalse(valid.isEdit("Notes", baseline: "Notes", canEdit: true))
+        XCTAssertFalse(valid.isEdit("Typing", baseline: nil, canEdit: false))
+        XCTAssertTrue(valid.isEdit("Typing", baseline: nil, canEdit: true))
+    }
+
     func testOpenedBytesMatchDiskAfterSaveRestoreAndRollback() async throws {
         let writingID = "doc-marks-\(UUID().uuidString)"
         let name = "outline.md"
@@ -14320,7 +14476,7 @@ final class WritingDocumentMarksTests: XCTestCase {
         let url = try store.url(writingID: writingID, name: name)
         let saved = try await WritingDocuments.save("\u{FEFF}One new word.", writingID: writingID, name: name, opened: nil)
         let opened = try XCTUnwrap(saved)
-        XCTAssertEqual(opened, try Data(contentsOf: url))
+        XCTAssertEqual(opened.bytes, try Data(contentsOf: url))
         let refused = try await WritingDocuments.save("Other.", writingID: writingID, name: name, opened: nil)
         XCTAssertNil(refused)
 
@@ -14334,18 +14490,20 @@ final class WritingDocumentMarksTests: XCTestCase {
         let restored = plan.applied(to: base)
         try reviews.save(review)
         try Data([0xFF]).write(to: reviews.url(writingID: writingID, document: name))
-        let failed = await WritingDocuments.saveRestored(
+        let failed = try? await WritingDocuments.saveRestored(
             restored, writingID: writingID, name: name, opened: opened, plan: plan, base: base, known: [base]
         )
         XCTAssertNil(failed)
-        XCTAssertEqual(opened, try Data(contentsOf: url))
+        XCTAssertEqual(opened.bytes, try Data(contentsOf: url))
 
         try reviews.save(review)
-        let written = await WritingDocuments.saveRestored(
+        let written = try await WritingDocuments.saveRestored(
             restored, writingID: writingID, name: name, opened: opened, plan: plan, base: base, known: [base]
         )
-        XCTAssertEqual(written, try Data(contentsOf: url))
-        XCTAssertNotEqual(written, opened)
+        XCTAssertEqual(written?.decoded?.text, restored)
+        XCTAssertEqual(written?.bytes, try Data(contentsOf: url))
+        XCTAssertEqual(written?.bytes, LampWritingDocumentText.signature + Data(restored.utf8))
+        XCTAssertNotEqual(written?.bytes, opened.bytes)
     }
 
     /// A document saved from the Files sheet carries its marks onto what was
@@ -14367,8 +14525,9 @@ final class WritingDocumentMarksTests: XCTestCase {
         XCTAssertEqual(review.located(in: body).count, 1)
 
         let typed = "First, a word. " + body
-        let saved = try await WritingDocuments.save(typed, writingID: writingID, name: "outline.md", opened: Data(body.utf8))
-        XCTAssertEqual(saved, Data(typed.utf8))
+        let opened = WritingDocumentContents(Data(body.utf8))
+        let saved = try await WritingDocuments.save(typed, writingID: writingID, name: "outline.md", opened: opened)
+        XCTAssertEqual(saved?.bytes, Data(typed.utf8))
 
         let carried = try LibrarySyncPass.reviewStore.review(writingID: writingID, document: "outline.md")
         XCTAssertNotEqual(carried, review, "carried, not left anchored in the old text")
@@ -14383,7 +14542,7 @@ final class WritingDocumentMarksTests: XCTestCase {
         let store = LibrarySyncPass.documentStore
         addTeardownBlock { try? FileManager.default.removeItem(at: store.folderURL(writingID: writingID)) }
         let saved = try await WritingDocuments.save("Notes.", writingID: writingID, name: "notes.md", opened: nil)
-        XCTAssertEqual(saved, Data("Notes.".utf8))
+        XCTAssertEqual(saved?.bytes, Data("Notes.".utf8))
         let url = try LibrarySyncPass.reviewStore.url(writingID: writingID, document: "notes.md")
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
     }
