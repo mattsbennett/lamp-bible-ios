@@ -22,6 +22,10 @@ final class PhoneLibraryTests: XCTestCase {
               "source":"Study guide","license":"CC0"},
              "days":[{"day":1,"readings":[{"sv":1001001,"ev":1001001}]}]}
             """
+        try await installJSON(json, id: id, in: phone)
+    }
+
+    private func installJSON(_ json: String, id: String, in phone: PhoneLibrary) async throws {
         let folder = phone.library.rootURL.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let result = try LampModuleCompiler().compile(
@@ -40,10 +44,11 @@ final class PhoneLibraryTests: XCTestCase {
 
     func testLoadMissingRoot() async throws {
         let phone = try makeLibrary()
+        XCTAssertNil(phone.installedModuleFiles)
         let root = phone.library.rootURL
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
         try await phone.load()
-        XCTAssertTrue(phone.installedModuleFiles.isEmpty)
+        XCTAssertEqual(phone.installedModuleFiles, [])
         let children = try FileManager.default.contentsOfDirectory(atPath: root.path)
         XCTAssertEqual(children.sorted(), ["Databases", "Modules"])
     }
@@ -53,7 +58,7 @@ final class PhoneLibraryTests: XCTestCase {
         XCTAssertFalse(phone.library === phone.conversionLibrary)
         try await install("start", in: phone)
         try await phone.load()
-        XCTAssertEqual(phone.installedModuleFiles.map { $0.module.id }, ["start"])
+        XCTAssertEqual(phone.installedModuleFiles?.map { $0.module.id }, ["start"])
         XCTAssertEqual(try name("start", in: phone), "Plan start")
         XCTAssertThrowsError(try phone.read(moduleID: "start", kind: .quiz) { _ in XCTFail() })
     }
@@ -62,9 +67,20 @@ final class PhoneLibraryTests: XCTestCase {
         let phone = try makeLibrary(isMainThread: { true })
         try await install("start", in: phone)
         try await phone.load()
+        XCTAssertThrowsError(try phone.installedModules()) {
+            XCTAssertEqual($0 as? PhoneLibrary.ReadError, .mainThread)
+        }
         XCTAssertThrowsError(try phone.read(moduleID: "start", kind: .plan) { _ in XCTFail() }) {
             XCTAssertEqual($0 as? PhoneLibrary.ReadError, .mainThread)
         }
+    }
+
+    func testInstalledModulesStartsFirstLoad() async throws {
+        let phone = try makeLibrary()
+        try await install("start", in: phone)
+        XCTAssertNil(phone.installedModuleFiles)
+        XCTAssertEqual(try phone.installedModules().map { $0.module.id }, ["start"])
+        XCTAssertEqual(phone.installedModuleFiles?.map { $0.module.id }, ["start"])
     }
 
     func testReadStartsFirstLoad() async throws {
@@ -81,7 +97,7 @@ final class PhoneLibraryTests: XCTestCase {
         let databases = phone.library.rootURL.appendingPathComponent("Databases")
         let urls = try FileManager.default.contentsOfDirectory(at: databases, includingPropertiesForKeys: nil)
         let paths = urls.filter { $0.pathExtension == "sqlite" }.map { $0.standardizedFileURL.path }
-        XCTAssertEqual(paths, [PhoneLibrary.databaseURL(for: file).standardizedFileURL.path])
+        XCTAssertEqual(paths, [PhoneLibrary.databaseURL(for: file, rootURL: phone.library.rootURL).standardizedFileURL.path])
     }
 
     func testLoadOnlyStatsListedFiles() async throws {
@@ -89,8 +105,11 @@ final class PhoneLibraryTests: XCTestCase {
         try await install("start", in: phone)
         let files = try await phone.library.installedModuleFiles()
         let file = try XCTUnwrap(files.first)
-        // Once core has supplied metadata, listing needs no SQLite connection.
-        try Data("not a database".utf8).write(to: PhoneLibrary.databaseURL(for: file), options: .atomic)
+        let database = PhoneLibrary.databaseURL(for: file, rootURL: phone.library.rootURL)
+        for url in [file.fileURL, database] {
+            try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: url.path)
+            XCTAssertThrowsError(try FileHandle(forReadingFrom: url))
+        }
         try await phone.load { files }
         XCTAssertEqual(phone.installedModuleFiles, files)
         #if DEBUG
@@ -98,14 +117,27 @@ final class PhoneLibraryTests: XCTestCase {
         #endif
     }
 
+    func testOutsideArchiveIsSkippedAndDatabaseStaysUnderRoot() async throws {
+        let phone = try makeLibrary()
+        let other = try makeLibrary()
+        for library in [phone, other] { try await install("start", in: library) }
+        let files = try await other.library.installedModuleFiles()
+        let file = try XCTUnwrap(files.first)
+        let database = PhoneLibrary.databaseURL(for: file, rootURL: phone.library.rootURL)
+        XCTAssertEqual(database.deletingLastPathComponent().standardizedFileURL.path,
+                       phone.library.rootURL.appendingPathComponent("Databases").standardizedFileURL.path)
+        try await phone.load { files }
+        XCTAssertEqual(phone.installedModuleFiles, [])
+    }
+
     func testPartialLoadKeepsGoodModule() async throws {
         let phone = try makeLibrary()
         for id in ["bad", "good"] { try await install(id, in: phone) }
         let files = try await phone.library.installedModuleFiles()
         let bad = try XCTUnwrap(files.first { $0.module.id == "bad" })
-        try FileManager.default.removeItem(at: PhoneLibrary.databaseURL(for: bad))
+        try FileManager.default.removeItem(at: PhoneLibrary.databaseURL(for: bad, rootURL: phone.library.rootURL))
         try await phone.load { files }
-        XCTAssertEqual(phone.installedModuleFiles.map { $0.module.id }, ["good"])
+        XCTAssertEqual(phone.installedModuleFiles?.map { $0.module.id }, ["good"])
         XCTAssertEqual(try name("good", in: phone), "Plan good")
     }
 
@@ -122,7 +154,7 @@ final class PhoneLibraryTests: XCTestCase {
             }
             return files
         }
-        XCTAssertEqual(phone.installedModuleFiles.map { $0.module.id }, ["start"])
+        XCTAssertEqual(phone.installedModuleFiles?.map { $0.module.id }, ["start"])
     }
 
     func testNewerSuccessSupersedesOlderListing() async throws {
@@ -133,7 +165,7 @@ final class PhoneLibraryTests: XCTestCase {
             try await phone.load { [] }
             return files
         }
-        XCTAssertTrue(phone.installedModuleFiles.isEmpty)
+        XCTAssertEqual(phone.installedModuleFiles, [])
     }
 
     func testReinstallReadsReplacementWithoutReload() async throws {
@@ -146,26 +178,91 @@ final class PhoneLibraryTests: XCTestCase {
         XCTAssertEqual(try name("start", in: phone), "Revised")
     }
 
+    func testReplacementOfDifferentKindRefusesStalePlanRead() async throws {
+        let phone = try makeLibrary()
+        try await install("start", in: phone)
+        XCTAssertEqual(try name("start", in: phone), "Plan start")
+        let plans = try phone.installedModules()
+        try await phone.conversionLibrary.remove(moduleID: "start")
+        let quiz = """
+            {"meta":{"schemaVersion":"1.0","id":"start","type":"quiz","planId":"P","name":"Quiz",
+                     "ageGroups":[{"id":"adult","label":"Adult","ageRange":"18+"}]},
+             "days":[{"day":1,"readings":[{"sv":1001001,"ev":1001999,"quizzes":{"adult":[{
+               "question":{"text":"Who?"},"answer":"God.","theme":"doctrine","christFocused":false,"references":[1001001]
+             }]}}]}]}
+            """
+        try await installJSON(quiz, id: "start", in: phone)
+        XCTAssertThrowsError(try phone.read(moduleID: "start", kind: .plan) { _ in XCTFail() }) {
+            XCTAssertEqual($0 as? LampLibraryError, .moduleNotFound("start"))
+        }
+        // Simulate replacement between fetching the metadata and statting the files.
+        try await phone.load { plans }
+        XCTAssertEqual(phone.installedModuleFiles, plans)
+        XCTAssertThrowsError(try phone.read(moduleID: "start", kind: .plan) { _ in XCTFail() }) {
+            XCTAssertEqual($0 as? LampLibraryError, .moduleNotFound("start"))
+        }
+        try await phone.load()
+        try phone.read(moduleID: "start", kind: .quiz) { _ in }
+    }
+
+    #if DEBUG
     func testConcurrentReadsShareOneConnectionPerModule() async throws {
         let phone = try makeLibrary()
         for id in ["first", "second"] { try await install(id, in: phone) }
-        let connections = try await withThrowingTaskGroup(of: (String, Int).self) { group in
+        try await withThrowingTaskGroup(of: Void.self) { group in
             for index in 0..<24 {
                 let id = index.isMultiple(of: 2) ? "first" : "second"
                 group.addTask {
-                    try phone.read(moduleID: id, kind: .plan) { db in
-                        let value = try String.fetchOne(db, sql: "SELECT name FROM plans")
-                        XCTAssertEqual(value, "Plan \(id)")
-                        return (id, Int(bitPattern: db.sqliteConnection))
+                    let value = try phone.read(moduleID: id, kind: .plan) { db in
+                        try String.fetchOne(db, sql: "SELECT name FROM plans")
                     }
+                    XCTAssertEqual(value, "Plan \(id)")
                 }
             }
-            var seen = [String: Set<Int>]()
-            for try await (id, connection) in group { seen[id, default: []].insert(connection) }
-            return seen
+            try await group.waitForAll()
         }
-        XCTAssertEqual(connections.mapValues { $0.count }, ["first": 1, "second": 1])
+        XCTAssertEqual(phone.openCount, 2)
     }
+
+    func testReloadKeepsOnlySurvivingReaders() async throws {
+        let phone = try makeLibrary()
+        for id in ["first", "second"] { try await install(id, in: phone) }
+        for id in ["first", "second"] { _ = try name(id, in: phone) }
+        try await phone.conversionLibrary.remove(moduleID: "second")
+        try await phone.load()
+        XCTAssertEqual(phone.cachedModuleIDs, ["first"])
+        XCTAssertEqual(try name("first", in: phone), "Plan first")
+        XCTAssertEqual(phone.openCount, 2)
+    }
+
+    func testCannotOpenReplacementDropsReader() async throws {
+        let phone = try makeLibrary()
+        try await install("start", in: phone)
+        _ = try name("start", in: phone)
+        let file = try XCTUnwrap(phone.installedModuleFiles?.first)
+        let database = PhoneLibrary.databaseURL(for: file, rootURL: phone.library.rootURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: database.path)
+        XCTAssertThrowsError(try name("start", in: phone)) {
+            XCTAssertEqual($0 as? LampLibraryError, .moduleNotFound("start"))
+        }
+        XCTAssertTrue(phone.cachedModuleIDs.isEmpty)
+    }
+
+    func testRemovalDuringOpenDropsReader() async throws {
+        let phone = try makeLibrary()
+        try await install("start", in: phone)
+        _ = try name("start", in: phone)
+        let file = try XCTUnwrap(phone.installedModuleFiles?.first)
+        try await install("start", title: "Revised", in: phone)
+        phone.afterOpen.withLock { hook in
+            hook = { try FileManager.default.removeItem(at: file.fileURL) }
+        }
+        XCTAssertThrowsError(try name("start", in: phone)) {
+            XCTAssertEqual($0 as? LampLibraryError, .moduleNotFound("start"))
+        }
+        XCTAssertTrue(phone.cachedModuleIDs.isEmpty)
+    }
+    #endif
 
     func testLogCaseOmitsFilePath() {
         let error = NSError(domain: NSPOSIXErrorDomain, code: Int(ENOENT),
@@ -200,7 +297,7 @@ final class PhoneLibraryTests: XCTestCase {
         }
         XCTAssertTrue(phone.cachedModuleIDs.isEmpty)
         try await phone.load()
-        XCTAssertTrue(phone.installedModuleFiles.isEmpty)
+        XCTAssertEqual(phone.installedModuleFiles, [])
         XCTAssertThrowsError(try name("start", in: phone))
     }
     #endif

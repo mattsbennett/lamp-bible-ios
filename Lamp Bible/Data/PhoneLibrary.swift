@@ -7,7 +7,7 @@ import os
 /// Installed files only. Bundled modules stay in BundledModuleDatabase.
 final class PhoneLibrary: Sendable {
     static let shared = PhoneLibrary()
-    private static let logger = Logger()
+    private static let logger = Logger(subsystem: "com.neus.Lamp-Bible", category: "PhoneLibrary")
 
     let library: LampLibrary
     // Packing on this actor must never queue a reader behind the conversion.
@@ -29,6 +29,16 @@ final class PhoneLibrary: Sendable {
         let kind: LampModuleKind
         let archive: URL
         let database: URL
+        let listedIdentity: LampFileIdentity
+        let opening = OSAllocatedUnfairLock()
+
+        init(file: LampInstalledModuleFile, rootURL: URL) throws {
+            kind = file.module.kind
+            archive = file.fileURL
+            database = PhoneLibrary.databaseURL(for: file, rootURL: rootURL)
+            _ = try LampFileIdentity(regularFileAt: archive)
+            listedIdentity = try LampFileIdentity(regularFileAt: database)
+        }
 
         func identity() throws -> LampFileIdentity {
             _ = try LampFileIdentity(regularFileAt: archive)
@@ -49,12 +59,16 @@ final class PhoneLibrary: Sendable {
         // Least recently used first.
         let readers = OSAllocatedUnfairLock(initialState: [Reader]())
 
-        init(files: [LampInstalledModuleFile]) {
+        init(files: [LampInstalledModuleFile], rootURL: URL) {
+            let modules = rootURL.appendingPathComponent("Modules", isDirectory: true).standardizedFileURL.path
             for file in files {
-                let location = Location(kind: file.module.kind, archive: file.fileURL,
-                                        database: PhoneLibrary.databaseURL(for: file))
+                guard file.fileURL.isFileURL,
+                      file.fileURL.deletingLastPathComponent().standardizedFileURL.path == modules else {
+                    PhoneLibrary.logger.error("Skipped installed module outside Modules")
+                    continue
+                }
                 do {
-                    _ = try location.identity()
+                    let location = try Location(file: file, rootURL: rootURL)
                     self.files.append(file)
                     locations[LampExactID(file.module.id)] = location
                 } catch {
@@ -69,7 +83,7 @@ final class PhoneLibrary: Sendable {
     // work they wait for its own dispatch executor, including the actor hop.
     private final class Loader: TaskExecutor {
         static let shared = Loader()
-        private let queue = DispatchQueue(label: "PhoneLibrary.load", qos: .utility)
+        private let queue = DispatchQueue(label: "PhoneLibrary.load", qos: .userInitiated)
 
         func enqueue(_ job: consuming ExecutorJob) {
             let job = UnownedJob(job)
@@ -89,14 +103,18 @@ final class PhoneLibrary: Sendable {
     }
     private let state = OSAllocatedUnfairLock(initialState: State())
 
-    var installedModuleFiles: [LampInstalledModuleFile] {
-        state.withLock { $0.listing?.files ?? [] }
+    /// Nil until the first successful load. Sync should use installedModules().
+    var installedModuleFiles: [LampInstalledModuleFile]? {
+        state.withLock { $0.listing?.files }
     }
 
-    // A read can beat the launch job to the first load. Join it either way.
-    static let launchTask: Void = DispatchQueue.global(qos: .utility).async {
+    func installedModules() throws -> [LampInstalledModuleFile] {
+        try loadedListing().files
+    }
+
+    static let launchTask = Task {
         do {
-            _ = try shared.loadedListing()
+            try await shared.load()
         } catch {
             logger.error("PhoneLibrary launch failed: \(errorCase(error), privacy: .public)")
         }
@@ -115,8 +133,8 @@ final class PhoneLibrary: Sendable {
     }
 
     // TODO: Use core's installedDatabaseURL(moduleID:) when it is available.
-    static func databaseURL(for file: LampInstalledModuleFile) -> URL {
-        file.fileURL.deletingLastPathComponent().deletingLastPathComponent()
+    static func databaseURL(for file: LampInstalledModuleFile, rootURL: URL) -> URL {
+        rootURL
             .appendingPathComponent("Databases", isDirectory: true)
             .appendingPathComponent(file.fileURL.deletingPathExtension().lastPathComponent)
             .appendingPathExtension("sqlite")
@@ -143,10 +161,10 @@ final class PhoneLibrary: Sendable {
             state.firstLoad = DispatchGroup()
             state.firstLoad?.enter()
         }
-        return Task.detached(executorPreference: Loader.shared, priority: .utility) { [self] in
+        return Task.detached(executorPreference: Loader.shared, priority: .userInitiated) { [self] in
             let result: Result<Listing, Error>
             do {
-                result = .success(Listing(files: try await files()))
+                result = .success(Listing(files: try await files(), rootURL: library.rootURL))
             } catch {
                 result = .failure(error)
             }
@@ -154,6 +172,15 @@ final class PhoneLibrary: Sendable {
                 current.pending -= 1
                 switch result {
                 case .success(let listing) where generation > current.published:
+                    if let previous = current.listing {
+                        let survivors = previous.readers.withLock { readers in
+                            readers.filter { reader in
+                                guard let next = listing.locations[reader.id] else { return false }
+                                return previous.locations[reader.id]?.kind == next.kind
+                            }
+                        }
+                        listing.readers.withLock { $0 = survivors }
+                    }
                     current.published = generation
                     current.listing = listing
                     current.failure = nil
@@ -171,6 +198,7 @@ final class PhoneLibrary: Sendable {
     }
 
     private func loadedListing() throws -> Listing {
+        guard !isMainThread() else { throw ReadError.mainThread }
         if let listing = state.withLock({ $0.listing }) { return listing }
         let wait = state.withLock { current -> DispatchGroup? in
             if current.listing == nil, current.firstLoad == nil {
@@ -186,6 +214,10 @@ final class PhoneLibrary: Sendable {
     }
 
     #if DEBUG
+    private let opens = OSAllocatedUnfairLock(initialState: 0)
+    var openCount: Int { opens.withLock { $0 } }
+    let afterOpen = OSAllocatedUnfairLock(initialState: Optional<@Sendable () throws -> Void>.none)
+
     var cachedModuleIDs: [String] {
         state.withLock { $0.listing?.readers }?.withLock { $0.map(\.id.string) } ?? []
     }
@@ -196,7 +228,6 @@ final class PhoneLibrary: Sendable {
     /// Each module uses one serial connection. Nested reads of the same
     /// module are not reentrant. The first read may wait for the listing.
     func read<T>(moduleID: String, kind: LampModuleKind, _ body: (Database) throws -> T) throws -> T {
-        guard !isMainThread() else { throw ReadError.mainThread }
         let listing = try loadedListing()
         let id = LampExactID(moduleID)
         guard let location = listing.locations[id], location.kind == kind else {
@@ -207,40 +238,55 @@ final class PhoneLibrary: Sendable {
     }
 
     private func reader(for id: LampExactID, at location: Location, in listing: Listing) throws -> DatabaseQueue {
-        while true {
-            let identity: LampFileIdentity
+        // Serialize misses per module without holding the LRU lock over I/O.
+        try location.opening.withLock {
             do {
-                identity = try location.identity()
-            } catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == ENOENT {
+                return try openReader(for: id, at: location, in: listing)
+            } catch {
+                let ns = error as NSError
+                guard (ns.domain == NSPOSIXErrorDomain && ns.code == ENOENT)
+                        || (error as? GRDB.DatabaseError)?.resultCode == .SQLITE_CANTOPEN else { throw error }
                 listing.readers.withLock { $0.removeAll { $0.id == id } }
                 throw LampLibraryError.moduleNotFound(id.string)
             }
-            let existing = listing.readers.withLock { readers -> Reader? in
+        }
+    }
+
+    private func openReader(for id: LampExactID, at location: Location, in listing: Listing) throws -> DatabaseQueue {
+        while true {
+            let identity = try location.identity()
+            let cached = listing.readers.withLock { readers -> DatabaseQueue? in
                 guard let index = readers.firstIndex(where: { $0.id == id }) else { return nil }
                 let hit = readers.remove(at: index)
+                guard hit.identity == identity else { return nil }
                 readers.append(hit)
-                return hit
+                return hit.queue
             }
-            if let existing, existing.identity == identity { return existing.queue }
+            if let cached { return cached }
 
             var configuration = Configuration()
             configuration.readonly = true
             let queue = try DatabaseQueue(path: location.database.path, configuration: configuration)
+            #if DEBUG
+            opens.withLock { $0 += 1 }
+            let hook = afterOpen.withLock { $0 }
+            try hook?()
+            #endif
             // An install can rename the file while SQLite is opening it.
             guard try location.identity() == identity else { continue }
-            let winner = listing.readers.withLock { readers -> DatabaseQueue? in
-                if let index = readers.firstIndex(where: { $0.id == id }) {
-                    let current = readers[index]
-                    if current.identity == identity { return current.queue }
-                    // A competing replacement won. Check which file is live again.
-                    guard current.queue === existing?.queue else { return nil }
-                    readers.remove(at: index)
-                }
+            // Metadata can predate even the listing's stat. Check once per open.
+            // Legacy files without module_format need a fresh listing after replacement.
+            let matches = try queue.read { db in
+                guard try db.tableExists("module_format") else { return identity == location.listedIdentity }
+                let type = try String.fetchOne(db, sql: "SELECT module_type FROM module_format LIMIT 1")
+                return type.flatMap(LampModuleKind.init(schemaValue:)) == location.kind
+            }
+            guard matches else { throw LampLibraryError.moduleNotFound(id.string) }
+            listing.readers.withLock { readers in
                 if readers.count == capacity { readers.removeFirst() }
                 readers.append(Reader(id: id, identity: identity, queue: queue))
-                return queue
             }
-            if let winner { return winner }
+            return queue
         }
     }
 }
