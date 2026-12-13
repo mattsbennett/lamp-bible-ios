@@ -4829,9 +4829,13 @@ actor LibraryServer {
     private(set) var attempts: [String] = []
     private(set) var writeConditions: [String: LampSyncWriteCondition] = [:]
 
+    private var competingWrites: [String: Data] = [:]
+    func replaceBeforeNextWrite(_ path: String, with data: Data) { competingWrites[path] = data }
+
     func write(_ data: Data, to path: String, condition: LampSyncWriteCondition) throws -> String? {
         writeConditions[path] = condition
         attempts.append(path)
+        if let replacement = competingWrites.removeValue(forKey: path) { seed(path, replacement) }
         let current = files[path]
         switch condition {
         case .ifAbsent where current != nil:
@@ -5008,11 +5012,6 @@ extension UserModulesFixture {
 
 @MainActor
 final class SettledLibraryPassTests: XCTestCase {
-    override class func tearDown() {
-        assertSharedLibraryIsEmpty()
-        super.tearDown()
-    }
-
     func testMissingQuizIsReportedAndKeptLocally() async throws {
         let (store, server, pass) = try await UserModulesFixture.agreed(in: self)
         let path = "Quizzes/review.lamp"

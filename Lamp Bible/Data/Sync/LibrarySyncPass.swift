@@ -138,12 +138,14 @@ struct LibrarySyncPass {
         /// deleted elsewhere is still on this phone pass after pass.
         var deletionsNotCarriedOut: [String] = []
 
-        init(_ outcome: LampSyncBundlePass.Outcome, blocked: Set<String> = []) {
+        init(_ outcome: LampSyncBundlePass.Outcome, blocked: Set<String> = [], preferred: Set<String>) {
             var missing = outcome.missing.mapValues(MissingModule.Cause.init)
             for path in blocked { missing[path] = .unrecordedTombstone }
             self.missing = missing
             deletedHere = outcome.deletedLocally.sorted()
-            broughtDown = (outcome.installed + outcome.reconciled).sorted()
+            // Core counts a comparison as reconciled even when the local
+            // copy won and the server refused its conditional upload.
+            broughtDown = (outcome.installed + outcome.reconciled.filter { !preferred.contains($0) }).sorted()
             sent = outcome.uploaded.sorted()
             deletionsSent = outcome.tombstoned.sorted()
             changedDuringPass = outcome.changedDuringPass.sorted()
@@ -296,17 +298,10 @@ struct LibrarySyncPass {
             }
         }
         var openedManifest: LampSyncLibraryManifest?
-        func discardComparisonRecords(failed: Bool) {
-            guard library.hasClaims || storage is ICloudLibraryStorage else { return }
+        func discardUnconfirmedSeeds(failed: Bool) {
+            guard storage is ICloudLibraryStorage else { return }
             for (path, seed) in recordsAtStart.sources[source]?.files ?? [:]
-            where records.record(path, in: source) == seed {
-                if let original = stored.record(path, in: source) {
-                    // A hand choice can force comparison of the same bytes.
-                    // If core made no agreement, keep the real baseline.
-                    if seed != original { records.sources[source]?.files[path] = original }
-                    continue
-                }
-                guard storage is ICloudLibraryStorage else { continue }
+            where stored.record(path, in: source) == nil && records.record(path, in: source) == seed {
                 let member = openedManifest?.entry(at: path)
                 let confirmed = !failed && member?.isMember == true
                     && LampSyncConditionalWrite.namesSameRevision(member?.revision, seed.installedRevision)
@@ -428,14 +423,14 @@ struct LibrarySyncPass {
             // What was written before it stopped is real; keep its records.
             settleDocumentRecords(await library.deletedWhileTakenIn)
             restoreKeptRecords(await library.keptThoughDeletedElsewhere)
-            discardComparisonRecords(failed: true)
+            discardUnconfirmedSeeds(failed: true)
             try? database.saveLibraryRecords(records, source: source)
             throw error
         }
         settleDocumentRecords(await library.deletedWhileTakenIn)
         let kept = await library.keptThoughDeletedElsewhere
         restoreKeptRecords(kept)
-        discardComparisonRecords(failed: !outcome.failures.isEmpty)
+        discardUnconfirmedSeeds(failed: !outcome.failures.isEmpty)
         try database.saveLibraryRecords(records, source: source)
 
         guard let written = outcome.written else { throw LampSyncSettingsStore.StoreError.tooManyAttempts }
@@ -453,10 +448,7 @@ struct LibrarySyncPass {
         try database.clearPendingManifestChanges(writes + cleared, forgetting: cleared.filter {
             LampSyncFolderLayout.kind(of: $0.path) == .writingDocument && heldNow[$0.path] == nil
         })
-        var report = Report(outcome, blocked: blocked.paths)
-        // A claimed file sent after comparison kept its local bytes.
-        let sent = Set(report.sent)
-        report.broughtDown.removeAll { sent.contains($0) && library.reconcilesIndependently($0) }
+        var report = Report(outcome, blocked: blocked.paths, preferred: await library.preferredPaths)
         if database.isAppDatabase {
             Self.markPassSettled()
 
@@ -857,11 +849,11 @@ actor PhonePassLibrary: LampSyncPassLibrary {
     private let scratch: URL
 
     private let database: ModuleDatabase
-    private nonisolated let claims: Set<ModuleType>
-    nonisolated var hasClaims: Bool { !claims.isEmpty }
+    nonisolated let claims: Set<ModuleType>
     private let useArchive: Bool
     private let archiveDigests: @Sendable () -> [String: String]
     private var needsRefresh = false
+    private var batchInstalls: [LampExactID: ModuleType] = [:]
     private var preferredCopies: [String: URL] = [:]
     private lazy var modules = ModuleSyncManager.forPass(in: database)
     private let moduleMedia: ModuleMediaStorage
@@ -914,7 +906,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         return changedModuleTypes
     }
 
-    private var claimedSaveTimes: [String: Int64] = [:]
+    var preferredPaths: Set<String> { Set(preferredCopies.keys) }
 
     private func claimedFiles(checking manifest: LampSyncLibraryManifest? = nil) -> LampSyncLocalFiles.Described {
         let files: [LampInstalledModuleFile]
@@ -933,20 +925,14 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         // Check the whole inventory before reading any file. An unreadable
         // archive still owns its path and can block the kind.
         if let manifest {
-            claimedSaveTimes = [:]
-            preferredCopies = [:]
             for file in installed.candidates {
                 guard let info = Self.moduleFileInfo(for: file.path) else { continue }
                 heldModules[file.path] = (info.type, info.id)
+                guard !recordedPaths.contains(LampExactID(file.path)),
+                      let entry = manifest.entry(at: file.path), !entry.isMember,
+                      let deleted = entry.deletedAt else { continue }
                 let saved = LampFileModification.date(of: file.url).map(LampSyncSavedAt.milliseconds)
-                claimedSaveTimes[file.path] = saved
-                guard let entry = manifest.entry(at: file.path) else { continue }
-                if !entry.isMember, let deleted = entry.deletedAt,
-                   !recordedPaths.contains(LampExactID(file.path)), (saved ?? .min) <= deleted {
-                    blocked.block(info.type, at: file.path)
-                } else if entry.isMember, let written = entry.presentSince, let saved, saved > written {
-                    preferredCopies[file.path] = file.url
-                }
+                if (saved ?? .min) <= deleted { blocked.block(info.type, at: file.path) }
             }
         }
         let candidates = installed.candidates.filter {
@@ -969,21 +955,6 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         var records = records
         defer { seededRecords = records }
         recordedPaths = Set(records.sources[source]?.files.keys.map(LampExactID.init) ?? [])
-        // A person can pick the very bytes last agreed, after another
-        // device changed the member. Force a comparison in that case too.
-        // Only the pass sees this adjustment. A failed listing is handled
-        // when gathering, where the affected kinds can be refused together.
-        if let manifest, !claims.isEmpty, !recordedPaths.isEmpty,
-           let installed = try? database.claimedModules(in: claims) {
-            for file in installed {
-                guard let path = try? file.syncPath(), let old = records.record(path, in: source),
-                      let entry = manifest.entry(at: path), entry.isMember, let written = entry.presentSince,
-                      !LampSyncConditionalWrite.namesSameRevision(entry.revision, old.effectiveRevision),
-                      let date = LampFileModification.date(of: file.fileURL),
-                      LampSyncSavedAt.milliseconds(date) > written else { continue }
-                records.sources[source]?.files[path]?.uploadedDigest = nil
-            }
-        }
         guard storage is ICloudLibraryStorage else { return records }
         let folderRevision: (String?) -> String? = { hash in
             guard let hash, hash.count == 64, hash.allSatisfy(\.isHexDigit) else { return nil }
@@ -1093,8 +1064,25 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         if let failure = blocked.listingFailure {
             for type in claims { gathered.refused[type.libraryFolder] = failure }
         }
+        preferredCopies = [:]
         for file in claimed.files {
-            gathered.savedAt[file.path] = claimedSaveTimes[file.path]
+            // A download can date an agreed copy after its removal elsewhere.
+            // Even picking those same bytes again is indistinguishable from
+            // a touch. Only a new path or a change of bytes dates a choice.
+            if recordedPaths.contains(LampExactID(file.path)) {
+                guard let agreed = seededRecords.record(file.path, in: source)?.uploadedDigest,
+                      agreed != file.digest else { continue }
+            }
+            guard let date = LampFileModification.date(of: file.url) else { continue }
+            let saved = LampSyncSavedAt.milliseconds(date)
+            gathered.savedAt[file.path] = saved
+            // Last uploaded or chosen wins. The manifest dates the upload,
+            // so a local pick between another device's earlier pick and
+            // its delayed upload loses to that upload.
+            if let entry = manifest.entry(at: file.path), entry.isMember,
+               let written = entry.presentSince, saved > written {
+                preferredCopies[file.path] = file.url
+            }
         }
         for refusal in claimed.unreadable { gathered.refused[refusal.path] = refusal.reason }
         gathered.local += claimed.files
@@ -1523,6 +1511,20 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         }
     }
 
+    // Include each committed install in the next ID and folder checks,
+    // even if fetching its pictures fails before the batch refresh.
+    func didInstall(_ type: ModuleType, id: String) {
+        if claims.contains(type) { needsRefresh = true }
+        batchInstalls[LampExactID(id)] = type
+        if type != .book { otherModuleIDs.insert(id) }
+        if type == .commentary, !commentaryIDs.ids.contains(where: { LampExactID.same($0, id) }) {
+            commentaryIDs = .init(commentaries: commentaryIDs.ids + [id], remotePaths: manifestPaths)
+        }
+        if type == .dictionary, !dictionaryIDs.ids.contains(where: { LampExactID.same($0, id) }) {
+            dictionaryIDs = .init(dictionaries: dictionaryIDs.ids + [id], remotePaths: manifestPaths)
+        }
+    }
+
     func finishInstalling() async {
         guard needsRefresh else { return }
         needsRefresh = false
@@ -1700,24 +1702,14 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             agreedAt = try? database.devotionalCollectionChanges(moduleID: id)
             editedDuringPass = !(try database.getHighlightSets(forModule: id).isEmpty)
         }
-        // Refresh even when a later request for pictures fails after the
-        // archive has already been installed.
-        if claims.contains(type) { needsRefresh = true }
         if try await modules.importRemoteModuleSnapshot(
             fileInfo: fileInfo, type: type,
             snapshot: LampSyncRemoteFile(data: data, revision: nil), storage: storage,
             mergingHighlights: merging || editedDuringPass,
             replacingUnchangedSince: editedDuringPass ? nil : agreedAt,
-            libraryPaths: manifestPaths, passClaims: claims
+            libraryPaths: manifestPaths, pass: self
         ) {
             editedDuringPass = true
-        }
-        // Count new modules when checking for folder collisions later in this pass.
-        if type == .commentary, !commentaryIDs.ids.contains(where: { LampExactID.same($0, id) }) {
-            commentaryIDs = .init(commentaries: commentaryIDs.ids + [id], remotePaths: manifestPaths)
-        }
-        if type == .dictionary, !dictionaryIDs.ids.contains(where: { LampExactID.same($0, id) }) {
-            dictionaryIDs = .init(dictionaries: dictionaryIDs.ids + [id], remotePaths: manifestPaths)
         }
         guard !claims.contains(type), editable, !editedDuringPass else { return nil }
         // The collection's change count around the export: an edit made
@@ -1934,6 +1926,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
               let id = LampSyncFolderLayout.remoteModuleID(of: path) else { return false }
         let collectionIDs = [LampSyncLocalDeletion.notesCollectionID, LampSyncLocalDeletion.writingCollectionID]
         if collectionIDs.contains(id), LampSyncLocalDeletion.target(of: path) != .collection { return true }
+        if let installed = batchInstalls[LampExactID(id)], installed != type { return true }
         // A failed listing is not evidence of an ID collision. Treating
         // it as one would acknowledge a download without taking it in.
         // The importer can still merge personal rows in the old store.
@@ -1962,14 +1955,26 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         return entries.first { LampBookMediaFiles.fileSystemKey($0) == key && !LampExactID.same($0, name) }
     }
 
-    /// A module that would share a folder with another of its own kind.
+    /// Check the same inventory for carried pictures, fetches by name
+    /// and standalone media, including installs since the last listing.
+    func hasMediaFolder(for type: ModuleType, id: String) -> Bool {
+        switch type {
+        case .book:
+            let key = LampBookMediaFiles.fileSystemKey(id)
+            return !otherModuleIDs.contains { LampBookMediaFiles.fileSystemKey($0) == key }
+        case .commentary:
+            return !moduleMedia.commentaryFolders(for: id, among: commentaryIDs.ids).read.isEmpty
+        case .dictionary:
+            return !moduleMedia.dictionaryFolders(for: id, among: dictionaryIDs.ids).read.isEmpty
+        default: return true
+        }
+    }
+
     private func hasNoMediaFolder(_ path: String) -> Bool {
         guard let id = LampSyncFolderLayout.remoteModuleID(of: path) else { return false }
         switch LampSyncFolderLayout.kind(of: path) {
-        case .commentaryMedia:
-            return moduleMedia.commentaryFolders(for: id, among: commentaryIDs.ids).read.isEmpty
-        case .dictionaryMedia:
-            return moduleMedia.dictionaryFolders(for: id, among: dictionaryIDs.ids).read.isEmpty
+        case .commentaryMedia: return !hasMediaFolder(for: .commentary, id: id)
+        case .dictionaryMedia: return !hasMediaFolder(for: .dictionary, id: id)
         default: return false
         }
     }
