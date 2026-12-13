@@ -2394,9 +2394,8 @@ struct SearchResultRow: View {
         return Self.snippetText(fromMarked: marked, limit: 120)
     }
 
-    /// `<mark>`ed text as a `Text`, the marks as find matches, cut to
-    /// about `limit` characters starting a little before the first mark.
-    static func snippetText(fromMarked marked: String, limit: Int) -> Text {
+    /// The search list and its verse sheet both draw core's `<mark>` spans.
+    static func markedSegments(_ marked: String) -> [(text: String, isMark: Bool)] {
         var segments: [(text: String, isMark: Bool)] = []
         var rest = Substring(marked)
         while let open = rest.range(of: "<mark>") {
@@ -2411,7 +2410,13 @@ struct SearchResultRow: View {
             }
         }
         segments.append((String(rest), false))
+        return segments
+    }
 
+    /// `<mark>`ed text as a `Text`, the marks as find matches, cut to
+    /// about `limit` characters starting a little before the first mark.
+    static func snippetText(fromMarked marked: String, limit: Int) -> Text {
+        let segments = markedSegments(marked)
         let length = segments.reduce(0) { $0 + $1.text.count }
         var windowStart = 0
         var windowEnd = length

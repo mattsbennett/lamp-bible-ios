@@ -51,6 +51,66 @@ final class XcodeProjectSourcesTests: XCTestCase {
         XCTAssertEqual(checked, app)
     }
 
+    /// Reader offsets, tag grouping, search marks and line layout belong to
+    /// core. Check declarations wherever a copy might move in the app target.
+    func testReaderOffsetAndStrongsCopiesStayDeleted() throws {
+        let compiled = Set(try XCTUnwrap(compiledFiles(in: projectFile())["Lamp Bible"]))
+        XCTAssertGreaterThan(compiled.count, 50)
+        let sources = try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared")
+        for file in sources where compiled.contains(file.lastPathComponent) {
+            let source = try String(contentsOf: file, encoding: .utf8)
+            for name in try readerDeclarations(in: source) {
+                XCTFail("\(file.lastPathComponent) declares \(name). Use core's reader types instead.")
+            }
+        }
+    }
+
+    func testReaderGuardIgnoresExamplesAndUnrelatedProperties() throws {
+        let source = ##"""
+        // struct TranslationVerseRun
+        /* func readerWordKeys() */
+        let example = "quoted \"var readerWord: AnnotatedWord?\""
+        let raw = #"a "word" and func drawnIndent()"#
+        let lines = """
+        enum TranslationVerseText
+        """
+        var readerWord: String
+        var readerWord: AnnotatedWord?
+        func/* keep the declaration */readerWordKeys() {}
+        """##
+        XCTAssertEqual(try readerDeclarations(in: source), ["var readerWord: AnnotatedWord", "func readerWordKeys"])
+    }
+
+    private func readerDeclarations(in source: String) throws -> [String] {
+        // Match comments and strings together so a URL in a string can't
+        // swallow code, or a quote in a comment start a literal.
+        let ignored = [
+            #"//[^\r\n]*|/\*[\s\S]*?\*/"#,
+            ##"(#+)("""|")[\s\S]*?\2\1"##,
+            #""""(?:\\[\s\S]|(?!""")[^\\])*""""#,
+            #""(?:\\.|[^"\\\r\n])*""#,
+        ]
+        let trivia = try NSRegularExpression(pattern: ignored.joined(separator: "|"))
+        let code = trivia.stringByReplacingMatches(in: source, range: NSRange(source.startIndex..., in: source), withTemplate: " ")
+        let types = ["TranslationVerseRun", "TranslationVerseText", "TranslationVerseLineLayout"]
+        let functions = [
+            "readerWordKeys", "scalarsCoveringCharacters", "utf16RangeCoveringCharacters",
+            "utf16InsertionPoint", "inCodePoints", "drawnIndent",
+        ]
+        // Qualify common names by signature. The app has other string and
+        // clamped functions, including a CGFloat clamp for presentations.
+        let patterns = [
+            #"\b(?:struct|enum|class|actor|protocol|typealias)\s+(?:\#(types.joined(separator: "|")))\b"#,
+            #"\bfunc\s+(?:\#(functions.joined(separator: "|")))\b"#,
+            #"\bfunc\s+(?:runs|pieces)\s*\(\s*of\b"#,
+            #"\bfunc\s+string\s*\(\s*_\s+\w+\s*:\s*Range\s*<\s*Int\s*>"#,
+            #"\bfunc\s+clamped\s*\(\s*_\s+\w+\s*:\s*Int\b"#,
+            #"\b(?:let|var)\s+deepestIndent\b"#,
+            #"\b(?:let|var)\s+readerWord\s*:\s*AnnotatedWord\b"#,
+        ]
+        return try capture(patterns.joined(separator: "|"), in: code).map { $0[0] }
+    }
+
     func testNoTargetCompilesTheSameFileTwice() throws {
         let project = try projectFile()
         for (target, files) in try compiledFiles(in: project) {

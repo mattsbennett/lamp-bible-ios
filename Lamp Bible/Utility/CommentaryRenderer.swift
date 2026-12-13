@@ -397,7 +397,8 @@ struct CommentaryRenderer {
             let markerOffsets = LampVerseOffsets(text)
             for ref in sortedRefs {
                 // After the whole letter where it falls inside one
-                guard let at = markerOffsets.utf16InsertionPoint(atScalar: ref.offset) else { continue }
+                guard let end = markerOffsets.characterEnd(atOrAfterScalar: ref.offset),
+                      let at = markerOffsets.utf16Offset(ofScalar: end) else { continue }
                 let nsRange = NSRange(location: at, length: 0)
 
                 // Create Marker
@@ -480,7 +481,7 @@ struct CommentaryRenderer {
         let offsets = LampVerseOffsets(text)
         func getRange(_ start: Int, _ end: Int) -> NSRange? {
             guard start >= 0, end > start, end <= offsets.scalarCount else { return nil }
-            return offsets.utf16RangeCoveringCharacters(from: start, to: end)
+            return offsets.utf16Range(fromScalar: start, to: end)
         }
 
         // Helper to get display text from range
@@ -628,7 +629,8 @@ struct CommentaryRenderer {
             let markerOffsets = LampVerseOffsets(text)
             for ref in sortedRefs {
                 // After the whole letter where it falls inside one
-                guard let at = markerOffsets.utf16InsertionPoint(atScalar: ref.offset) else { continue }
+                guard let end = markerOffsets.characterEnd(atOrAfterScalar: ref.offset),
+                      let at = markerOffsets.utf16Offset(ofScalar: end) else { continue }
                 let nsRange = NSRange(location: at, length: 0)
 
                 // Create Marker

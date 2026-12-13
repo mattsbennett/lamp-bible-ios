@@ -491,9 +491,30 @@ final class ReaderMarkerDrawingTests: XCTestCase {
             var run = NSRange()
             let word = try XCTUnwrap(attributed.attributes(at: half, effectiveRange: &run)[.strongsWord] as? AnnotatedWord)
             XCTAssertEqual(
-                ChapterTextView.Coordinator.wholeWord(word, around: run, in: attributed),
+                coordinator.wholeWord(word, around: run, in: attributed),
                 NSRange(location: range.location, length: 8)
             )
+        }
+    }
+
+    func testOverlappingTagsMarkTheWholeWordForEachTapAcrossMarkers() async throws {
+        let tagged = verse(1, "A blessing.", book: 19, chapter: 1, annotations: [
+            VerseAnnotation(type: .strongs, start: 2, end: 7, data: VerseAnnotationData(strongs: "H1")),
+            VerseAnnotation(type: .strongs, start: 5, end: 10, data: VerseAnnotationData(strongs: "H2")),
+        ])
+        let (window, textView, coordinator) = try await host([tagged], markers: [
+            tagged.ref: [ReaderMarker(kind: .footnote, index: 0, utf16Offset: 4)],
+        ])
+        defer { window.isHidden = true }
+        let verseRange = try XCTUnwrap(coordinator.verseTextRanges[tagged.ref])
+        let text = try XCTUnwrap(textView.attributedText)
+        for (offset, keys, expected) in [(2, ["H1"], "bl1ess"), (6, ["H1", "H2"], "bl1essing"), (9, ["H2"], "ssing")] {
+            var run = NSRange()
+            let attributes = text.attributes(at: verseRange.location + offset, effectiveRange: &run)
+            let word = try XCTUnwrap(attributes[.strongsWord] as? AnnotatedWord)
+            XCTAssertEqual(word.strongs, keys)
+            let marked = coordinator.wholeWord(word, around: run, in: text)
+            XCTAssertEqual((text.string as NSString).substring(with: marked), expected)
         }
     }
 
@@ -517,7 +538,7 @@ final class ReaderMarkerDrawingTests: XCTestCase {
             var run = NSRange()
             let word = try XCTUnwrap(attributed.attributes(at: half, effectiveRange: &run)[.strongsWord] as? AnnotatedWord)
             XCTAssertEqual(
-                ChapterTextView.Coordinator.wholeWord(word, around: run, in: attributed),
+                coordinator.wholeWord(word, around: run, in: attributed),
                 NSRange(location: range.location, length: 9), "from \(half - range.location)"
             )
         }
@@ -587,7 +608,7 @@ final class ReaderMarkerDrawingTests: XCTestCase {
     }
 
     /// A tap the test places, through the reader's own handler.
-    private final class TapAt: UITapGestureRecognizer {
+    final class TapAt: UITapGestureRecognizer {
         let point: CGPoint
 
         init(_ point: CGPoint) {

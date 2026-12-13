@@ -1385,7 +1385,7 @@ struct ChapterHighlightRow: Identifiable, Equatable {
             if texts[highlight.ref] == nil, let translationId,
                let text = try? TranslationDatabase.shared.getVerse(translationId: translationId, ref: highlight.ref)?.text {
                 // As the reader shows it, which the offsets count into
-                let shown = hasStrongsAnnotations(text) ? parseAnnotatedVerse(text).map(\.text).joined() : text
+                let shown = stripStrongsAnnotations(text)
                 texts[highlight.ref] = Array(shown)
             }
             if themes[highlight.setId] == nil {
@@ -5766,21 +5766,20 @@ struct VerseSheetContent: View {
         return result
     }
 
-    private func highlightedStrongsAttributedText(_ text: String, annotationsJson: String?, strongsNum: String) -> AttributedString {
+    func highlightedStrongsAttributedText(_ text: String, annotationsJson: String?, strongsNum: String) -> AttributedString {
         var result = AttributedString(" ")
-
-        var annotations: [VerseAnnotation] = []
-        if let json = annotationsJson,
-           let data = json.data(using: .utf8),
-           let decoded = try? JSONDecoder().decode([VerseAnnotation].self, from: data) {
-            annotations = decoded
+        let marked = LampStrongsSearch.markedText(text, annotationsJSON: annotationsJson, key: strongsNum)
+        let segments = SearchResultRow.markedSegments(marked)
+        // A literal <mark> in the translation can look like search markup.
+        // If parsing would lose text, keep the verse intact.
+        if (text.contains("<mark>") || text.contains("</mark>")), segments.map(\.text).joined() != text {
+            var plain = AttributedString(" " + text)
+            plain.font = bodyFont
+            return plain
         }
-
-        // The words tagged with the key, each key a tag lists on its own, as
-        // a search finds them; sliced by code point, as a tag's offsets count
-        for piece in TranslationVerseText.pieces(of: text, annotations: annotations, markingStrongs: strongsNum) {
+        for piece in segments where !piece.text.isEmpty {
             var part = AttributedString(piece.text)
-            if piece.isMarked {
+            if piece.isMark {
                 part.font = bodyFont.bold()
                 part.backgroundColor = .lampFindMatch
                 part.foregroundColor = .lampOnFindMatch

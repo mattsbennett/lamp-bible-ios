@@ -776,6 +776,56 @@ struct ChapterTextView: UIViewRepresentable {
         return result
     }
 
+    /// Style the verse in place. Core supplies both the range a tap hits
+    /// and the whole word it opens, which can differ where tags overlap.
+    func annotatedText(
+        _ text: String, annotations: [VerseAnnotation], attributes: [NSAttributedString.Key: Any]
+    ) -> NSAttributedString {
+        let result = NSMutableAttributedString(string: text, attributes: attributes)
+        let offsets = LampVerseOffsets(text)
+        let tags = LampVerseOffsetUnits.inCodePoints(annotations.map(\.readerAnnotation), in: offsets)
+        for tag in tags where tag.kind != "strongs" && tag.startOffset < tag.endOffset {
+            guard let range = offsets.utf16Range(fromScalar: tag.startOffset, to: tag.endOffset) else { continue }
+            switch VerseAnnotationType(rawValue: tag.kind) {
+            case .redLetter:
+                result.addAttribute(.foregroundColor, value: UIColor.lampWordsOfChrist, range: range)
+            case .added:
+                result.addAttribute(.font, value: bodyFont(fontSize, italic: true), range: range)
+            case .divineName:
+                // Leave the first letter full size, including its points.
+                let first = result.mutableString.rangeOfComposedCharacterSequence(at: range.location)
+                let rest = NSRange(location: NSMaxRange(first), length: NSMaxRange(range) - NSMaxRange(first))
+                if rest.length > 0 {
+                    result.addAttribute(.font, value: smallCapitals(bodyFont(fontSize)), range: rest)
+                    result.addAttribute(.kern, value: fontSize * 0.03, range: rest)
+                }
+            default:
+                break
+            }
+        }
+
+        for (hit, covering, word) in offsets.strongsSegments(tags) {
+            guard let range = offsets.utf16Range(fromScalar: hit.lowerBound, to: hit.upperBound),
+                  let whole = offsets.utf16Range(fromScalar: word.lowerBound, to: word.upperBound) else { continue }
+            let keys = LampStrongsKey.readerLookupKeys(covering.compactMap(\.strongs))
+            var seen = Set<String>()
+            let subKeys = covering.flatMap { tag in
+                keys.compactMap { LampSubMeaning.key(for: $0, strongs: tag.strongs, subKey: tag.subKey) }
+            }.filter { seen.insert($0).inserted }
+            let tapped = AnnotatedWord(
+                text: result.mutableString.substring(with: whole), strongs: keys,
+                morphology: covering.first?.morphology, isAnnotated: true,
+                gloss: covering.lazy.compactMap(\.gloss).first, subKeys: subKeys, verseRange: whole
+            )
+            result.addAttribute(.strongsWord, value: tapped, range: range)
+            if showStrongsHints {
+                result.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: range)
+                result.addAttribute(.underlineColor, value: UIColor.secondaryLabel.withAlphaComponent(0.4), range: range)
+            }
+        }
+        return result
+    }
+
     private func buildAttributedString(coordinator: Coordinator) -> NSAttributedString {
         let result = NSMutableAttributedString()
         coordinator.verseRanges.removeAll()
@@ -831,9 +881,9 @@ struct ChapterTextView: UIViewRepresentable {
         // Each verse set by its poetry lines, where it has lines to draw and
         // its text is drawn as it reads: not a verse in the old {word|H1234}
         // form, whose text holds its tags.
-        let lineLayouts: [TranslationVerseLineLayout?] = verses.map { verse in
+        let lineLayouts: [LampReaderVerseLayout?] = verses.map { verse in
             let isLegacyTagged = (verse.annotations ?? []).isEmpty && hasStrongsAnnotations(verse.text)
-            return isLegacyTagged ? nil : TranslationVerseLineLayout(verse)
+            return isLegacyTagged ? nil : verse.readerLineLayout
         }
         // A line indented as a verse's first line is, by spaces before its
         // number: a line inside a verse is indented by its paragraph instead,
@@ -845,7 +895,7 @@ struct ChapterTextView: UIViewRepresentable {
         /// which leaves a narrow pane room for the words.
         func hangingIndent(_ indent: Int) -> CGFloat {
             guard indent > 0 else { return 0 }
-            return indentWidth * CGFloat(min(indent + 1, TranslationVerseLineLayout.deepestIndent))
+            return indentWidth * CGFloat(min(indent + 1, LampReaderVerseLayout.deepestIndent))
         }
 
         // Add verses
@@ -903,7 +953,7 @@ struct ChapterTextView: UIViewRepresentable {
 
             // Poetry indentation: the first line's, where the verse has lines
             // and its first words start one
-            let poetryIndent = lineLayout?.indent ?? TranslationVerseLineLayout.drawnIndent(verse.poetry?.indent ?? 0)
+            let poetryIndent = lineLayout?.indent ?? LampReaderVerseLayout.drawnIndent(verse.poetry?.indent ?? 0)
             let indentString = poetryIndent > 0 ? String(repeating: "    ", count: poetryIndent) : ""
             // A poetry verse's first line wraps under itself a step in, as its
             // other lines do; prose before a verse's first line doesn't.
@@ -954,51 +1004,7 @@ struct ChapterTextView: UIViewRepresentable {
 
             // Verse text - check for Strong's annotations
             if let annotations = verse.annotations, !annotations.isEmpty {
-                // Offset-based annotations, sliced by code point as they count
-                for run in TranslationVerseText.runs(of: verse.text, annotations: annotations) {
-                    var attributes = verseTextAttributes
-                    if run.isRedLetter {
-                        attributes[.foregroundColor] = UIColor.lampWordsOfChrist
-                    }
-                    switch run.kind {
-                    case .strongs:
-                        // Each key apart, as the Mac's reader asks for them:
-                        // a tagged Hebrew word's "H9002,H1719" is two keys,
-                        // and was looked up as one that no lexicon has. A
-                        // word with none to look up (H853) is plain text.
-                        guard let word = run.readerWord else {
-                            result.append(NSAttributedString(string: run.text, attributes: attributes))
-                            break
-                        }
-                        attributes[.strongsWord] = word
-                        if showStrongsHints {
-                            attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue
-                            attributes[.underlineColor] = UIColor.secondaryLabel.withAlphaComponent(0.4)
-                        }
-                        result.append(NSAttributedString(string: run.text, attributes: attributes))
-
-                    case .added:
-                        attributes[.font] = bodyFont(fontSize, italic: true)
-                        result.append(NSAttributedString(string: run.text, attributes: attributes))
-
-                    case .divineName:
-                        // The divine name (LORD, GOD) in small capitals, as printed
-                        // Bibles set it: the first letter full height, the rest small.
-                        let initial = String(run.text.prefix(1))
-                        let rest = String(run.text.dropFirst())
-                        result.append(NSAttributedString(string: initial, attributes: attributes))
-                        if !rest.isEmpty {
-                            var smallCapAttributes = attributes
-                            smallCapAttributes[.font] = smallCapitals(bodyFont(fontSize))
-                            smallCapAttributes[.kern] = fontSize * 0.03
-                            result.append(NSAttributedString(string: rest, attributes: smallCapAttributes))
-                        }
-
-                    case .plain, .other:
-                        // A footnote's, selah's or variant's words are drawn as text
-                        result.append(NSAttributedString(string: run.text, attributes: attributes))
-                    }
-                }
+                result.append(annotatedText(verse.text, annotations: annotations, attributes: verseTextAttributes))
             } else if hasStrongsAnnotations(verse.text) {
                 // Legacy regex format for old translations with {word|H1234} syntax
                 let annotatedWords = parseAnnotatedVerse(verse.text)
@@ -1028,12 +1034,12 @@ struct ChapterTextView: UIViewRepresentable {
             // Each line inside the verse on a paragraph of its own: its
             // joining space drawn as a newline, one character for one.
             if let lineLayout {
-                for (lineIndex, line) in lineLayout.breaks.enumerated() {
+                for (lineIndex, line) in lineLayout.lines.enumerated() {
                     if line.replacesJoiningSpace {
-                        result.replaceCharacters(in: NSRange(location: verseTextStart + line.lineStart - 1, length: 1), with: "\n")
+                        result.replaceCharacters(in: NSRange(location: verseTextStart + line.start - 1, length: 1), with: "\n")
                     }
-                    let lineEnd = lineIndex + 1 < lineLayout.breaks.count
-                        ? verseTextStart + lineLayout.breaks[lineIndex + 1].lineStart
+                    let lineEnd = lineIndex + 1 < lineLayout.lines.count
+                        ? verseTextStart + lineLayout.lines[lineIndex + 1].start
                         : result.length
                     let lineStyle = paragraphStyle.mutableCopy() as! NSMutableParagraphStyle
                     lineStyle.firstLineHeadIndent = indentWidth * CGFloat(line.indent)
@@ -1044,7 +1050,7 @@ struct ChapterTextView: UIViewRepresentable {
                     if line.stanzaBreak {
                         lineStyle.paragraphSpacingBefore = scripture.paragraphSpacing * 1.4
                     }
-                    let lineRange = NSRange(location: verseTextStart + line.lineStart, length: lineEnd - verseTextStart - line.lineStart)
+                    let lineRange = NSRange(location: verseTextStart + line.start, length: lineEnd - verseTextStart - line.start)
                     result.addAttribute(.paragraphStyle, value: lineStyle, range: lineRange)
                 }
             }
@@ -1496,7 +1502,7 @@ struct ChapterTextView: UIViewRepresentable {
 
             // Check if tapped on a Strong's annotated word
             if let annotatedWord = attributes[.strongsWord] as? AnnotatedWord {
-                markLookedUpWord(Self.wholeWord(annotatedWord, around: wordRange, in: textView.attributedText))
+                markLookedUpWord(wholeWord(annotatedWord, around: wordRange, in: textView.attributedText))
                 parent.onShowStrongs(annotatedWord)
                 return
             }
@@ -1519,41 +1525,20 @@ struct ChapterTextView: UIViewRepresentable {
             }
         }
 
-        /// A tagged word's whole drawn range: a marker inside it parts it
-        /// into two runs of the same word, joined again by the word's id.
-        static func wholeWord(_ word: AnnotatedWord, around range: NSRange, in text: NSAttributedString) -> NSRange {
-            let all = NSRange(location: 0, length: text.length)
-            func run(of key: NSAttributedString.Key, at index: Int) -> (value: Any, range: NSRange)? {
-                guard index >= 0, index < text.length else { return nil }
-                var range = NSRange()
-                guard let value = text.attribute(key, at: index, longestEffectiveRange: &range, in: all) else { return nil }
-                return (value, range)
+        /// Overlapping tags split a word into distinct tap targets. Map the
+        /// tapped target's whole word through any markers inserted in the verse.
+        func wholeWord(_ word: AnnotatedWord, around range: NSRange, in text: NSAttributedString) -> NSRange {
+            guard let whole = word.verseRange else {
+                // Legacy inline words have no markers, but styling can split a run.
+                var run = NSRange()
+                _ = text.attribute(.strongsWord, at: range.location, longestEffectiveRange: &run,
+                                   in: NSRange(location: 0, length: text.length))
+                return run
             }
-            func sameWord(at index: Int) -> NSRange? {
-                guard let found = run(of: .strongsWord, at: index),
-                      (found.value as? AnnotatedWord)?.id == word.id else { return nil }
-                return found.range
-            }
-            /// Past every marker run from `index` on, forward or back: a
-            /// footnote and a cross-reference at one place are two runs
-            /// (found by Codex).
-            func pastMarkers(from index: Int, forward: Bool) -> Int {
-                var index = index
-                while let marker = run(of: .readerMarker, at: index) {
-                    index = forward ? NSMaxRange(marker.range) : marker.range.location - 1
-                }
-                return index
-            }
-            var whole = sameWord(at: range.location).map { NSUnionRange($0, range) } ?? range
-            while case let next = pastMarkers(from: NSMaxRange(whole), forward: true), next != NSMaxRange(whole),
-                  let after = sameWord(at: next) {
-                whole = NSUnionRange(whole, after)
-            }
-            while case let previous = pastMarkers(from: whole.location - 1, forward: false), previous != whole.location - 1,
-                  let before = sameWord(at: previous) {
-                whole = NSUnionRange(whole, before)
-            }
-            return whole
+            guard let verse = verseTextRanges.values.first(where: { NSLocationInRange(range.location, $0) }),
+                  NSMaxRange(verse) <= text.length else { return range }
+            let drawn = ReaderVerseBody(text, range: verse).drawnRange(text: whole)
+            return NSRange(location: verse.location + drawn.location, length: drawn.length)
         }
 
         /// Close the selection's menu where it stands, then clear the
@@ -5714,7 +5699,7 @@ struct QuizSheetView: View {
         for annotation in annotations where annotation.type == .scripture || annotation.type == .crossref {
             // A reference past the text draws no link, so changes no spaces
             guard annotation.start >= 0, annotation.start < annotation.end, annotation.end <= offsets.scalarCount,
-                  let range = offsets.scalarsCoveringCharacters(from: annotation.start, to: annotation.end)
+                  let range = offsets.wholeCharacters(fromScalar: annotation.start, to: annotation.end)
             else { continue }
             for index in range where scalars[index] == " " {
                 scalars[index] = "\u{00A0}"
@@ -6029,12 +6014,12 @@ struct ReaderViewPreview: View {
 /// Where a quiz's annotation falls in its text. Its offsets count code
 /// points, as a commentary's annotated text does everywhere; a range that
 /// falls inside a letter covers the whole letter, as the reader's do
-/// (`LampVerseOffsets.scalarsCoveringCharacters`).
+/// (`LampVerseOffsets.wholeCharacters`).
 enum QuizText {
     static func range(of annotation: CommentaryAnnotation, in text: String) -> Range<String.Index>? {
         let offsets = LampVerseOffsets(text)
         guard annotation.start >= 0, annotation.start < annotation.end, annotation.end <= offsets.scalarCount,
-              let scalars = offsets.scalarsCoveringCharacters(from: annotation.start, to: annotation.end),
+              let scalars = offsets.wholeCharacters(fromScalar: annotation.start, to: annotation.end),
               let lower = offsets.index(ofScalar: scalars.lowerBound),
               let upper = offsets.index(ofScalar: scalars.upperBound)
         else { return nil }
