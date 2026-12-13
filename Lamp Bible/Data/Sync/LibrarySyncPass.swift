@@ -1902,10 +1902,7 @@ extension LibrarySyncPass {
         precondition(conversion.database === database)
         var pass = self
         var settledManifest: LampSyncLibraryManifest?
-        // A damaged conversion or an edit holding its gate must never
-        // prevent notes, writings and highlights from syncing.
-        let canConvert = await conversion.recoverRefetches()
-        if canConvert && !conversion.kinds.isEmpty {
+        if conversion.kinds.contains(where: { !database.isClaimed($0) }) {
             pass.onSettled = { settledManifest = $0 }
         }
         let outcome: Outcome
@@ -1915,7 +1912,6 @@ extension LibrarySyncPass {
             if database.isAppDatabase {
                 SyncCoordinator.shared.libraryCheckFailed(source: source, reason: error.localizedDescription)
             }
-            if canConvert { await conversion.failed(source: source, error: error) }
             throw error
         }
         // What it installed or changed is in the indexes, not yet their lists.
