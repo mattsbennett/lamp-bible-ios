@@ -361,18 +361,19 @@ struct BookSectionNode: Identifiable {
 
 enum BookSectionHierarchy {
     static func roots(from sections: [BookSection]) -> [BookSectionNode] {
-        let sectionsByID = Dictionary(uniqueKeysWithValues: sections.map { ($0.id, $0) })
-        let knownIDs = Set(sectionsByID.keys)
+        // Parent links and cycles follow the exact IDs in the book.
+        let knownIDs = Set(sections.map { LampExactID($0.id) })
         let childrenByParent = Dictionary(grouping: sections.filter { section in
-            section.parentId.map(knownIDs.contains) == true
-        }) { $0.parentId! }
+            section.parentId.map { knownIDs.contains(LampExactID($0)) } == true
+        }) { LampExactID($0.parentId!) }
 
-        func node(for section: BookSection, ancestors: Set<String>) -> BookSectionNode {
-            guard !ancestors.contains(section.id) else {
+        func node(for section: BookSection, ancestors: Set<LampExactID>) -> BookSectionNode {
+            let id = LampExactID(section.id)
+            guard !ancestors.contains(id) else {
                 return BookSectionNode(section: section, children: nil)
             }
-            let childSections = childrenByParent[section.id] ?? []
-            let nextAncestors = ancestors.union([section.id])
+            let childSections = childrenByParent[id] ?? []
+            let nextAncestors = ancestors.union([id])
             let children = childSections.map { node(for: $0, ancestors: nextAncestors) }
             return BookSectionNode(section: section, children: children.isEmpty ? nil : children)
         }
@@ -380,7 +381,7 @@ enum BookSectionHierarchy {
         return sections
             .filter { section in
                 guard let parentID = section.parentId else { return true }
-                return !knownIDs.contains(parentID)
+                return !knownIDs.contains(LampExactID(parentID))
             }
             .map { node(for: $0, ancestors: []) }
     }

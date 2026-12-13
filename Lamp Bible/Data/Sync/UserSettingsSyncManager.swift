@@ -57,14 +57,16 @@ class UserSettingsSyncManager {
     struct SettingsSyncBase: Codable {
         let source: String
         let token: String?
-        let readingIDs: Set<String>
+        // Same JSON array as the old Set<String>, without losing IDs
+        // that differ only in Unicode form when decoding the next base.
+        let readingIDs: [String]
         let settings: UserSettings
         let legacyRevision: String?
 
         init(
             source: String,
             token: String?,
-            readingIDs: Set<String>,
+            readingIDs: [String],
             settings: UserSettings,
             legacyRevision: String? = nil
         ) {
@@ -106,7 +108,7 @@ class UserSettingsSyncManager {
         for source: String,
         token: String?,
         settings: UserSettings,
-        readingIDs: Set<String>,
+        readingIDs: [String],
         legacyRevision: String? = nil
     ) throws {
         let base = SettingsSyncBase(
@@ -294,7 +296,7 @@ class UserSettingsSyncManager {
 
     private struct MergeResult {
         let needsPublish: Bool
-        let readingIDs: Set<String>
+        let readingIDs: [String]
     }
 
     private func comparableSettings(_ settings: UserSettings) -> UserSettings {
@@ -308,7 +310,7 @@ class UserSettingsSyncManager {
         /// devices' edits merged. Nil when its own stand.
         let settings: UserSettings?
         let readings: [CompletedReading]
-        let readingIDs: Set<String>
+        var readingIDs: [String] { readings.map(\.id) }
         let needsPublish: Bool
     }
 
@@ -395,17 +397,16 @@ class UserSettingsSyncManager {
                 base: base.settings, local: localSettings, remote: remoteSettings
             )
         }
-        let remoteRows = Dictionary(uniqueKeysWithValues: remoteReadings.map { ($0.id, $0) })
-        let corePlan: LampSyncSettingsPlanner.Plan<String, CompletedReading>
+        let remoteRows = CompletedReading.indexed(remoteReadings)
+        let localRows = CompletedReading.indexed(localReadings)
+        let corePlan: LampSyncSettingsPlanner.Plan<LampExactID, CompletedReading>
         do {
             if let base {
                 corePlan = try LampSyncSettingsPlanner.plan(
                     baseSettings: comparableSettings(merged == nil ? base.settings : remoteSettings),
-                    baseReadingIDs: base.readingIDs,
+                    baseReadingIDs: Set(base.readingIDs.map(LampExactID.init)),
                     localSettings: comparableSettings(merged ?? localSettings),
-                    localReadings: Dictionary(uniqueKeysWithValues:
-                        localReadings.map { ($0.id, $0) }
-                    ),
+                    localReadings: localRows,
                     remoteSettings: comparableSettings(remoteSettings),
                     remoteReadings: remoteRows,
                     revision: \.completedAt
@@ -417,9 +418,7 @@ class UserSettingsSyncManager {
                 corePlan = try LampSyncSettingsPlanner.planWithoutBase(
                     localSettings: comparableSettings(settingsForReadings),
                     localRevision: localSettings.updatedAt,
-                    localReadings: Dictionary(uniqueKeysWithValues:
-                        localReadings.map { ($0.id, $0) }
-                    ),
+                    localReadings: localRows,
                     remoteSettings: comparableSettings(remoteSettings),
                     remoteRevision: remoteSettings.updatedAt,
                     remoteReadings: remoteRows,
@@ -444,7 +443,6 @@ class UserSettingsSyncManager {
         return SettingsMergePlan(
             settings: settings,
             readings: corePlan.readingIDs.sorted().compactMap { corePlan.readings[$0] },
-            readingIDs: corePlan.readingIDs,
             needsPublish: corePlan.needsPublish || keepsLocalSettings
         )
     }
@@ -516,7 +514,7 @@ class UserSettingsSyncManager {
     private struct PortableSettingsSnapshot {
         let data: Data
         let settings: UserSettings
-        let readingIDs: Set<String>
+        let readingIDs: [String]
     }
 
     private func portableSettingsData(from localURL: URL) throws -> PortableSettingsSnapshot {
@@ -526,7 +524,7 @@ class UserSettingsSyncManager {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let copyURL = directory.appendingPathComponent("user.db")
         try FileManager.default.copyItem(at: localURL, to: copyURL)
-        let snapshot: (UserSettings, Set<String>) = try {
+        let snapshot: (UserSettings, [String]) = try {
             let queue = try DatabaseQueue(path: copyURL.path)
             _ = try queue.writeWithoutTransaction { db in
                 try db.execute(sql: "UPDATE user_settings SET sync_settings_json = NULL WHERE id = 1")
@@ -539,7 +537,7 @@ class UserSettingsSyncManager {
                     throw ModuleStorageError.invalidData
                 }
                 let ids = try String.fetchAll(db, sql: "SELECT id FROM completed_readings")
-                return (settings, Set(ids))
+                return (settings, ids)
             }
         }()
         let data = try Data(contentsOf: copyURL)
@@ -828,7 +826,7 @@ extension UserSettingsSyncManager {
     }
 
     fileprivate func rememberBundleSettings(
-        source: String, revision: String, settings: UserSettings, readingIDs: Set<String>
+        source: String, revision: String, settings: UserSettings, readingIDs: [String]
     ) throws {
         try rememberReadingsBase(
             for: source, token: LampSyncConditionalWrite.token(for: revision),
@@ -844,7 +842,7 @@ private struct BundleSettingsParticipant: SettingsBundleParticipant {
     let mergedAgainst: Data?
     let publish: Data?
     let settings: UserSettings
-    let readingIDs: Set<String>
+    let readingIDs: [String]
 
     func change(_ bundle: inout LampSyncSettingsBundle, now: Int64) throws {
         guard bundle.userSettings == mergedAgainst else { throw LibrarySyncPass.BundleMoved() }

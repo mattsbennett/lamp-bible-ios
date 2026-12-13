@@ -8,6 +8,7 @@
 import Foundation
 import GRDB
 import LampCore
+import LampModuleKit
 
 /// Notification posted when UserDatabase detects remote changes (from any sync provider)
 extension Notification.Name {
@@ -83,7 +84,7 @@ class UserDatabase {
             dbQueue = try DatabaseQueue(path: dbURL.path, configuration: config)
 
             // Run migrations
-            try migrator.migrate(dbQueue!)
+            try Self.migrator.migrate(dbQueue!)
             print("[UserDB] Database initialized at: \(dbURL.path)")
         } catch {
             print("[UserDB] Failed to initialize: \(error)")
@@ -218,7 +219,7 @@ class UserDatabase {
 
     // MARK: - Migrations
 
-    private var migrator: DatabaseMigrator {
+    static var migrator: DatabaseMigrator {
         var migrator = DatabaseMigrator()
 
         #if DEBUG
@@ -527,7 +528,7 @@ class UserDatabase {
     /// write it: what a device holds before anyone changes a setting on it.
     func factorySettings() throws -> UserSettings {
         let queue = try DatabaseQueue()
-        try migrator.migrate(queue)
+        try Self.migrator.migrate(queue)
         guard let settings = try queue.read({ try UserSettings.fetchOne($0, key: 1) }) else {
             throw DatabaseError(message: "Migrations wrote no settings row")
         }
@@ -569,65 +570,69 @@ class UserDatabase {
         defer { invalidateSettingsCache() }
 
         return try dbQueue.write { db in
-                let localRows = Dictionary(uniqueKeysWithValues:
-                    try CompletedReading.fetchAll(db).map { ($0.id, $0) }
-                )
-                let remoteRows = Dictionary(uniqueKeysWithValues:
-                    remoteReadings.map { ($0.id, $0) }
-                )
-                let localIds = Set(localRows.keys)
-                let remoteIds = Set(remoteRows.keys)
-
-                guard localRows != remoteRows else { return false }
-
-                for reading in remoteReadings {
-                    if let current = localRows[reading.id] {
-                        guard current != reading else { continue }
-                        try db.execute(sql: """
-                            UPDATE completed_readings
-                            SET plan_id = ?, year = ?, completed_at = ?
-                            WHERE id = ?
-                            """, arguments: [
-                                reading.planId, reading.year, reading.completedAt, reading.id
-                            ])
-                    } else {
-                        try db.execute(sql: """
-                            INSERT INTO completed_readings (id, plan_id, year, completed_at)
-                            VALUES (?, ?, ?, ?)
-                            """, arguments: [
-                                reading.id, reading.planId, reading.year, reading.completedAt
-                            ])
-                    }
-                }
-
-                // Remove readings present locally but not in remote (propagate deletions)
-                let toRemove = localIds.subtracting(remoteIds)
-                if !toRemove.isEmpty {
-                    let placeholders = Array(repeating: "?", count: toRemove.count).joined(separator: ",")
-                    try db.execute(
-                        sql: "DELETE FROM completed_readings WHERE id IN (\(placeholders))",
-                        arguments: StatementArguments(Array(toRemove))
-                    )
-                }
-
-                // A phone without plan progress ticked or unticked these, so
-                // the ledger learns of them here: a tick at its own time, an
-                // untick when it arrived, the only time known for it.
-                if var progress = try Self.planProgress(in: db) {
-                    progress.recordHeld(
-                        completed: remoteRows.filter { localRows[$0.key] != $0.value }
-                            .mapValues { Self.milliseconds($0.completedAt) },
-                        selected: [:]
-                    )
-                    let now = Self.milliseconds(Date())
-                    for id in toRemove { progress.recordUncompletion(id, at: now) }
-                    try Self.save(progress, in: db)
-                }
-
-                // Bump updated_at so observers know data changed
-                try db.execute(sql: "UPDATE user_settings SET updated_at = ? WHERE id = 1", arguments: [Date()])
-                return true
+            try Self.syncCompletedReadings(with: remoteReadings, in: db)
         }
+    }
+
+    /// Apply the rows and update the plan ledger in the same transaction.
+    static func syncCompletedReadings(with remoteReadings: [CompletedReading], in db: Database) throws -> Bool {
+        let localRows = CompletedReading.indexed(try CompletedReading.fetchAll(db))
+        let remoteRows = CompletedReading.indexed(remoteReadings)
+        let localIds = Set(localRows.keys)
+        let remoteIds = Set(remoteRows.keys)
+
+        guard localRows != remoteRows else { return false }
+
+        for (id, reading) in remoteRows {
+            if let current = localRows[id] {
+                guard current != reading else { continue }
+                try db.execute(sql: """
+                    UPDATE completed_readings
+                    SET plan_id = ?, year = ?, completed_at = ?
+                    WHERE id = ?
+                    """, arguments: [
+                        reading.planId, reading.year, reading.completedAt, reading.id
+                    ])
+            } else {
+                try db.execute(sql: """
+                    INSERT INTO completed_readings (id, plan_id, year, completed_at)
+                    VALUES (?, ?, ?, ?)
+                    """, arguments: [
+                        reading.id, reading.planId, reading.year, reading.completedAt
+                    ])
+            }
+        }
+
+        // Remove readings present locally but not in remote (propagate deletions)
+        let toRemove = localIds.subtracting(remoteIds)
+        if !toRemove.isEmpty {
+            let placeholders = Array(repeating: "?", count: toRemove.count).joined(separator: ",")
+            try db.execute(
+                sql: "DELETE FROM completed_readings WHERE id IN (\(placeholders))",
+                arguments: StatementArguments(toRemove.map(\.string))
+            )
+        }
+
+        // A phone without plan progress ticked or unticked these, so
+        // the ledger learns of them here: a tick at its own time, an
+        // untick when it arrived, the only time known for it.
+        if var progress = try Self.planProgress(in: db) {
+            // Core's ledger has one mark per String. Keep the
+            // latest completion and never clear a spelling that
+            // still has a completed counterpart.
+            let changed = remoteRows.filter { localRows[$0.key] != $0.value }
+            progress.recordHeld(completed: Self.completionTimes(changed.values), selected: [:])
+            let now = Self.milliseconds(Date())
+            let held = Set(remoteIds.map(\.string))
+            for id in toRemove.sorted() where !held.contains(id.string) {
+                progress.recordUncompletion(id.string, at: now)
+            }
+            try Self.save(progress, in: db)
+        }
+
+        // Bump updated_at so observers know data changed
+        try db.execute(sql: "UPDATE user_settings SET updated_at = ? WHERE id = 1", arguments: [Date()])
+        return true
     }
 
     /// Apply remote settings, optionally bypassing the legacy timestamp rule
@@ -732,7 +737,7 @@ class UserDatabase {
     /// This device's plan ledger: empty before anything is recorded, nil when
     /// it was written by a later version. One that can't be read is left as
     /// it is rather than rewritten without what it holds.
-    private static func planProgress(in db: Database) throws -> LampSyncPlanProgress? {
+    static func planProgress(in db: Database) throws -> LampSyncPlanProgress? {
         guard let data = try Data.fetchOne(db, sql: "SELECT ledger FROM plan_progress WHERE id = 1") else {
             return LampSyncPlanProgress()
         }
@@ -766,6 +771,13 @@ class UserDatabase {
     func planProgress() throws -> LampSyncPlanProgress? {
         guard let dbQueue else { throw DatabaseError(message: "Database not initialized") }
         return try dbQueue.read { try Self.planProgress(in: $0) }
+    }
+
+    /// In the String-keyed ledger, use binary ID order for the spelling
+    /// and the latest completion across all spellings.
+    private static func completionTimes(_ readings: some Sequence<CompletedReading>) -> [String: Int64] {
+        let ordered = readings.sorted { LampExactID($0.id) < LampExactID($1.id) }
+        return Dictionary(ordered.map { ($0.id, milliseconds($0.completedAt)) }, uniquingKeysWith: max)
     }
 
     /// Joins other devices' plan progress into this device's, and changes

@@ -4659,10 +4659,12 @@ extension ModuleDatabase {
         }
     }
 
-    /// Deletions still to reach a bundle, by path: the plan's `deletedLocally`.
+    /// When taking in a document, check for a local deletion since the
+    /// pass gathered it. Equivalent spellings share the latest time here
+    /// but keep their separate rows in the queue.
     func pendingManifestDeletions(source: String) throws -> [String: Int64] {
-        Dictionary(uniqueKeysWithValues: try pendingManifestChanges(source: source)
-            .filter { $0.change == .delete }.map { ($0.path, $0.at) })
+        Dictionary(try pendingManifestChanges(source: source)
+            .filter { $0.change == .delete }.map { ($0.path, $0.at) }, uniquingKeysWith: max)
     }
 
     /// Once a written bundle carries them. Matched on time as well as path,
@@ -4707,7 +4709,14 @@ extension ModuleDatabase {
     func libraryRecords(source: String) throws -> LampSyncFileRecords {
         var records = LampSyncFileRecords()
         var files: [String: LampSyncFileRecords.Record] = [:]
-        for row in try syncFileRecords(source: source) {
+        // Core has one String key per canonical spelling group. Take the
+        // newest whole row (binary path order breaks ties) so the path,
+        // digest and revisions always come from the same file.
+        let rows = try read {
+            try SyncFileRecord.filter(Column("source") == source)
+                .order(Column("updated_at").desc, Column("path")).fetchAll($0)
+        }
+        for row in rows where files[row.path] == nil {
             files[row.path] = LampSyncFileRecords.Record(
                 uploadedDigest: row.uploadedDigest,
                 installedRevision: row.lastRevision,
@@ -4721,30 +4730,33 @@ extension ModuleDatabase {
     /// What a pass left in `records` for this endpoint, replacing what was
     /// kept for it before: a path the pass forgot is forgotten here too.
     func saveLibraryRecords(_ records: LampSyncFileRecords, source: String, at time: Date = Date()) throws {
-        var files = records.sources[source]?.files ?? [:]
+        let files = records.sources[source]?.files ?? [:]
         let now = Self.nowMilliseconds(time)
-        // Deleted here while the pass ran: the deletion already took its
-        // record, and the pass's copy of it must not bring it back. But a
-        // document's is kept, until the deletion is carried and forgets it:
-        // it names the upload the pass made, which the deletion saw, so the
-        // next pass dates the deletion after that upload
-        // (`LampSyncBundlePass.queuedDeletionTime`) and it isn't brought back.
-        for path in try pendingManifestDeletions(source: source).keys
-        where LampSyncFolderLayout.kind(of: path) != .writingDocument {
-            files[path] = nil
-        }
         try write { db in
+            // Read pending deletions inside this write transaction. Reading
+            // them before it let the pass put back a record deleted in
+            // between. Suppress only the exact path. A document keeps its
+            // record so the next pass can date its deletion after the upload.
+            let deletions = try SyncPendingManifestChange.filter(Column("source") == source)
+                .filter(Column("change") == "delete").fetchAll(db)
+            let deleted = Set(deletions.compactMap { change in
+                LampSyncFolderLayout.kind(of: change.path) == .writingDocument ? nil : LampExactID(change.path)
+            })
             let kept = try SyncFileRecord.filter(Column("source") == source).fetchAll(db)
-            let before = Dictionary(uniqueKeysWithValues: kept.map { ($0.path, $0) })
-            for row in kept where files[row.path] == nil {
+            let before = Dictionary(uniqueKeysWithValues: kept.map { (LampExactID($0.path), $0) })
+            // Absence from core forgets the whole group. While it is
+            // present, update only the spelling core returned and leave
+            // the other SQLite rows intact.
+            for row in kept where files[row.path] == nil || deleted.contains(LampExactID(row.path)) {
                 _ = try row.delete(db)
             }
-            for (path, record) in files {
-                var row = before[path] ?? SyncFileRecord(source: source, path: path, updatedAt: now)
+            for (path, record) in files where !deleted.contains(LampExactID(path)) {
+                let previous = before[LampExactID(path)]
+                var row = previous ?? SyncFileRecord(source: source, path: path, updatedAt: now)
                 let changed = row.lastRevision != record.installedRevision
                     || row.uploadedDigest != record.uploadedDigest
                     || row.pendingRevision != record.pendingRevision
-                guard changed || before[path] == nil else { continue }
+                guard changed || previous == nil else { continue }
                 row.lastRevision = record.installedRevision
                 row.uploadedDigest = record.uploadedDigest
                 row.pendingRevision = record.pendingRevision
@@ -4832,18 +4844,18 @@ extension ModuleDatabase {
     /// returns the modules they were in, which now need publishing without
     /// them. Nothing new is recorded.
     @discardableResult
-    func applyPersonalDeletionLedger() throws -> Set<String> {
+    func applyPersonalDeletionLedger() throws -> [String] {
         try write { db in
             let ledger = try Self.personalDeletionLedger(in: db)
             guard ledger.hasDeletions else { return [] }
-            var touched = Set<String>()
+            var touched = Set<LampExactID>()
             for (table, kind) in [("note_entries", LampPersonalItemKind.note),
                                   ("devotional_entries", .devotional)] {
                 for row in try Row.fetchAll(db, sql: "SELECT id, module_id, last_modified FROM \(table)") {
                     let id: String = row["id"]
                     guard ledger.isDeleted(kind, id, itemModified: row["last_modified"]) else { continue }
                     try db.execute(sql: "DELETE FROM \(table) WHERE id = ?", arguments: [id])
-                    touched.insert(row["module_id"])
+                    touched.insert(LampExactID(row["module_id"]))
                 }
             }
             for row in try Row.fetchAll(db, sql: "SELECT id, module_id, last_modified FROM highlight_sets") {
@@ -4852,29 +4864,30 @@ extension ModuleDatabase {
                 try db.execute(sql: "DELETE FROM highlights WHERE set_id = ?", arguments: [id])
                 try db.execute(sql: "DELETE FROM highlight_themes WHERE set_id = ?", arguments: [id])
                 try db.execute(sql: "DELETE FROM highlight_sets WHERE id = ?", arguments: [id])
-                touched.insert(row["module_id"])
+                touched.insert(LampExactID(row["module_id"]))
             }
             let setModules = Dictionary(uniqueKeysWithValues: try Row.fetchAll(
                 db, sql: "SELECT id, module_id FROM highlight_sets"
-            ).map { ($0["id"] as String, $0["module_id"] as String) })
+            ).map { (LampExactID($0["id"]), LampExactID($0["module_id"])) })
             for entry in try HighlightEntry.fetchAll(db)
             where ledger.isDeleted(.highlight, Self.ledgerKey(entry), itemModified: nil) {
                 _ = try entry.delete(db)
-                if let module = setModules[entry.setId] { touched.insert(module) }
+                if let module = setModules[LampExactID(entry.setId)] { touched.insert(module) }
             }
             for theme in try HighlightTheme.fetchAll(db)
             where ledger.isDeleted(.highlightTheme, Self.ledgerKey(theme), itemModified: nil) {
                 _ = try theme.delete(db)
-                if let module = setModules[theme.setId] { touched.insert(module) }
+                if let module = setModules[LampExactID(theme.setId)] { touched.insert(module) }
             }
-            for moduleId in touched {
+            for module in touched {
+                let moduleId = module.string
                 let type = try String.fetchOne(db, sql: "SELECT type FROM modules WHERE id = ?", arguments: [moduleId])
                 try db.execute(sql: """
                     INSERT OR REPLACE INTO sync_pending_module_publications (module_id, type)
                     VALUES (?, ?)
                     """, arguments: [moduleId, type ?? ModuleType.notes.rawValue])
             }
-            return touched
+            return touched.sorted().map(\.string)
         }
     }
 }

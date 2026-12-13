@@ -453,8 +453,7 @@ enum UserModulesFixture {
         let documents = try ["Caf\u{e9}", "Cafe\u{301}"].map {
             try LampWritingWorkspaceLayout.documentPath(writingID: $0, name: "\u{301}outline.md")
         }
-        // directoryName hashes the ID's UTF-8. Keep pendingManifestDeletions
-        // away from canonically equal paths: its Dictionary initializer traps.
+        // directoryName hashes the ID's UTF-8, so each writing has its own folder.
         guard documents[0] != documents[1] else {
             XCTFail("The two writing IDs must have distinct workspace directories")
             return
