@@ -15,7 +15,7 @@ final class WritingReviewTexts {
     static let shared = WritingReviewTexts()
 
     /// Kept by core, by writing and document (`LampWritingReviewTexts`).
-    private let texts = LampWritingReviewTexts()
+    fileprivate let texts = LampWritingReviewTexts()
 
     func remember(_ text: String, for writingID: String, document: String? = nil) {
         texts.remember(text, for: LampWritingReviewPlace(writingID: writingID, document: document))
@@ -26,148 +26,48 @@ final class WritingReviewTexts {
     }
 }
 
-/// Where the marks are changed, by a save's carry and by the writer's
-/// clears: one at a time, in the order they were asked for, off the main
-/// actor. In order, a carry asked for before a clear is done before it, so
-/// neither writes over the other; off the main actor, the whole manuscript
-/// compared, and the wait on the marks file's lock, aren't the writer's to
-/// feel. Each holds the app open in the background until it's done, as
-/// quitting waits for one on the Mac.
+/// Saves, clears and restores share one line. Hold the app open from the
+/// moment each joins it, including the wait for a save to commit.
 @MainActor
-final class WritingReviewWork {
-    static let shared = WritingReviewWork()
-    private var last: Task<Void, Never>?
-
-    /// How many saves of each writing have asked for a carry, counted as
-    /// each takes its place in line: dates can't order them, since saves are
-    /// stored to the second.
-    private var saveGenerations: [String: Int] = [:]
-    /// The latest of those saves that went through. A carry runs only while
-    /// no later save did: one that failed or was refused carries nothing, and
-    /// supersedes nothing.
-    private(set) var savedGenerations: [String: Int] = [:]
-
-    func run(_ work: @escaping @Sendable () async -> Void) {
-        let previous = last
+enum WritingReviewMarks {
+    static let work = LampWritingReviewWork {
         let background = UIApplication.shared.beginBackgroundTask(withName: "Review marks")
-        last = Task.detached(priority: .utility) {
-            await previous?.value
-            await work()
-            await MainActor.run {
-                if background != .invalid { UIApplication.shared.endBackgroundTask(background) }
-            }
+        return {
+            if background != .invalid { UIApplication.shared.endBackgroundTask(background) }
         }
     }
 
-    /// A place in line taken now, for work only known later: a save takes
-    /// its place before it waits on the database, so a clear asked for
-    /// meanwhile is done after its carry, never before. Filled with the work
-    /// once known, or given up, and either way the line moves on.
-    struct Reservation: Sendable {
-        fileprivate let continuation: AsyncStream<@Sendable () async -> Void>.Continuation
+    static let saves = LampWritingReviewWork.Saves(work: work, texts: WritingReviewTexts.shared.texts)
 
-        /// False, the work dropped, where the line has already moved on
-        /// without it.
-        @discardableResult
-        func fill(_ work: @escaping @Sendable () async -> Void) -> Bool {
-            if case .terminated = continuation.yield(work) { return false }
-            continuation.finish()
-            return true
-        }
-
-        func giveUp() {
-            continuation.finish()
-        }
-    }
-
-    /// A save's place in line, with the generation it carries for.
-    struct Carry: Sendable {
-        let reservation: Reservation
-        let generation: Int
-        let writingID: String
-    }
-
-    /// How long a place in line waits to be filled before the line moves
-    /// on without it: far past any save, and short of a queue stopped for
-    /// good by a place nobody fills. Work filled in after that is dropped,
-    /// not run late, behind what was queued after it.
-    var reservationPatience: Duration = .seconds(120)
-
-    func reserve() -> Reservation {
-        let (stream, continuation) = AsyncStream<@Sendable () async -> Void>.makeStream()
-        let patience = reservationPatience
-        run {
-            let work = await withTaskGroup(of: (@Sendable () async -> Void)?.self) { group in
-                group.addTask {
-                    for await work in stream { return work }
-                    return nil
-                }
-                group.addTask {
-                    try? await Task.sleep(for: patience)
-                    return nil
-                }
-                let first = await group.next() ?? nil
-                group.cancelAll()
-                continuation.finish()
-                return first
-            }
-            await work?()
-        }
-        return Reservation(continuation: continuation)
-    }
-
-    /// A save's carry, its place taken and its generation counted before the
-    /// save waits on the database.
-    func reserveCarry(for writingID: String) -> Carry {
-        let generation = (saveGenerations[writingID] ?? 0) + 1
-        saveGenerations[writingID] = generation
-        return Carry(reservation: reserve(), generation: generation, writingID: writingID)
-    }
-
-    /// Carries the writing's review marks across a save, from `previous` (the
-    /// body it replaced) to `current`, so the rest of a marked passage the
-    /// writer typed into stays marked and their own words don't. Run only if
-    /// no later save of the writing has asked since, and only where the
-    /// writing has marks, asked when it runs: a clear still in line may be
-    /// the file's first write.
-    ///
-    /// `revision` is the revision the save stored: a body sync brought since
-    /// is newer, and its marks aren't this save's to carry.
-    func carry(_ carry: Carry, from previous: String, to current: String, savedAs revision: Int) {
-        let known = WritingReviewTexts.shared.known(for: carry.writingID)
-        let store = LibrarySyncPass.reviewStore
-        savedGenerations[carry.writingID] = max(savedGenerations[carry.writingID] ?? 0, carry.generation)
-        carry.reservation.fill {
-            let overtaken = await MainActor.run {
-                (WritingReviewWork.shared.savedGenerations[carry.writingID] ?? 0) > carry.generation
-            }
-            let stored = (try? ModuleDatabase.shared.getDevotionalEntry(id: carry.writingID))??.lastModified
-            guard !overtaken, stored == revision,
-                  let url = try? store.url(writingID: carry.writingID),
-                  FileManager.default.fileExists(atPath: url.path) else { return }
-            // Carried even when this save's body didn't move (its details
-            // did): it may have overtaken a carry still in line for a text
-            // save, whose marks then come from the texts known.
-            let before = try? store.snapshot(writingID: carry.writingID).review
-            let after = try? store.update(writingID: carry.writingID) {
-                $0.carryingToText(current, from: known + [previous])
-            }
-            let wrote = after != nil && after != before
-            await MainActor.run {
-                WritingReviewTexts.shared.remember(current, for: carry.writingID)
-                if wrote { WritingReviewWork.marksChanged() }
-            }
-        }
+    /// Take the texts known when the save commits. A body brought by sync
+    /// since then has a different revision, even if its Markdown is the same.
+    static func carry(
+        _ carry: LampWritingReviewWork.Carry, for writingID: String,
+        from previous: String?, to current: String, savedAs revision: Int,
+        in store: LampWritingReviewStore = LibrarySyncPass.reviewStore,
+        storedRevision: @escaping @Sendable (String) -> Int? = {
+            try? ModuleDatabase.shared.getDevotionalEntry(id: $0)?.lastModified
+        },
+        onWrite: @escaping @MainActor () -> Void = { WritingReviewMarks.marksChanged() }
+    ) {
+        guard let previous else { return carry.reservation.giveUp() }
+        carry.saved(
+            in: store, from: { previous }, to: { current },
+            known: WritingReviewTexts.shared.known(for: writingID),
+            stillStored: { _ in
+                // Core checked before the database read. Sync may have
+                // removed the file during it, so check again as on the phone.
+                guard storedRevision(writingID) == revision,
+                      let url = try? store.url(writingID: writingID) else { return false }
+                return FileManager.default.fileExists(atPath: url.path)
+            },
+            onWrite: onWrite
+        )
     }
 
     /// Marks changed here go to the other devices with the next pass.
     static func marksChanged() {
         Task { await ModuleSyncManager.shared.scheduleLibraryPass() }
-    }
-
-    /// Returns once everything asked for so far is done.
-    func drained() async {
-        await last?.value
     }
 }
 
@@ -205,7 +105,7 @@ final class WritingRestoreObligations {
         let restored: String
         let known: [String]
         /// Its place in line, until spent or given up.
-        var place: WritingReviewWork.Reservation?
+        var place: LampWritingReviewWork.Reservation?
         /// Every mark was cleared while it was owed: its record doesn't mark
         /// unread words it put back, which that clear answered.
         var clearedSince = false
@@ -227,7 +127,7 @@ final class WritingRestoreObligations {
     @discardableResult
     func owe(
         _ plan: LampWritingReview.RestorePlan, from base: String, to restored: String,
-        carryingFrom known: [String], in place: WritingReviewWork.Reservation?, for writingID: String
+        carryingFrom known: [String], in place: LampWritingReviewWork.Reservation?, for writingID: String
     ) -> UUID {
         let marks = Set(plan.marks)
         var pending = owed[writingID, default: []]
@@ -318,7 +218,7 @@ final class WritingRestoreObligations {
                 return (restore.id, restore.pending, settled.record, settled.waiting)
             }
         }.value
-        var inPlace: [(WritingReviewWork.Reservation, Recording)] = []
+        var inPlace: [(LampWritingReviewWork.Reservation, Recording)] = []
         var atEnd: [Recording] = []
         for decision in decided {
             // Still owed: a settle meanwhile may have recorded it.
@@ -349,7 +249,7 @@ final class WritingRestoreObligations {
             if !filled { atEnd.append(recording) }
         }
         guard !atEnd.isEmpty else { return }
-        WritingReviewWork.shared.run {
+        WritingReviewMarks.work.run {
             await Self.record(atEnd, writingID: writingID, saved: saved, store: store)
         }
     }
@@ -387,7 +287,7 @@ final class WritingRestoreObligations {
                 return
             }
             WritingReviewTexts.shared.remember(saved, for: writingID)
-            WritingReviewWork.marksChanged()
+            WritingReviewMarks.marksChanged()
         }
     }
 
@@ -763,7 +663,7 @@ final class WritingReviewSession: ObservableObject {
         // A place in line taken before the edit, so the save that follows
         // carries after the record, and a clear asked for meanwhile comes
         // after it too.
-        let place = WritingReviewWork.shared.reserve()
+        let place = WritingReviewMarks.work.reserve()
         guard let restored = await applyRestore(plan.applied(to: base), base) else {
             place.giveUp()
             if self.writingID == writingID { refuseRestore(WritingRestoreRefusal.moved) }
@@ -832,7 +732,7 @@ final class WritingReviewSession: ObservableObject {
         _ edit: @escaping @Sendable (LampWritingReview) -> LampWritingReview) {
         guard let store, let writingID else { return }
         let document = self.document
-        WritingReviewWork.shared.run { [weak self] in
+        WritingReviewMarks.work.run { [weak self] in
             // Answered in the text the press was made in, unless the editor
             // has reported a newer one since: that's the page's now.
             @MainActor func answerText(_ session: WritingReviewSession) -> String? {
@@ -847,7 +747,7 @@ final class WritingReviewSession: ObservableObject {
                 return
             }
             await MainActor.run {
-                WritingReviewWork.marksChanged()
+                WritingReviewMarks.marksChanged()
                 // A file's counts are shown in the Files list, which reads them
                 // again on this.
                 if document != nil { NotificationCenter.default.post(name: .writingReviewsDidChange, object: nil) }

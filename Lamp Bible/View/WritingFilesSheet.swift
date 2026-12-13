@@ -1148,7 +1148,7 @@ struct WritingFileView: View {
                 _ = try? LibrarySyncPass.reviewStore.update(writingID: writingID, document: name) { edit($0, known) }
             }.value
             working = false
-            WritingReviewWork.marksChanged()
+            WritingReviewMarks.marksChanged()
             // The list's counts read again too.
             NotificationCenter.default.post(name: .writingReviewsDidChange, object: nil)
         }
@@ -1218,7 +1218,7 @@ struct WritingFileView: View {
         case .success(let restored):
             WritingReviewTexts.shared.remember(restored, for: writingID, document: name)
             NotificationCenter.default.post(name: .writingDocumentsDidChange, object: nil)
-            WritingReviewWork.marksChanged()
+            WritingReviewMarks.marksChanged()
         case .failure(.with(let why)):
             refusal = why
         }
