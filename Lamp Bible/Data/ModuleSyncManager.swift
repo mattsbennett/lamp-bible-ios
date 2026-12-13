@@ -661,7 +661,11 @@ class ModuleSyncManager: ObservableObject {
             case .commentary:
                 try await downloadCommentaryMedia(moduleId: fileInfo.id, from: mediaStorage, libraryPaths: libraryPaths)
             case .dictionary:
-                try await downloadDictionaryMedia(moduleId: fileInfo.id, from: mediaStorage, libraryPaths: libraryPaths)
+                // A new dictionary must be visible before looking up its
+                // pictures, even inside a batch of pass installs.
+                if claimed { await pass?.finishInstalling() }
+                try await downloadDictionaryMedia(moduleId: fileInfo.id, from: mediaStorage,
+                                                  libraryPaths: libraryPaths, claims: claims)
             default:
                 break
             }
@@ -833,7 +837,7 @@ class ModuleSyncManager: ObservableObject {
                 )
             }
         case .commentary where hasMediaFolder:
-            let commentaries = try database.registry.getAllModules().filter { $0.type == .commentary }.map(\.id)
+            let commentaries = try database.registry.getAllModules(type: .commentary).map(\.id)
             let ids = LampBookMediaFiles.CommentaryIDs(
                 commentaries: commentaries.contains(where: { $0.utf8.elementsEqual(id.utf8) }) ? commentaries : commentaries + [id],
                 remotePaths: libraryPaths
@@ -2124,8 +2128,8 @@ class ModuleSyncManager: ObservableObject {
         if let file = files.first(where: { LampExactID.same($0.module.id, moduleId) }) {
             return file.module.name
         }
-        if let existing = try? database.registry.getModule(id: moduleId), !claims.contains(existing.type) {
-            return existing.name ?? moduleId
+        if let existing = try? database.registry.oldModule(id: moduleId, excluding: claims) {
+            return existing.name
         }
         if !claims.contains(.translation), let existing = try? database.getTranslation(id: moduleId) {
             return existing.name
@@ -2604,20 +2608,18 @@ class ModuleSyncManager: ObservableObject {
     /// Fetch only files named by the installed articles, including ones
     /// the library has not yet recorded in its manifest.
     @concurrent nonisolated func downloadDictionaryMedia(
-        moduleId: String, from storage: ModuleStorage, libraryPaths: [String] = []
+        moduleId: String, from storage: ModuleStorage, libraryPaths: [String] = [], claims: Set<ModuleType>? = nil
     ) async throws {
         try Task.checkCancellation()
         if let unsynced = LampBookMediaFiles.unsynced(dictionaryID: moduleId) {
             print("[ModuleSync] \(moduleId): no pictures fetched. \(unsynced.localizedDescription)")
             return
         }
-        let (media, dictionaries) = try database.read { db -> ([LampBookMedia], [String]) in
-            guard let module = try DictionaryArticlePages.module(in: db, id: moduleId) else { return ([], []) }
-            let media = try LampDictionaryReader.media(in: db, module: module)
-            return (media, media.isEmpty ? [] : try DictionaryArticlePages.dictionaryIDs(in: db))
-        }
+        let reads = DictionaryReads(store: database, claimed: (claims ?? database.claimedKinds).contains(.dictionary))
+        let media = try reads.media(moduleID: moduleId)
         try Task.checkCancellation()
         guard !media.isEmpty else { return }
+        let dictionaries = try reads.dictionaryIDs()
         let pictures = LampBookMediaFiles.referencedMedia(
             ofDictionary: moduleId, media: media,
             ids: .init(dictionaries: dictionaries, remotePaths: libraryPaths),

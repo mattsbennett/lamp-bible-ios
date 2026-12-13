@@ -1051,11 +1051,7 @@ struct DictionaryDefinitionView: View {
 
     /// Format a verse ID (BBCCCVVV) into a human-readable reference like "Gen 1:1"
     private func formatVerseReference(_ verseId: Int) -> String {
-        let book = verseId / 1000000
-        let chapter = (verseId % 1000000) / 1000
-        let verse = verseId % 1000
-        let bookName = (try? BundledModuleDatabase.shared.getBook(id: book))?.name ?? "Book \(book)"
-        return "\(bookName) \(chapter):\(verse)"
+        LampBibleReferenceFormatter.describeRange(from: verseId, to: verseId)
     }
 
     private func sheetNavigateAction(for item: LexiconTappableItem) -> (() -> Void)? {
@@ -1307,11 +1303,7 @@ struct LinkedDefinitionText: View {
 
     /// Format a verse ID (BBCCCVVV) into a human-readable reference like "Gen 1:1"
     private func formatVerseReference(_ verseId: Int) -> String {
-        let book = verseId / 1000000
-        let chapter = (verseId % 1000000) / 1000
-        let verse = verseId % 1000
-        let bookName = (try? BundledModuleDatabase.shared.getBook(id: book))?.name ?? "Book \(book)"
-        return "\(bookName) \(chapter):\(verse)"
+        LampBibleReferenceFormatter.describeRange(from: verseId, to: verseId)
     }
 
     private func sheetNavigateAction(for item: TappableItem) -> (() -> Void)? {
@@ -1341,10 +1333,6 @@ private struct LexiconSheetItemContent: View {
     var translationId: String? = nil
     var onSearchStrongs: ((String) -> Void)? = nil
     var onNavigateToVerse: ((Int) -> Void)? = nil
-
-    private var userSettings: UserSettings {
-        UserDatabase.shared.getSettings()
-    }
 
     /// The tool panel's text size, which every dictionary sheet takes.
     private var baseFontSize: CGFloat {
@@ -1420,7 +1408,7 @@ private struct StrongsRefContent: View {
     /// The first lexicon's entry and its senses, looked up once off the main
     /// thread rather than on every render (the hit count's arrival is one).
     @State private var loaded: (entry: LexiconEntry, senses: [DictionarySense])?
-    @State private var hasLoaded = false
+    @State private var loadedKey: LampExactID?
 
     private func loadEntry() async {
         let key = strongsNum
@@ -1428,11 +1416,11 @@ private struct StrongsRefContent: View {
         // own sheet opens on, hidden ones skipped: the first entry found was
         // whichever came back first, often Strong's over the reader's own
         // dictionary placed above it.
-        let settings = UserDatabase.shared.getSettings()
-        let isHebrew = LampStrongsKey.normalized(key).hasPrefix("H")
-        let order = isHebrew ? settings.hebrewLexiconOrder : settings.greekLexiconOrder
-        let hidden = isHebrew ? settings.hiddenHebrewLexicons : settings.hiddenGreekLexicons
         let result = await Task.detached(priority: .userInitiated) { () -> (entry: LexiconEntry, senses: [DictionarySense])? in
+            let settings = UserDatabase.shared.getSettings()
+            let isHebrew = LampStrongsKey.normalized(key).hasPrefix("H")
+            let order = isHebrew ? settings.hebrewLexiconOrder : settings.greekLexiconOrder
+            let hidden = isHebrew ? settings.hiddenHebrewLexicons : settings.hiddenGreekLexicons
             guard let entry = visibleLexiconEntries(for: key, orderString: order, hiddenString: hidden).first
                 ?? LexiconLookup.sortedEntries(for: key, orderString: order).first
             else { return nil }
@@ -1440,21 +1428,24 @@ private struct StrongsRefContent: View {
         }.value
         guard !Task.isCancelled else { return }
         loaded = result
-        hasLoaded = true
+        hitCount = nil
+        loadedKey = LampExactID(key)
     }
 
     /// Off the main thread: a count reads every verse that may tag the key.
     private func loadHitCount() async {
         guard let transId = translationId else { return }
         let key = strongsNum
-        hitCount = await Task.detached(priority: .userInitiated) {
+        let count = await Task.detached(priority: .userInitiated) {
             (try? TranslationDatabase.shared.countStrongsOccurrences(translationId: transId, strongsNum: key)) ?? 0
         }.value
+        guard !Task.isCancelled else { return }
+        hitCount = count
     }
 
     var body: some View {
-        Group {
-            if !hasLoaded {
+        ZStack {
+            if loadedKey != LampExactID(strongsNum) {
                 ProgressView()
                     .frame(maxWidth: .infinity)
             } else if let loaded {
@@ -1473,7 +1464,7 @@ private struct StrongsRefContent: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .task(id: strongsNum) { await loadEntry() }
+        .task(id: LampExactID(strongsNum)) { await loadEntry() }
     }
 }
 
@@ -1586,46 +1577,47 @@ private struct BDBRefContent: View {
     var baseFontSize: CGFloat = 17
 
     var body: some View {
-        if let entry = LexiconLookup.lookupBDB(bdbId) {
-            let senses = parseUserSensesStatic(entry.sensesJson)
-            LexiconEntryView(
-                entry: entry,
-                senses: senses,
-                translationId: translationId,
-                onSearchStrongs: onSearchStrongs,
-                onNavigateToVerse: onNavigateToVerse,
-                baseFontSize: baseFontSize
-            )
-        } else {
-            Text("BDB entry not found: \(bdbId)")
-                .foregroundStyle(.secondary)
-        }
+        LexiconRefContent(lexiconId: bdbId, bdb: true, translationId: translationId,
+                          onSearchStrongs: onSearchStrongs, onNavigateToVerse: onNavigateToVerse,
+                          baseFontSize: baseFontSize)
     }
 }
 
-/// Lexicon cross-reference content for sheet display (user dictionary entries)
 private struct LexiconRefContent: View {
     let lexiconId: String
     var source: String? = nil
+    var bdb = false
     var translationId: String? = nil
     var onSearchStrongs: ((String) -> Void)? = nil
     var onNavigateToVerse: ((Int) -> Void)? = nil
     var baseFontSize: CGFloat = 17
 
+    private struct Request: Hashable {
+        let id: LampExactID
+        let source: LampExactID?
+        let bdb: Bool
+    }
+    @State private var loaded: (request: Request, entry: LexiconEntry?)?
+
     var body: some View {
-        if let entry = LexiconLookup.lookupUserDictionary(lexiconId, in: source) {
-            let senses = parseUserSensesStatic(entry.sensesJson)
-            LexiconEntryView(
-                entry: entry,
-                senses: senses,
-                translationId: translationId,
-                onSearchStrongs: onSearchStrongs,
-                onNavigateToVerse: onNavigateToVerse,
-                baseFontSize: baseFontSize
-            )
-        } else {
-            Text("Lexicon entry not found: \(lexiconId)")
-                .foregroundStyle(.secondary)
+        let request = Request(id: LampExactID(lexiconId), source: source.map(LampExactID.init), bdb: bdb)
+        ZStack {
+            if loaded?.request != request {
+                ProgressView()
+            } else if let entry = loaded?.entry {
+                LexiconEntryView(
+                    entry: entry, senses: parseUserSensesStatic(entry.sensesJson), translationId: translationId,
+                    onSearchStrongs: onSearchStrongs, onNavigateToVerse: onNavigateToVerse, baseFontSize: baseFontSize
+                )
+            } else {
+                Text("\(bdb ? "BDB" : "Lexicon") entry not found: \(lexiconId)")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .task(id: request) {
+            let entry = await LexiconLookup.reference(lexiconId, source: source, bdb: bdb)
+            guard !Task.isCancelled else { return }
+            loaded = (request, entry)
         }
     }
 }
@@ -2488,7 +2480,7 @@ struct PronounceButton: View {
     var size: CGFloat = 17
 
     @AppStorage(LampPronunciation.GreekReading.preferenceKey) private var storedReading = ""
-    @State private var entries: [LampDictionaryResult]?
+    @State private var loaded: (key: LampExactID, entries: [LampDictionaryResult])?
 
     var body: some View {
         // A ZStack, not a Group: a Group's modifiers go to its children, and
@@ -2524,15 +2516,17 @@ struct PronounceButton: View {
                 .accessibilityLabel("Say \(spoken.word) aloud\(spoken.greekReading.map { ", \($0.title)" } ?? "")")
             }
         }
-        .task(id: key) {
-            entries = nil
+        .task(id: LampExactID(key)) {
             let key = key
-            entries = await Task.detached(priority: .userInitiated) { Self.entries(forKey: key) }.value
+            let entries = await Task.detached(priority: .userInitiated) { Self.entries(forKey: key) }.value
+            guard !Task.isCancelled else { return }
+            loaded = (LampExactID(key), entries)
         }
     }
 
     private func utterance(_ reading: LampPronunciation.GreekReading) -> LampPronunciation.Utterance? {
-        entries.flatMap { LampPronunciation.utterance(forKey: key, entries: $0, greekReading: reading) }
+        guard let loaded, loaded.key == LampExactID(key) else { return nil }
+        return LampPronunciation.utterance(forKey: key, entries: loaded.entries, greekReading: reading)
     }
 
     /// The key's word in IPA from every dictionary entry the phone has for it,
@@ -2962,29 +2956,22 @@ struct LexiconLookup {
         var entries: [LexiconEntry] = []
 
         do {
-            // Get all dictionary modules
-            let modules = try database.registry.getAllModules(type: .dictionary)
-
-            for module in modules where DictionaryKeyRule.answers(num, keyType: module.keyType) {
-                if let dictEntry = try database.read({ db in
-                    try DictionaryEntry.strongsEntry(for: key, in: module.id, keyType: module.keyType, db: db)
-                }) {
-                    // Always pass sensesJson to ensure references are available for annotated parsing
-                    entries.append(LexiconEntry(
-                        id: "\(num)-user-\(module.id)",
-                        strongsId: num,
-                        lemma: dictEntry.lemma,
-                        xlit: dictEntry.transliteration,
-                        pron: dictEntry.pronunciation,
-                        def: nil,  // Use senses path for all user dictionaries
-                        kjv: nil,
-                        deriv: nil,
-                        lexiconKey: "user-\(module.id)",
-                        lexiconName: module.name,
-                        pos: nil,
-                        sensesJson: dictEntry.sensesJson  // Always pass for reference parsing
-                    ))
-                }
+            for (module, dictEntry) in try database.dictionaries.strongsEntries(for: key, displayKey: num) {
+                // Always pass sensesJson to ensure references are available for annotated parsing
+                entries.append(LexiconEntry(
+                    id: "\(num)-user-\(module.id)",
+                    strongsId: num,
+                    lemma: dictEntry.lemma,
+                    xlit: dictEntry.transliteration,
+                    pron: dictEntry.pronunciation,
+                    def: nil,  // Use senses path for all user dictionaries
+                    kjv: nil,
+                    deriv: nil,
+                    lexiconKey: "user-\(module.id)",
+                    lexiconName: module.name,
+                    pos: nil,
+                    sensesJson: dictEntry.sensesJson  // Always pass for reference parsing
+                ))
             }
         } catch {
             print("Failed to look up user dictionary entries: \(error)")
@@ -2994,9 +2981,9 @@ struct LexiconLookup {
     }
 
     /// Returns entries sorted by user's preferred order
-    static func sortedEntries(for num: String, orderString: String) -> [LexiconEntry] {
+    static func sortedEntries(for num: String, orderString: String, database: ModuleDatabase = .shared) -> [LexiconEntry] {
         LampModuleSelection.ordered(
-            allEntries(for: num).sorted { $0.lexiconKey < $1.lexiconKey },
+            allEntries(for: num, database: database).sorted { LampExactID($0.lexiconKey) < LampExactID($1.lexiconKey) },
             preferredIDs: preferredKeys(in: orderString), id: \.lexiconKey
         )
     }
@@ -3014,10 +3001,12 @@ struct LexiconLookup {
         return bundledEntry(bdbEntry, in: bdb, strongsId: strongsIds.first ?? "", mappedKey: bdbId)
     }
 
-    /// Look up a user dictionary entry by its lexicon ID (e.g., "CWSD_G1234" or entry ID)
-    static func lookupUserDictionary(_ lexiconId: String, in source: String? = nil) -> LexiconEntry? {
-        let db = ModuleDatabase.shared
-        let userModules = (try? db.registry.getAllModules(type: .dictionary)) ?? []
+    @concurrent static func reference(
+        _ lexiconId: String, source: String?, bdb: Bool = false, database: ModuleDatabase = .shared
+    ) async -> LexiconEntry? {
+        if bdb { return lookupBDB(lexiconId) }
+        let db = database.dictionaries
+        let userModules = (try? db.getAllModules()) ?? []
         let bundledDb = BundledModuleDatabase.shared
         let bundled = bundledDb.lexicons()
 
@@ -3032,7 +3021,7 @@ struct LexiconLookup {
                 xlit: entry.transliteration,
                 def: entry.definition,
                 lexiconKey: "user-\(entry.moduleId)",
-                lexiconName: userModules.first { $0.id == entry.moduleId }?.name ?? entry.moduleId,
+                lexiconName: userModules.first { LampExactID.same($0.id, entry.moduleId) }?.name ?? entry.moduleId,
                 sensesJson: entry.sensesJson
             )
         }
@@ -3047,13 +3036,13 @@ struct LexiconLookup {
         // older "module_key" reading, so a key that holds an underscore is
         // still its own lexicon's.
         let order = sourceFirst(userModules.map(\.id), source: source)
-        let ordered = order.compactMap { id in userModules.first { $0.id == id } }
+        let ordered = order.compactMap { id in userModules.first { LampExactID.same($0.id, id) } }
         if let source {
             if let sourceLexicon = bundled.first(where: { $0.lexiconKey == source }), sourceLexicon.answers(lexiconId),
                let entry = try? bundledDb.getDictionaryEntry(moduleId: sourceLexicon.moduleId, matchingKey: lexiconId) {
                 return bundledReference(entry, in: sourceLexicon)
             }
-            if let module = userModules.first(where: { $0.id == installedModuleID(namedBy: source) }),
+            if let module = userModules.first(where: { LampExactID.same($0.id, installedModuleID(namedBy: source)) }),
                DictionaryKeyRule.answers(lexiconId, keyType: module.keyType),
                let entry = try? db.getDictionaryEntry(moduleId: module.id, matchingKey: lexiconId) {
                 return installed(entry)
@@ -3087,7 +3076,7 @@ struct LexiconLookup {
     /// entry names it as its module ID, or as "user-" and it.
     static func sourceFirst(_ moduleIds: [String], source: String?) -> [String] {
         let named = source.map(installedModuleID(namedBy:))
-        return moduleIds.filter { $0 == named } + moduleIds.filter { $0 != named }
+        return moduleIds.filter { LampExactID.same($0, named) } + moduleIds.filter { !LampExactID.same($0, named) }
     }
 
     /// The installed module a lexicon key names: "user-" and its ID, or, as
@@ -3540,11 +3529,7 @@ struct LexiconPageView: View {
 
     /// Format a verse ID (BBCCCVVV) into a human-readable reference like "Gen 1:1"
     private func formatVerseReference(_ verseId: Int) -> String {
-        let book = verseId / 1000000
-        let chapter = (verseId % 1000000) / 1000
-        let verse = verseId % 1000
-        let bookName = (try? BundledModuleDatabase.shared.getBook(id: book))?.name ?? "Book \(book)"
-        return "\(bookName) \(chapter):\(verse)"
+        LampBibleReferenceFormatter.describeRange(from: verseId, to: verseId)
     }
 
     private func sheetNavigateAction(for item: LexiconTappableItem) -> (() -> Void)? {
@@ -3620,12 +3605,12 @@ private let lexiconParsingQueue = DispatchQueue(label: "com.lampbible.lexiconPar
 @MainActor
 class LexiconLoader: ObservableObject {
     @Published var cachedLexicons: [String] = []
-    @Published var cachedParsedData: [String: [ParsedLexiconEntryData]] = [:]
-    @Published var cachedTotalCounts: [String: Int] = [:]
+    @Published var cachedParsedData: [LampExactID: [ParsedLexiconEntryData]] = [:]
+    @Published var cachedTotalCounts: [LampExactID: Int] = [:]
     @Published var isLoading: Bool = true
     @Published var strongsHitCounts: [String: Int] = [:]  // Hit counts per Strong's number
     /// Where each lexicon's page opens, by the word's lettered numbers.
-    @Published var subMeaningTargets: [String: LexiconSubMeaningPick.Target] = [:]
+    @Published var subMeaningTargets: [LampExactID: LexiconSubMeaningPick.Target] = [:]
     private var loadGeneration = 0
 
     func load(
@@ -3641,6 +3626,8 @@ class LexiconLoader: ObservableObject {
     ) {
         loadGeneration &+= 1
         let generation = loadGeneration
+        isLoading = true
+        strongsHitCounts = [:]
 
         // Step 1 and 2, off the main thread: the lookups (every lexicon's
         // entry for every number, and each user dictionary's) and the parse of
@@ -3661,9 +3648,9 @@ class LexiconLoader: ObservableObject {
                 hiddenGreekLexicons: hiddenGreekLexicons
             )
 
-            var parsedDataByLexicon: [String: [ParsedLexiconEntryData]] = [:]
-            var totalCountsByLexicon: [String: Int] = [:]
-            var targetsByLexicon: [String: LexiconSubMeaningPick.Target] = [:]
+            var parsedDataByLexicon: [LampExactID: [ParsedLexiconEntryData]] = [:]
+            var totalCountsByLexicon: [LampExactID: Int] = [:]
+            var targetsByLexicon: [LampExactID: LexiconSubMeaningPick.Target] = [:]
             var mappingsBySubKey: [String: [String]] = [:]
             func letteredTargets(_ subKey: String) -> [String] {
                 if let known = mappingsBySubKey[subKey] { return known }
@@ -3685,9 +3672,9 @@ class LexiconLoader: ObservableObject {
                     ))
                     runningOffset += countPopoverItemsInEntryThreadSafe(entry, hasSenses: hasSenses, senses: senses)
                 }
-                parsedDataByLexicon[lexiconKey] = parsedData
-                totalCountsByLexicon[lexiconKey] = runningOffset
-                targetsByLexicon[lexiconKey] = LexiconSubMeaningPick.target(
+                parsedDataByLexicon[LampExactID(lexiconKey)] = parsedData
+                totalCountsByLexicon[LampExactID(lexiconKey)] = runningOffset
+                targetsByLexicon[LampExactID(lexiconKey)] = LexiconSubMeaningPick.target(
                     subKeys: subKeys, entries: parsedData, letteredTargets: letteredTargets
                 )
             }
@@ -3703,7 +3690,7 @@ class LexiconLoader: ObservableObject {
 
                 // Step 4: Load hit counts asynchronously (after UI update)
                 if let translationId = translationId {
-                    self.loadHitCounts(for: strongs.map(LexiconLookup.displayKey), translationId: translationId)
+                    self.loadHitCounts(for: strongs.map(LexiconLookup.displayKey), translationId: translationId, generation: generation)
                 }
             }
         }
@@ -3713,7 +3700,7 @@ class LexiconLoader: ObservableObject {
     /// Called after initial UI update so loading state shows first
     /// Off the main thread, a verse's keys counted one after another: each
     /// count reads every verse that may tag its key.
-    private func loadHitCounts(for strongs: [String], translationId: String) {
+    private func loadHitCounts(for strongs: [String], translationId: String, generation: Int) {
         lexiconParsingQueue.async { [weak self] in
             var counts: [String: Int] = [:]
             for strongsNum in strongs {
@@ -3723,7 +3710,8 @@ class LexiconLoader: ObservableObject {
                 )) ?? 0
             }
             DispatchQueue.main.async { [weak self] in
-                self?.strongsHitCounts = counts
+                guard let self, self.loadGeneration == generation else { return }
+                self.strongsHitCounts = counts
             }
         }
     }
@@ -3747,19 +3735,19 @@ class LexiconLoader: ObservableObject {
         let hiddenString = isHebrew ? hiddenHebrewLexicons : hiddenGreekLexicons
         let hiddenKeys = parseHiddenLexiconKeys(hiddenString)
 
-        var lexicons: Set<String> = []
+        var lexicons: Set<LampExactID> = []
         for num in strongs {
             for entry in entriesByNumber[num] ?? [] {
                 // Skip hidden lexicons
-                if !hiddenKeys.contains(entry.lexiconKey) {
-                    lexicons.insert(entry.lexiconKey)
+                if !hiddenKeys.contains(LampExactID(entry.lexiconKey)) {
+                    lexicons.insert(LampExactID(entry.lexiconKey))
                 }
             }
         }
 
         let orderString = isHebrew ? hebrewLexiconOrder : greekLexiconOrder
         return LampModuleSelection.ordered(
-            lexicons.sorted(), preferredIDs: LexiconLookup.preferredKeys(in: orderString),
+            lexicons.sorted().map(\.string), preferredIDs: LexiconLookup.preferredKeys(in: orderString),
             id: { $0 }
         )
     }
@@ -3964,14 +3952,17 @@ struct LexiconSheetView: View {
     // Use ObservableObject for async loading
     @StateObject private var loader = LexiconLoader()
 
-    private var userSettings: UserSettings {
-        UserDatabase.shared.getSettings()
+    private struct Request: Hashable {
+        let strongs: [LampExactID]
+        let lexicon: LampExactID?
+        let translation: LampExactID
+        let subKeys: [LampExactID]
     }
-
-    private var greekLexiconOrder: String { userSettings.greekLexiconOrder }
-    private var hebrewLexiconOrder: String { userSettings.hebrewLexiconOrder }
-    private var hiddenGreekLexicons: String { userSettings.hiddenGreekLexicons }
-    private var hiddenHebrewLexicons: String { userSettings.hiddenHebrewLexicons }
+    @State private var loading: Request?
+    private var request: Request {
+        Request(strongs: strongs.map(LampExactID.init), lexicon: restrictToLexicon.map(LampExactID.init),
+                translation: LampExactID(translationId), subKeys: subKeys.map(LampExactID.init))
+    }
 
     /// The tool panel's text size, which every dictionary sheet takes.
     private var scaledBaseFontSize: CGFloat {
@@ -4008,7 +3999,7 @@ struct LexiconSheetView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                if loader.isLoading {
+                if loading != request || loader.isLoading {
                     // Loading state - show immediately while data loads
                     VStack {
                         Spacer()
@@ -4022,11 +4013,11 @@ struct LexiconSheetView: View {
                     TabView(selection: $currentPage) {
                         ForEach(Array(loader.cachedLexicons.enumerated()), id: \.offset) { index, lexiconKey in
                             LexiconPageView(
-                                parsedEntries: loader.cachedParsedData[lexiconKey] ?? [],
-                                totalPopoverCount: loader.cachedTotalCounts[lexiconKey] ?? 0,
+                                parsedEntries: loader.cachedParsedData[LampExactID(lexiconKey)] ?? [],
+                                totalPopoverCount: loader.cachedTotalCounts[LampExactID(lexiconKey)] ?? 0,
                                 morphology: morphology,
                                 gloss: gloss,
-                                subMeaningTarget: loader.subMeaningTargets[lexiconKey],
+                                subMeaningTarget: loader.subMeaningTargets[LampExactID(lexiconKey)],
                                 translationId: translationId,
                                 baseFontSize: scaledBaseFontSize,
                                 isCurrentPage: settledPage == index,  // Only true when swipe finishes
@@ -4072,11 +4063,11 @@ struct LexiconSheetView: View {
                     // Single lexicon - no pagination needed
                     if let lexiconKey = loader.cachedLexicons.first {
                         LexiconPageView(
-                            parsedEntries: loader.cachedParsedData[lexiconKey] ?? [],
-                            totalPopoverCount: loader.cachedTotalCounts[lexiconKey] ?? 0,
+                            parsedEntries: loader.cachedParsedData[LampExactID(lexiconKey)] ?? [],
+                            totalPopoverCount: loader.cachedTotalCounts[LampExactID(lexiconKey)] ?? 0,
                             morphology: morphology,
                             gloss: gloss,
-                            subMeaningTarget: loader.subMeaningTargets[lexiconKey],
+                            subMeaningTarget: loader.subMeaningTargets[LampExactID(lexiconKey)],
                             translationId: translationId,
                             baseFontSize: scaledBaseFontSize,
                             strongsHitCounts: loader.strongsHitCounts,
@@ -4100,14 +4091,22 @@ struct LexiconSheetView: View {
                     }
                 }
             }
-            .onAppear {
+            .task(id: request) {
+                let settings = await Task.detached(priority: .userInitiated) { UserDatabase.shared.getSettings() }.value
+                guard !Task.isCancelled else { return }
+                if loading != request {
+                    settleTask?.cancel()
+                    currentPage = 0
+                    settledPage = 0
+                }
+                loading = request
                 loader.load(
                     strongs: strongs,
                     restrictToLexicon: restrictToLexicon,
-                    hebrewLexiconOrder: hebrewLexiconOrder,
-                    greekLexiconOrder: greekLexiconOrder,
-                    hiddenHebrewLexicons: hiddenHebrewLexicons,
-                    hiddenGreekLexicons: hiddenGreekLexicons,
+                    hebrewLexiconOrder: settings.hebrewLexiconOrder,
+                    greekLexiconOrder: settings.greekLexiconOrder,
+                    hiddenHebrewLexicons: settings.hiddenHebrewLexicons,
+                    hiddenGreekLexicons: settings.hiddenGreekLexicons,
                     translationId: translationId,
                     subKeys: subKeys
                 )

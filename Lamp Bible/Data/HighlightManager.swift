@@ -163,7 +163,7 @@ class HighlightManager: ObservableObject {
         // Create module ID like "kjv-highlights" or "kjv-highlights-2" if one exists
         var moduleId = "\(translationAbbrev)-highlights"
         var counter = 1
-        while (try? ModuleDatabase.shared.registry.getModule(id: moduleId)) != nil {
+        while try ModuleDatabase.shared.registry.contains(id: moduleId) {
             counter += 1
             moduleId = "\(translationAbbrev)-highlights-\(counter)"
         }

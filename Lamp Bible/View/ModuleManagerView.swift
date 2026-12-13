@@ -1332,12 +1332,8 @@ struct ModuleManagerView: View {
                 guard !Task.isCancelled else { return snapshot }
                 var displayModule = DisplayModule(from: module)
                 if module.type == .dictionary {
-                    displayModule.hasDictionaryArticles = (try? database.read { db in
-                        let dictionary = LampDictionaryReader.Module(
-                            id: module.id, name: module.name, isHeadword: LampDictionaryKeyType.isHeadword(module.keyType)
-                        )
-                        return try !DictionaryArticlePages.browse(in: db, module: dictionary).divisions.isEmpty
-                    }) ?? false
+                    let page = try? database.dictionaries.browse(moduleID: module.id, after: nil)
+                    displayModule.hasDictionaryArticles = page?.divisions.isEmpty == false
                 }
 
                 // Group user dictionaries by series if they have one
@@ -3023,6 +3019,7 @@ struct CreateModuleView: View {
     @State private var moduleName: String = ""
     @State private var moduleDescription: String = ""
     @State private var moduleType: ModuleType = .notes
+    @State private var creation: Task<Void, Never>?
     @State private var selectedTranslationId: String = ""
     @State private var translations: [TranslationModule] = []
 
@@ -3097,14 +3094,18 @@ struct CreateModuleView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Create") {
-                        createModule()
+                        creation = Task {
+                            await createModule()
+                            creation = nil
+                        }
                     }
-                    .disabled(!canCreate)
+                    .disabled(!canCreate || creation != nil)
                 }
             }
             .task {
                 await loadTranslations()
             }
+            .onDisappear { creation?.cancel() }
             .onChange(of: moduleType) { _, newType in
                 // Auto-fill name with default format for highlights
                 if newType == .highlights && moduleName.isEmpty && !selectedTranslationId.isEmpty {
@@ -3121,12 +3122,15 @@ struct CreateModuleView: View {
     }
 
     private func loadTranslations() async {
-        if let allTranslations = try? TranslationDatabase.shared.getAllTranslations() {
-            translations = allTranslations.sorted { $0.abbreviation < $1.abbreviation }
-        }
+        let listed = await Task.detached(priority: .userInitiated) {
+            try? TranslationDatabase.shared.getAllTranslations().sorted { $0.abbreviation < $1.abbreviation }
+        }.value
+        guard !Task.isCancelled, let listed else { return }
+        translations = listed
     }
 
-    private func createModule() {
+    private func createModule() async {
+        let requestedType = moduleType
         let trimmedName = moduleName.trimmingCharacters(in: .whitespaces)
         let trimmedDescription = moduleDescription.trimmingCharacters(in: .whitespaces)
 
@@ -3151,13 +3155,20 @@ struct CreateModuleView: View {
                 .replacingOccurrences(of: " ", with: "-")
                 .replacingOccurrences(of: "[^a-z0-9-]", with: "", options: .regularExpression)
 
-            // Check if ID exists and increment if needed
-            var moduleId = baseId
-            var counter = 1
-            while (try? ModuleDatabase.shared.registry.getModule(id: moduleId)) != nil {
-                counter += 1
-                moduleId = "\(baseId)-\(counter)"
-            }
+            let moduleId = await Task.detached(priority: .userInitiated) { () -> String? in
+                var id = baseId
+                var counter = 1
+                do {
+                    while try ModuleDatabase.shared.registry.contains(id: id) {
+                        counter += 1
+                        id = "\(baseId)-\(counter)"
+                    }
+                    return id
+                } catch { return nil }
+            }.value
+            guard let moduleId, !Task.isCancelled, moduleType == requestedType,
+                  moduleName.trimmingCharacters(in: .whitespaces) == trimmedName,
+                  moduleDescription.trimmingCharacters(in: .whitespaces) == trimmedDescription else { return }
 
             let module = Module(
                 id: moduleId,

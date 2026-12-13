@@ -1,0 +1,303 @@
+import Combine
+import Foundation
+import GRDB
+import LampCore
+import LampModuleKit
+import XCTest
+@testable import Lamp_Bible
+
+final class DictionaryReadsTests: XCTestCase {
+    private func conversion(_ store: ModuleDatabase) -> LibraryConversion {
+        LibraryConversion(database: store, phone: store.phone,
+                          support: store.documentsURL.appendingPathComponent("Support"),
+                          kinds: [.dictionary], availableBytes: { _ in .max })
+    }
+
+    private func convert(_ store: ModuleDatabase, fetching server: LibraryServer? = nil) async throws {
+        let job = conversion(store)
+        if let server {
+            let bundle = await server.file(LampSyncSettingsStore.path)
+            let manifest = try LampSyncSettingsBundle.decode(XCTUnwrap(bundle).data).manifest
+            await job.run(.init(source: UserModulesFixture.source, storage: LibraryServerStorage(server: server),
+                                manifest: manifest))
+            let paths = await server.fetches.sorted()
+            XCTAssertEqual(paths, ["Dictionaries/roots.lamp", "Dictionaries/terms.lamp"])
+        } else {
+            await job.run(nil)
+        }
+        XCTAssertTrue(store.isClaimed(.dictionary))
+        try store.write { db in
+            try db.execute(sql: """
+                DELETE FROM dictionary_articles;
+                DELETE FROM dictionary_entries;
+                DELETE FROM modules WHERE type = 'dictionary';
+                """)
+        }
+    }
+
+    private func answers(_ store: ModuleDatabase) async throws -> [Data] {
+        let reads = store.dictionaries
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let ids = try reads.dictionaryIDs()
+        XCTAssertEqual(ids, ["roots", "terms"])
+        var modules = try reads.getAllModules()
+        XCTAssertEqual(modules.map(\.id), ids)
+        XCTAssertEqual(modules.map(\.keyType), ["strongs-hebrew", "headword"])
+        XCTAssertEqual(try store.registry.getAllModules(type: .dictionary).map(\.id), ids)
+        XCTAssertEqual(try store.registry.getAllModules().filter { $0.type == .dictionary }.map(\.id), ids)
+        for index in modules.indices {
+            let id = modules[index].id
+            let module = try XCTUnwrap(reads.getModule(id: id))
+            XCTAssertEqual(try encoder.encode(module), try encoder.encode(modules[index]))
+            XCTAssertEqual(try store.registry.getModule(id: id)?.keyType, module.keyType)
+            XCTAssertEqual(module.filePath, "\(id).lamp")
+            // The installed file carries no sync ledger or registry dates.
+            modules[index].lastSynced = nil
+            modules[index].fileHash = nil
+            modules[index].createdAt = nil
+            modules[index].updatedAt = nil
+        }
+        var values = [try encoder.encode(modules)]
+        let fields = try reads.recordTables(id: "roots").flatMap(\.rows).flatMap { $0 }
+        XCTAssertEqual(fields.first { $0.name == "editor" }?.value, .text("A. Reader"))
+        XCTAssertEqual(fields.first { $0.name == "year" }?.value, .integer(2024))
+        let entry = try XCTUnwrap(reads.getDictionaryEntry(moduleId: "roots", key: "H1254"))
+        XCTAssertEqual(entry.lemma, "ברא")
+        let exact = try encoder.encode(entry)
+        XCTAssertEqual(try encoder.encode(reads.getDictionaryEntry(id: entry.id)), exact)
+        XCTAssertEqual(try encoder.encode(reads.getDictionaryEntry(moduleId: "roots", matchingKey: "h1254")), exact)
+        XCTAssertNil(try reads.getDictionaryEntry(moduleId: "roots", key: "h1254"))
+        XCTAssertNil(try reads.getDictionaryEntry(id: "missing"))
+        let keys = ["light", "creation", "missing"]
+        let entries = try reads.getDictionaryEntries(moduleId: "terms", keys: keys)
+        XCTAssertEqual(entries.map(\.key), ["creation", "light"])
+        let strongs = try reads.strongsEntries(for: "H1254", displayKey: "H1254")
+        XCTAssertEqual(strongs.map { $0.0.id }, ["roots"])
+        XCTAssertEqual(try encoder.encode(strongs.first?.1), exact)
+        values += [exact, try encoder.encode(entries)]
+
+        let page = try XCTUnwrap(reads.browse(moduleID: "terms", after: nil))
+        let titles = page.divisions.flatMap(\.articles).map(\.title)
+        XCTAssertEqual(titles, ["Creation", "Light"])
+        let place = try XCTUnwrap(DictionaryArticlePlace(.dictionaryEntry(moduleID: "terms", key: "LIGHT", anchor: nil)))
+        let link = try XCTUnwrap(reads.resolveDictionaryLink(place))
+        XCTAssertEqual(link.entry.key, "light")
+        let article = try XCTUnwrap(link.article)
+        XCTAssertEqual(article.summary.title, "Light")
+        XCTAssertEqual(article.blocks.count, 2)
+        let media = try reads.media(moduleID: "terms")
+        XCTAssertEqual(media.map(\.filename), ["dawn.png"])
+        XCTAssertEqual(article.media.map(\.id), ["dawn"])
+        let opened = try await DictionaryArticlePages.read(place, fontSize: 17, user: store)
+        XCTAssertEqual(opened?.mediaByID["dawn"]?.filename, "dawn.png")
+        let resolves = try await DictionaryArticlePages.contains(place, user: store)
+        XCTAssertTrue(resolves)
+        values += [try encoder.encode(titles), try encoder.encode(article.blocksJSON), try encoder.encode(media)]
+
+        var filter = ModuleSearchFilter(types: [.dictionary], includeBundledDictionaries: false)
+        let sources = try reads.searchDatabases(filter: filter)
+        var searched: [String] = []
+        for source in sources {
+            try source.read { db in searched += try source.modules(db).map(\.id) }
+        }
+        XCTAssertEqual(searched, ids)
+        let query = LampSearchQuery("create")
+        let words = try reads.searchEntries(query: query, filter: filter, limit: 5)
+        XCTAssertEqual(words.map(\.id), [entry.id])
+        let search = ModuleSearch(database: store)
+        let articles = try search.search(query: "first", filter: filter)
+        XCTAssertEqual(articles.map(\.strongsKey), ["light"])
+        XCTAssertEqual(articles.first?.articlePlace?.moduleID, LampExactID("terms"))
+        XCTAssertTrue(try XCTUnwrap(articles.first).snippet.contains("<mark>first</mark>"))
+        filter.strongsKey = "H1254"
+        let byKey = try reads.searchEntries(query: nil, filter: filter, limit: 5)
+        XCTAssertEqual(byKey.map(\.id), [entry.id])
+        XCTAssertEqual(try search.search(query: "", filter: filter).map(\.id), [entry.id])
+        for hit in words + byKey + articles {
+            values.append(try encoder.encode([hit.id, hit.moduleId, hit.moduleName, hit.title, hit.snippet]))
+        }
+        return values
+    }
+
+    func testEveryReadAfterFetchAndRebuild() async throws {
+        for fetch in [true, false] {
+            let (store, server, _) = try await UserModulesFixture.agreed(in: self)
+            let before = try await answers(store)
+            try await convert(store, fetching: fetch ? server : nil)
+            let after = try await answers(store)
+            XCTAssertEqual(after, before)
+        }
+    }
+
+    func testTiesVanishedAndDamagedFilesInListsAndSearch() async throws {
+        for damage in [false, true] {
+            let store = try UserModulesFixture.settled(in: self)
+            try store.write { db in
+                try db.execute(sql: """
+                    INSERT INTO modules (id, type, name, key_type, file_path)
+                    VALUES ('alpha', 'dictionary', 'Themes', 'headword', 'alpha.lamp');
+                    INSERT INTO dictionary_entries (id, module_id, key, lemma)
+                    VALUES ('legacy-id', 'alpha', 'light', 'Light');
+                    INSERT INTO dictionary_articles (id, module_id, key, title, order_index, blocks_json, search_text)
+                    VALUES ('alpha:light', 'alpha', 'light', 'Light', 0, '[]', 'The first light.');
+                    """)
+            }
+            let filter = ModuleSearchFilter(types: [.dictionary], moduleIds: ["alpha", "terms"],
+                                            includeBundledDictionaries: false)
+            let search = ModuleSearch(database: store)
+            func check(_ expected: [String]) throws {
+                XCTAssertEqual(try store.registry.getAllModules(type: .dictionary).map(\.id), ["roots"] + expected)
+                let entries = try store.dictionaries.searchEntries(query: LampSearchQuery("light"), filter: filter, limit: 5)
+                XCTAssertEqual(entries.map(\.moduleId), expected)
+                let hits = try search.search(query: "first", filter: filter)
+                XCTAssertEqual(hits.map(\.moduleId), expected)
+                XCTAssertEqual(hits.map { $0.articlePlace?.moduleID.string }, expected.map(Optional.some))
+                let page = try search.searchByKind(query: "first", filter: filter, limit: 1)
+                XCTAssertEqual(page.results.map(\.moduleId), [expected[0]])
+                XCTAssertEqual(page.moreIn, expected.count == 1 ? [] : [.dictionary])
+            }
+            try check(["alpha", "terms"])
+            try await convert(store)
+            let files = try store.phone.installedModules().sorted { $0.module.id > $1.module.id }
+            try await store.phone.load { files }
+            try check(["alpha", "terms"])
+            XCTAssertEqual(try store.dictionaries.getDictionaryEntry(id: "legacy-id")?.moduleId, "alpha")
+            if damage {
+                let database = try XCTUnwrap(store.phone.library.installedDatabaseURL(moduleID: "alpha"))
+                try Data("broken".utf8).write(to: database, options: .atomic)
+                XCTAssertThrowsError(try store.dictionaries.getModule(id: "alpha"))
+            } else {
+                let file = try XCTUnwrap(files.first { $0.module.id == "alpha" })
+                try FileManager.default.removeItem(at: file.fileURL)
+                XCTAssertNil(try store.registry.getModule(id: "alpha"))
+                XCTAssertNil(try store.dictionaries.getDictionaryEntry(moduleId: "alpha", key: "light"))
+            }
+            try check(["terms"])
+            XCTAssertNil(try store.dictionaries.getDictionaryEntry(id: "legacy-id"))
+        }
+    }
+
+    @MainActor func testLexiconAndStrongsDefinitionLoadOffMain() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        try await convert(store)
+        XCTAssertThrowsError(try store.dictionaries.getAllModules()) { XCTAssertTrue($0 is PhoneLibrary.ReadError) }
+        let ref = await LexiconLookup.reference("LIGHT", source: "user-terms", database: store)
+        XCTAssertEqual(ref?.lexiconKey, "user-terms")
+        XCTAssertEqual(ref?.lemma, "Light")
+        let entries = await StrongsDefinitionPage.loadEntries(for: "H1254", database: store, settings: UserSettings())
+        XCTAssertEqual(entries.first { $0.lexiconKey == "user-roots" }?.lemma, "ברא")
+        XCTAssertTrue(entries.contains { $0.lexiconKey == "strongs" })
+        let loader = LexiconLoader()
+        for key in ["H99999", "H1254"] {
+            loader.load(strongs: [key], restrictToLexicon: "user-roots",
+                        hebrewLexiconOrder: "", greekLexiconOrder: "", database: store)
+        }
+        for await loading in loader.$isLoading.values where !loading {
+            XCTAssertEqual(loader.cachedParsedData[LampExactID("user-roots")]?.first?.entry.lemma, "ברא")
+            break
+        }
+    }
+
+    func testPassInstallReadsNewDictionaryForMediaBeforeBatchEnds() async throws {
+        let (store, server, _) = try await UserModulesFixture.agreed(in: self)
+        try await convert(store)
+        try await store.phone.remove(moduleID: "terms", kind: .dictionary)
+        let path = "Dictionaries/terms.lamp"
+        let file = await server.file(path)
+        let url = store.documentsURL.appendingPathComponent("terms.lamp")
+        try XCTUnwrap(file).data.write(to: url)
+        let bytes = Data("dawn".utf8)
+        await server.seed("DictionaryMedia/terms/dawn.png", bytes)
+        let pass = PhonePassLibrary(storage: LibraryServerStorage(server: server), source: UserModulesFixture.source,
+                                    deviceName: "Phone", database: store)
+        _ = try await pass.gather()
+        _ = try await pass.install(path, from: url)
+        await pass.finishInstalling()
+        await pass.cleanUp()
+        let image = ModuleMediaStorage(documentsURL: store.documentsURL)
+            .dictionaryFolders(for: "terms", among: ["roots", "terms"]).install.appendingPathComponent("dawn.png")
+        XCTAssertEqual(try Data(contentsOf: image), bytes)
+        let place = try XCTUnwrap(DictionaryArticlePlace(.dictionaryEntry(moduleID: "terms", key: "light", anchor: nil)))
+        let loaded = try await DictionaryArticlePages.read(place, fontSize: 17, user: store)
+        let page = try XCTUnwrap(loaded)
+        let ref = try XCTUnwrap(page.mediaByID["dawn"])
+        XCTAssertEqual(page.mediaLookup.url(for: ref, moduleId: "terms")?.standardizedFileURL, image.standardizedFileURL)
+    }
+
+    #if DEBUG
+    func testCancellationEscapesDictionaryListAndSearch() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        try await convert(store)
+        let reopened = try ModuleDatabase(at: store.fileURL)
+        reopened.phone.afterOpen.withLock { hook in
+            hook = { throw CancellationError() }
+        }
+        XCTAssertThrowsError(try reopened.dictionaries.getAllModules()) { XCTAssertTrue($0 is CancellationError) }
+        let search = ModuleSearch(database: reopened)
+        XCTAssertThrowsError(try search.search(query: "light", filter: .init(types: [.dictionary]))) {
+            XCTAssertTrue($0 is CancellationError)
+        }
+    }
+    #endif
+
+    func testArticleGatherErrorsEscapeTheFileFallback() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        try await convert(store)
+        let sources = LampModuleSearchSources(
+            shape: ModuleSearch.resultShape,
+            databases: { _ in try store.dictionaries.searchDatabases(filter: .default) },
+            results: { _, _, _, _ in [] },
+            translations: { [] }, verses: nil, dictionaries: nil, plans: nil, highlights: nil
+        )
+        let request = LampModuleSearchRequest(query: "light", kinds: [.dictionary], includesDictionaryArticles: true)
+        XCTAssertThrowsError(try LampModuleSearch.gather(request, perKind: 2, from: sources)) {
+            XCTAssertTrue($0 is LampModuleSearch.ResultsNotOneForEachHit)
+        }
+    }
+
+    func testNullBlocksKindAndNamesColumn() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        // An older landing with a weaker title constraint.
+        try store.write { db in
+            try db.execute(sql: """
+                ALTER TABLE dictionary_articles RENAME COLUMN title TO old_title;
+                ALTER TABLE dictionary_articles ADD COLUMN title TEXT;
+                """)
+        }
+        var job = conversion(store)
+        var lines: [LibraryConversionPreflight.LogLine] = []
+        job.logBlocker = { lines.append($0) }
+        await job.run(nil)
+        XCTAssertEqual(lines, [.init(publicText: "Library conversion dictionary blocked: notRebuildable dictionary_articles.title",
+                                     moduleID: "terms")])
+        XCTAssertFalse(store.isClaimed(.dictionary))
+        XCTAssertTrue(try store.phone.installedModules().isEmpty)
+        do {
+            try await ModuleRebuild.withDatabase(kind: .dictionary, moduleID: "terms", from: store.fileURL) { _ in
+                XCTFail("Rebuilt without a title")
+            }
+        } catch ModuleRebuild.Failure.notRebuildable(let kind, let id, let reason) {
+            XCTAssertEqual(kind, .dictionary)
+            XCTAssertEqual(id, "terms")
+            XCTAssertEqual(reason, "dictionary_articles.title")
+        }
+    }
+
+    func testChangedArticleMediaOrBibliographyPreventsFlip() async throws {
+        for sql in ["UPDATE dictionary_articles SET media_json = NULL", "UPDATE modules SET editor = 'Changed' WHERE id = 'roots'"] {
+            let store = try UserModulesFixture.settled(in: self)
+            var job = conversion(store)
+            var reached = false
+            job.hook = { step in
+                if step == .beforeFlip {
+                    reached = true
+                    try store.write { try $0.execute(sql: sql) }
+                }
+            }
+            await job.run(nil)
+            XCTAssertTrue(reached)
+            XCTAssertFalse(store.isClaimed(.dictionary))
+        }
+    }
+}

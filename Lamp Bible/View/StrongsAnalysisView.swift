@@ -366,7 +366,10 @@ struct StrongsAnalysisView: View {
     /// verses' text, which nothing here reads.
     private func loadComparison(key: String, range: ClosedRange<Int>?) async {
         let current = translationId
-        let translations = (try? TranslationDatabase.shared.getAllTranslations()) ?? []
+        let translations = await Task.detached(priority: .utility) {
+            (try? TranslationDatabase.shared.getAllTranslations()) ?? []
+        }.value
+        guard !Task.isCancelled else { return }
         translationLanguages = Dictionary(translations.map { ($0.id, $0.language) }) { first, _ in first }
         let others = translations
             .filter { $0.features?.strongs == true && $0.id != current }
@@ -2453,37 +2456,42 @@ struct StrongsAnalysisView: View {
 /// reader set for its language and without those hidden, the first of them
 /// to begin with, and a menu to read another. The one chosen is kept across
 /// words, so someone reading one lexicon keeps reading it.
-private struct StrongsDefinitionPage: View {
+struct StrongsDefinitionPage: View {
     let key: String
     let translationId: String
     var onNavigateToVerse: ((Int) -> Void)? = nil
 
     @AppStorage("strongs.analysis.definitionLexicon") private var chosenLexicon = ""
-    @State private var entries: [LexiconEntry]?
+    @State private var loaded: (key: LampExactID, entries: [LexiconEntry])?
+    private var entries: [LexiconEntry]? {
+        guard let loaded, loaded.key == LampExactID(key) else { return nil }
+        return loaded.entries
+    }
 
     /// The dictionaries with an entry, each once, in the reader's order.
-    private var lexicons: [(key: String, name: String)] {
-        var seen = Set<String>()
+    private var lexicons: [(key: LampExactID, name: String)] {
+        var seen = Set<LampExactID>()
         return (entries ?? []).compactMap { entry in
-            seen.insert(entry.lexiconKey).inserted ? (entry.lexiconKey, entry.lexiconName) : nil
+            let id = LampExactID(entry.lexiconKey)
+            return seen.insert(id).inserted ? (id, entry.lexiconName) : nil
         }
     }
 
     private var shownLexicon: String? {
         LampStrongsDefinitionChoice.shown(
-            among: lexicons.map(\.key),
-            chosen: chosenLexicon.isEmpty ? nil : chosenLexicon,
+            among: lexicons.map(\.key.string),
+            chosen: lexicons.first { $0.key == LampExactID(chosenLexicon) }?.key.string,
             preferred: nil
         )
     }
 
     var body: some View {
-        Group {
+        ZStack {
             if let entries {
                 if let shownLexicon {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 16) {
-                            ForEach(entries.filter { $0.lexiconKey == shownLexicon }) { entry in
+                            ForEach(entries.filter { LampExactID.same($0.lexiconKey, shownLexicon) }) { entry in
                                 LexiconEntryView(
                                     entry: entry,
                                     senses: entry.parsedSenses,
@@ -2518,8 +2526,8 @@ private struct StrongsDefinitionPage: View {
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
                         Picker("Dictionary", selection: Binding(
-                            get: { shownLexicon },
-                            set: { chosenLexicon = $0 }
+                            get: { LampExactID(shownLexicon) },
+                            set: { chosenLexicon = $0.string }
                         )) {
                             ForEach(lexicons, id: \.key) { lexicon in
                                 Text(lexicon.name).tag(lexicon.key)
@@ -2531,27 +2539,26 @@ private struct StrongsDefinitionPage: View {
                 }
             }
         }
-        .task(id: key) {
-            let key = key
-            entries = await Task.detached(priority: .userInitiated) {
-                StrongsDefinitionPage.entries(for: key)
-            }.value
+        .task(id: LampExactID(key)) {
+            let entries = await Self.loadEntries(for: key)
+            guard !Task.isCancelled else { return }
+            loaded = (LampExactID(key), entries)
         }
     }
 
     /// Every entry for the key, in the order the reader set for its
     /// language, without the dictionaries the reader hid.
-    nonisolated static func entries(for key: String) -> [LexiconEntry] {
-        let settings = UserDatabase.shared.getSettings()
+    @concurrent nonisolated static func loadEntries(
+        for key: String, database: ModuleDatabase = .shared, settings supplied: UserSettings? = nil
+    ) async -> [LexiconEntry] {
+        let settings = supplied ?? UserDatabase.shared.getSettings()
         let isHebrew = key.hasPrefix("H")
-        let hidden = Set(LampModuleSelection.identifiers(
-            in: isHebrew ? settings.hiddenHebrewLexicons : settings.hiddenGreekLexicons
-        ))
+        let hidden = parseHiddenLexiconKeys(isHebrew ? settings.hiddenHebrewLexicons : settings.hiddenGreekLexicons)
         return LexiconLookup.sortedEntries(
             for: key,
-            orderString: isHebrew ? settings.hebrewLexiconOrder : settings.greekLexiconOrder
+            orderString: isHebrew ? settings.hebrewLexiconOrder : settings.greekLexiconOrder, database: database
         )
-        .filter { !hidden.contains($0.lexiconKey) }
+        .filter { !hidden.contains(LampExactID($0.lexiconKey)) }
     }
 }
 

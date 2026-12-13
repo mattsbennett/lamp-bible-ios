@@ -1577,7 +1577,7 @@ struct SearchView: View {
                     strongs: [strongsKey],
                     morphology: nil,
                     translationId: translationId,
-                    restrictToLexicon: lexiconKeyForModuleId(result.moduleId),
+                    restrictToLexicon: result.bundledLexiconKey ?? "user-\(result.moduleId)",
                     searchQuery: currentSearchText
                 )
             }
@@ -1726,13 +1726,6 @@ struct SearchView: View {
         case .quiz:
             selectedQuiz = result
         }
-    }
-
-    /// Convert module ID to lexicon key for LexiconSheetView: a bundled
-    /// lexicon's own, else a user dictionary module's.
-    private func lexiconKeyForModuleId(_ moduleId: String) -> String {
-        BundledModuleDatabase.shared.lexicons().first { $0.searchId == moduleId }?.lexiconKey
-            ?? "user-\(moduleId)"
     }
 
     private var loadingState: some View {

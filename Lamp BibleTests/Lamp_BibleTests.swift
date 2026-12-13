@@ -8826,15 +8826,13 @@ final class CoreModuleSearchTests: XCTestCase {
     /// bundle's are: the entry keyed by what was typed first, a typed word
     /// where a word starts, `*` within one, Greek with its accents aside.
     func testDictionariesAreSearchedByCoreInThePhonesDatabase() throws {
-        let queue = try DatabaseQueue()
-        try queue.write { db in
+        let store = try UserModulesFixture.empty(in: self)
+        try store.write { db in
             try db.execute(sql: """
-                CREATE TABLE modules (id TEXT PRIMARY KEY, type TEXT NOT NULL, name TEXT NOT NULL);
-                CREATE TABLE dictionary_entries (
-                    id TEXT PRIMARY KEY, module_id TEXT NOT NULL, key TEXT NOT NULL, lemma TEXT NOT NULL,
-                    transliteration TEXT, pronunciation TEXT, senses_json TEXT NOT NULL, search_text TEXT);
-                INSERT INTO modules VALUES ('lex', 'dictionary', 'My Lexicon'), ('other', 'dictionary', 'Other');
-                INSERT INTO dictionary_entries VALUES
+                INSERT INTO modules (id, type, name, file_path) VALUES
+                    ('lex', 'dictionary', 'My Lexicon', 'lex.lamp'), ('other', 'dictionary', 'Other', 'other.lamp');
+                INSERT INTO dictionary_entries
+                    (id, module_id, key, lemma, transliteration, pronunciation, senses_json, search_text) VALUES
                     ('lex:G25', 'lex', 'G25', 'ἀγαπάω', 'agapaō', NULL, '[{"definition":"to love"}]', 'to love'),
                     ('lex:G27', 'lex', 'G27', 'ἀγαπητός', 'agapētos', NULL, '[{"definition":"beloved"}]', 'beloved'),
                     ('lex:G26', 'lex', 'G26', 'ἀγάπη', 'agapē', NULL, '[{"definition":"love, goodwill"}]', 'love, goodwill'),
@@ -8844,9 +8842,7 @@ final class CoreModuleSearchTests: XCTestCase {
         func search(_ text: String, _ modules: Set<String>? = nil) throws -> [String] {
             var filter = ModuleSearchFilter()
             filter.moduleIds = modules
-            return try queue.read { db in
-                try ModuleSearch.dictionaryResults(in: db, query: LampSearchQuery(text), filter: filter, limit: 10)
-            }.map(\.id)
+            return try store.dictionaries.searchEntries(query: LampSearchQuery(text), filter: filter, limit: 10).map(\.id)
         }
         XCTAssertEqual(try search("love", ["lex"]), ["lex:G25", "lex:G26"], "not beloved")
         XCTAssertEqual(try search("*love", ["lex"]), ["lex:G25", "lex:G26", "lex:G27"])
@@ -10119,7 +10115,7 @@ final class BundledLexiconTests: XCTestCase {
         loader.load(strongs: ["G0026"], restrictToLexicon: "strongs",
                     hebrewLexiconOrder: "", greekLexiconOrder: "", translationId: bundledID("KJV"))
         for await counts in loader.$strongsHitCounts.values where !counts.isEmpty {
-            let entry = try XCTUnwrap(loader.cachedParsedData["strongs"]?.first?.entry)
+            let entry = try XCTUnwrap(loader.cachedParsedData[LampExactID("strongs")]?.first?.entry)
             XCTAssertEqual(entry.strongsId, "G26")
             XCTAssertGreaterThan(try XCTUnwrap(counts[entry.strongsId]), 0)
             return
@@ -15885,7 +15881,7 @@ final class LexiconOutlineTests: XCTestCase {
         loader.load(strongs: [" H2148z ", "H2148Z"], restrictToLexicon: "user-people",
                     hebrewLexiconOrder: "", greekLexiconOrder: "", database: database)
         for await loading in loader.$isLoading.values where !loading {
-            let entries = try XCTUnwrap(loader.cachedParsedData["user-people"]).map(\.entry)
+            let entries = try XCTUnwrap(loader.cachedParsedData[LampExactID("user-people")]).map(\.entry)
             XCTAssertEqual(entries.map(\.strongsId), ["H2148z", "H2148Z"])
             XCTAssertEqual(entries.map(\.lemma), ["lower", "upper"])
             return
