@@ -106,7 +106,7 @@ class ModuleSyncManager: ObservableObject {
         do {
             // Before anyone is shown them: a stored conflict whose two sides
             // say the same thing has nothing to choose.
-            try dropSettledPendingConflicts()
+            if database.isAppDatabase { try dropSettledPendingConflicts() }
             if let notes = try database.firstPendingModuleConflicts(type: .notes, as: NoteConflict.self) {
                 pendingConflicts = notes.conflicts
                 conflictModuleId = notes.moduleId

@@ -422,6 +422,30 @@ final class PresentationDeckSyncTests: XCTestCase {
         ])
     }
 
+    @MainActor
+    func testFixturePassUsesItsOwnVideoSettingWithoutNotifyingTheApp() async throws {
+        let database = try ModuleDatabase(at: root.appendingPathComponent("usermodules.db"))
+        let server = LibraryServer()
+        await server.seed(LampSyncSettingsStore.path, try LampSyncSettingsBundle().encoded())
+        for entry in try videoArchive().entries { await server.seed(entry.path, entry.data) }
+        let storage = LibraryServerStorage(server: server, listingDate: Date(timeIntervalSince1970: 100))
+        let pass = LibrarySyncPass(
+            storage: storage, source: UserModulesFixture.source, database: database, defaults: defaults
+        )
+        let observer = NotificationCenter.default.addObserver(
+            forName: .presentationDecksDidChange, object: nil, queue: nil
+        ) { _ in XCTFail("Fixture deck changes reached the app") }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        defaults.set(false, forKey: PresentationDeckStorage.downloadsLargeFilesKey)
+        _ = try await pass.run()
+        XCTAssertEqual(storedAsset("still.jpg"), "still")
+        XCTAssertNil(storedAsset("drift.mov"))
+        defaults.set(true, forKey: PresentationDeckStorage.downloadsLargeFilesKey)
+        _ = try await pass.run()
+        XCTAssertEqual(storedAsset("drift.mov"), "video")
+    }
+
     func testVideosAndClipsStayOnTheServerByDefault() async throws {
         try await PresentationDeckSync.pull(from: try videoArchive(), into: decks)
 

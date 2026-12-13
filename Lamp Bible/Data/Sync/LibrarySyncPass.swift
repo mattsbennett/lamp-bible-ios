@@ -121,6 +121,7 @@ struct LibrarySyncPass {
     /// saying so, and without it a pass that deleted a highlight set reads
     /// exactly like one that did nothing.
     struct Report: Equatable {
+        let missing: [String: LampSyncFilePlan.Missing]
         var deletedHere: [String] = []
         var broughtDown: [String] = []
         var sent: [String] = []
@@ -137,6 +138,7 @@ struct LibrarySyncPass {
         var deletionsNotCarriedOut: [String] = []
 
         init(_ outcome: LampSyncBundlePass.Outcome) {
+            missing = outcome.missing
             deletedHere = outcome.deletedLocally.sorted()
             broughtDown = (outcome.installed + outcome.reconciled).sorted()
             sent = outcome.uploaded.sorted()
@@ -152,6 +154,7 @@ struct LibrarySyncPass {
                 ("deletions sent", deletionsSent), ("changed during the pass", changedDuringPass),
                 ("fetched again, though held here", fetchedAgain),
                 ("deleted elsewhere, but kept here", deletionsNotCarriedOut),
+                ("missing", missing.keys.sorted()),
             ].filter { !$0.1.isEmpty }.map { "\($0.0) \($0.1.count): \($0.1.joined(separator: ", "))" }
             return parts.isEmpty ? "nothing to do" : parts.joined(separator: "; ")
         }
@@ -179,8 +182,14 @@ struct LibrarySyncPass {
     struct BundleMoved: Error {}
 
     private let database: ModuleDatabase
+    private let defaults: UserDefaults
 
-    init(storage: Store, source: String, database: ModuleDatabase = .shared) {
+    init(storage: Store, source: String) {
+        self.init(storage: storage, source: source, database: .shared, defaults: .standard)
+    }
+
+    init(storage: Store, source: String, database: ModuleDatabase, defaults: UserDefaults) {
+        self.defaults = defaults
         self.storage = storage
         self.source = source
         self.database = database
@@ -411,7 +420,10 @@ struct LibrarySyncPass {
                 from: storage,
                 deletions: written.bundle.deckDeletions,
                 libraryHas: { manifest.entry(at: $0)?.isMember == true },
-                into: database.isAppDatabase ? .shared : PresentationDeckStorage(documentsURL: database.documentsURL)
+                into: database.isAppDatabase ? .shared : PresentationDeckStorage(
+                    documentsURL: database.documentsURL, defaults: defaults
+                ),
+                isAppDatabase: database.isAppDatabase
             )
             // Files a deck wanted that couldn't be fetched don't fail the
             // pass, which would leave its revision unremembered and the poll
@@ -480,7 +492,6 @@ struct LibrarySyncPass {
         guard let current = try? await storage.revision(path: LampSyncLayout.userSettingsPath) else {
             return false
         }
-        let defaults = UserDefaults.standard
         var seen = (defaults.dictionary(forKey: Self.settingsFileRevisionsKey) as? [String: String]) ?? [:]
         let previous = seen[source]
         seen[source] = current
@@ -585,7 +596,11 @@ struct LibrarySyncPass {
         // move or sweep.
         guard let url = try? reviews.url(writingID: writingID, document: document),
               FileManager.default.fileExists(atPath: url.path) else { return }
-        defer { Task { @MainActor in NotificationCenter.default.post(name: .writingReviewsDidChange, object: nil) } }
+        defer {
+            if database.isAppDatabase {
+                Task { @MainActor in NotificationCenter.default.post(name: .writingReviewsDidChange, object: nil) }
+            }
+        }
         let now = Int64(Date().timeIntervalSince1970 * 1_000)
         let deletions = try copy.map {
             try LampWritingDocumentReview.moved(document, to: $0, writingID: writingID, in: reviews, now: now)
@@ -1186,6 +1201,11 @@ actor PhonePassLibrary: LampSyncPassLibrary {
 
     // MARK: LampSyncPassLibrary
 
+    private func notifyApp(_ name: Notification.Name) async {
+        guard database.isAppDatabase else { return }
+        await MainActor.run { NotificationCenter.default.post(name: name, object: nil) }
+    }
+
     /// A writing's document is taken in by core's rule, against what this
     /// device last agreed with the server on: edited here since, it's kept
     /// beside the server's copy rather than replaced.
@@ -1194,7 +1214,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             return try await install(path, from: url)
         }
         if try takeInDocument(path, from: url, agreedDigest: agreedDigest) {
-            await MainActor.run { NotificationCenter.default.post(name: .writingDocumentsDidChange, object: nil) }
+            await notifyApp(.writingDocumentsDidChange)
         }
         return nil
     }
@@ -1220,7 +1240,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
                 )
             }
         }
-        await MainActor.run { NotificationCenter.default.post(name: .writingDocumentsDidChange, object: nil) }
+        await notifyApp(.writingDocumentsDidChange)
     }
 
     /// Whether it took the file in; the caller tells open views on the main
@@ -1310,7 +1330,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             guard let place = LampWritingDocumentReview.place(of: path, record: try? LampWritingReview.decoded(from: arrived))
             else { return nil }
             try reviewStore.takeIn(downloaded: arrived, writingID: place.writingID, document: place.document)
-            await MainActor.run { NotificationCenter.default.post(name: .writingReviewsDidChange, object: nil) }
+            await notifyApp(.writingReviewsDidChange)
             return nil
         default:
             return nil
@@ -1327,7 +1347,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
                 // device's edits, where they differ, are kept beside it and
                 // go up on the next pass. Nothing goes back up at the path.
                 if try takeInDocument(path, from: url, agreedDigest: nil) {
-                    await MainActor.run { NotificationCenter.default.post(name: .writingDocumentsDidChange, object: nil) }
+                    await notifyApp(.writingDocumentsDidChange)
                 }
                 continue
             }
@@ -1339,7 +1359,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
                 guard let place = LampWritingDocumentReview.place(of: path, record: try? LampWritingReview.decoded(from: arrived))
                 else { continue }
                 let differs = try reviews.takeIn(downloaded: arrived, writingID: place.writingID, document: place.document)
-                await MainActor.run { NotificationCenter.default.post(name: .writingReviewsDidChange, object: nil) }
+                await notifyApp(.writingReviewsDidChange)
                 guard differs else { continue }
                 // From a copy in this pass's scratch, never the file itself.
                 let copy = scratch.appendingPathComponent("review-\(UUID().uuidString).json")
@@ -1406,7 +1426,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             guard let place = LampWritingDocumentReview.place(of: path, record: LibrarySyncPass.heldReview(at: path, in: reviewStore))
             else { return }
             try reviewStore.remove(writingID: place.writingID, document: place.document)
-            await MainActor.run { NotificationCenter.default.post(name: .writingReviewsDidChange, object: nil) }
+            await notifyApp(.writingReviewsDidChange)
         default:
             return
         }

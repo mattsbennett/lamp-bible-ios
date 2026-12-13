@@ -4758,17 +4758,13 @@ actor LibraryServer {
     /// Downloads, by path, as a device's reads.
     private(set) var fetches: [String] = []
 
-    var moduleFetches: [String] {
-        fetches.filter {
-            if case .module? = LampSyncFolderLayout.kind(of: $0) { return true }
-            return false
-        }
-    }
+    private(set) var deleteAttempts: [String] = []
 
     func resetLog() {
         attempts = []
         writes = []
         fetches = []
+        deleteAttempts = []
         deletes = []
     }
 
@@ -4864,6 +4860,7 @@ actor LibraryServer {
     func failNextDelete(of path: String) { failingDeletes.insert(path) }
 
     func delete(_ path: String, condition: LampSyncWriteCondition) throws {
+        deleteAttempts.append(path)
         if failingDeletes.remove(path) != nil { throw URLError(.networkConnectionLost) }
         guard let current = files[path] else { return }
         if case .ifRevision(let expected) = condition,
@@ -4908,6 +4905,7 @@ actor LibraryServer {
 
 struct LibraryServerStorage: ModuleStorage, LampSyncRemoteStore {
     let server: LibraryServer
+    var listingDate: Date? = nil
 
     func isAvailable() async -> Bool { true }
     func list(directory: String) async throws -> [LampSyncRemoteEntry]? { await server.list(directory) }
@@ -4935,7 +4933,7 @@ struct LibraryServerStorage: ModuleStorage, LampSyncRemoteStore {
         return file.data
     }
     func listFiles(path: String) async throws -> [StoredFileListing] {
-        await server.list(path).map { StoredFileListing(name: $0.name, modificationDate: nil) }
+        await server.list(path).map { StoredFileListing(name: $0.name, modificationDate: listingDate) }
     }
     func listModuleFiles(type: ModuleType) async throws -> [ModuleFileInfo] { [] }
     func writeModuleFile(type: ModuleType, fileName: String, data: Data) async throws {
@@ -4959,8 +4957,12 @@ struct LibraryServerStorage: ModuleStorage, LampSyncRemoteStore {
 extension UserModulesFixture {
     /// The old store has no files to send for installed modules. Give the
     /// server their original bytes, then let a real pass adopt them and
-    /// publish the editable collections. Only that pass makes the records.
-    @MainActor static func agreed(in test: XCTestCase) async throws -> (store: ModuleDatabase, server: LibraryServer) {
+    /// publish the editable collections. With no app archive digest shortcut,
+    /// this reinstalls every compiled module through the real importer. Use
+    /// settled() or make() for tests of the rows copied by hand.
+    @MainActor static func agreed(in test: XCTestCase) async throws -> (
+        store: ModuleDatabase, server: LibraryServer, pass: LibrarySyncPass
+    ) {
         var files: [(String, Data)] = []
         let store = try settled(in: test) { result in
             let path = try LampSyncFolderLayout.modulePath(kind: .init(result.kind), moduleID: result.moduleID)
@@ -4969,34 +4971,105 @@ extension UserModulesFixture {
         let server = LibraryServer()
         await server.seed(LampSyncSettingsStore.path, try LampSyncSettingsBundle().encoded())
         for (path, data) in files { await server.seed(path, data) }
-        let pass = LibrarySyncPass(storage: LibraryServerStorage(server: server), source: source, database: store)
-        guard case .synced = try await pass.run() else {
+        let suite = "settled-pass-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        test.addTeardownBlock { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let pass = LibrarySyncPass(
+            storage: LibraryServerStorage(server: server), source: source, database: store, defaults: defaults
+        )
+        guard case .synced(_, let seed) = try await pass.run() else {
             throw LibrarySyncError.incomplete(["Expected a migrated library"])
         }
+        XCTAssertEqual(seed.broughtDown, files.map { $0.0 }.sorted())
+        XCTAssertEqual(seed.sent, [
+            "Notes/notes.lamp", "Notes/\(extraNotes).lamp", "Writing/writing.lamp",
+            "Highlights/personal-highlights-HEB1.lamp", "Highlights/verbs.lamp", "Highlights/heb1-highlights-2.lamp",
+            "NoteMedia/notes/1001001/map.png", "WritingMedia/writing/Café/map.png", "CommentaryMedia/beginnings/map.png"
+        ].sorted())
+        XCTAssertEqual(seed.missing, [:])
+        XCTAssertEqual(seed.deletedHere, [])
+        XCTAssertEqual(seed.deletionsSent, [])
         await server.resetLog()
-        return (store, server)
+        return (store, server, pass)
     }
 }
 
 @MainActor
 final class SettledLibraryPassTests: XCTestCase {
+    func testMissingQuizIsReportedAndKeptLocally() async throws {
+        let (store, server, pass) = try await UserModulesFixture.agreed(in: self)
+        let path = "Quizzes/review.lamp"
+        try await server.delete(path, condition: .unconditional)
+        await server.resetLog()
+
+        guard case .synced(_, let report) = try await pass.run() else { return XCTFail("Expected a synced pass") }
+        XCTAssertEqual(report.missing, [path: .notOnServer])
+        XCTAssertTrue(report.line.contains("missing 1: \(path)"))
+        XCTAssertNotNil(try store.getQuizModule(id: "review"))
+    }
+
+    func testFixtureWritingChangesDoNotNotifyTheApp() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let library = PhonePassLibrary(
+            storage: LibraryServerStorage(server: LibraryServer()), source: UserModulesFixture.source,
+            deviceName: "Phone", database: store
+        )
+        let id = "study"
+        let name = "outline.md"
+        let document = try LampWritingWorkspaceLayout.documentPath(writingID: id, name: name)
+        let review = try LampSyncFolderLayout.writingReviewPath(writingID: id, document: name)
+        let body = Data("Notes, kept.".utf8)
+        let text = store.documentsURL.appendingPathComponent("body.md")
+        let marks = store.documentsURL.appendingPathComponent("marks.json")
+        try body.write(to: text)
+        var record = LampWritingReview(writingID: id, document: name)
+            .markingAssistantChange(from: "Notes.", to: "Notes, kept.")
+        record.document = name
+        try record.encoded().write(to: marks)
+
+        let center = NotificationCenter.default
+        let observers = [Notification.Name.writingDocumentsDidChange, .writingReviewsDidChange].map { name in
+            center.addObserver(forName: name, object: nil, queue: nil) { _ in
+                XCTFail("Fixture posted \(name)")
+            }
+        }
+        defer { for observer in observers { center.removeObserver(observer) } }
+        _ = try await library.install(document, from: text, agreedDigest: nil)
+        _ = try await library.install(review, from: marks)
+        _ = try await library.reconcile([document: text, review: marks])
+        try await library.deleteLocally(document, agreedDigest: LibrarySyncPass.digest(body))
+        try await library.deleteLocally(review)
+        await library.cleanUp()
+    }
+
+    func testFixtureManagerLeavesSettledConflictsAlone() throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let note = NoteEntry(id: "a", moduleId: "notes", verseId: 1_001_001, content: "Same")
+        try store.replacePendingModuleConflicts(
+            moduleId: "notes", type: .notes,
+            conflicts: [NoteConflict(id: "a", verseId: note.verseId, localEntry: note, cloudEntry: note)],
+            key: { $0.id }
+        )
+        _ = ModuleSyncManager.forPass(in: store)
+        XCTAssertTrue(try store.hasPendingModuleConflicts(moduleId: "notes"))
+    }
+
     func testSettledPassIsQuietWhenTheBookIsRegisteredReadOnly() async throws {
-        let (store, server) = try await UserModulesFixture.agreed(in: self)
+        let (store, server, pass) = try await UserModulesFixture.agreed(in: self)
         // Control for the editable book below. Once the gather sees
         // the book it also sees its picture, which goes up once.
         try store.write { db in
             try db.execute(sql: "UPDATE modules SET is_editable = 0 WHERE id = 'guide'")
         }
-        let pass = LibrarySyncPass(
-            storage: LibraryServerStorage(server: server), source: UserModulesFixture.source, database: store
-        )
-        guard case .synced = try await pass.run() else { return XCTFail("Expected a synced pass") }
+        guard case .synced(_, let first) = try await pass.run() else { return XCTFail("Expected a synced pass") }
+        XCTAssertEqual(first.sent, ["BookMedia/guide/map.png"])
         await server.resetLog()
 
         guard case .synced(_, let report) = try await pass.run() else { return XCTFail("Expected a synced pass") }
         let writes = await server.attempts
-        let fetches = await server.moduleFetches
-        let deletes = await server.deletes
+        let fetches = await server.fetches.filter { $0 != LampSyncSettingsStore.path }
+        let deletes = await server.deleteAttempts
+        XCTAssertEqual(report.missing, [:])
         XCTAssertEqual(writes, [])
         XCTAssertEqual(fetches, [])
         XCTAssertEqual(deletes, [])
@@ -5004,7 +5077,7 @@ final class SettledLibraryPassTests: XCTestCase {
     }
 
     func testSettledPassFetchesOnlyTheEditableBookAgain() async throws {
-        let (store, server) = try await UserModulesFixture.agreed(in: self)
+        let (store, server, pass) = try await UserModulesFixture.agreed(in: self)
         let source = UserModulesFixture.source
         let guide = "Books/guide.lamp"
         XCTAssertEqual(try store.registry.getModule(id: "guide")?.isEditable, true)
@@ -5028,11 +5101,11 @@ final class SettledLibraryPassTests: XCTestCase {
 
         // An editable book falls between the editable collections and the
         // read-only installs. Count the actual GET as well as the report.
-        let pass = LibrarySyncPass(storage: LibraryServerStorage(server: server), source: source, database: store)
         guard case .synced(_, let report) = try await pass.run() else { return XCTFail("Expected a synced pass") }
         let writes = await server.attempts
-        let fetches = await server.moduleFetches
-        let deletes = await server.deletes
+        let fetches = await server.fetches.filter { $0 != LampSyncSettingsStore.path }
+        let deletes = await server.deleteAttempts
+        XCTAssertEqual(report.missing, [:])
         XCTAssertEqual(writes, [])
         XCTAssertEqual(deletes, [])
         XCTAssertEqual(fetches, [guide])
@@ -5284,6 +5357,8 @@ final class LibrarySyncPassTests: XCTestCase {
         )
         await server.failNextDelete(of: path)
         _ = try? await pass().run()
+        let attempts = await server.deleteAttempts
+        XCTAssertTrue(attempts.contains(path), "a refused delete is still a request")
         let kept = await server.file(path)
         XCTAssertNotNil(kept, "the removal was cut off")
         let deleted = try await bundle()

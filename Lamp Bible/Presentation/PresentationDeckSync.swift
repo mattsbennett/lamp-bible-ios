@@ -81,10 +81,13 @@ enum PresentationDeckSync {
         from storage: ModuleStorage,
         deletions bundleDeletions: Data? = nil,
         libraryHas: (String) -> Bool = { _ in false },
-        into decks: PresentationDeckStorage = .shared
+        into decks: PresentationDeckStorage = .shared,
+        isAppDatabase: Bool = true
     ) async throws -> Outcome {
-        pulls.withLock { $0.running += 1 }
-        defer { endPull(decks) }
+        // A fixture has its own files. It must never finish a pending
+        // prune for the app or tell the app's views to reload.
+        if isAppDatabase { pulls.withLock { $0.running += 1 } }
+        defer { if isAppDatabase { endPull(decks) } }
         var outcome = Outcome()
         let directory = LampPresentationDeckPortableLayout.directoryPath
         let listings = try await storage.listFiles(path: directory)
@@ -206,7 +209,7 @@ enum PresentationDeckSync {
             evictUnwantedICloudCopies(root: icloud.store.root, decks: decks)
         }
 
-        if outcome.changed || pruned {
+        if isAppDatabase, outcome.changed || pruned {
             NotificationCenter.default.post(name: .presentationDecksDidChange, object: nil)
         }
         return outcome
