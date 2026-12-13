@@ -17705,7 +17705,8 @@ final class LibraryConversionPreflightTests: XCTestCase {
 
     private func launch(_ modules: URL, with settings: SyncSettings) -> [Preflight.LogLine] {
         var lines: [Preflight.LogLine] = []
-        Preflight.atLaunch(modules: modules, settings: settings, availableBytes: { _ in .max }) { lines.append($0) }
+        Preflight.atLaunch(modules: modules, settings: settings, availableBytes: { _ in .max },
+                           stdout: { _ in }, log: { lines.append($0) })
         for line in lines {
             let text = [line.publicText, line.moduleID, line.path].compactMap { $0 }.joined(separator: " ")
             XCTAssertFalse(text.contains("fixture.invalid"), text)
@@ -17797,13 +17798,32 @@ final class LibraryConversionPreflightTests: XCTestCase {
         }
     }
 
-    func testLaunchKeepsEncodedIDAndPathOutOfPublicFlags() throws {
+    private func storeWithPrivatePlan() throws -> ModuleDatabase {
         let store = try UserModulesFixture.empty(in: self)
         try store.write { db in
             try db.execute(sql: """
                 INSERT INTO plans (id, name, file_path) VALUES ('My Plan noRecord=1,%', 'Plan', 'a b=1,%\n.lamp')
                 """)
         }
+        return store
+    }
+
+    func testLaunchPrintsOnlyPublicKindSummaries() throws {
+        let store = try storeWithPrivatePlan()
+        var printed: [String] = []
+        var logged: [Preflight.LogLine] = []
+        Preflight.atLaunch(modules: store.fileURL, settings: webdav, availableBytes: { _ in .max },
+                           stdout: { printed.append($0) }, log: { logged.append($0) })
+        XCTAssertEqual(printed.count, Preflight.kinds.count)
+        XCTAssertEqual(printed, logged.map(\.publicText).filter { $0.contains(" count=") })
+        for line in printed {
+            XCTAssertFalse(line.contains("My") || line.contains("Plans/") || line.contains(".lamp"))
+            XCTAssertFalse(line.contains("fixture.invalid") || line.contains("reader"))
+        }
+    }
+
+    func testLaunchKeepsEncodedIDAndPathOutOfPublicFlags() throws {
+        let store = try storeWithPrivatePlan()
         let lines = launch(store.fileURL, with: .default)
         XCTAssertEqual(lines.filter { $0.moduleID != nil }, [
             .init(publicText: "LIBRARY PREFLIGHT plan module invalidID pathMismatch",
