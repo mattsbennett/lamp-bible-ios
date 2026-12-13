@@ -4060,31 +4060,7 @@ class ModuleDatabase {
         }
     }
 
-    // MARK: - Quiz Module CRUD
-
-    /// Get all user quiz modules
-    func getAllQuizModules() throws -> [QuizModule] {
-        try dbQueue.read { db in
-            try QuizModule.order(Column("name")).fetchAll(db)
-        }
-    }
-
-    /// Get a quiz module by ID
-    func getQuizModule(id: String) throws -> QuizModule? {
-        try dbQueue.read { db in
-            try QuizModule.fetchOne(db, key: id)
-        }
-    }
-
-    /// Get quiz modules for a specific plan
-    func getQuizModulesForPlan(planId: String) throws -> [QuizModule] {
-        try dbQueue.read { db in
-            try QuizModule
-                .filter(Column("plan_id") == planId)
-                .order(Column("name"))
-                .fetchAll(db)
-        }
-    }
+    // MARK: - Quiz Module Writes
 
     /// Save a quiz module
     func saveQuizModule(_ module: QuizModule) throws {
@@ -4100,74 +4076,6 @@ class ModuleDatabase {
         defer { conversionGate.endEdit(.quiz) }
         try dbQueue.write { db in
             _ = try QuizModule.deleteOne(db, key: id)
-        }
-    }
-
-    /// Get quiz questions for a specific day and age group
-    func getQuizQuestions(moduleId: String, day: Int, ageGroup: String) throws -> [QuizQuestion] {
-        try dbQueue.read { db in
-            try QuizQuestion
-                .filter(Column("quiz_module_id") == moduleId)
-                .filter(Column("day") == day)
-                .filter(Column("age_group") == ageGroup)
-                .order(Column("question_index"))
-                .fetchAll(db)
-        }
-    }
-
-    /// Get quiz questions for a specific reading
-    func getQuizQuestionsForReading(moduleId: String, day: Int, sv: Int, ev: Int, ageGroup: String) throws -> [QuizQuestion] {
-        try dbQueue.read { db in
-            try QuizQuestion
-                .filter(Column("quiz_module_id") == moduleId)
-                .filter(Column("day") == day)
-                .filter(Column("sv") == sv)
-                .filter(Column("ev") == ev)
-                .filter(Column("age_group") == ageGroup)
-                .order(Column("question_index"))
-                .fetchAll(db)
-        }
-    }
-
-    /// Get all quiz questions for a day
-    func getQuizQuestionsForDay(moduleId: String, day: Int) throws -> [QuizQuestion] {
-        try dbQueue.read { db in
-            try QuizQuestion
-                .filter(Column("quiz_module_id") == moduleId)
-                .filter(Column("day") == day)
-                .order(Column("sv"), Column("age_group"), Column("question_index"))
-                .fetchAll(db)
-        }
-    }
-
-    /// Get distinct age groups used in quiz questions for a module
-    func getQuizQuestionAgeGroups(moduleId: String) throws -> [String] {
-        try dbQueue.read { db in
-            try String.fetchAll(db, sql: """
-                SELECT DISTINCT age_group FROM quiz_questions
-                WHERE quiz_module_id = ?
-                ORDER BY age_group
-            """, arguments: [moduleId])
-        }
-    }
-
-    /// Get distinct days that have quiz questions for a module
-    func getQuizDays(moduleId: String) throws -> [Int] {
-        try dbQueue.read { db in
-            try Int.fetchAll(db, sql: """
-                SELECT DISTINCT day FROM quiz_questions
-                WHERE quiz_module_id = ?
-                ORDER BY day
-            """, arguments: [moduleId])
-        }
-    }
-
-    /// Get question count for a module
-    func getQuizQuestionCount(moduleId: String) throws -> Int {
-        try dbQueue.read { db in
-            try QuizQuestion
-                .filter(Column("quiz_module_id") == moduleId)
-                .fetchCount(db)
         }
     }
 

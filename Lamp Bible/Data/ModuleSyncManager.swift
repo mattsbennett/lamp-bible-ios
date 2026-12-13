@@ -269,7 +269,7 @@ class ModuleSyncManager: ObservableObject {
     }
 
     /// The name of the module already installed under the document's ID, if any.
-    func existingModuleName(of document: ModuleDocument) -> String? {
+    @concurrent nonisolated func existingModuleName(of document: ModuleDocument) async -> String? {
         existingModuleName(id: document.id)
     }
 
@@ -2136,7 +2136,7 @@ class ModuleSyncManager: ObservableObject {
         if !claims.contains(.plan), let existing = try? database.getPlan(id: moduleId) {
             return existing.name
         }
-        if !claims.contains(.quiz), let existing = try? database.getQuizModule(id: moduleId) {
+        if !claims.contains(.quiz), let existing = try? database.quizzes.getQuizModule(id: moduleId) {
             return existing.name
         }
         return nil

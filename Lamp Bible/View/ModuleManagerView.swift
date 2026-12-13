@@ -887,7 +887,7 @@ struct ModuleManagerView: View {
 
                     // Check for duplicate. One question at a time: a pick
                     // that finishes while another waits on it is let go.
-                    if let existingName = syncManager.existingModuleName(of: document) {
+                    if let existingName = await syncManager.existingModuleName(of: document) {
                         guard pendingImport == nil else {
                             url.stopAccessingSecurityScopedResource()
                             alertMessage = "Answer the question about the module already being imported first."
@@ -902,7 +902,7 @@ struct ModuleManagerView: View {
                     }
 
                     let media = try await syncManager.importDocument(document)
-                    let name = syncManager.existingModuleName(of: document)
+                    let name = await syncManager.existingModuleName(of: document)
                     url.stopAccessingSecurityScopedResource()
                     await loadModules()
                     announceImport(name: name, type: document.type, media: media)
@@ -988,7 +988,7 @@ struct ModuleManagerView: View {
         Task {
             do {
                 let media = try await syncManager.importDocument(document)
-                let name = syncManager.existingModuleName(of: document)
+                let name = await syncManager.existingModuleName(of: document)
                 await loadModules()
                 announceImport(name: name, type: document.type, replaced: true, media: media)
             } catch {
@@ -1368,7 +1368,7 @@ struct ModuleManagerView: View {
 
         // Load quizzes from bundled database
         do {
-            let quizzes = try bundledDb.getAllQuizModules()
+            let quizzes = try QuizReads.bundled.getAllQuizModules()
             print("[ModuleManager] Loaded \(quizzes.count) bundled quizzes")
             snapshot.bundledQuizzes = quizzes
         } catch {
@@ -1378,7 +1378,7 @@ struct ModuleManagerView: View {
 
         // Load user quizzes from user database
         do {
-            let userQuizzes = try database.getAllQuizModules()
+            let userQuizzes = try database.quizzes.getAllQuizModules()
             print("[ModuleManager] Loaded \(userQuizzes.count) user quizzes")
             snapshot.userQuizzes = userQuizzes
         } catch {
@@ -2401,7 +2401,7 @@ struct QuizDetailView: View {
                     Button("Done") { dismiss() }
                 }
             }
-            .task {
+            .task(id: LampExactID("\(isBundled):\(quiz.id)")) {
                 let details = await Self.readDetails(id: quiz.id, isBundled: isBundled)
                 guard !Task.isCancelled else { return }
                 ageGroupLabels = details.groups.map { formatAgeGroup($0) }
@@ -2414,13 +2414,7 @@ struct QuizDetailView: View {
     @concurrent nonisolated private static func readDetails(
         id: String, isBundled: Bool
     ) async -> (groups: [String], count: Int, days: [Int]) {
-        if isBundled {
-            let db = BundledModuleDatabase.shared
-            return ((try? db.getQuizQuestionAgeGroups(moduleId: id)) ?? [],
-                    (try? db.getQuizQuestionCount(moduleId: id)) ?? 0,
-                    (try? db.getQuizDays(moduleId: id)) ?? [])
-        }
-        let db = ModuleDatabase.shared
+        let db: QuizReads = isBundled ? .bundled : ModuleDatabase.shared.quizzes
         return ((try? db.getQuizQuestionAgeGroups(moduleId: id)) ?? [],
                 (try? db.getQuizQuestionCount(moduleId: id)) ?? 0,
                 (try? db.getQuizDays(moduleId: id)) ?? [])

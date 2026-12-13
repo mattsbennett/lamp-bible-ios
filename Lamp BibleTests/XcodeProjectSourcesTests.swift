@@ -39,6 +39,78 @@ final class XcodeProjectSourcesTests: XCTestCase {
         return try String(contentsOf: file, encoding: .utf8)
     }
 
+    /// Count actual calls in the parity exercise, not a second hand-written
+    /// list of names. Include extensions and flag overloads for explicit coverage.
+    func testEveryQuizAccessorHasAParityCall() throws {
+        let files = try swiftFiles(under: "Lamp Bible")
+        var accessors: [String] = []
+        for file in files {
+            let source = try String(contentsOf: file, encoding: .utf8)
+            guard source.contains("QuizReads") else { continue }
+            // Stop at the matching brace, including one-line extensions.
+            let declaration = try NSRegularExpression(pattern: #"\b(?:enum|struct|class|extension)\s+QuizReads\b[^{]*\{"#)
+            for match in declaration.matches(in: source, range: NSRange(source.startIndex..., in: source)) {
+                let start = try XCTUnwrap(Range(match.range, in: source)).upperBound
+                var depth = 1
+                let body = source[start...].prefix { character in
+                    if character == "{" { depth += 1 }
+                    if character == "}" { depth -= 1 }
+                    return depth > 0
+                }
+                let visible = String(body).replacingOccurrences(
+                    of: #"\bprivate\s+func\s+(?:read|modules)\b"#, with: "", options: .regularExpression
+                )
+                accessors += try capture(#"\bfunc\s+(\w+)"#, in: visible).map { $0[1] }
+            }
+        }
+        let test = repositoryRoot.appendingPathComponent("Lamp BibleTests/QuizReadsTests.swift")
+        let source = try String(contentsOf: test, encoding: .utf8)
+        let list = try XCTUnwrap(capture(#"private func answers\b.*?\n    \}"#, in: source, acrossLines: true).first?[0])
+        let calls = try capture(#"\b(?:reads|QuizReads)\.(\w+)\s*\("#, in: list).map { $0[1] }
+        XCTAssertFalse(accessors.isEmpty)
+        XCTAssertEqual(accessors.sorted(), Set(calls).sorted(), "Exercise each QuizReads function in answers")
+    }
+
+    /// Keep the old inventory, migration and write sites narrow. A new query
+    /// in ModuleDatabase itself is just as much a bypass as one in a view.
+    func testQuizTablesAreReadOnlyThroughQuizReadsRebuildAndInventory() throws {
+        let exceptions: [String: [String]] = [
+            "LibrarySyncPass.swift": ["SELECT id FROM quiz_modules ORDER BY name"],
+            "LibraryConversionPreflight.swift": [
+                "UNION ALL SELECT id, 'quiz', 0 FROM quiz_modules",
+                #"size("quiz_questions", "quiz_module_id", ["question_json", "answer_json"])"#
+            ],
+            "ModuleDatabase.swift": [
+                #"["book_modules", "quiz_modules"]"#, #"("quiz_modules", .quiz)"#,
+                #"db.create(table: "quiz_modules""#, #"db.create(table: "quiz_questions""#,
+                #".references("quiz_modules""#, #"on: "quiz_questions""#,
+                #"db.tableExists("quiz_modules")"#, #"db.columns(in: "quiz_modules")"#,
+                "questions_per_reading, age_groups_json\n            FROM quiz_modules", #"db.drop(table: "quiz_modules")"#,
+                #"to: "quiz_modules""#, "DELETE FROM quiz_questions", "DELETE FROM quiz_modules",
+                "QuizModule.deleteOne"
+            ],
+            "ModuleModels.swift": [
+                #"tables.contains("quiz_modules")"#, #"tables.contains("quiz_questions")"#,
+                #"databaseTableName = "quiz_modules""#, #"databaseTableName = "quiz_questions""#
+            ],
+            "ModuleSyncManager.swift": [
+                #"copyCompiled("quiz_modules""#, #"copyCompiled("quiz_questions""#,
+                #"(.quiz, "quiz_modules")"#, #"(.quiz, "quiz_questions")"#
+            ]
+        ]
+        let files = try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared")
+        for file in files where !["QuizReads.swift", "ModuleRebuild.swift"].contains(file.lastPathComponent) {
+            var source = try String(contentsOf: file, encoding: .utf8)
+            guard source.localizedCaseInsensitiveContains("quiz") else { continue }
+            for allowed in exceptions[file.lastPathComponent] ?? [] {
+                source = source.replacingOccurrences(of: allowed, with: "")
+            }
+            let reads = #"(?i:\bquiz_(?:modules|questions)\b)|\bQuiz(?:Module|Question)\s*\.|\bLampModuleSearch\s*\.\s*quizzes\b"#
+            source = source.replacingOccurrences(of: #"(?m)^\s*//.*$"#, with: "", options: .regularExpression)
+            XCTAssertEqual(try capture(reads, in: source).map { $0[0] }, [], file.lastPathComponent)
+        }
+    }
+
     /// Opening the writing may be the only read before sync replaces a
     /// document. Counting it must also remember the text its marks name.
     func testWritingDocumentCountLoadsTheReviewTexts() throws {

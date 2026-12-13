@@ -13,6 +13,11 @@ final class LibraryConversionTests: XCTestCase {
     private let practice = "Quizzes/practice.lamp"
     private struct Stop: Error {}
 
+    // These assertions check the rows left behind, even after the claim.
+    private func oldQuiz(in store: ModuleDatabase, id: String) throws -> QuizModule? {
+        try store.read { try QuizModule.fetchOne($0, key: id) }
+    }
+
     private func conversion(_ store: ModuleDatabase) -> LibraryConversion {
         let support = store.documentsURL.appendingPathComponent("Support")
         return LibraryConversion(database: store, phone: store.phone, support: support, kinds: [.quiz],
@@ -271,7 +276,7 @@ final class LibraryConversionTests: XCTestCase {
     func testClaimedQuizTakesServerReplacementAndOnlyAnExplicitDeletion() async throws {
         let (store, server, evidence) = try await agreed()
         await conversion(store).run(evidence)
-        let oldName = try store.getQuizModule(id: "review")?.name
+        let oldName = try oldQuiz(in: store, id: "review")?.name
         let update = try Data(contentsOf: quizFile(in: store, id: "review", name: "Updated"))
         let revision = await server.seed(review, update)
         let written = try await recordReplacement(revision, in: evidence.storage)
@@ -289,7 +294,7 @@ final class LibraryConversionTests: XCTestCase {
         let file = try installed("review", in: store)
         XCTAssertEqual(file.module.name, "Updated")
         XCTAssertEqual(try Data(contentsOf: file.fileURL), update)
-        XCTAssertEqual(try store.getQuizModule(id: "review")?.name, oldName)
+        XCTAssertEqual(try oldQuiz(in: store, id: "review")?.name, oldName)
         XCTAssertEqual(try store.syncFileRecord(source: source, path: review)?.lastRevision, revision)
         try await quiet(store, server)
 
@@ -314,7 +319,7 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertNil(store.phone.library.installedDatabaseURL(moduleID: "review"))
         XCTAssertEqual(try store.phone.installedModules().map { $0.module.id }, ["practice"])
         XCTAssertNil(try store.syncFileRecord(source: source, path: review))
-        XCTAssertEqual(try store.getQuizModule(id: "review")?.name, oldName)
+        XCTAssertEqual(try oldQuiz(in: store, id: "review")?.name, oldName)
         try await quiet(store, server)
     }
 
@@ -327,7 +332,7 @@ final class LibraryConversionTests: XCTestCase {
         try await ModuleSyncManager.forPass(in: store).importModuleFromFile(url: url, moduleType: .quiz)
         let file = try installed("local", in: store)
         XCTAssertEqual(try Data(contentsOf: file.fileURL), bytes)
-        XCTAssertNil(try store.getQuizModule(id: "local"))
+        XCTAssertNil(try oldQuiz(in: store, id: "local"))
         XCTAssertNil(try store.syncFileRecord(source: source, path: path))
         let before = await server.file(path)
         XCTAssertNil(before)
@@ -623,7 +628,7 @@ final class LibraryConversionTests: XCTestCase {
         let replacement = try quizFile(in: store, id: "review", name: "Replacement")
         let second = try quizFile(in: store, id: "practice", name: "Second")
         let digest = try LampSyncContentRevision.digest(forFileAt: replacement)
-        let original = try XCTUnwrap(store.getQuizModule(id: "review")?.name)
+        let original = try XCTUnwrap(oldQuiz(in: store, id: "review")?.name)
         func makeSide() -> PhonePassLibrary {
             PhonePassLibrary(storage: LibraryServerStorage(server: server), source: source, deviceName: "Phone",
                              database: store, isAppDatabase: true, archivedDigests: { ["review": digest] })
@@ -634,7 +639,7 @@ final class LibraryConversionTests: XCTestCase {
         _ = try await before.gather()
         _ = try await before.install(review, from: replacement)
         await before.cleanUp()
-        XCTAssertEqual(try store.getQuizModule(id: "review")?.name, original)
+        XCTAssertEqual(try oldQuiz(in: store, id: "review")?.name, original)
 
         await conversion(store).run(evidence)
         let side = makeSide()
@@ -652,7 +657,7 @@ final class LibraryConversionTests: XCTestCase {
         #endif
         XCTAssertEqual(try installed("review", in: store).module.name, "Replacement")
         XCTAssertEqual(try installed("practice", in: store).module.name, "Second")
-        XCTAssertEqual(try store.getQuizModule(id: "review")?.name, original)
+        XCTAssertEqual(try oldQuiz(in: store, id: "review")?.name, original)
     }
 
     func testBatchKeepsTheFirstClaimedKindAndProtectsItsMediaFolder() async throws {
@@ -739,7 +744,7 @@ final class LibraryConversionTests: XCTestCase {
         _ = try await side.install(review, from: replacement)
         await side.finishInstalling()
         await side.cleanUp()
-        XCTAssertEqual(try store.getQuizModule(id: "review")?.name, "Replacement")
+        XCTAssertEqual(try oldQuiz(in: store, id: "review")?.name, "Replacement")
         XCTAssertTrue(try store.phone.installedModules().isEmpty)
     }
 
@@ -766,7 +771,7 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertTrue(try store.moduleIDs(otherThan: .book).contains("local"))
         XCTAssertFalse(try store.moduleIDs(otherThan: .quiz).contains("local"))
         try await store.phone.remove(moduleID: "review", kind: .quiz)
-        XCTAssertNotNil(try store.getQuizModule(id: "review"))
+        XCTAssertNotNil(try oldQuiz(in: store, id: "review"))
         XCTAssertNil(manager.existingModuleName(id: "review"))
         XCTAssertFalse(store.holdsAnotherKindOfModule(id: "review", than: .book))
         XCTAssertFalse(try store.moduleIDs(otherThan: .book).contains("review"))
@@ -1203,7 +1208,7 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertEqual(lines, [.init(publicText: "Library conversion quiz blocked: notRebuildable age_groups_json",
                                      moduleID: "review")])
         XCTAssertFalse(store.isClaimed(.quiz))
-        XCTAssertNotNil(try store.getQuizModule(id: "practice"))
+        XCTAssertNotNil(try oldQuiz(in: store, id: "practice"))
         job.hook = { XCTFail("Retried a blocked rebuild: \($0)") }
         await job.run(nil)
         XCTAssertEqual(lines.last, .init(publicText: "Library conversion quiz blocked: missingAgeGroups", moduleID: "review"))
@@ -1283,7 +1288,7 @@ final class LibraryConversionTests: XCTestCase {
             }
             XCTAssertEqual(passed, reason == "otherSource", reason)
             XCTAssertEqual(store.isClaimed(.quiz), reason == "otherSource", reason)
-            XCTAssertNotNil(try store.getQuizModule(id: "review"))
+            XCTAssertNotNil(try oldQuiz(in: store, id: "review"))
             let gets = await server.fetches.sorted()
             XCTAssertEqual(gets, reason == "otherSource" ? [practice, review] : [], reason)
         }

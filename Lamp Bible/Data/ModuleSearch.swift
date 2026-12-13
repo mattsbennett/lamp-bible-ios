@@ -52,6 +52,7 @@ struct ModuleSearchResult: Identifiable {
     /// id names no unit.
     var frontMatterPlace: CommentaryFrontMatterPlace? = nil
     var articlePlace: DictionaryArticlePlace? = nil
+    var quizPosition: QuizSearchPosition? = nil
 
     // For navigation
     var book: Int? { verseId.map { $0 / 1000000 } }
@@ -283,12 +284,12 @@ class ModuleSearch {
             plans[plan.id] = SearchableModule(id: plan.id, name: plan.name, type: .plan, isBundled: false)
         }
         modules.append(contentsOf: plans.values.sorted { $0.name < $1.name })
-        var quizzes: [String: SearchableModule] = [:]
-        for quiz in (try? BundledModuleDatabase.shared.getAllQuizModules()) ?? [] {
-            quizzes[quiz.id] = SearchableModule(id: quiz.id, name: quiz.name, type: .quiz, isBundled: true)
+        var quizzes: [LampExactID: SearchableModule] = [:]
+        for quiz in (try? QuizReads.bundled.getAllQuizModules()) ?? [] {
+            quizzes[LampExactID(quiz.id)] = SearchableModule(id: quiz.id, name: quiz.name, type: .quiz, isBundled: true)
         }
-        for quiz in (try? database.getAllQuizModules()) ?? [] {
-            quizzes[quiz.id] = SearchableModule(id: quiz.id, name: quiz.name, type: .quiz, isBundled: false)
+        for quiz in (try? database.quizzes.getAllQuizModules()) ?? [] {
+            quizzes[LampExactID(quiz.id)] = SearchableModule(id: quiz.id, name: quiz.name, type: .quiz, isBundled: false)
         }
         modules.append(contentsOf: quizzes.values.sorted { $0.name < $1.name })
 
@@ -419,20 +420,17 @@ class ModuleSearch {
             request, perKind: limit + 1,
             from: sources(query: query, request: request, filter: filter, translations: translations)
         ) else { return ModuleSearchPage(results: [], moreIn: []) }
-        let page = try found.rankedByKind(limit: limit)
-        return ModuleSearchPage(
-            results: page.results,
-            moreIn: page.moreIn,
-            scripture: try page.scripture.map { choice in
-                // The reading translation is said to have none only where
-                // the filter left it among those searched.
-                let searched = try translations().filter(request.includes(moduleID:))
-                return SearchScripture(
-                    preferred: request.preferredTranslationID.flatMap { searched.contains($0) ? $0 : nil },
-                    choice: choice
-                )
-            }
-        )
+        var page = try Self.rankedPage(found, limit: limit)
+        page.scripture = try found.scripture.map { choice in
+            // The reading translation is said to have none only where
+            // the filter left it among those searched.
+            let searched = try translations().filter(request.includes(moduleID:))
+            return SearchScripture(
+                preferred: request.preferredTranslationID.flatMap { searched.contains($0) ? $0 : nil },
+                choice: choice
+            )
+        }
+        return page
     }
 
     /// What core's search is asked for `filter`. The phone's own searches
@@ -497,7 +495,9 @@ class ModuleSearch {
             shape: Self.resultShape,
             databases: { kind in
                 // The user's, then the bundled one where it holds the kind.
-                var databases = [database("user", of: kind)]
+                var databases = kind == .quiz
+                    ? try self.userQuizDatabases(filter: filter)
+                    : [database("user", of: kind)]
                 let inBundle = switch kind {
                 case .commentary, .quiz: bundled.available
                 case .book: bundled.hasBookModulesTable()
@@ -535,6 +535,22 @@ class ModuleSearch {
             plans: { limit in try self.searchPlans(query: query, filter: filter, limit: limit) },
             highlights: { limit in try self.searchHighlights(query: query, filter: filter, limit: limit) }
         )
+    }
+
+    /// A search takes one ownership snapshot. Never include the old quiz
+    /// rows alongside the files staged from them.
+    func userQuizDatabases(filter: ModuleSearchFilter) throws -> [LampModuleSearchDatabase] {
+        let modules = { (db: Database) in try Self.searchedModules(of: .quiz, in: db, filter: filter) }
+        guard database.isClaimed(.quiz) else {
+            return [LampModuleSearchDatabase(id: "user", modules: modules, read: { try self.database.read($0) })]
+        }
+        let phone = database.phone
+        return try phone.installedModules().filter { $0.module.kind == .quiz }.map { file in
+            let id = file.module.id
+            return LampModuleSearchDatabase(
+                id: "quiz:\(id)", modules: modules, read: { body in try phone.read(moduleID: id, kind: .quiz, body) }
+            )
+        }
     }
 
     /// The translations a search covers, in the order the phone lists them:
@@ -585,8 +601,8 @@ class ModuleSearch {
             guard try db.tableExists("book_modules") else { return [] }
             rows = try Row.fetchAll(db, sql: "SELECT id, title AS name FROM book_modules ORDER BY title")
         case .quiz:
-            guard try db.tableExists("quiz_modules") else { return [] }
-            rows = try Row.fetchAll(db, sql: "SELECT id, name FROM quiz_modules ORDER BY name")
+            let chosen = filter.moduleIds.map { Set($0.map(LampExactID.init)) }
+            return try QuizReads.searchedModules(in: db).filter { chosen?.contains(LampExactID($0.id)) != false }
         default:
             rows = try Row.fetchAll(
                 db, sql: "SELECT id, name FROM modules WHERE type = ? ORDER BY name", arguments: [kind.rawValue]
@@ -618,6 +634,8 @@ class ModuleSearch {
         case .book: hits.map { bookResult($0) }
         case .notes: hits.map { noteResult($0) }
         case .devotional: try devotionalResults(from: hits, in: db)
+        case .quiz where source.hasPrefix("quiz:"):
+            try installedQuizResults(hits, in: db, source: source)
         default: hits.map { quizResult($0, source: source) }
         }
     }
@@ -1224,26 +1242,65 @@ class ModuleSearch {
         }
     }
 
-    /// Quiz questions in one of the phone's databases, searched by core as
-    /// the Mac searches its own. A result's ID names the database it came
-    /// from, "user" or "bundled", since each numbers its questions from 1.
-    static func quizResults(
-        in db: Database,
-        source: String,
-        query: LampSearchQuery,
-        filter: ModuleSearchFilter,
-        limit: Int
+    private static func installedQuizResults(
+        _ hits: [LampModuleSearchResult], in db: Database, source: String
     ) throws -> [ModuleSearchResult] {
-        let modules = try searchedModules(of: .quiz, in: db, filter: filter)
-        return try LampModuleSearch.quizzes(in: db, modules: modules, query: query, limit: limit).map {
-            quizResult($0, source: source)
+        let ids = hits.compactMap { $0.id.split(separator: ":").last.flatMap { Int64($0) } }
+        let positions = try QuizReads.searchPositions(in: db, rowIDs: ids)
+        return zip(hits, ids).map { hit, id in
+            var result = quizResult(hit, source: source)
+            result.quizPosition = positions[id]
+            return result
         }
+    }
+
+    /// Core breaks equal ranks and turns in discovery order. Its database
+    /// limit also affects how it divides a page between kinds. Before the
+    /// claim the user's quizzes contributed one reading-ordered prefix.
+    /// Restore it from this one gather, with the bundled hits still beside it.
+    static func rankedPage(
+        _ found: LampModuleSearchGathering<ModuleSearchResult>, limit: Int
+    ) throws -> ModuleSearchPage {
+        let all = found.results
+        let installed = all.compactMap { hit in hit.quizPosition.map { ($0, hit) } }
+        guard let first = installed.first, installed.contains(where: { !LampExactID.same($0.1.moduleId, first.1.moduleId) })
+        else {
+            let page = try found.rankedByKind(limit: limit)
+            return ModuleSearchPage(results: page.results, moreIn: page.moreIn)
+        }
+
+        try Task.checkCancellation()
+        let ordered = installed.sorted { $0.0 < $1.0 }.prefix(max(1, limit + 1)).map(\.1)
+        let quizzes = ordered + all.filter { $0.moduleType == .quiz && $0.quizPosition == nil }
+        let others = all.filter { $0.moduleType != .quiz }
+        let share = LampModuleSearch.sharedByKind(others + quizzes, limit: limit, kind: \.moduleType.rawValue)
+        let slots = Dictionary(grouping: share.results, by: \.moduleType)
+        let shape = resultShape
+        let ranked = LampModuleSearch.ranked(
+            quizzes, by: found.request.parsedQuery, limit: slots[.quiz]?.count ?? 0,
+            named: shape.named, shown: shape.shown, holdingPhrase: shape.holdsPhrase,
+            from: { ($0.moduleType.rawValue, $0.moduleId) }
+        )
+        var byKind: [ModuleType: [ModuleSearchResult]] = [:]
+        if !others.isEmpty {
+            // Only a remainder slot can move between kinds when a count
+            // above the page limit changes. Allow one extra round so core
+            // fills the deferred snippets for every slot we will keep.
+            let extra = installed.count > ordered.count ? ModuleType.allCases.count : 0
+            let page = try found.rankedByKind(limit: limit + extra)
+            byKind = Dictionary(grouping: page.results, by: \.moduleType)
+        }
+        byKind[.quiz] = ranked
+        let results = LampModuleSearch.kindOrder.flatMap { kind in
+            (byKind[kind] ?? []).prefix(slots[kind]?.count ?? 0)
+        }
+        return ModuleSearchPage(results: results, moreIn: Set(share.moreIn.compactMap(ModuleType.init(rawValue:))))
     }
 
     static func quizResult(_ hit: LampModuleSearchResult, source: String) -> ModuleSearchResult {
         ModuleSearchResult(
-            // The question, in the database its sheet reads it from.
-            id: "quiz:\(source):" + hit.id.dropFirst("quiz:\(hit.moduleID):".count),
+            // Keep core's module and row ID, even for the shared stores.
+            id: "quiz:\(source.hasPrefix("quiz:") ? "installed" : source):" + hit.id.dropFirst("quiz:".count),
             moduleId: hit.moduleID,
             moduleName: hit.moduleName,
             moduleType: .quiz,

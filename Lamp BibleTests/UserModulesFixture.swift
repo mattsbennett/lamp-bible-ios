@@ -673,8 +673,8 @@ final class UserModulesFixtureTests: XCTestCase {
         XCTAssertEqual(note.footnotes?.first?.plainText, "Compare John.")
         XCTAssertEqual(note.media.first?.filename, "map.png")
         XCTAssertEqual(try store.getVerse(translationId: "HEB1", ref: 1_001_001)?.text, "בראשית ברא אלהים")
-        XCTAssertNil(try XCTUnwrap(store.getQuizModule(id: "review")).questionsPerReading)
-        let questions = try store.getQuizQuestionsForReading(
+        XCTAssertNil(try XCTUnwrap(store.quizzes.getQuizModule(id: "review")).questionsPerReading)
+        let questions = try store.quizzes.getQuizQuestionsForReading(
             moduleId: "review", day: 1, sv: 1_001_001, ev: 1_001_001, ageGroup: "adult"
         )
         let question = try XCTUnwrap(questions.first)
