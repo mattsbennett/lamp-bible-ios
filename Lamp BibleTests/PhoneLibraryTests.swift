@@ -103,6 +103,9 @@ final class PhoneLibraryTests: XCTestCase {
         XCTAssertThrowsError(try phone.read(moduleID: "start", kind: .plan) { _ in XCTFail() }) {
             XCTAssertEqual($0 as? PhoneLibrary.ReadError, .mainThread)
         }
+        XCTAssertThrowsError(try phone.readForListing(moduleID: "start", kind: .plan, { _ in () }, ifUnavailable: {})) {
+            XCTAssertEqual($0 as? PhoneLibrary.ReadError, .mainThread)
+        }
     }
 
     func testInstalledModulesStartsFirstLoad() async throws {

@@ -555,10 +555,16 @@ class ModuleSearch {
         return try phone.installedModules().filter { $0.module.kind == .quiz }.map { file in
             let id = file.module.id
             return LampModuleSearchDatabase(id: "quiz:\(id)", modules: modules) { body in
-                try phone.readForListing(moduleID: id, kind: .quiz, body) {
+                // Core gathers and validates results inside body. Propagate its
+                // errors outside the fallback for an unreadable file.
+                let gathered = try phone.readForListing(moduleID: id, kind: .quiz) { db in
+                    Result { try body(db) }
+                } ifUnavailable: {
                     // Core requires a read. An empty database has no quiz headers.
                     try DatabaseQueue().read(body)
+                    return .success(())
                 }
+                try gathered.get()
             }
         }
     }

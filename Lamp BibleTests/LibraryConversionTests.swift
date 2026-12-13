@@ -1483,19 +1483,32 @@ final class LibraryConversionTests: XCTestCase {
     }
 
     func testPlanSetAsideAndPartialRefillPreserveLibraryCopies() async throws {
-        let store = try UserModulesFixture.settled(in: self)
-        try store.write { db in
-            try db.execute(sql: """
-                INSERT INTO plans (id, name, duration, file_path) VALUES ('alpha', 'Alpha', 1, 'alpha.lamp');
-                INSERT INTO plan_days SELECT 'alpha', day, readings_json FROM plan_days WHERE plan_id = 'start';
-                """)
+        let url: URL
+        let archives: [URL]
+        let before: [Data]
+        do {
+            let store = try UserModulesFixture.settled(in: self)
+            try store.write { db in
+                try db.execute(sql: """
+                    INSERT INTO plans (id, name, duration, file_path) VALUES ('alpha', 'Alpha', 1, 'alpha.lamp');
+                    INSERT INTO plan_days SELECT 'alpha', day, readings_json FROM plan_days WHERE plan_id = 'start';
+                    """)
+            }
+            var staging = conversion(store, kind: .plan)
+            var staged = false
+            staging.hook = { step in
+                if step == .staged("start") { staged = true; throw Stop() }
+            }
+            await staging.run(nil)
+            XCTAssertTrue(staged)
+            XCTAssertFalse(store.isClaimed(.plan))
+            let files = try await staging.phone.library.installedModuleFiles()
+            XCTAssertEqual(files.map { $0.module.id }.sorted(), ["alpha", "start"])
+            archives = files.map(\.fileURL)
+            before = try archives.map { try Data(contentsOf: $0) }
+            url = store.fileURL
         }
-        await conversion(store, kind: .plan).run(nil)
-        XCTAssertTrue(store.isClaimed(.plan))
-        let files = try store.phone.installedModules()
-        XCTAssertEqual(files.count, 2)
-        let before = try files.map { try Data(contentsOf: $0.fileURL) }
-        let url = store.documentsURL.appendingPathComponent("damaged.db")
+        // Damage the staged store itself, leaving its note and archives intact.
         try Data("not a database".utf8).write(to: url)
         let fresh = try ModuleDatabase(at: url)
         XCTAssertNotNil(fresh.setAsideFolder)
@@ -1513,7 +1526,7 @@ final class LibraryConversionTests: XCTestCase {
             XCTAssertFalse(fresh.isClaimed(.plan))
             XCTAssertEqual(lines.map(\.publicText), ["Library conversion plan blocked: libraryOnly"])
             if partial { XCTAssertEqual(lines.first?.moduleID, "start") }
-            XCTAssertEqual(try files.map { try Data(contentsOf: $0.fileURL) }, before)
+            XCTAssertEqual(try archives.map { try Data(contentsOf: $0) }, before)
         }
     }
 
