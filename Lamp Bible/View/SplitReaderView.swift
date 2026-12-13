@@ -55,6 +55,7 @@ struct SplitReaderView: View {
     /// Shared by both panes so a scroll in either collapses both headers.
     @State private var toolbarsCollapsed: Bool = false
     @State private var pendingAddNoteVerse: Int? = nil  // Trigger add note sheet in tool panel
+    @State private var highlightError: String?
 
     // Available modules for tool selection in horizontal split
     @State private var notesModules: [Module] = []
@@ -174,6 +175,14 @@ struct SplitReaderView: View {
         // see the underlying window's black background.
         .background(LampTheme.readerBackground)
         .ignoresSafeArea(.container, edges: .bottom)
+        .alert("Couldn’t Highlight the Verse", isPresented: Binding(
+            get: { highlightError != nil },
+            set: { if !$0 { highlightError = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(highlightError ?? "")
+        }
         .onAppear {
             // Enable scroll linking after initial load completes
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
@@ -560,7 +569,7 @@ struct SplitReaderView: View {
             pendingAddNoteVerse = verse
         case .highlight:
             // Highlight the verse with the current/default color
-            HighlightManager.shared.highlightEntireVerse(verse)
+            HighlightManager.shared.highlightEntireVerse(verse) { highlightError = $0.localizedDescription }
         }
     }
 }

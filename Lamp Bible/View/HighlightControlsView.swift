@@ -788,6 +788,7 @@ final class HighlightPanelModel: ObservableObject {
     let citation: String
     @Published private(set) var target: HighlightManager.Target
     @Published private(set) var creatingSet = false
+    @Published private(set) var highlightError: String?
 
     /// The highlights shown: those the words had, then those made here.
     @Published private(set) var current: [HighlightEntry]
@@ -833,6 +834,7 @@ final class HighlightPanelModel: ObservableObject {
     }
 
     func apply(color: HighlightColor, style: HighlightStyle) {
+        highlightError = nil
         if target.setId == nil {
             guard !creatingSet else { return }
             creatingSet = true
@@ -843,7 +845,7 @@ final class HighlightPanelModel: ObservableObject {
                     themes = Self.themes(setId: target.setId)
                     applyMark(color: color, style: style)
                 } catch {
-                    print("[Highlight] Error creating set: \(error)")
+                    highlightError = "Couldn’t create the highlight set. \(error.localizedDescription)"
                 }
             }
         } else {
@@ -862,7 +864,7 @@ final class HighlightPanelModel: ObservableObject {
             manager.selectColor(color)
             manager.selectStyle(style)
         } catch {
-            print("[Highlight] Error highlighting: \(error)")
+            highlightError = "Couldn’t save the highlight. \(error.localizedDescription)"
         }
     }
 
@@ -948,6 +950,9 @@ struct HighlightPanel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
+            if let error = model.highlightError {
+                Text(error).font(.callout).fixedSize(horizontal: false, vertical: true)
+            }
             styleRow
             colorRow
             if !model.themes.isEmpty || model.canNameTheme {

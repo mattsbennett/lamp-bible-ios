@@ -3112,13 +3112,17 @@ struct CreateModuleView: View {
                 await loadTranslations()
             }
             .onDisappear { creation?.cancel() }
+            .onChange(of: moduleName) { creationError = nil }
+            .onChange(of: moduleDescription) { creationError = nil }
             .onChange(of: moduleType) { _, newType in
+                creationError = nil
                 // Auto-fill name with default format for highlights
                 if newType == .highlights && moduleName.isEmpty && !selectedTranslationId.isEmpty {
                     moduleName = "My \(selectedTranslationAbbrev) Highlights"
                 }
             }
             .onChange(of: selectedTranslationId) { _, newValue in
+                creationError = nil
                 // Auto-fill name with default format when translation changes
                 if moduleType == .highlights && moduleName.isEmpty && !newValue.isEmpty {
                     moduleName = "My \(selectedTranslationAbbrev) Highlights"
