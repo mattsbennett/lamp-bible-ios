@@ -102,6 +102,14 @@ class ModuleMediaStorage {
         LampBookMediaFiles.url(for: filename, in: commentaryFolders(for: moduleId, among: otherCommentaries))
     }
 
+    /// Dictionary pictures have their own cache, even for a shared module ID.
+    func dictionaryFolders(for moduleId: String, among dictionaries: [String]) -> LampBookMediaFiles.Folders {
+        LampBookMediaFiles.cacheFolders(
+            cacheRootURL: mediaBaseDirectory, moduleID: moduleId, kind: .dictionary,
+            otherModulesOfKind: dictionaries
+        )
+    }
+
     /// Where a picture a book names is: here, or the web address it names.
     func bookMediaURL(for mediaRef: MediaReference, moduleId: String) -> URL? {
         LampBookMediaFiles.url(for: mediaRef.filename, in: bookFolders(for: moduleId))
@@ -116,12 +124,11 @@ class ModuleMediaStorage {
 
     /// A book's picture where `bookMediaURL` found it, read here or fetched
     /// from the web, off the main thread.
-    static func bookImage(at url: URL) async -> UIImage? {
-        await Task.detached(priority: .userInitiated) { () -> UIImage? in
-            if url.isFileURL { return UIImage(contentsOfFile: url.path) }
-            guard let (data, _) = try? await URLSession.shared.data(from: url) else { return nil }
-            return UIImage(data: data)
-        }.value
+    @concurrent nonisolated static func bookImage(at url: URL) async -> UIImage? {
+        guard !Task.isCancelled else { return nil }
+        if url.isFileURL { return UIImage(contentsOfFile: url.path) }
+        guard let (data, _) = try? await URLSession.shared.data(from: url), !Task.isCancelled else { return nil }
+        return UIImage(data: data)
     }
 
     // MARK: - Image Operations

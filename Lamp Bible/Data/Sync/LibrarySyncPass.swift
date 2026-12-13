@@ -63,7 +63,7 @@ enum LibrarySyncError: LocalizedError, Equatable {
     /// A picture that arrived with nowhere here core lets it be kept, such
     /// as through a link: never recorded as taken, so it is tried again.
     case mediaNotKept(String)
-    /// A commentary's picture whose name differs only in case from one
+    /// A picture whose name differs only in case from one
     /// already kept here, which the phone's volume takes for the same file:
     /// taken, it would replace the other, and the next pass would take that
     /// one back over it. Neither is replaced; both stay on the server.
@@ -485,10 +485,9 @@ struct LibrarySyncPass {
     /// listed file, which core keeps to.
     static func isPlanned(_ kind: LampSyncFileKind?) -> Bool {
         switch kind {
-        // A commentary's pictures by kind; those of a commentary not held
-        // here are withheld by path when the pass gathers (RichModulesPlan
-        // 7.3).
-        case .module, .devotionalMedia, .noteMedia, .bookMedia, .commentaryMedia, .writingReview, .writingDocument: true
+        // Gather withholds pictures of absent commentaries and dictionaries by path.
+        case .module, .devotionalMedia, .noteMedia, .bookMedia, .commentaryMedia, .dictionaryMedia,
+             .writingReview, .writingDocument: true
         case .deck, .deckAsset, .workspaceFile, nil: false
         }
     }
@@ -595,7 +594,8 @@ struct LibrarySyncPass {
     static func confirmsByReading(_ kind: LampSyncFileKind) -> Bool {
         switch kind {
         case .module(let content): [.notes, .devotionals, .highlights].contains(content)
-        case .devotionalMedia, .noteMedia, .bookMedia, .commentaryMedia, .writingReview, .writingDocument: true
+        case .devotionalMedia, .noteMedia, .bookMedia, .commentaryMedia, .dictionaryMedia,
+             .writingReview, .writingDocument: true
         case .deck, .deckAsset, .workspaceFile: false
         }
     }
@@ -631,6 +631,7 @@ struct LibrarySyncPass {
         case .noteMedia: return "\(LampSyncContentKind.notes.folder)/\(id).lamp"
         case .bookMedia: return "\(LampSyncContentKind.books.folder)/\(id).lamp"
         case .commentaryMedia: return "\(LampSyncContentKind.commentaries.folder)/\(id).lamp"
+        case .dictionaryMedia: return "\(LampSyncContentKind.dictionaries.folder)/\(id).lamp"
         default: return nil
         }
     }
@@ -709,16 +710,10 @@ actor PhonePassLibrary: LampSyncPassLibrary {
     /// book's pictures under one of these IDs would share its folder in the
     /// cache, so they're neither sent nor taken in.
     private var otherModuleIDs: Set<String> = []
-    /// The commentaries held here, gathered with them, and any the pass
-    /// installs since, in the order met.
-    private var heldCommentaries: [String] = []
-    /// The paths the library named when the pass gathered.
+    /// Keep each kind's installed and remote spellings separate.
     private var manifestPaths: [String] = []
-    /// Every commentary ID the pass meets, built once for it (core's
-    /// `CommentaryIDs`): those held here and those whose pictures the
-    /// library names. Each one's folders are built against all of them, so
-    /// two whose IDs the volume doesn't tell apart share nothing.
     private var commentaryIDs = LampBookMediaFiles.CommentaryIDs(commentaries: [], remotePaths: [String]())
+    private var dictionaryIDs = LampBookMediaFiles.DictionaryIDs(dictionaries: [], remotePaths: [String]())
     /// What each editable module exported as when the pass gathered it,
     /// against which an install finds an edit made while the pass ran.
     private var gatheredDigests: [String: String] = [:]
@@ -943,48 +938,52 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             print("[LibrarySync] book picture \(kept.path) kept here: \(kept.reason)")
         }
 
-        // A commentary's pictures, by core's rules, from the folders only
-        // commentaries use, so no book's left under the same ID goes up as
-        // the commentary's.
-        heldCommentaries = held.filter { $0.type == .commentary }.map(\.id)
         manifestPaths = manifest.paths.sorted()
-        commentaryIDs = LampBookMediaFiles.CommentaryIDs(commentaries: heldCommentaries, remotePaths: manifestPaths)
-        let commentaryPictures = LampBookMediaFiles.outgoing(
-            ids: commentaryIDs, folders: ModuleMediaStorage.shared.commentaryFolders(for:among:)
+        let commentaries = held.filter { $0.type == .commentary }.map(\.id)
+        let dictionaries = held.filter { $0.type == .dictionary }.map(\.id)
+        commentaryIDs = .init(commentaries: commentaries, remotePaths: manifestPaths)
+        dictionaryIDs = .init(dictionaries: dictionaries, remotePaths: manifestPaths)
+
+        func gatherPictures(
+            _ kind: LampSyncFileKind, held: [String], ids: LampBookMediaFiles.PlainIDs,
+            folders: LampBookMediaFiles.PlainFolders
+        ) throws {
+            let pictures = LampBookMediaFiles.outgoing(ids: ids, folders: folders)
+            // Withhold both the library's paths and leftovers of a removed module.
+            let heldHere = Set(held.map(LampExactID.init))
+            for path in manifestPaths + pictures.files.map(\.remotePath)
+            where LampSyncFolderLayout.kind(of: path) == kind {
+                try Task.checkCancellation()
+                guard let id = LampSyncFolderLayout.remoteModuleID(of: path) else { continue }
+                if !heldHere.contains(LampExactID(id)) {
+                    gathered.withheld.insert(path)
+                } else if manifest.entry(at: path)?.isMember == true, folders(id, ids.ids).read.isEmpty {
+                    // A colliding folder cannot take the file. Don't fetch it repeatedly.
+                    gathered.heldWithoutAFile.insert(path)
+                }
+            }
+            for file in pictures.files where !gathered.withheld.contains(file.remotePath) {
+                try Task.checkCancellation()
+                guard let digest = PhonePassLibrary.digest(forFileAt: file.url, kind: kind, cache: mediaDigests) else {
+                    gathered.refused[file.remotePath] = "its file could not be read"
+                    continue
+                }
+                gathered.local.append(LampSyncLocalFile(
+                    path: file.remotePath, kind: kind, url: file.url, digest: digest
+                ))
+            }
+            for kept in pictures.unplaceable {
+                print("[LibrarySync] picture \(kept.path) kept here: \(kept.reason)")
+            }
+        }
+        try gatherPictures(
+            .commentaryMedia, held: commentaries, ids: commentaryIDs,
+            folders: ModuleMediaStorage.shared.commentaryFolders(for:among:)
         )
-        // Only a commentary held here takes part in its pictures. One the
-        // library names that isn't here, removed here or never installed,
-        // has each of its paths withheld: neither fetched, published,
-        // deleted nor recorded, and still the library's, so removing a
-        // commentary never costs the library its pictures, and what a
-        // removed one left in its folder here doesn't go up.
-        let heldHere = Set(heldCommentaries.map { Array($0.utf8) })
-        for path in manifestPaths + commentaryPictures.files.map(\.remotePath)
-        where LampSyncFolderLayout.kind(of: path) == .commentaryMedia {
-            guard let id = LampSyncFolderLayout.remoteModuleID(of: path) else { continue }
-            if !heldHere.contains(Array(id.utf8)) {
-                gathered.withheld.insert(path)
-            } else if manifest.entry(at: path)?.isMember == true, commentaryHasNoFolder(path) {
-                // Held here, but core gives it no folder here: taken as
-                // here when it was last fetched, with nothing written, so
-                // it is neither fetched again nor counted as missing.
-                gathered.heldWithoutAFile.insert(path)
-            }
-        }
-        for file in commentaryPictures.files where !gathered.withheld.contains(file.remotePath) {
-            guard let digest = PhonePassLibrary.digest(
-                forFileAt: file.url, kind: .commentaryMedia, cache: mediaDigests
-            ) else {
-                gathered.refused[file.remotePath] = "its file could not be read"
-                continue
-            }
-            gathered.local.append(LampSyncLocalFile(
-                path: file.remotePath, kind: .commentaryMedia, url: file.url, digest: digest
-            ))
-        }
-        for kept in commentaryPictures.unplaceable {
-            print("[LibrarySync] commentary picture \(kept.path) kept here: \(kept.reason)")
-        }
+        try gatherPictures(
+            .dictionaryMedia, held: dictionaries, ids: dictionaryIDs,
+            folders: ModuleMediaStorage.shared.dictionaryFolders(for:among:)
+        )
 
         carriedDeletions = try database.pendingManifestChanges(source: source).filter { $0.change == .delete }
         gathered.deletedLocally = Dictionary(
@@ -1238,14 +1237,14 @@ actor PhonePassLibrary: LampSyncPassLibrary {
     }
 
     func install(_ path: String, from url: URL) async throws -> String? {
-        switch LampSyncFolderLayout.kind(of: path) {
-        case .devotionalMedia, .noteMedia, .bookMedia, .commentaryMedia:
-            // A picture coming in after its note, writing, book or
-            // commentary: shown once the view holding it draws again.
-            switch LampSyncFolderLayout.kind(of: path) {
+        let kind = LampSyncFolderLayout.kind(of: path)
+        switch kind {
+        case .devotionalMedia, .noteMedia, .bookMedia, .commentaryMedia, .dictionaryMedia:
+            switch kind {
             case .noteMedia: changedModuleTypes.insert(.notes)
             case .devotionalMedia: changedModuleTypes.insert(.devotional)
             case .commentaryMedia: changedModuleTypes.insert(.commentary)
+            case .dictionaryMedia: changedModuleTypes.insert(.dictionary)
             default: changedModuleTypes.insert(.book)
             }
             guard let local = localURL(forMedia: path) else {
@@ -1255,16 +1254,13 @@ actor PhonePassLibrary: LampSyncPassLibrary {
                     print("[LibrarySync] \(path) kept off this device: its book's ID is another module's here")
                     return nil
                 }
-                // A commentary core gives no folder here, its ID sharing
-                // one with another commentary's as the volume compares
-                // names: kept off the same way.
-                if commentaryHasNoFolder(path) {
-                    print("[LibrarySync] \(path) kept off this device: its commentary has no folder of its own here")
+                if hasNoMediaFolder(path) {
+                    print("[LibrarySync] \(path) kept off this device: its module has no folder of its own here")
                     return nil
                 }
                 throw LibrarySyncError.mediaNotKept(path)
             }
-            if LampSyncFolderLayout.kind(of: path) == .commentaryMedia,
+            if kind == .commentaryMedia || kind == .dictionaryMedia,
                let held = Self.otherSpelling(of: local) {
                 throw LibrarySyncError.mediaNameTaken(path, by: held)
             }
@@ -1349,9 +1345,8 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         switch LampSyncFolderLayout.kind(of: path) {
         case .devotionalMedia, .noteMedia, .bookMedia:
             if let url = localURL(forMedia: path) { try? FileManager.default.removeItem(at: url) }
-        case .commentaryMedia:
-            // Never deleted as a file: a commentary's pictures stay with it
-            // while it is here, whatever another device did.
+        case .commentaryMedia, .dictionaryMedia:
+            // Pictures stay here even when removed elsewhere.
             return
         case .module:
             // Core's plan never asks for a collection; refused here as well.
@@ -1458,11 +1453,12 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         ) {
             editedDuringPass = true
         }
-        // A commentary installed now is one the rest of the pass tells
-        // others' folders apart from, as the install's own fetch did.
-        if type == .commentary, !heldCommentaries.contains(where: { $0.utf8.elementsEqual(id.utf8) }) {
-            heldCommentaries.append(id)
-            commentaryIDs = LampBookMediaFiles.CommentaryIDs(commentaries: heldCommentaries, remotePaths: manifestPaths)
+        // Count new modules when checking for folder collisions later in this pass.
+        if type == .commentary, !commentaryIDs.ids.contains(where: { LampExactID.same($0, id) }) {
+            commentaryIDs = .init(commentaries: commentaryIDs.ids + [id], remotePaths: manifestPaths)
+        }
+        if type == .dictionary, !dictionaryIDs.ids.contains(where: { LampExactID.same($0, id) }) {
+            dictionaryIDs = .init(dictionaries: dictionaryIDs.ids + [id], remotePaths: manifestPaths)
         }
         guard editable, !editedDuringPass else { return nil }
         // The collection's change count around the export: an edit made
@@ -1650,6 +1646,11 @@ actor PhonePassLibrary: LampSyncPassLibrary {
                 forCommentaryRemotePath: path, ids: commentaryIDs,
                 folders: ModuleMediaStorage.shared.commentaryFolders(for:among:)
             )
+        case .dictionaryMedia:
+            return LampBookMediaFiles.installURL(
+                forDictionaryRemotePath: path, ids: dictionaryIDs,
+                folders: ModuleMediaStorage.shared.dictionaryFolders(for:among:)
+            )
         default:
             return nil
         }
@@ -1680,23 +1681,25 @@ actor PhonePassLibrary: LampSyncPassLibrary {
     }
 
     /// The name in `url`'s folder that the volume takes for `url`'s own but
-    /// that isn't it byte for byte, if one is there. A commentary's names
+    /// that isn't it byte for byte, if one is there. Plain media names
     /// are ASCII, so case is the only way two can differ and be one file.
     nonisolated static func otherSpelling(of url: URL) -> String? {
         let name = url.lastPathComponent
         let entries = (try? FileManager.default.contentsOfDirectory(atPath: url.deletingLastPathComponent().path)) ?? []
-        return entries.first { $0.lowercased() == name.lowercased() && !$0.utf8.elementsEqual(name.utf8) }
+        let key = LampBookMediaFiles.fileSystemKey(name)
+        return entries.first { LampBookMediaFiles.fileSystemKey($0) == key && !LampExactID.same($0, name) }
     }
 
-    /// A commentary's picture with nowhere here only because core gives its
-    /// commentary no folder: an ID that shares one, as the volume compares
-    /// names, with another commentary's the pass met.
-    private func commentaryHasNoFolder(_ path: String) -> Bool {
-        guard LampSyncFolderLayout.kind(of: path) == .commentaryMedia,
-              let id = LampSyncFolderLayout.remoteModuleID(of: path) else { return false }
-        let ids = commentaryIDs.ids.contains(where: { $0.utf8.elementsEqual(id.utf8) })
-            ? commentaryIDs.ids : commentaryIDs.ids + [id]
-        return ModuleMediaStorage.shared.commentaryFolders(for: id, among: ids).read.isEmpty
+    /// A module that would share a folder with another of its own kind.
+    private func hasNoMediaFolder(_ path: String) -> Bool {
+        guard let id = LampSyncFolderLayout.remoteModuleID(of: path) else { return false }
+        switch LampSyncFolderLayout.kind(of: path) {
+        case .commentaryMedia:
+            return ModuleMediaStorage.shared.commentaryFolders(for: id, among: commentaryIDs.ids).read.isEmpty
+        case .dictionaryMedia:
+            return ModuleMediaStorage.shared.dictionaryFolders(for: id, among: dictionaryIDs.ids).read.isEmpty
+        default: return false
+        }
     }
 
     private func savedAt(_ module: Module, changedSinceSent: Bool) throws -> Int64? {

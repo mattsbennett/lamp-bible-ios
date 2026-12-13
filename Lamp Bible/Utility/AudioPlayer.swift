@@ -43,20 +43,44 @@ class AudioPlayer: NSObject, ObservableObject {
         }
 
         do {
-            player = try AVAudioPlayer(contentsOf: url)
-            player?.delegate = self
-            player?.prepareToPlay()
-            duration = player?.duration ?? 0
-            loadedURL = url
-            error = nil
-
-            // Reset state
-            currentTime = 0
-            progress = 0
-            isPlaying = false
+            setPlayer(try Self.prepare(url), url: url)
         } catch {
             self.error = error
             print("[AudioPlayer] Load error: \(error.localizedDescription)")
+        }
+    }
+
+    private static func prepare(_ url: URL) throws -> AVAudioPlayer {
+        let player = try AVAudioPlayer(contentsOf: url)
+        player.prepareToPlay()
+        return player
+    }
+
+    private func setPlayer(_ prepared: AVAudioPlayer, url: URL) {
+        player = prepared
+        prepared.delegate = self
+        duration = prepared.duration
+        loadedURL = url
+        error = nil
+        currentTime = 0
+        progress = 0
+        isPlaying = false
+    }
+
+    @concurrent private static func prepareRecording(_ url: URL) async throws -> AVAudioPlayer {
+        try Task.checkCancellation()
+        return try prepare(url)
+    }
+
+    @MainActor func loadRecording(_ url: URL) async {
+        guard !isLoaded(url: url) else { return }
+        do {
+            let prepared = try await Self.prepareRecording(url)
+            guard !Task.isCancelled else { return }
+            setPlayer(prepared, url: url)
+        } catch {
+            guard !Task.isCancelled else { return }
+            self.error = error
         }
     }
 
@@ -1013,7 +1037,7 @@ extension AudioPlayer: AVAudioPlayerDelegate {
 extension AudioPlayer {
     /// Format a time interval as mm:ss or h:mm:ss
     static func formatTime(_ time: TimeInterval) -> String {
-        guard time.isFinite && time >= 0 else { return "0:00" }
+        guard time >= 0, time < Double(Int.max) else { return "0:00" }
 
         let hours = Int(time) / 3600
         let minutes = Int(time) / 60 % 60

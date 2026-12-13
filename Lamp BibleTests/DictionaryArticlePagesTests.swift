@@ -199,6 +199,53 @@ final class DictionaryArticlePagesTests: XCTestCase {
         XCTAssertEqual(top.document?.blocks.count, 2)
     }
 
+    func testFigureUsesOnlyItsDictionaryFolderAndKeepsItsCaption() async throws {
+        let user = try database()
+        let id = "article-\(UUID().uuidString)"
+        let blocks = #"[{"type":"figure","caption":"A spindle.","children":[{"type":"image","mediaId":"K"}]}]"#
+        let media = #"""
+            [{"id":"K","type":"image","filename":"wrong.png","mimeType":"image/png"},
+             {"id":"K","type":"image","filename":"plate.png","mimeType":"image/png"}]
+            """#
+        try user.write { db in
+            try db.execute(sql: """
+                INSERT INTO modules (id, type, name, key_type, file_path) VALUES (?, 'dictionary', 'Sample', 'headword', ?);
+                INSERT INTO dictionary_entries (id, module_id, key, lemma) VALUES ('one', ?, 'one', 'One');
+                INSERT INTO dictionary_articles (id, module_id, key, title, order_index, blocks_json, media_json)
+                VALUES ('one', ?, 'one', 'One', 0, ?, ?);
+                """, arguments: [id, "\(id).lamp", id, id, blocks, media])
+        }
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let folder = documents.appendingPathComponent("DictionaryMediaCache/\(id)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let target = try place("one", module: id)
+        let loaded = try await DictionaryArticlePages.read(target, fontSize: 17, user: user)
+        let page = try XCTUnwrap(loaded)
+        let figure = try XCTUnwrap(page.document?.blocks.first)
+        let key = try XCTUnwrap(figure.children.first?.mediaID)
+        let image = try XCTUnwrap(page.mediaByID[key])
+        XCTAssertEqual(image.filename, "plate.png")
+        XCTAssertNil(page.mediaLookup.url(for: image, moduleId: id))
+        XCTAssertEqual(BookFigureParts.drawnTexts(of: figure).map(\.text), ["A spindle."])
+
+        let file = folder.appendingPathComponent("plate.png")
+        try Data("plate".utf8).write(to: file)
+        XCTAssertEqual(page.mediaLookup.url(for: image, moduleId: id)?.standardizedFileURL, file.standardizedFileURL)
+        try user.write { db in
+            try db.execute(sql: """
+                INSERT INTO modules (id, type, name, file_path) VALUES (?, 'dictionary', 'Other', 'other.lamp')
+                """, arguments: [id.uppercased()])
+        }
+        let collision = try await DictionaryArticlePages.read(target, fontSize: 17, user: user)
+        XCTAssertNil(try XCTUnwrap(collision).mediaLookup.url(for: image, moduleId: id))
+    }
+
+    func testRecordingDurationOutsideIntegerRangeHasAFallback() {
+        XCTAssertEqual(AudioPlayer.formatTime(Double(Int.max)), "0:00")
+        XCTAssertEqual(AudioPlayer.formatTime(61), "1:01")
+    }
+
     func testHeadwordRejectsStrongsAndOlderEntryHasNoArticle() async throws {
         let user = try database()
         try user.write { try insert($0, key: "G42") }

@@ -197,7 +197,8 @@ enum UserModulesFixture {
          "entries":[{"key":"creation","lemma":"Creation","division":"C",
           "blocks":[{"type":"paragraph","content":{"text":"Making the world."}}]},
           {"key":"light","lemma":"Light","division":"L",
-          "blocks":[{"type":"paragraph","content":{"text":"The first light."}}]}]}
+          "blocks":[{"type":"paragraph","content":{"text":"The first light."}},{"type":"image","mediaId":"dawn"}]}],
+         "media":[{"id":"dawn","type":"image","filename":"dawn.png","mimeType":"image/png"}]}
         """#
 
     private static let series = #"""

@@ -460,8 +460,7 @@ class ModuleSyncManager: ObservableObject {
     /// own (`mergeHighlightSet`), unless `mergingHighlights` is off: a sync
     /// pass turns it off when the set here is as it last agreed, so has no
     /// edits to keep, and is replaced. `forSync` is off for a file taken in
-    /// by hand. `libraryPaths` are the paths the library names, which a
-    /// commentary's pictures are fetched in view of (`downloadCommentaryMedia`).
+    /// by hand. Library paths distinguish modules with colliding media folders.
     @discardableResult
     private func importModuleFromSQLite(
         fileInfo: ModuleFileInfo,
@@ -584,6 +583,8 @@ class ModuleSyncManager: ObservableObject {
                 try await downloadBookMedia(moduleId: fileInfo.id, from: mediaStorage)
             case .commentary:
                 try await downloadCommentaryMedia(moduleId: fileInfo.id, from: mediaStorage, libraryPaths: libraryPaths)
+            case .dictionary:
+                try await downloadDictionaryMedia(moduleId: fileInfo.id, from: mediaStorage, libraryPaths: libraryPaths)
             default:
                 break
             }
@@ -2499,14 +2500,59 @@ class ModuleSyncManager: ObservableObject {
             return
         }
         let pictures = try commentaryMediaItems(moduleId: moduleId, libraryPaths: libraryPaths)
+        try await downloadPictures(pictures, from: storage)
+    }
+
+    /// Fetch only files named by the installed articles, including ones
+    /// the library has not yet recorded in its manifest.
+    @concurrent nonisolated func downloadDictionaryMedia(
+        moduleId: String, from storage: ModuleStorage, libraryPaths: [String] = []
+    ) async throws {
+        try Task.checkCancellation()
+        if let unsynced = LampBookMediaFiles.unsynced(dictionaryID: moduleId) {
+            print("[ModuleSync] \(moduleId): no pictures fetched. \(unsynced.localizedDescription)")
+            return
+        }
+        let (media, dictionaries) = try database.read { db -> ([LampBookMedia], [String]) in
+            guard let module = try DictionaryArticlePages.module(in: db, id: moduleId) else { return ([], []) }
+            let media = try LampDictionaryReader.media(in: db, module: module)
+            return (media, media.isEmpty ? [] : try DictionaryArticlePages.dictionaryIDs(in: db))
+        }
+        try Task.checkCancellation()
+        guard !media.isEmpty else { return }
+        let pictures = LampBookMediaFiles.referencedMedia(
+            ofDictionary: moduleId, media: media,
+            ids: .init(dictionaries: dictionaries, remotePaths: libraryPaths),
+            folders: ModuleMediaStorage.shared.dictionaryFolders(for:among:)
+        )
+        try await downloadPictures(pictures, from: storage)
+    }
+
+    private func downloadPictures(_ pictures: [LampSyncReferencedMedia.Item], from storage: ModuleStorage) async throws {
+        try Task.checkCancellation()
         guard !pictures.isEmpty else { return }
         guard await storage.isAvailable() else { throw ModuleStorageError.notAvailable }
         var firstFailure: Error?
         for picture in pictures {
+            try Task.checkCancellation()
             do {
                 try await LampSyncReferencedMedia.downloadMissing([picture]) { path in
-                    try await storage.readFile(path: path)
+                    // The library providers stream to disk. Map the file for core's atomic write.
+                    if let remote = storage as? any LampSyncRemoteStore {
+                        return try await LampSyncScratchFile.with { scratch in
+                            guard let file = try await remote.read(path: path, into: scratch) else {
+                                throw ModuleStorageError.fileNotFound(path)
+                            }
+                            try Task.checkCancellation()
+                            return try Data(contentsOf: file.url, options: .alwaysMapped)
+                        }
+                    }
+                    let data = try await storage.readFile(path: path)
+                    try Task.checkCancellation()
+                    return data
                 }
+            } catch is CancellationError {
+                throw CancellationError()
             } catch ModuleStorageError.fileNotFound {
                 continue
             } catch let LampSyncReferencedMedia.DownloadError.placeIsAFolder(path) {
@@ -2515,6 +2561,7 @@ class ModuleSyncManager: ObservableObject {
                 if firstFailure == nil { firstFailure = error }
             }
         }
+        try Task.checkCancellation()
         if let firstFailure { throw firstFailure }
     }
 

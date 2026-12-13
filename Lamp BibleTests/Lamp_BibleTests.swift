@@ -3025,6 +3025,30 @@ final class CompiledModuleLandingTests: XCTestCase {
         }
     }
 
+    func testDictionaryArticleMediaCopiesWhenPresentAndDefaultsToNull() throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let media = #"[{"id":"map","type":"image","filename":"map.png","mimeType":"image/png"}]"#
+        try store.writeWithoutTransaction { db in
+            try db.execute(sql: """
+                INSERT INTO modules (id, type, name, file_path) VALUES ('d', 'dictionary', 'Sample', 'd.lamp');
+                ATTACH DATABASE ':memory:' AS compiled;
+                CREATE TABLE compiled.dictionary_articles (
+                    id TEXT, module_id TEXT, key TEXT, title TEXT, order_index INTEGER, blocks_json TEXT
+                );
+                INSERT INTO compiled.dictionary_articles VALUES ('d:old', 'd', 'old', 'Old', 0, '[]');
+                """)
+            try ModuleSyncManager.copyDictionaryArticles(from: "compiled", in: db)
+            try db.execute(sql: """
+                DELETE FROM compiled.dictionary_articles;
+                ALTER TABLE compiled.dictionary_articles ADD COLUMN media_json TEXT;
+                INSERT INTO compiled.dictionary_articles VALUES ('d:new', 'd', 'new', 'New', 1, '[]', ?);
+                """, arguments: [media])
+            try ModuleSyncManager.copyDictionaryArticles(from: "compiled", in: db)
+            let rows = try Row.fetchAll(db, sql: "SELECT media_json FROM dictionary_articles ORDER BY order_index")
+            XCTAssertEqual(rows.map { $0["media_json"] as String? }, [nil, media])
+        }
+    }
+
     /// A lexicon 3.1's articles arrive beside its entries, named for its
     /// module, and are found by their own search index, not the entries'.
     /// A reinstall replaces them rather than adding, a removal takes them,
@@ -10670,6 +10694,120 @@ extension LibrarySyncPassTests {
         XCTAssertNil(try database.syncFileRecord(source: source, path: path))
     }
 
+    // MARK: - Dictionary pictures
+
+    private func dictionaryFolder(_ id: String) -> URL {
+        ModuleMediaStorage.shared.dictionaryFolders(for: id, among: [id]).install
+    }
+
+    func testAbsentDictionaryWithholdsRemoteAndLeftoverPictures() async throws {
+        try XCTSkipIf(ModuleSyncManager.shared.getStorage() != nil, "Sync is on")
+        let id = moduleId!
+        try saveCommentary(id)
+        let folder = dictionaryFolder(id)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try Data("left".utf8).write(to: folder.appendingPathComponent("left.png"))
+        let path = "DictionaryMedia/\(id)/map.png"
+        try await publishElsewhere(path, Data("map".utf8))
+
+        guard case .synced(_, let report) = try await pass().run() else { return XCTFail("Expected a sync") }
+
+        XCTAssertFalse(report.broughtDown.contains(path))
+        XCTAssertNil(try database.syncFileRecord(source: source, path: path))
+        let written = try await bundle()
+        XCTAssertEqual(written.manifest.entry(at: path)?.isMember, true)
+        let sent = await server.writes
+        XCTAssertFalse(sent.contains { $0.hasSuffix("/left.png") })
+        let fetches = await server.fetches
+        XCTAssertFalse(fetches.contains(path))
+    }
+
+    func testHeldDictionarySendsAndReceivesPicturesOnce() async throws {
+        try XCTSkipIf(ModuleSyncManager.shared.getStorage() != nil, "Sync is on")
+        let id = moduleId!
+        try database.saveModule(Module(id: id, type: .dictionary, name: "Sample", filePath: "\(id).lamp", isEditable: false))
+        let folder = dictionaryFolder(id)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try Data("plan".utf8).write(to: folder.appendingPathComponent("plan.png"))
+        let map = "DictionaryMedia/\(id)/map.png", plan = "DictionaryMedia/\(id)/plan.png"
+        try await publishElsewhere(map, Data("map".utf8))
+
+        guard case .synced(_, let first) = try await pass().run() else { return XCTFail("Expected a sync") }
+
+        XCTAssertEqual(LibrarySyncPass.modulePath(forMedia: map), "Dictionaries/\(id).lamp")
+        XCTAssertTrue(LibrarySyncPass.confirmsByReading(.dictionaryMedia))
+        XCTAssertTrue(first.broughtDown.contains(map))
+        XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("map.png")), Data("map".utf8))
+        let uploaded = await server.file(plan)
+        XCTAssertEqual(uploaded?.data, Data("plan".utf8))
+        guard case .synced(_, let next) = try await pass().run() else { return XCTFail("Expected a sync") }
+        XCTAssertFalse(next.broughtDown.contains(map))
+        XCTAssertFalse(next.sent.contains(plan))
+    }
+
+    func testCollidingDictionaryKeepsItsMemberPictureOffDevice() async throws {
+        try XCTSkipIf(ModuleSyncManager.shared.getStorage() != nil, "Sync is on")
+        let id = moduleId!
+        try database.saveModule(Module(id: id, type: .dictionary, name: "Sample", filePath: "\(id).lamp", isEditable: false))
+        let folder = dictionaryFolder(id)
+        let path = "DictionaryMedia/\(id)/map.png"
+        let manifest = try LampSyncLibraryManifest()
+            .recordingWrite(path, revision: "1", replacing: nil, at: 100)
+            .recordingWrite("DictionaryMedia/\(id.uppercased())/other.png", revision: "2", replacing: nil, at: 101)
+        let library = PhonePassLibrary(storage: storage, source: source, deviceName: "Phone")
+        addTeardownBlock {
+            await library.cleanUp()
+            try? FileManager.default.removeItem(at: folder)
+        }
+        await library.open(LampSyncSettingsBundle(manifest: manifest))
+        let gathered = try await library.gather()
+        XCTAssertTrue(gathered.heldWithoutAFile.contains(path))
+
+        let result = try await LampSyncScratchFile.with { file in
+            try Data("map".utf8).write(to: file)
+            return try await library.install(path, from: file)
+        }
+        XCTAssertNil(result)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("map.png").path))
+    }
+
+    func testInstallingDictionaryFetchesSharedPictureByNameAndSkipsOtherSpellings() async throws {
+        try XCTSkipIf(ModuleSyncManager.shared.getStorage() != nil, "Sync is on")
+        let id = moduleId!
+        let folder = dictionaryFolder(id)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let source = #"""
+            {"meta":{"schemaVersion":"3.1","id":"\#(id)","type":"dictionary","name":"Sample",
+                     "keyType":"headword","language":"english"},
+             "media":[{"id":"map","type":"image","filename":"map.png","mimeType":"image/png"},
+                      {"id":"later","type":"image","filename":"later.png","mimeType":"image/png"},
+                      {"id":"plan","type":"image","filename":"plan.png","mimeType":"image/png"}],
+             "entries":[
+               {"key":"one","lemma":"One","blocks":[{"type":"figure","caption":"A map.",
+                   "children":[{"type":"image","mediaId":"map"}]},{"type":"image","mediaId":"later"}]},
+               {"key":"two","lemma":"Two","blocks":[{"type":"image","mediaId":"map"},{"type":"image","mediaId":"plan"}]}]}
+            """#
+        let file = try LampModuleCompiler().compile(
+            data: Data(source.utf8), sourceFilename: "\(id).json",
+            destinationURL: FileManager.default.temporaryDirectory.appendingPathComponent("\(id).lamp")
+        ).outputURL
+        defer { try? FileManager.default.removeItem(at: file) }
+        let path = "DictionaryMedia/\(id)/map.png"
+        await server.seed(path, Data("map".utf8))
+        try await publishElsewhere("DictionaryMedia/\(id)/Plan.png", Data("other".utf8))
+        try await publishElsewhere("Dictionaries/\(id).lamp", Data(contentsOf: file))
+
+        guard case .synced(_, let report) = try await pass().run() else { return XCTFail("Expected a sync") }
+
+        let fetches = await server.fetches.filter { $0.hasPrefix("DictionaryMedia/\(id)/") }
+        XCTAssertEqual(fetches.sorted(), ["DictionaryMedia/\(id)/later.png", path])
+        XCTAssertFalse(report.broughtDown.contains(path))
+        XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("map.png")), Data("map".utf8))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("later.png").path))
+    }
+
     // MARK: - A commentary's pictures
 
     /// A commentary held here: a module with a file, read-only.
@@ -11114,6 +11252,85 @@ private struct FailingPictureStorage: ModuleStorage {
 /// A book's pictures, found by core's rules (`LampBookMediaFiles`) in the
 /// book's own folder of the module media cache.
 final class BookMediaTests: XCTestCase {
+    func testReusedRowHidesPreviousPictureBeforeItsNewTaskStarts() {
+        let id = [LampExactID("study"), LampExactID("map.png")]
+        let image = UIImage()
+        let state = ModuleMediaView.ImageState.loaded(id, image)
+
+        XCTAssertTrue(state.image(for: id) === image)
+        XCTAssertNil(state.image(for: [LampExactID("study"), LampExactID("chart.png")]))
+        XCTAssertNil(state.image(for: [LampExactID("other"), LampExactID("map.png")]))
+    }
+
+    func testFailedReloadKeepsOnlyTheSamePicture() {
+        let id = [LampExactID("study"), LampExactID("map.png")]
+        let image = UIImage()
+        var state = ModuleMediaView.ImageState.loaded(id, image)
+        state.begin(for: id)
+        state.finish(for: id, image: nil)
+        XCTAssertTrue(state.image(for: id) === image)
+
+        let replacement = UIImage()
+        state.finish(for: id, image: replacement)
+        XCTAssertTrue(state.image(for: id) === replacement)
+        state.finish(for: [LampExactID("study"), LampExactID("chart.png")], image: nil)
+        guard case .failed = state else { return XCTFail("A different picture inherited the old one") }
+    }
+
+    @MainActor
+    func testPendingPlayShowsPauseAndCanBeCancelledBeforePlayback() {
+        var loading = ModuleAudioPlayerView.LoadState()
+        let preload = Task { @MainActor in }
+        loading.start(play: false, task: preload)
+        XCTAssertFalse(loading.showsPause(isPlaying: false))
+
+        let play = Task { @MainActor in }
+        loading.start(play: true, task: play)
+        XCTAssertTrue(preload.isCancelled)
+        XCTAssertTrue(loading.showsPause(isPlaying: false))
+        loading.cancel()
+        XCTAssertTrue(play.isCancelled)
+        XCTAssertFalse(loading.showsPause(isPlaying: false))
+        XCTAssertTrue(loading.showsPause(isPlaying: true))
+    }
+
+    func testRebuiltMediaLookupComparesByKindAndFolders() {
+        func commentary(_ id: String) -> ModuleMediaLookup {
+            let url = URL(fileURLWithPath: "/Commentaries/\(id)", isDirectory: true)
+            return .commentary(.init(read: [url], install: url, kind: .commentary))
+        }
+
+        XCTAssertEqual(commentary("study"), commentary("study"))
+        XCTAssertNotEqual(commentary("study"), commentary("other"))
+        XCTAssertNotEqual(commentary("study"), .commentary(nil))
+        XCTAssertNotEqual(ModuleMediaLookup.commentary(nil), .dictionary(nil))
+    }
+
+    func testReappearingPictureStaysVisibleUntilItsTaskIDChanges() {
+        let id = [LampExactID("study"), LampExactID("map.png")]
+        let image = UIImage()
+        var state = ModuleMediaView.ImageState.loaded(id, image)
+        state.begin(for: id)
+        guard case .loaded(_, let visible) = state else { return XCTFail("The picture disappeared on return") }
+        XCTAssertTrue(visible === image)
+
+        state.begin(for: [LampExactID("other"), LampExactID("map.png")])
+        guard case .loading = state else { return XCTFail("A different module kept the old picture") }
+    }
+
+    func testOnlyBookBlocksMatchCanonicallyEquivalentMediaIDs() {
+        let picture = MediaReference(id: "K", type: .image, filename: "map.png", mimeType: "image/png")
+        let audio = MediaReference(id: "café", type: .audio, filename: "voice.mp3", mimeType: "audio/mpeg")
+        let media = [picture.id: picture, audio.id: audio]
+        // The Kelvin sign is canonically equivalent to ASCII K.
+        XCTAssertEqual(ModuleMediaLookup.book.reference(for: "\u{212A}", in: media), picture)
+        XCTAssertEqual(ModuleMediaLookup.book.reference(for: "cafe\u{301}", in: media), audio)
+        for lookup in [ModuleMediaLookup.commentary(nil), .dictionary(nil)] {
+            XCTAssertNil(lookup.reference(for: "\u{212A}", in: media))
+            XCTAssertEqual(lookup.reference(for: "K", in: media), picture)
+        }
+    }
+
     /// Kept here under the name it is put by, one written escaped included;
     /// a web address is its own answer; nothing outside the book's folder is.
     func testABooksPictureIsFoundWhereItIsPut() throws {
