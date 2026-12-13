@@ -55,12 +55,7 @@ enum QuizReads {
             guard store.isClaimed(.quiz) else { return try store.read(fetch) }
             var modules: [QuizModule] = []
             for file in try store.phone.installedModules() where file.module.kind == .quiz {
-                do {
-                    modules += try store.phone.read(moduleID: file.module.id, kind: .quiz, fetch)
-                } catch LampLibraryError.moduleNotFound {
-                    // Sync can remove a file after the listing was published.
-                    continue
-                }
+                modules += try store.phone.readForListing(moduleID: file.module.id, kind: .quiz, fetch) { [] }
             }
             // Match ORDER BY name, id (SQLite BINARY), including accented names.
             return modules.sorted {

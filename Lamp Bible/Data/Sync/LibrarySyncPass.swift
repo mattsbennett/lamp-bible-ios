@@ -1859,7 +1859,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             }
         // Unclaimed, a plan was downloaded again on every pass, and a
         // deletion elsewhere never reached it.
-        let plans: [Installed] = claims.contains(.plan) ? [] : try database.plans.installedPlanFiles().map {
+        let plans: [Installed] = claims.contains(.plan) ? [] : try database.plans.installedPlanFiles(claims: claims).map {
             (ModuleType.plan, $0.id, $0.filePath, $0.fileHash)
         }
         // Quizzes neither, and they keep no file of their own: each is held

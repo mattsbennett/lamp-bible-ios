@@ -249,8 +249,7 @@ struct LibraryConversion {
             try checkpoint(deadline)
             let id = extra.module.id
             extraIdentities[LampExactID(id)] = try LampFileIdentity(regularFileAt: extra.fileURL)
-            guard kind != .plan,
-                  let cached = note.entries[kind.rawValue]?.first(where: { LampExactID.same($0.id, id) }),
+            guard let cached = note.entries[kind.rawValue]?.first(where: { LampExactID.same($0.id, id) }),
                   let origin = cached.stagedIn, origin.place == store.place,
                   try fileDigest(extra.fileURL) == cached.digest else {
                 logBlocker(.init(publicText: "Library conversion \(kind.rawValue) blocked: libraryOnly", moduleID: id))
@@ -352,8 +351,8 @@ struct LibraryConversion {
         }
 
         try checkpoint(deadline)
-        // Removing a plan records a deselection in core's own user
-        // database. The phone reads its selection from UserDatabase instead.
+        // Core records plan removals in the library's UserData.sqlite.
+        // The phone reads and syncs selection and progress from UserData/user.db.
         for extra in extras {
             guard database.generation == generation,
                   try LampFileIdentity(regularFileAt: extra.fileURL) == extraIdentities[LampExactID(extra.module.id)]

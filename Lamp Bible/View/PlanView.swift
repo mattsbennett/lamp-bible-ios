@@ -18,7 +18,7 @@ private struct PlanMetaDataInputs: Equatable {
 }
 
 struct PlanView: View {
-    @State private var userSettings: UserSettings = UserSettings()
+    @State private var userSettings: UserSettings?
     @State private var planViewRefreshId = UUID()
     @State private var showingDatePicker = false
     @State private var showingInfoModal = false
@@ -318,10 +318,15 @@ struct PlanView: View {
     @ViewBuilder
     private func mainContent(geometry: GeometryProxy) -> some View {
         VStack {
-            if !userSettings.planIds.isEmpty {
-                plansScrollView(geometry: geometry)
+            if let userSettings {
+                if userSettings.planIds.isEmpty {
+                    emptyStateView
+                } else {
+                    plansScrollView(geometry: geometry)
+                }
             } else {
-                emptyStateView
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
     }
@@ -410,7 +415,7 @@ struct PlanView: View {
     private func planSection(plan: Plan, geometry: GeometryProxy, proxy: ScrollViewProxy) -> some View {
         // Metadata can lag a plan-list change by a frame, so tolerate a miss
         // instead of trapping.
-        if userSettings.isPlanSelected(plan.id),
+        if userSettings?.isPlanSelected(plan.id) == true,
            let planMetaData = plansMetaData.planMetaData.first(where: { LampExactID.same($0.id, plan.id) }) {
             let readings = planMetaData.readingMetaData
 

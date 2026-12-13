@@ -28,10 +28,11 @@ struct PlanPickerView: View {
     /// The Monday the counts are for: a picker left open into a new week
     /// mustn't lay last week's counts over this week's days.
     @State private var weekReadingCountsStart: Date?
-    @State private var hasLoaded = false
+    // A progress refresh can overtake the initial plan load in either order.
+    @State private var hasLoadedPlans = false
+    @State private var hasLoadedSettings = false
     @State private var loadGeneration = 0
-    /// Bumped by every read of the ticks, the full reload's included, so
-    /// the newest set of them always wins.
+    /// A successful toggle also invalidates any older read of the selection.
     @State private var completedGeneration = 0
 
     // Nothing is read here: Plans and Settings build this view with every
@@ -40,7 +41,7 @@ struct PlanPickerView: View {
     var body: some View {
         // Pushed onto Plans' or Settings' stack, so New Plan is pushed there too.
         Group {
-            if hasLoaded {
+            if hasLoadedPlans && hasLoadedSettings {
                 planList
             } else {
                 ProgressView()
@@ -354,6 +355,7 @@ struct PlanPickerView: View {
                         if isOn { $0.addPlan(plan.id) } else { $0.removePlan(plan.id) }
                     }
                 } catch { return }
+                completedGeneration &+= 1
                 if isOn { userSettings.addPlan(plan.id) } else { userSettings.removePlan(plan.id) }
                 WidgetDataService.shared.refreshWidget()
             }
@@ -392,11 +394,8 @@ struct PlanPickerView: View {
         userPlans = loaded.0.user
         weekReadingCounts = loaded.1
         weekReadingCountsStart = weekDays.first
-        if completedRead == completedGeneration {
-            completedReadingIds = loaded.2
-            userSettings = loaded.3
-        }
-        hasLoaded = true
+        hasLoadedPlans = true
+        applyProgress(loaded.2, settings: loaded.3, generation: completedRead)
         if userPlans.isEmpty { editMode = .inactive }
     }
 
@@ -407,9 +406,14 @@ struct PlanPickerView: View {
         let (ids, settings) = await Task.detached(priority: .userInitiated) {
             (UserDatabase.shared.getCompletedReadingIds(), UserDatabase.shared.getSettings())
         }.value
+        applyProgress(ids, settings: settings, generation: generation)
+    }
+
+    private func applyProgress(_ ids: Set<String>, settings: UserSettings, generation: Int) {
         guard generation == completedGeneration else { return }
         completedReadingIds = ids
         userSettings = settings
+        hasLoadedSettings = true
     }
 }
 

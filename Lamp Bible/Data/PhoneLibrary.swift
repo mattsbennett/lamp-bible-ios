@@ -262,6 +262,25 @@ final class PhoneLibrary: Sendable {
 
     enum ReadError: Error { case mainThread }
 
+    /// A list or search can still show the other files. Direct lookups
+    /// and conversion checks must keep reporting read failures.
+    func readForListing<T>(
+        moduleID: String, kind: LampModuleKind, _ body: (Database) throws -> T,
+        ifUnavailable: () throws -> T
+    ) throws -> T {
+        do {
+            return try read(moduleID: moduleID, kind: kind, body)
+        } catch LampLibraryError.moduleNotFound {
+            // Sync can remove a file after the listing was published.
+        } catch {
+            if error is CancellationError { throw error }
+            let reason = Self.errorCase(error)
+            Self.logger.error("Skipped installed \(kind.rawValue, privacy: .public) \(moduleID, privacy: .private): \(reason, privacy: .public)")
+        }
+        try Task.checkCancellation()
+        return try ifUnavailable()
+    }
+
     /// Each module uses one serial connection. Nested reads of the same
     /// module are not reentrant. The first read may wait for the listing.
     func read<T>(moduleID: String, kind: LampModuleKind, _ body: (Database) throws -> T) throws -> T {

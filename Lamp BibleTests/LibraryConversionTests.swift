@@ -18,9 +18,9 @@ final class LibraryConversionTests: XCTestCase {
         try store.read { try QuizModule.fetchOne($0, key: id) }
     }
 
-    private func conversion(_ store: ModuleDatabase) -> LibraryConversion {
+    private func conversion(_ store: ModuleDatabase, kind: ModuleType = .quiz) -> LibraryConversion {
         let support = store.documentsURL.appendingPathComponent("Support")
-        return LibraryConversion(database: store, phone: store.phone, support: support, kinds: [.quiz],
+        return LibraryConversion(database: store, phone: store.phone, support: support, kinds: [kind],
                                  availableBytes: { _ in .max })
     }
 
@@ -135,8 +135,7 @@ final class LibraryConversionTests: XCTestCase {
     func testPlanRollbackAndQuietRetry() async throws {
         for fetch in [true, false] {
             let (store, server, evidence) = try await agreed()
-            var job = conversion(store)
-            job.kinds = [.plan]
+            var job = conversion(store, kind: .plan)
             var reached = false
             job.hook = { step in
                 if step == .beforeCommit { reached = true; throw Stop() }
@@ -147,8 +146,7 @@ final class LibraryConversionTests: XCTestCase {
             try await reopened.phone.load()
             XCTAssertFalse(reopened.isClaimed(.plan))
             XCTAssertEqual(try reopened.plans.getPlan(id: "start")?.name, "Beginnings")
-            var next = conversion(reopened)
-            next.kinds = [.plan]
+            let next = conversion(reopened, kind: .plan)
             await next.run(fetch ? evidence : nil)
             XCTAssertEqual(reopened.claimedKinds, [.plan])
             XCTAssertEqual(try reopened.plans.getPlanDay(planId: "start", day: 1)?.readings.first?.sv, 1_001_001)
@@ -767,10 +765,14 @@ final class LibraryConversionTests: XCTestCase {
         let (store, server, _) = try await agreed()
         let side = PhonePassLibrary(storage: LibraryServerStorage(server: server), source: source,
                                     deviceName: "Phone", database: store)
-        try store.write { db in try store.recordClaim(.quiz, in: db) }
+        try store.write { db in
+            try store.recordClaim(.quiz, in: db)
+            try store.recordClaim(.plan, in: db)
+        }
         XCTAssertFalse(side.reconcilesIndependently(review))
         let gathered = try await side.gather()
         XCTAssertTrue(gathered.heldWithoutAFile.contains(review))
+        XCTAssertTrue(gathered.heldWithoutAFile.contains("Plans/start.lamp"))
         let replacement = try quizFile(in: store, id: "review", name: "Replacement")
         _ = try await side.install(review, from: replacement)
         await side.finishInstalling()
@@ -1414,6 +1416,104 @@ final class LibraryConversionTests: XCTestCase {
             await next.run(nil)
             XCTAssertTrue(next.database.isClaimed(.quiz))
             XCTAssertEqual(try next.phone.installedModules().map { $0.module.id }, removeAll ? [] : ["practice"])
+        }
+    }
+
+    func testPlanKillAfterStagingReusesCopyOnRetry() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        var job = conversion(store, kind: .plan)
+        var staged = false
+        job.hook = { step in
+            if step == .staged("start") { staged = true; throw Stop() }
+        }
+        await job.run(nil)
+        XCTAssertTrue(staged)
+        let reopened = try ModuleDatabase(at: store.fileURL)
+        XCTAssertFalse(reopened.isClaimed(.plan))
+        var retry = conversion(reopened, kind: .plan)
+        retry.hook = { if $0 == .installed("start") { XCTFail("Reinstalled the staged plan") } }
+        await retry.run(nil)
+        XCTAssertTrue(reopened.isClaimed(.plan))
+        XCTAssertEqual(try reopened.plans.getPlanDay(planId: "start", day: 1)?.readings.first?.sv, 1_001_001)
+    }
+
+    func testPrunesOnlyUnchangedStagedPlans() async throws {
+        for state in ["staged", "rolledBack", "unknown", "replaced", "reset"] {
+            let store = try UserModulesFixture.settled(in: self)
+            var job = conversion(store, kind: .plan)
+            let stop: Step = state == "rolledBack" ? .beforeCommit : .staged("start")
+            var reached = false
+            job.hook = { step in
+                if step == stop { reached = true; throw Stop() }
+            }
+            await job.run(nil)
+            XCTAssertTrue(reached, state)
+            XCTAssertFalse(store.isClaimed(.plan))
+            if state == "unknown" {
+                try FileManager.default.removeItem(at: job.noteURL)
+            } else if state == "replaced" {
+                try store.write { try $0.execute(sql: "UPDATE plans SET name = 'Replacement'") }
+                try await ModuleRebuild.withDatabase(kind: .plan, moduleID: "start", from: store.fileURL) {
+                    _ = try await job.phone.library.installReporting(compiledDatabaseAt: $0)
+                }
+            }
+            let files = try await job.phone.library.installedModuleFiles()
+            let archive = try XCTUnwrap(files.first?.fileURL)
+            let before = try Data(contentsOf: archive)
+            if state == "reset" {
+                try store.forceResetDatabase()
+            } else {
+                try store.deletePlan(id: "start")
+            }
+            var retry = conversion(try ModuleDatabase(at: store.fileURL), kind: .plan)
+            var lines: [LibraryConversionPreflight.LogLine] = []
+            retry.logBlocker = { lines.append($0) }
+            await retry.run(nil)
+            let prune = state == "staged" || state == "rolledBack"
+            XCTAssertEqual(retry.database.isClaimed(.plan), prune, state)
+            if prune {
+                XCTAssertTrue(lines.isEmpty, state)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: archive.path), state)
+                XCTAssertNil(retry.phone.library.installedDatabaseURL(moduleID: "start"), state)
+            } else {
+                XCTAssertEqual(lines, [.init(publicText: "Library conversion plan blocked: libraryOnly", moduleID: "start")], state)
+                XCTAssertEqual(try Data(contentsOf: archive), before, state)
+            }
+        }
+    }
+
+    func testPlanSetAsideAndPartialRefillPreserveLibraryCopies() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        try store.write { db in
+            try db.execute(sql: """
+                INSERT INTO plans (id, name, duration, file_path) VALUES ('alpha', 'Alpha', 1, 'alpha.lamp');
+                INSERT INTO plan_days SELECT 'alpha', day, readings_json FROM plan_days WHERE plan_id = 'start';
+                """)
+        }
+        await conversion(store, kind: .plan).run(nil)
+        XCTAssertTrue(store.isClaimed(.plan))
+        let files = try store.phone.installedModules()
+        XCTAssertEqual(files.count, 2)
+        let before = try files.map { try Data(contentsOf: $0.fileURL) }
+        let url = store.documentsURL.appendingPathComponent("damaged.db")
+        try Data("not a database".utf8).write(to: url)
+        let fresh = try ModuleDatabase(at: url)
+        XCTAssertNotNil(fresh.setAsideFolder)
+        var job = conversion(fresh, kind: .plan)
+        var lines: [LibraryConversionPreflight.LogLine] = []
+        job.logBlocker = { lines.append($0) }
+        for partial in [false, true] {
+            if partial {
+                try fresh.write { db in
+                    try db.execute(sql: "INSERT INTO plans (id, name, duration) VALUES ('alpha', 'Refilled', 1)")
+                }
+            }
+            lines.removeAll()
+            await job.run(nil)
+            XCTAssertFalse(fresh.isClaimed(.plan))
+            XCTAssertEqual(lines.map(\.publicText), ["Library conversion plan blocked: libraryOnly"])
+            if partial { XCTAssertEqual(lines.first?.moduleID, "start") }
+            XCTAssertEqual(try files.map { try Data(contentsOf: $0.fileURL) }, before)
         }
     }
 

@@ -555,11 +555,8 @@ class ModuleSearch {
         return try phone.installedModules().filter { $0.module.kind == .quiz }.map { file in
             let id = file.module.id
             return LampModuleSearchDatabase(id: "quiz:\(id)", modules: modules) { body in
-                do {
-                    try phone.read(moduleID: id, kind: .quiz, body)
-                } catch LampLibraryError.moduleNotFound {
-                    // Sync removed this file. Core requires a read, and an
-                    // empty database has no quiz headers to search.
+                try phone.readForListing(moduleID: id, kind: .quiz, body) {
+                    // Core requires a read. An empty database has no quiz headers.
                     try DatabaseQueue().read(body)
                 }
             }
