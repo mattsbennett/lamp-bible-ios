@@ -13012,6 +13012,62 @@ extension WritingConditionalSaveTests {
 /// of the session's: none waits on a report that may never match.
 @MainActor
 final class WritingReviewSessionTests: XCTestCase {
+    func testACarryChecksTheSavedRevisionAndReportsOnlyChangedMarks() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = LampWritingReviewStore(rootURL: root)
+        let id = UUID().uuidString
+        let previous = "One alpha beta gamma three."
+        let current = "One alpha mine beta gamma three."
+        try store.save(LampWritingReview(writingID: id).markingAssistantChange(from: "One two three.", to: previous))
+        let before = try store.review(writingID: id)
+        var writes = 0
+        func save(over text: String, revision: Int) async {
+            let carry = WritingReviewMarks.saves.reserveCarry(for: id)
+            WritingReviewMarks.carry(
+                carry, for: id, from: text, to: current, savedAs: revision, in: store,
+                storedRevision: { $0 == id ? 42 : nil }, onWrite: { writes += 1 }
+            )
+            await WritingReviewMarks.work.drained()
+        }
+
+        await save(over: previous, revision: 41)
+        XCTAssertEqual(try store.review(writingID: id), before)
+        XCTAssertTrue(WritingReviewTexts.shared.known(for: id).isEmpty)
+        XCTAssertEqual(writes, 0)
+
+        await save(over: previous, revision: 42)
+        let ranges = try store.review(writingID: id).highlightedRanges(in: current)
+        XCTAssertEqual(ranges.map { (current as NSString).substring(with: $0) }, ["alpha", "beta gamma"])
+        XCTAssertEqual(WritingReviewTexts.shared.known(for: id), [current])
+        XCTAssertEqual(writes, 1)
+
+        await save(over: current, revision: 42)
+        XCTAssertEqual(writes, 1, "a details-only save that moves no marks asks for no pass")
+    }
+
+    /// The phone checks for the file after reading the revision. Core's
+    /// earlier check alone would let the update recreate an empty file.
+    func testACarryLeavesMarksDeletedDuringTheRevisionReadAlone() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = LampWritingReviewStore(rootURL: root)
+        let id = UUID().uuidString
+        try store.save(LampWritingReview(writingID: id).markingAssistantChange(from: "One.", to: "One two."))
+        let carry = WritingReviewMarks.saves.reserveCarry(for: id)
+        WritingReviewMarks.carry(
+            carry, for: id, from: "One two.", to: "One more two.", savedAs: 42, in: store,
+            storedRevision: { writingID in
+                do { try store.remove(writingID: writingID) } catch { XCTFail("\(error)") }
+                return 42
+            },
+            onWrite: { XCTFail("a deletion by sync is not a local change") }
+        )
+        await WritingReviewMarks.work.drained()
+        XCTAssertNil(try store.snapshot(writingID: id).modified)
+        XCTAssertTrue(WritingReviewTexts.shared.known(for: id).isEmpty)
+    }
+
     /// The page takes a ✓'s marks off as it's pressed, and can't always
     /// tell at a block's edge what the record keeps: so every clear it makes
     /// is answered with the marks as they stand, even when the record didn't
@@ -13149,7 +13205,7 @@ final class WritingReviewSessionTests: XCTestCase {
         session.clear(markedMarkdown: "Opening. \(first) Truly.\n\n\(start)Closing. \(second) Amen.\(end)", pageText: typedTwice)
         let later = typedTwice + "\n\nMore."
         session.textChanged(later)
-        await WritingReviewWork.shared.drained()
+        await WritingReviewMarks.work.drained()
 
         let review = try store.review(writingID: id)
         let known = WritingReviewTexts.shared.known(for: id)
@@ -13172,7 +13228,7 @@ final class WritingReviewSessionTests: XCTestCase {
         for _ in 0..<50 where session.count == 0 { try await Task.sleep(for: .milliseconds(50)) }
         let start = String(LampWritingReview.markStart), end = String(LampWritingReview.markEnd)
         session.clear(markedMarkdown: "\(start)\(saved) Truly.\(end)")
-        await WritingReviewWork.shared.drained()
+        await WritingReviewMarks.work.drained()
 
         XCTAssertEqual(try store.review(writingID: id).located(in: saved).count, 1, "nothing cleared")
     }
@@ -13209,7 +13265,7 @@ final class WritingReviewSessionTests: XCTestCase {
 
         session.restore(changeID: changeID, pageText: saved)
         for _ in 0..<50 where handed.isEmpty { try await Task.sleep(for: .milliseconds(50)) }
-        await WritingReviewWork.shared.drained()
+        await WritingReviewMarks.work.drained()
 
         XCTAssertEqual(handed.map(\.0), [old], "the page is handed the text as it was, spaces and all")
         XCTAssertEqual(handed.map(\.1), [saved], "to take only if it still holds what the press was made in")
@@ -13250,19 +13306,19 @@ final class WritingReviewSessionTests: XCTestCase {
         session.restore(changeID: try XCTUnwrap(session.markedChanges.first??.id), pageText: saved)
         for _ in 0..<50 where restored == nil { try await Task.sleep(for: .milliseconds(50)) }
         try await Task.sleep(for: .milliseconds(100))
-        await WritingReviewWork.shared.drained()
+        await WritingReviewMarks.work.drained()
         XCTAssertTrue(try store.review(writingID: id).restorations.isEmpty, "not by a save without it")
 
         // A later save, with the writer's typing beside the restored words.
         await WritingRestoreObligations.shared.settle(writingID: id, saved: old.replacingOccurrences(of: "End", with: "The end"))
-        await WritingReviewWork.shared.drained()
+        await WritingReviewMarks.work.drained()
         let review = try store.review(writingID: id)
         XCTAssertEqual(review.restorations.count, 1)
         XCTAssertTrue(review.marks.isEmpty)
 
         // Settled once: another save records nothing more.
         await WritingRestoreObligations.shared.settle(writingID: id, saved: old)
-        await WritingReviewWork.shared.drained()
+        await WritingReviewMarks.work.drained()
         XCTAssertEqual(try store.review(writingID: id).restorations.count, 1)
     }
 
@@ -13291,11 +13347,11 @@ final class WritingReviewSessionTests: XCTestCase {
         for _ in 0..<50 where !session.restoreUnsaved { try await Task.sleep(for: .milliseconds(50)) }
         XCTAssertTrue(session.restoreUnsaved)
         XCTAssertEqual(handed, [old], "handed once, and never handed back")
-        await WritingReviewWork.shared.drained()
+        await WritingReviewMarks.work.drained()
         XCTAssertTrue(try store.review(writingID: id).restorations.isEmpty)
 
         await WritingRestoreObligations.shared.settle(writingID: id, saved: old)
-        await WritingReviewWork.shared.drained()
+        await WritingReviewMarks.work.drained()
         XCTAssertEqual(try store.review(writingID: id).restorations.map(\.restored), [""])
     }
 
@@ -13337,7 +13393,7 @@ final class WritingReviewSessionTests: XCTestCase {
             if try store.review(writingID: id).restorations.count == 1 { break }
             try await Task.sleep(for: .milliseconds(50))
         }
-        await WritingReviewWork.shared.drained()
+        await WritingReviewMarks.work.drained()
         let review = try store.review(writingID: id)
         XCTAssertEqual(review.restorations.count, 1)
         XCTAssertTrue(review.marks.isEmpty)
@@ -13366,10 +13422,10 @@ final class WritingReviewSessionTests: XCTestCase {
         session.restore(changeID: try XCTUnwrap(session.markedChanges.first??.id), pageText: saved)
         for _ in 0..<50 where !session.restoreUnsaved { try await Task.sleep(for: .milliseconds(50)) }
         session.clearAll()
-        await WritingReviewWork.shared.drained()
+        await WritingReviewMarks.work.drained()
 
         await WritingRestoreObligations.shared.settle(writingID: id, saved: first)
-        await WritingReviewWork.shared.drained()
+        await WritingReviewMarks.work.drained()
         let review = try store.review(writingID: id)
         XCTAssertEqual(review.restorations.count, 1)
         XCTAssertTrue(review.located(in: first).isEmpty, "cleared, as the clear would have")
@@ -13405,7 +13461,7 @@ final class WritingReviewSessionTests: XCTestCase {
         )
         // Saved, and still the writer's text, as it was before the restore.
         await WritingRestoreObligations.shared.settle(writingID: id, saved: saved, current: saved)
-        await WritingReviewWork.shared.drained()
+        await WritingReviewMarks.work.drained()
         XCTAssertFalse(WritingRestoreObligations.shared.isOwed(owed, for: id))
         XCTAssertTrue(try store.review(writingID: id).restorations.isEmpty)
     }
@@ -13493,7 +13549,7 @@ final class WritingReviewSessionTests: XCTestCase {
         let start = String(LampWritingReview.markStart), end = String(LampWritingReview.markEnd)
         session.restore(markedMarkdown: "One \(start)alpha\(end) two.", pageText: saved)
         for _ in 0..<50 where session.restoreRefusal == nil { try await Task.sleep(for: .milliseconds(50)) }
-        await WritingReviewWork.shared.drained()
+        await WritingReviewMarks.work.drained()
 
         XCTAssertEqual(session.restoreRefusal, WritingRestoreRefusal.moved)
         XCTAssertEqual(try store.review(writingID: id), stored)

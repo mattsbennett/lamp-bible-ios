@@ -34,6 +34,23 @@ final class XcodeProjectSourcesTests: XCTestCase {
 
     // MARK: - The guards
 
+    /// Saves, clears and restores must all join the same line in LampCore.
+    func testTheAppDoesNotDeclareItsOwnWritingReviewWork() throws {
+        let compiled = try compiledFiles(in: projectFile())
+        let app = Set(try XCTUnwrap(compiled["Lamp Bible"]))
+        let files = try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared")
+        let declaration = #"\b(?:class|struct|enum|actor|protocol|typealias)\s+`?(WritingReviewWork|Reservation|Carry)\b"#
+        var checked: Set<String> = []
+        for file in files where app.contains(file.lastPathComponent) {
+            let source = try String(contentsOf: file, encoding: .utf8)
+            for match in try capture(declaration, in: source) {
+                XCTFail("\(file.lastPathComponent) declares \(match[1]). Use LampWritingReviewWork in LampCore.")
+            }
+            checked.insert(file.lastPathComponent)
+        }
+        XCTAssertEqual(checked, app)
+    }
+
     func testNoTargetCompilesTheSameFileTwice() throws {
         let project = try projectFile()
         for (target, files) in try compiledFiles(in: project) {
@@ -156,14 +173,18 @@ final class XcodeProjectSourcesTests: XCTestCase {
     }
 
     private func swiftFileNames(under directory: String) throws -> Set<String> {
+        Set(try swiftFiles(under: directory).map(\.lastPathComponent))
+    }
+
+    private func swiftFiles(under directory: String) throws -> [URL] {
         let root = repositoryRoot.appendingPathComponent(directory, isDirectory: true)
         let walker = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil)
-        var names: Set<String> = []
+        var files: [URL] = []
         while let file = walker?.nextObject() as? URL {
-            if file.pathExtension == "swift" { names.insert(file.lastPathComponent) }
+            if file.pathExtension == "swift" { files.append(file) }
         }
-        XCTAssertFalse(names.isEmpty, "found no Swift files under \(directory) — is the path still right?")
-        return names
+        XCTAssertFalse(files.isEmpty, "found no Swift files under \(directory) — is the path still right?")
+        return files
     }
 
     private func capture(_ pattern: String, in text: String, acrossLines: Bool = false) throws -> [[String]] {

@@ -2313,7 +2313,8 @@ struct DevotionalView: View {
             // The marks' carry takes its place in line before the save waits
             // on the database: a clear asked for meanwhile comes after it.
             let previous = persistedMarkdown
-            let carry = marksReviewable ? WritingReviewWork.shared.reserveCarry(for: devotional.meta.id) : nil
+            let writingID = devotional.meta.id
+            let carry = marksReviewable ? WritingReviewMarks.saves.reserveCarry(for: writingID) : nil
             let written: ModuleDatabase.HeldWritingSave
             do {
                 written = try await ModuleSyncManager.shared.saveHeldDevotional(
@@ -2344,7 +2345,7 @@ struct DevotionalView: View {
             }
             saveLine.stored(snapshot, as: committed)
             if let carry {
-                if let previous { WritingReviewWork.shared.carry(carry, from: previous, to: savedMarkdown, savedAs: committed) } else { carry.reservation.giveUp() }
+                WritingReviewMarks.carry(carry, for: writingID, from: previous, to: savedMarkdown, savedAs: committed)
             }
             // Not back over a save as the view went, made while this one
             // wrote, of newer text. The saved text is each write's own, set
@@ -2437,7 +2438,7 @@ struct DevotionalView: View {
         let previous = persistedMarkdown
         persistedMarkdown = markdownContent
         // In line before the write, as a save's carry always is.
-        let carry = marksReviewable ? WritingReviewWork.shared.reserveCarry(for: devotional.meta.id) : nil
+        let carry = marksReviewable ? WritingReviewMarks.saves.reserveCarry(for: devotional.meta.id) : nil
 
         // Kept, so what depends on it (asking the assistant) can wait for it.
         let devToSave = devotional
@@ -2519,7 +2520,7 @@ struct DevotionalView: View {
     nonisolated private static func writeAsTheViewGoes(
         _ devToSave: Devotional, keptMarkdown: String, moduleId modId: String, base: Int?,
         keptCopy: WritingSaveLine.KeptCopy?,
-        previous: String?, carry: WritingReviewWork.Carry?,
+        previous: String?, carry: LampWritingReviewWork.Carry?,
         stored: @escaping @MainActor (Int) -> Void,
         failed: @escaping @MainActor () -> Void,
         kept: @escaping @MainActor (WritingSaveLine.KeptCopy) -> Void
@@ -2548,7 +2549,9 @@ struct DevotionalView: View {
                         await MainActor.run {
                             stored(committed)
                             if let carry {
-                                if let previous { WritingReviewWork.shared.carry(carry, from: previous, to: keptMarkdown, savedAs: committed) } else { carry.reservation.giveUp() }
+                                WritingReviewMarks.carry(
+                                    carry, for: devToSave.meta.id, from: previous, to: keptMarkdown, savedAs: committed
+                                )
                             }
                             // The writer's text unknown: this view is going,
                             // and another may hold a restore it never saw.
