@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import LampCore
 import UIKit
@@ -26,17 +27,18 @@ final class WritingReviewTexts {
     }
 }
 
-/// Saves, clears and restores share one line. Hold the app open from the
-/// moment each joins it, including the wait for a save to commit.
+/// Hold the app open for work on the save line, including the wait for a
+/// save to commit, and for the session's writes, which take their own hold.
 @MainActor
 enum WritingReviewMarks {
-    static let work = LampWritingReviewWork {
+    static func hold() -> @MainActor () -> Void {
         let background = UIApplication.shared.beginBackgroundTask(withName: "Review marks")
         return {
             if background != .invalid { UIApplication.shared.endBackgroundTask(background) }
         }
     }
 
+    static let work = LampWritingReviewWork(hold: hold)
     static let saves = LampWritingReviewWork.Saves(work: work, texts: WritingReviewTexts.shared.texts)
 
     /// Take the texts known when the save commits. A body brought by sync
@@ -88,8 +90,9 @@ extension LampWritingReview.Change {
 ///
 /// A restore keeps the place in line it took before the page made it, and
 /// is recorded there: ahead of its save's carry, which then carries a mark
-/// it makes on unread words it put back, and of a clear asked for since,
-/// which a mark made after it would undo.
+/// it makes on unread words it put back. Prose clears run independently,
+/// so a clear while the page applies the restore or while it is owed
+/// suppresses that mark.
 @MainActor
 final class WritingRestoreObligations {
     static let shared = WritingRestoreObligations()
@@ -106,9 +109,8 @@ final class WritingRestoreObligations {
         let known: [String]
         /// Its place in line, until spent or given up.
         var place: LampWritingReviewWork.Reservation?
-        /// Every mark was cleared while it was owed: its record doesn't mark
-        /// unread words it put back, which that clear answered.
-        var clearedSince = false
+        /// A clear since the press answered the unread words it put back.
+        var clearedSince: Bool
         /// Its passages not yet recorded, by mark: a save may hold some and
         /// not others, and each is written down as one holds it.
         var pending: Set<UUID>
@@ -122,12 +124,34 @@ final class WritingRestoreObligations {
 
     private var owed: [String: [Owed]] = [:]
 
+    /// A clear can land while the page is still applying the edit, before
+    /// anything is owed. Each editor's press has its own start.
+    fileprivate final class Press {
+        let writingID: String
+        var cleared = false
+
+        init(_ writingID: String) { self.writingID = writingID }
+    }
+
+    private var presses: [Press] = []
+
+    fileprivate func pressing(_ writingID: String) -> Press {
+        let press = Press(writingID)
+        presses.append(press)
+        return press
+    }
+
+    fileprivate func finished(_ press: Press) {
+        presses.removeAll { $0 === press }
+    }
+
     /// Owed from now. The passages of one owed before that this one puts
     /// back too (made again after an undo, say) are this one's now.
     @discardableResult
     func owe(
         _ plan: LampWritingReview.RestorePlan, from base: String, to restored: String,
-        carryingFrom known: [String], in place: LampWritingReviewWork.Reservation?, for writingID: String
+        carryingFrom known: [String], in place: LampWritingReviewWork.Reservation?, for writingID: String,
+        clearedSince: Bool = false
     ) -> UUID {
         let marks = Set(plan.marks)
         var pending = owed[writingID, default: []]
@@ -139,7 +163,7 @@ final class WritingRestoreObligations {
         pending.removeAll { $0.pending.isEmpty }
         let restore = Owed(
             id: UUID(), plan: plan, base: base, restored: restored, known: known, place: place,
-            pending: Set(plan.marks)
+            clearedSince: clearedSince, pending: marks
         )
         pending.append(restore)
         for dropped in pending.dropLast(Self.kept) { dropped.place?.giveUp() }
@@ -151,8 +175,9 @@ final class WritingRestoreObligations {
         owed[writingID]?.contains { $0.id == id } ?? false
     }
 
-    /// Every mark of the writing was cleared.
-    func clearedAll(for writingID: String) {
+    /// A passage or the whole writing was marked as reviewed.
+    func cleared(for writingID: String) {
+        for press in presses where press.writingID == writingID { press.cleared = true }
         guard let pending = owed[writingID] else { return }
         owed[writingID] = pending.map { restore in
             var restore = restore
@@ -312,16 +337,8 @@ enum WritingRestoreRefusal {
     }
 }
 
-/// The review marks of the writing a view has open (`LampWritingReview`):
-/// what's drawn, how many passages are still to read, and the writer's
-/// clears. One per writing view, held apart from the view so none of this
-/// is worked out in its body, which is on the typing path. As on the Mac
-/// (WritingReviewSession), whose shape this keeps.
-///
-/// The marks file is read again when its date moves (a turn on the Mac
-/// marked something, or another device's clears arrived by sync), checked
-/// about once a second while the writing is open and at once when sync says
-/// so. What to draw is worked out off the main actor, once the text settles.
+/// One per editor. Core follows and draws the marks. The phone delivers
+/// them to the page and records restores through the writing's own save.
 @MainActor
 final class WritingReviewSession: ObservableObject {
     /// How many passages are still to read, places words were taken out
@@ -367,83 +384,79 @@ final class WritingReviewSession: ObservableObject {
     /// save, and the page refuse the second's text.
     private var restoring = false
 
-    private var writingID: String?
-    /// One of the writing's files, followed in place of its prose.
-    private var document: String?
-    /// Counts each follow, so a reload from one superseded (marks turned
-    /// off on leaving Edit) isn't drawn.
-    private var following = 0
-    private var store: LampWritingReviewStore?
-    private var review: LampWritingReview?
-    private var text = ""
-    private var fileDate: Date?
-    private var settleTask: Task<Void, Never>?
-    private var drawGeneration = 0
-    /// The marks are owed to the page (it refused the last set, or took a
-    /// passage's marks off itself), so the next draw sends them. Counted,
-    /// so a draw begun before a newer ask settles only what it began with.
-    private var needsResend: Bool {
-        get { resendAsked > resendSent }
-        set { if newValue { resendAsked += 1 } else { resendSent = resendAsked } }
+    let engine: LampWritingReviewSession
+    private let root: URL
+    private let work: LampWritingReviewWork
+    private let texts: LampWritingReviewTexts
+    private let notices: AnyCancellable
+    private var status: LampWritingReviewSession.ReadStatus = .off
+
+    convenience init() {
+        self.init(
+            root: LibrarySyncPass.reviewStore.rootURL, work: WritingReviewMarks.work,
+            texts: WritingReviewTexts.shared.texts, cleared: WritingRestoreObligations.shared.cleared(for:),
+            onWrite: WritingReviewMarks.marksChanged
+        )
     }
-    private var resendAsked = 0
-    private var resendSent = 0
-    /// The text a refused set of marks was last sent again for. Refused
-    /// again for the same text, they wait for the text to change.
-    private var resentFor: String?
 
-    static let checkInterval: Duration = .seconds(1)
-    static let settleDelay: Duration = .milliseconds(300)
-
-    /// Keeps the writing's marks current until the task is cancelled: the
-    /// view's `.task(id:)`, keyed on the writing and on whether marks are
-    /// shown at all. Shown off, everything is cleared and nothing is read.
-    /// `document`: one of the writing's files, whose own marks are followed,
-    /// rather than the writing's prose.
-    func follow(writingID: String, document: String? = nil, text: String, isShown: Bool) async {
-        // Nothing drawn for the writing before may land now.
-        settleTask?.cancel()
-        drawGeneration += 1
-        self.writingID = writingID
-        self.document = document
-        following += 1
-        let follow = following
-        self.text = text
-        WritingReviewTexts.shared.remember(text, for: writingID, document: document)
-        review = nil
-        fileDate = nil
-        needsResend = false
-        resentFor = nil
-        store = isShown ? LibrarySyncPass.reviewStore : nil
-        publish(count: 0, marked: nil, changes: [], sendsMarks: true)
-        guard isShown else { return }
-        let changes = NotificationCenter.default.notifications(named: .writingReviewsDidChange)
-        // Sync's word, as it lands, alongside the steady check.
-        let listening = Task { [weak self] in
-            for await _ in changes {
-                guard let self else { return }
-                await self.reloadIfMoved(for: follow)
+    init(
+        root: URL, work: LampWritingReviewWork, texts: LampWritingReviewTexts,
+        cleared: @escaping @MainActor (String) -> Void, onWrite: @escaping @MainActor () -> Void,
+        hold: @escaping LampWritingReviewSession.Hold = WritingReviewMarks.hold,
+        sleep: @escaping LampWritingReviewSession.Sleep = { try await Task.sleep(for: $0) }
+    ) {
+        self.root = root
+        self.work = work
+        self.texts = texts
+        engine = LampWritingReviewSession(
+            work: work, texts: texts, hold: hold,
+            clearing: { place, _ in
+                if place.document == nil { cleared(place.writingID) }
+                return { _ in }
+            },
+            didWrite: { place in
+                onWrite()
+                // The Files list reads the document counts again on this.
+                if place.document != nil {
+                    NotificationCenter.default.post(name: .writingReviewsDidChange, object: nil)
+                }
+            },
+            sleep: sleep
+        )
+        // Wake the follow's own poll so a notice can't race it with a second read.
+        notices = NotificationCenter.default.publisher(for: .writingReviewsDidChange)
+            .sink { @Sendable [weak engine] _ in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated { engine?.checkNow() }
+                } else {
+                    Task { @MainActor in engine?.checkNow() }
+                }
             }
-        }
-        defer { listening.cancel() }
-        while !Task.isCancelled {
-            await reloadIfMoved(for: follow)
-            try? await Task.sleep(for: Self.checkInterval)
-        }
+        engine.onShown = { [weak self] in self?.publish($0) }
     }
 
-    /// The writing's text moved: what to draw is worked out again once it
-    /// settles. The page isn't sent the marks again for it, unless it
-    /// refused the last ones.
+    func follow(writingID: String, document: String? = nil, text: String, isShown: Bool) async {
+        await engine.follow(
+            writingID: writingID, document: document, text: text, libraryRootURL: root, isShown: isShown
+        )
+    }
+
     func textChanged(_ text: String) {
-        guard text != self.text else { return }
-        self.text = text
-        guard review != nil else { return }
-        scheduleDraw()
+        engine.textChanged(text)
     }
 
-    /// The page couldn't place the marks it was sent: its text wasn't this
-    /// one. They go again once the text settles.
+    private func publish(_ shown: LampWritingReviewSession.Shown) {
+        status = shown.status
+        if count != shown.count { count = shown.count }
+        guard let delivery = shown.delivery else { return }
+        markedMarkdown = delivery.markedMarkdown
+        markedChanges = delivery.changes
+        let restorable = delivery.changes.contains { $0 != nil }
+        if canRestore != restorable { canRestore = restorable }
+        if markedMarkdown == nil { marksDrawn() }
+        onMarksChanged?(markedMarkdown, markedChanges)
+    }
+
     /// The page drew some of the marks and couldn't place `unshown`.
     func marksPartlyDrawn(unshown: Int) {
         if unshownMarks != unshown { unshownMarks = unshown }
@@ -457,213 +470,128 @@ final class WritingReviewSession: ObservableObject {
         // Refused whole: the page's text wasn't this one's, so what it
         // couldn't place before says nothing about the marks resent.
         if unshownMarks != 0 { unshownMarks = 0 }
-        needsResend = true
-        guard resentFor != text else { return }
-        resentFor = text
-        scheduleDraw()
+        engine.marksRejected()
     }
 
-    /// The page's marks may no longer say what can be put back (an undo
-    /// took its text back to words a change was made in), so they go again
-    /// once the text settles.
     func refreshMarks() {
-        needsResend = true
-        resentFor = nil
-        scheduleDraw()
+        engine.marksStale()
     }
 
     // MARK: - Clearing
 
-    /// Made in `text` with the marks carried there, changing only the marks
-    /// it touches (`clearing(_:in:carryingFrom:)`): `text` can be a moment
-    /// behind the latest marks, and carried whole into it, a mark with no
-    /// words there would be retired by a clear of some other passage.
-    private func clear(range: NSRange, in text: String, writingID: String, answersPage: Bool = false, answerIn pageText: String? = nil) {
-        WritingReviewTexts.shared.remember(text, for: writingID, document: document)
-        let known = WritingReviewTexts.shared.known(for: writingID, document: document)
-        change(answersPage: answersPage, answerIn: pageText ?? text, heldAtPress: self.text) { $0.clearing(range, in: text, carryingFrom: known) }
-    }
-
-    /// Clears the range the page marked in the Markdown it sent.
-    ///
-    /// Where that's the writing as held here, the clear is made in it.
-    /// Otherwise the page was ahead or behind (typed into within the
-    /// editor's report of it, or pressed before new marks reached it), and
-    /// the clear is made in the page's own text, `pageText`, sent unmarked
-    /// beside the marked: that text is then known, so the next draw and
-    /// save carry the clear on from it. None waits on a report that may
-    /// never match.
-    ///
-    /// Never made in the marked Markdown with its markers taken out: a
-    /// marker can change how the page writes what's round it, so that's
-    /// text the page never held. A page that sends no text of its own clears
-    /// only where it matches the writing here. As on the Mac.
-    ///
-    /// `answersPage`: the page has already taken the passage's marks off
-    /// (a ✓ pressed there), so the clear is answered with the marks as they
-    /// stand however it goes (`resendMarks`). Not for the selection's
-    /// action, which takes nothing off the page.
-    ///
-    /// `wholeBlock`: a block's own ✓, as against a selection. The page
-    /// draws a line's syntax apart from the block's words, so its ✓ asks for
-    /// the words alone; it reaches to the line's ends over that syntax, a
-    /// footnote's `[^1]:` and the emphasis the words open and close with, or
-    /// a passage running through the label kept a sliver no ✓ could clear
-    /// (owner, 2026-11-26; core's `wholeBlock`). A selection never reaches.
-    /// As on the Mac.
+    /// A block's ✓ takes marks off the page at once and needs an answer
+    /// even if nothing changed. A selection leaves the page alone.
+    @discardableResult
     func clear(
         markedMarkdown marked: String, pageText: String? = nil, answersPage: Bool = false, wholeBlock: Bool = false
-    ) {
-        guard let writingID else { return }
-        func asked(_ range: NSRange, of text: String) -> NSRange {
-            wholeBlock
-                ? LampWritingReviewMarkdown.wholeBlock(range, of: text)
-                : LampWritingReviewMarkdown.takingInSyntax(range, of: text)
-        }
-        if let range = LampWritingReview.markedRange(in: marked, of: text) {
-            // Answered in the page's own text where it sent one: matched
-            // here across markup it wrote differently, it can still be
-            // ahead.
-            clear(
-                range: asked(range, of: text), in: text, writingID: writingID,
-                answersPage: answersPage, answerIn: pageText
-            )
-        } else if let pageText, let range = LampWritingReview.markedRange(in: marked, of: pageText) {
-            // The page's text is ahead of (or behind) the one held here:
-            // the answer is drawn in it, so marks the page moved for typing
-            // not yet reported aren't put back where they were. The text
-            // held stays the editor's last report.
-            clear(range: asked(range, of: pageText), in: pageText, writingID: writingID, answersPage: answersPage)
-        } else if answersPage {
-            // Placed nowhere: the page has already taken the passage's
-            // marks off, so it's sent back what stands, in its own text
-            // where it sent one.
-            resendMarks(in: pageText)
-        }
+    ) -> LampWritingReviewSession.Write? {
+        engine.clear(markedMarkdown: marked, pageText: pageText, wholeBlock: wholeBlock, answersPage: answersPage)
     }
 
-    /// The marks drawn and sent to the page now, whether or not the record
-    /// changed. The page takes a ✓'s marks off at once, cut to what
-    /// `clearing` keeps; at a block's edge (a heading's `#`, a fence, a
-    /// blank line) it can't always tell, so every clear it makes is answered
-    /// with the marks as they stand, which puts back anything it took off
-    /// that the record keeps. As on the Mac.
-    private func resendMarks(in pageText: String? = nil) {
-        needsResend = true
-        draw(sendsMarks: true, in: pageText)
-    }
-
-    func clearAll() {
-        if let writingID, document == nil { WritingRestoreObligations.shared.clearedAll(for: writingID) }
-        change { $0.clearingAll() }
+    @discardableResult
+    func clearAll() -> LampWritingReviewSession.Write? {
+        engine.clearAll()
     }
 
     // MARK: - Restoring
 
-    /// Puts back the change the page's preview showed, by its id: exactly
-    /// the marks it names, found in the page's own text (`pageText`), the
-    /// text the press was made in, or else in the writing as held here.
-    /// Never by a range the page marked, which a link round the change
-    /// would widen to take a change beside it too.
-    func restore(changeID: String, pageText: String?) {
-        let wanted = LampWritingReview.Change.marks(in: changeID)
-        guard !wanted.isEmpty else { return }
-        restore(in: pageText ?? text) { live, base in
-            switch live.restoring(marks: wanted, in: base) {
-            case let .plan(plan): .plan(plan)
-            case .notKept: .refused(WritingRestoreRefusal.notKept)
-            // A change named that's gone, or holds another between its
-            // marks: the words have moved since it was offered.
-            case .notExact, .nothingTouched: .refused(WritingRestoreRefusal.edited)
+    private enum Planned {
+        case plan(LampWritingReviewSession.PageRestore)
+        case refused(String)
+    }
+
+    /// A preview names its own marks. A range widened to a whole link by
+    /// the page could take the change beside it too.
+    @discardableResult
+    func restore(changeID: String, pageText: String?) -> Task<Void, Never>? {
+        guard !LampWritingReview.Change.marks(in: changeID).isEmpty else { return nil }
+        return restore(in: pageText ?? engine.text) { engine in
+            guard let restore = await engine.pageRestore(ids: changeID, pageText: pageText) else {
+                return .refused(WritingRestoreRefusal.edited)
             }
+            return .plan(restore)
         }
     }
 
-    /// Puts back every change the range the page marked touches, or none
-    /// (`restoring(_:in:)`): for the selection, where the writer chose the
-    /// range themselves.
-    func restore(markedMarkdown marked: String, pageText: String?) {
+    /// A selection asks for every change it touches, or none.
+    @discardableResult
+    func restore(markedMarkdown marked: String, pageText: String?) -> Task<Void, Never>? {
         let base: String
         let range: NSRange
         if let pageText, let found = LampWritingReview.markedRange(in: marked, of: pageText) {
             base = pageText
-            range = LampWritingReviewMarkdown.takingInSyntax(found, of: pageText)
-        } else if let found = LampWritingReview.markedRange(in: marked, of: text) {
-            base = text
-            range = LampWritingReviewMarkdown.takingInSyntax(found, of: text)
+            range = found
+        } else if let found = LampWritingReview.markedRange(in: marked, of: engine.text) {
+            base = engine.text
+            range = found
         } else {
-            return refuseRestore(WritingRestoreRefusal.moved)
+            refuseRestore(WritingRestoreRefusal.moved)
+            return nil
         }
-        restore(in: base) { live, base in
-            let outcome = live.restoring(range, in: base)
-            if case let .plan(plan) = outcome { return .plan(plan) }
-            return .refused(WritingRestoreRefusal.text(for: outcome, selecting: range) ?? WritingRestoreRefusal.edited)
+        return restore(in: base) { engine in
+            guard let outcome = await engine.restoring(range, in: base) else {
+                return .refused(WritingRestoreRefusal.moved)
+            }
+            guard case let .plan(plan) = outcome else {
+                let asked = LampWritingReviewMarkdown.takingInSyntax(range, of: base)
+                return .refused(WritingRestoreRefusal.text(for: outcome, selecting: asked) ?? WritingRestoreRefusal.edited)
+            }
+            return .plan(.init(base: base, restored: plan.applied(to: base), plan: plan))
         }
     }
 
-    private enum Planned: Sendable {
-        case plan(LampWritingReview.RestorePlan)
-        case refused(String)
-    }
-
-    /// Plans a restore in `base` with the marks carried there, then has the
-    /// page make the edit itself, so it undoes as any edit does and nothing
-    /// typed meanwhile is written over: it refuses if its text has moved on
-    /// from `base`. Once it has, the restore is owed and the writing saved:
-    /// it's recorded when a save commits a text that holds it. Not put back
-    /// where that save fails: the writer is told it isn't recorded yet, and
-    /// the restore stays theirs to undo.
-    ///
-    /// The app is held open in the background until then, so quitting
-    /// between the press and the save doesn't leave it made and unsaved.
+    /// The page makes the edit itself, so the writer can undo it and
+    /// nothing typed meanwhile is overwritten. Hold the app open through
+    /// the save and keep the restore owed if that save fails.
     private func restore(
-        in base: String,
-        planning: @escaping @Sendable (LampWritingReview, String) -> Planned
-    ) {
-        guard !restoring, let writingID, store != nil, let review, let applyRestore else { return }
+        in base: String, planning: @escaping @MainActor (LampWritingReviewSession) async -> Planned
+    ) -> Task<Void, Never>? {
+        guard !restoring, status != .off, let key = engine.key, let applyRestore else { return nil }
         restoring = true
-        WritingReviewTexts.shared.remember(base, for: writingID, document: document)
-        let known = WritingReviewTexts.shared.known(for: writingID, document: document)
+        let press = key.document == nil ? WritingRestoreObligations.shared.pressing(key.writingID) : nil
+        engine.holds(base)
+        let known = texts.known(for: key)
         let background = UIApplication.shared.beginBackgroundTask(withName: "Restore wording")
-        Task { [weak self] in
-            await self?.restore(
-                in: base, writingID: writingID, review: review, known: known,
-                applyRestore: applyRestore, planning: planning
-            )
-            self?.restoring = false
-            if background != .invalid { UIApplication.shared.endBackgroundTask(background) }
+        return Task { [weak self] in
+            defer {
+                if let press { WritingRestoreObligations.shared.finished(press) }
+                self?.restoring = false
+                if background != .invalid { UIApplication.shared.endBackgroundTask(background) }
+            }
+            guard let self, engine.key == key else { return }
+            let planned = await planning(engine)
+            guard engine.key == key else { return }
+            switch planned {
+            case .refused(let why): refuseRestore(why)
+            case .plan(let restore):
+                await makeRestore(restore, for: key, known: known, press: press, applyRestore: applyRestore)
+            }
         }
     }
 
-    private func restore(
-        in base: String, writingID: String, review: LampWritingReview, known: [String],
-        applyRestore: @MainActor (String, String) async -> String?,
-        planning: @escaping @Sendable (LampWritingReview, String) -> Planned
+    private func makeRestore(
+        _ restore: LampWritingReviewSession.PageRestore, for key: LampWritingReviewPlace, known: [String],
+        press: WritingRestoreObligations.Press?,
+        applyRestore: @MainActor (String, String) async -> String?
     ) async {
-        let document = self.document
-        let planned = await Task.detached(priority: .userInitiated) {
-            planning(review.carryingToText(base, from: known), base)
-        }.value
-        guard self.writingID == writingID, self.document == document else { return }
-        guard case let .plan(plan) = planned else {
-            if case let .refused(why) = planned { refuseRestore(why) }
-            return
-        }
-        // A place in line taken before the edit, so the save that follows
-        // carries after the record, and a clear asked for meanwhile comes
-        // after it too.
-        let place = WritingReviewMarks.work.reserve()
-        guard let restored = await applyRestore(plan.applied(to: base), base) else {
+        let writingID = key.writingID
+        let base = restore.base
+        let plan = restore.plan
+        // Reserve before the page edits, ahead of its save's carry and
+        // any later clear of the same document.
+        let place = work.reserve()
+        let save = saveRestoredDocument
+        let saveProse = saveRestored
+        guard let restored = await applyRestore(restore.restored, base) else {
             place.giveUp()
-            if self.writingID == writingID { refuseRestore(WritingRestoreRefusal.moved) }
+            if engine.key == key { refuseRestore(WritingRestoreRefusal.moved) }
             return
         }
-        WritingReviewTexts.shared.remember(restored, for: writingID, document: document)
-        if document != nil {
-            // A file: written and recorded as one, not owed to a save, in the
-            // place taken before the edit, so a clear asked for meanwhile is
-            // made after it, and clears what it marks.
-            let save = saveRestoredDocument
+        // Once the page made the edit it belongs to the original place,
+        // even if the editor has since followed another document.
+        if engine.key == key { engine.holds(restored) }
+        else { texts.remember(restored, for: key) }
+        if key.document != nil {
             let saved = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
                 let filled = place.fill {
                     let done = await save?(plan, base, restored, known) ?? false
@@ -671,20 +599,21 @@ final class WritingReviewSession: ObservableObject {
                 }
                 if !filled { continuation.resume(returning: false) }
             }
-            if !saved, self.writingID == writingID, self.document == document { restoreUnsaved = true }
+            if !saved, engine.key == key { restoreUnsaved = true }
             return
         }
         // Owed before the save is asked for, so whichever save holds it first
         // records it: recorded in the file it was planned from, though marks
         // are turned off meanwhile, since the edit is made.
         let owed = WritingRestoreObligations.shared.owe(
-            plan, from: base, to: restored, carryingFrom: known, in: place, for: writingID
+            plan, from: base, to: restored, carryingFrom: known, in: place, for: writingID,
+            clearedSince: press?.cleared ?? false
         )
-        let saved = await saveRestored?() ?? false
+        let saved = await saveProse?() ?? false
         guard WritingRestoreObligations.shared.isOwed(owed, for: writingID) else { return }
         // Not recorded by its own save: the line doesn't wait on it.
         WritingRestoreObligations.shared.release(owed, for: writingID)
-        if !saved, self.writingID == writingID { restoreUnsaved = true }
+        if !saved, engine.key == key { restoreUnsaved = true }
     }
 
     /// The selection stood in no change, as the page has them.
@@ -696,163 +625,6 @@ final class WritingReviewSession: ObservableObject {
     /// still offered that can't be put back is offered no longer.
     private func refuseRestore(_ why: String) {
         restoreRefusal = why
-        needsResend = true
-        scheduleDraw()
-    }
-
-    // MARK: - Internals
-
-    /// Changes the marks file in line with the saves' carries, off the main
-    /// actor, and takes up what was written, with the file's date read under
-    /// the same lock.
-    /// `answersPage`: made for a clear the page has already drawn, so the
-    /// marks are sent back however it went (`resendMarks`): written, the
-    /// same as before, or not written at all.
-    private func change(
-        answersPage: Bool = false, answerIn pressText: String? = nil, heldAtPress: String? = nil,
-        _ edit: @escaping @Sendable (LampWritingReview) -> LampWritingReview) {
-        guard let store, let writingID else { return }
-        let document = self.document
-        WritingReviewMarks.work.run { [weak self] in
-            // Answered in the text the press was made in, unless the editor
-            // has reported a newer one since: that's the page's now.
-            @MainActor func answerText(_ session: WritingReviewSession) -> String? {
-                session.text == heldAtPress ? pressText : nil
-            }
-            guard let written = try? store.updating(writingID: writingID, document: document, edit) else {
-                guard answersPage else { return }
-                await MainActor.run {
-                    guard let self, self.writingID == writingID, self.document == document, self.store != nil else { return }
-                    self.resendMarks(in: answerText(self))
-                }
-                return
-            }
-            await MainActor.run {
-                WritingReviewMarks.marksChanged()
-                // A file's counts are shown in the Files list, which reads them
-                // again on this.
-                if document != nil { NotificationCenter.default.post(name: .writingReviewsDidChange, object: nil) }
-                // Not for a writing left since, nor once marks were turned off.
-                guard let self, self.writingID == writingID, self.document == document, self.store != nil else { return }
-                // Drawn if the record moved; answered either way. Owed
-                // from here, so typing settling before the draw lands
-                // doesn't make it a count only.
-                if answersPage { self.needsResend = true }
-                let answerIn = answersPage ? answerText(self) : nil
-                if !self.apply(written.review, date: written.modified, in: answerIn), answersPage {
-                    self.resendMarks(in: answerIn)
-                }
-            }
-        }
-    }
-
-    /// Reads the marks file again if its date has moved since it was last
-    /// read: the record and its date together, under the file's lock, so a
-    /// write can never be taken for the one before it.
-    private func reloadIfMoved(for follow: Int) async {
-        guard following == follow, let store, let writingID else { return }
-        let document = self.document
-        let read = await Task.detached(priority: .utility) {
-            try? store.snapshot(writingID: writingID, document: document)
-        }.value
-        guard let read, read.modified != fileDate, self.writingID == writingID, self.document == document,
-              following == follow, self.store != nil, !Task.isCancelled else { return }
-        apply(read.modified == nil ? nil : read.review, date: read.modified)
-    }
-
-    /// Whether it drew: not when the record is as it was.
-    @discardableResult
-    private func apply(_ review: LampWritingReview?, date: Date?, in drawnText: String? = nil) -> Bool {
-        fileDate = date
-        guard review != self.review else { return false }
-        self.review = review
-        draw(sendsMarks: true, in: drawnText)
-        return true
-    }
-
-    private func scheduleDraw() {
-        settleTask?.cancel()
-        settleTask = Task { [weak self] in
-            try? await Task.sleep(for: Self.settleDelay)
-            guard !Task.isCancelled, let self else { return }
-            if let writingID = self.writingID {
-                WritingReviewTexts.shared.remember(self.text, for: writingID, document: self.document)
-            }
-            // Sent too while none are shown and some stand: marks that placed
-            // nowhere in the text before (a newer body arrived) may place in
-            // this one. All cleared, nothing goes to the page each settle.
-            let unplaced = self.markedMarkdown == nil && self.review?.isEmpty == false
-            self.draw(sendsMarks: self.needsResend || unplaced)
-        }
-    }
-
-    /// `drawnText`: the page's own text, for an answer to its clear, where
-    /// it isn't the one held here; the count is then drawn again from the
-    /// held text, which stays the editor's last report.
-    private func draw(sendsMarks: Bool, in drawnText: String? = nil) {
-        drawGeneration += 1
-        let generation = drawGeneration
-        let asked = resendAsked
-        guard let review, !review.isEmpty else {
-            publish(count: 0, marked: nil, changes: [], sendsMarks: sendsMarks, settling: asked)
-            return
-        }
-        let text = drawnText ?? self.text
-        // Drawn from the marks carried into the text as it is now, each from
-        // the text it's anchored in: typed into since they were saved, a
-        // marked passage would otherwise be found nowhere until the next save
-        // carries it.
-        let known = writingID.map { WritingReviewTexts.shared.known(for: $0, document: document) } ?? []
-        Task { [weak self] in
-            let drawn = await Task.detached(priority: .userInitiated) {
-                let live = review.carryingToText(text, from: known)
-                // Only the count while typing: nothing to place, nor what
-                // could be put back.
-                guard sendsMarks else { return (live.passageCount(in: text), String?.none, [LampWritingReview.Change?]()) }
-                // Everything drawn from one finding of the marks (core's
-                // `drawing(in:)`), not each from its own. Placed where the
-                // Markdown still reads as it did, each passage's place
-                // written after its marker, which the page pairs `changes`
-                // by: placing can put two in another order.
-                let drawing = live.drawing(in: text)
-                let marked = drawing.markedMarkdown.map { LampWritingReviewMarkdown.drawable($0) }
-                let changes = marked == nil ? [] : drawing.changes
-                // Passages as drawn, not marks, as the Mac counts them: see
-                // `passageCount`.
-                return (drawing.passageCount, marked, changes)
-            }.value
-            guard let self, self.drawGeneration == generation else { return }
-            // An answer drawn in the page's text where the text held here
-            // has since moved: drawn and sent again in the held one once it
-            // settles, which the editor's report moves on to. None sent
-            // from the page's text: the page takes no marks at all without
-            // checking its text, and the newer one may hold some.
-            let snapshotMoved = drawnText != nil && text != self.text
-            if snapshotMoved {
-                self.needsResend = true
-                self.scheduleDraw()
-                if drawn.1 == nil { return }
-            }
-            self.publish(count: drawn.0, marked: drawn.1, changes: drawn.2, sendsMarks: sendsMarks, settling: asked)
-        }
-    }
-
-    /// `settling`: the asks to resend made before the draw began, which a
-    /// sending draw has answered. Owed no longer only once sent: a draw
-    /// overtaken by another (typing settling, a count only) leaves them
-    /// owed, and one asked for during the draw is still owed after it.
-    private func publish(
-        count: Int, marked: String?, changes: [LampWritingReview.Change?], sendsMarks: Bool, settling asked: Int? = nil
-    ) {
-        if self.count != count { self.count = count }
-        if sendsMarks {
-            resendSent = max(resendSent, asked ?? resendAsked)
-            markedMarkdown = marked
-            markedChanges = changes
-            if marked == nil, unshownMarks != 0 { unshownMarks = 0 }
-            let restorable = changes.contains { $0 != nil }
-            if canRestore != restorable { canRestore = restorable }
-            onMarksChanged?(marked, changes)
-        }
+        engine.marksStale()
     }
 }

@@ -2310,8 +2310,9 @@ struct DevotionalView: View {
                 }
             }
 
-            // The marks' carry takes its place in line before the save waits
-            // on the database: a clear asked for meanwhile comes after it.
+            // Reserve the carry before waiting on the database so a turn's
+            // draft taken in meanwhile is marked after the carry. Prose
+            // clears run outside this line.
             let previous = persistedMarkdown
             let writingID = devotional.meta.id
             let carry = marksReviewable ? WritingReviewMarks.saves.reserveCarry(for: writingID) : nil
