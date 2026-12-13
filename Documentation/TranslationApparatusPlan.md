@@ -41,12 +41,10 @@ core's translation track (T6, its decoder, T7).
 
 `ChapterTextView` takes:
 
-- `markers: [Int: [ReaderMarker]]`: verse ref to markers, each with `kind`
-  (`.footnote` or `.crossReference`), `index` (into the verse apparatus's
-  `footnoteReferences` or `crossReferences`, as core's
-  `LampVerseLayout.Mark.index`), `utf16Offset` (UTF-16 into `verse.text`)
-  and `label` (a cross-reference's printed label, nil for a dagger; not read
-  for a footnote).
+- `markers: [Int: [LampReaderFootnoteMarks.Insertion]]` holds core's
+  insertions by verse ref, last marker first. Each has a UTF-16 `location`
+  in the verse, its `order` in the drawn text, its `label` and the `kind`
+  and stored `index` that identify the note a tap opens.
 - `showsCrossReferenceMarkers: Bool`, default true.
 - `onShowNote: (ReaderNoteID) -> Bool`: true when a note opened, which
   marks the tapped marker until `.lampLookedUpWordDismissed`.
@@ -62,11 +60,15 @@ under the load's generation guard. Per verse:
    `cross_references_json` as stored text only (item 2). A missing or
    malformed column is none; a footnote no reference names is core's to
    place, at the verse's end.
-2. `LampVerseLayout.runs(_:lines:indent:stanzaBreak:apparatus:)` with the
-   verse's usable poetry lines, flattened over `Run.marks`: a mark at a
-   line's start is drawn at the end of the line before, one inside a
-   Character at its end. Each becomes `ReaderMarker(kind:, index:,
-   utf16Offset: offsets.utf16Offset(ofScalar: mark.offset), label:)`.
+2. `LampReaderVerseLayout(verse:apparatus:)` uses the verse's stored tags
+   to read old Character offsets and the same explicit poetry lines the
+   phone draws. Its `insertions()` numbers footnotes in reading order.
+   Where markers meet, footnotes precede cross-references and each kind
+   keeps its stored order.
+
+`ReaderMarkerDrawing` hides cross-references when requested, then uses
+`LampReaderFootnoteMarks.groupLeads` to find markers that still share a
+place in right-to-left text.
 
 `ReaderChapterApparatus.note(for:)` resolves a tapped marker from what the
 app holds.

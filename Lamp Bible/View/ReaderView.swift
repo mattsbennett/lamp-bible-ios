@@ -412,9 +412,8 @@ struct ChapterTextView: UIViewRepresentable {
     /// Verse currently being read aloud, highlighted so you can follow along.
     /// Deliberately absent from `buildKey()` — see `applySpokenVerse`.
     var spokenVerseId: Int? = nil
-    /// Each verse's footnote and cross-reference markers, by verse ref
-    /// (`ReaderMarker`). None draws the verses as before.
-    var markers: [Int: [ReaderMarker]] = [:]
+    /// Core's insertions in each verse, by verse ref.
+    var markers: [Int: [LampReaderFootnoteMarks.Insertion]] = [:]
     /// Draws cross-reference markers; footnotes are drawn either way.
     var showsCrossReferenceMarkers = ReaderMarkerSettings.showsCrossReferencesByDefault
     /// A marker tapped: true when its note opened, which marks the marker
@@ -1061,10 +1060,10 @@ struct ChapterTextView: UIViewRepresentable {
             if let verseMarkers = markers[verse.ref], !verseMarkers.isEmpty,
                !((verse.annotations ?? []).isEmpty && hasStrongsAnnotations(verse.text)),
                result.length - verseTextStart == verse.text.utf16.count {
-                ReaderMarkerLayout.insert(
-                    ReaderMarkerLayout.drawn(verseMarkers, in: verse.text, showsCrossReferences: showsCrossReferenceMarkers),
+                ReaderMarkerDrawing.insert(
+                    ReaderMarkerDrawing.visible(verseMarkers, showsCrossReferences: showsCrossReferenceMarkers),
                     into: result, verseStart: verseTextStart, ref: verse.ref, fallbackStyle: verseParagraphStyle,
-                    rightToLeft: ReaderMarkerLayout.isRightToLeft(verse.text),
+                    rightToLeft: ReaderMarkerDrawing.isRightToLeft(verse.text),
                     attributes: markerAttributes
                 )
             }
@@ -1112,7 +1111,7 @@ struct ChapterTextView: UIViewRepresentable {
     /// A marker's look: a footnote's numeral raised in the link colour, as
     /// it opens the note; a cross-reference's label raised, italic, in the
     /// caption colour, quieter than the words.
-    private func markerAttributes(_ marker: ReaderMarkerLayout.Drawn) -> [NSAttributedString.Key: Any] {
+    private func markerAttributes(_ marker: LampReaderFootnoteMarks.Insertion) -> [NSAttributedString.Key: Any] {
         let size = max(fontSize * 0.64, 11)
         switch marker.kind {
         case .footnote:
@@ -1371,7 +1370,12 @@ struct ChapterTextView: UIViewRepresentable {
             markers.combine(parent.showsCrossReferenceMarkers)
             for ref in parent.markers.keys.sorted() {
                 markers.combine(ref)
-                markers.combine(parent.markers[ref] ?? [])
+                for marker in parent.markers[ref] ?? [] {
+                    markers.combine(marker.location)
+                    markers.combine(marker.kind)
+                    markers.combine(marker.index)
+                    markers.combine(marker.label)
+                }
             }
             return "\(verseIds)-\(parent.fontSize)-\(parent.lineSpacingChoice ?? -1)-\(parent.typeface.rawValue)-\(parent.chapter)-\(parent.showStrongsHints)-\(highlights.finalize())-\(headings.finalize())-\(markers.finalize())"
         }

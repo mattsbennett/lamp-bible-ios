@@ -51,7 +51,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
         XCTAssertEqual(checked, app)
     }
 
-    /// Reader offsets, tag grouping, search marks and line layout belong to
+    /// Reader offsets, tag grouping, search marks, lines and marker layout belong to
     /// core. Check declarations wherever a copy might move in the app target.
     func testReaderOffsetAndStrongsCopiesStayDeleted() throws {
         let compiled = Set(try XCTUnwrap(compiledFiles(in: projectFile())["Lamp Bible"]))
@@ -68,17 +68,35 @@ final class XcodeProjectSourcesTests: XCTestCase {
     func testReaderGuardIgnoresExamplesAndUnrelatedProperties() throws {
         let source = ##"""
         // struct TranslationVerseRun
+        // enum ReaderMarkerLayout
         /* func readerWordKeys() */
         let example = "quoted \"var readerWord: AnnotatedWord?\""
         let raw = #"a "word" and func drawnIndent()"#
         let lines = """
         enum TranslationVerseText
+        struct ReaderMarker
         """
+        struct Drawn: Identifiable, Equatable { let slot: Slot }
+        func drawn(rows: [LampBookTableRow]) {}
         var readerWord: String
         var readerWord: AnnotatedWord?
         func/* keep the declaration */readerWordKeys() {}
         """##
         XCTAssertEqual(try readerDeclarations(in: source), ["var readerWord: AnnotatedWord", "func readerWordKeys"])
+    }
+
+    func testReaderGuardCatchesMarkerLayoutCopies() throws {
+        let source = """
+        struct ReaderMarker {}
+        enum ReaderMarkerLayout {
+            static let dagger = "†"
+            struct Drawn: Equatable { let kind: ReaderMarker.Kind }
+            static func drawn(_ markers: [ReaderMarker], in text: String, showsCrossReferences: Bool) {}
+        }
+        """
+        XCTAssertEqual(try readerDeclarations(in: source), [
+            "struct ReaderMarker", "enum ReaderMarkerLayout", "let dagger", "struct Drawn", "func drawn",
+        ])
     }
 
     private func readerDeclarations(in source: String) throws -> [String] {
@@ -92,7 +110,10 @@ final class XcodeProjectSourcesTests: XCTestCase {
         ]
         let trivia = try NSRegularExpression(pattern: ignored.joined(separator: "|"))
         let code = trivia.stringByReplacingMatches(in: source, range: NSRange(source.startIndex..., in: source), withTemplate: " ")
-        let types = ["TranslationVerseRun", "TranslationVerseText", "TranslationVerseLineLayout"]
+        let types = [
+            "TranslationVerseRun", "TranslationVerseText", "TranslationVerseLineLayout",
+            "ReaderMarker", "ReaderMarkerLayout",
+        ]
         let functions = [
             "readerWordKeys", "scalarsCoveringCharacters", "utf16RangeCoveringCharacters",
             "utf16InsertionPoint", "inCodePoints", "drawnIndent",
@@ -103,9 +124,11 @@ final class XcodeProjectSourcesTests: XCTestCase {
             #"\b(?:struct|enum|class|actor|protocol|typealias)\s+(?:\#(types.joined(separator: "|")))\b"#,
             #"\bfunc\s+(?:\#(functions.joined(separator: "|")))\b"#,
             #"\bfunc\s+(?:runs|pieces)\s*\(\s*of\b"#,
+            #"\bstruct\s+Drawn\b(?=[^{]*\{[^}]*\bkind\s*:\s*(?:ReaderMarker|LampVerseLayout\.Mark)\.Kind\b)"#,
+            #"\bfunc\s+drawn\b(?=\s*\(\s*_\s+\w+\s*:\s*\[\s*ReaderMarker\s*\])"#,
             #"\bfunc\s+string\s*\(\s*_\s+\w+\s*:\s*Range\s*<\s*Int\s*>"#,
             #"\bfunc\s+clamped\s*\(\s*_\s+\w+\s*:\s*Int\b"#,
-            #"\b(?:let|var)\s+deepestIndent\b"#,
+            #"\b(?:let|var)\s+(?:deepestIndent|dagger)\b"#,
             #"\b(?:let|var)\s+readerWord\s*:\s*AnnotatedWord\b"#,
         ]
         return try capture(patterns.joined(separator: "|"), in: code).map { $0[0] }

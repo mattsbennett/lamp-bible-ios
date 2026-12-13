@@ -81,15 +81,41 @@ final class ReaderVerseBodyTests: XCTestCase {
     }
 }
 
+/// Synthetic offsets are code points, as in the stored columns. Use core's
+/// insertion order even for tests exercising only the UIKit drawing.
+private func markerInsertions(
+    _ text: String, footnotes: [Int], crossReferences: [(Int, String?)] = []
+) -> [LampReaderFootnoteMarks.Insertion] {
+    LampReaderVerseLayout(
+        offsets: LampVerseOffsets(text), poetry: nil, footnoteOffsets: footnotes,
+        crossReferenceOffsets: crossReferences.map(\.0), crossReferenceLabels: crossReferences.map(\.1)
+    ).insertions()
+}
+
 /// Which markers are drawn, where and as what.
 final class ReaderMarkerLayoutTests: XCTestCase {
+    func testFirstToLastInsertionsDrawIdenticallyToLastToFirst() {
+        let text = "Jesus wept."
+        let markers = markerInsertions(text, footnotes: [5, 10], crossReferences: [(5, "a")])
+        func draw(_ insertions: [LampReaderFootnoteMarks.Insertion]) -> NSAttributedString {
+            let result = NSMutableAttributedString(string: text)
+            ReaderMarkerDrawing.insert(
+                insertions, into: result, verseStart: 0, ref: 43_011_035, fallbackStyle: NSParagraphStyle()
+            ) { _ in [:] }
+            return result
+        }
+        let lastFirst = draw(markers)
+        XCTAssertEqual(lastFirst.string, "Jesus1a wept2.")
+        XCTAssertEqual(draw(Array(markers.reversed())), lastFirst)
+    }
+
     /// A lone marker in a right-to-left verse draws as it always has, with
     /// no isolate: only markers sharing a place are held apart.
     func testALoneMarkerInARightToLeftVerseIsNotIsolated() {
         let verse = "\u{05E9}\u{05DC}\u{05D5}\u{05DD} \u{05E2}\u{05D5}\u{05DC}\u{05DD}"
         let result = NSMutableAttributedString(string: verse)
-        ReaderMarkerLayout.insert(
-            [ReaderMarkerLayout.Drawn(kind: .footnote, index: 0, utf16Offset: 4, label: "1")],
+        ReaderMarkerDrawing.insert(
+            markerInsertions(verse, footnotes: [4]),
             into: result, verseStart: 0, ref: 9_009_001, fallbackStyle: NSParagraphStyle(), rightToLeft: true
         ) { _ in [:] }
         XCTAssertEqual(result.string, "\u{05E9}\u{05DC}\u{05D5}\u{05DD}1 \u{05E2}\u{05D5}\u{05DC}\u{05DD}")
@@ -100,11 +126,11 @@ final class ReaderMarkerLayoutTests: XCTestCase {
     /// start.
     func testAMarkerAfterLatinWordsInARightToLeftVerseStaysAtTheirEnd() {
         let verse = "\u{05E9}\u{05DC}\u{05D5}\u{05DD} LORD \u{05E2}\u{05D5}\u{05DC}\u{05DD}"
-        XCTAssertTrue(ReaderMarkerLayout.isRightToLeft(verse))
+        XCTAssertTrue(ReaderMarkerDrawing.isRightToLeft(verse))
         let place = (verse as NSString).range(of: "LORD").location + 4
         let result = NSMutableAttributedString(string: verse, attributes: [.font: UIFont.systemFont(ofSize: 20)])
-        ReaderMarkerLayout.insert(
-            [ReaderMarkerLayout.Drawn(kind: .footnote, index: 0, utf16Offset: place, label: "1")],
+        ReaderMarkerDrawing.insert(
+            markerInsertions(verse, footnotes: [place]),
             into: result, verseStart: 0, ref: 9_009_001, fallbackStyle: NSParagraphStyle(), rightToLeft: true
         ) { _ in [.font: UIFont.systemFont(ofSize: 12)] }
         XCTAssertEqual(result.string, "\u{05E9}\u{05DC}\u{05D5}\u{05DD} LORD1 \u{05E2}\u{05D5}\u{05DC}\u{05DD}")
@@ -128,19 +154,16 @@ final class ReaderMarkerLayoutTests: XCTestCase {
     /// that the verse's body leaves out with its label.
     func testMarkersInARightToLeftVerseReadInItsDirection() {
         let verse = "\u{05D5}\u{05B7}\u{05D9}\u{05B0}\u{05D4}\u{05B4}\u{05D9} \u{05D0}\u{05B4}\u{05D9}\u{05E9}\u{05C1}"
-        XCTAssertTrue(ReaderMarkerLayout.isRightToLeft(verse))
-        XCTAssertTrue(ReaderMarkerLayout.isRightToLeft("1 " + verse))
-        XCTAssertFalse(ReaderMarkerLayout.isRightToLeft("In the beginning"))
-        XCTAssertFalse(ReaderMarkerLayout.isRightToLeft("\u{200E}" + verse))
-        XCTAssertTrue(ReaderMarkerLayout.isRightToLeft("\u{200F}In"))
-        XCTAssertTrue(ReaderMarkerLayout.isRightToLeft("\u{2066}ESV\u{2069} " + verse), "a gloss held in an isolate is passed over")
+        XCTAssertTrue(ReaderMarkerDrawing.isRightToLeft(verse))
+        XCTAssertTrue(ReaderMarkerDrawing.isRightToLeft("1 " + verse))
+        XCTAssertFalse(ReaderMarkerDrawing.isRightToLeft("In the beginning"))
+        XCTAssertFalse(ReaderMarkerDrawing.isRightToLeft("\u{200E}" + verse))
+        XCTAssertTrue(ReaderMarkerDrawing.isRightToLeft("\u{200F}In"))
+        XCTAssertTrue(ReaderMarkerDrawing.isRightToLeft("\u{2066}ESV\u{2069} " + verse), "a gloss held in an isolate is passed over")
         let place = (verse as NSString).range(of: " ").location
         let result = NSMutableAttributedString(string: verse, attributes: [.font: UIFont.systemFont(ofSize: 20)])
-        let drawn = [
-            ReaderMarkerLayout.Drawn(kind: .footnote, index: 0, utf16Offset: place, label: "1"),
-            ReaderMarkerLayout.Drawn(kind: .footnote, index: 1, utf16Offset: place, label: "2"),
-        ]
-        ReaderMarkerLayout.insert(drawn, into: result, verseStart: 0, ref: 9_009_001, fallbackStyle: NSParagraphStyle(), rightToLeft: true) { _ in
+        let drawn = markerInsertions(verse, footnotes: [place, place])
+        ReaderMarkerDrawing.insert(drawn, into: result, verseStart: 0, ref: 9_009_001, fallbackStyle: NSParagraphStyle(), rightToLeft: true) { _ in
             [.font: UIFont.systemFont(ofSize: 12)]
         }
         let body = ReaderVerseBody(result, range: NSRange(location: 0, length: result.length))
@@ -173,11 +196,9 @@ final class ReaderMarkerLayoutTests: XCTestCase {
     /// kern never falls between a label's own digits.
     func testAKernFollowsAWholeLabelNeverSplitsIt() {
         let result = NSMutableAttributedString(string: "In the beginning")
-        let drawn = [
-            ReaderMarkerLayout.Drawn(kind: .footnote, index: 9, utf16Offset: 2, label: "10"),
-            ReaderMarkerLayout.Drawn(kind: .footnote, index: 10, utf16Offset: 2, label: "11"),
-        ]
-        ReaderMarkerLayout.insert(drawn, into: result, verseStart: 0, ref: 1_001_001, fallbackStyle: NSParagraphStyle()) { _ in
+        // The last two numbers are the first two insertions.
+        let drawn = Array(markerInsertions(result.string, footnotes: Array(repeating: 2, count: 11)).prefix(2))
+        ReaderMarkerDrawing.insert(drawn, into: result, verseStart: 0, ref: 1_001_001, fallbackStyle: NSParagraphStyle()) { _ in
             [.font: UIFont.systemFont(ofSize: 10)]
         }
         XCTAssertEqual(result.string, "In1011 the beginning")
@@ -189,20 +210,16 @@ final class ReaderMarkerLayoutTests: XCTestCase {
     }
 
     func testTheShowFlagHidesCrossReferencesOnly() {
-        let markers = [
-            ReaderMarker(kind: .crossReference, index: 0, utf16Offset: 5, label: "a"),
-            ReaderMarker(kind: .footnote, index: 0, utf16Offset: 5),
-            ReaderMarker(kind: .crossReference, index: 1, utf16Offset: 9),
-        ]
-        let hidden = ReaderMarkerLayout.drawn(markers, in: "Jesus wept.", showsCrossReferences: false)
-        XCTAssertEqual(hidden, [.init(kind: .footnote, index: 0, utf16Offset: 5, label: "1")])
-        let shown = ReaderMarkerLayout.drawn(markers, in: "Jesus wept.", showsCrossReferences: true)
-        XCTAssertEqual(shown, [
+        let markers = markerInsertions("Jesus wept.", footnotes: [5], crossReferences: [(5, "a"), (9, nil)])
+        let hidden = ReaderMarkerDrawing.visible(markers, showsCrossReferences: false)
+        XCTAssertEqual(hidden, [.init(location: 5, index: 0, label: "1")])
+        let shown = ReaderMarkerDrawing.visible(markers, showsCrossReferences: true)
+        XCTAssertEqual(Array(shown.reversed()), [
             // At one place, the footnote first
-            .init(kind: .footnote, index: 0, utf16Offset: 5, label: "1"),
-            .init(kind: .crossReference, index: 0, utf16Offset: 5, label: "a"),
+            .init(location: 5, index: 0, order: 0, label: "1"),
+            .init(location: 5, kind: .crossReference, index: 0, order: 1, label: "a"),
             // No label: a dagger
-            .init(kind: .crossReference, index: 1, utf16Offset: 9, label: "\u{2020}"),
+            .init(location: 9, kind: .crossReference, index: 1, order: 2, label: "\u{2020}"),
         ])
     }
 
@@ -227,12 +244,8 @@ final class ReaderMarkerLayoutTests: XCTestCase {
         var line2 = words
         line2[.paragraphStyle] = second
         result.append(NSAttributedString(string: "nor stands", attributes: line2))
-        let drawn = ReaderMarkerLayout.drawn([
-            ReaderMarker(kind: .footnote, index: 0, utf16Offset: 0),
-            ReaderMarker(kind: .footnote, index: 1, utf16Offset: 9),
-            ReaderMarker(kind: .footnote, index: 2, utf16Offset: 20),
-        ], in: "who walks\nnor stands", showsCrossReferences: false)
-        ReaderMarkerLayout.insert(drawn, into: result, verseStart: 2, ref: 1, fallbackStyle: fallback) { _ in
+        let drawn = markerInsertions("who walks\nnor stands", footnotes: [0, 9, 20])
+        ReaderMarkerDrawing.insert(drawn, into: result, verseStart: 2, ref: 1, fallbackStyle: fallback) { _ in
             [.foregroundColor: UIColor.red]
         }
         XCTAssertEqual(result.string, "1 1who walks2\nnor stands3")
@@ -250,12 +263,8 @@ final class ReaderMarkerLayoutTests: XCTestCase {
     /// last, adding no character (found by Codex).
     func testMarkersAtOnePlaceAreDrawnApart() {
         let result = NSMutableAttributedString(string: "Blessed is")
-        let drawn = ReaderMarkerLayout.drawn([
-            ReaderMarker(kind: .footnote, index: 0, utf16Offset: 7),
-            ReaderMarker(kind: .footnote, index: 1, utf16Offset: 7),
-            ReaderMarker(kind: .crossReference, index: 0, utf16Offset: 7, label: "ab"),
-        ], in: "Blessed is", showsCrossReferences: true)
-        ReaderMarkerLayout.insert(drawn, into: result, verseStart: 0, ref: 1, fallbackStyle: NSParagraphStyle()) { _ in
+        let drawn = markerInsertions(result.string, footnotes: [7, 7], crossReferences: [(7, "ab")])
+        ReaderMarkerDrawing.insert(drawn, into: result, verseStart: 0, ref: 1, fallbackStyle: NSParagraphStyle()) { _ in
             [.font: UIFont.systemFont(ofSize: 10)]
         }
         XCTAssertEqual(result.string, "Blessed12ab is")
@@ -270,11 +279,8 @@ final class ReaderMarkerLayoutTests: XCTestCase {
     /// them takes the kern too, so "2" and "I" don't run together.
     func testMarkersAtAVersesStartStandClearOfItsFirstWord() {
         let result = NSMutableAttributedString(string: "I will bless")
-        let drawn = ReaderMarkerLayout.drawn([
-            ReaderMarker(kind: .footnote, index: 0, utf16Offset: 0),
-            ReaderMarker(kind: .footnote, index: 1, utf16Offset: 0),
-        ], in: "I will bless", showsCrossReferences: true)
-        ReaderMarkerLayout.insert(drawn, into: result, verseStart: 0, ref: 1, fallbackStyle: NSParagraphStyle()) { _ in
+        let drawn = markerInsertions(result.string, footnotes: [0, 0])
+        ReaderMarkerDrawing.insert(drawn, into: result, verseStart: 0, ref: 1, fallbackStyle: NSParagraphStyle()) { _ in
             [.font: UIFont.systemFont(ofSize: 10)]
         }
         XCTAssertEqual(result.string, "12I will bless")
@@ -288,14 +294,10 @@ final class ReaderMarkerLayoutTests: XCTestCase {
     /// goes after it, and one past the text is dropped.
     func testFootnotesAreNumberedInTheOrderDrawn() {
         let text = "Re\u{0301}sume\u{0301} today"
-        let markers = [
-            ReaderMarker(kind: .footnote, index: 0, utf16Offset: 9),
-            ReaderMarker(kind: .footnote, index: 1, utf16Offset: 2),
-            ReaderMarker(kind: .footnote, index: 2, utf16Offset: 40),
-        ]
-        XCTAssertEqual(ReaderMarkerLayout.drawn(markers, in: text, showsCrossReferences: false), [
-            .init(kind: .footnote, index: 1, utf16Offset: 3, label: "1"),
-            .init(kind: .footnote, index: 0, utf16Offset: 9, label: "2"),
+        let markers = markerInsertions(text, footnotes: [9, 2, 40])
+        XCTAssertEqual(Array(markers.reversed()), [
+            .init(location: 3, index: 1, order: 0, label: "1"),
+            .init(location: 9, index: 0, order: 1, label: "2"),
         ])
     }
 }
@@ -317,15 +319,12 @@ final class ReaderMarkerDrawingTests: XCTestCase {
     }
 
     /// A cross-reference "ab" before "loved", and footnote 1 after it.
-    static let lovedMarkers = [
-        ReaderMarker(kind: .crossReference, index: 0, utf16Offset: 11, label: "ab"),
-        ReaderMarker(kind: .footnote, index: 0, utf16Offset: 16),
-    ]
+    static let lovedMarkers = markerInsertions(words, footnotes: [16], crossReferences: [(11, "ab")])
 
     func host(
         _ verses: [TranslationVerse],
         highlights: [Int: [HighlightEntry]] = [:],
-        markers: [Int: [ReaderMarker]],
+        markers: [Int: [LampReaderFootnoteMarks.Insertion]],
         showsCrossReferences: Bool = true,
         onShowStrongs: @escaping (AnnotatedWord) -> Void = { _ in }
     ) async throws -> (UIWindow, UITextView, ChapterTextView.Coordinator) {
@@ -348,6 +347,102 @@ final class ReaderMarkerDrawingTests: XCTestCase {
         let textView = try XCTUnwrap(ReaderTaggedWordTests.findTextView(in: hosting.view))
         let coordinator = try XCTUnwrap(textView.delegate as? ChapterTextView.Coordinator)
         return (window, textView, coordinator)
+    }
+
+    /// Draw the stored columns through the same load and text view as a chapter.
+    private func drawnVerse(_ row: TranslationVerse, showsCrossReferences: Bool = true) async throws -> NSAttributedString {
+        let held = ReaderChapterApparatus.decoding([row], translationID: row.translationId)
+        let (window, view, coordinator) = try await host(
+            [row], markers: held.markers, showsCrossReferences: showsCrossReferences
+        )
+        defer { window.isHidden = true }
+        let range = try XCTUnwrap(coordinator.verseTextRanges[row.ref])
+        return view.attributedText.attributedSubstring(from: range)
+    }
+
+    func testMarkersAfterAnAstralCharacterFollowTheirWords() async throws {
+        var row = verse(1, "𝔄 light shines.")
+        // Code points 7 and 14 are UTF-16 offsets 8 and 15 before insertion.
+        row.footnotesJson = #"[{"id":"a","content":"Or lamp"}]"#
+        row.footnoteRefsJson = #"[{"id":"a","offset":7}]"#
+        row.crossReferencesJson = #"[{"label":"b","offset":14,"refs":[{"sv":43001005}]}]"#
+        let drawn = try await drawnVerse(row)
+        XCTAssertEqual(drawn.string, "𝔄 light1 shinesb.")
+    }
+
+    func testCrossReferencesWithoutPassagesOrPrintedWordsHaveNoMarkerOrTapTarget() async throws {
+        var row = verse(1, "For God so loved")
+        row.crossReferencesJson = #"""
+            [{"label":"a","offset":3,"refs":[]},
+             {"label":"b","offset":7,"refs":[{"sv":"bad"}]},
+             {"label":"c","offset":10,"text":""}]
+            """#
+        let held = ReaderChapterApparatus.decoding([row], translationID: row.translationId)
+        let (window, view, coordinator) = try await host([row], markers: held.markers)
+        defer { window.isHidden = true }
+        let range = try XCTUnwrap(coordinator.verseTextRanges[row.ref])
+        XCTAssertEqual(view.attributedText.attributedSubstring(from: range).string, row.text)
+        XCTAssertFalse(ReaderVerseBody.containsMarker(view.attributedText, range: range))
+        XCTAssertNil(held.note(for: ReaderNoteID(ref: row.ref, kind: .crossReference, index: 0)))
+    }
+
+    private func oldHebrewVerse() -> TranslationVerse {
+        var row = verse(1, "בְּרֵאשִׁית בָּרָא אֱלֹהִים", book: 1, chapter: 1, annotations: [
+            VerseAnnotation(type: .strongs, start: 7, end: 10, text: "בָּרָא", data: VerseAnnotationData(strongs: "H1254")),
+            VerseAnnotation(type: .strongs, start: 11, end: 16, text: "אֱלֹהִים", data: VerseAnnotationData(strongs: "H430")),
+        ])
+        row.footnotesJson = #"[{"id":"a","content":"Or made"}]"#
+        return row
+    }
+
+    func testOldHebrewFootnoteFollowsTheTaggedWord() async throws {
+        var row = oldHebrewVerse()
+        row.footnoteRefsJson = #"[{"id":"a","offset":10}]"#
+        let drawn = try await drawnVerse(row)
+        XCTAssertEqual(drawn.string, "בְּרֵאשִׁית בָּרָא1 אֱלֹהִים")
+    }
+
+    func testOldHebrewMarkPastTheTextIsSkippedInNumbering() async throws {
+        var row = oldHebrewVerse()
+        // 17 is past the 16 Characters. 27 is core's code-point end mark.
+        row.footnoteRefsJson = #"[{"id":"a","offset":10},{"id":"a","offset":17},{"id":"a","offset":27}]"#
+        let drawn = try await drawnVerse(row)
+        XCTAssertEqual(drawn.string, "בְּרֵאשִׁית בָּרָא1 אֱלֹהִים2")
+        XCTAssertEqual(drawn.attribute(.readerMarker, at: drawn.length - 1, effectiveRange: nil) as? ReaderNoteID,
+                       ReaderNoteID(ref: row.ref, kind: .footnote, index: 2))
+    }
+
+    func testFootnotePrecedesCrossReferenceWherePoetryLinesMeet() async throws {
+        // The footnote in the blank line moves back to the preceding word.
+        var row = verse(1, "Sing  praise", poetry: #"{"indent":1,"lines":[{"offset":4,"indent":1},{"offset":6,"indent":2}]}"#)
+        row.footnotesJson = #"[{"id":"a","content":"Or sing aloud"}]"#
+        row.footnoteRefsJson = #"[{"id":"a","offset":5}]"#
+        row.crossReferencesJson = #"[{"label":"b","offset":4,"text":"Psalm 96:1"}]"#
+        let drawn = try await drawnVerse(row)
+        XCTAssertEqual(drawn.string, "Sing1b \npraise")
+    }
+
+    func testHebrewMarkersKeepReadingOrderAndOpenTheirStoredNotes() async throws {
+        var row = verse(1, "וַיְהִי אִישׁ", book: 9, chapter: 9)
+        row.footnotesJson = #"[{"id":"a","content":"Note"}]"#
+        row.footnoteRefsJson = #"[{"id":"a","offset":13},{"id":"a","offset":7},{"id":"a","offset":7}]"#
+        row.crossReferencesJson = #"[{"label":"a","offset":13,"text":"1 Samuel 9:2"}]"#
+        let drawn = try await drawnVerse(row)
+        XCTAssertEqual(drawn.string, "וַיְהִי\u{2068}1\u{2069}\u{2068}2\u{2069} אִישׁ\u{2068}3\u{2069}\u{2068}a\u{2069}")
+        var ids: [ReaderNoteID] = []
+        let range = NSRange(location: 0, length: drawn.length)
+        drawn.enumerateAttribute(.readerMarker, in: range) { value, _, _ in
+            if let id = value as? ReaderNoteID { ids.append(id) }
+        }
+        XCTAssertEqual(ids, [
+            .init(ref: row.ref, kind: .footnote, index: 1),
+            .init(ref: row.ref, kind: .footnote, index: 2),
+            .init(ref: row.ref, kind: .footnote, index: 0),
+            .init(ref: row.ref, kind: .crossReference, index: 0),
+        ])
+        XCTAssertEqual(ReaderVerseBody.words(in: drawn, range: range), row.text)
+        let hidden = try await drawnVerse(row, showsCrossReferences: false)
+        XCTAssertEqual(hidden.string, "וַיְהִי\u{2068}1\u{2069}\u{2068}2\u{2069} אִישׁ3")
     }
 
     func testMarkersAreDrawnWhereTheirOffsetsPutThem() async throws {
@@ -481,7 +576,7 @@ final class ReaderMarkerDrawingTests: XCTestCase {
             VerseAnnotation(type: .strongs, start: 0, end: 7, text: nil, data: VerseAnnotationData(strongs: "H835")),
         ])
         let (window, textView, coordinator) = try await host([tagged], markers: [
-            tagged.ref: [ReaderMarker(kind: .footnote, index: 0, utf16Offset: 3)],
+            tagged.ref: markerInsertions(tagged.text, footnotes: [3]),
         ])
         defer { window.isHidden = true }
         let range = try XCTUnwrap(coordinator.verseTextRanges[tagged.ref])
@@ -503,7 +598,7 @@ final class ReaderMarkerDrawingTests: XCTestCase {
             VerseAnnotation(type: .strongs, start: 5, end: 10, data: VerseAnnotationData(strongs: "H2")),
         ])
         let (window, textView, coordinator) = try await host([tagged], markers: [
-            tagged.ref: [ReaderMarker(kind: .footnote, index: 0, utf16Offset: 4)],
+            tagged.ref: markerInsertions(tagged.text, footnotes: [4]),
         ])
         defer { window.isHidden = true }
         let verseRange = try XCTUnwrap(coordinator.verseTextRanges[tagged.ref])
@@ -525,10 +620,7 @@ final class ReaderMarkerDrawingTests: XCTestCase {
             VerseAnnotation(type: .strongs, start: 0, end: 7, text: nil, data: VerseAnnotationData(strongs: "H835")),
         ])
         let (window, textView, coordinator) = try await host([tagged], markers: [
-            tagged.ref: [
-                ReaderMarker(kind: .footnote, index: 0, utf16Offset: 3),
-                ReaderMarker(kind: .crossReference, index: 0, utf16Offset: 3, label: "a"),
-            ],
+            tagged.ref: markerInsertions(tagged.text, footnotes: [3], crossReferences: [(3, "a")]),
         ])
         defer { window.isHidden = true }
         let range = try XCTUnwrap(coordinator.verseTextRanges[tagged.ref])
@@ -561,12 +653,11 @@ final class ReaderMarkerDrawingTests: XCTestCase {
         let two = "who walks not in the counsel of the wicked, nor stands in the way of sinners,"
         let line = (two as NSString).range(of: "nor stands").location
         let poetry = #"{"indent":1,"lines":[{"offset":0,"indent":1},{"offset":\#(line),"indent":2}]}"#
-        let lined = verse(1, two, book: 19, chapter: 1, poetry: poetry)
-        let markers = [lined.ref: [
-            // At the first line's end: before the space drawn as its newline
-            ReaderMarker(kind: .footnote, index: 0, utf16Offset: line - 1),
-            ReaderMarker(kind: .crossReference, index: 0, utf16Offset: (two as NSString).length, label: "c"),
-        ]]
+        var lined = verse(1, two, book: 19, chapter: 1, poetry: poetry)
+        lined.footnotesJson = #"[{"id":"a","content":"Note"}]"#
+        lined.footnoteRefsJson = #"[{"id":"a","offset":\#(line - 1)}]"#
+        lined.crossReferencesJson = #"[{"label":"c","offset":\#(two.unicodeScalars.count),"text":"Psalm 1:1"}]"#
+        let markers = ReaderChapterApparatus.decoding([lined], translationID: lined.translationId).markers
         let (window, textView, coordinator) = try await host([lined], markers: markers)
         defer { window.isHidden = true }
         let (plainWindow, plainView, plainCoordinator) = try await host([lined], markers: [:])
@@ -691,7 +782,7 @@ final class ReaderMarkerDrawingTests: XCTestCase {
 /// are drawn, change.
 @MainActor
 final class ChapterTextViewMarkerKeyTests: XCTestCase {
-    private func key(_ markers: [Int: [ReaderMarker]], shows: Bool = true) -> String {
+    private func key(_ markers: [Int: [LampReaderFootnoteMarks.Insertion]], shows: Bool = true) -> String {
         let reader = ChapterTextView(
             verses: [TranslationVerse(translationId: "test", ref: 43_011_035, book: 43, chapter: 11, verse: 35, text: "Jesus wept.")],
             headings: [], fontSize: 17, bookName: "John", chapter: 11,
@@ -705,9 +796,9 @@ final class ChapterTextViewMarkerKeyTests: XCTestCase {
     }
 
     func testMarkersAndTheHideFlagChangeTheKey() {
-        let one = [43_011_035: [ReaderMarker(kind: .footnote, index: 0, utf16Offset: 5)]]
+        let one = [43_011_035: markerInsertions("Jesus wept.", footnotes: [5])]
         XCTAssertNotEqual(key([:]), key(one), "markers redraw")
-        XCTAssertNotEqual(key(one), key([43_011_035: [ReaderMarker(kind: .footnote, index: 0, utf16Offset: 11)]]), "a moved marker redraws")
+        XCTAssertNotEqual(key(one), key([43_011_035: markerInsertions("Jesus wept.", footnotes: [11])]), "a moved marker redraws")
         XCTAssertNotEqual(key(one), key(one, shows: false), "the hide flag redraws")
         XCTAssertEqual(key(one), key(one))
     }
@@ -743,7 +834,20 @@ final class ReaderApparatusDecodingTests: XCTestCase {
             poetry: #"{"indent":1,"lines":[{"offset":0,"indent":1},{"offset":\#(line),"indent":2}]}"#
         )
         let (_, markers) = try XCTUnwrap(ReaderChapterApparatus.decoding(one, translationID: "TEST"))
-        XCTAssertEqual(markers, [ReaderMarker(kind: .footnote, index: 0, utf16Offset: line - 1)])
+        XCTAssertEqual(markers, [.init(location: line - 1, index: 0, label: "1")])
+    }
+
+    /// A quotation with no joining space can prompt core to insert a break.
+    /// The phone draws only explicit lines, so the mark still follows "Sing".
+    func testMarkerInQuotedPoetryCountsOnlyBreaksThePhoneDraws() throws {
+        let one = verse(
+            "He said:“Sing aloud.”",
+            footnotes: #"[{"id":"a","content":"Or shout"}]"#,
+            refs: #"[{"id":"a","offset":13}]"#,
+            poetry: #"{"indent":1}"#
+        )
+        let (_, markers) = try XCTUnwrap(ReaderChapterApparatus.decoding(one, translationID: "TEST"))
+        XCTAssertEqual(markers, [.init(location: "He said:“Sing".utf16.count, index: 0, label: "1")])
     }
 
     /// One stored inside a pointed letter is drawn after the letter and its
@@ -761,8 +865,8 @@ final class ReaderApparatusDecodingTests: XCTestCase {
         // The cross-reference at code point 13, inside the second word's
         // bet (12…14): at that letter's end, UTF-16 15
         XCTAssertEqual(markers, [
-            ReaderMarker(kind: .footnote, index: 0, utf16Offset: 3),
-            ReaderMarker(kind: .crossReference, index: 0, utf16Offset: 15, label: "b"),
+            .init(location: 15, kind: .crossReference, index: 0, order: 1, label: "b"),
+            .init(location: 3, index: 0, order: 0, label: "1"),
         ])
         XCTAssertEqual(apparatus.crossReferences.first?.references.first?.translationID, "TEST")
     }
@@ -783,7 +887,7 @@ final class ReaderApparatusDecodingTests: XCTestCase {
             crossReferences: "not json"
         )
         let (apparatus, markers) = try XCTUnwrap(ReaderChapterApparatus.decoding(half, translationID: "TEST"))
-        XCTAssertEqual(markers, [ReaderMarker(kind: .footnote, index: 0, utf16Offset: 5)])
+        XCTAssertEqual(markers, [.init(location: 5, index: 0, label: "1")])
         XCTAssertTrue(apparatus.crossReferences.isEmpty)
     }
 
@@ -798,8 +902,8 @@ final class ReaderApparatusDecodingTests: XCTestCase {
         )
         let (apparatus, markers) = try XCTUnwrap(ReaderChapterApparatus.decoding(one, translationID: "TEST"))
         XCTAssertEqual(markers, [
-            ReaderMarker(kind: .footnote, index: 0, utf16Offset: 7),
-            ReaderMarker(kind: .footnote, index: 1, utf16Offset: (text as NSString).length),
+            .init(location: (text as NSString).length, index: 1, label: "2"),
+            .init(location: 7, index: 0, label: "1"),
         ])
         let held = ReaderChapterApparatus(apparatus: [one.ref: apparatus])
         XCTAssertEqual(held.note(for: ReaderNoteID(ref: one.ref, kind: .footnote, index: 1))?.content,
@@ -816,8 +920,7 @@ final class ReaderApparatusDecodingTests: XCTestCase {
         )
         let (apparatus, markers) = try XCTUnwrap(ReaderChapterApparatus.decoding(one, translationID: "TEST"))
         XCTAssertEqual(apparatus.footnoteReferences.count, 2)
-        XCTAssertEqual(markers, [ReaderMarker(kind: .footnote, index: 1, utf16Offset: 5)])
-        XCTAssertEqual(ReaderMarkerLayout.drawn(markers, in: one.text, showsCrossReferences: true).map(\.label), ["1"])
+        XCTAssertEqual(markers, [.init(location: 5, index: 1, order: 0, label: "1")])
     }
 
     /// Both loads decode the apparatus with the verses: a chapter, and a
@@ -829,8 +932,8 @@ final class ReaderApparatusDecodingTests: XCTestCase {
         let chapter = try ReaderView.VerseFetch.chapter(translationId: "BSB", book: 19, chapter: 34).run()
         try XCTSkipIf(chapter.verses.isEmpty, "No bundled BSB")
         XCTAssertEqual(chapter.apparatus.markers[ref], [
-            ReaderMarker(kind: .footnote, index: 0, utf16Offset: 0),
-            ReaderMarker(kind: .footnote, index: 1, utf16Offset: 0),
+            .init(location: 0, index: 1, label: "2"),
+            .init(location: 0, index: 0, label: "1"),
         ])
         XCTAssertEqual(chapter.apparatus.apparatus[ref]?.footnotes.count, 2)
 
@@ -841,7 +944,7 @@ final class ReaderApparatusDecodingTests: XCTestCase {
         let range = try ReaderView.VerseFetch.range(translationId: "KJV", startRef: ref, endRef: ref).run()
         let kjv = try XCTUnwrap(range.verses.first)
         XCTAssertEqual(range.apparatus.markers[ref], [
-            ReaderMarker(kind: .footnote, index: 0, utf16Offset: (kjv.text as NSString).length),
+            .init(location: (kjv.text as NSString).length, index: 0, label: "1"),
         ])
     }
 }
