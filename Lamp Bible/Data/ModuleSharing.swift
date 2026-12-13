@@ -577,7 +577,7 @@ enum ModuleSharePresenter {
 
     /// The controller on top, so the sheets open over whatever sheet the
     /// row is in.
-    private static func topViewController() -> UIViewController? {
+    static func topViewController() -> UIViewController? {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
         guard let window = scene?.windows.first(where: \.isKeyWindow) ?? scene?.windows.first,

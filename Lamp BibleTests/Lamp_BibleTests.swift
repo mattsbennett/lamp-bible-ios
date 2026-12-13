@@ -16565,3 +16565,298 @@ final class NoteSaveStampTests: XCTestCase {
         }
     }
 }
+
+/// The held payload is just a token. No file, installed library or sync
+/// service participates in these tests.
+final class ModuleImportQueueTests: XCTestCase {
+    private typealias Queue = ModuleImportQueue<Int>
+    private let a = URL(fileURLWithPath: "/A.lamp")
+    private let b = URL(fileURLWithPath: "/B.json")
+    private let c = URL(fileURLWithPath: "/C.lamp")
+    private var queue = Queue()
+
+    private func read(_ url: URL, file: StaticString = #filePath, line: UInt = #line) {
+        guard case .read(let next) = queue.next() else {
+            return XCTFail("Expected a read", file: file, line: line)
+        }
+        XCTAssertEqual(next, url, file: file, line: line)
+    }
+
+    private func question(file: StaticString = #filePath, line: UInt = #line) throws -> ModuleReplacementQuestion {
+        let action = queue.next()
+        guard case .ask(let prompt) = action else {
+            throw MissingAction.expectedQuestion
+        }
+        XCTAssertNil(queue.next(), "Only one question at a time", file: file, line: line)
+        return prompt
+    }
+
+    private func replace(_ token: Int, _ name: String, file: StaticString = #filePath, line: UInt = #line) {
+        guard case .replace(let held, let label) = queue.next() else {
+            return XCTFail("Expected a replacement", file: file, line: line)
+        }
+        XCTAssertEqual(held, token, file: file, line: line)
+        XCTAssertEqual(label, name, file: file, line: line)
+        XCTAssertNil(queue.next(), "Replacement still in flight", file: file, line: line)
+    }
+
+    private enum MissingAction: Error { case expectedQuestion, expectedSummary }
+
+    private func finish() throws -> ModuleImportSummary {
+        guard case .finished(let result) = queue.next() else { throw MissingAction.expectedSummary }
+        XCTAssertNil(queue.next(), "Report the batch just once")
+        return result
+    }
+
+    func testFIFOIncludesMidReadArrivalsAndRepeatedURLs() throws {
+        XCTAssertNil(queue.next())
+        queue.enqueue(a)
+        queue.enqueue(b)
+        read(a)
+        queue.enqueue(a)
+        XCTAssertNil(queue.next())
+        queue.record(.imported("First", type: "Book", media: .init()))
+        read(b)
+        queue.record(.imported("Second", type: "Book", media: .init()))
+        read(a)
+        queue.record(.imported("Third", type: "Book", media: .init()))
+        let summary = try finish()
+        XCTAssertEqual(summary.confirmation?.title, "Imported 3 Modules")
+        XCTAssertEqual(summary.confirmation?.message, "First, Second, Third")
+        XCTAssertNil(summary.failureMessage)
+    }
+
+    func testLaunchStaggerCannotSplitOrReorderABatch() throws {
+        let first = queue.reserve(a)
+        let second = queue.reserve(b)
+        queue.enqueue(c) // Already open, before the first staggered callback.
+        XCTAssertNil(queue.next())
+        queue.deliver(first)
+        read(a)
+        queue.record(.duplicate("A", 1))
+        XCTAssertNil(queue.next())
+        queue.deliver(second)
+        read(b)
+        queue.record(.duplicate("B", 2))
+        read(c)
+        queue.record(.duplicate("C", 3))
+        let prompt = try question()
+        XCTAssertTrue(prompt.multiple)
+        XCTAssertEqual(prompt.title, "Replace 3 Modules?")
+        XCTAssertEqual(prompt.message, "Already installed: A, B and C. Replace them with the copies you received?")
+        XCTAssertEqual(prompt.replaceTitle, "Replace All")
+        queue.answer(.keep)
+        XCTAssertNil(try finish().confirmation)
+    }
+
+    func testOneDuplicateAndSingleFileConfirmations() throws {
+        queue.enqueue(a)
+        read(a)
+        queue.record(.duplicate("Atlas", 7))
+        let prompt = try question()
+        XCTAssertFalse(prompt.multiple)
+        XCTAssertEqual(prompt.title, "Replace “Atlas”?")
+        XCTAssertEqual(prompt.message, "It's already installed. Replace it with the copy you received?")
+        XCTAssertEqual(prompt.replaceTitle, "Replace")
+        queue.answer(.replace)
+        replace(7, "Atlas")
+        queue.record(.replaced("Atlas", type: "Book", media: .init()))
+        let replaced = try finish()
+        XCTAssertEqual(replaced.confirmation?.title, "Updated “Atlas”")
+        XCTAssertEqual(replaced.confirmation?.message, "Book · ready to use")
+
+        queue.enqueue(b)
+        read(b)
+        queue.record(.imported("Maps", type: "Book", media: .init()))
+        XCTAssertEqual(try finish().confirmation?.title, "Imported “Maps”")
+        queue.enqueue(c)
+        read(c)
+        queue.record(.imported(nil, type: "Commentary", media: .init()))
+        XCTAssertEqual(try finish().confirmation?.title, "Commentary Imported")
+    }
+
+    func testChooseEachWalksHeldCopiesAndCountsOnlyReplacements() throws {
+        queue.enqueue(a)
+        queue.enqueue(b)
+        queue.enqueue(c)
+        read(a)
+        queue.record(.duplicate("A", 1))
+        read(b)
+        queue.record(.duplicate("B", 2))
+        read(c)
+        queue.record(.duplicate("C", 3))
+        XCTAssertEqual(try question().names, ["A", "B", "C"])
+        queue.answer(.chooseEach)
+        XCTAssertEqual(try question().title, "Replace “A”?")
+        queue.answer(.replace)
+        replace(1, "A")
+        queue.record(.replaced("A", type: "Book", media: .init()))
+        XCTAssertEqual(try question().title, "Replace “B”?")
+        queue.enqueue(a)
+        queue.enqueue(b)
+        queue.answer(.keep)
+        read(a)
+        queue.record(.duplicate("D", 4))
+        read(b)
+        queue.record(.duplicate("E", 5))
+        XCTAssertEqual(try question().title, "Replace “C”?")
+        queue.answer(.replace)
+        replace(3, "C")
+        queue.record(.replaced("C", type: "Book", media: .init()))
+        XCTAssertEqual(try question().names, ["D", "E"], "Later files get their own group")
+        queue.answer(.keep)
+        let summary = try finish()
+        XCTAssertEqual(summary.confirmation?.title, "Updated 2 Modules")
+        XCTAssertEqual(summary.confirmation?.message, "A, C")
+    }
+
+    func testReplaceAllCoversOnlyTheQuestionAndNewArrivalsJoinTheSummary() throws {
+        queue.enqueue(a)
+        queue.enqueue(b)
+        read(a)
+        queue.record(.duplicate("A", 1))
+        read(b)
+        queue.record(.duplicate("B", 2))
+        XCTAssertEqual(try question().message, "Already installed: A and B. Replace them with the copies you received?")
+        queue.enqueue(a)
+        XCTAssertNil(queue.next())
+        queue.answer(.replace)
+        replace(1, "A")
+        queue.enqueue(c)
+        queue.record(.replaced("A", type: "Book", media: .init()))
+        replace(2, "B")
+        queue.record(.replaced("B", type: "Book", media: .init()))
+        read(a)
+        queue.record(.duplicate("Another A", 3))
+        read(c)
+        queue.record(.imported("C", type: "Book", media: .init()))
+        XCTAssertEqual(try question().title, "Replace “Another A”?")
+        queue.answer(.keep)
+        let summary = try finish()
+        XCTAssertEqual(summary.confirmation?.title, "Imported 1, updated 2")
+        XCTAssertEqual(summary.confirmation?.message, "A, B, C")
+    }
+
+    func testWritingPausesReadsAndQuestionsUntilDismissal() throws {
+        queue.enqueue(a)
+        queue.enqueue(b)
+        read(a)
+        queue.record(.writingShown)
+        XCTAssertNil(queue.next())
+        queue.writingDismissed()
+        read(b)
+        queue.record(.duplicate("B", 2))
+        queue.enqueue(c)
+        read(c)
+        queue.record(.writingShown)
+        XCTAssertNil(queue.next())
+        queue.writingDismissed(imported: 1, into: "Journal")
+        XCTAssertEqual(try question().title, "Replace “B”?")
+        queue.answer(.keep)
+        let summary = try finish()
+        XCTAssertEqual(summary.confirmation?.title, "Writing imported")
+        XCTAssertEqual(summary.confirmation?.message, "Now in Journal")
+    }
+
+    func testReadWritingAndReplacementFailuresAreReportedOnceAndDoNotStopWork() throws {
+        for url in [a, b, c, a, b] { queue.enqueue(url) }
+        read(a)
+        queue.record(.failed("Bad\ndata"))
+        read(b)
+        queue.record(.duplicate("B", 2))
+        read(c)
+        queue.record(.writingShown)
+        queue.writingDismissed(failure: "Save failed")
+        read(a)
+        queue.record(.duplicate("A", 4))
+        read(b)
+        queue.record(.imported("New", type: "Book", media: .init()))
+        _ = try question()
+        queue.answer(.replace)
+        replace(2, "B")
+        queue.record(.failed("No space"))
+        replace(4, "A")
+        queue.record(.replaced("A", type: "Book", media: .init()))
+        let summary = try finish()
+        XCTAssertEqual(summary.failureMessage, """
+            Couldn't import “A.lamp”: Bad data
+            Couldn't import “C.lamp”: Save failed
+            Couldn't import “B.json”: No space
+            """)
+        XCTAssertEqual(summary.confirmation?.title, "Imported 1, updated 1")
+        XCTAssertEqual(summary.confirmation?.message, "New, A")
+        queue.enqueue(c)
+        read(c)
+        queue.record(.failed("Unreadable"))
+        let failed = try finish()
+        XCTAssertNil(failed.confirmation)
+        XCTAssertEqual(failed.failureMessage, "Couldn't import “C.lamp”: Unreadable")
+    }
+
+    func testKeepReleasesHeldCopiesBeforeLaterReads() {
+        final class Copy {}
+        var pending = ModuleImportQueue<Copy>()
+        weak var held: Copy?
+        pending.enqueue(a)
+        guard case .read = pending.next() else { return XCTFail("Expected a read") }
+        do {
+            let copy = Copy()
+            held = copy
+            pending.record(.duplicate("Atlas", copy))
+        }
+        guard case .ask = pending.next() else { return XCTFail("Expected a question") }
+        XCTAssertNotNil(held)
+        pending.enqueue(b)
+        pending.answer(.keep)
+        XCTAssertNil(held)
+    }
+
+    func testMixedWritingAndModuleBatchHasOneConfirmation() throws {
+        queue.enqueue(a)
+        queue.enqueue(b)
+        read(a)
+        queue.record(.writingShown)
+        queue.writingDismissed(imported: 2, into: "Journal")
+        read(b)
+        queue.record(.imported("Atlas", type: "Book", media: .init()))
+        let summary = try finish()
+        XCTAssertEqual(summary.confirmation?.title, "Imported 1 Module")
+        XCTAssertEqual(summary.confirmation?.message, "Atlas\n2 writings imported, now in Journal")
+    }
+
+    func testIdleOnlyWhenNothingIsWaitingOrBeingAsked() throws {
+        XCTAssertTrue(queue.isIdle)
+        queue.enqueue(a)
+        XCTAssertFalse(queue.isIdle)
+        read(a)
+        queue.record(.duplicate("Atlas", 1))
+        guard case .ask = queue.next() else { return XCTFail("Expected a question") }
+        XCTAssertFalse(queue.isIdle)
+        queue.answer(.keep)
+        _ = try finish()
+        XCTAssertTrue(queue.isIdle)
+    }
+
+    func testOneModuleBesideAFailureOrKeptCopyKeepsItsOwnWording() throws {
+        queue.enqueue(a)
+        queue.enqueue(b)
+        read(a)
+        queue.record(.imported("Atlas", type: "Book", media: .init()))
+        read(b)
+        queue.record(.failed("Unreadable"))
+        let summary = try finish()
+        XCTAssertEqual(summary.confirmation?.title, "Imported “Atlas”")
+        XCTAssertEqual(summary.confirmation?.message, "Book · ready to use")
+        XCTAssertNotNil(summary.failureMessage)
+    }
+
+    func testLongNamesAreShortenedWithoutSplittingCharacters() throws {
+        queue.enqueue(a)
+        queue.enqueue(b)
+        read(a)
+        queue.record(.imported(String(repeating: "👩🏽‍💻", count: 101), type: "Book", media: .init()))
+        read(b)
+        queue.record(.imported("Atlas", type: "Book", media: .init()))
+        XCTAssertEqual(try finish().confirmation?.message, String(repeating: "👩🏽‍💻", count: 99) + "…")
+    }
+}

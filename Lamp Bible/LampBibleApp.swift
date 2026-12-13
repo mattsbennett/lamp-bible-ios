@@ -31,7 +31,10 @@ class DeepLinkManager: ObservableObject {
     @Published var pendingVerseId: Int? = nil
     @Published var pendingTranslationId: String? = nil
     @Published var pendingPlanMode: Bool = false
-    @Published var pendingFileImportURL: URL? = nil
+    // All scenes claim work from the same queue. Only a delivery needs to
+    // wake the view. The import itself drives the queue until it must wait.
+    var moduleImports = ModuleImportQueue<HeldModuleImport>()
+    @Published private(set) var moduleFileDelivery = 0
     @Published var pendingDeckImportURL: URL? = nil
     /// A writing a lampbible://writing link asked for.
     @Published var pendingWritingID: String? = nil
@@ -82,9 +85,20 @@ class DeepLinkManager: ObservableObject {
 
     private init() {}
 
+    private static func isModuleFile(_ url: URL) -> Bool {
+        url.isFileURL && ["lamp", "json"].contains(url.pathExtension.lowercased())
+    }
+
+    /// Reserve the file's place before the staggered callbacks start. A
+    /// quick import mustn't finish the batch between two launch deliveries,
+    /// or let a file opened since the splash overtake one already received.
+    func reserveLaunchFile(_ url: URL) -> Int? {
+        Self.isModuleFile(url) ? moduleImports.reserve(url) : nil
+    }
+
     /// `readerTranslationID`: the translation a reader opened from here
     /// shows, the scene's last reader's; nil for the reader's default.
-    func handleURL(_ url: URL, readerTranslationID: String? = nil) {
+    func handleURL(_ url: URL, readerTranslationID: String? = nil, reservedFile: Int? = nil) {
         // Whatever this link opens, a commentary link still being read
         // before it opens nothing after it (found by Codex).
         cancelCommentaryRead()
@@ -95,9 +109,13 @@ class DeepLinkManager: ObservableObject {
             return
         }
 
-        // Handle .lamp file imports from external sources
-        if url.isFileURL && ["lamp", "json"].contains(url.pathExtension.lowercased()) {
-            pendingFileImportURL = url
+        if Self.isModuleFile(url) {
+            if let reservedFile {
+                moduleImports.deliver(reservedFile)
+            } else {
+                moduleImports.enqueue(url)
+            }
+            moduleFileDelivery += 1
             return
         }
 
@@ -301,7 +319,7 @@ private struct ContentBootstrapView: View {
     /// freeze the splash for the rest of the unpacking; and the screens that
     /// act on them only hear of a change, so set before those screens exist
     /// they would be lost. Handed on once the content has appeared.
-    @State private var heldURLs: [URL] = []
+    @State private var heldURLs: [(url: URL, reservation: Int?)] = []
     /// The translation this scene's reader last showed, which a reader a
     /// link opens shows.
     @SceneStorage("readerTranslationId") private var sceneReaderTranslationID: String = ""
@@ -320,12 +338,12 @@ private struct ContentBootstrapView: View {
                         heldURLs = []
                         // A turn later, so the content's own observers are in
                         // place to hear what the links set; and a moment
-                        // apart, as they would have arrived, since each
-                        // screen holds one pending link or file at a time and
-                        // two handed over at once would leave only the last.
-                        for (index, url) in urls.enumerated() {
+                        // apart, since some screens hold only one pending link.
+                        for (index, held) in urls.enumerated() {
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05 + 0.6 * Double(index)) {
-                                DeepLinkManager.shared.handleURL(url, readerTranslationID: sceneReaderTranslationID)
+                                DeepLinkManager.shared.handleURL(
+                                    held.url, readerTranslationID: sceneReaderTranslationID, reservedFile: held.reservation
+                                )
                             }
                         }
                     }
@@ -340,8 +358,16 @@ private struct ContentBootstrapView: View {
             if isReady {
                 DeepLinkManager.shared.handleURL(url, readerTranslationID: sceneReaderTranslationID)
             } else {
-                heldURLs.append(url)
+                heldURLs.append((url, DeepLinkManager.shared.reserveLaunchFile(url)))
             }
+        }
+        // A scene closed during the splash hands its files on, so a place
+        // it reserved never holds up the files behind it.
+        .onDisappear {
+            for held in heldURLs where held.reservation != nil {
+                DeepLinkManager.shared.handleURL(held.url, reservedFile: held.reservation)
+            }
+            heldURLs = []
         }
         .task {
             guard !didBootstrap else { return }

@@ -15,12 +15,7 @@ struct ContentView: View {
     @ObservedObject private var deepLinkManager = DeepLinkManager.shared
     @State private var importAlertMessage: String?
     @State private var showingImportAlert = false
-    @State private var showingDuplicateAlert = false
-    @State private var duplicateModuleName = ""
-    /// A module file read and waiting on the overwrite question; its
-    /// unpacked copy goes when this lets it go.
-    @State private var pendingImport: ModuleDocument?
-    @State private var pendingImportHasSecurityScope = false
+    @State private var selectedWritingModule: String?
     @State private var devotionalImportPreview: LampFilePreview?
     @State private var stagedDevotionalURL: URL?
     @State private var devotionalModules: [Module] = []
@@ -52,51 +47,22 @@ struct ContentView: View {
                       DevotionalView.openWritings[LampExactID(id)] == nil else { return }
                 importToast = DevotionalView.putBackNotice(title)
             }
-            .onChange(of: deepLinkManager.pendingFileImportURL) { _, url in
-                guard let url else { return }
-                deepLinkManager.pendingFileImportURL = nil
-                Task {
-                    await handleLampFileImport(url: url)
+            .onChange(of: deepLinkManager.moduleFileDelivery, initial: true) { _, _ in
+                Task { await drainImports() }
+            }
+            // Whatever held the queue back has closed.
+            .onChange(of: anotherPresentation) { _, busy in
+                guard !busy else { return }
+                if devotionalImportPreview != nil {
+                    showingDevotionalImport = true
+                } else {
+                    Task { await drainImports() }
                 }
             }
             .alert("Import", isPresented: $showingImportAlert) {
                 Button("OK") {}
             } message: {
                 Text(importAlertMessage ?? "")
-            }
-            .alert("Module Already Exists", isPresented: $showingDuplicateAlert) {
-                Button("Overwrite") {
-                    if let document = pendingImport {
-                        Task {
-                            let url = document.source
-                            let hasSecurityScope = pendingImportHasSecurityScope
-                            pendingImportHasSecurityScope = false
-                            let accessing = hasSecurityScope ? false : url.startAccessingSecurityScopedResource()
-                            defer {
-                                if hasSecurityScope || accessing {
-                                    url.stopAccessingSecurityScopedResource()
-                                }
-                            }
-                            do {
-                                let media = try await ModuleSyncManager.shared.importDocument(document)
-                                announceImport(name: duplicateModuleName, type: document.type, replaced: true, media: media)
-                            } catch {
-                                importAlertMessage = "Import failed: \(error.localizedDescription)"
-                                showingImportAlert = true
-                            }
-                            pendingImport = nil
-                        }
-                    }
-                }
-                Button("Cancel", role: .cancel) {
-                    if pendingImportHasSecurityScope {
-                        pendingImport?.source.stopAccessingSecurityScopedResource()
-                    }
-                    pendingImport = nil
-                    pendingImportHasSecurityScope = false
-                }
-            } message: {
-                Text("\"\(duplicateModuleName)\" is already installed. Overwrite it?")
             }
             .onChange(of: deepLinkManager.pendingWritingID) { _, id in
                 guard let id else { return }
@@ -132,7 +98,14 @@ struct ContentView: View {
             }
             .task { await offerDropFolderImport() }
             .onChange(of: scenePhase) { _, phase in
-                if phase == .active { Task { await offerDropFolderImport() } }
+                guard phase == .active else { return }
+                Task { await offerDropFolderImport() }
+                Task { await drainImports() }
+            }
+            // A scene closed with a writing's preview still up: its sheet
+            // never says it was dismissed, and the queue would wait for good.
+            .onDisappear {
+                if stagedDevotionalURL != nil { writingPreviewDismissed() }
             }
             .sheet(item: $dropFolderImport) { pending in
                 WritingImportSheet(
@@ -158,70 +131,160 @@ struct ContentView: View {
                 )
                 .interactiveDismissDisabled()
             }
-            .sheet(isPresented: $showingDevotionalImport, onDismiss: cleanupStagedDevotional) {
+            .sheet(isPresented: $showingDevotionalImport, onDismiss: writingPreviewDismissed) {
                 if let preview = devotionalImportPreview {
                     ImportPreviewSheet(
                         preview: preview,
                         devotionalModules: devotionalModules,
                         defaultModuleId: defaultDevotionalModuleId,
-                        onImport: { moduleId in
-                            importStagedDevotional(into: moduleId)
-                        },
-                        onCancel: {
-                            cleanupStagedDevotional()
-                        }
+                        onImport: { selectedWritingModule = $0 },
+                        onCancel: {}
                     )
                 }
             }
     }
 
-    private func handleLampFileImport(url: URL) async {
+    // MARK: - Files opened from outside Lamp
+
+    private var anotherPresentation: Bool {
+        showingImportAlert || dropFolderImport != nil || linkedWriting != nil
+            || deepLinkManager.pendingReaderChat != nil || deepLinkManager.pendingCommentaryPage != nil
+            || deepLinkManager.pendingCommentaryAlert != nil
+    }
+
+    /// Only the scene in front takes files, so a question or preview never
+    /// opens in a window out of sight; another drains when it comes forward.
+    private func drainImports() async {
+        while scenePhase == .active, !anotherPresentation, let action = deepLinkManager.moduleImports.next() {
+            switch action {
+            case .read(let url):
+                let result = await readImport(url)
+                deepLinkManager.moduleImports.record(result)
+            case .replace(let held, let name):
+                do {
+                    let media = try await held.replace()
+                    deepLinkManager.moduleImports.record(
+                        .replaced(name, type: held.document.type.displayName, media: media)
+                    )
+                } catch {
+                    deepLinkManager.moduleImports.record(.failed(error.localizedDescription))
+                }
+            case .ask(let question):
+                askToReplace(question)
+                return
+            case .finished(let summary):
+                announceImport(summary)
+                await offerDropFolderImport()
+                return
+            }
+        }
+    }
+
+    private func readImport(_ url: URL) async -> ModuleImportQueue<HeldModuleImport>.Outcome {
         let accessing = url.startAccessingSecurityScopedResource()
         var shouldReleaseAccess = accessing
         defer { if shouldReleaseAccess { url.stopAccessingSecurityScopedResource() } }
 
         do {
-            // Read once: streamed to a temporary database and named by what
-            // it holds. A .lamp that isn't a module's is a shared writing.
-            let document: ModuleDocument
-            do {
-                document = try await ModuleSyncManager.readDocument(at: url)
-            } catch ModuleDocumentError.notAModule {
-                // Try as devotional or devotional collection (JSON or ZIP bundle)
-                let preview = try DevotionalSharingManager.shared.previewFile(url)
-                if preview.devotionalCount > 0 {
-                    // Stage a copy while the security scope is still held, so the import can
-                    // run after the user has chosen a destination module.
-                    let staged = try DevotionalSharingManager.shared.stageForImport(url)
-                    await presentDevotionalImport(preview: preview, stagedURL: staged)
-                    return
-                }
-                importAlertMessage = "Could not read .lamp file."
-                showingImportAlert = true
-                return
-            }
-
-            // Check for duplicate. One question at a time: a file that
-            // arrives while another waits on it is let go.
-            if let existingName = ModuleSyncManager.shared.existingModuleName(of: document) {
-                guard pendingImport == nil else {
-                    importAlertMessage = "Answer the question about the module already being imported first."
-                    showingImportAlert = true
-                    return
-                }
-                pendingImport = document
-                pendingImportHasSecurityScope = accessing
-                duplicateModuleName = existingName
-                showingDuplicateAlert = true
+            let document = try await ModuleSyncManager.readDocument(at: url)
+            if let name = await Self.installedName(document) {
                 shouldReleaseAccess = false
-                return
+                return .duplicate(name, HeldModuleImport(document, accessing: accessing))
             }
-
             let media = try await ModuleSyncManager.shared.importDocument(document)
-            announceImport(name: ModuleSyncManager.shared.existingModuleName(of: document), type: document.type, media: media)
+            return .imported(await Self.installedName(document), type: document.type.displayName, media: media)
+        } catch ModuleDocumentError.notAModule {
+            do {
+                let preview = try DevotionalSharingManager.shared.previewFile(url)
+                guard preview.devotionalCount > 0 else { return .failed("Could not read .lamp file.") }
+                // Stage while access is held. Only this copy outlives the read.
+                let staged = try DevotionalSharingManager.shared.stageForImport(url)
+                devotionalModules = await Self.writingDestinations()
+                devotionalImportPreview = preview
+                stagedDevotionalURL = staged
+                // A different sheet may have opened while loading destinations.
+                showingDevotionalImport = !anotherPresentation
+                return .writingShown
+            } catch {
+                return .failed(error.localizedDescription)
+            }
         } catch {
-            importAlertMessage = "Import failed: \(error.localizedDescription)"
-            showingImportAlert = true
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    @concurrent nonisolated private static func installedName(_ document: ModuleDocument) async -> String? {
+        ModuleSyncManager.shared.existingModuleName(of: document)
+    }
+
+    private func announceImport(_ summary: ModuleImportSummary) {
+        let toast = summary.confirmation.map {
+            LampToast.imported(title: $0.title, message: $0.message, totals: summary.media)
+        }
+        guard let message = summary.failureMessage else {
+            if let toast { importToast = toast }
+            return
+        }
+        // The confirmation's timer shouldn't run behind the alert.
+        let shown = AlertAnswer()
+        let alert = QueueAlert(title: "Import", message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
+            shown.given = true
+            if let toast { importToast = toast }
+        })
+        Self.presentOnTop(alert, answered: shown) {
+            if let toast { importToast = toast }
+        }
+    }
+
+    private func askToReplace(_ question: ModuleReplacementQuestion) {
+        let given = AlertAnswer()
+        let alert = QueueAlert(title: question.title, message: question.message, preferredStyle: .alert)
+        func add(_ title: String, _ style: UIAlertAction.Style, _ choice: ModuleImportQueue<HeldModuleImport>.Answer) {
+            alert.addAction(UIAlertAction(title: title, style: style) { _ in
+                given.given = true
+                deepLinkManager.moduleImports.answer(choice)
+                Task { await drainImports() }
+            })
+        }
+        add(question.replaceTitle, .default, .replace)
+        if question.multiple { add("Choose Each", .default, .chooseEach) }
+        add("Keep Current", .cancel, .keep)
+        Self.presentOnTop(alert, answered: given) {
+            // Nowhere to ask: what is installed stays.
+            deepLinkManager.moduleImports.answer(.keep)
+            Task { await drainImports() }
+        }
+    }
+
+    /// Over whatever is on top, as sharing presents: an alert on this root
+    /// can't show while another screen's sheet is up, and the queue would
+    /// wait on it for good. One UIKit refuses (another alert still leaving,
+    /// after Choose Each) is tried again; after that, `unshown`.
+    private static func presentOnTop(
+        _ alert: QueueAlert, answered: AlertAnswer, attempt: Int = 1, unshown: @escaping () -> Void
+    ) {
+        guard let top = ModuleSharePresenter.topViewController() else { return unshown() }
+        // Closed with no button (the sheet under it went away): asked again.
+        // A button's handler runs after the dismissal, so wait for it first.
+        alert.onGone = {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                guard !answered.given else { return }
+                if attempt < 6 {
+                    presentOnTop(alert, answered: answered, attempt: attempt + 1, unshown: unshown)
+                } else {
+                    unshown()
+                }
+            }
+        }
+        top.present(alert, animated: true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+            guard !answered.given, alert.presentingViewController == nil else { return }
+            if attempt < 6 {
+                presentOnTop(alert, answered: answered, attempt: attempt + 1, unshown: unshown)
+            } else {
+                unshown()
+            }
         }
     }
 
@@ -231,9 +294,11 @@ struct ContentView: View {
     /// being shown.
     @MainActor
     private func offerDropFolderImport() async {
-        guard dropFolderImport == nil, !showingDevotionalImport,
+        // Not over files being taken in: its sheet couldn't open beside their
+        // questions, and would hold the queue. Offered again when they're done.
+        guard dropFolderImport == nil, !showingDevotionalImport, deepLinkManager.moduleImports.isIdle,
               let pending = await WritingDropFolder.pendingImport(),
-              dropFolderImport == nil, !showingDevotionalImport else { return }
+              dropFolderImport == nil, !showingDevotionalImport, deepLinkManager.moduleImports.isIdle else { return }
         do {
             try await ModuleSyncManager.shared.ensureDefaultDevotionalsModule()
             devotionalModules = try ModuleDatabase.shared.getAllModules(type: .devotional)
@@ -248,71 +313,261 @@ struct ContentView: View {
         devotionalModules.first(where: { $0.isEditable })?.id ?? WritingCollection.id
     }
 
-    @MainActor
-    private func presentDevotionalImport(preview: LampFilePreview, stagedURL: URL) async {
+    @concurrent nonisolated private static func writingDestinations() async -> [Module] {
         do {
-            // Guarantee there is at least one editable module to import into
             try await ModuleSyncManager.shared.ensureDefaultDevotionalsModule()
-            devotionalModules = try ModuleDatabase.shared.getAllModules(type: .devotional)
+            return try ModuleDatabase.shared.getAllModules(type: .devotional)
         } catch {
-            devotionalModules = []
+            return []
         }
-
-        devotionalImportPreview = preview
-        stagedDevotionalURL = stagedURL
-        showingDevotionalImport = true
     }
 
-    private func importStagedDevotional(into moduleId: String) {
+    // A swipe and Cancel both leave the selection nil. Take the staged
+    // copy only on dismissal, then finish saving before the next read.
+    private func writingPreviewDismissed() {
         guard let staged = stagedDevotionalURL else { return }
-        let targetModuleId = moduleId.isEmpty ? defaultDevotionalModuleId : moduleId
-        let moduleName = devotionalModules.first(where: { $0.id == targetModuleId })?.name
-
-        // Ownership of the staged file moves to this task so dismissal can't delete it
-        // out from under the import.
+        let selection = selectedWritingModule
         stagedDevotionalURL = nil
+        selectedWritingModule = nil
+        devotionalImportPreview = nil
 
         Task {
-            do {
-                let imported = try await DevotionalSharingManager.shared.importAndSave(
-                    staged,
-                    moduleId: targetModuleId
-                )
-                let subject = imported.count == 1
-                    ? "Writing"
-                    : "\(imported.count) writings"
-                importToast = LampToast(
-                    title: "\(subject) imported",
-                    message: moduleName.map { "Now in \($0)" }
-                )
-            } catch {
-                importAlertMessage = "Import failed: \(error.localizedDescription)"
-                showingImportAlert = true
+            if let selection {
+                let id = selection.isEmpty ? defaultDevotionalModuleId : selection
+                let name = devotionalModules.first(where: { $0.id == id })?.name
+                do {
+                    let imported = try await DevotionalSharingManager.shared.importAndSave(staged, moduleId: id)
+                    deepLinkManager.moduleImports.writingDismissed(imported: imported.count, into: name)
+                } catch {
+                    deepLinkManager.moduleImports.writingDismissed(failure: error.localizedDescription)
+                }
+            } else {
+                deepLinkManager.moduleImports.writingDismissed()
             }
             DevotionalSharingManager.shared.discardStagedImport(staged)
+            await drainImports()
         }
     }
+}
 
-    private func announceImport(
-        name: String?, type: ModuleType, replaced: Bool = false, media: LampModuleMediaReport = .init()
-    ) {
-        let verb = replaced ? "Updated" : "Imported"
-        let title = name.flatMap { $0.isEmpty ? nil : "\(verb) “\($0)”" } ?? "\(type.displayName) \(verb)"
-        importToast = .imported(title: title, message: "\(type.displayName) · ready to use", media: media)
+/// Whether an alert has been answered, which its presentation's retry reads.
+private final class AlertAnswer {
+    var given = false
+}
+
+/// Says when it has left the screen, answered or not.
+private final class QueueAlert: UIAlertController {
+    var onGone: (() -> Void)?
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        onGone?()
+    }
+}
+
+/// A read duplicate owns the original access until kept or replaced.
+/// Releasing the document also discards its unpacked temporary folder.
+final class HeldModuleImport {
+    let document: ModuleDocument
+    private let accessing: Bool
+
+    init(_ document: ModuleDocument, accessing: Bool) {
+        self.document = document
+        self.accessing = accessing
     }
 
-    private func cleanupStagedDevotional() {
-        if let staged = stagedDevotionalURL {
-            DevotionalSharingManager.shared.discardStagedImport(staged)
-            stagedDevotionalURL = nil
-        }
-        devotionalImportPreview = nil
+    deinit {
+        if accessing { document.source.stopAccessingSecurityScopedResource() }
     }
 
+    func replace() async throws -> LampModuleMediaReport {
+        let url = document.source
+        let acquired = !accessing && url.startAccessingSecurityScopedResource()
+        defer { if acquired { url.stopAccessingSecurityScopedResource() } }
+        return try await ModuleSyncManager.shared.importDocument(document)
+    }
 }
 
 #Preview {
     ContentView()
+}
+
+// MARK: - Incoming module files
+
+/// The view owns the I/O. The queue only passes a held file back to it
+/// after a decision, so two deliveries of the same URL are still distinct.
+struct ModuleImportQueue<Held> {
+    enum Action {
+        case read(URL)
+        case replace(Held, name: String)
+        case ask(ModuleReplacementQuestion)
+        case finished(ModuleImportSummary)
+    }
+
+    enum Outcome {
+        case imported(String?, type: String, media: LampModuleMediaReport)
+        case replaced(String, type: String, media: LampModuleMediaReport)
+        case duplicate(String, Held)
+        case failed(String)
+        case writingShown
+    }
+
+    enum Answer { case replace, chooseEach, keep }
+
+    private var files: [(url: URL, ready: Bool)] = []
+    private var cursor = 0
+    private var inFlight: URL?
+    private var writing: URL?
+    private var duplicates: [(url: URL, name: String, file: Held)] = []
+    private var asking = 0
+    private var approved = 0
+    // Choose Each applies to the original group. Later arrivals can form
+    // their own group once the last individual answer has been given.
+    private var individualQuestionsRemaining = 0
+    private var summary = ModuleImportSummary()
+
+    /// Nothing received and not yet settled.
+    var isIdle: Bool { files.isEmpty }
+
+    mutating func enqueue(_ url: URL) {
+        files.append((url, true))
+    }
+
+    mutating func reserve(_ url: URL) -> Int {
+        files.append((url, false))
+        return files.count - 1
+    }
+
+    mutating func deliver(_ index: Int) {
+        files[index].ready = true
+    }
+
+    /// Claim before awaiting anything. A question covers exactly the
+    /// duplicates named when it opened, even if more files arrive.
+    mutating func next() -> Action? {
+        guard inFlight == nil, writing == nil, asking == 0, !files.isEmpty else { return nil }
+        if approved > 0 {
+            approved -= 1
+            let duplicate = duplicates.removeFirst()
+            inFlight = duplicate.url
+            return .replace(duplicate.file, name: duplicate.name)
+        }
+        if cursor < files.count {
+            let file = files[cursor]
+            guard file.ready else { return nil }
+            cursor += 1
+            inFlight = file.url
+            return .read(file.url)
+        }
+        if !duplicates.isEmpty {
+            asking = individualQuestionsRemaining > 0 ? 1 : duplicates.count
+            return .ask(ModuleReplacementQuestion(names: duplicates.prefix(asking).map(\.name)))
+        }
+        let result = summary
+        self = Self()
+        return .finished(result)
+    }
+
+    mutating func answer(_ answer: Answer) {
+        guard asking > 0 else { return }
+        if individualQuestionsRemaining > 0 { individualQuestionsRemaining -= 1 }
+        switch answer {
+        case .replace: approved = asking
+        case .chooseEach: individualQuestionsRemaining = asking
+        case .keep: duplicates.removeFirst(asking)
+        }
+        asking = 0
+    }
+
+    mutating func record(_ outcome: Outcome) {
+        guard let url = inFlight else { return }
+        switch outcome {
+        case .imported(let name, let type, let media):
+            summary.add(name: name, type: type, replaced: false, media: media)
+        case .replaced(let name, let type, let media):
+            summary.add(name: name, type: type, replaced: true, media: media)
+        case .duplicate(let name, let file):
+            duplicates.append((url, name, file))
+        case .failed(let reason):
+            summary.fail(file: url, reason: reason)
+        case .writingShown:
+            writing = url
+        }
+        inFlight = nil
+    }
+
+    mutating func writingDismissed(imported count: Int = 0, into module: String? = nil, failure: String? = nil) {
+        guard let writing else { return }
+        if let failure { summary.fail(file: writing, reason: failure) }
+        summary.addWritings(count, into: module)
+        self.writing = nil
+    }
+}
+
+struct ModuleReplacementQuestion {
+    let names: [String]
+    var multiple: Bool { names.count > 1 }
+    var title: String { multiple ? "Replace \(names.count) Modules?" : "Replace “\(names[0])”?" }
+    var replaceTitle: String { multiple ? "Replace All" : "Replace" }
+
+    var message: String {
+        guard multiple else { return "It's already installed. Replace it with the copy you received?" }
+        let list = names.dropLast().joined(separator: ", ") + " and " + names[names.count - 1]
+        return "Already installed: \(list). Replace them with the copies you received?"
+    }
+}
+
+struct ModuleImportSummary {
+    private var names: [String] = []
+    private var updated = 0
+    private var writings = 0
+    private var destination: String?
+    private var failures: [String] = []
+    private(set) var media = ImportMediaTotals()
+    private var singleTitle = ""
+    private var singleMessage = ""
+
+    mutating func add(name: String?, type: String, replaced: Bool, media report: LampModuleMediaReport) {
+        let verb = replaced ? "Updated" : "Imported"
+        let label = name.flatMap { $0.isEmpty ? nil : $0 }
+        singleTitle = label.map { "\(verb) “\($0)”" } ?? "\(type) \(verb)"
+        singleMessage = "\(type) · ready to use"
+        names.append(label ?? type)
+        if replaced { updated += 1 }
+        media.add(report)
+    }
+
+    mutating func addWritings(_ count: Int, into module: String?) {
+        if count > 0 { destination = writings == 0 || destination == module ? module : nil }
+        writings += count
+    }
+
+    mutating func fail(file: URL, reason: String) {
+        let line = "Couldn't import “\(file.lastPathComponent)”: \(reason)"
+        failures.append(line.split(whereSeparator: \.isNewline).joined(separator: " "))
+    }
+
+    var failureMessage: String? { failures.isEmpty ? nil : failures.joined(separator: "\n") }
+
+    var confirmation: (title: String, message: String?)? {
+        let writing = writings == 1 ? "Writing imported" : "\(writings) writings imported"
+        guard !names.isEmpty else {
+            return writings == 0 ? nil : (writing, destination.map { "Now in \($0)" })
+        }
+        if names.count == 1 && writings == 0 { return (singleTitle, singleMessage) }
+        let added = names.count - updated
+        let title: String
+        if added > 0 && updated > 0 {
+            title = "Imported \(added), updated \(updated)"
+        } else {
+            let verb = updated > 0 ? "Updated" : "Imported"
+            title = "\(verb) \(names.count) \(names.count == 1 ? "Module" : "Modules")"
+        }
+        let list = names.joined(separator: ", ")
+        let short = list.prefix(101).count > 100 ? String(list.prefix(99)) + "…" : list
+        let writingLine = writing + (destination.map { ", now in \($0)" } ?? "")
+        return (title, writings == 0 ? short : short + "\n" + writingLine)
+    }
 }
 
 // MARK: - Toast
@@ -332,8 +587,15 @@ struct LampToast: Equatable, Identifiable {
     /// media the module carried. Anything not added is said, and the
     /// confirmation is marked and stays longer, so it is seen.
     static func imported(title: String, message: String, media: LampModuleMediaReport) -> LampToast {
-        let account = media.account
-        var toast = LampToast(title: title, message: ([message] + account.lines).joined(separator: "\n"))
+        var totals = ImportMediaTotals()
+        totals.add(media)
+        return imported(title: title, message: message, totals: totals)
+    }
+
+    static func imported(title: String, message: String?, totals: ImportMediaTotals) -> LampToast {
+        let account = totals.account
+        let lines = [message].compactMap { $0 } + account.lines
+        var toast = LampToast(title: title, message: lines.isEmpty ? nil : lines.joined(separator: "\n"))
         if account.keptOut {
             toast.systemImage = "exclamationmark.circle.fill"
             toast.isError = true
@@ -343,17 +605,29 @@ struct LampToast: Equatable, Identifiable {
     }
 }
 
-extension LampModuleMediaReport {
+/// Keep counts across files without retaining every media path in the batch.
+struct ImportMediaTotals {
+    private var added = 0, here = 0, kept = 0, blocked = 0, placeless = 0, skippedForKind = 0
+
+    mutating func add(_ report: LampModuleMediaReport) {
+        for file in report.files {
+            switch file.outcome {
+            case .placed: added += 1
+            case .alreadyHere: here += 1
+            case .leftAlone(.otherBytes): kept += 1
+            case .leftAlone(.notAFile): blocked += 1
+            case .leftAlone(.noPlaceHere): placeless += 1
+            }
+        }
+        skippedForKind += report.skippedForKind
+    }
+
     /// What an import did with the media a module carried, a sentence for
     /// each outcome that happened, in the Mac's words (core record 0146):
     /// "media files", since a report names each by its path alone. None
     /// when it carried none. `keptOut`: any of it was not added.
     var account: (lines: [String], keptOut: Bool) {
-        func count(_ outcome: Outcome) -> Int { files.filter { $0.outcome == outcome }.count }
         func mediaFiles(_ n: Int) -> String { n == 1 ? "1 media file" : "\(n) media files" }
-        let added = count(.placed), here = count(.alreadyHere)
-        let kept = count(.leftAlone(.otherBytes)), blocked = count(.leftAlone(.notAFile))
-        let placeless = count(.leftAlone(.noPlaceHere))
         var lines: [String] = []
         if added > 0 { lines.append("\(mediaFiles(added)) added.") }
         if here > 0 { lines.append("\(mediaFiles(here)) already here.") }
