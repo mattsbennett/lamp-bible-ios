@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import GRDB
 import LampCore
@@ -291,7 +290,7 @@ struct LibraryConversion {
                 }
                 method = .rebuilt
             }
-            let fingerprint = try database.read { try self.fingerprint(kind, id: module.id, in: $0) }
+            let fingerprint = try database.read { try QuizInventory.fingerprint(kind, id: module.id, in: $0) }
             planned.append(Entry(id: module.id, path: path, endpoint: source.map(endpoint), recorded: record != nil,
                                  revision: revision, method: method, fingerprint: fingerprint, digest: ""))
         }
@@ -369,7 +368,7 @@ struct LibraryConversion {
             guard let installed = file(entry.id, kind, in: files),
                   try LampFileIdentity(regularFileAt: installed.fileURL) == identities[LampExactID(entry.id)]
             else { throw Failure.incomplete }
-            try checkCounts(kind, id: entry.id)
+            try QuizInventory.checkCounts(in: database, phone: phone, kind: kind, id: entry.id)
         }
         try hook(.checked)
         try checkpoint(deadline)
@@ -449,31 +448,6 @@ struct LibraryConversion {
         }
     }
 
-    // The old store can be reimported between passes without changing either
-    // the registry ID or the number of questions. Bind cached work to its rows.
-    private func fingerprint(_ kind: ModuleType, id: String, in db: Database) throws -> String {
-        guard kind == .quiz, let header = try QuizModule.fetchOne(db, key: id) else { throw Failure.changed }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .sortedKeys
-        var hash = SHA256()
-        hash.update(data: try encoder.encode(header))
-        let rows = try QuizQuestion.filter(Column("quiz_module_id") == id).order(Column("id")).fetchCursor(db)
-        while let row = try rows.next() { hash.update(data: try encoder.encode(row)) }
-        return Data(hash.finalize()).base64EncodedString()
-    }
-
-    private func checkCounts(_ kind: ModuleType, id: String) throws {
-        guard kind == .quiz else { throw Failure.unsupported }
-        let counts = try database.read { db in
-            (headers: try QuizModule.filter(Column("id") == id).fetchCount(db),
-             questions: try QuizQuestion.filter(Column("quiz_module_id") == id).fetchCount(db))
-        }
-        try phone.read(moduleID: id, kind: kind) { db in
-            guard try QuizModule.fetchCount(db) == counts.headers, try QuizModule.fetchOne(db, key: id) != nil,
-                  try QuizQuestion.fetchCount(db) == counts.questions else { throw Failure.counts }
-        }
-    }
-
     // Check all sources and all rows, including rows hidden by the newest
     // canonical spelling in libraryRecords. UPDATE uses SQLite's binary path.
     private func requireExactRecords(_ expectedPaths: [String], in db: Database) throws {
@@ -497,12 +471,7 @@ struct LibraryConversion {
             try db.inTransaction(.immediate) {
                 guard kind == .quiz, database.generation == generation,
                       try LibraryConversionPreflight.blockers(in: db, source: source).isEmpty,
-                      try String.fetchAll(db, sql: "SELECT id FROM quiz_modules ORDER BY id").map(LampExactID.init)
-                        == staged.map({ LampExactID($0.id) }),
-                      try Int.fetchOne(db, sql: """
-                        SELECT COUNT(*) FROM quiz_modules q WHERE q.id IN
-                        (SELECT id FROM modules UNION ALL SELECT id FROM translations UNION ALL SELECT id FROM plans)
-                        """) == 0 else { throw Failure.changed }
+                      try QuizInventory.matches(staged.map { LampExactID($0.id) }, in: db) else { throw Failure.changed }
                 try requireExactRecords(staged.map(\.path), in: db)
                 if let source {
                     let records = try ModuleDatabase.libraryRecords(source: source, in: db)
@@ -517,7 +486,7 @@ struct LibraryConversion {
                     }
                 }
                 for entry in staged {
-                    guard try fingerprint(kind, id: entry.id, in: db) == entry.fingerprint else { throw Failure.changed }
+                    guard try QuizInventory.fingerprint(kind, id: entry.id, in: db) == entry.fingerprint else { throw Failure.changed }
                     try rebase(entry.path, digest: entry.digest, in: db)
                 }
                 try database.recordClaim(kind, in: db)

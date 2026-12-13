@@ -334,7 +334,7 @@ struct BookLibraryView: View {
                 guard document.type == .book else {
                     throw BookJSONImportError.notABook
                 }
-                if let existingName = ModuleSyncManager.shared.existingModuleName(of: document) {
+                if let existingName = await ModuleSyncManager.shared.existingModuleName(of: document) {
                     pendingImport = document
                     pendingImportHasSecurityScope = accessing
                     duplicateBookName = existingName
@@ -343,7 +343,7 @@ struct BookLibraryView: View {
                     return
                 }
                 let media = try await ModuleSyncManager.shared.importDocument(document)
-                let name = ModuleSyncManager.shared.existingModuleName(of: document)
+                let name = await ModuleSyncManager.shared.existingModuleName(of: document)
                 if accessing { url.stopAccessingSecurityScopedResource() }
                 await loadBooks()
                 isImporting = false
@@ -370,7 +370,7 @@ struct BookLibraryView: View {
             }
             do {
                 let media = try await ModuleSyncManager.shared.importDocument(document)
-                let name = ModuleSyncManager.shared.existingModuleName(of: document)
+                let name = await ModuleSyncManager.shared.existingModuleName(of: document)
                 await loadBooks()
                 isImporting = false
                 announceImport(name: name, replaced: true, media: media)

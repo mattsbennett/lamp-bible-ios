@@ -3988,6 +3988,7 @@ struct ReaderView: View {
                         ev: reading.ev,
                         readingDescription: reading.description
                     )
+                    .id(LampExactID("\(dayNum):\(reading.sv):\(reading.ev):\(module.id)"))
                 }
             }
             .sheet(isPresented: $showingThemeEditor) {
@@ -4415,9 +4416,6 @@ struct ReaderView: View {
             return
         }
 
-        // Read the age group live: `userSettings` is captured at init, and the
-        // quiz sheet can change this preference while the reader is on screen.
-        let ageGroup = UserDatabase.shared.getSettings().defaultQuizAgeGroup
         let planId = plan.id
         let sv = reading.sv
         let ev = reading.ev
@@ -4433,9 +4431,10 @@ struct ReaderView: View {
         // they land, and a newer reading's quiz wins.
         Task {
             let found = await Task.detached(priority: .userInitiated) { () -> (QuizModule, [QuizQuestion])? in
-                // Find quiz module for this plan (bundled first, then user)
-                guard let module = (try? BundledModuleDatabase.shared.getQuizModulesForPlan(planId: planId))?.first
-                    ?? (try? ModuleDatabase.shared.getQuizModulesForPlan(planId: planId))?.first
+                // The quiz sheet can change the preference while the reader is open.
+                let ageGroup = UserDatabase.shared.getSettings().defaultQuizAgeGroup
+                guard let module = (try? QuizReads.bundled.getQuizModulesForPlan(planId: planId))?.first
+                    ?? (try? ModuleDatabase.shared.quizzes.getQuizModulesForPlan(planId: planId))?.first
                 else { return nil }
                 return (module, module.questionsForReading(day: dayNum, sv: sv, ev: ev, ageGroup: ageGroup))
             }.value
@@ -4451,22 +4450,13 @@ struct ReaderView: View {
 }
 
 extension QuizModule {
-    /// The app ships this quiz, so its questions are in the bundled
-    /// database; one the person installed keeps them in theirs.
-    var isBundled: Bool {
-        ((try? BundledModuleDatabase.shared.getAllQuizModules()) ?? []).contains { $0.id == id }
-    }
-
-    /// The questions for a reading, from whichever database holds the quiz.
+    /// A bundled quiz takes precedence over an installed one with the same ID.
     func questionsForReading(day: Int, sv: Int, ev: Int, ageGroup: String) -> [QuizQuestion] {
-        let questions = isBundled
-            ? try? BundledModuleDatabase.shared.getQuizQuestionsForReading(
-                moduleId: id, day: day, sv: sv, ev: ev, ageGroup: ageGroup
-            )
-            : try? ModuleDatabase.shared.getQuizQuestionsForReading(
-                moduleId: id, day: day, sv: sv, ev: ev, ageGroup: ageGroup
-            )
-        return questions ?? []
+        let bundled = (try? QuizReads.bundled.getQuizModule(id: id)) != nil
+        let reads: QuizReads = bundled ? .bundled : ModuleDatabase.shared.quizzes
+        return (try? reads.getQuizQuestionsForReading(
+            moduleId: id, day: day, sv: sv, ev: ev, ageGroup: ageGroup
+        )) ?? []
     }
 }
 
@@ -5126,6 +5116,7 @@ struct QuizSheetView: View {
     @State private var currentIndex: Int = 0
     @State private var showAnswer: Bool = false
     @State private var selectedAgeGroup: String
+    @State private var requestedAgeGroup: String?
     @State private var previewState: PreviewSheetState? = nil
     @State private var speech = TextSpeechController()
     @State private var showingSpeechTransport = false
@@ -5160,12 +5151,11 @@ struct QuizSheetView: View {
         self.sv = sv
         self.ev = ev
         self.readingDescription = readingDescription
-        // Seeded only so the first frame isn't empty; `.onAppear` re-derives it
+        // Seeded only so the first frame isn't empty. The task re-derives it
         // from the selected age group, since the caller's copy may have been
         // loaded under a different one.
         self._questions = State(initialValue: questions)
-        let settings = UserDatabase.shared.getSettings()
-        self._selectedAgeGroup = State(initialValue: settings.defaultQuizAgeGroup)
+        self._selectedAgeGroup = State(initialValue: questions.first?.ageGroup ?? "")
     }
 
     private var currentQuestion: QuizQuestion? {
@@ -5361,11 +5351,17 @@ struct QuizSheetView: View {
                     contextAmount: contextAmount
                 )
             }
-            .onAppear {
-                // The seeded questions were loaded by the reader under whichever
-                // age group was current then, which may no longer be the selected
-                // one. Re-derive so the picker and the questions always agree.
-                reloadQuestions()
+            .task(id: requestedAgeGroup) {
+                // Read the preference again on opening. A later picker choice
+                // cancels this task and clears the previous group's questions.
+                let group = requestedAgeGroup
+                let loaded = await Task.detached(priority: .userInitiated) { [quizModule, day, sv, ev] in
+                    let age = group ?? UserDatabase.shared.getSettings().defaultQuizAgeGroup
+                    return (age, quizModule.questionsForReading(day: day, sv: sv, ev: ev, ageGroup: age))
+                }.value
+                guard !Task.isCancelled, requestedAgeGroup == group else { return }
+                selectedAgeGroup = loaded.0
+                questions = loaded.1
             }
             // Opened full height: a question and its answer need the room, and
             // the reading behind would only compete with them. Medium stays a
@@ -5681,9 +5677,13 @@ struct QuizSheetView: View {
 
     private func selectAgeGroup(_ id: String) {
         guard id != selectedAgeGroup else { return }
+        speech.stop()
+        questions = []
+        currentIndex = 0
+        showAnswer = false
         selectedAgeGroup = id
+        requestedAgeGroup = id
         saveAgeGroupPreference(id)
-        reloadQuestions()
     }
 
     /// The passages the question cites, in the order it cites them, each
@@ -5979,15 +5979,6 @@ struct QuizSheetView: View {
         try? UserDatabase.shared.updateSettings { settings in
             settings.defaultQuizAgeGroup = ageGroup
         }
-    }
-
-    private func reloadQuestions() {
-        speech.stop()
-        questions = quizModule.questionsForReading(
-            day: day, sv: sv, ev: ev, ageGroup: selectedAgeGroup
-        )
-        currentIndex = 0
-        showAnswer = false
     }
 }
 

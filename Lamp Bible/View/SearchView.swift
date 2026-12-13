@@ -4324,40 +4324,52 @@ struct QuizSearchResultSheet: View {
     let openInReader: (Int) -> Void
     @Environment(\.dismiss) private var dismiss
 
-    private var question: QuizQuestion? {
-        let parts = resultId.split(separator: ":")
-        guard parts.count == 3, let id = Int64(parts[2]) else { return nil }
-        let fetch = { (db: Database) in try QuizQuestion.filter(Column("id") == id).fetchOne(db) }
-        return parts[1] == "bundled"
-            ? (try? BundledModuleDatabase.shared.read(fetch)) ?? nil
-            : (try? ModuleDatabase.shared.read(fetch)) ?? nil
+    @State private var loaded: (id: LampExactID, question: QuizQuestion?)?
+
+    @concurrent nonisolated static func loadQuestion(
+        resultId: String, database: ModuleDatabase? = nil
+    ) async -> QuizQuestion? {
+        let parts = resultId.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count >= 4, parts[0] == "quiz", let row = parts.last, let id = Int64(row) else { return nil }
+        let reads: QuizReads
+        switch parts[1] {
+        case "bundled": reads = .bundled
+        case "user", "installed": reads = (database ?? .shared).quizzes
+        default: return nil
+        }
+        let module = parts.dropFirst(2).dropLast().joined(separator: ":")
+        return try? reads.getQuizQuestion(moduleId: module, rowID: id, installed: parts[1] == "installed")
     }
 
     var body: some View {
         NavigationStack {
             List {
-                if let question {
-                    Section("Question") {
-                        Text(QuizTextParser.parse(question.questionJson).text)
-                    }
-                    Section("Answer") {
-                        Text(QuizTextParser.parse(question.answerJson).text)
-                    }
-                    Section {
-                        Button {
-                            openInReader(question.sv)
-                        } label: {
-                            Label(
-                                LampBibleReferenceFormatter.describeRange(from: question.sv, to: question.ev),
-                                systemImage: "book"
-                            )
+                if let loaded, loaded.id == LampExactID(resultId) {
+                    if let question = loaded.question {
+                        Section("Question") {
+                            Text(QuizTextParser.parse(question.questionJson).text)
                         }
-                    } footer: {
-                        Text("Day \(question.day) · \(question.ageGroup.capitalized)")
-                            .lampFootnote()
+                        Section("Answer") {
+                            Text(QuizTextParser.parse(question.answerJson).text)
+                        }
+                        Section {
+                            Button {
+                                openInReader(question.sv)
+                            } label: {
+                                Label(
+                                    LampBibleReferenceFormatter.describeRange(from: question.sv, to: question.ev),
+                                    systemImage: "book"
+                                )
+                            }
+                        } footer: {
+                            Text("Day \(question.day) · \(question.ageGroup.capitalized)")
+                                .lampFootnote()
+                        }
+                    } else {
+                        ContentUnavailableView("Question Not Found", systemImage: "questionmark.bubble")
                     }
                 } else {
-                    ContentUnavailableView("Question Not Found", systemImage: "questionmark.bubble")
+                    ProgressView()
                 }
             }
             .navigationTitle("Quiz Question")
@@ -4367,6 +4379,11 @@ struct QuizSearchResultSheet: View {
                     Button("Close", systemImage: "xmark") { dismiss() }.labelStyle(.iconOnly)
                 }
             }
+        }
+        .task(id: LampExactID(resultId)) {
+            let question = await Self.loadQuestion(resultId: resultId)
+            guard !Task.isCancelled else { return }
+            loaded = (LampExactID(resultId), question)
         }
         .presentationDetents([.medium, .large])
     }

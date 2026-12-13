@@ -3320,13 +3320,15 @@ final class CompiledModuleLandingTests: XCTestCase {
         let document = try await ModuleSyncManager.readDocument(at: renamed)
         XCTAssertEqual(document.id, id)
         XCTAssertEqual(document.type, .book)
-        XCTAssertNil(ModuleSyncManager.shared.existingModuleName(of: document))
+        let before = await ModuleSyncManager.shared.existingModuleName(of: document)
+        XCTAssertNil(before)
 
         try await ModuleSyncManager.shared.importModuleFromFile(url: renamed, moduleType: .book)
         XCTAssertEqual(try database.getBookModule(id: id)?.title, "B")
         XCTAssertNil(try database.getBookModule(id: "\(id) 2"))
         let again = try await ModuleSyncManager.readDocument(at: renamed)
-        XCTAssertEqual(ModuleSyncManager.shared.existingModuleName(of: again), "B")
+        let after = await ModuleSyncManager.shared.existingModuleName(of: again)
+        XCTAssertEqual(after, "B")
     }
 
     /// An installed plan is found by the ID a picked file holds, so the
@@ -3346,7 +3348,8 @@ final class CompiledModuleLandingTests: XCTestCase {
             sourceFilename: "\(id).json", destinationURL: compiled
         )
         let document = try await ModuleSyncManager.readDocument(at: compiled)
-        XCTAssertEqual(ModuleSyncManager.shared.existingModuleName(of: document), "P")
+        let name = await ModuleSyncManager.shared.existingModuleName(of: document)
+        XCTAssertEqual(name, "P")
     }
 
     /// A file whose declared kind its tables don't hold is refused before
@@ -5021,7 +5024,7 @@ final class SettledLibraryPassTests: XCTestCase {
         guard case .synced(_, let report) = try await pass.run() else { return XCTFail("Expected a synced pass") }
         XCTAssertEqual(report.missing, [path: .notOnServer])
         XCTAssertTrue(report.line.contains("missing 1: \(path)"))
-        XCTAssertNotNil(try store.getQuizModule(id: "review"))
+        XCTAssertNotNil(try store.quizzes.getQuizModule(id: "review"))
     }
 
     func testFixtureWritingChangesDoNotNotifyTheApp() async throws {
@@ -6347,7 +6350,7 @@ final class LibrarySyncPassTests: XCTestCase {
             )
         }
         _ = try await pass().run()
-        XCTAssertEqual(try database.getQuizModule(id: moduleId)?.name, "Questions from the Mac")
+        XCTAssertEqual(try database.quizzes.getQuizModule(id: moduleId)?.name, "Questions from the Mac")
         XCTAssertEqual(try questions(), 1)
 
         let taken = await server.fetches.filter { $0 == path }.count
@@ -6364,7 +6367,7 @@ final class LibrarySyncPassTests: XCTestCase {
         try await server.delete(path, condition: .ifRevision(revision))
         guard case .synced(_, let report) = try await pass().run() else { return XCTFail("expected a synced pass") }
 
-        XCTAssertNil(try database.getQuizModule(id: moduleId))
+        XCTAssertNil(try database.quizzes.getQuizModule(id: moduleId))
         XCTAssertEqual(try questions(), 0, "its questions go with it")
         XCTAssertEqual(report.deletedHere, [path])
         XCTAssertEqual(report.deletionsNotCarriedOut, [])
@@ -6419,7 +6422,7 @@ final class LibrarySyncPassTests: XCTestCase {
         // A failed install fails the pass, which throws.
         _ = try await pass().run()
 
-        let quiz = try XCTUnwrap(database.getQuizModule(id: moduleId))
+        let quiz = try XCTUnwrap(database.quizzes.getQuizModule(id: moduleId))
         XCTAssertNil(quiz.questionsPerReading)
         let questions = try database.read { db in
             try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM quiz_questions WHERE quiz_module_id = ?", arguments: [self.moduleId])
@@ -9011,7 +9014,7 @@ final class CoreModuleSearchTests: XCTestCase {
         let hits = try queue.read { db in
             try ModuleSearch.quizResults(in: db, source: "user", query: LampSearchQuery("hope"), filter: ModuleSearchFilter(), limit: 10)
         }
-        XCTAssertEqual(hits.map(\.id), ["quiz:user:7"], "the question, in the database its sheet reads it from")
+        XCTAssertEqual(hits.map(\.id), ["quiz:user:daily:7"], "the question, in the database its sheet reads it from")
         XCTAssertEqual(hits.first?.title, "Who made the world?")
         XCTAssertEqual(hits.first?.moduleName, "Daily Quiz")
         XCTAssertEqual(hits.first?.verseId, 1_001_001)

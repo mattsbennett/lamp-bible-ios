@@ -194,12 +194,12 @@ struct ContentView: View {
 
         do {
             let document = try await ModuleSyncManager.readDocument(at: url)
-            if let name = await Self.installedName(document) {
+            if let name = await ModuleSyncManager.shared.existingModuleName(of: document) {
                 shouldReleaseAccess = false
                 return .duplicate(name, HeldModuleImport(document, accessing: accessing))
             }
             let media = try await ModuleSyncManager.shared.importDocument(document)
-            return .imported(await Self.installedName(document), type: document.type.displayName, media: media)
+            return .imported(await ModuleSyncManager.shared.existingModuleName(of: document), type: document.type.displayName, media: media)
         } catch ModuleDocumentError.notAModule {
             do {
                 let preview = try DevotionalSharingManager.shared.previewFile(url)
@@ -218,10 +218,6 @@ struct ContentView: View {
         } catch {
             return .failed(error.localizedDescription)
         }
-    }
-
-    @concurrent nonisolated private static func installedName(_ document: ModuleDocument) async -> String? {
-        ModuleSyncManager.shared.existingModuleName(of: document)
     }
 
     private func announceImport(_ summary: ModuleImportSummary) {
