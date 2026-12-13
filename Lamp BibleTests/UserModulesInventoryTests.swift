@@ -38,6 +38,10 @@ enum UserModulesInventory {
                 The phone needs to know which store owns each kind until the old store retires in stage 7.
                 The fixture represents the old store before conversion, so it has no claims.
                 """),
+            "library_refetches": .stays("""
+                A replacement in progress must be retired with its sync record's re-base.
+                The pre-conversion fixture has no claimed files to replace.
+                """),
 
             "modules": .undecided("""
                 \(registry) Dictionary metadata goes to module_metadata. Other read-only kinds

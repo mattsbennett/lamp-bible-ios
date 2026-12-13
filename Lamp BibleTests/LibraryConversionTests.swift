@@ -358,6 +358,10 @@ final class LibraryConversionTests: XCTestCase {
         }
     }
 
+    private func markers(_ store: ModuleDatabase) throws -> [String] {
+        try store.read { try String.fetchAll($0, sql: "SELECT path FROM library_refetches ORDER BY path") }
+    }
+
     func testRefetchInterruptionsRecoverBeforePass() async throws {
         for stop in [Step.refetching("review"), .refetched("review"), .rebased("review")] {
             let (store, server, evidence) = try await agreed()
@@ -377,12 +381,14 @@ final class LibraryConversionTests: XCTestCase {
             XCTAssertTrue(reached)
             let next = conversion(try ModuleDatabase(at: store.fileURL))
             let installed = stop != .refetching("review")
+            XCTAssertEqual(try markers(next.database), stop == .rebased("review") ? [] : [review])
             XCTAssertEqual(try next.database.syncFileRecord(source: source, path: review)?.uploadedDigest,
                            stop == .rebased("review") ? fetched : rebuilt)
             await server.resetLog()
             // Fail the very first HEAD. The repair must already have happened,
             // without requiring another successful pass or another download.
             try await migrated(next, server, fail: true)
+            XCTAssertEqual(try markers(next.database), [])
             for endpoint in [source, other] {
                 XCTAssertEqual(try next.database.syncFileRecord(source: endpoint, path: review)?.uploadedDigest,
                                installed ? fetched : rebuilt)
@@ -394,8 +400,107 @@ final class LibraryConversionTests: XCTestCase {
         }
     }
 
+    private func interruptedReplacement() async throws -> (LibraryConversion, LibraryServer, LibraryConversion.Server) {
+        let (store, server, evidence) = try await agreed()
+        var job = conversion(store)
+        try store.write { try $0.execute(sql: "UPDATE quiz_modules SET name = 'Offline' WHERE id = 'review'") }
+        await outage(job)
+        var reached = false
+        job.hook = { step in
+            if step == .refetched("review") { reached = true; throw Stop() }
+        }
+        await job.run(source: source, server: evidence)
+        XCTAssertTrue(reached)
+        let next = conversion(try ModuleDatabase(at: store.fileURL))
+        XCTAssertEqual(try markers(next.database), [review])
+        return (next, server, evidence)
+    }
+
+    func testRecoveryFailureAndUndecodableNoteStillSyncPersonalData() async throws {
+        let (job, server, _) = try await interruptedReplacement()
+        let store = job.database
+        let rebuilt = try XCTUnwrap(store.syncFileRecord(source: source, path: review)?.uploadedDigest)
+        let remote = await server.file(review)
+        let fetched = LibrarySyncPass.digest(try XCTUnwrap(remote).data)
+        XCTAssertNotEqual(rebuilt, fetched)
+
+        func syncNote(_ verse: Int) async throws {
+            let id = LampSyncLocalDeletion.notesCollectionID
+            try store.saveNoteEntry(NoteEntry(
+                id: NoteEntry.panelID(moduleId: id, verseId: verse), moduleId: id,
+                verseId: verse, content: "New note at \(verse)"
+            ))
+            await server.resetLog()
+            try await migrated(job, server)
+            let writes = await server.writes
+            XCTAssertTrue(writes.contains("Notes/notes.lamp"))
+        }
+
+        // A hand import already owns the edit gate when the pass starts.
+        try store.conversionGate.beginEdit(.quiz)
+        do {
+            defer { store.conversionGate.endEdit(.quiz) }
+            try await syncNote(1_001_004)
+        }
+        XCTAssertEqual(try markers(store), [review])
+
+        // Make deletion fail after the UPDATE. Both writes must roll back.
+        try store.write { db in
+            try db.execute(sql: """
+                CREATE TRIGGER refuse_recovery BEFORE DELETE ON library_refetches
+                BEGIN SELECT RAISE(ABORT, 'keep marker'); END
+                """)
+        }
+        try await syncNote(1_001_005)
+        XCTAssertEqual(try markers(store), [review])
+        for endpoint in [source, other] {
+            XCTAssertEqual(try store.syncFileRecord(source: endpoint, path: review)?.uploadedDigest, rebuilt)
+        }
+        try store.write { try $0.execute(sql: "DROP TRIGGER refuse_recovery") }
+
+        // Recovery must be able to finish without decoding the staging cache.
+        try Data("bad note".utf8).write(to: job.noteURL)
+        try await syncNote(1_001_006)
+        XCTAssertEqual(try markers(store), [])
+        for endpoint in [source, other] {
+            XCTAssertEqual(try store.syncFileRecord(source: endpoint, path: review)?.uploadedDigest, fetched)
+        }
+    }
+
+    func testUnrecognizedReplacementKeepsMarkerAndBlocksRefetch() async throws {
+        for change in ["removed", "edited", "record"] {
+            let (next, server, evidence) = try await interruptedReplacement()
+            var job = next
+            let store = job.database
+            let before = try store.syncFileRecord(source: other, path: review)?.uploadedDigest
+            if change == "removed" {
+                try await job.phone.library.remove(moduleID: "review")
+            } else if change == "record" {
+                try store.write { db in
+                    try db.execute(sql: "UPDATE sync_file_records SET last_revision = 'new' WHERE source = ? AND path = ?",
+                                   arguments: [source, review])
+                }
+            } else {
+                try store.write { try $0.execute(sql: "UPDATE quiz_modules SET name = 'Hand edit' WHERE id = 'review'") }
+                try await ModuleRebuild.withDatabase(kind: .quiz, moduleID: "review", from: store.fileURL) {
+                    _ = try await job.phone.library.installReporting(compiledDatabaseAt: $0)
+                }
+            }
+            var lines: [LibraryConversionPreflight.LogLine] = []
+            job.logBlocker = { lines.append($0) }
+            await server.resetLog()
+            await job.run(source: source, server: evidence)
+            XCTAssertEqual(try markers(store), [review])
+            XCTAssertEqual(try store.syncFileRecord(source: other, path: review)?.uploadedDigest, before)
+            let reason = change == "record" ? "changedRecord" : "changed"
+            XCTAssertEqual(lines, [.init(publicText: "Library refetch quiz blocked: \(reason)", moduleID: "review")])
+            let gets = await server.fetches
+            XCTAssertEqual(gets, [])
+        }
+    }
+
     func testManifestMemberSurvivesListingGapAndStaleRefetchesExpire() async throws {
-        for reason in ["held", "gone", "moved", "removed"] {
+        for reason in ["held", "gone", "moved", "removed", "switched"] {
             let (store, server, evidence) = try await agreed()
             let job = conversion(store)
             let revision = try XCTUnwrap(store.syncFileRecord(source: source, path: review)?.lastRevision)
@@ -414,7 +519,8 @@ final class LibraryConversionTests: XCTestCase {
             } else if reason == "removed" {
                 try await job.phone.library.remove(moduleID: "review")
             }
-            await job.synced(source: source, storage: evidence.storage, manifest: reason == "gone" ? .init() : manifest)
+            await job.synced(source: reason == "switched" ? other : source, storage: evidence.storage,
+                             manifest: reason == "gone" ? .init() : manifest)
             let gets = await server.fetches
             XCTAssertEqual(gets.contains(review), reason == "held", reason)
             if reason == "gone" {
@@ -636,6 +742,85 @@ final class LibraryConversionTests: XCTestCase {
         try store.deleteQuizModule(id: "review")
     }
 
+    func testFailedFlipAllowsDeletingSomeOrAllStagedQuizzes() async throws {
+        for removeAll in [false, true] {
+            let store = try UserModulesFixture.settled(in: self)
+            var job = conversion(store)
+            var rolledBack = false
+            job.hook = { step in
+                if step == .beforeCommit { rolledBack = true; throw Stop() }
+            }
+            await job.run(source: nil, server: nil)
+            XCTAssertTrue(rolledBack)
+            XCTAssertFalse(store.isClaimed(.quiz))
+            try store.deleteQuizModule(id: "review")
+            if removeAll { try store.deleteQuizModule(id: "practice") }
+            var next = conversion(try ModuleDatabase(at: store.fileURL))
+            next.logBlocker = { XCTFail("Unexpected blocker \($0)") }
+            await next.run(source: nil, server: nil)
+            XCTAssertTrue(next.database.isClaimed(.quiz))
+            XCTAssertEqual(try next.phone.installedModules().map { $0.module.id }, removeAll ? [] : ["practice"])
+        }
+    }
+
+    func testVerifiedCacheHitRestoresStagingPermission() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        var job = conversion(store)
+        job.hook = { if $0 == .pruned { throw Stop() } }
+        await job.run(source: nil, server: nil)
+        // A previous build cleared stagedIn at pruning, before the flip.
+        func quizEntries() throws -> [[String: Any]] {
+            let json = try JSONSerialization.jsonObject(with: Data(contentsOf: job.noteURL))
+            let note = try XCTUnwrap(json as? [String: Any])
+            let entries = try XCTUnwrap(note["entries"] as? [String: [[String: Any]]])
+            return try XCTUnwrap(entries["quiz"])
+        }
+        var entries = try quizEntries()
+        XCTAssertEqual(entries.count, 2)
+        for index in entries.indices { entries[index]["stagedIn"] = nil }
+        try JSONSerialization.data(withJSONObject: ["entries": ["quiz": entries]]).write(to: job.noteURL)
+        var steps: [Step] = []
+        job.hook = { step in
+            steps.append(step)
+            if step == .beforeCommit { throw Stop() }
+        }
+        await job.run(source: nil, server: nil)
+        XCTAssertTrue(steps.contains(.beforeCommit))
+        XCTAssertFalse(steps.contains(.installed("review")))
+        try store.deleteQuizModule(id: "review")
+        job.hook = { _ in }
+        await job.run(source: nil, server: nil)
+        XCTAssertTrue(store.isClaimed(.quiz))
+        let kept = try quizEntries()
+        XCTAssertEqual(kept.count, 1)
+        XCTAssertNil(kept.first?["stagedIn"])
+    }
+
+    func testResetAtSamePathBlocksPruningUnclaimedStagedFiles() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        var job = conversion(store)
+        job.hook = { if $0 == .staged("review") { throw Stop() } }
+        await job.run(source: nil, server: nil)
+        XCTAssertFalse(store.isClaimed(.quiz))
+        let files = try await job.phone.library.installedModuleFiles()
+        XCTAssertEqual(files.count, 2)
+        let before = try files.map { try Data(contentsOf: $0.fileURL) }
+        try store.forceResetDatabase()
+        try store.write { db in
+            try db.execute(sql: """
+                INSERT INTO quiz_modules (id, plan_id, name, age_groups_json)
+                VALUES ('practice', 'start', 'Refilled', '[]')
+                """)
+        }
+        var lines: [LibraryConversionPreflight.LogLine] = []
+        job.hook = { _ in }
+        job.logBlocker = { lines.append($0) }
+        await job.run(source: nil, server: nil)
+        XCTAssertFalse(store.isClaimed(.quiz))
+        XCTAssertEqual(lines, [.init(publicText: "Library conversion quiz blocked: libraryOnly", moduleID: "review")])
+        XCTAssertEqual(try files.map { try Data(contentsOf: $0.fileURL) }, before)
+    }
+
     func testSetAsideAndPartialRefillPreserveLibraryCopies() async throws {
         let store = try UserModulesFixture.settled(in: self)
         let original = conversion(store)
@@ -695,6 +880,18 @@ final class LibraryConversionTests: XCTestCase {
         }
     }
 
+    func testLiveSyncOffResolvesMissingSettingsAndRereadsBackend() {
+        var settings: SyncSettings?
+        let off = LibraryConversion.liveSyncOff { settings }
+        XCTAssertTrue(off())
+        settings = SyncSettings(backend: .webdav)
+        XCTAssertFalse(off())
+        settings = SyncSettings(backend: .icloudDrive)
+        XCTAssertFalse(off())
+        settings = .default
+        XCTAssertTrue(off())
+    }
+
     @MainActor func testLaunchRechecksSyncAndSchedulesQueuedPass() async throws {
         let store = try UserModulesFixture.settled(in: self)
         let manager = ModuleSyncManager.forPass(in: store)
@@ -705,6 +902,7 @@ final class LibraryConversionTests: XCTestCase {
             if step == .beforeCommit { off = false }
         }
         let ended = LibrarySyncPass.passesEnded
+        LibrarySyncPass.markPassSettled()
         LibrarySyncPass.passAgainAfterThisOne()
         var scheduled = 0
         await job.runAtLaunch(manager: manager) {
@@ -712,6 +910,7 @@ final class LibraryConversionTests: XCTestCase {
             scheduled += 1
         }
         XCTAssertFalse(off)
+        XCTAssertFalse(LibrarySyncPass.runningPassSettled)
         XCTAssertFalse(store.isClaimed(.quiz))
         XCTAssertNil(try store.syncFileRecord(source: other, path: review)?.uploadedDigest)
         XCTAssertEqual(scheduled, 1)

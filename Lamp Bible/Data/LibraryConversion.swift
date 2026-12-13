@@ -12,8 +12,12 @@ struct LibraryConversion {
     static let live = LibraryConversion(
         database: .shared, phone: .shared,
         support: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0],
-        isSyncOff: { UserDatabase.shared.getSyncSettings()?.backend == SyncBackend.none }
+        isSyncOff: liveSyncOff { UserDatabase.shared.getSyncSettings() }
     )
+
+    static func liveSyncOff(_ settings: @escaping () -> SyncSettings?) -> () -> Bool {
+        { (settings() ?? .default).backend == .none }
+    }
 
     @MainActor static let launchTask = Task {
         guard !enabledKinds.isEmpty else { return }
@@ -29,7 +33,7 @@ struct LibraryConversion {
     @MainActor func runAtLaunch(manager: ModuleSyncManager, schedule: () -> Void) async {
         let off = await Task.detached { isSyncOff() }.value
         guard off, !manager.isSyncing else { return }
-        manager.isSyncing = true
+        LibrarySyncPass.takeGate(manager)
         defer { LibrarySyncPass.releaseGate(manager, schedule: schedule) }
         await run(source: nil, server: nil)
     }
@@ -95,11 +99,20 @@ struct LibraryConversion {
         let method: Method
         let fingerprint: String
         var digest: String
-        // Written atomically before replacing a claimed archive. The old
-        // digest and revision identify the record this replacement belongs to.
-        var refetching: String?
         // Only while staging, and only for the same usermodules.db file.
         var stagedIn: LampFileIdentity?
+    }
+
+    // Recovery must work even when the disposable staging note is lost.
+    private struct Refetch: Codable, FetchableRecord, PersistableRecord {
+        static let databaseTableName = "library_refetches"
+        let kind: String
+        let id: String
+        let path: String
+        let endpoint: String
+        let revision: String
+        let digest: String
+        let replacement: String
     }
 
     private struct Note: Codable {
@@ -137,8 +150,9 @@ struct LibraryConversion {
             return try JSONDecoder().decode(Note.self, from: data)
         } catch CocoaError.fileReadNoSuchFile {
             return Note()
-        } catch is DecodingError where !kinds.contains(where: database.isClaimed) {
-            // Before the first claim the note is only a disposable cache.
+        } catch is DecodingError {
+            // Claims and interrupted replacements both live in usermodules.db.
+            Logger().error("Library conversion ignored an unreadable staging note")
             return Note()
         }
     }
@@ -216,12 +230,7 @@ struct LibraryConversion {
     @concurrent func run(source: String?, server: Server?) async {
         guard !kinds.isEmpty else { return }
         let deadline = clock() + .seconds(20)
-        do {
-            try await recoverRefetches()
-        } catch {
-            Logger().error("Library refetch recovery deferred: \(PhoneLibrary.errorCase(error), privacy: .public)")
-            return
-        }
+        guard await recoverRefetches() else { return }
         for kind in kinds {
             guard !Task.isCancelled, clock() < deadline else { return }
             do {
@@ -271,11 +280,11 @@ struct LibraryConversion {
         defer { database.conversionGate.end() }
         try ModuleRebuild.clearTemporaryFiles()
         var note = try load()
-        let claimed = database.isClaimed(kind)
-        if claimed {
-            guard let source, server != nil, note.entries[kind.rawValue]?.contains(where: {
-                $0.method == .rebuiltWhileHeld && $0.endpoint == endpoint(source)
-            }) == true else { return }
+        if database.isClaimed(kind) {
+            if let source {
+                try await refetch(kind, source: source, server: server, note: &note, deadline: deadline)
+            }
+            return
         }
 
         // Core returns the committed manifest, but its listing is private.
@@ -284,13 +293,6 @@ struct LibraryConversion {
         let paths = Set(listing.map { LampExactID($0.path) })
         let evidence = server.map { LibraryConversionPreflight.Server(manifest: $0.manifest, listedPaths: paths) }
         let generation = database.generation
-        if claimed {
-            if let server, let source {
-                try await refetch(kind, source: source, server: server, listing: listing,
-                                  note: &note, deadline: deadline)
-            }
-            return
-        }
         let reports = try LibraryConversionPreflight.read(
             database, source: source, availableBytes: availableBytes(database.fileURL), server: evidence
         )
@@ -321,7 +323,7 @@ struct LibraryConversion {
             try checkpoint(deadline)
             let id = extra.module.id
             extraIdentities[LampExactID(id)] = try LampFileIdentity(regularFileAt: extra.fileURL)
-            guard !ids.isEmpty, kind != .plan,
+            guard kind != .plan,
                   let cached = note.entries[kind.rawValue]?.first(where: { LampExactID.same($0.id, id) }),
                   let origin = cached.stagedIn, origin.place == store.place,
                   try fileDigest(extra.fileURL) == cached.digest else {
@@ -369,7 +371,13 @@ struct LibraryConversion {
                 $0.method == entry.method && $0.fingerprint == entry.fingerprint
             }), let file = file(entry.id, kind, in: installed),
                try checkedDigest(file) == cached.digest {
-                staged.append(cached)
+                entry.digest = cached.digest
+                entry.stagedIn = store
+                staged.append(entry)
+                if cached.stagedIn != store {
+                    note.replace(entry, kind: kind)
+                    try save(note)
+                }
                 continue
             }
             if let server, entry.method == .fetched {
@@ -399,13 +407,9 @@ struct LibraryConversion {
             else { throw Failure.changed }
             try await library.remove(moduleID: extra.module.id)
         }
-        // Retire permission to prune before the claim can commit. A later
-        // reset may refill only part of this kind from the server.
-        note.entries[kind.rawValue] = staged.map { entry in
-            var kept = entry
-            kept.stagedIn = nil
-            return kept
-        }
+        // A failed flip leaves these files staged, even if the person
+        // removes the last module from the old store before the next pass.
+        note.entries[kind.rawValue] = staged
         try save(note)
         try hook(.pruned)
         try await phone.load()
@@ -424,6 +428,9 @@ struct LibraryConversion {
         try flip(kind, staged, source: source, generation: generation)
         try hook(.committed)
         await notify(kind)
+        for index in staged.indices { staged[index].stagedIn = nil }
+        note.entries[kind.rawValue] = staged
+        try save(note)
         try hook(.notified)
     }
 
@@ -539,10 +546,10 @@ struct LibraryConversion {
 
     // Check all sources and all rows, including rows hidden by the newest
     // canonical spelling in libraryRecords. UPDATE uses SQLite's binary path.
-    private func requireExactRecords(_ entries: [Entry], in db: Database) throws {
+    private func requireExactRecords(_ expectedPaths: [String], in db: Database) throws {
         var paths: [String: LampExactID] = [:]
-        for entry in entries {
-            guard paths.updateValue(LampExactID(entry.path), forKey: entry.path) == nil else { throw Failure.changed }
+        for path in expectedPaths {
+            guard paths.updateValue(LampExactID(path), forKey: path) == nil else { throw Failure.changed }
         }
         let rows = try String.fetchCursor(db, sql: "SELECT DISTINCT path FROM sync_file_records")
         while let path = try rows.next() {
@@ -550,9 +557,9 @@ struct LibraryConversion {
         }
     }
 
-    private func rebase(_ entry: Entry, in db: Database) throws {
+    private func rebase(_ path: String, digest: String, in db: Database) throws {
         try db.execute(sql: "UPDATE sync_file_records SET uploaded_digest = ? WHERE path = ?",
-                       arguments: [entry.digest, entry.path])
+                       arguments: [digest, path])
     }
 
     private func flip(_ kind: ModuleType, _ staged: [Entry], source: String?, generation: UUID) throws {
@@ -566,7 +573,7 @@ struct LibraryConversion {
                         SELECT COUNT(*) FROM quiz_modules q WHERE q.id IN
                         (SELECT id FROM modules UNION ALL SELECT id FROM translations UNION ALL SELECT id FROM plans)
                         """) == 0 else { throw Failure.changed }
-                try requireExactRecords(staged, in: db)
+                try requireExactRecords(staged.map(\.path), in: db)
                 if let source {
                     let records = try ModuleDatabase.libraryRecords(source: source, in: db)
                     guard !LibrarySyncPass.hasUnsentDocuments(source: source, database: database, records: records),
@@ -581,7 +588,7 @@ struct LibraryConversion {
                 }
                 for entry in staged {
                     guard try fingerprint(kind, id: entry.id, in: db) == entry.fingerprint else { throw Failure.changed }
-                    try rebase(entry, in: db)
+                    try rebase(entry.path, digest: entry.digest, in: db)
                 }
                 try database.recordClaim(kind, in: db)
                 try hook(.beforeCommit)
@@ -595,71 +602,88 @@ struct LibraryConversion {
         }
     }
 
-    /// Before a pass gathers files, settle any replacement that made it to
-    /// disk. The marker names the original endpoint by hash, even if the
-    /// phone now syncs elsewhere. A failed recovery must stop planning.
-    @concurrent func recoverRefetches() async throws {
-        guard !kinds.isEmpty else { return }
-        var note = try load()
-        for kind in kinds where database.isClaimed(kind) {
-            let marked = (note.entries[kind.rawValue] ?? []).filter { $0.refetching != nil }
-            guard !marked.isEmpty else { continue }
-            try database.conversionGate.begin(kind)
-            defer { database.conversionGate.end() }
-            try await phone.load()
-            let files = try phone.installedModules()
-            for entry in marked {
-                try Task.checkCancellation()
-                let path = try LampSyncFolderLayout.modulePath(kind: .init(kind), moduleID: entry.id)
-                guard LampExactID.same(path, entry.path) else { throw Failure.changed }
-                if let installed = file(entry.id, kind, in: files) {
-                    let digest = try fileDigest(installed.fileURL)
-                    if digest == entry.refetching {
-                        try finishRefetch(entry, kind: kind)
+    /// An interrupted replacement belongs to the original endpoint, even
+    /// after a switch. Only conversion waits if recovery cannot run.
+    @concurrent func recoverRefetches() async -> Bool {
+        do {
+            for kind in kinds where database.isClaimed(kind) {
+                let marked = try database.read { db in
+                    try Refetch.filter(Column("kind") == kind.rawValue).fetchAll(db)
+                }
+                guard !marked.isEmpty else { continue }
+                try database.conversionGate.begin(kind)
+                defer { database.conversionGate.end() }
+                try await phone.load()
+                let files = try phone.installedModules()
+                for marker in marked {
+                    try Task.checkCancellation()
+                    let path = try LampSyncFolderLayout.modulePath(kind: .init(kind), moduleID: marker.id)
+                    guard LampExactID.same(path, marker.path) else { throw Failure.changed }
+                    let digest = try file(marker.id, kind, in: files).map { try fileDigest($0.fileURL) }
+                    if digest == marker.replacement {
+                        guard try finishRefetch(marker, kind: kind) else { continue }
                         await notify(kind)
-                    } else if digest == entry.digest {
-                        // Killed before replacement. Keep the rebuild eligible.
-                        var retry = entry
-                        retry.refetching = nil
-                        note.replace(retry, kind: kind)
-                        try save(note)
-                        continue
+                    } else if digest == marker.digest {
+                        // Killed before replacement. The note still permits a retry.
+                        try database.write { db in _ = try marker.delete(db) }
+                    } else {
+                        // Neither version proves what happened. Keep the marker
+                        // so another fetch cannot overwrite an intervening edit.
+                        logBlocker(.init(publicText: "Library refetch \(kind.rawValue) blocked: changed",
+                                         moduleID: marker.id))
                     }
                 }
-                // A removal or different local edit also supersedes the marker.
-                note.forget(entry, kind: kind)
-                try save(note)
             }
+            return true
+        } catch {
+            Logger().error("Library refetch recovery deferred: \(PhoneLibrary.errorCase(error), privacy: .public)")
+            return false
         }
     }
 
-    private func finishRefetch(_ entry: Entry, kind: ModuleType) throws {
-        guard let expected = entry.refetching else { throw Failure.incomplete }
-        try database.write { db in
+    private func finishRefetch(_ marker: Refetch, kind: ModuleType) throws -> Bool {
+        let rebased = try database.write { db in
             guard database.isClaimed(kind) else { throw Failure.changed }
-            try requireExactRecords([entry], in: db)
-            let records = try SyncFileRecord.filter(Column("path") == entry.path).fetchAll(db)
-            guard let current = records.first(where: { endpoint($0.source) == entry.endpoint }),
-                  LampExactID.same(current.lastRevision, entry.revision),
-                  current.pendingRevision == nil, current.uploadedDigest == entry.digest else { return }
-            var replacement = entry
-            replacement.digest = expected
-            try rebase(replacement, in: db)
+            try requireExactRecords([marker.path], in: db)
+            let records = try SyncFileRecord.filter(Column("path") == marker.path).fetchAll(db)
+            guard let current = records.first(where: { endpoint($0.source) == marker.endpoint }),
+                  LampExactID.same(current.lastRevision, marker.revision),
+                  current.pendingRevision == nil, current.uploadedDigest == marker.digest else { return false }
+            try rebase(marker.path, digest: marker.replacement, in: db)
+            guard try marker.delete(db) else { throw Failure.changed }
+            return true
         }
+        if !rebased {
+            logBlocker(.init(publicText: "Library refetch \(kind.rawValue) blocked: changedRecord",
+                             moduleID: marker.id))
+        }
+        return rebased
     }
 
     /// An offline rebuild satisfied the claim, but the server's original
     /// bytes still win at the same revision. A newer revision belongs to sync.
     private func refetch(
-        _ kind: ModuleType, source: String, server: Server, listing: [LampSyncRemoteEntry],
+        _ kind: ModuleType, source: String, server: Server?,
         note: inout Note, deadline: ContinuousClock.Instant
     ) async throws {
+        let active = endpoint(source)
+        let entries = note.entries[kind.rawValue] ?? []
+        let kept = entries.filter { $0.method != .rebuiltWhileHeld || $0.endpoint == active }
+        if kept.count != entries.count {
+            note.entries[kind.rawValue] = kept
+            try save(note)
+        }
+        guard let server, kept.contains(where: { $0.method == .rebuiltWhileHeld }) else { return }
+        let blocked = try database.read { db in
+            try Set(String.fetchAll(db, sql: "SELECT path FROM library_refetches WHERE kind = ?",
+                                    arguments: [kind.rawValue]).map(LampExactID.init))
+        }
+        let pending = kept.filter { $0.method == .rebuiltWhileHeld && !blocked.contains(LampExactID($0.path)) }
+        guard !pending.isEmpty else { return }
+        let listing = try await self.listing(kind, server: server, deadline: deadline)
         let records = try database.libraryRecords(source: source)
         let installed = try await library.installedModuleFiles()
-        let pending = (note.entries[kind.rawValue] ?? []).filter {
-            $0.method == .rebuiltWhileHeld && $0.endpoint == endpoint(source)
-        }
-        try database.read { try requireExactRecords(pending, in: $0) }
+        try database.read { try requireExactRecords(pending.map(\.path), in: $0) }
         for entry in pending {
             try checkpoint(deadline)
             let path = try LampSyncFolderLayout.modulePath(kind: .init(kind), moduleID: entry.id)
@@ -677,18 +701,22 @@ struct LibraryConversion {
             }
             guard record.pendingRevision == nil, let remote,
                   LampSyncConditionalWrite.namesSameRevision(remote.revision, revision) else { continue }
-            var marked = entry
+            var marked: Refetch?
             try await fetch(entry, kind: kind, server: server) { archive in
-                marked.refetching = try fileDigest(archive)
-                note.replace(marked, kind: kind)
-                try save(note)
+                let marker = Refetch(kind: kind.rawValue, id: entry.id, path: path, endpoint: active,
+                                     revision: revision, digest: entry.digest, replacement: try fileDigest(archive))
+                try database.write { db in
+                    guard database.isClaimed(kind) else { throw Failure.changed }
+                    try marker.insert(db)
+                }
+                marked = marker
                 try hook(.refetching(entry.id))
             }
             try hook(.refetched(entry.id))
             try await phone.load()
-            guard let replacement = file(entry.id, kind, in: try phone.installedModules()),
-                  try fileDigest(replacement.fileURL) == marked.refetching else { throw Failure.incomplete }
-            try finishRefetch(marked, kind: kind)
+            guard let marked, let replacement = file(entry.id, kind, in: try phone.installedModules()),
+                  try fileDigest(replacement.fileURL) == marked.replacement else { throw Failure.incomplete }
+            guard try finishRefetch(marked, kind: kind) else { continue }
             try hook(.rebased(entry.id))
             note.forget(entry, kind: kind)
             try save(note)
