@@ -2,8 +2,7 @@
 //  ReaderNoteSheet.swift
 //  Lamp Bible
 //
-//  The note a footnote's or cross-reference's marker opens in the reader,
-//  and what the reader holds to find it (Documentation/TranslationApparatusPlan.md).
+//  The sheet for a footnote or cross-reference opened in the reader.
 //
 
 import SwiftUI
@@ -24,117 +23,6 @@ enum ReaderMarkerSettings {
     static let offersCrossReferenceToggle = true
 }
 
-/// What the reader holds of a reading's footnotes and cross-references:
-/// each verse's apparatus, by verse ref, and the markers drawn from it.
-/// Decoded with the reading's verses, off main, by `decoding(_:translationID:)`.
-struct ReaderChapterApparatus: Equatable {
-    var apparatus: [Int: LampVerseApparatus] = [:]
-    var markers: [Int: [LampReaderFootnoteMarks.Insertion]] = [:]
-
-    static let none = ReaderChapterApparatus()
-
-    /// The note a marker tapped opens, or nil where none is held.
-    func note(for id: ReaderNoteID) -> ReaderNote? {
-        ReaderNote.lookUp(id, in: apparatus)
-    }
-
-    /// A reading's apparatus, from the columns its verses were read with:
-    /// the one place both of the reader's loads (a chapter, a plan reading)
-    /// decode them. Reads nothing; runs where the load does, off main.
-    ///
-    /// Each verse through core: `LampVerseApparatus.decode`, which reads a
-    /// missing or malformed column as none and places a footnote no
-    /// reference names at the verse's end. `LampReaderVerseLayout` places
-    /// and numbers the markers using the verse's tags and poetry lines.
-    static func decoding(_ verses: [TranslationVerse], translationID: String) -> ReaderChapterApparatus {
-        var held = ReaderChapterApparatus()
-        for verse in verses {
-            guard let (apparatus, markers) = decoding(verse, translationID: translationID) else { continue }
-            held.apparatus[verse.ref] = apparatus
-            if !markers.isEmpty { held.markers[verse.ref] = markers }
-        }
-        return held
-    }
-
-    /// One verse's apparatus and the markers drawn from it; nil for a verse
-    /// with none.
-    static func decoding(_ verse: TranslationVerse, translationID: String) -> (LampVerseApparatus, [LampReaderFootnoteMarks.Insertion])? {
-        // Most verses have no column at all: nothing to decode.
-        guard verse.footnotesJson != nil || verse.footnoteRefsJson != nil || verse.crossReferencesJson != nil
-        else { return nil }
-        let apparatus = LampVerseApparatus.decode(
-            footnotesJSON: verse.footnotesJson,
-            footnoteRefsJSON: verse.footnoteRefsJson,
-            // As stored as text, or nil (`TranslationVerse.storedCrossReferences`)
-            crossReferencesJSON: verse.crossReferencesJson,
-            verseText: verse.text,
-            translationID: translationID,
-            reference: verse.ref
-        )
-        guard !apparatus.isEmpty else { return nil }
-        let words = LampVerse(
-            id: verse.ref, number: verse.verse, text: verse.text, beginsParagraph: verse.paragraph,
-            annotations: (verse.annotations ?? []).map(\.readerAnnotation), poetry: verse.readerLinePoetry
-        )
-        let layout = LampReaderVerseLayout(verse: words, apparatus: apparatus)
-        return (apparatus, layout.insertions())
-    }
-}
-
-/// A footnote or cross-reference a marker opens.
-struct ReaderNote: Identifiable, Equatable {
-    enum Content: Equatable {
-        case footnote(LampVerseFootnote)
-        case crossReference(LampVerseCrossReference)
-    }
-
-    let id: ReaderNoteID
-    let content: Content
-    /// The translation whose apparatus it is: the numbering its passages
-    /// are in. Not the reader's, which a translation switch changes before
-    /// the old verses' markers are gone (found by Codex).
-    let translationID: String
-
-    /// The note `id` names in `apparatus`: a footnote through its
-    /// reference's footnote id, a cross-reference by its place in the
-    /// verse's. Nil for a verse not held, an index past its notes, or a
-    /// reference naming no footnote.
-    static func lookUp(_ id: ReaderNoteID, in apparatus: [Int: LampVerseApparatus]) -> ReaderNote? {
-        guard let verse = apparatus[id.ref], id.index >= 0 else { return nil }
-        switch id.kind {
-        case .footnote:
-            guard let footnote = footnote(at: id.index, in: verse) else { return nil }
-            return ReaderNote(id: id, content: .footnote(footnote), translationID: verse.translationID)
-        case .crossReference:
-            guard id.index < verse.crossReferences.count else { return nil }
-            return ReaderNote(
-                id: id, content: .crossReference(verse.crossReferences[id.index]), translationID: verse.translationID
-            )
-        }
-    }
-
-    /// The footnote the verse's reference at `index` names, by its id as
-    /// core matches them; nil past the references, or for one naming no
-    /// footnote the verse has.
-    static func footnote(at index: Int, in verse: LampVerseApparatus) -> LampVerseFootnote? {
-        guard verse.footnoteReferences.indices.contains(index) else { return nil }
-        let footnoteID = verse.footnoteReferences[index].footnoteID
-        return verse.footnotes.first { $0.id == footnoteID }
-    }
-
-    /// A footnote's words as the sheet draws them, its passages in the
-    /// apparatus's own translation; nil for a cross-reference.
-    func footnoteText(fontSize: Double, installed: Set<ReaderFootnoteText.LinkedModule>) -> AttributedString? {
-        guard case .footnote(let footnote) = content else { return nil }
-        return ReaderFootnoteText.styled(footnote, translationID: translationID, fontSize: fontSize, installed: installed)
-    }
-
-    /// The verse it is printed beside.
-    var verseDescription: String {
-        LampBibleReferenceFormatter.describeRange(from: id.ref, to: id.ref)
-    }
-}
-
 /// A marker's note: a footnote's words, or a cross-reference's entry as
 /// printed with a row for each passage it names. A row opens the verse
 /// preview, every passage in it, each in the translation it names, shown
@@ -147,7 +35,20 @@ struct ReaderNote: Identifiable, Equatable {
 /// whose module isn't installed is drawn as plain words, found by one read
 /// when the sheet opens.
 struct ReaderNoteSheet: View {
-    let note: ReaderNote
+    /// SwiftUI needs a stable sheet identity. Core's note carries the content,
+    /// and the apparatus supplies the translation for the footnote's links.
+    struct Item: Identifiable {
+        let id: LampReaderNoteLink
+        let content: LampReaderOpenedNote
+        let translationID: String
+
+        func footnoteText(fontSize: Double, installed: Set<ReaderFootnoteText.LinkedModule>) -> AttributedString? {
+            guard case .footnote(_, let footnote) = content else { return nil }
+            return ReaderFootnoteText.styled(footnote, translationID: translationID, fontSize: fontSize, installed: installed)
+        }
+    }
+
+    let note: Item
     /// The reader's translation: the preview's own where a passage names
     /// none.
     let translationId: String?
@@ -159,7 +60,7 @@ struct ReaderNoteSheet: View {
     /// The modules a footnote's links open places in that are installed,
     /// once read, for the note it was read for; until then its links are
     /// drawn plain.
-    @State private var installed: (note: ReaderNoteID, modules: Set<ReaderFootnoteText.LinkedModule>)?
+    @State private var installed: (note: LampReaderNoteLink, modules: Set<ReaderFootnoteText.LinkedModule>)?
     @State private var commentaryLinks = CommentaryLinkOpener()
     @State private var bookPlaces = BookPlaceOpener()
     /// A commentary's note or front matter a link opened, over the sheet.
@@ -219,7 +120,7 @@ struct ReaderNoteSheet: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding()
             }
-            .navigationTitle(note.verseDescription)
+            .navigationTitle(LampBibleReferenceFormatter.describeRange(from: note.id.verse, to: note.id.verse))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -271,7 +172,7 @@ struct ReaderNoteSheet: View {
     /// main, as a child of the view's task; nothing for a note with no
     /// links.
     private func loadInstalled() async {
-        guard case .footnote(let footnote) = note.content else { return }
+        guard case .footnote(_, let footnote) = note.content else { return }
         let id = note.id
         let modules = ReaderFootnoteText.linkedModules(in: footnote.resolvedContent)
         guard !modules.isEmpty else { return }
@@ -288,9 +189,10 @@ struct ReaderNoteSheet: View {
         bookPlaces.cancel()
         switch ModuleTextLink(url) {
         case .passage(let reference, let endReference, let translationID):
+            // The preview resolves renamed translations with its off-main read.
             let item = PreviewItem.verse(
                 index: 0, verseId: reference, endVerseId: endReference, displayText: "",
-                translationId: translationID.map(TranslationDatabase.shared.held)
+                translationId: translationID
             )
             previewState = PreviewSheetState(currentItem: item, allItems: [item])
         case .commentaryPlace(let link):
@@ -326,7 +228,7 @@ struct ReaderNoteSheet: View {
             BookInlineText(text: footnoteText, font: .body)
                 .tint(.lampLink)
                 .textSelection(.enabled)
-        case .crossReference(let crossReference):
+        case .crossReference(_, let crossReference):
             if let text = crossReference.text, !text.isEmpty {
                 Text(text)
                     .font(.body)

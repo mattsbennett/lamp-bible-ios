@@ -412,13 +412,15 @@ struct ChapterTextView: UIViewRepresentable {
     /// Verse currently being read aloud, highlighted so you can follow along.
     /// Deliberately absent from `buildKey()` — see `applySpokenVerse`.
     var spokenVerseId: Int? = nil
+    /// A replacement can keep every verse reference and marker position.
+    var contentGeneration = 0
     /// Core's insertions in each verse, by verse ref.
     var markers: [Int: [LampReaderFootnoteMarks.Insertion]] = [:]
     /// Draws cross-reference markers; footnotes are drawn either way.
     var showsCrossReferenceMarkers = ReaderMarkerSettings.showsCrossReferencesByDefault
     /// A marker tapped: true when its note opened, which marks the marker
     /// until `.lampLookedUpWordDismissed`.
-    var onShowNote: ((ReaderNoteID) -> Bool)? = nil
+    var onShowNote: ((LampReaderNoteLink) -> Bool)? = nil
 
     // Debug/perf toggle: render as simplified plain text to isolate TextKit/interaction overhead.
     // Enable by setting: UserDefaults.standard.set(true, forKey: "readerSimplifiedText")
@@ -1375,7 +1377,7 @@ struct ChapterTextView: UIViewRepresentable {
                     markers.combine(marker.label)
                 }
             }
-            return "\(verseIds)-\(parent.fontSize)-\(parent.lineSpacingChoice ?? -1)-\(parent.typeface.rawValue)-\(parent.chapter)-\(parent.showStrongsHints)-\(highlights.finalize())-\(headings.finalize())-\(markers.finalize())"
+            return "\(parent.contentGeneration)-\(verseIds)-\(parent.fontSize)-\(parent.lineSpacingChoice ?? -1)-\(parent.typeface.rawValue)-\(parent.chapter)-\(parent.showStrongsHints)-\(highlights.finalize())-\(headings.finalize())-\(markers.finalize())"
         }
 
         func markVersePositionsDirty() {
@@ -1488,7 +1490,7 @@ struct ChapterTextView: UIViewRepresentable {
 
             // A footnote's or cross-reference's marker opens its note, over a
             // highlight too
-            if let note = attributes[.readerMarker] as? ReaderNoteID {
+            if let note = attributes[.readerMarker] as? LampReaderNoteLink {
                 if parent.onShowNote?(note) == true {
                     markLookedUpWord(wordRange)
                 }
@@ -2052,8 +2054,12 @@ struct ReaderView: View {
     @State private var bottomSearchText: String = ""
     /// Reader width, captured for toolbar items that must be sized explicitly.
     @State private var readerWidth: CGFloat = 0
-    @State private var verses: [TranslationVerse] = []
-    @State private var headings: [TranslationHeading] = []
+    @State private var loadedPassage = LoadedVerses.empty
+    private var passage: LoadedVerses {
+        guard let currentFetch, currentFetch.place.translationId.utf8.elementsEqual(translationId.utf8) else { return .empty }
+        return loadedPassage
+    }
+    private var verses: [TranslationVerse] { passage.verses }
     @State private var initialScrollItem: String? = nil
     @SceneStorage("readerTranslationId") private var translationId: String = ""  // GRDB translation ID (session)
     @State private var translationAbbreviation: String = ""  // For display
@@ -2085,12 +2091,8 @@ struct ReaderView: View {
     @State private var isScrolling: Bool = false // True during drag AND deceleration
 
     @State private var selectedStrongsWord: AnnotatedWord? = nil  // For Strong's popover
-    /// The reading's footnotes and cross-references, and the markers drawn
-    /// from them: empty until the reader decodes them with its verses
-    /// (Documentation/TranslationApparatusPlan.md, item 4).
-    @State private var chapterApparatus = ReaderChapterApparatus.none
     /// The note a tapped marker opened.
-    @State private var shownNote: ReaderNote?
+    @State private var shownNote: ReaderNoteSheet.Item?
     @Binding var toolbarsHidden: Bool  // Hide/show toolbars on tap
     @State private var toolbarMode: BottomToolbarMode = .search
     @State private var plansWithReadings: [PlanWithReadings] = []  // Plans with their readings for plan mode
@@ -2155,7 +2157,9 @@ struct ReaderView: View {
     /// True while a background content read is in flight. Scroll position is
     /// meaningless against soon-to-be-replaced content, so verse commits and the
     /// scroll spy stay suppressed until the new content lands.
-    @State private var isFetchingContent: Bool = false
+    private var isFetchingContent: Bool { pendingNavigation != nil }
+    @State private var pendingNavigation: Navigation?
+    @State private var currentFetch: VerseFetch?
 
     // Pull-to-refresh progress (0.0 to 1.0+) for arrow scaling
     /// How far past either end the reading is being pulled. Read only by the
@@ -2497,81 +2501,155 @@ struct ReaderView: View {
     enum VerseFetch {
         case chapter(translationId: String, book: Int, chapter: Int)
         case range(translationId: String, startRef: Int, endRef: Int)
+        case planReading(translationId: String, startRef: Int, endRef: Int)
 
-        /// The translation and book the fetch reads from.
         var place: (translationId: String, book: Int) {
             switch self {
             case let .chapter(translationId, book, _): (translationId, book)
-            case let .range(translationId, startRef, _): (translationId, startRef / 1_000_000)
+            case let .range(translationId, startRef, _), let .planReading(translationId, startRef, _):
+                (translationId, startRef / 1_000_000)
             }
         }
 
-        /// The verses and headings, and the verses' footnotes and
-        /// cross-references decoded from the columns read with them.
-        func run() throws -> LoadedVerses {
+        /// The reader can be open while sync replaces its translation.
+        func affected(by changedID: String?) -> Bool {
+            guard let changedID else { return true }
+            return LampTranslationID.equivalents(of: place.translationId).contains { $0.utf8.elementsEqual(changedID.utf8) }
+        }
+
+        @concurrent nonisolated func run() async throws -> LoadedVerses {
+            let database = TranslationDatabase.shared
             switch self {
             case let .chapter(translationId, book, chapter):
-                let content = try TranslationDatabase.shared.getChapter(
-                    translationId: translationId, book: book, chapter: chapter
-                )
-                return LoadedVerses(content.verses, headings: content.headings, translationId: translationId)
-            case let .range(translationId, startRef, endRef):
-                let verses = try TranslationDatabase.shared.getVerseRange(
-                    translationId: translationId, startRef: startRef, endRef: endRef
-                )
-                return LoadedVerses(verses, headings: [], translationId: translationId)  // No headings for verse ranges
+                let content = try database.getChapter(translationId: translationId, book: book, chapter: chapter)
+                return try await LoadedVerses(content.verses, headings: content.headings, translationId: translationId)
+            case let .range(translationId, startRef, endRef), let .planReading(translationId, startRef, endRef):
+                let verses = try database.getVerseRange(translationId: translationId, startRef: startRef, endRef: endRef)
+                var headings: [TranslationHeading] = []
+                if case .planReading = self {
+                    // Only the chapters the reading actually takes in.
+                    var seen = Set<LampReaderApparatusLoader.Chapter>()
+                    for verse in verses where seen.insert(.init(book: verse.book, number: verse.chapter)).inserted {
+                        headings += (try? database.getHeadingsForChapter(
+                            translationId: translationId, book: verse.book, chapter: verse.chapter
+                        )) ?? []
+                    }
+                }
+                return try await LoadedVerses(verses, headings: headings, translationId: translationId)
             }
+        }
+
+        @concurrent nonisolated func read() async -> (LoadedVerses, Int?) {
+            let loaded: LoadedVerses
+            do {
+                loaded = try await run()
+            } catch {
+                print("ReaderView: Error loading verses: \(error)")
+                loaded = .empty
+            }
+            let missing = loaded.verses.isEmpty && !TranslationDatabase.shared.covers(place.book, translationId: place.translationId)
+            return (loaded, missing ? place.book : nil)
         }
     }
 
-    /// What a background load read: the verses, their headings, and their
-    /// apparatus, decoded there too (`ReaderChapterApparatus.decoding`), so
-    /// the main thread only assigns it.
+    /// A single read supplies both text and apparatus on the phone. Even in
+    /// a partial chapter the loader sees only rows in the requested range.
     struct LoadedVerses {
-        var verses: [TranslationVerse]
-        var headings: [TranslationHeading]
-        var apparatus: ReaderChapterApparatus
+        let verses: [TranslationVerse]
+        let headings: [TranslationHeading]
+        let apparatus: [Int: LampVerseApparatus]
+        let markers: [Int: [LampReaderFootnoteMarks.Insertion]]
 
-        static let empty = LoadedVerses(verses: [], headings: [], apparatus: .none)
+        static let empty = LoadedVerses()
 
-        init(verses: [TranslationVerse], headings: [TranslationHeading], apparatus: ReaderChapterApparatus) {
+        private init() {
+            verses = []
+            headings = []
+            apparatus = [:]
+            markers = [:]
+        }
+
+        init(_ verses: [TranslationVerse], headings: [TranslationHeading] = [], translationId: String) async throws {
             self.verses = verses
             self.headings = headings
-            self.apparatus = apparatus
-        }
-
-        init(_ verses: [TranslationVerse], headings: [TranslationHeading], translationId: String) {
-            self.init(
-                verses: verses, headings: headings,
-                apparatus: ReaderChapterApparatus.decoding(verses, translationID: translationId)
-            )
-        }
-
-        /// A plan reading's verses, the headings of each chapter it takes
-        /// in, and their apparatus. Reads, so off main.
-        static func planReading(translationId: String, startRef: Int, endRef: Int) -> LoadedVerses {
-            let fetchedVerses = (try? TranslationDatabase.shared.getVerseRange(
-                translationId: translationId,
-                startRef: startRef,
-                endRef: endRef
-            )) ?? []
-
-            // Headings for exactly the chapters the reading covers. Deriving them
-            // from the fetched verses avoids probing chapters that don't exist.
-            var seen = Set<Int>()
-            var allHeadings: [TranslationHeading] = []
-            for verse in fetchedVerses {
-                let key = verse.book * 1000 + verse.chapter
-                guard seen.insert(key).inserted else { continue }
-                if let chapterHeadings = try? TranslationDatabase.shared.getHeadingsForChapter(
-                    translationId: translationId,
-                    book: verse.book,
-                    chapter: verse.chapter
-                ) {
-                    allHeadings.append(contentsOf: chapterHeadings)
+            typealias Chapter = LampReaderApparatusLoader.Chapter
+            let rows = Dictionary(grouping: verses) { Chapter(book: $0.book, number: $0.chapter) }
+            let notes = try await LampReaderApparatusLoader.apparatus(in: Array(rows.keys)) { chapter in
+                (rows[chapter] ?? []).compactMap { row in
+                    guard row.footnotesJson != nil || row.footnoteRefsJson != nil || row.crossReferencesJson != nil
+                    else { return nil }
+                    return LampVerseApparatus.decode(
+                        footnotesJSON: row.footnotesJson, footnoteRefsJSON: row.footnoteRefsJson,
+                        crossReferencesJSON: row.crossReferencesJson, verseText: row.text,
+                        translationID: translationId, reference: row.ref
+                    )
                 }
             }
-            return LoadedVerses(fetchedVerses, headings: allHeadings, translationId: translationId)
+            apparatus = notes
+            var insertions: [Int: [LampReaderFootnoteMarks.Insertion]] = [:]
+            for row in verses {
+                guard let data = notes[row.ref] else { continue }
+                let drawn = Self.layout(row, data, showsCrossReferences: true).insertions()
+                if !drawn.isEmpty { insertions[row.ref] = drawn }
+            }
+            markers = insertions
+        }
+
+        private static func layout(
+            _ row: TranslationVerse, _ data: LampVerseApparatus, showsCrossReferences: Bool
+        ) -> LampReaderVerseLayout {
+            let verse = LampVerse(
+                id: row.ref, number: row.verse, text: row.text, beginsParagraph: row.paragraph,
+                annotations: (row.annotations ?? []).map(\.readerAnnotation), poetry: row.readerLinePoetry
+            )
+            return LampReaderVerseLayout(verse: verse, apparatus: data, showsCrossReferences: showsCrossReferences)
+        }
+
+        /// Use the setting at the tap, which can change without a reload.
+        func openedNote(_ link: LampReaderNoteLink, showsCrossReferences: Bool) -> ReaderNoteSheet.Item? {
+            guard let data = apparatus[link.verse], let row = verses.first(where: { $0.ref == link.verse }),
+                  let note = LampReaderOpenedNote(
+                    link, apparatus: data, layout: Self.layout(row, data, showsCrossReferences: showsCrossReferences)
+                  ) else { return nil }
+            return ReaderNoteSheet.Item(id: link, content: note, translationID: data.translationID)
+        }
+    }
+
+    private enum Navigation {
+        case chapterOrRange(String, Int?)
+        case plan(scrollToEnd: Bool)
+        case refresh
+    }
+
+    /// A replacement during a read repeats the same request, including its
+    /// pending scroll. A replacement after it refreshes without navigating.
+    private func load(_ fetch: VerseFetch, navigation: Navigation) {
+        loadGeneration &+= 1
+        let generation = loadGeneration
+        currentFetch = fetch
+        pendingNavigation = navigation
+        shownNote = nil
+        loadedPassage = .empty
+        positionTracker.positions = [:]
+        scrollTargetY = nil
+        pendingScrollVerseId = nil
+        Task {
+            let (loaded, missing) = await fetch.read()
+            guard generation == loadGeneration else { return }
+            pendingNavigation = nil
+            guard fetch.place.translationId.utf8.elementsEqual(translationId.utf8) else { return }
+            uncoveredBook = missing
+            loadedPassage = loaded
+            switch navigation {
+            case .chapterOrRange(let loadingCase, let target):
+                uncoveredBookIsPlanReading = false
+                finishNavigation(loadingCase: loadingCase, targetVerseId: target)
+            case .plan(let scrollToEnd):
+                uncoveredBookIsPlanReading = true
+                finishPlanReading(scrollToEnd: scrollToEnd)
+            case .refresh:
+                if !loaded.verses.isEmpty { pendingScrollVerseId = currentVerseId }
+            }
         }
     }
 
@@ -2583,10 +2661,6 @@ struct ReaderView: View {
         if !isHistoryNavigation && loadingCase != LOADING_READING {
             NavigationHistory.shared.updateCurrentPosition(to: currentVerseId)
         }
-
-        // Clear positions and scroll target when loading new verses
-        positionTracker.positions = [:]
-        scrollTargetY = nil
 
         // Resolve what to read. These are cheap metadata lookups; the verse text
         // itself is fetched on a background queue below.
@@ -2640,58 +2714,16 @@ struct ReaderView: View {
             break
         }
 
-        // Bump the generation so a slower earlier load can't overwrite this one
-        loadGeneration &+= 1
-        let generation = loadGeneration
-
         guard let fetch else {
-            // LOADING_HISTORY without a target, or an unknown case: the original
-            // behaviour left the existing verses in place. The generation bump
-            // above already superseded any in-flight read, so release the flag
-            // here — nothing else will.
-            isFetchingContent = false
-            applyLoadedVerses(nil, loadingCase: loadingCase, targetVerseId: targetVerseId)
+            loadGeneration &+= 1
+            pendingNavigation = nil
+            finishNavigation(loadingCase: loadingCase, targetVerseId: targetVerseId)
             return
         }
-
-        isFetchingContent = true
-
-        DispatchQueue.global(qos: .userInitiated).async {
-            let loaded: LoadedVerses
-            do {
-                loaded = try fetch.run()
-            } catch {
-                print("ReaderView: Error loading verses: \(error)")
-                loaded = .empty
-            }
-
-            DispatchQueue.main.async {
-                // A newer load owns the flag, so leave it set when superseded
-                guard generation == loadGeneration else { return }
-                isFetchingContent = false
-                let place = fetch.place
-                uncoveredBook = loaded.verses.isEmpty
-                    && !TranslationDatabase.shared.covers(place.book, translationId: place.translationId)
-                    ? place.book : nil
-                uncoveredBookIsPlanReading = false
-                applyLoadedVerses(loaded, loadingCase: loadingCase, targetVerseId: targetVerseId)
-            }
-        }
+        load(fetch, navigation: .chapterOrRange(loadingCase, targetVerseId))
     }
 
-    /// Main-thread tail of `loadVerses`: publish the content and run the
-    /// navigation side effects in the same order as before.
-    private func applyLoadedVerses(
-        _ loaded: LoadedVerses?,
-        loadingCase: String,
-        targetVerseId: Int?
-    ) {
-        if let loaded {
-            verses = loaded.verses
-            headings = loaded.headings
-            chapterApparatus = loaded.apparatus
-        }
-
+    private func finishNavigation(loadingCase: String, targetVerseId: Int?) {
         // For history navigation, use the target verse (preserving scroll position)
         // Otherwise use the first verse of the new chapter
         if loadingCase == LOADING_HISTORY, let targetId = targetVerseId {
@@ -3342,7 +3374,7 @@ struct ReaderView: View {
 
                             ChapterTextView(
                                 verses: Array(verses),
-                                headings: headings,
+                                headings: passage.headings,
                                 fontSize: CGFloat(userSettings.readerFontSize),
                                 typeface: LampProseTypeface(rawValue: readerTypeface) ?? .serif,
                                 lineSpacingChoice: CGFloat(LampTextScale.readerLineSpacing.clamped(readerLineSpacing)),
@@ -3379,15 +3411,19 @@ struct ReaderView: View {
                                 },
                                 isUserScrolling: isScrolling,
                                 spokenVerseId: spokenVerseId,
-                                markers: chapterApparatus.markers,
+                                contentGeneration: loadGeneration,
+                                markers: passage.markers,
                                 showsCrossReferenceMarkers: showsCrossReferenceMarkers,
-                                onShowNote: { (id: ReaderNoteID) -> Bool in
-                                    guard let note = chapterApparatus.note(for: id) else { return false }
+                                onShowNote: { [generation = loadGeneration] (id: LampReaderNoteLink) -> Bool in
+                                    guard generation == loadGeneration,
+                                          let note = passage.openedNote(id, showsCrossReferences: showsCrossReferenceMarkers)
+                                    else { return false }
                                     shownNote = note
                                     return true
                                 }
                             )
                             .id("chapter_\(chapterNumber)_\(translationId)")
+                            .opacity(isFetchingContent ? 0 : 1)
 
                             // Quiz card - shown in plan mode when quiz questions exist for this reading
                             if toolbarMode == .plan, quizModule != nil, !quizQuestions.isEmpty {
@@ -3862,6 +3898,11 @@ struct ReaderView: View {
             }
             .statusBarHidden(toolbarsHidden)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .translationsDidChange)) { notice in
+            guard let fetch = currentFetch, fetch.affected(by: notice.object as? String),
+                  fetch.place.translationId.utf8.elementsEqual(translationId.utf8) else { return }
+            load(fetch, navigation: pendingNavigation ?? .refresh)
+        }
         .onAppear {
             // Validate currentVerseId - reset to Genesis 1:1 if invalid
             // Valid verse IDs are >= 1001001 (book 1, chapter 1, verse 1)
@@ -4175,9 +4216,6 @@ struct ReaderView: View {
 
         // Plan navigation swaps the content in-place, so clear any stale
         // positions and force the same scroll reset path used for chapter loads.
-        positionTracker.positions = [:]
-        scrollTargetY = nil
-        pendingScrollVerseId = nil
         scrollContainerId = UUID()
 
         // Mark reading as completed
@@ -4190,54 +4228,26 @@ struct ReaderView: View {
         currentVerseId = reading.sv
         visibleVerseId = reading.sv
 
-        // Bump the generation so a slower earlier load can't overwrite this one
-        loadGeneration &+= 1
-        let generation = loadGeneration
-        let translationId = self.translationId
-        isFetchingContent = true
+        load(.planReading(translationId: translationId, startRef: reading.sv, endRef: reading.ev),
+             navigation: .plan(scrollToEnd: scrollToEnd))
+    }
 
-        DispatchQueue.global(qos: .userInitiated).async {
-            let loaded = LoadedVerses.planReading(translationId: translationId, startRef: reading.sv, endRef: reading.ev)
-            let fetchedVerses = loaded.verses
-
-            DispatchQueue.main.async {
-                // A newer load owns the flag, so leave it set when superseded
-                guard generation == loadGeneration else { return }
-                isFetchingContent = false
-
-                if fetchedVerses.isEmpty {
-                    // The selected translation doesn't have the range, as the
-                    // Brenton Septuagint has no New Testament.
-                    print("ReaderView: no verses for reading \(reading.sv)-\(reading.ev) in '\(translationId)'")
-                }
-                let book = reading.sv / 1_000_000
-                uncoveredBook = fetchedVerses.isEmpty
-                    && !TranslationDatabase.shared.covers(book, translationId: translationId) ? book : nil
-                uncoveredBookIsPlanReading = true
-
-                // The highlights of every chapter the reading takes in
-                var chapters: [HighlightManager.Chapter] = []
-                for verse in fetchedVerses {
-                    let chapter = HighlightManager.Chapter(book: verse.book, chapter: verse.chapter)
-                    if chapters.last != chapter { chapters.append(chapter) }
-                }
-                HighlightManager.shared.loadHighlights(forChapters: chapters)
-
-                verses = loaded.verses
-                headings = loaded.headings
-                chapterApparatus = loaded.apparatus
-
-                if scrollToEnd, let lastVerse = fetchedVerses.last {
-                    currentVerseId = lastVerse.ref
-                    visibleVerseId = lastVerse.ref
-                    // Picked up by checkPendingScroll once positions are laid out
-                    pendingScrollVerseId = lastVerse.ref
-                }
-
-                isLoading = true
-                loadQuizForCurrentReading()
-            }
+    private func finishPlanReading(scrollToEnd: Bool) {
+        var chapters: [HighlightManager.Chapter] = []
+        for verse in verses {
+            let chapter = HighlightManager.Chapter(book: verse.book, chapter: verse.chapter)
+            if chapters.last != chapter { chapters.append(chapter) }
         }
+        HighlightManager.shared.loadHighlights(forChapters: chapters)
+
+        if scrollToEnd, let lastVerse = verses.last {
+            currentVerseId = lastVerse.ref
+            visibleVerseId = lastVerse.ref
+            pendingScrollVerseId = lastVerse.ref
+        }
+
+        isLoading = true
+        loadQuizForCurrentReading()
     }
 
     /// Loads quiz questions for the current plan reading if a quiz module exists
