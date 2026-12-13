@@ -397,7 +397,7 @@ struct LibrarySyncPass {
             LampSyncFolderLayout.kind(of: $0.path) == .writingDocument && heldNow[$0.path] == nil
         })
         if database.isAppDatabase {
-            Self.runningPassSettled = true
+            Self.markPassSettled()
 
             if await olderDeviceIsWriting() {
                 SyncCoordinator.shared.olderDeviceSyncing = true
@@ -1815,7 +1815,14 @@ extension LibrarySyncPass {
     /// before the pass's slower work after them; and a follow-up can start
     /// the moment one ends, `isSyncing` never seen false between them.
     private(set) static var passesEnded = 0
-    fileprivate(set) static var runningPassSettled = false
+    private(set) static var runningPassSettled = false
+
+    static func markPassSettled() { runningPassSettled = true }
+
+    static func takeGate(_ modules: ModuleSyncManager) {
+        modules.isSyncing = true
+        runningPassSettled = false
+    }
 
     /// Another pass once the one running ends.
     static func passAgainAfterThisOne() {
@@ -1871,8 +1878,7 @@ extension LibrarySyncPass {
             passAgain = true
             throw SyncError.alreadyRunning
         }
-        modules.isSyncing = true
-        runningPassSettled = false
+        takeGate(modules)
         defer { releaseGate(modules) { schedule(on: storage, after: 0) } }
 
         var pass = LibrarySyncPass(storage: storage, source: storage.librarySource)
@@ -1896,18 +1902,20 @@ extension LibrarySyncPass {
         precondition(conversion.database === database)
         var pass = self
         var settledManifest: LampSyncLibraryManifest?
-        if !conversion.kinds.isEmpty {
+        // A damaged conversion or an edit holding its gate must never
+        // prevent notes, writings and highlights from syncing.
+        let canConvert = await conversion.recoverRefetches()
+        if canConvert && !conversion.kinds.isEmpty {
             pass.onSettled = { settledManifest = $0 }
         }
         let outcome: Outcome
         do {
-            try await conversion.recoverRefetches()
             outcome = try await pass.run(knownArchiveRevision: knownArchiveRevision)
         } catch {
             if database.isAppDatabase {
                 SyncCoordinator.shared.libraryCheckFailed(source: source, reason: error.localizedDescription)
             }
-            await conversion.failed(source: source, error: error)
+            if canConvert { await conversion.failed(source: source, error: error) }
             throw error
         }
         // What it installed or changed is in the indexes, not yet their lists.

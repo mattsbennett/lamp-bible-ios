@@ -528,6 +528,7 @@ final class UserModulesFixtureTests: XCTestCase {
             XCTAssertTrue(try Row.fetchAll(db, sql: "PRAGMA foreign_key_check").isEmpty)
             let migrations = try String.fetchSet(db, sql: "SELECT identifier FROM grdb_migrations")
             XCTAssertTrue(migrations.contains("v49_library_claims"))
+            XCTAssertTrue(migrations.contains("v50_library_refetches"))
             let types = try String.fetchSet(db, sql: """
                 SELECT type FROM modules
                 UNION SELECT 'translation' FROM translations
@@ -577,8 +578,8 @@ final class UserModulesFixtureTests: XCTestCase {
         var uncovered = Set<String>()
         for (table, destination) in try UserModulesInventory.checked(in: db) {
             if case .dropped = destination { continue }
-            if table == "library_claims" {
-                XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM library_claims"), 0)
+            if table == "library_claims" || table == "library_refetches" {
+                XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM \(table.quotedDatabaseIdentifier)"), 0)
                 continue
             }
             uncovered.formUnion(try uncoveredColumns(db, table: table))
