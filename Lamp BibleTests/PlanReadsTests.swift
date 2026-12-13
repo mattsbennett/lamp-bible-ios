@@ -41,7 +41,7 @@ final class PlanReadsTests: XCTestCase {
         XCTAssertNil(try reads.getPlanDay(planId: "start", day: 2))
         XCTAssertNil(try reads.getPlan(id: "missing"))
         XCTAssertNil(try reads.getPlanDay(planId: "missing", day: 1))
-        let files = try reads.installedPlanFiles()
+        let files = try reads.installedPlanFiles(claims: store.claimedKinds)
         XCTAssertEqual(files.map { $0.filePath }, ["start.lamp"])
         // The hash isn't carried into the library (the parity test's one exception).
         if store.isClaimed(.plan) { XCTAssertNil(files.first?.fileHash) }
@@ -64,7 +64,7 @@ final class PlanReadsTests: XCTestCase {
         }
     }
 
-    func testTiesAndVanishedFileInListAndSearch() async throws {
+    private func twoPlans() throws -> ModuleDatabase {
         let store = try UserModulesFixture.settled(in: self)
         try store.write { db in
             try db.execute(sql: """
@@ -73,6 +73,34 @@ final class PlanReadsTests: XCTestCase {
                 INSERT INTO plan_days SELECT 'alpha', day, readings_json FROM plan_days WHERE plan_id = 'start';
                 """)
         }
+        return store
+    }
+
+    func testDamagedPlanKeepsOtherPlansInListsSearchAndSharing() async throws {
+        let store = try twoPlans()
+        try await convert(store)
+        // Publish the listing before damaging the file, with no cached readers.
+        let reopened = try ModuleDatabase(at: store.fileURL)
+        try await reopened.phone.load()
+        let url = try XCTUnwrap(reopened.phone.library.installedDatabaseURL(moduleID: "alpha"))
+        try Data("not a database".utf8).write(to: url, options: .atomic)
+
+        #if DEBUG
+        let opens = reopened.phone.openCount
+        #endif
+        XCTAssertEqual(try reopened.registry.installedPlanFiles().map { $0.filePath }, ["alpha.lamp", "start.lamp"])
+        #if DEBUG
+        XCTAssertEqual(reopened.phone.openCount, opens)
+        #endif
+        XCTAssertThrowsError(try reopened.plans.getPlan(id: "alpha"))
+        XCTAssertEqual(try reopened.plans.getAllPlans().map(\.id), ["start"])
+        let filter = ModuleSearchFilter(types: [.plan], moduleIds: ["start", "alpha"])
+        let hits = try ModuleSearch(database: reopened).search(query: "Beginnings", filter: filter)
+        XCTAssertEqual(hits.map(\.moduleId), ["start"])
+    }
+
+    func testTiesAndVanishedFileInListAndSearch() async throws {
+        let store = try twoPlans()
         let search = ModuleSearch(database: store)
         let filter = ModuleSearchFilter(types: [.plan], moduleIds: ["start", "alpha"])
         func check() throws {

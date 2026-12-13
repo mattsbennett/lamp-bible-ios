@@ -116,6 +116,19 @@ final class QuizReadsTests: XCTestCase {
         XCTAssertEqual(page.results.filter { $0.moduleType == .plan }.map(\.moduleId), ["start"])
     }
 
+    func testDamagedQuizKeepsOtherQuizzesInListsAndSearch() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        try await convert(store, fetching: nil)
+        let url = try XCTUnwrap(store.phone.library.installedDatabaseURL(moduleID: "practice"))
+        try Data("not a database".utf8).write(to: url, options: .atomic)
+        XCTAssertThrowsError(try store.quizzes.getQuizModule(id: "practice"))
+        XCTAssertEqual(try store.quizzes.getAllQuizModules().map(\.id), ["review"])
+        XCTAssertEqual(try store.quizzes.getQuizModulesForPlan(planId: "start").map(\.id), ["review"])
+        let filter = ModuleSearchFilter(types: [.quiz], moduleIds: ["practice", "review"])
+        let hits = try ModuleSearch(database: store).search(query: "God", filter: filter)
+        XCTAssertEqual(hits.map(\.moduleId), ["review", "review"])
+    }
+
     func testEqualNamesUseIDBeforeAndAfterClaim() async throws {
         let store = try UserModulesFixture.settled(in: self)
         try store.write { try $0.execute(sql: "UPDATE quiz_modules SET name = 'Quiz'") }

@@ -60,23 +60,26 @@ enum PlanReads {
         var plans: [Plan] = []
         for file in try store.phone.installedModules() where file.module.kind == .plan {
             let id = file.module.id
-            do {
-                if let plan = try store.phone.read(moduleID: id, kind: .plan, { try Plan.fetchOne($0, key: id) }) {
-                    plans.append(plan)
-                }
-            } catch LampLibraryError.moduleNotFound {
-                // Sync removed this file after the listing was published.
-                continue
-            }
+            let plan = try store.phone.readForListing(moduleID: id, kind: .plan) {
+                try Plan.fetchOne($0, key: id)
+            } ifUnavailable: { nil }
+            if let plan { plans.append(plan) }
         }
         return plans
     }
 
-    func installedPlanFiles() throws -> [(id: String, filePath: String, fileHash: String?)] {
+    func installedPlanFiles(
+        claims snapshot: Set<ModuleType>? = nil
+    ) throws -> [(id: String, filePath: String, fileHash: String?)] {
         guard case .user(let store) = self else { return [] }
-        if store.isClaimed(.plan) {
-            return try installedPlans(store).sorted { LampExactID($0.id) < LampExactID($1.id) }
-                .map { ($0.id, "\($0.id).lamp", nil) }
+        if (snapshot ?? store.claimedKinds).contains(.plan) {
+            // Sharing needs the archive name even if a database is damaged.
+            // The published listing can outlive an archive removed by sync.
+            return try store.phone.installedModules()
+                .filter { $0.module.kind == .plan && FileManager.default.fileExists(atPath: $0.fileURL.path) }
+                .map { $0.module.id }
+                .sorted { LampExactID($0) < LampExactID($1) }
+                .map { ($0, "\($0).lamp", nil) }
         }
         return try store.read { db in
             try Row.fetchAll(db, sql: """
