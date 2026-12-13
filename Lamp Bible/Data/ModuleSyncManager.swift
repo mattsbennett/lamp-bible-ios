@@ -100,7 +100,10 @@ class ModuleSyncManager: ObservableObject {
     /// Module ID for pending devotional conflicts
     @Published var devotionalConflictModuleId: String? = nil
 
-    private init(database: ModuleDatabase) {
+    private let now: @Sendable () -> Date
+
+    init(database: ModuleDatabase, now: @escaping @Sendable () -> Date = { Date() }) {
+        self.now = now
         self.database = database
         moduleMedia = ModuleMediaStorage(documentsURL: database.documentsURL)
         do {
@@ -411,7 +414,7 @@ class ModuleSyncManager: ObservableObject {
         mergingHighlights: Bool = true,
         replacingUnchangedSince: Int64? = nil,
         libraryPaths: [String] = [],
-        passClaims: Set<ModuleType>? = nil
+        pass: PhonePassLibrary? = nil
     ) async throws -> Bool {
         let pairedInfo = ModuleFileInfo(
             id: fileInfo.id,
@@ -438,7 +441,7 @@ class ModuleSyncManager: ObservableObject {
             mergingHighlights: mergingHighlights,
             replacingUnchangedSince: replacingUnchangedSince,
             forSync: true,
-            libraryPaths: libraryPaths, passClaims: passClaims
+            libraryPaths: libraryPaths, pass: pass
         ).mergedEditsMadeMeanwhile
     }
 
@@ -480,7 +483,7 @@ class ModuleSyncManager: ObservableObject {
         replacingUnchangedSince: Int64? = nil,
         forSync: Bool = false,
         libraryPaths: [String] = [],
-        passClaims: Set<ModuleType>? = nil
+        pass: PhonePassLibrary? = nil
     ) async throws -> CarriedMediaImport {
         // A folder of its own, named for the launch sweep
         // (`TemporaryFileSweeper`): the unpacked module, and any media it
@@ -505,7 +508,7 @@ class ModuleSyncManager: ObservableObject {
                 return archive
             },
             mergingHighlights: mergingHighlights, replacingUnchangedSince: replacingUnchangedSince,
-            forSync: forSync, libraryPaths: libraryPaths, passClaims: passClaims, workFolder: folder
+            forSync: forSync, libraryPaths: libraryPaths, pass: pass, workFolder: folder
         )
     }
 
@@ -543,7 +546,7 @@ class ModuleSyncManager: ObservableObject {
         replacingUnchangedSince: Int64? = nil,
         forSync: Bool = false,
         libraryPaths: [String] = [],
-        passClaims: Set<ModuleType>? = nil,
+        pass: PhonePassLibrary? = nil,
         workFolder: URL,
         integrityChecked: Bool = false
     ) async throws -> CarriedMediaImport {
@@ -562,21 +565,26 @@ class ModuleSyncManager: ObservableObject {
             }
         }
 
-        let claims = passClaims ?? database.claimedKinds
+        let claims = pass?.claims ?? database.claimedKinds
         let claimed = claims.contains(type)
         if claimed {
             // Core names the installation by its content. A filename fallback
             // could put it under another ID, or leave it out of the inventory.
             let content = try LampPortableModuleInspector.inspect(databaseAt: tempURL)
-            guard content.kind == type, LampExactID.same(content.id, fileInfo.id),
-                  !database.holdsAnotherKindOfModule(id: fileInfo.id, than: type, claims: claims) else {
+            let conflict: Bool
+            do {
+                conflict = try database.checkForAnotherKind(id: fileInfo.id, than: type, claims: claims)
+            } catch {
+                throw ModuleSyncError.importFailed("The library could not be read. Please try again.")
+            }
+            guard content.kind == type, LampExactID.same(content.id, fileInfo.id), !conflict else {
                 throw ModuleSyncError.importFailed("Conflicting module identity for \(fileInfo.id).")
             }
         } else {
             // The pass already checked for conflicting IDs. Merging an
             // existing personal collection never replaces a library file
             // and must still work when the library listing failed.
-            let personal = passClaims != nil && [.notes, .devotional, .highlights].contains(type)
+            let personal = pass != nil && [.notes, .devotional, .highlights].contains(type)
             if !personal, try database.claimedModules(in: claims).contains(where: {
                 LampExactID.same($0.module.id, fileInfo.id)
             }) {
@@ -593,11 +601,13 @@ class ModuleSyncManager: ObservableObject {
             stagingFolder: workFolder.appendingPathComponent("media", isDirectory: true),
             beforeStaging: { try Self.requireFreeSpace($0, at: workFolder) }
         )
+        let hasMediaFolder = await pass?.hasMediaFolder(for: type, id: fileInfo.id) ?? true
         var carried = CarriedMediaImport(strippedDatabaseURL: prepared.strippedDatabaseURL)
         var placed: [LampModuleMedia.Placed] = []
         do {
             carried.report = try placeCarriedMedia(
                 prepared, of: fileInfo.id, type: type, libraryPaths: libraryPaths, claims: claims,
+                hasMediaFolder: hasMediaFolder,
                 stagingFolder: workFolder.appendingPathComponent("placing", isDirectory: true), placed: &placed
             )
             if claimed {
@@ -609,13 +619,14 @@ class ModuleSyncManager: ObservableObject {
                 if prepared.strippedDatabaseURL == nil, let original = try archive() {
                     installing = original
                 } else {
-                    installing = workFolder.appendingPathComponent("prepared.lamp")
-                    try LampPublishedSQLite.pack(fileAt: prepared.strippedDatabaseURL ?? tempURL, to: installing)
+                    installing = try Self.repackForInstall(
+                        prepared.strippedDatabaseURL ?? tempURL, id: fileInfo.id, in: workFolder
+                    )
                 }
-                // Core copies the source date. Date the private snapshot
-                // when chosen, even if the picked file is old. A download
-                // is no local save, including a repack without its pictures.
-                let date = forSync ? Date(timeIntervalSince1970: 0) : Date()
+                // Core copies the source date. A download (even repacked)
+                // is no local choice. A hand pick dates the private copy,
+                // but the pass ignores that date for already agreed bytes.
+                let date = forSync ? Date(timeIntervalSince1970: 0) : now()
                 try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: installing.path)
                 try await library.installReporting(from: installing)
             } else {
@@ -631,11 +642,15 @@ class ModuleSyncManager: ObservableObject {
         }
 
         // A failed refresh must not roll back pictures of an installed file.
-        if claimed, passClaims == nil { await database.phone.refreshAfterChange() }
+        if let pass {
+            await pass.didInstall(type, id: fileInfo.id)
+        } else if claimed {
+            await database.phone.refreshAfterChange()
+        }
         print("Imported \(type.rawValue) module \(fileInfo.id) from SQLite")
 
         // Download media files the library holds for the module
-        if let mediaStorage {
+        if let mediaStorage, hasMediaFolder {
             switch type {
             case .notes:
                 try await downloadNoteMedia(moduleId: fileInfo.id, from: mediaStorage)
@@ -763,6 +778,17 @@ class ModuleSyncManager: ObservableObject {
     /// A highlight set changed here after the pass found it as last agreed.
     private struct EditedBeforeReplacement: Error {}
 
+    /// Core uses the filename as its fallback ID. Pack in a separate
+    /// folder so even an ID of "picked" leaves the snapshot untouched.
+    static func repackForInstall(_ database: URL, id: String, in workFolder: URL) throws -> URL {
+        guard LampModuleIdentifier.isValid(id) else { throw LampLibraryError.unsafeModuleIdentifier(id) }
+        let folder = workFolder.appendingPathComponent("repacked", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let archive = folder.appendingPathComponent("\(id).lamp")
+        try LampPublishedSQLite.pack(fileAt: database, to: archive)
+        return archive
+    }
+
     /// The file a module taken in from `snapshot` goes into the library as:
     /// the very file, when it carried no media, or the module without its
     /// table, packed again in `folder`, so the library never holds the
@@ -786,6 +812,7 @@ class ModuleSyncManager: ObservableObject {
         type: ModuleType,
         libraryPaths: [String],
         claims: Set<ModuleType>? = nil,
+        hasMediaFolder: Bool = true,
         stagingFolder: URL,
         placed: inout [LampModuleMedia.Placed]
     ) throws -> LampModuleMediaReport {
@@ -796,7 +823,7 @@ class ModuleSyncManager: ObservableObject {
         let isNameTaken: (URL) -> Bool = type == .commentary
             ? { PhonePassLibrary.otherSpelling(of: $0) != nil } : { _ in false }
         switch type {
-        case .book:
+        case .book where hasMediaFolder:
             let otherModules = try database.moduleIDs(otherThan: .book, claims: claims)
             destination = { [moduleMedia] path in
                 guard let remotePath = try? LampSyncFolderLayout.bookMediaPath(moduleID: id, path: path) else { return nil }
@@ -805,7 +832,7 @@ class ModuleSyncManager: ObservableObject {
                     otherModules: otherModules
                 )
             }
-        case .commentary:
+        case .commentary where hasMediaFolder:
             let commentaries = try database.registry.getAllModules().filter { $0.type == .commentary }.map(\.id)
             let ids = LampBookMediaFiles.CommentaryIDs(
                 commentaries: commentaries.contains(where: { $0.utf8.elementsEqual(id.utf8) }) ? commentaries : commentaries + [id],

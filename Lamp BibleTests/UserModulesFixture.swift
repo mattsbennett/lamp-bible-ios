@@ -18,6 +18,7 @@ enum UserModulesFixture {
     static func empty(in test: XCTestCase) throws -> ModuleDatabase {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        test.addTeardownBlock { assertSharedLibraryIsEmpty() }
         test.addTeardownBlock { try FileManager.default.removeItem(at: folder) }
         return try ModuleDatabase(at: folder.appendingPathComponent("usermodules.db"))
     }

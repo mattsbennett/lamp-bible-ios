@@ -13,21 +13,20 @@ func assertSharedLibraryIsEmpty(file: StaticString = #filePath, line: UInt = #li
     XCTAssertEqual(try store.read { try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM library_claims") },
                    0, file: file, line: line)
     XCTAssertFalse(ModuleType.allCases.contains(where: store.isClaimed), file: file, line: line)
-    let folder = PhoneLibrary.shared.library.rootURL.appendingPathComponent("Modules")
-    if FileManager.default.fileExists(atPath: folder.path) {
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), [], file: file, line: line)
+    for name in ["Modules", "Databases"] {
+        let folder = PhoneLibrary.shared.library.rootURL.appendingPathComponent(name)
+        if FileManager.default.fileExists(atPath: folder.path) {
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), [], name,
+                           file: file, line: line)
+        }
     }
 }
 
 final class PhoneLibraryTests: XCTestCase {
-    override class func tearDown() {
-        assertSharedLibraryIsEmpty()
-        super.tearDown()
-    }
-
     private func makeLibrary(isMainThread: @escaping @Sendable () -> Bool = { Thread.isMainThread }) throws -> PhoneLibrary {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        addTeardownBlock { assertSharedLibraryIsEmpty() }
         addTeardownBlock { try FileManager.default.removeItem(at: folder) }
         return PhoneLibrary(rootURL: folder.appendingPathComponent("Library"), capacity: 2, isMainThread: isMainThread)
     }

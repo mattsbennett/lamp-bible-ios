@@ -348,8 +348,8 @@ struct LibraryConversion {
         }
 
         try checkpoint(deadline)
-        // Core's remove(moduleID:) writes a plan deselection that syncs.
-        // Plan staging must have a separate way to prune before it is enabled.
+        // Removing a plan records a deselection in core's own user
+        // database. The phone reads its selection from UserDatabase instead.
         for extra in extras {
             guard database.generation == generation,
                   try LampFileIdentity(regularFileAt: extra.fileURL) == extraIdentities[LampExactID(extra.module.id)]

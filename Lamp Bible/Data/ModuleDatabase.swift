@@ -2125,11 +2125,13 @@ class ModuleDatabase {
     }
 
     func holdsAnotherKindOfModule(id: String, than type: ModuleType, claims snapshot: Set<ModuleType>? = nil) -> Bool {
-        let claims = snapshot ?? claimedKinds
         // A main-thread caller can see no snapshot yet. Never authorize
         // replacement on the strength of an inventory we couldn't read.
-        guard let files = try? claimedModules(in: claims) else { return true }
-        if files.contains(where: {
+        (try? checkForAnotherKind(id: id, than: type, claims: snapshot ?? claimedKinds)) ?? true
+    }
+
+    func checkForAnotherKind(id: String, than type: ModuleType, claims: Set<ModuleType>) throws -> Bool {
+        if try claimedModules(in: claims).contains(where: {
             $0.module.kind != type && LampExactID.same($0.module.id, id)
         }) { return true }
         return oldStoreHoldsAnotherKind(id: id, than: type, claims: claims)
