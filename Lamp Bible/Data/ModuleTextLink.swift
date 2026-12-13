@@ -30,6 +30,7 @@ enum ModuleTextLink: Equatable, Sendable {
     /// matter (`.commentaryFrontMatter`). `CommentaryLinkRead` finds where
     /// it opens, from the link itself, as core's resolver takes it.
     case commentaryPlace(LampApplicationLink)
+    case dictionaryPlace(LampApplicationLink)
     /// One of the person's writings.
     case writing(id: String)
     /// One of Lamp's own links that opens nothing from a module's text: a
@@ -74,11 +75,7 @@ enum ModuleTextLink: Equatable, Sendable {
         case .book, .reader(nil, _), .section, .moduleFile, .dataFile:
             self = .nothing
         case .dictionaryEntry:
-            // A dictionary article's link to another (core's lexicon 3.1,
-            // `LexiconArticlesPlan.md`): opened once the phone draws
-            // articles (P3). Until then nothing opens, as on a build that
-            // predates it.
-            self = .nothing
+            self = .dictionaryPlace(link)
         }
     }
 

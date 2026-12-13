@@ -67,7 +67,7 @@ struct BookFigureView: View {
     }
 
     private func text(_ content: BookAnnotatedText, scale: Double, weight: Font.Weight = .regular) -> some View {
-        BookInlineText(text: document.text(for: content), font: style.font(scale, weight: weight))
+        BookInlineText(text: document.text(for: content), style: style, scale: scale, weight: weight)
             .lineSpacing(style.lineSpacing * (scale < 1 ? 0.8 : 1))
             .tint(.lampLink)
             // Wrapped, never cut off to a line, wherever it is laid out.
@@ -114,7 +114,7 @@ struct BookLegendKeyView: View {
                     .overlay { RoundedRectangle(cornerRadius: 3).strokeBorder(Self.color(for: entry).opacity(0.6)) }
                     .accessibilityHidden(true)
                     // Wrapped, not cut off: a key's title can be a sentence.
-                    BookInlineText(text: document.text(for: entry.text), font: style.font(0.85))
+                    BookInlineText(text: document.text(for: entry.text), style: style, scale: 0.85)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }

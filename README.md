@@ -10,6 +10,7 @@ This repository holds the iOS and iPadOS app: its SwiftUI screens, lifecycle, an
 - **Reader.** Book and chapter navigation, a split reader for two translations side by side, red-letter text, supplied-word italics, divine names, poetry layout, footnotes, and Read Aloud with verse follow-along.
 - **Original languages.** Strong's-tagged Greek and Hebrew texts, the Septuagint shown under the verses, lexicon lookups, and a Strong's analysis of how a word is rendered across a translation.
 - **Study tools.** A tool panel with commentaries, dictionaries, translation notes, and personal notes for the verse in view.
+- **Dictionary articles.** Open an installed dictionary in the Library to browse its articles in print order, or search their titles and text. Follow links between entries and use Back to return to your place. When an entry also has senses, tap **Senses** to see them in that dictionary.
 - **Search.** One search across translations, lexicons, commentaries, and your own notes and writings, with word-start matching by default, `"quoted"` exact phrases, and a leading `*` for matches inside words.
 - **Notes and highlights.** Verse-range notes written in a TipTap editor, exact text-range highlights in named sets, and reusable highlight themes.
 - **Devotionals.** Personal devotional writing with images, audio recording and playback, import, export, and sharing.
@@ -17,6 +18,12 @@ This repository holds the iOS and iPadOS app: its SwiftUI screens, lifecycle, an
 - **Sync.** Modules, settings, notes, highlights, devotionals, media, and slide decks sync through iCloud Drive or a WebDAV server, in the same portable layout the Mac app reads and writes.
 - **Slide decks and presentation remote.** Decks built in the Mac's Slide Studio can be viewed on the phone, and the phone can drive a presentation running on a Mac (see below).
 - **Optional AI features.** Reading plans made from a description and Apple's Writing Tools in Lamp's text. They are off until the user turns them on in Settings.
+
+## Reading dictionary articles
+
+The Library lists a dictionary’s articles by division, including dictionaries in a series. Articles use the tool panel’s text settings. They share the book and commentary renderer for paragraphs, printed list labels, superscripts, tables and figures.
+
+A link such as `lampbible://dictionary?module=sample&entry=wheel&anchor=plate` opens the named entry. An anchor can name a block or a part of a figure. If the anchor is absent or missing, the entry opens at the top. When both the entry and its article match a search, Search shows just the article. Strong’s lookups skip articles.
 
 ## Repository layout
 

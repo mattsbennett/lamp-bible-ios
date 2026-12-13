@@ -1,5 +1,6 @@
 import XCTest
 import LampCore
+import LampModuleKit
 @testable import Lamp_Bible
 
 /// The one reading of a link tapped in a module's text, which the book
@@ -54,6 +55,21 @@ final class ModuleTextLinkTests: XCTestCase {
         XCTAssertNil(try Self.link("lampbible://verse/45005020").commentaryPassage)
     }
 
+    func testDictionaryURLAndTargetCarryTheAnchorOnlyInsideADictionary() throws {
+        let expected = ModuleTextLink.dictionaryPlace(.dictionaryEntry(moduleID: "sample", key: "alpha", anchor: "part"))
+        XCTAssertEqual(try Self.link("lampbible://dictionary?module=sample&entry=alpha&anchor=part"), expected)
+        let target = LampLinkTarget(kind: "dictionary", anchor: "part", entry: "alpha")
+        let content = BookAnnotatedText(text: "See", annotations: [
+            LampBookAnnotation(type: "link", start: 0, end: 3, data: .init(target: target))
+        ])
+        func url(in kind: String) -> URL? {
+            BookTextStyler(footnoteNumbers: [:], fontSize: 17, moduleID: "sample", containingKind: kind)
+                .text(content).runs.first?.link
+        }
+        XCTAssertEqual(ModuleTextLink(try XCTUnwrap(url(in: "dictionary"))), expected)
+        XCTAssertNil(url(in: "book"))
+    }
+
     /// A Lamp link that opens nothing from a module's text, or that doesn't
     /// read, is handled in the app: none goes to the system.
     func testALampLinkThatOpensNothingStaysInTheApp() throws {
@@ -66,9 +82,6 @@ final class ModuleTextLinkTests: XCTestCase {
             "lampbible://today",
             "lampbible://book-footnote/",
             "lampbible://nowhere-at-all",
-            // A dictionary article's link (core's lexicon 3.1), until the
-            // phone draws articles.
-            "lampbible://dictionary?module=DNTB&entry=temple",
         ] {
             XCTAssertEqual(try Self.link(string), .nothing, string)
         }

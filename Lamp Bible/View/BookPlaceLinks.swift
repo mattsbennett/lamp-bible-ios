@@ -171,7 +171,7 @@ enum BookPlaceOpening: Equatable {
 @MainActor
 final class BookPlaceOpener {
     private var request = 0
-    private var task: Task<Void, Never>?
+    private(set) var task: Task<Void, Never>?
 
     /// Reads the book `place` names and gives what it opens to `present`,
     /// unless asked again first. A place naming no book names none here.
@@ -185,6 +185,7 @@ final class BookPlaceOpener {
             return
         }
         task = Task { [weak self] in
+            guard !Task.isCancelled else { return }
             // Throws only when cancelled, which is never "not installed".
             let found: BookPlaceBook?
             do { found = try await BookPlaces.readPlaceBook(moduleID: moduleID) } catch { return }

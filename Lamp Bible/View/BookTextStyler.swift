@@ -16,7 +16,7 @@ struct BookTextStyler: Sendable {
     /// The book the text is in: what a link's target that names no module
     /// means.
     let moduleID: String
-    /// The kind of module the text is in, `book` or `commentary`: what a
+    /// The kind of module the text is in, including `dictionary`: what a
     /// link's target that names no kind means (`LampLinkTarget.destination(in:)`).
     /// A bare passage is a note in a commentary and nowhere in a book; a bare
     /// section is a place in a book and nowhere in a commentary.
@@ -92,8 +92,15 @@ struct BookTextStyler: Sendable {
         // A target naming no single place, or none, leaves the address. A
         // scripture annotation's note (`bookScriptureTarget`) takes its
         // passage's place below.
-        let places = value.runs[LampBookTextAttributes.LinkTarget.self]
-            .compactMap { run in run.0.flatMap(placeURL(for:)).map { ($0, run.1) } }
+        // Adjacent links to the same entry can have different web addresses.
+        let places = value.runs[LampBookTextAttributes.LinkTarget.self, AttributeScopes.FoundationAttributes.LinkAttribute.self]
+            .compactMap { target, address, range -> (URL, Range<AttributedString.Index>)? in
+                guard let target, let url = placeURL(for: target) else { return nil }
+                if url.host == "dictionary", let address, Self.isWebAddress(address) {
+                    return (url.appending(queryItems: [URLQueryItem(name: "otherwise", value: address.absoluteString)]), range)
+                }
+                return (url, range)
+            }
 
         // Before the book's own links are added: only a link to the web
         // leaves the app, so only it is underlined; not one of Lamp's own
@@ -152,6 +159,19 @@ struct BookTextStyler: Sendable {
         return value
     }
 
+    private static func isWebAddress(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), let host = url.host, !host.isEmpty else { return false }
+        return scheme == "https" || scheme == "http"
+    }
+
+    /// Only a web address can be opened in place of a missing dictionary entry.
+    static func dictionaryFallback(in url: URL) -> URL? {
+        guard let value = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
+            .first(where: { $0.name == "otherwise" })?.value,
+              let address = URL(string: value), isWebAddress(address) else { return nil }
+        return address
+    }
+
     /// The link a target opens: `lampbible://book?…` for a section of a
     /// book, `lampbible://commentary?…` for a commentary's note or a section
     /// of its front matter, as core writes them
@@ -178,17 +198,56 @@ struct BookTextStyler: Sendable {
         for range in ranges { text[range].font = font.smallCaps() }
         return text
     }
+
+    static func settingSuperscripts(
+        in text: AttributedString, pointSize: Double, raisedFont: @autoclosure () -> Font
+    ) -> AttributedString {
+        let runs = text.runs[LampBookTextAttributes.Superscript.self, LampBookTextAttributes.SmallCaps.self]
+            .compactMap { raised, caps, range in raised == true ? (range, caps == true) : nil }
+        guard !runs.isEmpty else { return text }
+        var text = text
+        let font = raisedFont()
+        for (range, caps) in runs {
+            text[range].font = caps ? font.smallCaps() : font
+            text[range].baselineOffset = pointSize * 0.3
+        }
+        return text
+    }
 }
 
-/// A book's inline text, drawn in `font` with its small capitals in that
-/// same face: the one place the reader's prose, list items, table cells and
-/// footnotes turn a styled text into a `Text`.
+/// Keep the face and weight at both sizes, including on iOS 18 where a
+/// SwiftUI font cannot be resized.
 struct BookInlineText: View {
     let text: AttributedString
     let font: Font
+    let pointSize: Double
+    let weight: Font.Weight
+    let design: Font.Design
+
+    init(text: AttributedString, style: BookTextStyle, scale: Double = 1, weight: Font.Weight = .regular) {
+        self.text = text
+        font = style.font(scale, weight: weight)
+        pointSize = style.fontSize * scale
+        self.weight = weight
+        design = style.typeface.design
+    }
+
+    init(text: AttributedString, bodySize: Double) {
+        self.text = text
+        font = .body
+        pointSize = bodySize
+        weight = .regular
+        design = .default
+    }
+
+    var drawnText: AttributedString {
+        BookTextStyler.settingSuperscripts(
+            in: BookTextStyler.settingSmallCaps(in: text, font: font), pointSize: pointSize,
+            raisedFont: .system(size: pointSize * 0.68, weight: weight, design: design)
+        )
+    }
 
     var body: some View {
-        Text(BookTextStyler.settingSmallCaps(in: text, font: font))
-            .font(font)
+        Text(drawnText).font(font)
     }
 }

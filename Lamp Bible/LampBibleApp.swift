@@ -48,6 +48,8 @@ class DeepLinkManager: ObservableObject {
         let id: String
     }
 
+    @Published var pendingArticle: DictionaryArticlePlace?
+
     /// The link sheet a commentary link from outside opened, over whatever
     /// screen Lamp is on: the note, or a section of front matter.
     @Published var pendingCommentaryPage: CommentaryLinkPage? = nil
@@ -116,6 +118,11 @@ class DeepLinkManager: ObservableObject {
                 moduleImports.enqueue(url)
             }
             moduleFileDelivery += 1
+            return
+        }
+
+        if let link = LampApplicationLink(url: url), let place = DictionaryArticlePlace(link) {
+            pendingArticle = place
             return
         }
 

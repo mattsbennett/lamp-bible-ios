@@ -94,8 +94,8 @@ struct CommentaryLinkSheet: View {
     @State private var preview: PreviewSheetState?
     @State private var strongsKey: String?
     @State private var footnote: CommentaryFootnote?
-    @State private var links = CommentaryLinkOpener()
-    @State private var bookPlaces = BookPlaceOpener()
+    @State private var places = ModulePlaceOpener()
+    @State private var articlePlace: DictionaryArticlePlace?
     /// A book a link opened, over the sheet.
     @State private var linkedBook: BookLinkedBook?
     /// A link's place that isn't here.
@@ -108,6 +108,16 @@ struct CommentaryLinkSheet: View {
             page(root)
                 .navigationDestination(for: CommentaryLinkPage.self) { page($0) }
         }
+        .dictionaryArticleSheet(
+            $articlePlace, translationID: translationID, readerTranslationID: arrowTranslationID,
+            onNavigateToVerse: onNavigateToVerse.map { navigate in
+                { verse in
+                    articlePlace = nil
+                    dismiss()
+                    navigate(verse)
+                }
+            }
+        )
         .sheet(item: $preview) { _ in
             PreviewSheet(
                 state: $preview,
@@ -161,10 +171,8 @@ struct CommentaryLinkSheet: View {
             BookModuleView(moduleId: linked.moduleID, initialPlace: linked.place)
         }
         .bookPlaceAlert($placeAlert)
-        .onDisappear {
-            links.cancel()
-            bookPlaces.cancel()
-        }
+        .onChange(of: path) { places.cancel() }
+        .onDisappear { places.cancel() }
     }
 
     @ViewBuilder
@@ -181,7 +189,9 @@ struct CommentaryLinkSheet: View {
                     onStrongs: { strongsKey = $0 },
                     onFootnote: { footnote = $0 },
                     onCommentaryPlace: open,
-                    onBookPlace: openBook
+                    onBookPlace: openBook,
+                    dictionaryLanding: dictionaryLanding,
+                    hostPlaces: places
                 )
             case .frontMatter(let place):
                 CommentaryFrontMatterPageView(
@@ -191,7 +201,9 @@ struct CommentaryLinkSheet: View {
                     onPreview: { preview = $0 },
                     onStrongs: { strongsKey = $0 },
                     onCommentaryPlace: open,
-                    onBookPlace: openBook
+                    onBookPlace: openBook,
+                    dictionaryLanding: dictionaryLanding,
+                    hostPlaces: places
                 )
                 .id(place)
             }
@@ -233,10 +245,19 @@ struct CommentaryLinkSheet: View {
         origin == path
     }
 
+    /// Capture the page at the tap, before the entry is checked off main.
+    private func dictionaryLanding() -> (LampApplicationLink) -> Void {
+        let origin = path
+        return { link in
+            guard Self.isStill(on: origin, path) else { return }
+            articlePlace = DictionaryArticlePlace(link)
+        }
+    }
+
     /// A place in a book tapped in a page: the book over the sheet, or the
     /// alert saying what isn't there.
     private func openBook(_ place: BookPlaceLink) {
-        bookPlaces.open(place) { opening in
+        places.books.open(place) { opening in
             switch opening {
             case .book(let linked): linkedBook = linked
             case .alert(let alert): placeAlert = alert
@@ -249,7 +270,7 @@ struct CommentaryLinkSheet: View {
     /// to be missing.
     private func open(_ link: LampApplicationLink) {
         let origin = path
-        links.open(link, fontSize: Double(text.size)) { opening in
+        places.commentaries.open(link, fontSize: Double(text.size)) { opening in
             // Read off main: the reader may have gone Back, or on, since.
             guard Self.isStill(on: origin, path) else { return }
             if let page = opening.page {
@@ -279,6 +300,8 @@ struct CommentaryNotePageView: View {
     let onFootnote: (CommentaryFootnote) -> Void
     let onCommentaryPlace: (LampApplicationLink) -> Void
     let onBookPlace: (BookPlaceLink) -> Void
+    let dictionaryLanding: () -> (LampApplicationLink) -> Void
+    let hostPlaces: ModulePlaceOpener
 
     @State private var landed = false
     /// Where the arrow takes the reader, read for the key it was read for;
@@ -334,7 +357,9 @@ struct CommentaryNotePageView: View {
                     onStrongs: onStrongs,
                     onFootnote: onFootnote,
                     onCommentaryPlace: onCommentaryPlace,
-                    onBookPlace: onBookPlace
+                    onBookPlace: onBookPlace,
+                    dictionaryLanding: dictionaryLanding,
+                    hostPlaces: hostPlaces
                 )
                 .padding(.horizontal, 20)
                 .padding(.top, 16)
@@ -378,6 +403,8 @@ struct CommentaryNoteBody: View {
     let onFootnote: (CommentaryFootnote) -> Void
     let onCommentaryPlace: (LampApplicationLink) -> Void
     let onBookPlace: (BookPlaceLink) -> Void
+    let dictionaryLanding: () -> (LampApplicationLink) -> Void
+    let hostPlaces: ModulePlaceOpener
 
     private var note: CommentaryLinkedNote { page.note }
 
@@ -417,7 +444,9 @@ struct CommentaryNoteBody: View {
                     ))
                 },
                 onCommentaryPlace: onCommentaryPlace,
-                onBookPlace: onBookPlace
+                onBookPlace: onBookPlace,
+                dictionaryLanding: dictionaryLanding,
+                hostPlaces: hostPlaces
             )
         }
     }

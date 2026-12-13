@@ -1482,6 +1482,8 @@ struct CommentaryUnitView: View {
     /// a section of front matter, as core's link names it. Without it, a
     /// note's passage opens as a passage tapped does.
     var onCommentaryPlace: ((LampApplicationLink) -> Void)? = nil
+    let dictionaryLanding: (() -> (LampApplicationLink) -> Void)?
+    let hostPlaces: ModulePlaceOpener?
     /// Called for a place in a book tapped in the unit's blocks.
     var onBookPlace: ((BookPlaceLink) -> Void)? = nil
 
@@ -1495,6 +1497,9 @@ struct CommentaryUnitView: View {
     var shouldReportMatchOffset: Bool = false
     var scrollCoordinateSpace: String = "commentaryScroll"
 
+    @State private var articlePlace: DictionaryArticlePlace?
+    @State private var localPlaces = ModulePlaceOpener()
+
     init(
         unit: CommentaryDrawnUnit,
         abbreviations: [CommentaryAbbreviation]? = nil,
@@ -1507,6 +1512,8 @@ struct CommentaryUnitView: View {
         onPassageTap: ((Int, Int?, String?) -> Void)? = nil,
         onCommentaryPlace: ((LampApplicationLink) -> Void)? = nil,
         onBookPlace: ((BookPlaceLink) -> Void)? = nil,
+        dictionaryLanding: (() -> (LampApplicationLink) -> Void)? = nil,
+        hostPlaces: ModulePlaceOpener? = nil,
         hideVerseReference: Bool = false,
         shouldReportMatchOffset: Bool = false,
         scrollCoordinateSpace: String = "commentaryScroll"
@@ -1516,6 +1523,8 @@ struct CommentaryUnitView: View {
         self.onPassageTap = onPassageTap
         self.onCommentaryPlace = onCommentaryPlace
         self.onBookPlace = onBookPlace
+        self.dictionaryLanding = dictionaryLanding
+        self.hostPlaces = hostPlaces
         self.onScriptureOccurrenceTap = onScriptureOccurrenceTap
         self.abbreviations = abbreviations
         self.style = style
@@ -1536,6 +1545,8 @@ struct CommentaryUnitView: View {
         onStrongsTap: ((String) -> Void)? = nil,
         onFootnoteTap: ((String, CommentaryFootnote) -> Void)? = nil,
         onScriptureOccurrenceTap: ((Int, Int?, CommentaryScriptureOccurrence) -> Void)? = nil,
+        onDictionaryPlace: ((LampApplicationLink) -> Void)? = nil,
+        hostPlaces: ModulePlaceOpener? = nil,
         hideVerseReference: Bool = false,
         shouldReportMatchOffset: Bool = false,
         scrollCoordinateSpace: String = "commentaryScroll"
@@ -1548,6 +1559,8 @@ struct CommentaryUnitView: View {
             onStrongsTap: onStrongsTap,
             onFootnoteTap: onFootnoteTap,
             onScriptureOccurrenceTap: onScriptureOccurrenceTap,
+            dictionaryLanding: onDictionaryPlace.map { land in { land } },
+            hostPlaces: hostPlaces,
             hideVerseReference: hideVerseReference,
             shouldReportMatchOffset: shouldReportMatchOffset,
             scrollCoordinateSpace: scrollCoordinateSpace
@@ -1577,8 +1590,8 @@ struct CommentaryUnitView: View {
                     AnnotatedTextView(
                         text,
                         style: style,
-                        onScriptureTap: onScriptureTap,
-                        onStrongsTap: onStrongsTap,
+                        onScriptureTap: handleScriptureTap,
+                        onStrongsTap: handleStrongsTap,
                         onFootnoteTap: { id in handleFootnoteTap(id) },
                         onScriptureOccurrenceTap: occurrenceTap(in: field),
                         shouldReportMatchOffset: shouldReportMatchOffset,
@@ -1589,6 +1602,8 @@ struct CommentaryUnitView: View {
                 }
             }
         }
+        .dictionaryArticleFallback($articlePlace, enabled: dictionaryLanding == nil)
+        .onDisappear { localPlaces.cancel() }
     }
 
     /// A unit's blocks, as the book reader draws a section's: a picture from
@@ -1618,12 +1633,19 @@ struct CommentaryUnitView: View {
         }
         .environment(\.moduleMediaLookup, unit.media.lookup)
         .environment(\.openURL, OpenURLAction { url in
+            let places = hostPlaces ?? localPlaces
+            places.cancelDictionary()
             let link = ModuleTextLink(url)
             switch link {
             case .footnote(let id):
                 handleFootnoteTap(id)
             case .passage(let sv, let ev, let translationID):
                 openPassage(sv, ev, translationID.map(TranslationDatabase.shared.held))
+            case .dictionaryPlace(let link):
+                places.openDictionary(
+                    link, url: url, onDictionaryPlace: dictionaryLanding?(),
+                    local: { articlePlace = $0 }, web: { UIApplication.shared.open($0) }
+                )
             case .commentaryPlace(let place):
                 if let onCommentaryPlace {
                     onCommentaryPlace(place)
@@ -1666,8 +1688,8 @@ struct CommentaryUnitView: View {
             AnnotatedTextView(
                 translation,
                 style: translationStyle,
-                onScriptureTap: onScriptureTap,
-                onStrongsTap: onStrongsTap,
+                onScriptureTap: handleScriptureTap,
+                onStrongsTap: handleStrongsTap,
                 onFootnoteTap: { id in handleFootnoteTap(id) },
                 onScriptureOccurrenceTap: occurrenceTap(in: .translation)
             )
@@ -1683,11 +1705,22 @@ struct CommentaryUnitView: View {
         .padding(.vertical, 4)
     }
 
+    private func handleScriptureTap(_ sv: Int, _ ev: Int?) {
+        (hostPlaces ?? localPlaces).cancelDictionary()
+        onScriptureTap?(sv, ev)
+    }
+
+    private func handleStrongsTap(_ key: String) {
+        (hostPlaces ?? localPlaces).cancelDictionary()
+        onStrongsTap?(key)
+    }
+
     private func occurrenceTap(
         in field: CommentaryScriptureOccurrence.Field
     ) -> ((Int, Int?, Int) -> Void)? {
         guard let onScriptureOccurrenceTap else { return nil }
         return { sv, ev, start in
+            (hostPlaces ?? localPlaces).cancelDictionary()
             onScriptureOccurrenceTap(sv, ev, CommentaryScriptureOccurrence(field: field, start: start))
         }
     }
@@ -1722,6 +1755,7 @@ struct CommentaryUnitView: View {
     }
 
     private func handleFootnoteTap(_ footnoteId: String) {
+        (hostPlaces ?? localPlaces).cancelDictionary()
         guard let footnotes = unit.footnotes else {
             print("CommentaryUnitView: No footnotes available in unit")
             return
