@@ -474,17 +474,6 @@ final class WritingReviewSession: ObservableObject {
 
     // MARK: - Clearing
 
-    /// Clears what of the marks `range` of the writing covers. A caret with
-    /// nothing selected clears the mark it stands in.
-    ///
-    /// The marks are carried to the text as it is now first: typed into
-    /// since they were read, a marked passage would otherwise not be found
-    /// and the clear would do nothing.
-    func clear(range: NSRange) {
-        guard let writingID else { return }
-        clear(range: range, in: text, writingID: writingID)
-    }
-
     /// Made in `text` with the marks carried there, changing only the marks
     /// it touches (`clearing(_:in:carryingFrom:)`): `text` can be a moment
     /// behind the latest marks, and carried whole into it, a mark with no
@@ -711,14 +700,6 @@ final class WritingReviewSession: ObservableObject {
         scheduleDraw()
     }
 
-    /// For each marked range the page is sent, in order, what restoring it
-    /// would put back, or that it can't be for something the writer did, or
-    /// nil (`Drawing.changes`), none where no wording was kept.
-    nonisolated static func changes(of review: LampWritingReview, _ drawing: LampWritingReview.Drawing) -> [LampWritingReview.Change?] {
-        guard !review.wordings.isEmpty else { return drawing.ranges.map { _ in nil } }
-        return drawing.changes
-    }
-
     // MARK: - Internals
 
     /// Changes the marks file in line with the saves' carries, off the main
@@ -835,7 +816,7 @@ final class WritingReviewSession: ObservableObject {
                 // by: placing can put two in another order.
                 let drawing = live.drawing(in: text)
                 let marked = drawing.markedMarkdown.map { LampWritingReviewMarkdown.drawable($0) }
-                let changes = marked == nil ? [] : Self.changes(of: live, drawing)
+                let changes = marked == nil ? [] : drawing.changes
                 // Passages as drawn, not marks, as the Mac counts them: see
                 // `passageCount`.
                 return (drawing.passageCount, marked, changes)
