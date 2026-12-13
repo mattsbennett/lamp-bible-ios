@@ -357,11 +357,11 @@ class ModuleSyncManager: ObservableObject {
     func translationImportLibrary() throws -> TranslationImportLibrary {
         let imported = try database.getAllTranslations(bundledOnly: false)
         let bundled = try BundledModuleDatabase.shared.getAllTranslations()
-        let modules = try database.registry.getAllModules()
+        let moduleIDs = try database.registry.allIDs()
         let translations = bundled + imported
         return TranslationImportLibrary(
             replaceableTranslationIDs: Set(imported.map(\.id)),
-            otherModuleIDs: Set(bundled.map(\.id) + modules.map(\.id)),
+            otherModuleIDs: Set(bundled.map(\.id) + moduleIDs),
             abbreviationsByTranslationID: Dictionary(
                 translations.map { ($0.id, $0.abbreviation) }, uniquingKeysWith: { first, _ in first }
             ),

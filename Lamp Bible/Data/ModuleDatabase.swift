@@ -50,6 +50,13 @@ struct ModuleRegistry {
     }
 
     // A creation check needs IDs, even if an installed database is unreadable.
+    // Unlike the list for display, a failed inventory must stop the import.
+    func allIDs() throws -> [String] {
+        let dictionaries = database.dictionaries
+        let others = try oldModules(excluding: [.dictionary]).map(\.id)
+        return try others + dictionaries.dictionaryIDs()
+    }
+
     func contains(id: String) throws -> Bool {
         let claims = database.claimedKinds
         if claims.contains(.dictionary), try database.claimedModules(in: claims).contains(where: {
@@ -4068,10 +4075,13 @@ class ModuleDatabase {
     /// took the ID during the search, choose again instead of overwriting it.
     func createHighlightSet(_ set: HighlightSet, module: Module) throws -> Bool {
         try dbQueue.write { db in
-            guard try ModuleRegistry.oldModule(id: module.id, excluding: claimedKinds, in: db) == nil else {
+            // A stale row of a claimed kind is invisible to availableID.
+            // Retrying would pick the same ID forever. Let the insert fail.
+            if let existing = try ModuleRegistry.oldModule(id: module.id, excluding: [], in: db),
+               !isClaimed(existing.type) {
                 return false
             }
-            try module.save(db)
+            try module.insert(db)
             try set.insert(db)
             try Self.recordPersonalPresence(db, .highlightSet, set.id)
             return true
