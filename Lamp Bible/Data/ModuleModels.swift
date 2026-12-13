@@ -3314,7 +3314,7 @@ enum QuizTheme: String, Codable, Sendable {
     case salvation, commandment, geography, history, wisdom
 }
 
-struct QuizQuestion: Codable, FetchableRecord, TableRecord, MutablePersistableRecord, Identifiable, Sendable {
+struct QuizQuestion: Codable, Equatable, FetchableRecord, TableRecord, MutablePersistableRecord, Identifiable, Sendable {
     static let databaseTableName = "quiz_questions"
 
     var id: Int64

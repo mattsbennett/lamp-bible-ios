@@ -284,6 +284,8 @@ class ModuleSearch {
             plans[plan.id] = SearchableModule(id: plan.id, name: plan.name, type: .plan, isBundled: false)
         }
         modules.append(contentsOf: plans.values.sorted { $0.name < $1.name })
+        // Like dictionary filtering, quiz identity follows SQLite's bytes.
+        // A canonically equivalent ID must not displace a different quiz.
         var quizzes: [LampExactID: SearchableModule] = [:]
         for quiz in (try? QuizReads.bundled.getAllQuizModules()) ?? [] {
             quizzes[LampExactID(quiz.id)] = SearchableModule(id: quiz.id, name: quiz.name, type: .quiz, isBundled: true)
@@ -291,7 +293,9 @@ class ModuleSearch {
         for quiz in (try? database.quizzes.getAllQuizModules()) ?? [] {
             quizzes[LampExactID(quiz.id)] = SearchableModule(id: quiz.id, name: quiz.name, type: .quiz, isBundled: false)
         }
-        modules.append(contentsOf: quizzes.values.sorted { $0.name < $1.name })
+        modules.append(contentsOf: quizzes.values.sorted {
+            ($0.name, LampExactID($0.id)) < ($1.name, LampExactID($1.id))
+        })
 
         // Highlight sets
         do {
@@ -416,11 +420,12 @@ class ModuleSearch {
         }
         // One more from each kind than the page holds, so that a kind with
         // more than it keeps says so even when it is the only one to match.
+        let perKind = limit + 1
         guard let found = try LampModuleSearch.gather(
-            request, perKind: limit + 1,
+            request, perKind: perKind,
             from: sources(query: query, request: request, filter: filter, translations: translations)
         ) else { return ModuleSearchPage(results: [], moreIn: []) }
-        var page = try Self.rankedPage(found, limit: limit)
+        var page = try Self.rankedPage(found, limit: limit, perKind: perKind)
         page.scripture = try found.scripture.map { choice in
             // The reading translation is said to have none only where
             // the filter left it among those searched.
@@ -547,9 +552,15 @@ class ModuleSearch {
         let phone = database.phone
         return try phone.installedModules().filter { $0.module.kind == .quiz }.map { file in
             let id = file.module.id
-            return LampModuleSearchDatabase(
-                id: "quiz:\(id)", modules: modules, read: { body in try phone.read(moduleID: id, kind: .quiz, body) }
-            )
+            return LampModuleSearchDatabase(id: "quiz:\(id)", modules: modules) { body in
+                do {
+                    try phone.read(moduleID: id, kind: .quiz, body)
+                } catch LampLibraryError.moduleNotFound {
+                    // Sync removed this file. Core requires a read, and an
+                    // empty database has no quiz headers to search.
+                    try DatabaseQueue().read(body)
+                }
+            }
         }
     }
 
@@ -601,6 +612,7 @@ class ModuleSearch {
             guard try db.tableExists("book_modules") else { return [] }
             rows = try Row.fetchAll(db, sql: "SELECT id, title AS name FROM book_modules ORDER BY title")
         case .quiz:
+            // Match the searchable list and dictionary branch byte for byte.
             let chosen = filter.moduleIds.map { Set($0.map(LampExactID.init)) }
             return try QuizReads.searchedModules(in: db).filter { chosen?.contains(LampExactID($0.id)) != false }
         default:
@@ -1245,11 +1257,11 @@ class ModuleSearch {
     private static func installedQuizResults(
         _ hits: [LampModuleSearchResult], in db: Database, source: String
     ) throws -> [ModuleSearchResult] {
-        let ids = hits.compactMap { $0.id.split(separator: ":").last.flatMap { Int64($0) } }
-        let positions = try QuizReads.searchPositions(in: db, rowIDs: ids)
+        let ids = hits.map { $0.id.split(separator: ":", omittingEmptySubsequences: false).last.flatMap { Int64($0) } }
+        let positions = try QuizReads.searchPositions(in: db, rowIDs: ids.compactMap { $0 })
         return zip(hits, ids).map { hit, id in
             var result = quizResult(hit, source: source)
-            result.quizPosition = positions[id]
+            result.quizPosition = id.flatMap { positions[$0] }
             return result
         }
     }
@@ -1259,7 +1271,7 @@ class ModuleSearch {
     /// claim the user's quizzes contributed one reading-ordered prefix.
     /// Restore it from this one gather, with the bundled hits still beside it.
     static func rankedPage(
-        _ found: LampModuleSearchGathering<ModuleSearchResult>, limit: Int
+        _ found: LampModuleSearchGathering<ModuleSearchResult>, limit: Int, perKind: Int
     ) throws -> ModuleSearchPage {
         let all = found.results
         let installed = all.compactMap { hit in hit.quizPosition.map { ($0, hit) } }
@@ -1270,7 +1282,9 @@ class ModuleSearch {
         }
 
         try Task.checkCancellation()
-        let ordered = installed.sorted { $0.0 < $1.0 }.prefix(max(1, limit + 1)).map(\.1)
+        let ordered = installed.sorted {
+            ($0.0, LampExactID($0.1.moduleId)) < ($1.0, LampExactID($1.1.moduleId))
+        }.prefix(max(1, perKind)).map(\.1)
         let quizzes = ordered + all.filter { $0.moduleType == .quiz && $0.quizPosition == nil }
         let others = all.filter { $0.moduleType != .quiz }
         let share = LampModuleSearch.sharedByKind(others + quizzes, limit: limit, kind: \.moduleType.rawValue)

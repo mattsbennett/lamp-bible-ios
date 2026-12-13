@@ -3982,7 +3982,6 @@ struct ReaderView: View {
                     let dayNum = parts.count >= 4 ? Int(parts[parts.count - 3]) ?? 0 : 0
                     QuizSheetView(
                         quizModule: module,
-                        questions: quizQuestions,
                         day: dayNum,
                         sv: reading.sv,
                         ev: reading.ev,
@@ -5105,18 +5104,42 @@ private struct SelectableQuizText: UIViewRepresentable {
 
 // MARK: - Quiz Sheet View
 
+/// Until the preference resolves on first open, even the inline card's
+/// questions may belong to a different group.
+struct QuizSheetState {
+    var requestedAgeGroup: String?
+    private(set) var loadedGroup: String?
+    private(set) var questions: [QuizQuestion] = []
+    var currentIndex = 0
+    var showAnswer = false
+
+    var isLoading: Bool {
+        loadedGroup == nil || (requestedAgeGroup != nil && requestedAgeGroup != loadedGroup)
+    }
+
+    var currentQuestion: QuizQuestion? {
+        guard !isLoading, questions.indices.contains(currentIndex) else { return nil }
+        return questions[currentIndex]
+    }
+
+    mutating func apply(_ list: [QuizQuestion], for group: String, stopSpeech: () -> Void) {
+        guard loadedGroup != group || questions != list else { return }
+        stopSpeech()
+        currentIndex = 0
+        showAnswer = false
+        questions = list
+        loadedGroup = group
+    }
+}
+
 struct QuizSheetView: View {
     let quizModule: QuizModule
     let day: Int
     let sv: Int
     let ev: Int
     let readingDescription: String
-    @State var questions: [QuizQuestion]
+    @State private var quiz = QuizSheetState()
     @Environment(\.dismiss) private var dismiss
-    @State private var currentIndex: Int = 0
-    @State private var showAnswer: Bool = false
-    @State private var selectedAgeGroup: String
-    @State private var requestedAgeGroup: String?
     @State private var previewState: PreviewSheetState? = nil
     @State private var speech = TextSpeechController()
     @State private var showingSpeechTransport = false
@@ -5142,25 +5165,11 @@ struct QuizSheetView: View {
     /// Answers are visible either because this question was revealed by tapping,
     /// or because the always-show preference is on.
     private var isAnswerVisible: Bool {
-        alwaysShowAnswers || showAnswer
+        alwaysShowAnswers || quiz.showAnswer
     }
 
-    init(quizModule: QuizModule, questions: [QuizQuestion], day: Int, sv: Int, ev: Int, readingDescription: String) {
-        self.quizModule = quizModule
-        self.day = day
-        self.sv = sv
-        self.ev = ev
-        self.readingDescription = readingDescription
-        // Seeded only so the first frame isn't empty. The task re-derives it
-        // from the selected age group, since the caller's copy may have been
-        // loaded under a different one.
-        self._questions = State(initialValue: questions)
-        self._selectedAgeGroup = State(initialValue: questions.first?.ageGroup ?? "")
-    }
-
-    private var currentQuestion: QuizQuestion? {
-        guard currentIndex >= 0, currentIndex < questions.count else { return nil }
-        return questions[currentIndex]
+    private var selectedAgeGroup: String {
+        quiz.requestedAgeGroup ?? quiz.loadedGroup ?? ""
     }
 
     /// What read-aloud would speak right now. `nil` when there's nothing to read,
@@ -5170,17 +5179,17 @@ struct QuizSheetView: View {
     /// words, and the single source keeps the toolbar button and the stop action from
     /// ever disagreeing about which utterance is current.
     private var currentSpeechRequest: TextSpeechRequest? {
-        guard let question = currentQuestion else { return nil }
+        guard let question = quiz.currentQuestion else { return nil }
         let text = ReaderSpeechTextBuilder.quizText(
             question: question,
-            index: currentIndex,
-            count: questions.count,
+            index: quiz.currentIndex,
+            count: quiz.questions.count,
             includeAnswer: isAnswerVisible
         )
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return TextSpeechRequest(
             id: "quiz-\(quizModule.id)-\(day)-\(selectedAgeGroup)-\(question.id)-answer-\(isAnswerVisible)",
-            title: "Question \(currentIndex + 1) of \(questions.count)",
+            title: "Question \(quiz.currentIndex + 1) of \(quiz.questions.count)",
             // Questions are worded differently per age group, so which one is being
             // read is part of identifying the passage, not just a picker setting.
             subtitle: selectedAgeGroupLabel.map { "\(readingDescription) · \($0)" } ?? readingDescription,
@@ -5230,7 +5239,10 @@ struct QuizSheetView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                if questions.isEmpty {
+                if quiz.isLoading {
+                    ProgressView()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if quiz.questions.isEmpty {
                     quizHeader(progressCount: 0)
                         .padding(.horizontal, 20)
                         .padding(.top, 8)
@@ -5241,10 +5253,10 @@ struct QuizSheetView: View {
                         Text("Try another age group from the menu above.")
                     }
                     Spacer()
-                } else if let question = currentQuestion {
+                } else if let question = quiz.currentQuestion {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 16) {
-                            quizHeader(progressCount: questions.count)
+                            quizHeader(progressCount: quiz.questions.count)
 
                             questionCard(for: question)
 
@@ -5292,7 +5304,7 @@ struct QuizSheetView: View {
             // The quiz's own voice: rounded, as a friendly tutor speaks, where
             // the text being studied keeps the reading serif.
             .fontDesign(.rounded)
-            .sensoryFeedback(.success, trigger: showAnswer) { _, shown in shown }
+            .sensoryFeedback(.success, trigger: quiz.showAnswer) { _, shown in shown }
             .navigationTitle("Quiz: \(readingDescription)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -5351,17 +5363,16 @@ struct QuizSheetView: View {
                     contextAmount: contextAmount
                 )
             }
-            .task(id: requestedAgeGroup) {
+            .task(id: quiz.requestedAgeGroup) {
                 // Read the preference again on opening. A later picker choice
-                // cancels this task and clears the previous group's questions.
-                let group = requestedAgeGroup
+                // cancels this task and hides the previous group's questions.
+                let group = quiz.requestedAgeGroup
                 let loaded = await Task.detached(priority: .userInitiated) { [quizModule, day, sv, ev] in
                     let age = group ?? UserDatabase.shared.getSettings().defaultQuizAgeGroup
                     return (age, quizModule.questionsForReading(day: day, sv: sv, ev: ev, ageGroup: age))
                 }.value
-                guard !Task.isCancelled, requestedAgeGroup == group else { return }
-                selectedAgeGroup = loaded.0
-                questions = loaded.1
+                guard !Task.isCancelled, quiz.requestedAgeGroup == group else { return }
+                quiz.apply(loaded.1, for: loaded.0) { speech.stop() }
             }
             // Opened full height: a question and its answer need the room, and
             // the reading behind would only compete with them. Medium stays a
@@ -5386,23 +5397,23 @@ struct QuizSheetView: View {
         if progressCount > 0 {
             HStack(spacing: 10) {
                 Button {
-                    if currentIndex > 0 { goToQuestion(currentIndex - 1) }
+                    if quiz.currentIndex > 0 { goToQuestion(quiz.currentIndex - 1) }
                 } label: {
                     Image(systemName: "chevron.left")
                 }
                 .buttonStyle(QuizStepButtonStyle())
-                .disabled(currentIndex == 0)
+                .disabled(quiz.currentIndex == 0)
                 .accessibilityLabel("Previous Question")
 
-                QuizProgressBar(count: progressCount, current: currentIndex)
+                QuizProgressBar(count: progressCount, current: quiz.currentIndex)
 
                 Button {
-                    goToQuestion(currentIndex + 1)
+                    goToQuestion(quiz.currentIndex + 1)
                 } label: {
                     Image(systemName: "chevron.right")
                 }
                 .buttonStyle(QuizStepButtonStyle())
-                .disabled(currentIndex >= progressCount - 1)
+                .disabled(quiz.currentIndex >= progressCount - 1)
                 .accessibilityLabel(isAnswerVisible ? "Next Question" : "Skip to Next Question")
             }
         } else if quizModule.ageGroups.count > 1 {
@@ -5437,7 +5448,7 @@ struct QuizSheetView: View {
                     // With the answer out, the question's header steps down to
                     // a line, so the answer has the room.
                     Label {
-                        Text("\(question.themeEnum?.rawValue.capitalized ?? "Question") · Question \(currentIndex + 1) of \(questions.count)")
+                        Text("\(question.themeEnum?.rawValue.capitalized ?? "Question") · Question \(quiz.currentIndex + 1) of \(quiz.questions.count)")
                     } icon: {
                         Image(systemName: question.themeEnum.map(Self.symbol(for:)) ?? "questionmark")
                             .foregroundStyle(Color.accentColor)
@@ -5450,7 +5461,7 @@ struct QuizSheetView: View {
                         Text(question.themeEnum?.rawValue.capitalized ?? "Question")
                             .font(.subheadline.weight(.bold))
                             .foregroundStyle(Color(uiColor: .label))
-                        Text("Question \(currentIndex + 1) of \(questions.count)")
+                        Text("Question \(quiz.currentIndex + 1) of \(quiz.questions.count)")
                             .font(.footnote.weight(.medium))
                             .foregroundStyle(LampTheme.caption)
                     }
@@ -5614,7 +5625,7 @@ struct QuizSheetView: View {
     /// Question (Done on the last). Stepping back or skipping ahead is up by
     /// the progress bar.
     private var questionNavigation: some View {
-        let isLast = currentIndex >= questions.count - 1
+        let isLast = quiz.currentIndex >= quiz.questions.count - 1
         let showsMoreCue = Self.tracksPageEnd && isAnswerVisible && moreBelow
         return VStack(spacing: 10) {
             // The answer goes on below the fold: said here, in the bar, rather
@@ -5657,7 +5668,7 @@ struct QuizSheetView: View {
                 Button {
                     speech.stop()
                     withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-                        showAnswer = true
+                        quiz.showAnswer = true
                     }
                 } label: {
                     Text("Show Answer")
@@ -5668,8 +5679,8 @@ struct QuizSheetView: View {
     }
 
     private func advance() {
-        if currentIndex < questions.count - 1 {
-            goToQuestion(currentIndex + 1)
+        if quiz.currentIndex < quiz.questions.count - 1 {
+            goToQuestion(quiz.currentIndex + 1)
         } else {
             dismiss()
         }
@@ -5678,11 +5689,7 @@ struct QuizSheetView: View {
     private func selectAgeGroup(_ id: String) {
         guard id != selectedAgeGroup else { return }
         speech.stop()
-        questions = []
-        currentIndex = 0
-        showAnswer = false
-        selectedAgeGroup = id
-        requestedAgeGroup = id
+        quiz.requestedAgeGroup = id
         saveAgeGroupPreference(id)
     }
 
@@ -5969,10 +5976,10 @@ struct QuizSheetView: View {
     // MARK: - Navigation & Data
 
     private func goToQuestion(_ index: Int) {
-        guard index >= 0, index < questions.count else { return }
+        guard index >= 0, index < quiz.questions.count else { return }
         speech.stop()
-        showAnswer = false
-        currentIndex = index
+        quiz.showAnswer = false
+        quiz.currentIndex = index
     }
 
     private func saveAgeGroupPreference(_ ageGroup: String) {

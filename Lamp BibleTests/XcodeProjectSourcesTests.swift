@@ -45,8 +45,9 @@ final class XcodeProjectSourcesTests: XCTestCase {
         let files = try swiftFiles(under: "Lamp Bible")
         var accessors: [String] = []
         for file in files {
-            let source = try String(contentsOf: file, encoding: .utf8)
-            guard source.contains("QuizReads") else { continue }
+            let text = try String(contentsOf: file, encoding: .utf8)
+            guard text.contains("QuizReads") else { continue }
+            let source = try strippingTrivia(text)
             // Stop at the matching brace, including one-line extensions.
             let declaration = try NSRegularExpression(pattern: #"\b(?:enum|struct|class|extension)\s+QuizReads\b[^{]*\{"#)
             for match in declaration.matches(in: source, range: NSRange(source.startIndex..., in: source)) {
@@ -60,15 +61,33 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 let visible = String(body).replacingOccurrences(
                     of: #"\bprivate\s+func\s+(?:read|modules)\b"#, with: "", options: .regularExpression
                 )
-                accessors += try capture(#"\bfunc\s+(\w+)"#, in: visible).map { $0[1] }
+                accessors += try quizSignatures(in: visible, declarations: true)
             }
         }
         let test = repositoryRoot.appendingPathComponent("Lamp BibleTests/QuizReadsTests.swift")
-        let source = try String(contentsOf: test, encoding: .utf8)
+        let source = try strippingTrivia(String(contentsOf: test, encoding: .utf8))
         let list = try XCTUnwrap(capture(#"private func answers\b.*?\n    \}"#, in: source, acrossLines: true).first?[0])
-        let calls = try capture(#"\b(?:reads|QuizReads)\.(\w+)\s*\("#, in: list).map { $0[1] }
+        let calls = try quizSignatures(in: list, declarations: false)
         XCTAssertFalse(accessors.isEmpty)
         XCTAssertEqual(accessors.sorted(), Set(calls).sorted(), "Exercise each QuizReads function in answers")
+    }
+
+    // Compare full Swift names, including external labels and defaulted
+    // arguments. Keep duplicate declarations so a type-only overload fails
+    // closed until it has its own parity check.
+    private func quizSignatures(in source: String, declarations: Bool) throws -> [String] {
+        let prefix = declarations ? #"\bfunc\s+"# : #"\b(?:reads|QuizReads)\s*\.\s*"#
+        let function = prefix + #"(\w+)\s*(?:<[^>]+>)?\s*\(((?:[^()]|\([^()]*\))*)\)"#
+        return try capture(function, in: source).map { match in
+            let arguments = match[2].trimmingCharacters(in: .whitespacesAndNewlines)
+            let labels = arguments.split(separator: ",").map { argument in
+                let words = argument.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+                guard words.count == 2, let label = words[0].split(whereSeparator: \.isWhitespace).first
+                else { return "_:" }
+                return "\(label):"
+            }
+            return "\(match[1])(\(labels.joined()))"
+        }
     }
 
     /// Keep the old inventory, migration and write sites narrow. A new query
@@ -101,14 +120,58 @@ final class XcodeProjectSourcesTests: XCTestCase {
         let files = try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared")
         for file in files where !["QuizReads.swift", "ModuleRebuild.swift"].contains(file.lastPathComponent) {
             var source = try String(contentsOf: file, encoding: .utf8)
-            guard source.localizedCaseInsensitiveContains("quiz") else { continue }
+            guard source.localizedCaseInsensitiveContains("quiz") || source.contains("database") else { continue }
+            source = try strippingTrivia(source, keepingStrings: true)
             for allowed in exceptions[file.lastPathComponent] ?? [] {
                 source = source.replacingOccurrences(of: allowed, with: "")
             }
-            let reads = #"(?i:\bquiz_(?:modules|questions)\b)|\bQuiz(?:Module|Question)\s*\.|\bLampModuleSearch\s*\.\s*quizzes\b"#
-            source = source.replacingOccurrences(of: #"(?m)^\s*//.*$"#, with: "", options: .regularExpression)
-            XCTAssertEqual(try capture(reads, in: source).map { $0[0] }, [], file.lastPathComponent)
+            XCTAssertEqual(try quizBypasses(in: source), [], file.lastPathComponent)
         }
+    }
+
+    private func quizBypasses(in source: String) throws -> [String] {
+        // The general user database is allowed only on the non-quiz branch.
+        let otherKinds = #"\bkind\s*==\s*\.quiz\s*\?\s*try\s+self\.userQuizDatabases\(\s*filter:\s*filter\s*\)"#
+            + #"\s*:\s*\[\s*database\(\s*"user"\s*,\s*of:\s*kind\s*\)\s*\]"#
+        let code = source.replacingOccurrences(of: otherKinds, with: "", options: .regularExpression)
+        let reads = [
+            #"(?i:\bquiz_(?:modules|questions)\b)"#,
+            #"\bQuiz(?:Module|Question)\s*\."#,
+            #"\bLampModuleSearch\s*\.\s*quizzes\b"#,
+            #"\bdatabase\s*\(\s*"user"\s*,\s*of\s*:"#,
+            #":\s*(?:\[\s*Quiz(?:Module|Question)\s*\]|Quiz(?:Module|Question)\s*\?)\s*=\s*[^;}]*?\bfetch(?:All|One)\s*\("#
+        ]
+        return try capture(reads.joined(separator: "|"), in: code).map { $0[0] }
+    }
+
+    func testQuizGuardCatchesOldSourcesAndInferredFetches() throws {
+        let comments = try strippingTrivia("""
+            let url = "https://example.org" // QuizModule.fetchAll(db)
+            /* database("user", of: .quiz) */
+            """, keepingStrings: true)
+        XCTAssertTrue(try quizBypasses(in: comments).isEmpty)
+        for example in [
+            #"let old = database("user", of: .quiz)"#,
+            #"let all = database("user", of: kind)"#,
+            "let modules: [QuizModule] = try query.fetchAll(db)",
+            "let question: QuizQuestion? = try store.read { db in\n try query./* inferred */fetchOne(db) }"
+        ] {
+            let code = try strippingTrivia(example, keepingStrings: true)
+            XCTAssertEqual(try quizBypasses(in: code).count, 1, example)
+        }
+    }
+
+    func testQuizParityGuardDistinguishesOverloadsAndIgnoresComments() throws {
+        let declarations = try strippingTrivia("""
+            func question(in db: Database, id: Int) {}
+            func question(in db: Database, row: Int) {}
+            """)
+        let calls = try strippingTrivia("""
+            reads.question(in: db, id: 1) // reads.question(in: db, row: 1)
+            /* reads.question(in: db, row: 2) */
+            """)
+        XCTAssertEqual(try quizSignatures(in: declarations, declarations: true), ["question(in:id:)", "question(in:row:)"])
+        XCTAssertEqual(try quizSignatures(in: calls, declarations: false), ["question(in:id:)"])
     }
 
     /// Opening the writing may be the only read before sync replaces a
@@ -267,7 +330,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
         ])
     }
 
-    private func readerDeclarations(in source: String) throws -> [String] {
+    private func strippingTrivia(_ source: String, keepingStrings: Bool = false) throws -> String {
         // Match comments and strings together so a URL in a string can't
         // swallow code, or a quote in a comment start a literal.
         let ignored = [
@@ -277,7 +340,21 @@ final class XcodeProjectSourcesTests: XCTestCase {
             #""(?:\\.|[^"\\\r\n])*""#,
         ]
         let trivia = try NSRegularExpression(pattern: ignored.joined(separator: "|"))
-        let code = trivia.stringByReplacingMatches(in: source, range: NSRange(source.startIndex..., in: source), withTemplate: " ")
+        let range = NSRange(source.startIndex..., in: source)
+        if !keepingStrings {
+            return trivia.stringByReplacingMatches(in: source, range: range, withTemplate: " ")
+        }
+        let code = NSMutableString(string: source)
+        for match in trivia.matches(in: source, range: range).reversed() {
+            if let start = Range(match.range, in: source)?.lowerBound, source[start] == "/" {
+                code.replaceCharacters(in: match.range, with: " ")
+            }
+        }
+        return code as String
+    }
+
+    private func readerDeclarations(in source: String) throws -> [String] {
+        let code = try strippingTrivia(source)
         let types = [
             "TranslationVerseRun", "TranslationVerseText", "TranslationVerseLineLayout",
             "ReaderMarker", "ReaderMarkerLayout",
