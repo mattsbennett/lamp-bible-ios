@@ -389,11 +389,6 @@ private struct ContentBootstrapView: View {
             let personal = Task.detached(priority: .userInitiated) {
                 _ = UserDatabase.shared
                 _ = ModuleDatabase.shared
-                do {
-                    try await PhoneLibrary.shared.load()
-                } catch {
-                    print("[PhoneLibrary] Could not list installed modules: \(type(of: error))")
-                }
             }
             let bundled = Task.detached(priority: .userInitiated) {
                 _ = BundledModuleDatabase.shared
@@ -410,6 +405,7 @@ private struct ContentBootstrapView: View {
             RealmMigrator.migrateIfNeeded()
             WidgetDataService.shared.writeAll()
             withAnimation { isReady = true }
+            _ = PhoneLibrary.launchTask
             _ = LibraryConversionPreflight.launchTask
 
             // The note editor's page, loaded once the app is up rather than
