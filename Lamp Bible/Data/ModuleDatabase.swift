@@ -1904,19 +1904,6 @@ class ModuleDatabase {
                 )
                 """)
         }
-        migrator.registerMigration("v50_library_refetches") { db in
-            try db.execute(sql: """
-                CREATE TABLE library_refetches (
-                    path TEXT NOT NULL PRIMARY KEY,
-                    kind TEXT NOT NULL,
-                    id TEXT NOT NULL,
-                    endpoint TEXT NOT NULL,
-                    revision TEXT NOT NULL,
-                    digest TEXT NOT NULL,
-                    replacement TEXT NOT NULL
-                )
-                """)
-        }
         return migrator
     }
 

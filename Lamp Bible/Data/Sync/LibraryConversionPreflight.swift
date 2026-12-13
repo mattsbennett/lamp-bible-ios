@@ -88,7 +88,7 @@ enum LibraryConversionPreflight {
     enum Blocker: String {
         case backendTransition, pendingPublication, pendingManifestChange, hasStoredWork
         case missingAgeGroups, duplicateQuestions
-        case idCollision, invalidID, pathMismatch, pendingRevision, tombstoned, listedWithoutRecord, lowSpace
+        case idCollision, invalidID, pathMismatch, pendingRevision, tombstoned, listedWithoutRecord, missingOnServer, lowSpace
 
         var settlesByPass: Bool {
             switch self {
@@ -284,6 +284,9 @@ enum LibraryConversionPreflight {
         guard let source else { return }
         if let record = records?.record(recorded, in: source) {
             if record.pendingRevision != nil { module.blockers.append(.pendingRevision) }
+            if let server, !server.listedPaths.contains(LampExactID(recorded)) {
+                module.blockers.append(.missingOnServer)
+            }
             return
         }
         module.noRecord = true

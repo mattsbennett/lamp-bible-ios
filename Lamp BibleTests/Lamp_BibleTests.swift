@@ -4755,6 +4755,9 @@ actor LibraryServer {
 
     func file(_ path: String) -> LampSyncRemoteFile? { files[path] }
 
+    /// A missing file reappears with its original revision.
+    func restore(_ path: String, _ file: LampSyncRemoteFile) { files[path] = file }
+
     /// Downloads, by path, as a device's reads.
     private(set) var fetches: [String] = []
 
@@ -17909,7 +17912,7 @@ final class LibraryConversionPreflightTests: XCTestCase {
         }
     }
 
-    func testListingAndTombstoneNameOnlyUnrecordedModules() throws {
+    func testListingAndTombstoneNameMissingAndUnrecordedModules() throws {
         let store = try settled()
         try store.write { db in
             try db.execute(sql: """
@@ -17919,13 +17922,18 @@ final class LibraryConversionPreflightTests: XCTestCase {
         }
         let manifest = try LampSyncLibraryManifest().removing("Books/guide.lamp", at: 123, revision: "old")
         let server = Preflight.Server(manifest: manifest, listedPaths: [
-            LampExactID("Dictionaries/terms.lamp"), LampExactID("Quizzes/review.lamp")
+            LampExactID("Dictionaries/terms.lamp"), LampExactID("Quizzes/review.lamp"),
+            LampExactID("Dictionaries/roots.lamp"), LampExactID("Translations/HEB1.lamp"),
+            LampExactID("Commentaries/beginnings.lamp"), LampExactID("Commentaries/origins.lamp")
         ])
         let all = try reports(store, server: server)
         XCTAssertEqual(all.flatMap(\.unrecorded), ["start", "terms", "guide"])
         XCTAssertTrue(all.flatMap(\.needsPass).isEmpty)
         for report in all {
             switch report.kind {
+            case .quiz:
+                XCTAssertEqual(report.blockers, [.missingOnServer])
+                XCTAssertEqual(report.modules.filter { $0.blockers.contains(.missingOnServer) }.map(\.id), ["practice"])
             case .book:
                 XCTAssertEqual(report.blockers, [.tombstoned])
                 XCTAssertEqual(report.modules.first?.flags, ["tombstoned", "editableBook", "noRecord"])
@@ -17989,10 +17997,11 @@ final class LibraryConversionPreflightTests: XCTestCase {
         XCTAssertEqual(all.flatMap(\.editableBooks), ["guide"])
 
         let path = "Translations/local.lamp"
+        let recorded = LampExactID("Translations/HEB1.lamp")
         let deleted = try LampSyncLibraryManifest().removing(path, at: 123, revision: "old")
         for (server, reason) in [
-            (Preflight.Server(manifest: deleted, listedPaths: []), Preflight.Blocker.tombstoned),
-            (Preflight.Server(manifest: .init(), listedPaths: [LampExactID(path)]), .listedWithoutRecord)
+            (Preflight.Server(manifest: deleted, listedPaths: [recorded]), Preflight.Blocker.tombstoned),
+            (Preflight.Server(manifest: .init(), listedPaths: [recorded, LampExactID(path)]), .listedWithoutRecord)
         ] {
             let reports = try reports(store, server: server)
             XCTAssertEqual(reports.first { $0.kind == .translation }?.blockers, [reason])
