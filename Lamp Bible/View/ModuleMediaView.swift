@@ -9,7 +9,7 @@ import SwiftUI
 import LampModuleKit
 
 /// Where `ModuleMediaView` finds a picture or recording.
-enum ModuleMediaLookup: Sendable {
+enum ModuleMediaLookup: Equatable, Sendable {
     /// A book's: by its module's id, in the module cache or on the web
     /// (`ModuleMediaStorage.bookMediaURL`).
     case book
@@ -17,16 +17,32 @@ enum ModuleMediaLookup: Sendable {
     /// (`CommentaryMedia`), never the module cache; nil where none were
     /// read, so nothing is found.
     case commentary(LampBookMediaFiles.Folders?)
+    case dictionary(LampBookMediaFiles.Folders?)
+
+    /// Books match inline annotations by Swift string equality. Core requires
+    /// plain ASCII IDs for commentary and dictionary media.
+    func reference(for id: String, in mediaByID: [String: MediaReference]) -> MediaReference? {
+        guard let ref = mediaByID[id] else { return nil }
+        switch self {
+        case .book: return ref
+        case .commentary, .dictionary: return LampExactID.same(ref.id, id) ? ref : nil
+        }
+    }
 
     /// Where `mediaRef` is, or nil where it isn't here yet.
     func url(for mediaRef: MediaReference, moduleId: String, fileManager: FileManager = .default) -> URL? {
         switch self {
         case .book:
             ModuleMediaStorage.shared.bookMediaURL(for: mediaRef, moduleId: moduleId)
-        case .commentary(let folders):
+        case .commentary(let folders), .dictionary(let folders):
             folders.flatMap { LampBookMediaFiles.url(for: mediaRef.filename, in: $0, fileManager: fileManager) }
                 .flatMap { Self.isSpelledAsNamed($0, fileManager: fileManager) ? $0 : nil }
         }
+    }
+
+    @concurrent nonisolated func localOrRemoteURL(for mediaRef: MediaReference, moduleId: String) async -> URL? {
+        guard !Task.isCancelled else { return nil }
+        return url(for: mediaRef, moduleId: moduleId)
     }
 
     /// Whether the file at `url` is there under the name it was asked for,
@@ -46,7 +62,7 @@ private struct ModuleMediaLookupKey: EnvironmentKey {
 
 extension EnvironmentValues {
     /// How the media views below find their files: a book's by default; a
-    /// commentary's pages set their own.
+    /// commentary or dictionary sets its own.
     var moduleMediaLookup: ModuleMediaLookup {
         get { self[ModuleMediaLookupKey.self] }
         set { self[ModuleMediaLookupKey.self] = newValue }
@@ -54,7 +70,7 @@ extension EnvironmentValues {
 }
 
 /// Displays a module's media (image or audio), found as `moduleMediaLookup`
-/// says: by core's rules for a book's pictures, or in a commentary's folder.
+/// says, in the folders for the module's kind.
 struct ModuleMediaView: View {
     let mediaRef: MediaReference
     let moduleId: String
@@ -63,9 +79,7 @@ struct ModuleMediaView: View {
 
     @Environment(\.moduleMediaLookup) private var lookup
 
-    @State private var loadedImage: UIImage?
-    @State private var isLoading = true
-    @State private var loadError = false
+    @State private var imageState = ImageState.loading
     @State private var showFullScreen = false
 
     init(
@@ -90,7 +104,7 @@ struct ModuleMediaView: View {
             }
         }
         .fullScreenCover(isPresented: $showFullScreen) {
-            if let image = loadedImage {
+            if let image = imageState.image(for: imageID) {
                 ModuleFullScreenImageView(image: image, caption: caption, isPresented: $showFullScreen)
             }
         }
@@ -101,7 +115,19 @@ struct ModuleMediaView: View {
     @ViewBuilder
     private var imageView: some View {
         VStack(alignment: horizontalAlignment, spacing: 8) {
-            if isLoading {
+            if let image = imageState.image(for: imageID) {
+                Image(uiImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: maxWidth)
+                    .cornerRadius(8)
+                    .onTapGesture {
+                        showFullScreen = true
+                    }
+                    .accessibilityLabel(mediaRef.alt ?? "Image")
+            } else if case .failed = imageState {
+                errorView
+            } else {
                 if let ratio = Self.placeholderAspectRatio(of: mediaRef) {
                     // The picture's own shape, so nothing below it moves
                     // when it arrives: a link that landed on a figure's
@@ -115,18 +141,6 @@ struct ModuleMediaView: View {
                         .frame(height: 200)
                         .frame(maxWidth: maxWidth)
                 }
-            } else if loadError {
-                errorView
-            } else if let image = loadedImage {
-                Image(uiImage: image)
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .frame(maxWidth: maxWidth)
-                    .cornerRadius(8)
-                    .onTapGesture {
-                        showFullScreen = true
-                    }
-                    .accessibilityLabel(mediaRef.alt ?? "Image")
             }
 
             if let caption = caption {
@@ -137,8 +151,8 @@ struct ModuleMediaView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: frameAlignment)
-        .onAppear {
-            loadImage()
+        .task(id: imageID) {
+            await loadImage()
         }
     }
 
@@ -151,6 +165,7 @@ struct ModuleMediaView: View {
             moduleId: moduleId,
             caption: caption
         )
+        .id([LampExactID(moduleId), LampExactID(mediaRef.filename)])
     }
 
     // MARK: - Error View
@@ -206,25 +221,40 @@ struct ModuleMediaView: View {
 
     // MARK: - Image Loading
 
-    private func loadImage() {
-        guard mediaRef.type == .image else {
-            isLoading = false
-            return
+    private var imageID: [LampExactID] { [LampExactID(moduleId), LampExactID(mediaRef.filename)] }
+
+    enum ImageState {
+        case loading, failed
+        case loaded([LampExactID], UIImage)
+
+        /// A reused row can draw before the new reference's task starts.
+        func image(for id: [LampExactID]) -> UIImage? {
+            guard case .loaded(let storedID, let image) = self, storedID == id else { return nil }
+            return image
         }
 
-        // Found by core's rules for the module's kind, off the main thread:
-        // a commentary's folder is checked against its spelling on disk.
-        let lookup = lookup, mediaRef = mediaRef, moduleId = moduleId
-        Task {
-            let url = await Task.detached(priority: .userInitiated) {
-                lookup.url(for: mediaRef, moduleId: moduleId)
-            }.value
-            var image: UIImage?
-            if let url { image = await ModuleMediaStorage.bookImage(at: url) }
-            loadedImage = image
-            loadError = image == nil
-            isLoading = false
+        /// Reappearing restarts the task. Keep the same picture at its current height.
+        mutating func begin(for id: [LampExactID]) {
+            if image(for: id) == nil { self = .loading }
         }
+
+        mutating func finish(for id: [LampExactID], image: UIImage?) {
+            if let image {
+                self = .loaded(id, image)
+            } else if self.image(for: id) == nil {
+                self = .failed
+            }
+        }
+    }
+
+    private func loadImage() async {
+        imageState.begin(for: imageID)
+        let url = await lookup.localOrRemoteURL(for: mediaRef, moduleId: moduleId)
+        guard !Task.isCancelled else { return }
+        var image: UIImage?
+        if let url { image = await ModuleMediaStorage.bookImage(at: url) }
+        guard !Task.isCancelled else { return }
+        imageState.finish(for: imageID, image: image)
     }
 }
 
@@ -237,10 +267,40 @@ struct ModuleAudioPlayerView: View {
     @StateObject private var player = AudioPlayer()
     @Environment(\.moduleMediaLookup) private var lookup
 
-    /// The recording, where the module's pictures are found; one only on
-    /// the web can't be played, as the player reads files.
-    private var playableURL: URL? {
-        lookup.url(for: mediaRef, moduleId: moduleId).flatMap { $0.isFileURL ? $0 : nil }
+    @State private var loading = LoadState()
+
+    struct LoadState {
+        private var task: Task<Void, Never>?
+        private var pendingPlay = false
+
+        func showsPause(isPlaying: Bool) -> Bool {
+            pendingPlay || isPlaying
+        }
+
+        mutating func start(play: Bool, task: Task<Void, Never>) {
+            self.task?.cancel()
+            self.task = task
+            pendingPlay = play
+        }
+
+        mutating func cancel() {
+            task?.cancel()
+            self = LoadState()
+        }
+    }
+
+    // Look again on tap. The recording may have arrived since the page opened.
+    private func load(play: Bool) {
+        let task = Task {
+            // A cancelled load may finish after a newer tap.
+            defer { if !Task.isCancelled { loading = LoadState() } }
+            guard let url = await lookup.localOrRemoteURL(for: mediaRef, moduleId: moduleId),
+                  !Task.isCancelled, url.isFileURL else { return }
+            await player.loadRecording(url)
+            guard !Task.isCancelled, play, player.isLoaded(url: url) else { return }
+            player.play()
+        }
+        loading.start(play: play, task: task)
     }
 
     var body: some View {
@@ -248,14 +308,14 @@ struct ModuleAudioPlayerView: View {
             HStack(spacing: 12) {
                 // Play/Pause button
                 Button {
-                    if let url = playableURL {
-                        if !player.isLoaded(url: url) {
-                            player.load(url: url)
-                        }
-                        player.togglePlayback()
+                    if loading.showsPause(isPlaying: player.isPlaying) {
+                        loading.cancel()
+                        player.pause()
+                    } else {
+                        load(play: true)
                     }
                 } label: {
-                    Image(systemName: player.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                    Image(systemName: loading.showsPause(isPlaying: player.isPlaying) ? "pause.circle.fill" : "play.circle.fill")
                         .font(.system(size: 44))
                         .foregroundColor(.accentColor)
                 }
@@ -303,12 +363,9 @@ struct ModuleAudioPlayerView: View {
         .padding()
         .background(Color(UIColor.secondarySystemBackground))
         .cornerRadius(12)
-        .onAppear {
-            if let url = playableURL {
-                player.load(url: url)
-            }
-        }
+        .onAppear { load(play: false) }
         .onDisappear {
+            loading.cancel()
             player.pause()
         }
     }

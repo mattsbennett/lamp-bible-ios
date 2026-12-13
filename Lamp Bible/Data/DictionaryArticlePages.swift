@@ -28,10 +28,16 @@ struct DictionaryArticlePage: Sendable {
     let title: String
     let document: BookSectionDocument?
     let anchor: LampBlockAnchor?
+    let mediaByID: [String: MediaReference]
+    let mediaLookup: ModuleMediaLookup
 }
 
 enum DictionaryArticlePages {
-    private static func module(in db: Database, id: String) throws -> LampDictionaryReader.Module? {
+    static func dictionaryIDs(in db: Database) throws -> [String] {
+        try String.fetchAll(db, sql: "SELECT id FROM modules WHERE type = 'dictionary'")
+    }
+
+    static func module(in db: Database, id: String) throws -> LampDictionaryReader.Module? {
         guard let row = try Row.fetchOne(db, sql: """
             SELECT name, key_type FROM modules WHERE id = ? AND type = 'dictionary'
             """, arguments: [id]) else { return nil }
@@ -67,9 +73,25 @@ enum DictionaryArticlePages {
                     fontSize: fontSize, moduleID: found.entry.moduleID, containingKind: "dictionary"
                 )
             }
+            try Task.checkCancellation()
+            var mediaByID: [String: MediaReference] = [:]
+            for item in found.article?.media ?? [] {
+                try Task.checkCancellation()
+                // Only plain IDs can name pictures. Keep a malformed Unicode
+                // spelling from shadowing an ASCII ID in the block renderer.
+                guard item.id.utf8.allSatisfy({ $0 < 128 }), mediaByID[item.id] == nil else { continue }
+                mediaByID[item.id] = MediaReference(item)
+            }
+            // Like CommentaryMedia.read, this checks only installed IDs. On a case-insensitive
+            // volume a new dictionary can show a removed one's pictures if only the ID's case differs.
+            let folders = mediaByID.isEmpty ? nil : ModuleMediaStorage.shared.dictionaryFolders(
+                for: found.entry.moduleID, among: try dictionaryIDs(in: db)
+            )
+            try Task.checkCancellation()
             return DictionaryArticlePage(
                 entry: found.entry, title: found.article?.summary.title ?? found.entry.lemma,
-                document: document, anchor: found.anchor
+                document: document, anchor: found.anchor,
+                mediaByID: mediaByID, mediaLookup: .dictionary(folders)
             )
         }
     }

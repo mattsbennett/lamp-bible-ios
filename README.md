@@ -23,6 +23,8 @@ This repository holds the iOS and iPadOS app: its SwiftUI screens, lifecycle, an
 
 The Library lists a dictionary’s articles by division, including dictionaries in a series. Articles use the tool panel’s text settings. They share the book and commentary renderer for paragraphs, printed list labels, superscripts, tables and figures.
 
+Article pictures sync under `DictionaryMedia/<module>/<file>` and stay in `DictionaryMediaCache/<module>` on the phone. A shared `.lamp` file carries only the references. Figure captions remain visible while a picture is missing.
+
 A link such as `lampbible://dictionary?module=sample&entry=wheel&anchor=plate` opens the named entry. An anchor can name a block or a part of a figure. If the anchor is absent or missing, the entry opens at the top. When both the entry and its article match a search, Search shows just the article. Strong’s lookups skip articles.
 
 ## Repository layout

@@ -1791,6 +1791,13 @@ class ModuleDatabase {
             try Self.createDictionaryArticles(in: db)
         }
 
+        // As with commentaries at v46, this adds no media to existing rows.
+        // Dictionaries installed before C6 show no pictures until their file changes.
+        migrator.registerMigration("v49_dictionary_article_media") { db in
+            guard try !db.columns(in: "dictionary_articles").contains(where: { $0.name == "media_json" }) else { return }
+            try db.execute(sql: "ALTER TABLE dictionary_articles ADD COLUMN media_json TEXT")
+        }
+
         return migrator
     }
 

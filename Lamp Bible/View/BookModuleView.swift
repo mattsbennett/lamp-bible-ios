@@ -1557,6 +1557,7 @@ struct BookContentBlockView: View, Equatable {
 /// A block drawn by its type: a section's, or one of a figure's children,
 /// which go through the same switch.
 struct BookBlockView: View {
+    @Environment(\.moduleMediaLookup) private var mediaLookup
     let block: BookContentBlock
     let document: BookSectionDocument
     let moduleId: String
@@ -1626,7 +1627,7 @@ struct BookBlockView: View {
                 .padding(.vertical, style.fontSize * 0.6)
                 .accessibilityHidden(true)
         case "image", "audio":
-            let mediaRef = block.mediaID.flatMap { mediaByID[$0] }
+            let mediaRef = block.mediaID.flatMap { mediaLookup.reference(for: $0, in: mediaByID) }
             switch BookMediaCaption.of(block, mediaCaption: mediaRef?.caption, inFigure: figureScope != nil) {
             case .onMedia(let caption):
                 media(mediaRef, caption: caption)

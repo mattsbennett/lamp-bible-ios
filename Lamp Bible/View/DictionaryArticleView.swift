@@ -228,9 +228,10 @@ struct DictionaryArticlePageView: View {
                         ForEach(document.blocks.indices, id: \.self) { index in
                             BookContentBlockView(
                                 index: index, document: document, moduleId: page.entry.moduleID,
-                                mediaByID: [:], style: style
+                                mediaByID: page.mediaByID, style: style
                             )
                             .equatable()
+                            .environment(\.moduleMediaLookup, page.mediaLookup)
                             .id(index)
                         }
                     }
