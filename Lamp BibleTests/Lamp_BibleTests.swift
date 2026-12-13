@@ -9171,10 +9171,10 @@ final class SearchSpeedTests: XCTestCase {
 
     func testABDBEntryLeadsBackToItsStrongsNumbers() throws {
         try XCTSkipUnless(BundledModuleDatabase.shared.available, "No bundled database in this build")
-        XCTAssertEqual(try BundledModuleDatabase.shared.getReverseLexiconMappings(targetKey: "BDB3"), ["H3"])
+        XCTAssertEqual(try BundledModuleDatabase.shared.getReverseLexiconMappings(targetKey: "BDB-4"), ["H3"])
         // The Aramaic אֵב's entry: H4 alone, as Open Scriptures' Lexical
         // Index maps it, not H3, the Hebrew word the entry refers back to.
-        XCTAssertEqual(try BundledModuleDatabase.shared.getReverseLexiconMappings(targetKey: "BDB9264"), ["H4"])
+        XCTAssertEqual(try BundledModuleDatabase.shared.getReverseLexiconMappings(targetKey: "BDB-10679"), ["H4"])
         XCTAssertEqual(try BundledModuleDatabase.shared.getReverseLexiconMappings(targetKey: "BDB-none"), [])
     }
 
@@ -9875,9 +9875,9 @@ final class BundledLexiconTests: XCTestCase {
         XCTAssertEqual(greek.first { $0.lexiconKey == "tbesg" }?.gloss, "love")
 
         let hebrew = LexiconLookup.allEntries(for: "H3")
-        // The Hebrew word's own entry, and not the Aramaic one (BDB9264,
+        // The Hebrew word's own entry, and not the Aramaic one (BDB-10679,
         // H4's) that only mentions it.
-        XCTAssertEqual(hebrew.filter { $0.lexiconKey == "bdb" }.compactMap(\.bdbId), ["BDB3"],
+        XCTAssertEqual(hebrew.filter { $0.lexiconKey == "bdb" }.compactMap(\.bdbId), ["BDB-4"],
                        "BDB is still reached through the bundle's mappings")
         XCTAssertFalse(hebrew.contains { $0.lexiconKey == "tbesg" })
     }
@@ -9890,7 +9890,7 @@ final class BundledLexiconTests: XCTestCase {
         let hebrew = LexiconLookup.allEntries(for: "H0026", database: database)
         XCTAssertEqual(hebrew.first { $0.lexiconKey == "strongs" }?.lemma, "אֲבִיגַיִל")
         XCTAssertFalse(hebrew.contains { $0.lexiconKey == "tbesg" })
-        XCTAssertEqual(LexiconLookup.allEntries(for: "h0003", database: database).compactMap(\.bdbId), ["BDB3"])
+        XCTAssertEqual(LexiconLookup.allEntries(for: "h0003", database: database).compactMap(\.bdbId), ["BDB-4"])
     }
 
     @MainActor
