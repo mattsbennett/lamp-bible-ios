@@ -1117,7 +1117,7 @@ final class Lamp_BibleTests: XCTestCase {
         remoteSettings.updatedAt = Date(timeIntervalSince1970: 200)
         let base = UserSettingsSyncManager.SettingsSyncBase(
             source: "test", token: "old",
-            readingIDs: Set(["kept", "deleted-locally", "deleted-remotely"]),
+            readingIDs: ["kept", "deleted-locally", "deleted-remotely"],
             settings: baseSettings
         )
         let plan = try UserSettingsSyncManager.shared.planSettingsMerge(
@@ -1128,8 +1128,8 @@ final class Lamp_BibleTests: XCTestCase {
             base: base
         )
         XCTAssertEqual(plan.settings, remoteSettings)
-        XCTAssertEqual(plan.readingIDs, Set(["kept", "added-locally", "added-remotely"]))
-        XCTAssertEqual(Set(plan.readings.map(\.id)), plan.readingIDs)
+        XCTAssertEqual(Set(plan.readingIDs), Set(["kept", "added-locally", "added-remotely"]))
+        XCTAssertEqual(Set(plan.readings.map(\.id)), Set(plan.readingIDs))
         XCTAssertTrue(plan.needsPublish)
     }
 
@@ -4269,6 +4269,188 @@ final class SyncFileRecordTests: XCTestCase {
 
         let left = try database.pendingManifestChanges(source: source)
         XCTAssertEqual(left.map(\.revision), ["r2"])
+    }
+}
+
+private extension XCTestCase {
+    func temporaryModuleDatabaseForUnicodeTests() throws -> ModuleDatabase {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        return try ModuleDatabase(at: folder.appendingPathComponent("usermodules.db"))
+    }
+}
+
+final class CanonicalSyncPathTests: XCTestCase {
+    private let source = "folder:/test"
+    private let composed = "Notes/Café.lamp"
+    private let decomposed = "Notes/Cafe\u{301}.lamp"
+    private let early = Date(timeIntervalSince1970: 100)
+    private let late = Date(timeIntervalSince1970: 200)
+
+    func testPendingDeletionsKeepBothPathsAndReportTheLatestTime() throws {
+        let database = try temporaryModuleDatabaseForUnicodeTests()
+        for (older, newer) in [(composed, decomposed), (decomposed, composed)] {
+            try database.recordSyncLocalDeletion(source: source, path: newer, at: late)
+            try database.recordSyncLocalDeletion(source: source, path: older, at: early)
+            let queued = try database.pendingManifestChanges(source: source)
+            XCTAssertEqual(queued.map { LampExactID($0.path) }, [LampExactID(decomposed), LampExactID(composed)])
+            XCTAssertEqual(try database.pendingManifestDeletions(source: source), [newer: 200_000])
+        }
+    }
+
+    func testQueuedTwinDeletionsDuringRecordSaveAndDocumentInstall() async throws {
+        let database = try temporaryModuleDatabaseForUnicodeTests()
+        try database.recordSyncUpload(
+            source: source, path: composed, digest: "a", revision: "r1", replacing: nil, at: early
+        )
+        let records = try database.libraryRecords(source: source)
+        let library = PhonePassLibrary(
+            storage: LibraryServerStorage(server: LibraryServer()), source: source, deviceName: "Phone", database: database
+        )
+        try database.recordSyncLocalDeletion(source: source, path: composed, at: early)
+        try database.recordSyncLocalDeletion(source: source, path: decomposed, at: late)
+        try database.saveLibraryRecords(records, source: source, at: late)
+        XCTAssertTrue(try database.syncFileRecords(source: source).isEmpty)
+        let queued = try database.pendingManifestChanges(source: source)
+        XCTAssertEqual(queued.map { LampExactID($0.path) }, [LampExactID(decomposed), LampExactID(composed)])
+
+        // Taking in any document reads the entire deletion queue. Delete
+        // this one mid-pass so it must be skipped before opening the file.
+        let path = try LampWritingWorkspaceLayout.documentPath(writingID: "test", name: "outline.md")
+        try database.recordSyncLocalDeletion(source: source, path: path, at: late)
+        let missing = database.fileURL.deletingLastPathComponent().appendingPathComponent("missing.md")
+        _ = try await library.install(path, from: missing, agreedDigest: nil)
+        let skipped = await library.deletedWhileTakenIn
+        XCTAssertEqual(skipped, [path])
+    }
+
+    func testSaveUpdatesOnlyTheExactPathOfTheNewestRecord() throws {
+        let database = try temporaryModuleDatabaseForUnicodeTests()
+        try database.recordSyncUpload(
+            source: source, path: composed, digest: "a", revision: "r1", replacing: nil, at: late
+        )
+        try database.recordSyncUpload(
+            source: source, path: decomposed, digest: "b", revision: "r2", replacing: nil, at: early
+        )
+        let sibling = try XCTUnwrap(database.syncFileRecord(source: source, path: decomposed))
+        var records = try database.libraryRecords(source: source)
+        let files = try XCTUnwrap(records.sources[source]?.files)
+        XCTAssertEqual(files.keys.map { LampExactID($0) }, [LampExactID(composed)])
+        XCTAssertEqual(files[composed], LampSyncFileRecords.Record(uploadedDigest: "a", installedRevision: "r1"))
+
+        records.recordUpload(composed, in: source, digest: "changed", revision: "r3")
+        try database.saveLibraryRecords(records, source: source, at: Date(timeIntervalSince1970: 300))
+        let changed = try XCTUnwrap(database.syncFileRecord(source: source, path: composed))
+        XCTAssertEqual(changed.lastRevision, "r1")
+        XCTAssertEqual(changed.pendingRevision, "r3")
+        XCTAssertEqual(changed.uploadedDigest, "changed")
+        XCTAssertEqual(changed.updatedAt, 300_000)
+        XCTAssertEqual(try database.syncFileRecord(source: source, path: decomposed), sibling)
+
+        try database.saveLibraryRecords(LampSyncFileRecords(), source: source, at: late)
+        XCTAssertTrue(try database.syncFileRecords(source: source).isEmpty)
+    }
+
+    func testTiedRecordsUseBinaryPathOrderAndDeletingTheWinnerKeepsItsSibling() throws {
+        let database = try temporaryModuleDatabaseForUnicodeTests()
+        for (path, revision) in [(composed, "a"), (decomposed, "b")] {
+            try database.recordSyncUpload(
+                source: source, path: path, digest: nil, revision: revision, replacing: nil, at: early
+            )
+        }
+        let records = try database.libraryRecords(source: source)
+        let files = try XCTUnwrap(records.sources[source]?.files)
+        XCTAssertEqual(files.keys.map { LampExactID($0) }, [LampExactID(decomposed)])
+        XCTAssertEqual(files[decomposed]?.installedRevision, "b")
+        try database.recordSyncLocalDeletion(source: source, path: decomposed, at: late)
+        try database.saveLibraryRecords(records, source: source, at: late)
+        XCTAssertNil(try database.syncFileRecord(source: source, path: decomposed))
+        XCTAssertEqual(try database.syncFileRecord(source: source, path: composed)?.lastRevision, "a")
+    }
+}
+
+final class CanonicalModuleIDTests: XCTestCase {
+    private let ids = ["Cafe\u{301}", "Café"]
+
+    func testHighlightDeletionsQueueBothExactModules() throws {
+        let database = try temporaryModuleDatabaseForUnicodeTests()
+        for (index, id) in ids.enumerated() {
+            try database.saveModule(Module(id: id, type: .highlights, name: id, filePath: "\(id).lamp", isEditable: true))
+            let set = HighlightSet(id: "\(id)-set", moduleId: id, name: id, translationId: "KJV", created: 1, lastModified: 1)
+            try database.saveHighlightSet(set)
+            try database.write { db in
+                var entry = HighlightEntry(setId: set.id, ref: 1_001_001 + index, sc: 0, ec: 3)
+                try entry.insert(db)
+                try ModuleDatabase.recordPersonalDeletion(db, .highlight, ModuleDatabase.ledgerKey(entry), at: 2_000)
+            }
+        }
+        try database.applyPersonalDeletionLedger()
+        let queued = try database.pendingModulePublications(type: .highlights)
+        XCTAssertEqual(queued.map(LampExactID.init), ids.map(LampExactID.init))
+    }
+
+    func testBookParentAndChildCanDifferOnlyInUnicodeForm() {
+        func section(_ id: String, parent: String?) -> BookSection {
+            BookSection(
+                id: id, moduleId: "book", sectionId: id, parentId: parent, sectionType: "chapter",
+                title: id, depth: parent == nil ? 0 : 1, orderIndex: 0, contentJson: "[]", searchText: id
+            )
+        }
+        let roots = BookSectionHierarchy.roots(from: [
+            section(ids[0], parent: nil), section(ids[1], parent: ids[0])
+        ])
+        XCTAssertEqual(roots.count, 1)
+        XCTAssertEqual(roots.first?.children?.map { LampExactID($0.id) }, [LampExactID(ids[1])])
+        XCTAssertNil(roots.first?.children?.first?.children)
+    }
+
+    func testSyncCompletedReadingsKeepsBothRowsAndRecordsTheLatestTick() throws {
+        let queue = try DatabaseQueue()
+        try UserDatabase.migrator.migrate(queue)
+        let local = ids.map { CompletedReading(id: "\($0)_1_r0_2026", completedAt: Date(timeIntervalSince1970: 10)) }
+        let remote = zip(local, [100.0, 200.0]).map { row, time in
+            CompletedReading(id: row.id, completedAt: Date(timeIntervalSince1970: time))
+        }
+        try queue.write { db in
+            for row in local { try row.insert(db) }
+            XCTAssertTrue(try UserDatabase.syncCompletedReadings(with: remote, in: db))
+
+            // SQLite keeps both IDs byte for byte, each with its own time.
+            // The String-keyed ledger can hold only one completion.
+            let rows = try CompletedReading.order(Column("id")).fetchAll(db)
+            XCTAssertEqual(rows.map { LampExactID($0.id) }, remote.map { LampExactID($0.id) })
+            XCTAssertEqual(rows.map(\.completedAt), remote.map(\.completedAt))
+            let progress = try XCTUnwrap(UserDatabase.planProgress(in: db))
+            XCTAssertEqual(progress.completedReadings, [remote[1].id: 200_000])
+            XCTAssertFalse(try UserDatabase.syncCompletedReadings(with: remote, in: db))
+        }
+    }
+
+    @MainActor
+    func testSyncedReadingIDsSurviveTheBaseAndCanBeDeletedSeparately() throws {
+        let settings = UserSettings()
+        let readings = zip(ids, [200.0, 100.0]).map { id, time in
+            CompletedReading(id: "\(id)_1_r0_2026", completedAt: Date(timeIntervalSince1970: time))
+        }
+        let base = UserSettingsSyncManager.SettingsSyncBase(
+            source: "test", token: nil, readingIDs: [], settings: settings
+        )
+        let plan = try UserSettingsSyncManager.shared.planSettingsMerge(
+            localSettings: settings, localReadings: [], remoteSettings: settings, remoteReadings: readings, base: base
+        )
+        XCTAssertEqual(plan.readings.map { LampExactID($0.id) }, readings.map { LampExactID($0.id) })
+        let next = UserSettingsSyncManager.SettingsSyncBase(
+            source: "test", token: nil, readingIDs: plan.readingIDs, settings: settings
+        )
+        let decoded = try JSONDecoder().decode(
+            UserSettingsSyncManager.SettingsSyncBase.self, from: JSONEncoder().encode(next)
+        )
+        XCTAssertEqual(decoded.readingIDs.count, 2)
+        let after = try UserSettingsSyncManager.shared.planSettingsMerge(
+            localSettings: settings, localReadings: readings,
+            remoteSettings: settings, remoteReadings: [readings[1]], base: decoded
+        )
+        XCTAssertEqual(after.readings.map { LampExactID($0.id) }, [LampExactID(readings[1].id)])
     }
 }
 

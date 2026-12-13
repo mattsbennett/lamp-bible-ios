@@ -142,6 +142,15 @@ struct UserSettings: Codable, Equatable, FetchableRecord, PersistableRecord, Ide
 struct CompletedReading: Codable, Equatable, FetchableRecord, PersistableRecord, Identifiable {
     static let databaseTableName = "completed_readings"
 
+    /// Synced plan IDs are part of the reading's SQLite key. Keep their
+    /// bytes distinct. If a snapshot repeats an exact key, take the latest
+    /// completion, as the settings planner does.
+    static func indexed(_ readings: [CompletedReading]) -> [LampExactID: CompletedReading] {
+        Dictionary(readings.map { (LampExactID($0.id), $0) }, uniquingKeysWith: {
+            $0.completedAt >= $1.completedAt ? $0 : $1
+        })
+    }
+
     var id: String  // Format: "{planId}_{dayIndex}_r{readingIndex}_{year}"
     var planId: String
     var year: Int

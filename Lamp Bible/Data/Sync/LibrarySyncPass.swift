@@ -741,13 +741,14 @@ actor PhonePassLibrary: LampSyncPassLibrary {
     private var seededRecords = LampSyncFileRecords()
     private let scratch: URL
 
-    private var database: ModuleDatabase { .shared }
+    private let database: ModuleDatabase
     private var modules: ModuleSyncManager { .shared }
 
-    init(storage: LibrarySyncPass.Store, source: String, deviceName: String) {
+    init(storage: LibrarySyncPass.Store, source: String, deviceName: String, database: ModuleDatabase = .shared) {
         self.storage = storage
         self.source = source
         self.deviceName = deviceName
+        self.database = database
         scratch = FileManager.default.temporaryDirectory
             .appendingPathComponent("lamp-\(UUID().uuidString)", isDirectory: true)
     }
@@ -766,7 +767,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
 
     /// The kinds of the modules whose entries another device's deletions
     /// removed here, looked up now, while each is still here.
-    nonisolated static func moduleTypes(of ids: Set<String>) -> Set<ModuleType> {
+    nonisolated static func moduleTypes(of ids: [String]) -> Set<ModuleType> {
         var types: Set<ModuleType> = []
         for id in ids {
             if let type = try? ModuleDatabase.shared.getModule(id: id)?.type { types.insert(type) }
@@ -1734,7 +1735,7 @@ struct DeletionLedgerParticipant: SettingsBundleParticipant {
     let contribution: LampSyncBundleLedgers.Contribution
     /// Told the modules whose notes, writings or highlights the ledger
     /// removed here.
-    var touched: (Set<String>) -> Void = { _ in }
+    var touched: ([String]) -> Void = { _ in }
 
     func change(_ bundle: inout LampSyncSettingsBundle, now: Int64) throws {
         try contribution.apply(to: &bundle)
