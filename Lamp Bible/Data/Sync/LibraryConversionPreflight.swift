@@ -254,11 +254,9 @@ enum LibraryConversionPreflight {
                     let bytes = try estimate(db, kind: kind, id: id)
                     report.estimatedBytes += bytes
                     report.largestBytes = max(report.largestBytes, bytes)
-                    if let file = installed[kind]?[key] {
-                        checkPath(kind, file: file, source: source, records: records, server: server, module: &module)
-                    } else {
-                        module.notSynced = true
-                    }
+                    let file = installed[kind]?[key]
+                    module.notSynced = file == nil
+                    checkPath(kind, file: file, source: source, records: records, server: server, module: &module)
                     report.modules.append(module)
                 }
                 if let availableBytes, availableBytes < report.neededBytes {
@@ -270,12 +268,13 @@ enum LibraryConversionPreflight {
     }
 
     private static func checkPath(
-        _ type: ModuleType, file: String, source: String?, records: LampSyncFileRecords?,
+        _ type: ModuleType, file: String?, source: String?, records: LampSyncFileRecords?,
         server: Server?, module: inout ModuleCheck
     ) {
         let kind = LampSyncContentKind(type)
-        let recorded = "\(kind.folder)/\(file)"
         let expected = try? LampSyncFolderLayout.modulePath(kind: kind, moduleID: module.id)
+        // A skipped row becomes a file at the canonical path after a claim.
+        guard let recorded = file.map({ "\(kind.folder)/\($0)" }) ?? expected else { return }
         if !LampExactID.same(recorded, expected) {
             module.blockers.append(.pathMismatch)
             module.unexpectedPath = recorded
@@ -294,7 +293,8 @@ enum LibraryConversionPreflight {
         }
         if server.manifest.entry(at: recorded)?.isMember == false {
             module.blockers.append(.tombstoned)
-        } else if server.listedPaths.contains(LampExactID(recorded)) {
+        } else if server.manifest.entry(at: recorded)?.isMember == true ||
+                    server.listedPaths.contains(LampExactID(recorded)) {
             module.blockers.append(.listedWithoutRecord)
         }
     }

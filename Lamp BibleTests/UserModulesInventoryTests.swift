@@ -242,7 +242,7 @@ final class LibraryClaimsTests: XCTestCase {
             try db.execute(sql: "INSERT INTO library_claims VALUES ('book', 3)")
         }
         XCTAssertFalse(reopened.isClaimed(.book))
-        reopened.didCommitLibraryClaim(.book)
+        reopened.didCommitLibraryClaim(.book, generation: reopened.generation)
         XCTAssertTrue(reopened.isClaimed(.book))
         XCTAssertTrue(reopened.isClaimed(.quiz))
         XCTAssertFalse(store.isClaimed(.book))
@@ -251,10 +251,17 @@ final class LibraryClaimsTests: XCTestCase {
     func testResetForgetsClaims() throws {
         let store = try UserModulesFixture.empty(in: self)
         try store.write { try $0.execute(sql: "INSERT INTO library_claims VALUES ('quiz', 1)") }
-        store.didCommitLibraryClaim(.quiz)
+        store.didCommitLibraryClaim(.quiz, generation: store.generation)
         XCTAssertTrue(store.isClaimed(.quiz))
-        try store.forceResetDatabase()
+        // A separate queue stands in for the old file, so its real commit
+        // callback can run after reset without racing a close in the test.
+        let old = try UserModulesFixture.empty(in: self)
+        try old.write { db in
+            try store.recordClaim(.book, in: db)
+            try store.forceResetDatabase()
+        }
         XCTAssertFalse(store.isClaimed(.quiz))
+        XCTAssertFalse(store.isClaimed(.book))
     }
 
     func testReadOnlyPreflightLoadsExistingClaims() throws {

@@ -5,27 +5,33 @@ import LampCore
 import LampModuleKit
 import os
 
-/// Files staged for an unclaimed kind are disposable. Only usermodules.db
+/// Only a file still matching our staging note can be pruned. Only usermodules.db
 /// decides which store owns a kind, including on the first launch after a kill.
 struct LibraryConversion {
     static let enabledKinds: [ModuleType] = []
     static let live = LibraryConversion(
         database: .shared, phone: .shared,
-        support: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        support: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0],
+        isSyncOff: { UserDatabase.shared.getSyncSettings()?.backend == SyncBackend.none }
     )
 
     @MainActor static let launchTask = Task {
         guard !enabledKinds.isEmpty else { return }
         await PhoneLibrary.launchTask.value
         await SearchIndexMaintenance.waitUntilFinished()
-        let off = await Task.detached {
-            (UserDatabase.shared.getSyncSettings() ?? .default).backend == .none
-        }.value
-        let manager = ModuleSyncManager.shared
+        await live.runAtLaunch(manager: .shared) {
+            if let storage = libraryEndpoint(for: ModuleSyncManager.shared.getStorage()) {
+                LibrarySyncPass.schedule(on: storage, after: 0)
+            }
+        }
+    }
+
+    @MainActor func runAtLaunch(manager: ModuleSyncManager, schedule: () -> Void) async {
+        let off = await Task.detached { isSyncOff() }.value
         guard off, !manager.isSyncing else { return }
         manager.isSyncing = true
-        defer { manager.isSyncing = false }
-        await live.run(source: nil, server: nil)
+        defer { LibrarySyncPass.releaseGate(manager, schedule: schedule) }
+        await run(source: nil, server: nil)
     }
 
     /// The pass gate serializes conversions. A hand import or removal can
@@ -60,6 +66,7 @@ struct LibraryConversion {
 
     enum Step: Equatable {
         case preflight, installed(String), staged(String), pruned, checked, beforeFlip, beforeCommit, committed, notified
+        case placingMedia([String]), refetching(String), refetched(String), rebased(String)
     }
 
     enum Failure: Error {
@@ -88,17 +95,34 @@ struct LibraryConversion {
         let method: Method
         let fingerprint: String
         var digest: String
+        // Written atomically before replacing a claimed archive. The old
+        // digest and revision identify the record this replacement belongs to.
+        var refetching: String?
+        // Only while staging, and only for the same usermodules.db file.
+        var stagedIn: LampFileIdentity?
     }
 
     private struct Note: Codable {
         var outage: Outage?
         var entries: [String: [Entry]] = [:]
+
+        mutating func forget(_ entry: Entry, kind: ModuleType) {
+            entries[kind.rawValue]?.removeAll { LampExactID.same($0.id, entry.id) }
+        }
+
+        mutating func replace(_ entry: Entry, kind: ModuleType) {
+            forget(entry, kind: kind)
+            entries[kind.rawValue, default: []].append(entry)
+        }
     }
 
     let database: ModuleDatabase
     let phone: PhoneLibrary
     let support: URL
     var kinds = enabledKinds
+    var isSyncOff: () -> Bool = { true }
+    var fileDigest: (URL) throws -> String = { try LampSyncContentRevision.digest(forFileAt: $0) }
+    var logMedia: (LibraryConversionPreflight.LogLine) -> Void = { $0.write() }
     var availableBytes: (URL) -> Int64? = LibraryConversionPreflight.capacity(at:)
     var logBlocker: (LibraryConversionPreflight.LogLine) -> Void = { $0.write() }
     var hook: (Step) throws -> Void = { _ in }
@@ -107,10 +131,16 @@ struct LibraryConversion {
     private var library: LampLibrary { phone.conversionLibrary }
     var noteURL: URL { support.appendingPathComponent(".lamp-conversion-staging.json") }
 
-    private func load() -> Note {
-        guard let data = try? Data(contentsOf: noteURL, options: .mappedIfSafe),
-              let note = try? JSONDecoder().decode(Note.self, from: data) else { return Note() }
-        return note
+    private func load() throws -> Note {
+        do {
+            let data = try Data(contentsOf: noteURL, options: .mappedIfSafe)
+            return try JSONDecoder().decode(Note.self, from: data)
+        } catch CocoaError.fileReadNoSuchFile {
+            return Note()
+        } catch is DecodingError where !kinds.contains(where: database.isClaimed) {
+            // Before the first claim the note is only a disposable cache.
+            return Note()
+        }
     }
 
     private func save(_ note: Note) throws {
@@ -124,10 +154,15 @@ struct LibraryConversion {
 
     @concurrent func synced(source: String, storage: any LampSyncRemoteStore, manifest: LampSyncLibraryManifest) async {
         guard !kinds.isEmpty else { return }
-        var note = load()
-        if note.outage != nil {
-            note.outage = nil
-            try? save(note)
+        do {
+            var note = try load()
+            if note.outage != nil {
+                note.outage = nil
+                try save(note)
+            }
+        } catch {
+            Logger().error("Library conversion deferred: \(PhoneLibrary.errorCase(error), privacy: .public)")
+            return
         }
         await run(source: source, server: Server(storage: storage, manifest: manifest))
     }
@@ -144,8 +179,8 @@ struct LibraryConversion {
 
     @concurrent func failed(source: String, error: Error, now: Date = Date()) async {
         guard kinds.contains(where: { !database.isClaimed($0) }), !Task.isCancelled else { return }
-        var note = load()
         do {
+            var note = try load()
             guard unreachable(error), try settled(source: source) else {
                 if note.outage != nil {
                     note.outage = nil
@@ -181,6 +216,12 @@ struct LibraryConversion {
     @concurrent func run(source: String?, server: Server?) async {
         guard !kinds.isEmpty else { return }
         let deadline = clock() + .seconds(20)
+        do {
+            try await recoverRefetches()
+        } catch {
+            Logger().error("Library refetch recovery deferred: \(PhoneLibrary.errorCase(error), privacy: .public)")
+            return
+        }
         for kind in kinds {
             guard !Task.isCancelled, clock() < deadline else { return }
             do {
@@ -229,7 +270,7 @@ struct LibraryConversion {
         try database.conversionGate.begin(kind)
         defer { database.conversionGate.end() }
         try ModuleRebuild.clearTemporaryFiles()
-        var note = load()
+        var note = try load()
         let claimed = database.isClaimed(kind)
         if claimed {
             guard let source, server != nil, note.entries[kind.rawValue]?.contains(where: {
@@ -261,17 +302,41 @@ struct LibraryConversion {
             ))
             throw Failure.blocked
         }
+        if let id = report.needsPass.first {
+            logBlocker(.init(publicText: "Library conversion \(kind.rawValue) blocked: needsPass", moduleID: id))
+            throw Failure.blocked
+        }
         let installed = try await library.installedModuleFiles()
         let ids = Set(report.modules.map { LampExactID($0.id) })
         guard ids.count == report.count else { throw Failure.changed }
         guard !installed.contains(where: { $0.module.kind != kind && ids.contains(LampExactID($0.module.id)) })
         else { throw Failure.identity }
 
+        // A reset or set-aside can leave the only copy in the library,
+        // even if the staging note survived it too.
+        let store = try LampFileIdentity(regularFileAt: database.fileURL)
+        var extraIdentities: [LampExactID: LampFileIdentity] = [:]
+        let extras = installed.filter { $0.module.kind == kind && !ids.contains(LampExactID($0.module.id)) }
+        for extra in extras {
+            try checkpoint(deadline)
+            let id = extra.module.id
+            extraIdentities[LampExactID(id)] = try LampFileIdentity(regularFileAt: extra.fileURL)
+            guard !ids.isEmpty, kind != .plan,
+                  let cached = note.entries[kind.rawValue]?.first(where: { LampExactID.same($0.id, id) }),
+                  let origin = cached.stagedIn, origin.place == store.place,
+                  try fileDigest(extra.fileURL) == cached.digest else {
+                logBlocker(.init(publicText: "Library conversion \(kind.rawValue) blocked: libraryOnly", moduleID: id))
+                throw Failure.blocked
+            }
+        }
+
         let records = try source.map { try database.libraryRecords(source: $0) }
         let planned = try report.modules.map { module -> Entry in
             try checkpoint(deadline)
             let path = try LampSyncFolderLayout.modulePath(kind: .init(kind), moduleID: module.id)
+            try requireExactListing(path, listing: listing, server: server)
             let record = source.flatMap { records?.record(path, in: $0) }
+            guard source == nil || server != nil || record != nil else { throw Failure.changed }
             let revision = record?.installedRevision
             let method: Method
             if let remote = listing.first(where: { LampExactID.same($0.path, path) }) {
@@ -279,7 +344,8 @@ struct LibraryConversion {
                 else { throw Failure.changed }
                 method = .fetched
             } else {
-                method = server == nil && revision != nil ? .rebuiltWhileHeld : .rebuilt
+                let held = server == nil || server?.manifest.entry(at: path)?.isMember == true
+                method = held && revision != nil ? .rebuiltWhileHeld : .rebuilt
             }
             let fingerprint = try database.read { try self.fingerprint(kind, id: module.id, in: $0) }
             return Entry(id: module.id, path: path, endpoint: source.map(endpoint), recorded: record != nil,
@@ -287,6 +353,13 @@ struct LibraryConversion {
         }
         try hook(.preflight)
         var staged: [Entry] = []
+        var identities: [LampExactID: LampFileIdentity] = [:]
+        func checkedDigest(_ file: LampInstalledModuleFile) throws -> String {
+            let identity = try LampFileIdentity(regularFileAt: file.fileURL)
+            let digest = try fileDigest(file.fileURL)
+            identities[LampExactID(file.module.id)] = identity
+            return digest
+        }
         for var entry in planned {
             try checkpoint(deadline)
             if let cached = note.entries[kind.rawValue]?.first(where: {
@@ -295,12 +368,12 @@ struct LibraryConversion {
                 LampExactID.same($0.revision, entry.revision) &&
                 $0.method == entry.method && $0.fingerprint == entry.fingerprint
             }), let file = file(entry.id, kind, in: installed),
-               try digest(file) == cached.digest {
+               try checkedDigest(file) == cached.digest {
                 staged.append(cached)
                 continue
             }
             if let server, entry.method == .fetched {
-                try await fetch(entry, kind: kind, server: server, listing: listing)
+                try await fetch(entry, kind: kind, server: server)
             } else {
                 try await ModuleRebuild.withDatabase(kind: kind, moduleID: entry.id, from: database.fileURL) {
                     _ = try await library.installReporting(compiledDatabaseAt: $0)
@@ -309,19 +382,30 @@ struct LibraryConversion {
             try hook(.installed(entry.id))
             guard let file = file(entry.id, kind, in: try await library.installedModuleFiles())
             else { throw Failure.incomplete }
-            entry.digest = try digest(file)
+            entry.stagedIn = store
+            entry.digest = try checkedDigest(file)
             staged.append(entry)
-            note.entries[kind.rawValue]?.removeAll { LampExactID.same($0.id, entry.id) }
-            note.entries[kind.rawValue, default: []].append(entry)
+            note.replace(entry, kind: kind)
             try save(note)
             try hook(.staged(entry.id))
         }
 
         try checkpoint(deadline)
-        for extra in installed where extra.module.kind == kind && !ids.contains(LampExactID(extra.module.id)) {
+        // Core's remove(moduleID:) writes a plan deselection that syncs.
+        // Plan staging must have a separate way to prune before it is enabled.
+        for extra in extras {
+            guard database.generation == generation,
+                  try LampFileIdentity(regularFileAt: extra.fileURL) == extraIdentities[LampExactID(extra.module.id)]
+            else { throw Failure.changed }
             try await library.remove(moduleID: extra.module.id)
         }
-        note.entries[kind.rawValue] = staged
+        // Retire permission to prune before the claim can commit. A later
+        // reset may refill only part of this kind from the server.
+        note.entries[kind.rawValue] = staged.map { entry in
+            var kept = entry
+            kept.stagedIn = nil
+            return kept
+        }
         try save(note)
         try hook(.pruned)
         try await phone.load()
@@ -329,7 +413,8 @@ struct LibraryConversion {
         guard files.count == staged.count else { throw Failure.incomplete }
         for entry in staged {
             try checkpoint(deadline)
-            guard let installed = file(entry.id, kind, in: files), try digest(installed) == entry.digest
+            guard let installed = file(entry.id, kind, in: files),
+                  try LampFileIdentity(regularFileAt: installed.fileURL) == identities[LampExactID(entry.id)]
             else { throw Failure.incomplete }
             try checkCounts(kind, id: entry.id)
         }
@@ -346,8 +431,12 @@ struct LibraryConversion {
         files.first { $0.module.kind == kind && LampExactID.same($0.module.id, id) }
     }
 
-    private func digest(_ file: LampInstalledModuleFile) throws -> String {
-        try LampSyncContentRevision.digest(forFileAt: file.fileURL)
+    private func requireExactListing(_ path: String, listing: [LampSyncRemoteEntry], server: Server?) throws {
+        // Core groups by Swift String. A different spelling in that group
+        // must not look like an absent file, even beside an exact match.
+        guard !listing.contains(where: { $0.path == path && !LampExactID.same($0.path, path) }),
+              server?.manifest.entry(at: path).map({ LampExactID.same($0.path, path) }) != false
+        else { throw Failure.changed }
     }
 
     private func notify(_ kind: ModuleType) async {
@@ -359,7 +448,7 @@ struct LibraryConversion {
     }
 
     private func fetch(
-        _ entry: Entry, kind: ModuleType, server: Server, listing: [LampSyncRemoteEntry]
+        _ entry: Entry, kind: ModuleType, server: Server, beforeInstall: (URL) throws -> Void = { _ in }
     ) async throws {
         try await LampSyncScratchFile.with { scratch in
             let folder = scratch.deletingLastPathComponent()
@@ -385,16 +474,37 @@ struct LibraryConversion {
             )
             guard let stripped = prepared.strippedDatabaseURL else {
                 try FileManager.default.removeItem(at: scratch)
+                try beforeInstall(archive)
                 _ = try await library.installReporting(from: archive)
                 return
             }
             var placed: [LampModuleMedia.Placed] = []
             do {
-                _ = try ModuleSyncManager.forPass(in: database).placeCarriedMedia(
-                    prepared, of: entry.id, type: kind, libraryPaths: listing.map(\.path),
+                let paths = server.manifest.paths.sorted()
+                try hook(.placingMedia(paths))
+                let report = try ModuleSyncManager.forPass(in: database).placeCarriedMedia(
+                    prepared, of: entry.id, type: kind, libraryPaths: paths,
                     stagingFolder: folder.appendingPathComponent("placing"), placed: &placed
                 )
-                _ = try await library.installReporting(compiledDatabaseAt: stripped)
+                for file in report.files {
+                    if case .leftAlone(let reason) = file.outcome {
+                        logMedia(.init(publicText: "Library conversion picture refused: \(reason)",
+                                       moduleID: entry.id, path: file.path))
+                    }
+                }
+                if report.skippedForKind > 0 {
+                    logMedia(.init(publicText: "Library conversion pictures skipped: \(report.skippedForKind)",
+                                   moduleID: entry.id))
+                }
+                if entry.method == .rebuiltWhileHeld {
+                    // The marker must describe the stripped bytes core will keep.
+                    let packed = folder.appendingPathComponent("stripped.lamp")
+                    try LampPublishedSQLite.pack(fileAt: stripped, to: packed)
+                    try beforeInstall(packed)
+                    _ = try await library.installReporting(from: packed)
+                } else {
+                    _ = try await library.installReporting(compiledDatabaseAt: stripped)
+                }
             } catch {
                 placed.forEach { $0.removeIfStillHere() }
                 throw error
@@ -427,6 +537,19 @@ struct LibraryConversion {
         }
     }
 
+    // Check all sources and all rows, including rows hidden by the newest
+    // canonical spelling in libraryRecords. UPDATE uses SQLite's binary path.
+    private func requireExactRecords(_ entries: [Entry], in db: Database) throws {
+        var paths: [String: LampExactID] = [:]
+        for entry in entries {
+            guard paths.updateValue(LampExactID(entry.path), forKey: entry.path) == nil else { throw Failure.changed }
+        }
+        let rows = try String.fetchCursor(db, sql: "SELECT DISTINCT path FROM sync_file_records")
+        while let path = try rows.next() {
+            if let expected = paths[path], expected != LampExactID(path) { throw Failure.changed }
+        }
+    }
+
     private func rebase(_ entry: Entry, in db: Database) throws {
         try db.execute(sql: "UPDATE sync_file_records SET uploaded_digest = ? WHERE path = ?",
                        arguments: [entry.digest, entry.path])
@@ -443,6 +566,7 @@ struct LibraryConversion {
                         SELECT COUNT(*) FROM quiz_modules q WHERE q.id IN
                         (SELECT id FROM modules UNION ALL SELECT id FROM translations UNION ALL SELECT id FROM plans)
                         """) == 0 else { throw Failure.changed }
+                try requireExactRecords(staged, in: db)
                 if let source {
                     let records = try ModuleDatabase.libraryRecords(source: source, in: db)
                     guard !LibrarySyncPass.hasUnsentDocuments(source: source, database: database, records: records),
@@ -461,9 +585,66 @@ struct LibraryConversion {
                 }
                 try database.recordClaim(kind, in: db)
                 try hook(.beforeCommit)
+                // Settings live in the personal database. Check as late as
+                // possible so a change during the fingerprint reads rolls back
+                // the provisional claim and every digest with it.
+                guard source != nil || isSyncOff() else { throw Failure.changed }
                 try Task.checkCancellation()
                 return .commit
             }
+        }
+    }
+
+    /// Before a pass gathers files, settle any replacement that made it to
+    /// disk. The marker names the original endpoint by hash, even if the
+    /// phone now syncs elsewhere. A failed recovery must stop planning.
+    @concurrent func recoverRefetches() async throws {
+        guard !kinds.isEmpty else { return }
+        var note = try load()
+        for kind in kinds where database.isClaimed(kind) {
+            let marked = (note.entries[kind.rawValue] ?? []).filter { $0.refetching != nil }
+            guard !marked.isEmpty else { continue }
+            try database.conversionGate.begin(kind)
+            defer { database.conversionGate.end() }
+            try await phone.load()
+            let files = try phone.installedModules()
+            for entry in marked {
+                try Task.checkCancellation()
+                let path = try LampSyncFolderLayout.modulePath(kind: .init(kind), moduleID: entry.id)
+                guard LampExactID.same(path, entry.path) else { throw Failure.changed }
+                if let installed = file(entry.id, kind, in: files) {
+                    let digest = try fileDigest(installed.fileURL)
+                    if digest == entry.refetching {
+                        try finishRefetch(entry, kind: kind)
+                        await notify(kind)
+                    } else if digest == entry.digest {
+                        // Killed before replacement. Keep the rebuild eligible.
+                        var retry = entry
+                        retry.refetching = nil
+                        note.replace(retry, kind: kind)
+                        try save(note)
+                        continue
+                    }
+                }
+                // A removal or different local edit also supersedes the marker.
+                note.forget(entry, kind: kind)
+                try save(note)
+            }
+        }
+    }
+
+    private func finishRefetch(_ entry: Entry, kind: ModuleType) throws {
+        guard let expected = entry.refetching else { throw Failure.incomplete }
+        try database.write { db in
+            guard database.isClaimed(kind) else { throw Failure.changed }
+            try requireExactRecords([entry], in: db)
+            let records = try SyncFileRecord.filter(Column("path") == entry.path).fetchAll(db)
+            guard let current = records.first(where: { endpoint($0.source) == entry.endpoint }),
+                  LampExactID.same(current.lastRevision, entry.revision),
+                  current.pendingRevision == nil, current.uploadedDigest == entry.digest else { return }
+            var replacement = entry
+            replacement.digest = expected
+            try rebase(replacement, in: db)
         }
     }
 
@@ -474,29 +655,42 @@ struct LibraryConversion {
         note: inout Note, deadline: ContinuousClock.Instant
     ) async throws {
         let records = try database.libraryRecords(source: source)
-        for var entry in note.entries[kind.rawValue] ?? [] where
-            entry.method == .rebuiltWhileHeld && entry.endpoint == endpoint(source) {
+        let installed = try await library.installedModuleFiles()
+        let pending = (note.entries[kind.rawValue] ?? []).filter {
+            $0.method == .rebuiltWhileHeld && $0.endpoint == endpoint(source)
+        }
+        try database.read { try requireExactRecords(pending, in: $0) }
+        for entry in pending {
             try checkpoint(deadline)
             let path = try LampSyncFolderLayout.modulePath(kind: .init(kind), moduleID: entry.id)
+            try requireExactListing(path, listing: listing, server: server)
+            let remote = listing.first { LampExactID.same($0.path, path) }
             guard LampExactID.same(path, entry.path), let revision = entry.revision,
-                  let record = records.record(path, in: source), record.pendingRevision == nil,
-                  record.uploadedDigest == entry.digest, LampExactID.same(record.installedRevision, revision),
-                  listing.contains(where: {
-                      LampExactID.same($0.path, path) && LampSyncConditionalWrite.namesSameRevision($0.revision, revision)
-                  })
-            else { continue }
-            try await fetch(entry, kind: kind, server: server, listing: listing)
-            try await phone.load()
-            guard let installed = file(entry.id, kind, in: try phone.installedModules()) else { throw Failure.incomplete }
-            entry.digest = try digest(installed)
-            try database.write { db in
-                let current = try ModuleDatabase.libraryRecords(source: source, in: db).record(path, in: source)
-                guard database.isClaimed(kind), current?.pendingRevision == nil,
-                      current?.uploadedDigest == entry.digest || current?.uploadedDigest == record.uploadedDigest,
-                      LampExactID.same(current?.installedRevision, revision) else { throw Failure.changed }
-                try rebase(entry, in: db)
+                  let record = records.record(path, in: source),
+                  LampExactID.same(record.installedRevision, revision),
+                  record.uploadedDigest == entry.digest,
+                  file(entry.id, kind, in: installed) != nil,
+                  remote != nil || server.manifest.entry(at: path)?.isMember == true else {
+                note.forget(entry, kind: kind)
+                try save(note)
+                continue
             }
-            note.entries[kind.rawValue]?.removeAll { LampExactID.same($0.id, entry.id) }
+            guard record.pendingRevision == nil, let remote,
+                  LampSyncConditionalWrite.namesSameRevision(remote.revision, revision) else { continue }
+            var marked = entry
+            try await fetch(entry, kind: kind, server: server) { archive in
+                marked.refetching = try fileDigest(archive)
+                note.replace(marked, kind: kind)
+                try save(note)
+                try hook(.refetching(entry.id))
+            }
+            try hook(.refetched(entry.id))
+            try await phone.load()
+            guard let replacement = file(entry.id, kind, in: try phone.installedModules()),
+                  try fileDigest(replacement.fileURL) == marked.refetching else { throw Failure.incomplete }
+            try finishRefetch(marked, kind: kind)
+            try hook(.rebased(entry.id))
+            note.forget(entry, kind: kind)
             try save(note)
             await notify(kind)
         }
