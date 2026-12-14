@@ -2745,14 +2745,43 @@ class ModuleDatabase {
         }
     }
 
-    /// A new collection must never replace another module, including an
-    /// old registry row retained after its kind moved to the library.
-    @concurrent func insertModule(_ module: Module) async throws {
-        guard try !registry.contains(id: module.id) else {
-            throw ModuleSyncError.importFailed("Another module already uses \(module.id).")
-        }
+    enum ModuleCreation {
+        case new                 // The user asked for a separate collection.
+        case ifMissing           // An import names the collection to use.
+        case defaultCollection   // Only when there is no suitable collection.
+    }
+
+    /// A first pass can install the collection while we look up claimed IDs.
+    /// Only the writer that creates it should publish it as new.
+    @discardableResult
+    @concurrent func insertModule(_ module: Module, creation: ModuleCreation = .new) async throws -> Bool {
         try Task.checkCancellation()
-        try write { try module.insert($0) }
+        func hasCollection(in db: Database) throws -> Bool {
+            var query = Module.filter(Column("type") == module.type.rawValue)
+            if module.type == .devotional { query = query.filter(Column("is_editable") == 1) }
+            return try query.fetchCount(db) > 0
+        }
+        // Existing notes remain readable even if the library can't be listed.
+        if creation == .defaultCollection, try read(hasCollection) { return false }
+
+        let claims = claimedKinds
+        let taken = try claimedModules(in: claims).contains { LampExactID.same($0.module.id, module.id) }
+        try Task.checkCancellation()
+        return try write { db in
+            if creation == .defaultCollection, try hasCollection(in: db) { return false }
+            let conflict = ModuleSyncError.importFailed("Another module already uses \(module.id).")
+            guard !taken else { throw conflict }
+            // Module's display decoder treats unknown types as notes. An
+            // import may reuse only the exact type recorded in the registry.
+            if let type = try String.fetchOne(db, sql: "SELECT type FROM modules WHERE id = ?", arguments: [module.id]),
+               !claims.contains(where: { $0.rawValue == type }) {
+                guard creation != .new, type == module.type.rawValue else { throw conflict }
+                return false
+            }
+            // A retained row of a claimed kind still blocks the insert.
+            try module.insert(db)
+            return true
+        }
     }
 
     func saveModule(_ module: Module) throws {

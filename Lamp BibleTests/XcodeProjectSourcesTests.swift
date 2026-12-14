@@ -209,8 +209,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 #"size("book_sections", "module_id", ["content_json", "search_text"])"#
             ],
             "ModuleSearch.swift": [
-                "LampModuleSearch.bookSnippets(for: hits, in: db, query: query)",
-                "LampModuleSearch.books(in: db, modules: modules, query: query, limit: limit, snippets: snippets)"
+                "LampModuleSearch.bookSnippets(for: hits, in: db, query: query)"
             ]
         ]
         let files = try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared")
