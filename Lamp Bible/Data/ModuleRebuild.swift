@@ -126,6 +126,7 @@ enum ModuleRebuild {
     static func withDatabase<Result>(
         kind: ModuleType, moduleID: String, from storeURL: URL, asSeries: Bool = false,
         selecting: [String: [String: String]] = [:],
+        checkDeadline: @escaping @Sendable () throws -> Void = {},
         _ use: (URL) async throws -> Result
     ) async throws -> Result {
         let files = FileManager.default
@@ -153,6 +154,7 @@ enum ModuleRebuild {
                         try compiler.makeEmptyDatabase(kind: kind, moduleID: moduleID, at: url, asSeries: series)
                         try copy(kind: kind, moduleID: moduleID, from: storeURL, to: url, selecting: selecting) {
                             if cancelled.withLock({ $0 }) { throw CancellationError() }
+                            try checkDeadline()
                         }
                         try compiler.finishDatabase(at: url)
                     })
