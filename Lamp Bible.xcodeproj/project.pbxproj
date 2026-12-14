@@ -139,6 +139,7 @@
 		B892295B2F05FE3C00A58F81 /* ICloudModuleStorage.swift in Sources */ = {isa = PBXBuildFile; fileRef = B892295A2F05FE3C00A58F81 /* ICloudModuleStorage.swift */; };
 		B892295D2F05FE4200A58F81 /* ModuleDatabase.swift in Sources */ = {isa = PBXBuildFile; fileRef = B892295C2F05FE4200A58F81 /* ModuleDatabase.swift */; };
 		03CED2D52B9947D9AF109A0F /* PhoneLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6060335CBF95411C8F8F6827 /* PhoneLibrary.swift */; };
+		B9D36BC254484B72A79B8192 /* TranslationCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 284018C33D2E4EF9A168E628 /* TranslationCatalog.swift */; };
 		2CA2612B120148CCAC3B0C39 /* LibraryConversion.swift in Sources */ = {isa = PBXBuildFile; fileRef = 30A3CA7705644518A80FA358 /* LibraryConversion.swift */; };
 		0A4D0367BABB44368E26CB4E /* ModuleRebuild.swift in Sources */ = {isa = PBXBuildFile; fileRef = ECF09FF6F5E843F2B8A7DFD1 /* ModuleRebuild.swift */; };
 		BE2A8745C8D64ADA84224FB8 /* QuizReads.swift in Sources */ = {isa = PBXBuildFile; fileRef = BAAEE40B261742D88084808C /* QuizReads.swift */; };
@@ -158,6 +159,7 @@
 		BAE0FDA7CBCB44DF946B6D64 /* UserModulesFixture.swift in Sources */ = {isa = PBXBuildFile; fileRef = B63143F50ABE49E1B4920A74 /* UserModulesFixture.swift */; };
 		529ED8318B194C429B1F6B12 /* PersonalConversionPreflightTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F586CCC0D9042DF8F4BAEDB /* PersonalConversionPreflightTests.swift */; };
 		7C42770AD5B248D7B32E21E2 /* PhoneLibraryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5584A71B25CC409B807DB2BD /* PhoneLibraryTests.swift */; };
+		BB5A3E63857049BAAF3F7851 /* TranslationCatalogTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 06A940E2965A430F90885CA9 /* TranslationCatalogTests.swift */; };
 		05A136C99BA1433A8BBEE1CA /* LibraryConversionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7CDEAEF1C5004B96902E6083 /* LibraryConversionTests.swift */; };
 		BDD1AD76132C4F269FEDCCB1 /* ModuleRebuildTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0CF8F68877AC4FFC9CB106E2 /* ModuleRebuildTests.swift */; };
 		699ADDBE09C24C5E8EA86327 /* QuizReadsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB7839D4AB5440E5B0A9A4E9 /* QuizReadsTests.swift */; };
@@ -393,6 +395,7 @@
 		B892295A2F05FE3C00A58F81 /* ICloudModuleStorage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ICloudModuleStorage.swift; sourceTree = "<group>"; };
 		B892295C2F05FE4200A58F81 /* ModuleDatabase.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModuleDatabase.swift; sourceTree = "<group>"; };
 		6060335CBF95411C8F8F6827 /* PhoneLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneLibrary.swift; sourceTree = "<group>"; };
+		284018C33D2E4EF9A168E628 /* TranslationCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranslationCatalog.swift; sourceTree = "<group>"; };
 		30A3CA7705644518A80FA358 /* LibraryConversion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryConversion.swift; sourceTree = "<group>"; };
 		ECF09FF6F5E843F2B8A7DFD1 /* ModuleRebuild.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModuleRebuild.swift; sourceTree = "<group>"; };
 		BAAEE40B261742D88084808C /* QuizReads.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuizReads.swift; sourceTree = "<group>"; };
@@ -412,6 +415,7 @@
 		B63143F50ABE49E1B4920A74 /* UserModulesFixture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UserModulesFixture.swift; sourceTree = "<group>"; };
 		3F586CCC0D9042DF8F4BAEDB /* PersonalConversionPreflightTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PersonalConversionPreflightTests.swift; sourceTree = "<group>"; };
 		5584A71B25CC409B807DB2BD /* PhoneLibraryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneLibraryTests.swift; sourceTree = "<group>"; };
+		06A940E2965A430F90885CA9 /* TranslationCatalogTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranslationCatalogTests.swift; sourceTree = "<group>"; };
 		7CDEAEF1C5004B96902E6083 /* LibraryConversionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryConversionTests.swift; sourceTree = "<group>"; };
 		0CF8F68877AC4FFC9CB106E2 /* ModuleRebuildTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModuleRebuildTests.swift; sourceTree = "<group>"; };
 		CB7839D4AB5440E5B0A9A4E9 /* QuizReadsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuizReadsTests.swift; sourceTree = "<group>"; };
@@ -544,6 +548,7 @@
 				B85B898B2F19F230004B4F61 /* DevotionalStorage.swift */,
 				B892295C2F05FE4200A58F81 /* ModuleDatabase.swift */,
 				6060335CBF95411C8F8F6827 /* PhoneLibrary.swift */,
+				284018C33D2E4EF9A168E628 /* TranslationCatalog.swift */,
 				30A3CA7705644518A80FA358 /* LibraryConversion.swift */,
 				ECF09FF6F5E843F2B8A7DFD1 /* ModuleRebuild.swift */,
 				BAAEE40B261742D88084808C /* QuizReads.swift */,
@@ -776,6 +781,7 @@
 				B63143F50ABE49E1B4920A74 /* UserModulesFixture.swift */,
 				3F586CCC0D9042DF8F4BAEDB /* PersonalConversionPreflightTests.swift */,
 				5584A71B25CC409B807DB2BD /* PhoneLibraryTests.swift */,
+				06A940E2965A430F90885CA9 /* TranslationCatalogTests.swift */,
 				7CDEAEF1C5004B96902E6083 /* LibraryConversionTests.swift */,
 				0CF8F68877AC4FFC9CB106E2 /* ModuleRebuildTests.swift */,
 				CB7839D4AB5440E5B0A9A4E9 /* QuizReadsTests.swift */,
@@ -1050,6 +1056,7 @@
 				5D53E0A6D1692F7D5B0BED6C /* AIFeatures.swift in Sources */,
 				B892295D2F05FE4200A58F81 /* ModuleDatabase.swift in Sources */,
 				03CED2D52B9947D9AF109A0F /* PhoneLibrary.swift in Sources */,
+				B9D36BC254484B72A79B8192 /* TranslationCatalog.swift in Sources */,
 				2CA2612B120148CCAC3B0C39 /* LibraryConversion.swift in Sources */,
 				0A4D0367BABB44368E26CB4E /* ModuleRebuild.swift in Sources */,
 				BE2A8745C8D64ADA84224FB8 /* QuizReads.swift in Sources */,
@@ -1168,6 +1175,7 @@
 				BAE0FDA7CBCB44DF946B6D64 /* UserModulesFixture.swift in Sources */,
 				529ED8318B194C429B1F6B12 /* PersonalConversionPreflightTests.swift in Sources */,
 				7C42770AD5B248D7B32E21E2 /* PhoneLibraryTests.swift in Sources */,
+				BB5A3E63857049BAAF3F7851 /* TranslationCatalogTests.swift in Sources */,
 				05A136C99BA1433A8BBEE1CA /* LibraryConversionTests.swift in Sources */,
 				BDD1AD76132C4F269FEDCCB1 /* ModuleRebuildTests.swift in Sources */,
 				699ADDBE09C24C5E8EA86327 /* QuizReadsTests.swift in Sources */,

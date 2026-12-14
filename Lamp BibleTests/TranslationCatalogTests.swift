@@ -1,0 +1,396 @@
+import CryptoKit
+import Foundation
+import GRDB
+import LampCore
+import LampModuleKit
+import os
+import SQLite3
+import XCTest
+@testable import Lamp_Bible
+
+final class TranslationCatalogTests: XCTestCase {
+    private func scratch() throws -> URL {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        addTeardownBlock { try FileManager.default.removeItem(at: folder) }
+        return folder
+    }
+
+    /// The fixture lands the very same compilation with copyCompiled.
+    private func hebrew() async throws -> (phone: PhoneLibrary, store: ModuleDatabase, database: URL) {
+        let folder = try scratch()
+        let archive = folder.appendingPathComponent("HEB1.lamp")
+        let store = try UserModulesFixture.make(in: self) { result in
+            if result.moduleID == "HEB1" {
+                try FileManager.default.copyItem(at: result.outputURL, to: archive)
+            }
+        }
+        let phone = store.phone
+        _ = try await phone.conversionLibrary.install(from: archive)
+        return (phone, store, try XCTUnwrap(phone.library.installedDatabaseURL(moduleID: "HEB1")))
+    }
+
+    func testReadOnlyViewsLeaveInstalledFileAlone() async throws {
+        let (phone, _, url) = try await hebrew()
+        let identity = try LampFileIdentity(regularFileAt: url)
+        let digest = try SHA256.hash(data: Data(contentsOf: url))
+        try await phone.load()
+        #if DEBUG
+        XCTAssertTrue(phone.cachedModuleIDs.isEmpty)
+        #endif
+        try phone.read(moduleID: "HEB1", kind: .translation) { db in
+            XCTAssertEqual(sqlite3_db_readonly(db.sqliteConnection, "main"), 1)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "PRAGMA temp_store"), 2)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM translation_verses"),
+                           try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM main.verses"))
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM sqlite_master WHERE type='view'"), 0)
+            XCTAssertEqual(try String.fetchAll(db, sql: "SELECT name FROM sqlite_temp_master WHERE type='view' ORDER BY name"),
+                           ["translation_books", "translation_headings", "translation_verses", "translations"])
+            let verse = try XCTUnwrap(TranslationVerse.fetchOne(db, sql: "SELECT * FROM translation_verses"))
+            XCTAssertNotNil(verse.crossReferencesJson)
+            XCTAssertNotNil(verse.footnoteRefsJson)
+            XCTAssertEqual(try TranslationHeading.fetchOne(db, sql: "SELECT * FROM translation_headings")?.rawKind, "division")
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM translation_verses WHERE translation_id='other'"), 0)
+        }
+        XCTAssertEqual(try LampFileIdentity(regularFileAt: url), identity)
+        XCTAssertEqual(try SHA256.hash(data: Data(contentsOf: url)), digest)
+        for suffix in ["-journal", "-wal", "-shm"] {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path + suffix))
+        }
+    }
+
+    /// The same SQL can be a reasonable scan on HEB1's single verse.
+    /// Use the English numbering's actual distribution of chapters instead.
+    private func compileBible(in folder: URL) throws -> URL {
+        let counts = LampVersification.standard(.english).verseCounts
+        var books: [[String: Any]] = []
+        for number in 1...66 {
+            let lengths = try XCTUnwrap(counts[number])
+            var chapters: [[String: Any]] = []
+            for (chapter, length) in lengths.sorted(by: { $0.key < $1.key }) where chapter > 0 && length > 0 {
+                let verses: [[String: Any]] = (1...length).map { ["v": $0, "content": "A short verse."] }
+                chapters.append(["chapter": chapter, "verses": verses,
+                                 "headings": [["beforeVerse": 1, "level": 1, "text": "Opening"]]])
+            }
+            books.append(["number": number, "id": "B\(number)", "name": LampBibleReferenceFormatter.bookName(number),
+                          "testament": number < 40 ? "OT" : "NT", "chapters": chapters])
+        }
+        let meta = ["schemaVersion": "1.0", "type": "translation", "id": "TEST", "name": "Test Bible",
+                    "abbreviation": "TEST", "language": "en"]
+        let result = try LampModuleCompiler().compile(
+            data: JSONSerialization.data(withJSONObject: ["meta": meta, "books": books] as [String: Any]),
+            sourceFilename: "TEST.json", destinationURL: folder.appendingPathComponent("TEST.lamp")
+        )
+        XCTAssertEqual(result.tableCounts["books"], 66)
+        XCTAssertTrue((30_000...32_000).contains(result.tableCounts["verses"] ?? 0))
+        let url = folder.appendingPathComponent("TEST.sqlite")
+        try LampZlib.decompress(fileAt: result.outputURL, to: url)
+        return url
+    }
+
+    private enum Shape: CaseIterable {
+        case verse, several, exists, chapter, numbers, verseCount, chapterCount, last, headings, range, stats
+        case strongsBooksCount, strongsBooksResults, strongsRefs, indexRows
+        case strongsCount, strongsResults, titles, total, coverage, indexBooks, fingerprint, refs
+
+        static let tierA: Set<Shape> = [
+            .verse, .several, .exists, .chapter, .numbers, .verseCount, .chapterCount, .last, .headings, .range,
+            .stats, .strongsBooksCount, .strongsBooksResults, .strongsRefs, .indexRows
+        ]
+        static let tierB: Set<Shape> = [
+            .strongsCount, .strongsResults, .titles, .total, .coverage, .indexBooks, .fingerprint, .refs
+        ]
+
+        func sql(in db: Database) throws -> String {
+            let verses = "FROM translation_verses WHERE translation_id = 'TEST'"
+            let chapter = "\(verses) AND book = 1 AND chapter = 1"
+            switch self {
+            case .verse: return "SELECT * \(verses) AND ref = 1001001"
+            case .several: return "SELECT * FROM translation_verses WHERE translation_id IN ('TEST','B') AND ref = 1001001"
+            case .exists: return "SELECT COUNT(*) \(verses) AND ref = 1001001"
+            case .chapter: return "SELECT * \(chapter) ORDER BY verse"
+            case .numbers: return "SELECT verse \(chapter) ORDER BY verse"
+            case .verseCount: return "SELECT COUNT(*) \(chapter)"
+            case .chapterCount: return "SELECT MAX(chapter) \(verses) AND book = 1"
+            case .last: return "SELECT MAX(ref) \(chapter)"
+            case .headings:
+                return "SELECT * FROM translation_headings WHERE translation_id='TEST' AND book=1 AND chapter=1 ORDER BY before_verse"
+            case .range: return "SELECT * \(verses) AND ref >= 1001001 AND ref <= 1002003 ORDER BY ref"
+            case .indexRows: return "SELECT ref, annotations_json \(verses) AND book=1 AND annotations_json IS NOT NULL"
+            case .titles: return "SELECT ref \(verses) AND ref % 1000 = 0"
+            case .total: return "SELECT COUNT(*) \(verses)"
+            case .coverage: return "SELECT book, MAX(chapter) AS chapters \(verses) GROUP BY book"
+            case .indexBooks: return "SELECT DISTINCT book \(verses) ORDER BY book"
+            case .refs: return "SELECT ref \(verses) ORDER BY ref"
+            case .stats:
+                return try traced(db) {
+                    _ = try VerseRangeStats.fetch(db, translationId: "TEST", startRef: 1001001, endRef: 1002003)
+                }
+            case .fingerprint:
+                return try traced(db) {
+                    _ = try LampStrongsIndex.fingerprint(table: "translation_verses", translationID: "TEST", in: db)
+                }
+            case .strongsCount, .strongsBooksCount:
+                return try traced(db) {
+                    _ = try StrongsVerseQuery.count(in: db, translationId: "TEST", key: "H1254",
+                                                   bookRange: self == .strongsCount ? nil : 1...2)
+                }
+            case .strongsResults, .strongsBooksResults:
+                return try traced(db) {
+                    _ = try StrongsVerseQuery.verses(in: db, translationId: "TEST", key: "H1254",
+                                                    bookRange: self == .strongsResults ? nil : 1...2, limit: 50)
+                }
+            case .strongsRefs:
+                return try traced(db) {
+                    _ = try StrongsVerseQuery.verses(in: db, translationId: "TEST", key: "H1254", refs: [1001001, 1001002])
+                }
+            }
+        }
+
+        private func traced(_ db: Database, _ run: () throws -> Void) throws -> String {
+            var sql: String?
+            db.trace { event in
+                if case .statement(let statement) = event, statement.sql.hasPrefix("SELECT") { sql = statement.expandedSQL }
+            }
+            defer { db.trace(nil) }
+            try run()
+            return try XCTUnwrap(sql)
+        }
+    }
+
+    func testQueryPlansThroughViews() throws {
+        XCTAssertEqual(Shape.tierA.union(Shape.tierB), Set(Shape.allCases))
+        XCTAssertTrue(Shape.tierA.isDisjoint(with: Shape.tierB))
+        let folder = try scratch()
+        let url = try compileBible(in: folder)
+        try checkPlans(url, variant: "compiler")
+        try LampModuleCompiler().finishDatabase(at: url)
+        try checkPlans(url, variant: "finished")
+        let copy = folder.appendingPathComponent("no-stats.sqlite")
+        try FileManager.default.copyItem(at: url, to: copy)
+        let writer = try DatabaseQueue(path: copy.path)
+        try writer.write { db in
+            for table in ["sqlite_stat1", "sqlite_stat4"] where try db.tableExists(table) {
+                try db.execute(sql: "DELETE FROM \(table)")
+            }
+        }
+        try writer.close()
+        try checkPlans(copy, variant: "no statistics")
+    }
+
+    private func checkPlans(_ url: URL, variant: String) throws {
+        var configuration = Configuration()
+        configuration.readonly = true
+        let queue = try DatabaseQueue(path: url.path, configuration: configuration)
+        try queue.inDatabase { db in
+            try TranslationViews.install(in: db, moduleID: "TEST")
+            for shape in Shape.allCases {
+                let sql = try shape.sql(in: db)
+                let plan = try Row.fetchAll(db, sql: "EXPLAIN QUERY PLAN " + sql).map { $0["detail"] as String }
+                let context = "\(variant) \(shape) \(plan)"
+                let scans = plan.filter { $0.hasPrefix("SCAN ") && !$0.hasPrefix("SCAN main.translation_meta") }
+                if Shape.tierA.contains(shape) {
+                    let table = shape == .headings ? "main.headings" : "main.verses"
+                    XCTAssertTrue(plan.contains { $0.hasPrefix("SEARCH \(table) ") }, context)
+                    XCTAssertEqual(scans, [], context)
+                } else {
+                    XCTAssertTrue(scans.allSatisfy { $0.hasPrefix("SCAN main.verses") }, context)
+                    if shape == .strongsResults {
+                        XCTAssertFalse(plan.contains { $0.contains("USE TEMP B-TREE FOR ORDER BY") }, context)
+                    }
+                }
+            }
+        }
+        try queue.close()
+    }
+
+    func testCoreReadersStillUseCompiledTables() async throws {
+        let (phone, _, _) = try await hebrew()
+        try phone.read(moduleID: "HEB1", kind: .translation) { db in
+            var ranked = false
+            db.trace { event in
+                if case .statement(let statement) = event, statement.sql.contains("bm25(verses_fts)") {
+                    ranked = true
+                }
+            }
+            defer { db.trace(nil) }
+            let hits = try LampModuleSearch.verses(in: db, translations: nil, query: LampSearchQuery("ברא"), limit: 5)
+            XCTAssertTrue(ranked)
+            XCTAssertEqual(hits.map(\.reference), [1_001_001])
+            XCTAssertEqual(hits.first?.translationID, "HEB1")
+            XCTAssertEqual(hits.first?.bookName, "בראשית")
+            let books = try Row.fetchAll(db, sql: "SELECT id, chapter_count FROM main.books")
+            let counts = Dictionary(uniqueKeysWithValues: books.map { ($0["id"] as Int, $0["chapter_count"] as Int) })
+            XCTAssertEqual(try LampTranslationCoverage.chapterCounts(in: db, translationID: "HEB1"), counts)
+            XCTAssertEqual(try LampStrongsIndex.fingerprint(table: "translation_verses", translationID: "HEB1", in: db),
+                           try LampStrongsIndex.fingerprint(table: "verses", translationID: nil, in: db))
+        }
+    }
+
+    private func compact(_ db: Database, id: String) throws {
+        try db.execute(sql: """
+            CREATE TABLE translation_meta AS SELECT ? AS id, 'Test' AS name, 'T' AS abbreviation, NULL AS description,
+                'en' AS language, NULL AS language_name, 'ltr' AS text_direction, NULL AS translation_philosophy,
+                NULL AS year, NULL AS publisher, NULL AS copyright, NULL AS copyright_year, NULL AS license,
+                '{"annotations":[{"part":"forms","source":"Test"}]}' AS source_texts_json, NULL AS features_json,
+                'standard' AS versification;
+            CREATE TABLE verses(id INTEGER PRIMARY KEY, ref, book, chapter, verse, text,
+                annotations_json, footnotes_json, paragraph, poetry_json);
+            INSERT INTO verses VALUES (1, 1003001, 1, 3, 1, 'One', NULL, NULL, 0, NULL),
+                                      (2, 1001000, 1, 1, 0, 'Title', NULL, NULL, 0, NULL);
+            """, arguments: [id])
+    }
+
+    func testLiteralPreservesBytesAndQuotesAndRefusesNUL() throws {
+        for id in ["Cafe\u{301}", "O'Brien"] {
+            try DatabaseQueue().inDatabase { db in
+                try compact(db, id: id)
+                try TranslationViews.install(in: db, moduleID: id)
+                XCTAssertEqual(try Data.fetchOne(db, sql: "SELECT CAST(translation_id AS BLOB) FROM translation_verses"),
+                               Data(id.utf8))
+                XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM translation_verses WHERE translation_id=?",
+                                                arguments: [id]), 2)
+                XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM translation_verses WHERE translation_id='Café'"), 0)
+            }
+        }
+        try DatabaseQueue().inDatabase { db in
+            try compact(db, id: "bad")
+            XCTAssertThrowsError(try TranslationViews.install(in: db, moduleID: "bad\0id"))
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM sqlite_temp_master"), 0)
+        }
+    }
+
+    func testSharedAndOlderCompactLayouts() async throws {
+        let (_, store, _) = try await hebrew()
+        try store.writeWithoutTransaction { db in
+            try db.execute(sql: "UPDATE translations SET is_bundled=1, file_path='other' WHERE id='HEB1'")
+            try TranslationViews.install(in: db, moduleID: "HEB1")
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM sqlite_temp_master WHERE type='view'"), 0)
+            let summary = try TranslationSummary.read(in: db, moduleID: "HEB1")
+            XCTAssertEqual(summary.refs, [1_001_001])
+            XCTAssertEqual(summary.books.first?.id, "HEB1:1")
+            XCTAssertFalse(summary.module.isBundled)
+            XCTAssertEqual(summary.module.filePath, "HEB1.lamp")
+            XCTAssertNil(summary.module.fileHash)
+            XCTAssertNil(summary.module.lastSynced)
+            XCTAssertNil(summary.module.createdAt)
+            XCTAssertNil(summary.module.updatedAt)
+        }
+        try DatabaseQueue().inDatabase { db in
+            try compact(db, id: "T")
+            try TranslationViews.install(in: db, moduleID: "T")
+            let summary = try TranslationSummary.read(in: db, moduleID: "T")
+            XCTAssertEqual(summary.refs, [1_001_000, 1_003_001])
+            XCTAssertTrue(summary.books.isEmpty)
+            XCTAssertTrue(summary.bookNames.isEmpty)
+            XCTAssertEqual(summary.chapterCounts, [1: 3])
+            XCTAssertEqual(summary.tagSources, [LampTranslationSource(part: .forms, source: "Test")])
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM translation_headings WHERE kind IS NULL"), 0)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT versification_mappings IS NULL FROM translations"), 1)
+            XCTAssertEqual(try Int.fetchOne(db, sql: """
+                SELECT COUNT(*) FROM translation_verses WHERE footnote_refs_json IS NULL AND cross_references_json IS NULL
+                """), 2)
+        }
+        try DatabaseQueue().inDatabase { db in
+            try compact(db, id: "T")
+            try db.execute(sql: """
+                CREATE TABLE headings(id, book, chapter, before_verse, level, text);
+                INSERT INTO headings VALUES(1, 1, 1, 1, 1, 'Opening')
+                """)
+            try TranslationViews.install(in: db, moduleID: "T")
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT kind IS NULL FROM translation_headings"), 1)
+        }
+        try DatabaseQueue().inDatabase { db in
+            try compact(db, id: "T")
+            try db.execute(sql: "CREATE TABLE translation_verses(ref)")
+            try TranslationViews.install(in: db, moduleID: "T")
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM sqlite_temp_master WHERE type='view'"), 0)
+        }
+    }
+
+    func testSummaryMatchesLanding() async throws {
+        let (phone, store, _) = try await hebrew()
+        try await phone.load()
+        let summary = try XCTUnwrap(phone.summary(moduleID: "HEB1", kind: .translation))
+        var expected = try XCTUnwrap(store.getTranslation(id: "HEB1"))
+        expected.fileHash = nil
+        expected.lastSynced = nil
+        expected.createdAt = nil
+        expected.updatedAt = nil
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        XCTAssertEqual(try encoder.encode(summary.module), try encoder.encode(expected))
+        XCTAssertEqual(try encoder.encode(summary.books), try encoder.encode(store.getTranslationBooks(translationId: "HEB1")))
+        try store.read { db in
+            XCTAssertEqual(summary.chapterCounts, try LampTranslationCoverage.chapterCounts(in: db, translationID: "HEB1"))
+            XCTAssertEqual(summary.bookNames, try LampTranslationCoverage.bookNames(in: db, translationID: "HEB1"))
+            XCTAssertEqual(summary.versification.scheme, .original)
+            XCTAssertEqual(summary.tagSources, try LampTranslationSource.declared(in: db, translationID: "HEB1"))
+            XCTAssertEqual(summary.refs, try Int32.fetchAll(db, sql: """
+                SELECT ref FROM translation_verses WHERE translation_id='HEB1' ORDER BY ref
+                """))
+        }
+    }
+
+    private func install(_ id: String, name: String, in phone: PhoneLibrary) async throws {
+        let json = """
+            {"meta":{"schemaVersion":"1.0","type":"translation","id":"\(id)","name":"\(name)",
+             "abbreviation":"\(id)","language":"en"},
+             "books":[{"number":1,"id":"Gen","name":"Genesis","testament":"OT",
+             "chapters":[{"chapter":1,"verses":[{"v":1,"content":"Beginning"}]}]}]}
+            """
+        let result = try LampModuleCompiler().compile(
+            data: Data(json.utf8), sourceFilename: "\(id).json",
+            destinationURL: scratch().appendingPathComponent("\(id).lamp")
+        )
+        _ = try await phone.conversionLibrary.install(from: result.outputURL)
+    }
+
+    func testPublicationReuseAndRetry() async throws {
+        let main = OSAllocatedUnfairLock(initialState: true)
+        let opens = OSAllocatedUnfairLock(initialState: 0)
+        let phone = PhoneLibrary(
+            rootURL: try scratch().appendingPathComponent("Library"),
+            preparations: [.translation: { db, id in
+                XCTAssertFalse(Thread.isMainThread)
+                XCTAssertEqual(sqlite3_db_readonly(db.sqliteConnection, "main"), 1)
+                let attempt = opens.withLock { $0 += 1; return $0 }
+                if attempt == 1 { throw CocoaError(.fileReadNoPermission) }
+                try TranslationViews.install(in: db, moduleID: id)
+            }],
+            isMainThread: { main.withLock { $0 } }
+        )
+        func name(_ id: String) -> String? { phone.summary(moduleID: id, kind: .translation)?.module.name }
+        try await install("ONE", name: "First", in: phone)
+        XCTAssertNil(name("ONE"))
+        XCTAssertNil(phone.installedModuleFiles)
+        try await phone.load()
+        XCTAssertEqual(phone.installedModuleFiles?.count, 1)
+        XCTAssertNil(name("ONE"))
+        try await phone.load()
+        XCTAssertEqual(name("ONE"), "First")
+        XCTAssertNil(phone.summary(moduleID: "ONE", kind: .book))
+        XCTAssertThrowsError(try phone.read(moduleID: "ONE", kind: .translation) { _ in XCTFail() }) {
+            XCTAssertEqual($0 as? PhoneLibrary.ReadError, .mainThread)
+        }
+        try await phone.load()
+        XCTAssertEqual(opens.withLock { $0 }, 2)
+        main.withLock { $0 = false }
+        try await install("ONE", name: "Revised", in: phone)
+        try await install("TWO", name: "Second", in: phone)
+        let files = try await phone.library.installedModuleFiles()
+        let url = try XCTUnwrap(phone.library.installedDatabaseURL(moduleID: "TWO"))
+        let intact = try Data(contentsOf: url)
+        try Data("damaged database".utf8).write(to: url, options: .atomic)
+        try await phone.load { files }
+        XCTAssertEqual(name("ONE"), "Revised")
+        XCTAssertNil(name("TWO"))
+        XCTAssertEqual(phone.installedModuleFiles?.count, 2)
+        try intact.write(to: url, options: .atomic)
+        try await phone.load()
+        XCTAssertEqual(name("TWO"), "Second")
+        try await phone.remove(moduleID: "ONE", kind: .translation)
+        XCTAssertNil(name("ONE"))
+        XCTAssertEqual(name("TWO"), "Second")
+    }
+}
