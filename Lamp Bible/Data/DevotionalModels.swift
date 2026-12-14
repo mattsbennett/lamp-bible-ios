@@ -768,15 +768,6 @@ struct DevotionalEntry: Codable, FetchableRecord, PersistableRecord, Identifiabl
         self.created = devotional.meta.created ?? Int(Date().timeIntervalSince1970)
         self.lastModified = devotional.meta.lastModified ?? Int(Date().timeIntervalSince1970)
         self.searchText = devotional.searchText
-
-        // Debug: Log media persistence
-        print("[DevotionalEntry] Saving devotional '\(devotional.meta.title)' with \(devotional.media?.count ?? 0) media items")
-        if let media = devotional.media {
-            for ref in media {
-                print("[DevotionalEntry]   - Media: \(ref.id) -> \(ref.filename)")
-            }
-        }
-        print("[DevotionalEntry] mediaJson: \(self.mediaJson?.prefix(100) ?? "nil")")
     }
 
     /// Simple init for backward compatibility (plain text content)
