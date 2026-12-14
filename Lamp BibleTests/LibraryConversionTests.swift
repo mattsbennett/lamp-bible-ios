@@ -383,13 +383,63 @@ final class LibraryConversionTests: XCTestCase {
         try await server.delete(path, condition: .ifRevision(revision))
     }
 
+    func testHeldEditableBookSurvivesAbsenceButNotATombstone() async throws {
+        let (store, server, _) = try await UserModulesFixture.agreed(in: self)
+        let path = "Books/guide.lamp"
+        XCTAssertEqual(try store.registry.getModule(id: "guide")?.isEditable, true)
+        let original = await server.file(path)
+        try await server.delete(path, condition: .unconditional)
+        let absent = try await runPass(store, server)
+        XCTAssertEqual(absent.missing[path], .notOnServer)
+        XCTAssertEqual(absent.deletedHere, [])
+        XCTAssertEqual(try store.books.getBookSections(moduleId: "guide").count, 2)
+
+        await server.restore(path, try XCTUnwrap(original))
+        try await tombstone(path, on: server)
+        let removed = try await runPass(store, server)
+        XCTAssertEqual(removed.deletedHere, [path])
+        XCTAssertNil(try store.registry.getModule(id: "guide"))
+        XCTAssertNil(try store.books.getBookModule(id: "guide"))
+        XCTAssertTrue(try store.books.getBookSections(moduleId: "guide").isEmpty)
+        XCTAssertNil(try store.syncFileRecord(source: source, path: path))
+    }
+
+    func testHeldEditableBookDownloadsReplacementOnceAndReplacesSections() async throws {
+        let (store, server, _) = try await UserModulesFixture.agreed(in: self)
+        let path = "Books/guide.lamp"
+        XCTAssertEqual(try store.registry.getModule(id: "guide")?.isEditable, true)
+        try await quiet(store, server)
+        let json = #"""
+            {"meta":{"schemaVersion":"1.0","id":"guide","type":"book","title":"Revised guide",
+                     "language":"en","isEditable":true,"coverMediaId":"map"},
+             "media":[{"id":"map","type":"image","filename":"map.png","mimeType":"image/png"}],
+             "sections":[{"id":"new","type":"chapter","title":"New chapter","content":[{"type":"paragraph","content":{"text":"New."}}]}]}
+            """#
+        let compiled = try LampModuleCompiler().compile(
+            data: Data(json.utf8), sourceFilename: "guide.json",
+            destinationURL: store.documentsURL.appendingPathComponent("guide.lamp")
+        )
+        let revision = await server.seed(path, try Data(contentsOf: compiled.outputURL))
+        _ = try await recordReplacement(revision, at: path, in: LibraryServerStorage(server: server))
+
+        let changed = try await runPass(store, server)
+        let downloads = await server.fetches.filter { $0 == path }
+        XCTAssertEqual(downloads, [path])
+        XCTAssertEqual(changed.broughtDown, [path])
+        XCTAssertEqual(try store.syncFileRecord(source: source, path: path)?.lastRevision, revision)
+        XCTAssertEqual(try store.books.getBookModule(id: "guide")?.title, "Revised guide")
+        XCTAssertEqual(try store.books.getBookSections(moduleId: "guide").map(\.id), ["guide:new"])
+        XCTAssertEqual(try store.registry.getModule(id: "guide")?.isEditable, true)
+        try await quiet(store, server)
+    }
+
     func testClaimedQuizTakesServerReplacementAndOnlyAnExplicitDeletion() async throws {
         let (store, server, evidence) = try await agreed()
         await conversion(store).run(evidence)
         let oldName = try oldQuiz(in: store, id: "review")?.name
         let update = try Data(contentsOf: quizFile(in: store, id: "review", name: "Updated"))
         let revision = await server.seed(review, update)
-        let written = try await recordReplacement(revision, in: evidence.storage)
+        let written = try await recordReplacement(revision, at: review, in: evidence.storage)
         // A later filesystem touch is neither a choice of the old version
         // over the replacement nor a choice to undo a removal.
         func touch(after time: Int64) throws {
@@ -585,15 +635,15 @@ final class LibraryConversionTests: XCTestCase {
         try await quiet(reopened, server)
     }
 
-    private func recordReplacement(_ revision: String, in storage: any LampSyncRemoteStore) async throws -> Int64 {
+    private func recordReplacement(_ revision: String, at path: String, in storage: any LampSyncRemoteStore) async throws -> Int64 {
         let snapshot = try await LampSyncSettingsStore.update(in: storage) { bundle in
-            let previous = bundle.manifest.entry(at: self.review)
+            let previous = bundle.manifest.entry(at: path)
             bundle.manifest = try bundle.manifest.recordingWrite(
-                self.review, revision: revision, replacing: previous?.revision,
+                path, revision: revision, replacing: previous?.revision,
                 at: try XCTUnwrap(previous?.presentSince) + 1
             )
         }
-        return try XCTUnwrap(snapshot.bundle.manifest.entry(at: review)?.presentSince)
+        return try XCTUnwrap(snapshot.bundle.manifest.entry(at: path)?.presentSince)
     }
 
     func testClaimedReconciliationPrefersTheLaterChoiceConditionally() async throws {
@@ -606,7 +656,7 @@ final class LibraryConversionTests: XCTestCase {
             let original = try installed("review", in: store)
             let remote = try Data(contentsOf: quizFile(in: store, id: "review", name: "Remote"))
             let revision = await server.seed(review, remote)
-            let written = try await recordReplacement(revision, in: evidence.storage)
+            let written = try await recordReplacement(revision, at: review, in: evidence.storage)
             let local = try quizFile(in: store, id: "review", name: "Local")
             if sameBytes { try Data(contentsOf: original.fileURL).write(to: local) }
             let date = Date(timeIntervalSince1970: Double(written) / 1000 + (pickedLater ? 2 : -2))
@@ -631,7 +681,7 @@ final class LibraryConversionTests: XCTestCase {
         await conversion(store).run(evidence)
         let remote = try quizFile(in: store, id: "review", name: "Remote")
         let revision = await server.seed(review, try Data(contentsOf: remote))
-        let written = try await recordReplacement(revision, in: evidence.storage)
+        let written = try await recordReplacement(revision, at: review, in: evidence.storage)
         let date = Date(timeIntervalSince1970: Double(written) / 1000 + 2)
         let local = try quizFile(in: store, id: "review", name: "Local")
         try await ModuleSyncManager(database: store, now: { date }).importModuleFromFile(url: local, moduleType: .quiz)

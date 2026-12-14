@@ -135,12 +135,17 @@ final class BookReadsTests: XCTestCase {
                     INSERT INTO book_modules(id, title, language, schema_version) VALUES ('alpha', 'Study guide', 'en', '1.0');
                     INSERT INTO book_sections(id, module_id, section_id, section_type, title, subtitle, depth,
                                               order_index, content_json, search_text)
-                    VALUES ('legacy', 'alpha', 'first', 'chapter', 'Connections', 'John', 0, 0, '[]', 'Connections John');
+                    VALUES ('legacy', 'alpha', 'first', 'chapter', 'Connections', 'John', 0, 0, '[]', 'Connections Luke');
                     """)
             }
             let search = ModuleSearch(database: store)
             let filter = ModuleSearchFilter(types: [.book], moduleIds: ["guide", "alpha"])
             func check(_ expected: [String]) throws {
+                let sources = try store.books.searchDatabases(filter: filter)
+                XCTAssertEqual(sources.count, store.books.claimed ? expected.count : 1)
+                var searched: [String] = []
+                for source in sources { try source.read { searched += try source.modules($0).map(\.id) } }
+                XCTAssertEqual(searched, expected)
                 XCTAssertEqual(try store.books.getBookModules().map(\.id), expected)
                 XCTAssertEqual(try store.registry.getAllModules(type: .book).map(\.id), expected)
                 let hits = try search.search(query: "connections", filter: filter)
@@ -149,6 +154,12 @@ final class BookReadsTests: XCTestCase {
                 XCTAssertTrue(hits.allSatisfy { $0.snippet.contains("<mark>") })
                 let page = try search.searchByKind(query: "connections", filter: filter, limit: 1)
                 XCTAssertEqual(page.results.map(\.moduleId), [expected[0]])
+                XCTAssertEqual(page.results.first?.snippet, hits.first?.snippet)
+                if expected.first == "alpha" {
+                    XCTAssertTrue(try XCTUnwrap(page.results.first).snippet.contains("Luke"))
+                    XCTAssertTrue(try XCTUnwrap(hits.last).snippet.contains("John"))
+                }
+                XCTAssertEqual(page.results.first?.verseId, expected[0] == "guide" ? 1_001_001 : nil)
                 XCTAssertEqual(page.moreIn, expected.count == 1 ? [] : [.book])
             }
             try check(["alpha", "guide"])

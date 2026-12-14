@@ -86,6 +86,7 @@ class ModuleSyncManager: ObservableObject {
 
     /// One pass at a time, archive or library.
     var isSyncing = false
+    private let initialNotesSync = LampSyncOnce()
     private let initialDevotionalSync = LampSyncOnce()
 
     /// Pending note conflicts that need user resolution
@@ -2218,7 +2219,7 @@ class ModuleSyncManager: ObservableObject {
             throw ModuleSyncError.moduleNotFound(id)
         }
         try database.markPendingModulePublication(moduleId: id, type: module.type)
-        guard let storage = await getStorage(),
+        guard database.isAppDatabase, let storage = await getStorage(),
               let endpoint = libraryEndpoint(for: storage),
               await LibrarySyncPass.isInUse(at: endpoint) else { return }
         await LibrarySyncPass.schedule(on: endpoint)
@@ -2393,12 +2394,7 @@ class ModuleSyncManager: ObservableObject {
 
     /// Create the default "My Notes" module if it doesn't exist
     func ensureDefaultNotesModule() async throws {
-        // A fixed ID: a library already holding "notes" merges with this one
-        // by value on the next pass rather than gaining a second.
-        let notesModules = try database.registry.getAllModules(type: .notes)
-        print("[Notes] Found \(notesModules.count) notes modules: \(notesModules.map { $0.id })")
-
-        if notesModules.isEmpty {
+        try await initialNotesSync.run {
             let defaultModule = Module(
                 id: "notes",
                 type: .notes,
@@ -2408,9 +2404,9 @@ class ModuleSyncManager: ObservableObject {
                 isEditable: true,
                 createdAt: Int(Date().timeIntervalSince1970)
             )
-            try await database.insertModule(defaultModule)
-
-            try await exportModule(id: defaultModule.id)
+            if try await self.database.insertModule(defaultModule, creation: .defaultCollection) {
+                try await self.exportModule(id: defaultModule.id)
+            }
         }
     }
 
@@ -2480,9 +2476,6 @@ class ModuleSyncManager: ObservableObject {
         // Coalesce the first pull and default creation. A failed creation or
         // export must leave the whole operation available for a later retry.
         try await initialDevotionalSync.run {
-            let devotionalModules = try self.database.registry.getAllModules(type: .devotional)
-            guard !devotionalModules.contains(where: { $0.isEditable }) else { return }
-
             let defaultModule = Module(
                 id: WritingCollection.id,
                 type: .devotional,
@@ -2492,8 +2485,9 @@ class ModuleSyncManager: ObservableObject {
                 isEditable: true,
                 createdAt: Int(Date().timeIntervalSince1970)
             )
-            try await self.database.insertModule(defaultModule)
-            try await self.exportModule(id: defaultModule.id)
+            if try await self.database.insertModule(defaultModule, creation: .defaultCollection) {
+                try await self.exportModule(id: defaultModule.id)
+            }
         }
     }
 

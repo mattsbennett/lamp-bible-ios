@@ -4231,6 +4231,97 @@ final class ModuleDatabaseSetAsideTests: XCTestCase {
 }
 
 final class ModuleDatabaseWriteTests: XCTestCase {
+    private final class FirstPassStore: ModuleDatabase {
+        private let lock = NSLock()
+        private var attempts = 0
+        var creations: Int { lock.withLock { attempts } }
+        var arriving: Module?
+
+        @concurrent override func insertModule(_ module: Module, creation: ModuleCreation) async throws -> Bool {
+            lock.withLock { attempts += 1 }
+            return try await super.insertModule(module, creation: creation)
+        }
+
+        override func claimedModules(in snapshot: Set<ModuleType>?) throws -> [LampInstalledModuleFile] {
+            let files = try super.claimedModules(in: snapshot)
+            // The pass installs its copy after the first check, before the write.
+            if let arriving {
+                self.arriving = nil
+                try saveModule(arriving)
+            }
+            return files
+        }
+    }
+
+    @MainActor func testOverlappingDefaultNotesLoadsShareOneCreation() async throws {
+        guard #available(iOS 26, *) else { throw XCTSkip("Task.immediate needs iOS 26") }
+        let store = try FirstPassStore(at: UserModulesFixture.empty(in: self).fileURL)
+        let manager = ModuleSyncManager(database: store)
+        let first = Task.immediate { try await manager.ensureDefaultNotesModule() }
+        let second = Task.immediate { try await manager.ensureDefaultNotesModule() }
+        try await first.value
+        try await second.value
+        XCTAssertEqual(store.creations, 1)
+        XCTAssertEqual(try store.registry.getAllModules(type: .notes).map(\.id), ["notes"])
+        XCTAssertEqual(try store.pendingModulePublications(type: .notes), ["notes"])
+    }
+
+    func testDefaultCollectionsInstalledDuringCreationKeepTheirMetadata() async throws {
+        let store = try FirstPassStore(at: UserModulesFixture.empty(in: self).fileURL)
+        let manager = ModuleSyncManager(database: store)
+        for (id, type) in [("notes", ModuleType.notes), (WritingCollection.id, .devotional)] {
+            store.arriving = Module(id: id, type: type, name: "From the Mac", filePath: "\(id).lamp", isEditable: true)
+            if type == .notes { try await manager.ensureDefaultNotesModule() }
+            else { try await manager.ensureDefaultDevotionalsModule() }
+            XCTAssertNil(store.arriving)
+            XCTAssertEqual(try store.registry.getModule(id: id)?.name, "From the Mac")
+            XCTAssertEqual(try store.pendingModulePublications(type: type), [])
+        }
+    }
+
+    func testExistingNotesIDCanBeEnsuredButCannotBeCreatedAsNew() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let notes = Module(id: "notes", type: .notes, name: "Original", filePath: "notes.lamp", isEditable: true)
+        try store.saveModule(notes)
+        var copy = notes
+        copy.name = "Imported"
+        let inserted = try await store.insertModule(copy, creation: .ifMissing)
+        XCTAssertFalse(inserted)
+        do {
+            try await store.insertModule(copy)
+            XCTFail("A request for a new collection reused an existing one")
+        } catch ModuleSyncError.importFailed {}
+        XCTAssertEqual(try store.registry.getModule(id: notes.id)?.name, notes.name)
+
+        try store.write { try $0.execute(sql: "UPDATE modules SET type = 'unknown' WHERE id = 'notes'") }
+        do {
+            try await store.insertModule(copy, creation: .ifMissing)
+            XCTFail("An unknown type was mistaken for notes")
+        } catch ModuleSyncError.importFailed {}
+    }
+
+    func testFailedNotesCreationKeepsSavedSectionsAndClosesEditorUntilRetry() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let manager = ModuleSyncManager(database: store)
+        let asked = NotesScope(moduleId: "notes", book: 43, chapter: 3)
+        var load = NotesLoad()
+        load.apply(.success([.verse(16, content: "Already saved")]), for: asked)
+        try store.saveModule(Module(id: "notes", type: .book, name: "Taken", filePath: "notes.lamp"))
+        let result = await NotesLoad.read(asked, manager: manager, database: store)
+        XCTAssertThrowsError(try result.get()) { error in
+            guard case ModuleSyncError.importFailed = error else { return XCTFail("Unexpected error \(error)") }
+        }
+        load.apply(result, for: asked)
+        XCTAssertEqual(load.savedSections.map(\.content), ["Already saved"])
+        XCTAssertNil(load.scope)
+        try store.deleteModule(id: "notes")
+        let retry = await NotesLoad.read(asked, manager: manager, database: store)
+        load.apply(retry, for: asked)
+        XCTAssertEqual(load.scope, asked)
+        XCTAssertTrue(load.savedSections.isEmpty)
+        XCTAssertEqual(try store.registry.getModule(id: "notes")?.type, .notes)
+    }
+
     /// A write here holds the write lock from its start. Another connection
     /// writing meanwhile, as an import's word lists do, waits its turn
     /// rather than leaving this write's read stale and the write refused
@@ -8927,27 +9018,23 @@ final class CoreModuleSearchTests: XCTestCase {
     }
 
     func testBooksAreSearchedByCoreInThePhonesDatabase() throws {
-        let queue = try DatabaseQueue()
-        try queue.write { db in
+        let store = try UserModulesFixture.empty(in: self)
+        try store.write { db in
             try db.execute(sql: """
-                CREATE TABLE book_modules (id TEXT PRIMARY KEY, title TEXT NOT NULL);
-                CREATE TABLE book_sections (
-                    id TEXT PRIMARY KEY, module_id TEXT NOT NULL, title TEXT NOT NULL, subtitle TEXT,
-                    key_scriptures_json TEXT, search_text TEXT NOT NULL DEFAULT '');
-                CREATE VIRTUAL TABLE book_sections_fts USING fts5(
-                    title, search_text, content='book_sections', content_rowid='rowid');
-                INSERT INTO book_modules (id, title) VALUES ('mere', 'Mere Christianity'), ('other', 'Another Book');
-                INSERT INTO book_sections (id, module_id, title, subtitle, key_scriptures_json, search_text) VALUES
-                    ('mere:hope', 'mere', 'Hope', 'Book 3, Chapter 10', '[{"sv":58011001,"label":"Heb 11:1"}]', 'Aim at Heaven.'),
-                    ('other:1', 'other', 'One', NULL, NULL, 'Hope elsewhere.');
-                INSERT INTO book_sections_fts(book_sections_fts) VALUES('rebuild');
+                INSERT INTO modules (id, type, name, file_path) VALUES
+                    ('mere', 'book', 'Mere Christianity', 'mere.lamp'), ('other', 'book', 'Another Book', 'other.lamp');
+                INSERT INTO book_modules (id, title, language, schema_version) VALUES
+                    ('mere', 'Mere Christianity', 'en', '1.0'), ('other', 'Another Book', 'en', '1.0');
+                INSERT INTO book_sections (id, module_id, section_id, section_type, title, subtitle, depth,
+                                           order_index, content_json, key_scriptures_json, search_text) VALUES
+                    ('mere:hope', 'mere', 'hope', 'chapter', 'Hope', 'Book 3, Chapter 10', 0, 0, '[]',
+                     '[{"sv":58011001,"label":"Heb 11:1"}]', 'Aim at Heaven.'),
+                    ('other:1', 'other', '1', 'chapter', 'One', NULL, 0, 0, '[]', NULL, 'Hope elsewhere.');
                 """)
         }
-        var filter = ModuleSearchFilter()
-        filter.moduleIds = ["mere"]
-        let hits = try queue.read { db in
-            try ModuleSearch.bookResults(in: db, query: LampSearchQuery("hope"), filter: filter, limit: 10)
-        }
+        let search = ModuleSearch(database: store)
+        let filter = ModuleSearchFilter(types: [.book], moduleIds: ["mere"])
+        let hits = try search.search(query: "hope", filter: filter, limit: 10)
         XCTAssertEqual(hits.map(\.id), ["mere:hope"], "the section, as the book opens at it; the other book isn't asked")
         XCTAssertEqual(hits.first?.title, "Hope: Book 3, Chapter 10")
         XCTAssertEqual(hits.first?.moduleName, "Mere Christianity")
@@ -8956,28 +9043,13 @@ final class CoreModuleSearchTests: XCTestCase {
 
         // Whether a section holds the words together comes from core, for
         // the phone's merge to rank by.
-        let together = try queue.read { db in
-            try ModuleSearch.bookResults(in: db, query: LampSearchQuery("aim at heaven"), filter: ModuleSearchFilter(), limit: 10)
-        }
+        let together = try search.search(query: "aim at heaven", filter: filter, limit: 10)
         XCTAssertEqual(together.map(\.id), ["mere:hope"])
         XCTAssertEqual(together.first?.holdsPhrase, true)
         XCTAssertEqual(hits.first?.holdsPhrase, false, "one word is no phrase")
 
-        // Found without its snippet, a section carries a stand-in to rank
-        // by, and has the snippet it would have had cut once it's kept.
-        let unsnipped = try queue.read { db in
-            try ModuleSearch.bookResults(
-                in: db, query: LampSearchQuery("aim at heaven"), filter: ModuleSearchFilter(), limit: 10, snippets: false
-            )
-        }
-        XCTAssertNotEqual(unsnipped.first?.snippet, together.first?.snippet)
-        let hit = try XCTUnwrap(unsnipped.first?.unsnipped)
-        XCTAssertFalse(hit.bundled)
-        let filled = try queue.read { db in
-            try ModuleSearch.snippets(for: [hit.hit], in: db, query: LampSearchQuery("aim at heaven"))
-        }
-        XCTAssertEqual(filled.map(\.snippet), together.map(\.snippet))
-        XCTAssertNil(together.first?.unsnipped, "a result found with its snippet has none to cut")
+        XCTAssertTrue(try XCTUnwrap(together.first).snippet.contains("<mark>"))
+        XCTAssertNil(together.first?.unsnipped)
     }
 
     func testNotesAreSearchedByCoreInThePhonesDatabase() throws {

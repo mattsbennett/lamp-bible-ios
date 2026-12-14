@@ -429,6 +429,7 @@ class ModuleSearch {
             from: sources(query: query, request: request, filter: filter, translations: translations)
         ) else { return ModuleSearchPage(results: [], moreIn: []) }
         var page = try Self.rankedPage(found, limit: limit, perKind: perKind)
+        try orderSharedBooks(in: &page, from: found)
         page.scripture = try found.scripture.map { choice in
             // The reading translation is said to have none only where
             // the filter left it among those searched.
@@ -439,6 +440,49 @@ class ModuleSearch {
             )
         }
         return page
+    }
+
+    /// Core breaks equal ranks and turns in discovery order. The shared
+    /// index discovers books by rowid, the files by title and ID. Give core
+    /// the latter order within the shared index's bounded set of hits.
+    private func orderSharedBooks(
+        in page: inout ModuleSearchPage, from found: LampModuleSearchGathering<ModuleSearchResult>
+    ) throws {
+        let slots = page.results.indices.filter { page.results[$0].unsnipped != nil && page.results[$0].moduleType == .book }
+        guard !slots.isEmpty else { return }
+        defer {
+            for index in slots { page.results[index].unsnipped = nil }
+        }
+        let books = found.results.filter { $0.moduleType == .book && $0.unsnipped != nil }
+        guard let first = books.first, books.contains(where: { !LampExactID.same($0.moduleId, first.moduleId) })
+        else { return }
+        let ordered = books.sorted {
+            (LampExactID($0.moduleName), LampExactID($0.moduleId)) < (LampExactID($1.moduleName), LampExactID($1.moduleId))
+        }
+        let shape = Self.resultShape
+        let query = found.request.parsedQuery
+        let kept = LampModuleSearch.ranked(
+            ordered, by: query, limit: slots.count,
+            named: shape.named, shown: shape.shown, holdingPhrase: shape.holdsPhrase,
+            from: { ($0.moduleType.rawValue, $0.moduleId) }
+        )
+        // Keep snippets paired with their hits. Only a tie crossing the
+        // page boundary needs a snippet that core hasn't already cut.
+        var filled = Dictionary(uniqueKeysWithValues: slots.map {
+            let result = page.results[$0]
+            return (LampExactID(result.id), result)
+        })
+        let missing = kept.filter { filled[LampExactID($0.id)] == nil }.compactMap { $0.unsnipped?.hit }
+        if !missing.isEmpty {
+            try Task.checkCancellation()
+            for hit in try database.read({ try Self.snippets(for: missing, in: $0, query: query) }) {
+                let result = Self.bookResult(hit)
+                filled[LampExactID(result.id)] = result
+            }
+        }
+        for (index, hit) in zip(slots, kept) {
+            page.results[index] = filled[LampExactID(hit.id)] ?? hit
+        }
     }
 
     /// What core's search is asked for `filter`. The phone's own searches
@@ -642,7 +686,11 @@ class ModuleSearch {
                 )
             }
         case .commentary: hits.map { commentaryResult($0) }
-        case .book: hits.map { bookResult($0) }
+        case .book: hits.map { hit in
+            var result = bookResult(hit)
+            if source == "user" { result.unsnipped = (hit, false) }
+            return result
+        }
         case .notes: hits.map { noteResult($0) }
         case .devotional: try devotionalResults(from: hits, in: db)
         case .quiz where source.hasPrefix("quiz:"):
@@ -672,23 +720,6 @@ class ModuleSearch {
 
 
     // MARK: - Type-Specific Search
-
-    /// One database's books searched by core, as the Mac searches its own.
-    static func bookResults(
-        in db: Database,
-        query: LampSearchQuery,
-        filter: ModuleSearchFilter,
-        limit: Int,
-        snippets: Bool = true,
-        bundled: Bool = false
-    ) throws -> [ModuleSearchResult] {
-        let modules = try searchedModules(of: .book, in: db, filter: filter)
-        return try LampModuleSearch.books(in: db, modules: modules, query: query, limit: limit, snippets: snippets).map { hit in
-            var result = bookResult(hit)
-            result.unsnipped = snippets ? nil : (hit, bundled)
-            return result
-        }
-    }
 
     static func bookResult(_ hit: LampModuleSearchResult) -> ModuleSearchResult {
         ModuleSearchResult(

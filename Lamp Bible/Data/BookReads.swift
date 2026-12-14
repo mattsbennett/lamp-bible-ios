@@ -136,32 +136,31 @@ struct BookReads {
             .filter { chosen?.contains(LampExactID($0.id)) != false }
     }
 
-    /// One source per book in either layout keeps ties in title and ID
-    /// order. Core ranks everything together and reopens the same source
-    /// for each snippet.
+    /// Search the shared index once. Only a claimed book has an index of
+    /// its own, reopened for snippets from that same file.
     func searchDatabases(filter: ModuleSearchFilter) throws -> [LampModuleSearchDatabase] {
-        let modules: [LampSearchedModule]
-        if claimed {
-            let chosen = filter.moduleIds.map { Set($0.map(LampExactID.init)) }
-            var found: [LampSearchedModule] = []
-            for id in try bookIDs() where chosen?.contains(LampExactID(id)) != false {
-                let title: String? = try read(id, missing: nil, listing: true) {
-                    try String.fetchOne($0, sql: "SELECT title FROM book_modules WHERE id = ?", arguments: [id])
-                }
-                if let title { found.append(.init(id: id, name: title)) }
+        guard claimed else {
+            let modules = try store.read { try Self.searchedModules(in: $0, filter: filter) }
+            guard !modules.isEmpty else { return [] }
+            return [LampModuleSearchDatabase(id: "user", modules: modules) { try store.read($0) }]
+        }
+
+        let chosen = filter.moduleIds.map { Set($0.map(LampExactID.init)) }
+        var modules: [LampSearchedModule] = []
+        for id in try bookIDs() where chosen?.contains(LampExactID(id)) != false {
+            let title: String? = try read(id, missing: nil, listing: true) {
+                try String.fetchOne($0, sql: "SELECT title FROM book_modules WHERE id = ?", arguments: [id])
             }
-            modules = found.sorted {
-                (LampExactID($0.name), LampExactID($0.id)) < (LampExactID($1.name), LampExactID($1.id))
-            }
-        } else {
-            modules = try store.read { try Self.searchedModules(in: $0, filter: filter) }
+            if let title { modules.append(.init(id: id, name: title)) }
+        }
+        modules.sort {
+            (LampExactID($0.name), LampExactID($0.id)) < (LampExactID($1.name), LampExactID($1.id))
         }
         return modules.map { module in
             let id = module.id
             return LampModuleSearchDatabase(id: "book:\(id)", modules: { db in
                 try db.tableExists("book_modules") && db.tableExists("book_sections") ? [module] : []
             }) { body in
-                guard claimed else { return try store.read(body) }
                 let result = try store.phone.readForListing(moduleID: id, kind: .book) { db in
                     Result { try body(db) }
                 } ifUnavailable: {
