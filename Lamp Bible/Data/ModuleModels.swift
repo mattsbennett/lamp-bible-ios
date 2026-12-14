@@ -250,7 +250,7 @@ struct Module: Codable, FetchableRecord, PersistableRecord, Identifiable {
 
 // MARK: - Long-form Books
 
-struct BookModule: Codable, FetchableRecord, PersistableRecord, Identifiable {
+struct BookModule: Codable, FetchableRecord, PersistableRecord, Identifiable, Equatable {
     static let databaseTableName = "book_modules"
 
     var id: String
