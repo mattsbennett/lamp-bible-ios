@@ -843,26 +843,7 @@ struct DevotionalEntry: Codable, FetchableRecord, PersistableRecord, Identifiabl
         let footnotes = footnotesJson.flatMap(Devotional.footnotes(fromStoredJSON:))
 
         let media: [DevotionalMediaReference]? = mediaJson.flatMap { json in
-            guard let data = json.data(using: .utf8) else {
-                print("[DevotionalEntry] toDevotional: mediaJson present but failed to convert to data")
-                return nil
-            }
-            do {
-                let decoded = try JSONDecoder().decode([DevotionalMediaReference].self, from: data)
-                print("[DevotionalEntry] toDevotional: Loaded \(decoded.count) media items for '\(title)'")
-                for ref in decoded {
-                    print("[DevotionalEntry]   - Media: \(ref.id) -> \(ref.filename)")
-                }
-                return decoded
-            } catch {
-                print("[DevotionalEntry] toDevotional: Failed to decode mediaJson: \(error)")
-                return nil
-            }
-        }
-
-        // Debug: Log if mediaJson was nil
-        if mediaJson == nil {
-            print("[DevotionalEntry] toDevotional: mediaJson is nil for '\(title)'")
+            try? JSONDecoder().decode([DevotionalMediaReference].self, from: Data(json.utf8))
         }
 
         let series: DevotionalSeriesInfo? = {

@@ -16,6 +16,7 @@ struct PersonalConversionDryRun {
 
     let database: ModuleDatabase
     let reports: [Scan.Report]
+    var temporaryDirectory = FileManager.default.temporaryDirectory
     var afterStage: (ModuleType, URL) async throws -> Void = { _, _ in }
     var now: () -> ContinuousClock.Instant = { .now }
     var sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
@@ -27,14 +28,21 @@ struct PersonalConversionDryRun {
     struct Result {
         var items = 0
         var bytesChanged = 0
+        // Count affected writings separately for the decision on rich text.
+        var richFootnotes = 0
+        var richSummary = 0
+        var searchTextChanged = 0
         var differences: [Difference: Int] = [:]
 
         mutating func add(_ difference: Difference, _ count: Int = 1) {
             if count > 0 { differences[difference, default: 0] += count }
         }
 
-        var fields: String {
+        func fields(for kind: ModuleType) -> String {
             var line = "items=\(items) bytesChanged=\(bytesChanged)"
+            if kind == .devotional {
+                line += " richFootnotes=\(richFootnotes) richSummary=\(richSummary) searchTextChanged=\(searchTextChanged)"
+            }
             for field in Difference.allCases {
                 line += " \(field.rawValue)=\(differences[field, default: 0])"
             }
@@ -44,6 +52,7 @@ struct PersonalConversionDryRun {
 
     struct Report {
         let kind: ModuleType
+        var unreferencedFiles = 0
         var modules: [(id: String, result: Result)] = []
         // A deletion can outlive its entire module.
         var unassigned = Result()
@@ -53,6 +62,9 @@ struct PersonalConversionDryRun {
             for (_, result) in modules {
                 sum.items += result.items
                 sum.bytesChanged += result.bytesChanged
+                sum.richFootnotes += result.richFootnotes
+                sum.richSummary += result.richSummary
+                sum.searchTextChanged += result.searchTextChanged
                 for (key, count) in result.differences { sum.add(key, count) }
             }
             return sum
@@ -60,9 +72,10 @@ struct PersonalConversionDryRun {
 
         func log(_ emit: (Line) -> Void) {
             let prefix = "LIBRARY DRYRUN \(kind.rawValue)"
-            emit(Line(publicText: "\(prefix) count=\(modules.count) \(total.fields)"))
+            let pictures = kind == .devotional ? " unreferencedFiles=\(unreferencedFiles)" : ""
+            emit(Line(publicText: "\(prefix) count=\(modules.count) \(total.fields(for: kind))\(pictures)"))
             for (id, result) in modules {
-                emit(Line(publicText: "\(prefix) module \(result.fields)", moduleID: Scan.Launch.field(id)))
+                emit(Line(publicText: "\(prefix) module \(result.fields(for: kind))", moduleID: Scan.Launch.field(id)))
             }
         }
     }
@@ -77,16 +90,35 @@ struct PersonalConversionDryRun {
         line.write()
     }) async -> [Report] {
         let deadline = now().advanced(by: .seconds(10))
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        var completed: [Report] = []
-        var current = ModuleType.highlights
+        let manager = FileManager.default
+        let parent = temporaryDirectory.appendingPathComponent("PersonalConversionDryRun", isDirectory: true)
+        let folder = parent.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let pending = reports.filter { !database.isClaimed($0.kind) }
+        func failed(_ kind: ModuleType, _ error: Error) {
+            let failure = Scan.Launch.field(String(describing: type(of: error)))
+            log(Line(publicText: "LIBRARY DRYRUN \(kind.rawValue) readFailed=\(failure)"))
+        }
         do {
             guard database.readOnly else { throw Failure.writableStore }
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
-            defer { try? FileManager.default.removeItem(at: folder) }
-            let exporter = ModuleSyncManager(database: database)
-            for scan in reports where !database.isClaimed(scan.kind) {
-                current = scan.kind
+            // Launch runs once. Reclaim private copies a killed launch
+            // couldn't remove, even if every kind has since been claimed.
+            if manager.fileExists(atPath: parent.path) { try manager.removeItem(at: parent) }
+            try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+        } catch {
+            for scan in pending { failed(scan.kind, error) }
+            return []
+        }
+        defer { try? manager.removeItem(at: folder) }
+        let exporter = ModuleSyncManager(database: database)
+        var completed: [Report] = []
+        var timedOut = false
+        for scan in pending {
+            let timeout = Line(publicText: "LIBRARY DRYRUN \(scan.kind.rawValue) timedOut=1")
+            if timedOut || now() >= deadline {
+                log(timeout)
+                continue
+            }
+            do {
                 let report: Report? = try await withThrowingTaskGroup(of: Report?.self) { group in
                     group.addTask(priority: .utility) {
                         try await compare(scan, exporter: exporter, folder: folder)
@@ -98,18 +130,20 @@ struct PersonalConversionDryRun {
                     let next = try await group.next() ?? nil
                     group.cancelAll()
                     if next == nil || now() >= deadline {
-                        log(Line(publicText: "LIBRARY DRYRUN \(scan.kind.rawValue) timedOut=1"))
+                        log(timeout)
                         return nil
                     }
                     return next
                 }
-                guard let report else { break }
+                guard let report else {
+                    timedOut = true
+                    continue
+                }
                 report.log(log)
                 completed.append(report)
+            } catch {
+                failed(scan.kind, error)
             }
-        } catch {
-            let failure = Scan.Launch.field(String(describing: type(of: error)))
-            log(Line(publicText: "LIBRARY DRYRUN \(current.rawValue) readFailed=\(failure)"))
         }
         return completed
     }
@@ -167,6 +201,20 @@ struct PersonalConversionDryRun {
                                 conflicts: count, before: before)
             try inspect(&export, root: root)
             exports.append(export)
+        }
+
+        if kind == .devotional {
+            // The export can also name a picture just in Markdown. Count
+            // what the copy leaves behind, including folders with no owner.
+            let referenced = Set(exports.flatMap(\.pictures).map {
+                LampBookMediaFiles.fileSystemKey($0.source.standardizedFileURL.path)
+            })
+            let files = LibrarySyncPass.mediaFiles(
+                in: database.documentsURL, directory: LampSyncFolderLayout.devotionalMediaDirectory
+            )
+            report.unreferencedFiles = files.values.filter {
+                !referenced.contains(LampBookMediaFiles.fileSystemKey($0.standardizedFileURL.path))
+            }.count
         }
 
         let rows = try database.read { try Self.ledgerRows($0, kinds: scan.ledger.map(\.kind)) }
@@ -466,6 +514,18 @@ extension PersonalConversionDryRun {
         "is_read_only": "Subscription flag. Core writes zero for a personal writing."
     ]
 
+    private enum RowKey: Comparable {
+        case id(LampExactID)
+        case theme(LampExactID, Int)
+        case highlight(Int, Int, Int, Int, Color)
+
+        // Match SQLite's ordering of NULL before even the empty string.
+        enum Color: Comparable {
+            case absent
+            case value(LampExactID)
+        }
+    }
+
     private func compareArchive(_ export: inout Export, in library: LampLibrary) async throws {
         let module = export.module
         let directory = export.file.appendingPathExtension("after")
@@ -501,15 +561,23 @@ extension PersonalConversionDryRun {
         try readOnly(export.before) { before in
             try readOnly(after) { after in
                 for table in tables {
-                    // Merge the two ordered streams by primary key. One
-                    // missing note must not shift all the following pairs.
-                    let order = table == "highlight_themes" ? "color, style" : "id"
+                    // A compiler assigns highlights fresh row numbers. Match
+                    // their spans, including repeated spans, in SQLite order.
+                    let order: String
+                    switch table {
+                    case "highlights": order = "ref, sc, ec, style, color"
+                    case "highlight_themes": order = "color, style"
+                    default: order = "id"
+                    }
                     let sql = "SELECT * FROM \(table) ORDER BY \(order)"
-                    func key(_ row: Row) -> (LampExactID, Int) {
+                    func key(_ row: Row) -> RowKey {
                         switch table {
-                        case "highlight_themes": return (LampExactID(row["color"]), row["style"])
-                        case "highlights": return (LampExactID(""), row["id"])
-                        default: return (LampExactID(row["id"]), 0)
+                        case "highlights":
+                            let color: String? = row["color"]
+                            return .highlight(row["ref"], row["sc"], row["ec"], row["style"],
+                                              color.map { .value(LampExactID($0)) } ?? .absent)
+                        case "highlight_themes": return .theme(LampExactID(row["color"]), row["style"])
+                        default: return .id(LampExactID(row["id"]))
                         }
                     }
                     let old = try Row.fetchCursor(before, sql: sql)
@@ -518,7 +586,8 @@ extension PersonalConversionDryRun {
                     while a != nil || b != nil {
                         try Task.checkCancellation()
                         if let left = a, let right = b, key(left) == key(right) {
-                            Self.compare(left, right, personal: export.role != .readOnly, result: &export.result)
+                            try Self.compare(left, right, table: table, personal: export.role != .readOnly,
+                                             result: &export.result)
                             a = try old.next()
                             b = try new.next()
                         } else {
@@ -535,10 +604,62 @@ extension PersonalConversionDryRun {
         }
     }
 
-    private static func compare(_ old: Row, _ new: Row, personal: Bool, result: inout Result) {
+    // Only project the columns whose encodings differ. A full round trip
+    // through LampDevotional would also erase the very losses we look for.
+    private static func writingValues(_ old: Row, result: inout Result) throws -> [String: DatabaseValue] {
+        let entry = try DevotionalEntry(row: old)
+        var row = entry.writingFileRow(moduleID: entry.moduleId)
+        // Core joins an empty tag list and serializes an empty scripture
+        // array. The phone can leave either column NULL for the same list.
+        var values = [
+            "tags": (row.tags ?? "").databaseValue,
+            "key_scriptures_json": (row.keyScripturesJSON ?? "[]").databaseValue
+        ]
+        // Only a single unannotated paragraph is a Markdown wrapper.
+        if let text = LampPortableDevotionalMedia.plainMarkdown(from: row.contentJSON) {
+            row.contentJSON = text
+            values["content_json"] = text.databaseValue
+        }
+
+        // Count the writings losing structure. Compare the
+        // projected words too, so missing or altered text is still a loss.
+        func structured(_ json: String?) -> Bool {
+            guard let json else { return false }
+            return (try? JSONSerialization.jsonObject(with: Data(json.utf8))) != nil
+        }
+        let footnotes = structured(row.footnotesJSON)
+        let summary = structured(row.summaryJSON)
+        if footnotes || summary {
+            let writing = LampPersonalWritingFile.writing(from: row)
+            if footnotes {
+                result.richFootnotes += 1
+                row.footnotesJSON = try LampPersonalFile.jsonFragment(writing.footnotes)
+                values["footnotes_json"] = row.footnotesJSON.databaseValue
+            }
+            if summary {
+                result.richSummary += 1
+                row.summaryJSON = try LampPersonalFile.jsonFragment(writing.summary)
+                values["summary_json"] = row.summaryJSON.databaseValue
+            }
+        }
+        // Search indexes the wrapper, IDs and annotations too. Accept only
+        // the rebuild from the projected source, never arbitrary search text.
+        guard footnotes || summary || values["content_json"] != nil else { return values }
+        let search = DevotionalEntry(row: row).searchText
+        if !LampExactID.same(entry.searchText, search) {
+            result.searchTextChanged += 1
+            values["search_text"] = search.databaseValue
+        }
+        return values
+    }
+
+    private static func compare(_ old: Row, _ new: Row, table: String, personal: Bool, result: inout Result) throws {
+        let writing = personal && table == "devotional_entries"
+        let projected = writing ? try writingValues(old, result: &result) : [:]
         let columns = Set(old.columnNames).union(new.columnNames)
         for name in columns {
-            let lhs: DatabaseValue = old.hasColumn(name) ? old[name] : .null
+            if table == "highlights", name == "id" { continue }
+            let lhs: DatabaseValue = projected[name] ?? (old.hasColumn(name) ? old[name] : .null)
             let rhs: DatabaseValue = new.hasColumn(name) ? new[name] : .null
             if personal, notKept[name] != nil {
                 func populated(_ row: Row) -> Bool {
@@ -559,6 +680,11 @@ extension PersonalConversionDryRun {
                 if name.hasSuffix("_json") {
                     // content_json can also hold unwrapped Markdown. Compare
                     // non-JSON text exactly. Keep array order and JSON types.
+                    if name == "content_json" && (!LampPortableDevotionalContent.isStructured(a)
+                                                   || !LampPortableDevotionalContent.isStructured(b)) {
+                        result.add(.json)
+                        continue
+                    }
                     if let left = canonicalJSON(a), let right = canonicalJSON(b), left == right { continue }
                     result.add(.json)
                 } else {

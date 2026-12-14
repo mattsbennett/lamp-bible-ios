@@ -11,7 +11,9 @@ enum UserModulesInventory {
     enum Destination {
         // A compiled table in Modules/<key>.lamp and its Databases/<key>.sqlite copy.
         case module(String, of: ModuleType, filling: [String: String] = [:])
-        case userData(String, dropping: [String: String] = [:]) // LampLibrary's UserData.sqlite
+        // A missing column name can still round-trip through a different
+        // representation. The dry run compares those values on export.
+        case userData(String, dropping: [String: String] = [:], comparing: [String: String] = [:])
         case file(String, dropping: [String: String])
         case stays(String)
         case dropped(String)
@@ -66,16 +68,17 @@ enum UserModulesInventory {
             // Collections and editable modules keep their own module_id.
             // Read-only modules retain their entry tables in installed files.
             "note_entries": .userData("personal_notes", dropping: [
-                "search_text": "Rebuilt from title, text and footnotes on export.",
                 "record_change_tag": PersonalConversionDryRun.notKept["record_change_tag"]!
+            ], comparing: [
+                "search_text": "Rebuilt from title, text and footnotes on export."
             ]),
-            "devotional_entries": .userData("personal_devotionals", dropping: PersonalConversionDryRun.notKept.merging([
+            "devotional_entries": .userData("personal_devotionals", dropping: PersonalConversionDryRun.notKept, comparing: [
                 "date": "Stored as devotional_date.",
-                "tags": "The comma-separated list becomes tags_json.",
-                "summary_json": "Core holds summary as plain text. Rich structure would be a difference.",
-                "footnotes_json": "Core holds footnotes as plain text. Rich structure would be a difference.",
-                "search_text": "Rebuilt from the writing on export."
-            ]) { original, _ in original }),
+                "tags": "Stored as tags_json. An absent list exports as an empty string.",
+                "summary_json": "Compare the summary text and count lost structure in richSummary.",
+                "footnotes_json": "Compare the footnote text and count lost structure in richFootnotes.",
+                "search_text": "Compare the rebuilt text and count projected changes in searchTextChanged."
+            ]),
             "devotional_media": unused,
             "devotional_publications": unused,
             "devotional_subscriptions": unused,
@@ -429,9 +432,13 @@ final class UserModulesInventoryTests: XCTestCase {
                         CompiledModuleLanding.table(name, of: kind)?.destination == table
                             && LampModuleCompiledSchema.tables(for: kind).contains { $0.table == name }
                     }, "\(table) has no compiled destination \(name)")
-                case .userData(let name, let dropped):
+                case .userData(let name, let dropped, let compared):
                     let kept = try XCTUnwrap(columns[name], "No UserData table \(name) for \(table)")
-                    try checkColumns(kept, except: dropped, in: name)
+                    XCTAssertTrue(Set(dropped.keys).isDisjoint(with: compared.keys), table)
+                    if table == "devotional_entries" {
+                        XCTAssertEqual(dropped, PersonalConversionDryRun.notKept)
+                    }
+                    try checkColumns(kept, except: dropped.merging(compared) { first, _ in first }, in: name)
                 case .file(let name, let dropped):
                     XCTAssertEqual(table, "sync_file_records")
                     XCTAssertEqual(name, LampSyncFileRecords.filename)
