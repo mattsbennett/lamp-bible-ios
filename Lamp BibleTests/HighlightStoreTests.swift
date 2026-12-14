@@ -311,12 +311,47 @@ final class HighlightStoreTests: XCTestCase {
         XCTAssertFalse(manager.hasHighlights(for: 1001001))
     }
 
+    func testFailedPageLoadStillShowsNewMarksAcrossSetSwitches() async throws {
+        let store = try fixture()
+        let manager = HighlightManager(database: store)
+        await manager.loadHighlights(forChapters: [first], translation: "DEMO")
+        store.refuse = true
+        await manager.loadHighlights(forChapters: [second], translation: "DEMO")
+        XCTAssertTrue(manager.loadFailed)
+        XCTAssertFalse(manager.hasHighlights(for: 1001001))
+        let added = try manager.addHighlight(ref: 1002001, startChar: 5, endChar: 9,
+                                             style: .highlight, color: .yellow, to: manager.target)
+        let id = try XCTUnwrap(added.id)
+        XCTAssertEqual(manager.getHighlights(for: 1002001).first?.id, id)
+        manager.selectSet("b")
+        XCTAssertFalse(manager.hasHighlights(for: 1002001))
+        manager.selectSet("a")
+        XCTAssertEqual(manager.getHighlights(for: 1002001).first?.id, id)
+    }
+
+    func testDeletingActiveSetSurvivesFailedReload() async throws {
+        let store = try fixture()
+        let manager = HighlightManager(database: store)
+        await manager.loadHighlights(forChapters: [first], translation: "DEMO")
+        let deleted = manager.target
+        store.refuse = true
+        try await manager.deleteHighlightSet(id: "a")
+        XCTAssertTrue(manager.loadFailed)
+        XCTAssertEqual(manager.availableSets.map(\.id), ["b"])
+        XCTAssertEqual(manager.activeSetId, "b")
+        XCTAssertEqual(manager.getHighlights(for: 1001001).map(\.setId), ["b"])
+        XCTAssertNil(manager.cachedMarks(for: deleted, refs: [1001001]))
+        XCTAssertTrue(manager.themes(for: "a").isEmpty)
+    }
+
     func testFailedLoadRetriesBeforeMakingAFirstSet() async throws {
         let store = try fixture()
         let manager = HighlightManager(database: store)
         store.refuse = true
         await manager.loadHighlights(forChapters: [first], translation: "DEMO")
         XCTAssertTrue(manager.loadFailed)
+        XCTAssertNil(manager.pendingReload)
+        XCTAssertEqual(store.reads, 2)
         store.refuse = false
         let target = try await manager.resolved(manager.target)
         XCTAssertEqual(target.setId, "a")

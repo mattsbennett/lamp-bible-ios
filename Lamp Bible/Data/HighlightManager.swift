@@ -195,6 +195,10 @@ class HighlightManager: ObservableObject {
                 if chapters != shownChapters || activeSetId == nil {
                     shownChapters = chapters
                     passage = .init()
+                    // A saved edit must draw even before the next successful read.
+                    if !chapters.isEmpty {
+                        for set in availableSets { passage.marks[LampExactID(set.id)] = [:] }
+                    }
                     highlightsByVerse = [:]
                 }
                 // A fresh load has its own retry. A persistent read error
@@ -311,6 +315,10 @@ class HighlightManager: ObservableObject {
         localGeneration &+= 1
         let key = Self.translationKey(set.translationId)
         if LampExactID.same(firstSetIDs[key], id) { firstSetIDs[key] = nil }
+        availableSets.removeAll { LampExactID.same($0.id, id) }
+        passage.marks[LampExactID(id)] = nil
+        passage.themes[LampExactID(id)] = nil
+        if LampExactID.same(activeSetId, id) { selectSet(availableSets.first?.id) }
 
         // Out of the library: a tombstone the next pass carries to every device.
         if isAppDatabase {
