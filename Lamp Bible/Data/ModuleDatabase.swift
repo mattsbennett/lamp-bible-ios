@@ -164,8 +164,17 @@ class ModuleDatabase {
         ownership.withLock { $0.claims.contains(kind) }
     }
 
-    enum PersonalWriteError: Error, Equatable {
+    enum PersonalWriteError: LocalizedError, Equatable {
         case claimed(ModuleType)
+
+        var errorDescription: String? {
+            switch self {
+            case .claimed(.notes): return "Your notes have moved to the library. This change wasn’t saved."
+            case .claimed(.devotional): return "Your writing has moved to the library. This change wasn’t saved."
+            case .claimed(.highlights): return "Your highlights have moved to the library. This change wasn’t saved."
+            case .claimed: return "This collection has moved to the library. This change wasn’t saved."
+            }
+        }
     }
 
     /// The flip takes the same write lock. A writer that waited for it must
@@ -2709,6 +2718,7 @@ class ModuleDatabase {
     ) throws {
         let encoded = try conflicts.map { (key($0), try JSONEncoder().encode($0)) }
         try writePersonal(type) { db in
+            try Self.requireUnclaimedModule(moduleId, in: db)
             try db.execute(
                 sql: "DELETE FROM sync_pending_module_conflicts WHERE module_id = ? AND type = ?",
                 arguments: [moduleId, type.rawValue]
@@ -2799,6 +2809,7 @@ class ModuleDatabase {
 
     func removePendingModuleConflict(moduleId: String, type: ModuleType, key: String) throws -> Bool {
         try writePersonal(type) { db in
+            try Self.requireUnclaimedModule(moduleId, in: db)
             let exists = try Int.fetchOne(
                 db,
                 sql: "SELECT 1 FROM sync_pending_module_conflicts WHERE module_id = ? AND type = ? AND entry_key = ? LIMIT 1",
@@ -2855,6 +2866,7 @@ class ModuleDatabase {
                 return false
             }
             // A retained row of a claimed kind still blocks the insert.
+            try Self.requireUnclaimedModule(module.id, in: db)
             try module.insert(db)
             if creation == .defaultCollection {
                 // A retry must never find our new collection without its
@@ -3992,6 +4004,7 @@ class ModuleDatabase {
                !isClaimed(existing.type) {
                 return false
             }
+            try Self.requireUnclaimedModule(module.id, in: db)
             try module.insert(db)
             try set.insert(db)
             try Self.recordPersonalPresence(db, .highlightSet, set.id)
@@ -4043,13 +4056,15 @@ class ModuleDatabase {
     /// Under either spelling across the rename of the IDs ending in "s": a
     /// set records its translation's first ID, "BSBs", read as "BSB" too.
     func getHighlightSets(forTranslation translationId: String) throws -> [HighlightSet] {
+        try read { try Self.highlightSets(forTranslation: translationId, in: $0) }
+    }
+
+    static func highlightSets(forTranslation translationId: String, in db: Database) throws -> [HighlightSet] {
         let spellings = LampTranslationID.equivalents(of: translationId)
-        return try dbQueue.read { db in
-            try HighlightSet
-                .filter(spellings.contains(Column("translation_id")))
-                .order(Column("name"))
-                .fetchAll(db)
-        }
+        return try HighlightSet
+            .filter(spellings.contains(Column("translation_id")))
+            .order(Column("name"))
+            .fetchAll(db)
     }
 
     /// Get all highlight sets
@@ -4115,18 +4130,20 @@ class ModuleDatabase {
 
     /// Get all highlights for a set and chapter (all verses in the chapter)
     func getHighlights(setId: String, book: Int, chapter: Int) throws -> [HighlightEntry] {
+        try read { try Self.highlights(setId: setId, book: book, chapter: chapter, in: $0) }
+    }
+
+    static func highlights(setId: String, book: Int, chapter: Int, in db: Database) throws -> [HighlightEntry] {
         // Calculate ref range for the chapter: BBCCC001 to BBCCC999
         let startRef = book * 1_000_000 + chapter * 1000 + 1
         let endRef = book * 1_000_000 + chapter * 1000 + 999
 
-        return try dbQueue.read { db in
-            try HighlightEntry
-                .filter(Column("set_id") == setId)
-                .filter(Column("ref") >= startRef)
-                .filter(Column("ref") <= endRef)
-                .order(Column("ref"), Column("sc"))
-                .fetchAll(db)
-        }
+        return try HighlightEntry
+            .filter(Column("set_id") == setId)
+            .filter(Column("ref") >= startRef)
+            .filter(Column("ref") <= endRef)
+            .order(Column("ref"), Column("sc"))
+            .fetchAll(db)
     }
 
     /// Get all highlights for a set and specific verse

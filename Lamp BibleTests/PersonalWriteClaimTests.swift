@@ -32,6 +32,14 @@ final class PersonalWriteClaimTests: XCTestCase {
         }
     }
 
+    func testClaimErrorExplainsTheMove() {
+        for (kind, subject) in [(ModuleType.notes, "notes"), (.devotional, "writing"), (.highlights, "highlights")] {
+            let error: Error = ModuleDatabase.PersonalWriteError.claimed(kind)
+            XCTAssertTrue(error.localizedDescription.contains(subject))
+            XCTAssertTrue(error.localizedDescription.contains("moved to the library"))
+        }
+    }
+
     func testHighlightsSetsMarksAndThemes() throws {
         let (store, _) = try UserModulesFixture.personal(in: self)
         let set = try XCTUnwrap(store.getHighlightSet(id: "verbs"))
@@ -74,6 +82,9 @@ final class PersonalWriteClaimTests: XCTestCase {
         let conflict = NoteConflict(id: String(verse), verseId: verse, localEntry: note, cloudEntry: changed)
         try store.replacePendingModuleConflicts(moduleId: "notes", type: .notes, conflicts: [conflict], key: { $0.id })
         try claim(.notes, in: store)
+        refused(.notes, try store.replacePendingModuleConflicts(moduleId: "notes", type: .devotional,
+                                                               conflicts: ["other"], key: { $0 }))
+        refused(.notes, try store.removePendingModuleConflict(moduleId: "notes", type: .devotional, key: conflict.id))
         refused(.notes, try store.saveNoteEntry(changed))
         refused(.notes, try store.saveImportedNoteEntry(changed))
         refused(.notes, try store.saveChapterNotes([], base: [note], moduleId: "notes", book: 1, chapter: 1))
