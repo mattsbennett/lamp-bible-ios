@@ -216,72 +216,129 @@ final class TranslationCatalogTests: XCTestCase {
     }
 
     private enum Shape: CaseIterable {
+        case module, modules, allModules, language, book, books, searchNames, search
         case verse, several, exists, chapter, numbers, verseCount, chapterCount, last, headings, range, stats
         case strongsBooksCount, strongsBooksResults, strongsRefs, indexRows
         case strongsCount, strongsResults, titles, total, coverage, indexBooks, fingerprint, refs
 
         static let tierA: Set<Shape> = [
             .verse, .several, .exists, .chapter, .numbers, .verseCount, .chapterCount, .last, .headings, .range,
-            .stats, .strongsBooksCount, .strongsBooksResults, .strongsRefs, .indexRows
+            .stats, .strongsBooksCount, .strongsBooksResults, .strongsRefs, .indexRows, .book, .search
         ]
         static let tierB: Set<Shape> = [
-            .strongsCount, .strongsResults, .titles, .total, .coverage, .indexBooks, .fingerprint, .refs
+            .strongsCount, .strongsResults, .titles, .total, .coverage, .indexBooks, .fingerprint, .refs,
+            .module, .modules, .allModules, .language, .books, .searchNames
         ]
 
-        func sql(in db: Database) throws -> String {
-            let verses = "FROM translation_verses WHERE translation_id = 'TEST'"
-            let chapter = "\(verses) AND book = 1 AND chapter = 1"
-            switch self {
-            case .verse: return "SELECT * \(verses) AND ref = 1001001"
-            case .several: return "SELECT * FROM translation_verses WHERE translation_id IN ('TEST','B') AND ref = 1001001"
-            case .exists: return "SELECT COUNT(*) \(verses) AND ref = 1001001"
-            case .chapter: return "SELECT * \(chapter) ORDER BY verse"
-            case .numbers: return "SELECT verse \(chapter) ORDER BY verse"
-            case .verseCount: return "SELECT COUNT(*) \(chapter)"
-            case .chapterCount: return "SELECT MAX(chapter) \(verses) AND book = 1"
-            case .last: return "SELECT MAX(ref) \(chapter)"
-            case .headings:
-                return "SELECT * FROM translation_headings WHERE translation_id='TEST' AND book=1 AND chapter=1 ORDER BY before_verse"
-            case .range: return "SELECT * \(verses) AND ref >= 1001001 AND ref <= 1002003 ORDER BY ref"
-            case .indexRows: return "SELECT ref, annotations_json \(verses) AND book=1 AND annotations_json IS NOT NULL"
-            case .titles: return "SELECT ref \(verses) AND ref % 1000 = 0"
-            case .total: return "SELECT COUNT(*) \(verses)"
-            case .coverage: return "SELECT book, MAX(chapter) AS chapters \(verses) GROUP BY book"
-            case .indexBooks: return "SELECT DISTINCT book \(verses) ORDER BY book"
-            case .refs: return "SELECT ref \(verses) ORDER BY ref"
-            case .stats:
-                return try traced(db) {
-                    _ = try VerseRangeStats.fetch(db, translationId: "TEST", startRef: 1001001, endRef: 1002003)
-                }
-            case .fingerprint:
-                return try traced(db) {
-                    _ = try LampStrongsIndex.fingerprint(table: "translation_verses", translationID: "TEST", in: db)
-                }
-            case .strongsCount, .strongsBooksCount:
-                return try traced(db) {
-                    _ = try StrongsVerseQuery.count(in: db, translationId: "TEST", key: "H1254",
-                                                   bookRange: self == .strongsCount ? nil : 1...2)
-                }
-            case .strongsResults, .strongsBooksResults:
-                return try traced(db) {
-                    _ = try StrongsVerseQuery.verses(in: db, translationId: "TEST", key: "H1254",
-                                                    bookRange: self == .strongsResults ? nil : 1...2, limit: 50)
-                }
-            case .strongsRefs:
-                return try traced(db) {
-                    _ = try StrongsVerseQuery.verses(in: db, translationId: "TEST", key: "H1254", refs: [1001001, 1001002])
-                }
-            }
-        }
-
-        private func traced(_ db: Database, _ run: () throws -> Void) throws -> String {
-            var sql: String?
+        // Capture the actual request, including GRDB's quoting and
+        // predicates. Explain it with the same bindings as the exercise.
+        func statement(in db: Database) throws -> (String, StatementArguments) {
+            var selects: [String] = []
             db.trace { event in
-                if case .statement(let statement) = event, statement.sql.hasPrefix("SELECT") { sql = statement.expandedSQL }
+                if case .statement(let statement) = event, statement.sql.hasPrefix("SELECT") {
+                    selects.append(statement.sql)
+                }
             }
             defer { db.trace(nil) }
-            try run()
-            return try XCTUnwrap(sql)
+            let id = "TEST", key = "H1254", ref = 1_001_001, end = 1_002_003
+            var arguments: StatementArguments = [id]
+            var matching = "translation_verses"
+            switch self {
+            case .module:
+                _ = try TranslationRows.getTranslation(db, id: id)
+                matching = "translations"
+            case .modules:
+                _ = try TranslationRows.getAllTranslations(db, bundledOnly: false)
+                arguments = [0]
+                matching = "translations"
+            case .allModules:
+                _ = try TranslationRows.getAllTranslations(db)
+                arguments = []
+                matching = "translations"
+            case .language:
+                _ = try TranslationRows.getTranslationsByLanguage(db, language: "en")
+                arguments = ["en"]
+                matching = "translations"
+            case .book:
+                _ = try TranslationRows.getTranslationBook(db, translationId: id, bookNumber: 1)
+                arguments += [1]
+                matching = "translation_books"
+            case .books:
+                _ = try TranslationRows.getTranslationBooks(db, translationId: id)
+                matching = "translation_books"
+            case .searchNames, .search:
+                _ = try TranslationVerseSearch.results(in: db, query: LampSearchQuery("short"),
+                                                        translationIds: [id], bookRange: 1...2, limit: 5)
+                if self == .searchNames {
+                    matching = "FROM translations"
+                    arguments = []
+                } else {
+                    matching = "bm25(verses_fts)"
+                    arguments = [id, "short", 1, 2, 5]
+                }
+            case .verse:
+                _ = try TranslationRows.getVerse(db, translationId: id, ref: ref)
+                arguments += [ref]
+            case .several:
+                _ = try TranslationRows.getVerses(db, translationIds: [id, "B"], ref: ref)
+                arguments += ["B", ref]
+            case .exists:
+                _ = try TranslationRows.verseExists(db, translationId: id, ref: ref)
+                arguments += [ref]
+            case .chapter:
+                _ = try TranslationRows.getChapter(db, translationId: id, book: 1, chapter: 1)
+                arguments += [1, 1]
+            case .numbers:
+                _ = try TranslationRows.getVerseNumbers(db, translationId: id, book: 1, chapter: 1)
+                arguments += [1, 1]
+            case .verseCount:
+                _ = try TranslationRows.getVerseCount(db, translationId: id, book: 1, chapter: 1)
+                arguments += [1, 1]
+            case .chapterCount:
+                _ = try TranslationRows.getChapterCount(db, translationId: id, book: 1)
+                arguments += [1]
+            case .last:
+                _ = try TranslationRows.getLastVerseRef(db, translationId: id, book: 1, chapter: 1)
+                arguments += [1, 1]
+            case .headings:
+                _ = try TranslationRows.getHeadingsForChapter(db, translationId: id, book: 1, chapter: 1)
+                matching = "translation_headings"
+                arguments += [1, 1]
+            case .range:
+                _ = try TranslationRows.getVerseRange(db, translationId: id, startRef: ref, endRef: end)
+                arguments += [ref, end]
+            case .indexRows:
+                _ = try StrongsIndex.rows(in: db, translationId: id, book: 1)
+                arguments += [1]
+            case .titles: _ = try TranslationRows.titleVerses(db, translationId: id)
+            case .total: _ = try TranslationRows.getTotalVerseCount(db, translationId: id)
+            case .coverage: _ = try TranslationRows.coverage(db, id: id)
+            case .indexBooks: _ = try StrongsIndex.books(in: db, translationId: id)
+            case .refs: _ = try TranslationRows.refs(db, id: id)
+            case .stats:
+                _ = try VerseRangeStats.fetch(db, translationId: id, startRef: ref, endRef: end)
+                arguments += [ref, end]
+            case .fingerprint:
+                _ = try LampStrongsIndex.fingerprint(table: "translation_verses", translationID: id, in: db)
+            case .strongsCount, .strongsBooksCount, .strongsResults, .strongsBooksResults:
+                let range = self == .strongsCount || self == .strongsResults ? nil : 1...2
+                if self == .strongsCount || self == .strongsBooksCount {
+                    _ = try StrongsVerseQuery.count(in: db, translationId: id, key: key, bookRange: range)
+                } else {
+                    _ = try StrongsVerseQuery.verses(in: db, translationId: id, key: key, bookRange: range, limit: 50)
+                }
+                arguments += StatementArguments(LampStrongsSearch.sqlPrefilter(for: key, column: "annotations_json").arguments)
+                if let range { arguments += [range.lowerBound, range.upperBound] }
+            case .strongsRefs:
+                _ = try StrongsVerseQuery.verses(in: db, translationId: id, key: key, refs: [ref, ref + 1])
+                arguments += [ref, ref + 1]
+            }
+            let sql = try XCTUnwrap(selects.first { $0.contains(matching) }, "\(self) \(selects)")
+            if self == .chapter || self == .headings {
+                let column = self == .chapter ? "verse" : "before_verse"
+                XCTAssertTrue(sql.contains("ORDER BY \"\(column)\", \"id\""), sql)
+            }
+            return (sql, arguments)
         }
     }
 
@@ -314,16 +371,24 @@ final class TranslationCatalogTests: XCTestCase {
         try queue.inDatabase { db in
             try TranslationViews.install(in: db, moduleID: "TEST")
             for shape in Shape.allCases {
-                let sql = try shape.sql(in: db)
-                let plan = try Row.fetchAll(db, sql: "EXPLAIN QUERY PLAN " + sql).map { $0["detail"] as String }
+                let (sql, arguments) = try shape.statement(in: db)
+                let plan = try Row.fetchAll(db, sql: "EXPLAIN QUERY PLAN " + sql, arguments: arguments).map { $0["detail"] as String }
                 let context = "\(variant) \(shape) \(plan)"
                 let scans = plan.filter { $0.hasPrefix("SCAN ") && !$0.hasPrefix("SCAN main.translation_meta") }
                 if Shape.tierA.contains(shape) {
-                    let table = shape == .headings ? "main.headings" : "main.verses"
+                    // FTS drives the join. The virtual table and its window
+                    // subqueries may scan, but each verse must be a keyed lookup.
+                    if shape == .search {
+                        XCTAssertTrue(plan.contains { $0.hasPrefix("SEARCH v USING INTEGER PRIMARY KEY") }, context)
+                        XCTAssertFalse(scans.contains { $0 == "SCAN v" || $0.hasPrefix("SCAN v ") }, context)
+                        continue
+                    }
+                    let table = shape == .book ? "main.books" : (shape == .headings ? "main.headings" : "main.verses")
                     XCTAssertTrue(plan.contains { $0.hasPrefix("SEARCH \(table) ") }, context)
                     XCTAssertEqual(scans, [], context)
                 } else {
-                    XCTAssertTrue(scans.allSatisfy { $0.hasPrefix("SCAN main.verses") }, context)
+                    let table = shape == .books ? "main.books" : "main.verses"
+                    XCTAssertTrue(scans.allSatisfy { $0.hasPrefix("SCAN " + table) }, context)
                     if shape == .strongsResults {
                         XCTAssertFalse(plan.contains { $0.contains("USE TEMP B-TREE FOR ORDER BY") }, context)
                     }
@@ -433,7 +498,9 @@ final class TranslationCatalogTests: XCTestCase {
             try compact(db, id: "T")
             try db.execute(sql: "CREATE TABLE translation_verses(ref)")
             try TranslationViews.install(in: db, moduleID: "T")
-            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM sqlite_temp_master WHERE type='view'"), 0)
+            // Only shared metadata selects the shared layout on landing.
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM translation_verses"), 2)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM main.translation_verses"), 0)
         }
     }
 
@@ -445,8 +512,38 @@ final class TranslationCatalogTests: XCTestCase {
                 UPDATE translations SET name = 'Shared';
                 """)
             try TranslationViews.install(in: db, moduleID: "T")
-            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM sqlite_temp_master WHERE type='view'"), 0)
             XCTAssertEqual(try String.fetchOne(db, sql: "SELECT name FROM translations"), "Shared")
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM translation_verses"), 0)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM main.verses"), 2)
+        }
+    }
+
+    func testWithoutRowIDKeepsNullLocalIDs() throws {
+        for shared in [false, true] {
+            try DatabaseQueue().inDatabase { db in
+                try compact(db, id: "T")
+                try db.execute(sql: """
+                    DROP TABLE verses;
+                    CREATE TABLE verses(ref INTEGER PRIMARY KEY, book, chapter, verse, text,
+                        annotations_json, footnotes_json, paragraph, footnote_refs_json, poetry_json) WITHOUT ROWID;
+                    INSERT INTO verses VALUES (1001001, 1, 1, 1, 'One', NULL, NULL, 0, NULL, NULL);
+                    CREATE TABLE headings(book, chapter, before_verse, level, text TEXT PRIMARY KEY) WITHOUT ROWID;
+                    INSERT INTO headings VALUES (1, 1, 1, 1, 'Title');
+                    """)
+                if shared {
+                    try db.execute(sql: """
+                        CREATE TABLE translations AS SELECT *, NULL AS file_path, NULL AS file_hash FROM translation_meta;
+                        ALTER TABLE verses RENAME TO translation_verses;
+                        ALTER TABLE translation_verses ADD COLUMN translation_id TEXT DEFAULT 'T';
+                        ALTER TABLE headings RENAME TO translation_headings;
+                        ALTER TABLE translation_headings ADD COLUMN translation_id TEXT DEFAULT 'T';
+                        """)
+                }
+                try TranslationViews.install(in: db, moduleID: "T")
+                let page = try TranslationRows.getChapter(db, translationId: "T", book: 1, chapter: 1)
+                XCTAssertEqual(page.verses.map(\.id), [nil])
+                XCTAssertEqual(page.headings.map(\.id), [nil])
+            }
         }
     }
 
@@ -494,7 +591,7 @@ final class TranslationCatalogTests: XCTestCase {
             let encoder = JSONEncoder()
             encoder.outputFormatting = .sortedKeys
             XCTAssertEqual(try encoder.encode(summary.module), try encoder.encode(expected))
-            XCTAssertEqual(try encoder.encode(summary.books), try encoder.encode(store.getTranslationBooks(translationId: id)))
+            XCTAssertEqual(try encoder.encode(summary.books), try encoder.encode(store.translations.getTranslationBooks(translationId: id)))
             let numbering = try store.versification(of: expected)
             XCTAssertEqual(summary.versification.scheme, numbering.scheme)
             XCTAssertEqual(summary.versification.verseCounts, numbering.verseCounts)

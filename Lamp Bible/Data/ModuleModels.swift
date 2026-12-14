@@ -2800,9 +2800,9 @@ struct VerseRangeStats {
             """, arguments: [translationId, startRef, endRef])
 
         while let row = try cursor.next() {
-            let book: Int = row["book"]
-            let chapter: Int = row["chapter"]
-            let text: String = row["text"]
+            let book: Int = try row.translationValue(column: "book")
+            let chapter: Int = try row.translationValue(column: "chapter")
+            let text: String = try row.translationValue(column: "text")
 
             if firstBook == nil { firstBook = book }
 

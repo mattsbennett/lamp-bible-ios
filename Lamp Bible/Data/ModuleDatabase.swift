@@ -3596,37 +3596,14 @@ class ModuleDatabase {
         PlanMetaDataCache.shared.invalidate(translationID: id)
     }
 
+    // Sync still needs the unclaimed inventory while staging a conversion.
     func getTranslation(id: String) throws -> TranslationModule? {
-        try dbQueue.read { db in
-            try TranslationModule.fetchOne(db, key: id)
-        }
+        try read { try TranslationRows.getTranslation($0, id: id) }
     }
 
     func getAllTranslations(bundledOnly: Bool? = nil) throws -> [TranslationModule] {
-        try dbQueue.read { db in
-            if let bundledOnly = bundledOnly {
-                return try TranslationModule
-                    .filter(Column("is_bundled") == (bundledOnly ? 1 : 0))
-                    .order(Column("name"))
-                    .fetchAll(db)
-            } else {
-                return try TranslationModule
-                    .order(Column("name"))
-                    .fetchAll(db)
-            }
-        }
+        try read { try TranslationRows.getAllTranslations($0, bundledOnly: bundledOnly) }
     }
-
-    func getTranslationsByLanguage(_ language: String) throws -> [TranslationModule] {
-        try dbQueue.read { db in
-            try TranslationModule
-                .filter(Column("language") == language)
-                .order(Column("name"))
-                .fetchAll(db)
-        }
-    }
-
-    // MARK: - Translation Book CRUD
 
     func saveTranslationBook(_ book: TranslationBook) throws {
         try dbQueue.write { db in
@@ -3634,245 +3611,15 @@ class ModuleDatabase {
         }
     }
 
-    func getTranslationBook(translationId: String, bookNumber: Int) throws -> TranslationBook? {
-        try dbQueue.read { db in
-            try TranslationBook
-                .filter(Column("translation_id") == translationId)
-                .filter(Column("book_number") == bookNumber)
-                .fetchOne(db)
-        }
-    }
-
-    func getTranslationBooks(translationId: String) throws -> [TranslationBook] {
-        try dbQueue.read { db in
-            try TranslationBook
-                .filter(Column("translation_id") == translationId)
-                .order(Column("book_number"))
-                .fetchAll(db)
-        }
-    }
-
-    // MARK: - Translation Verse CRUD
-
     func saveTranslationVerse(_ verse: TranslationVerse) throws {
         try dbQueue.write { db in
             try verse.save(db)
         }
     }
 
-    func getVerse(translationId: String, ref: Int) throws -> TranslationVerse? {
-        try dbQueue.read { db in
-            try TranslationVerse
-                .filter(Column("translation_id") == translationId)
-                .filter(Column("ref") == ref)
-                .fetchOne(db)
-        }
-    }
-
-    func getVerses(translationIds: [String], ref: Int) throws -> [String: TranslationVerse] {
-        try dbQueue.read { db in
-            let verses = try TranslationVerse
-                .filter(translationIds.contains(Column("translation_id")))
-                .filter(Column("ref") == ref)
-                .fetchAll(db)
-            return Dictionary(uniqueKeysWithValues: verses.map { ($0.translationId, $0) })
-        }
-    }
-
-    func getChapter(translationId: String, book: Int, chapter: Int) throws -> ChapterContent {
-        try dbQueue.read { db in
-            let verses = try TranslationVerse
-                .filter(Column("translation_id") == translationId)
-                .filter(Column("book") == book)
-                .filter(Column("chapter") == chapter)
-                .order(Column("verse"))
-                .fetchAll(db)
-
-            let headings = try TranslationHeading
-                .filter(Column("translation_id") == translationId)
-                .filter(Column("book") == book)
-                .filter(Column("chapter") == chapter)
-                .order(Column("before_verse"))
-                .fetchAll(db)
-
-            return ChapterContent(verses: verses, headings: headings)
-        }
-    }
-
-    /// Get multiple consecutive chapters for continuous scrolling
-    func getChapters(translationId: String, chapters: [(book: Int, chapter: Int)]) throws -> [ChapterContent] {
-        try dbQueue.read { db in
-            var results: [ChapterContent] = []
-            for (book, chapter) in chapters {
-                let verses = try TranslationVerse
-                    .filter(Column("translation_id") == translationId)
-                    .filter(Column("book") == book)
-                    .filter(Column("chapter") == chapter)
-                    .order(Column("verse"))
-                    .fetchAll(db)
-
-                let headings = try TranslationHeading
-                    .filter(Column("translation_id") == translationId)
-                    .filter(Column("book") == book)
-                    .filter(Column("chapter") == chapter)
-                    .order(Column("before_verse"))
-                    .fetchAll(db)
-
-                results.append(ChapterContent(verses: verses, headings: headings))
-            }
-            return results
-        }
-    }
-
-    func getVerseRange(translationId: String, startRef: Int, endRef: Int) throws -> [TranslationVerse] {
-        try dbQueue.read { db in
-            try TranslationVerse
-                .filter(Column("translation_id") == translationId)
-                .filter(Column("ref") >= startRef)
-                .filter(Column("ref") <= endRef)
-                .order(Column("ref"))
-                .fetchAll(db)
-        }
-    }
-
-    /// Summary statistics for a verse range, without loading the full rows.
-    /// See `BundledModuleDatabase.getVerseRangeStats`.
-    func getVerseRangeStats(translationId: String, startRef: Int, endRef: Int) throws -> VerseRangeStats {
-        try dbQueue.read { db in
-            try VerseRangeStats.fetch(db, translationId: translationId, startRef: startRef, endRef: endRef)
-        }
-    }
-
-    func getChapterCount(translationId: String, book: Int) throws -> Int {
-        try dbQueue.read { db in
-            let row = try Row.fetchOne(db, sql: """
-                SELECT MAX(chapter) as max_chapter
-                FROM translation_verses
-                WHERE translation_id = ? AND book = ?
-            """, arguments: [translationId, book])
-            return row?["max_chapter"] ?? 0
-        }
-    }
-
-    func getVerseCount(translationId: String, book: Int, chapter: Int) throws -> Int {
-        try dbQueue.read { db in
-            try TranslationVerse
-                .filter(Column("translation_id") == translationId)
-                .filter(Column("book") == book)
-                .filter(Column("chapter") == chapter)
-                .fetchCount(db)
-        }
-    }
-
-    /// The titles the translation keeps as verse rows: its verse-0 refs.
-    func titleVerses(translationId: String) throws -> Set<Int> {
-        try dbQueue.read { db in
-            // By `ref`, which the (translation_id, ref) index covers: on
-            // `verse` it read every row of the translation (Codex: BSB,
-            // 20,387 page misses against 138)
-            Set(try Int.fetchAll(db, sql: """
-                SELECT ref FROM translation_verses
-                WHERE translation_id = ? AND ref % 1000 = 0
-                """, arguments: [translationId]))
-        }
-    }
-
-    func getVerseNumbers(translationId: String, book: Int, chapter: Int) throws -> [Int] {
-        try dbQueue.read { db in
-            try Int.fetchAll(db, TranslationVerse
-                .select(Column("verse"))
-                .filter(Column("translation_id") == translationId)
-                .filter(Column("book") == book)
-                .filter(Column("chapter") == chapter)
-                .order(Column("verse")))
-        }
-    }
-
-    func getTotalVerseCount(translationId: String) throws -> Int {
-        try dbQueue.read { db in
-            try TranslationVerse
-                .filter(Column("translation_id") == translationId)
-                .fetchCount(db)
-        }
-    }
-
-    func countStrongsOccurrences(
-        translationId: String,
-        strongsNum: String,
-        bookRange: ClosedRange<Int>? = nil
-    ) throws -> Int {
-        try dbQueue.read { db in
-            try StrongsVerseQuery.count(in: db, translationId: translationId, key: strongsNum, bookRange: bookRange)
-        }
-    }
-
-    func searchVersesByStrongs(
-        translationId: String,
-        strongsNum: String,
-        bookRange: ClosedRange<Int>? = nil,
-        limit: Int = 50
-    ) throws -> [TranslationSearchResult] {
-        try dbQueue.read { db in
-            try StrongsVerseQuery.verses(
-                in: db, translationId: translationId, key: strongsNum, bookRange: bookRange, limit: limit
-            )
-        }
-    }
-
-    func getLastVerseRef(translationId: String, book: Int, chapter: Int) throws -> Int {
-        try dbQueue.read { db in
-            let ref = try Int.fetchOne(db, sql: """
-                SELECT MAX(ref) FROM translation_verses
-                WHERE translation_id = ? AND book = ? AND chapter = ?
-            """, arguments: [translationId, book, chapter])
-            return ref ?? 0
-        }
-    }
-
-    func verseExists(translationId: String, ref: Int) throws -> Bool {
-        try dbQueue.read { db in
-            try TranslationVerse
-                .filter(Column("translation_id") == translationId)
-                .filter(Column("ref") == ref)
-                .fetchCount(db) > 0
-        }
-    }
-
-    // MARK: - Translation Heading CRUD
-
     func saveTranslationHeading(_ heading: TranslationHeading) throws {
         try dbQueue.write { db in
             try heading.save(db)
-        }
-    }
-
-    func getHeadingsForChapter(translationId: String, book: Int, chapter: Int) throws -> [TranslationHeading] {
-        try dbQueue.read { db in
-            try TranslationHeading
-                .filter(Column("translation_id") == translationId)
-                .filter(Column("book") == book)
-                .filter(Column("chapter") == chapter)
-                .order(Column("before_verse"))
-                .fetchAll(db)
-        }
-    }
-
-    // MARK: - Translation FTS Search
-
-    func searchVerses(
-        query: String,
-        translationIds: Set<String>? = nil,
-        bookRange: ClosedRange<Int>? = nil,
-        limit: Int = 50
-    ) throws -> [TranslationSearchResult] {
-        return try dbQueue.read { db in
-            try TranslationVerseSearch.results(
-                in: db,
-                query: LampSearchQuery(query),
-                translationIds: translationIds,
-                bookRange: bookRange,
-                limit: limit
-            )
         }
     }
 
@@ -4422,63 +4169,6 @@ private extension Array {
     func chunked(into size: Int) -> [[Element]] {
         stride(from: 0, to: count, by: size).map {
             Array(self[$0..<Swift.min($0 + size, count)])
-        }
-    }
-}
-
-// MARK: - Translation verse search
-
-/// The one verse-search query, used against whichever translation database
-/// holds the translation being searched.
-///
-/// Bundled translations and installed ones live in two databases with the same
-/// schema, and each used to carry its own copy of this SQL and its own row
-/// mapping. They agreed only by having been written at the same time: a change
-/// to the ranking, or to the `<mark>` snippet the results list renders, would
-/// have made a bundled translation's results look and sort differently from an
-/// installed one's.
-/// Verses matching a query, as core searches them for both apps
-/// (`LampModuleSearch.verses`): each translation's best ranked, at most
-/// `limit` of each, so that one using the words more often can't crowd out
-/// another; or, where the index can't answer, as for `*faith` without a list
-/// of its words, found by reading the text.
-enum TranslationVerseSearch {
-    /// `translationIds` nil or empty searches every translation in `db`.
-    static func results(
-        in db: Database,
-        query: LampSearchQuery,
-        translationIds: Set<String>?,
-        bookRange: ClosedRange<Int>?,
-        limit: Int
-    ) throws -> [TranslationSearchResult] {
-        let names = Dictionary(
-            try Row.fetchAll(db, sql: "SELECT id, name, abbreviation FROM translations").map {
-                ($0["id"] as String, (name: $0["name"] as String, abbreviation: $0["abbreviation"] as String))
-            },
-            uniquingKeysWith: { first, _ in first }
-        )
-        let hits = try LampModuleSearch.verses(
-            in: db,
-            translations: translationIds.flatMap { $0.isEmpty ? nil : $0.sorted() },
-            query: query, bookRange: bookRange, limit: limit
-        )
-        var place: [String: Int] = [:]
-        return hits.map { hit in
-            place[hit.translationID, default: 0] += 1
-            return TranslationSearchResult(
-                id: "\(hit.translationID):\(hit.reference)",
-                translationId: hit.translationID,
-                translationName: names[hit.translationID]?.name ?? hit.translationID,
-                translationAbbrev: names[hit.translationID]?.abbreviation ?? hit.translationID,
-                ref: hit.reference,
-                book: hit.book,
-                chapter: hit.chapter,
-                verse: hit.verse,
-                snippet: query.markedSnippet(hit.text, limit: 200),
-                // Its place in its translation, the best highest, as the
-                // results lists sort on rank descending.
-                rank: -Double(place[hit.translationID] ?? 0)
-            )
         }
     }
 }

@@ -41,6 +41,97 @@ final class XcodeProjectSourcesTests: XCTestCase {
 
     /// Count actual calls in the parity exercise, not a second hand-written
     /// list of names. Include extensions and flag overloads for explicit coverage.
+    func testEveryTranslationAccessorHasAParityCall() throws {
+        try checkParityCalls("TranslationReads")
+    }
+
+    func testClaimedCatalogIsReadyBeforeIndexAndReader() throws {
+        let file = repositoryRoot.appendingPathComponent("Lamp Bible/LampBibleApp.swift")
+        let source = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
+        let wait = try XCTUnwrap(source.range(of: #"if\s+ModuleDatabase\.shared\.isClaimed\(\.translation\)\s*\{\s*await PhoneLibrary\.launchTask\.value\s*\}"#,
+                                              options: .regularExpression))
+        for step in ["StrongsIndex.shared.prepare(", "isReady = true"] {
+            XCTAssertLessThan(wait.upperBound, try XCTUnwrap(source.range(of: step)).lowerBound, step)
+        }
+    }
+
+    /// A new text read needs a thread audit, including calls through a
+    /// local variable. This counts calls, it cannot follow a moved closure.
+    func testTranslationTextReadSites() throws {
+        let calls = #"\.\s*(?:getVerses?|getChapters?|getVerseRange(?:Stats)?|searchAllTranslations|searchVersesByStrongs|countStrongsOccurrences|analyzeStrongs(?:ByReadingEveryVerse)?|strongsReferences|getHeadingsForChapter|verseSource)\s*\("#
+        var counts: [String: Int] = [:]
+        let files = try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared")
+        for file in files where !["BundledModuleDatabase.swift", "TranslationReads.swift"].contains(file.lastPathComponent) {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            guard text.range(of: calls, options: .regularExpression) != nil else { continue }
+            let count = try capture(calls, in: strippingTrivia(text)).count
+            if count > 0 { counts[file.lastPathComponent] = count }
+        }
+        XCTAssertEqual(counts, [
+            "ChapterListView.swift": 1, "DevotionalView.swift": 1, "HighlightStore.swift": 1, "LexiconView.swift": 3,
+            "ModuleSearch.swift": 3, "ReaderView.swift": 4, "ReadingsView.swift": 1, "SearchView.swift": 6,
+            "StrongsAnalysisView.swift": 9, "StrongsIndex.swift": 1, "ToolPanelView.swift": 3, "ViewModel.swift": 1
+        ])
+        let data = repositoryRoot.appendingPathComponent("Lamp Bible/Data")
+        let highlight = try strippingTrivia(String(contentsOf: data.appendingPathComponent("HighlightStore.swift"), encoding: .utf8))
+        XCTAssertTrue(highlight.contains("@concurrent nonisolated func length(translation:"))
+        let unified = try strippingTrivia(String(contentsOf: data.appendingPathComponent("BundledModuleDatabase.swift"), encoding: .utf8))
+        XCTAssertEqual(try capture(#"\blet reads = textReads\(\)"#, in: unified).count, 14)
+        XCTAssertTrue(unified.contains("assertionFailure("))
+        XCTAssertFalse(unified.contains("userDb.get"))
+    }
+
+    func testTranslationReadsStayBehindClaim() throws {
+        let owners = ["TranslationReads.swift", "TranslationCatalog.swift", "ModuleRebuild.swift",
+                      "ConversionInventory.swift", "BundledModuleDatabase.swift", "StrongsIndex.swift"]
+        let files = try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared")
+        for file in files where !owners.contains(file.lastPathComponent) {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            guard text.localizedCaseInsensitiveContains("translation") else { continue }
+            var code = try strippingTrivia(text, keepingStrings: true)
+            if file.lastPathComponent == "ModuleModels.swift" {
+                code = code.replacingOccurrences(of: "SELECT book, chapter, text\n            FROM translation_verses", with: "")
+            }
+            if file.lastPathComponent == "ModuleDatabase.swift" {
+                // Explicit old inventory used by sync before a claim.
+                for name in ["getTranslation", "getAllTranslations"] {
+                    code = code.replacingOccurrences(of: "TranslationRows.\(name)(", with: "")
+                }
+            }
+            // The sync pass gathers the old inventory before a claim.
+            // Import and sharing still check it for replacements.
+            if ["LibrarySyncPass.swift", "ModuleSharing.swift", "ModuleSyncManager.swift"].contains(file.lastPathComponent) {
+                code = code.replacingOccurrences(of: ".getAllTranslations(bundledOnly:", with: "")
+            }
+            if file.lastPathComponent == "LibrarySyncPass.swift" {
+                code = code.replacingOccurrences(of: "ModuleDatabase.shared.getTranslation(id: moduleId)", with: "")
+            }
+            XCTAssertEqual(try translationBypasses(in: code), [], file.lastPathComponent)
+        }
+    }
+
+    private func translationBypasses(in code: String) throws -> [String] {
+        let patterns = [
+            #"(?i:(?<!DELETE )\b(?:FROM|JOIN)\s+["\x60\[]?(?:\w+\.)?(?:translations|translation_(?:books|verses|headings)(?:_fts)?)\b)"#,
+            #"\bTranslation(?:Verse|Heading|Book|Module)\s*\.\s*(?:fetch\w*|filter|all|order|select)\b"#,
+            #"\b(?:TranslationRows|TranslationVerseSearch|StrongsVerseQuery)\s*\."#,
+            #"\bread(?:ForListing)?\s*\(\s*moduleID:[^,]+,\s*kind:\s*\.translation\b"#,
+            #"\bLampModuleSearch\s*\.\s*verses\s*\("#,
+            #"\bModuleDatabase\s*\.\s*shared\s*\.\s*get(?:Verse\w*|Chapter\w*|Translation(?:Books?)?)\s*\("#,
+            #"\.\s*getAllTranslations\s*\(\s*bundledOnly\s*:"#
+        ]
+        return try capture(patterns.joined(separator: "|"), in: code).map { $0[0] }
+    }
+
+    func testTranslationGuardCatchesLegacyReads() throws {
+        for sample in ["SELECT * FROM translation_verses", "JOIN main.translation_books", "TranslationHeading.filter(",
+                       "TranslationRows.getVerse(", "phone.read(moduleID: id, kind: .translation)",
+                       "LampModuleSearch.verses(in: db", "ModuleDatabase.shared.getChapter(",
+                       "ModuleDatabase.shared.getTranslation(id: id)", "db.getAllTranslations(bundledOnly: false)"] {
+            XCTAssertFalse(try translationBypasses(in: sample).isEmpty, sample)
+        }
+    }
+
     func testEveryQuizAccessorHasAParityCall() throws {
         try checkParityCalls("QuizReads")
     }
@@ -88,11 +179,13 @@ final class XcodeProjectSourcesTests: XCTestCase {
     // arguments. Keep duplicate declarations so a type-only overload fails
     // closed until it has its own parity check.
     private func accessorSignatures(in source: String, declarations: Bool) throws -> [String] {
-        let prefix = declarations ? #"\bfunc\s+"# : #"\b(?:reads|QuizReads|PlanReads|DictionaryReads|BookReads|CommentaryReads)\s*\.\s*"#
+        let prefix = declarations ? #"\bfunc\s+"# : #"\b(?:reads|QuizReads|PlanReads|DictionaryReads|BookReads|CommentaryReads|TranslationReads)\s*\.\s*"#
         let function = prefix + #"(\w+)\s*(?:<[^>]+>)?\s*\(((?:[^()]|\([^()]*\))*)\)"#
         return try capture(function, in: source).map { match in
             let arguments = match[2].trimmingCharacters(in: .whitespacesAndNewlines)
-            let labels = arguments.split(separator: ",").map { argument in
+            // A chapter pair in a parameter type is one argument.
+            let flat = arguments.replacingOccurrences(of: #"\([^()]*\)"#, with: "()", options: .regularExpression)
+            let labels = flat.split(separator: ",").map { argument in
                 let words = argument.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
                 guard words.count == 2, let label = words[0].split(whereSeparator: \.isWhitespace).first
                 else { return "_:" }

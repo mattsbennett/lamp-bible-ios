@@ -150,6 +150,7 @@
 		ACDD11BA0000000000000000 /* DictionaryReads.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACDD11BA0000000000000001 /* DictionaryReads.swift */; };
 		ACBB12BA0000000000000000 /* BookReads.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACBB12BA0000000000000001 /* BookReads.swift */; };
 		ACC013BA0000000000000000 /* CommentaryReads.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACC013BA0000000000000001 /* CommentaryReads.swift */; };
+		ACC014BA0000000000000000 /* TranslationReads.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACC014BA0000000000000001 /* TranslationReads.swift */; };
 		B892295F2F05FE4600A58F81 /* ModuleModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = B892295E2F05FE4600A58F81 /* ModuleModels.swift */; };
 		B89229612F05FE4F00A58F81 /* ModuleSearch.swift in Sources */ = {isa = PBXBuildFile; fileRef = B89229602F05FE4F00A58F81 /* ModuleSearch.swift */; };
 		D7A1C0A42F0B000000000001 /* ReadingPlanLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7A1C0A32F0B000000000001 /* ReadingPlanLibrary.swift */; };
@@ -173,6 +174,7 @@
 		C30500000000000000000006 /* PersonalWriteClaimTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C30500000000000000000005 /* PersonalWriteClaimTests.swift */; };
 		ACBB12BA0000000000000002 /* BookReadsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACBB12BA0000000000000003 /* BookReadsTests.swift */; };
 		ACC013BA0000000000000002 /* CommentaryReadsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACC013BA0000000000000003 /* CommentaryReadsTests.swift */; };
+		ACC014BA0000000000000002 /* TranslationReadsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACC014BA0000000000000003 /* TranslationReadsTests.swift */; };
 		0CC489B6B22445D9B8070F58 /* UserModulesInventoryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 44F095ECF7C74B68A98A18AE /* UserModulesInventoryTests.swift */; };
 		6A5B0ADBA571373CE2DB022F /* ImportIndexMeasurementTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 67E2963852F5BFE919CC9279 /* ImportIndexMeasurementTests.swift */; };
 		AA11C0DE2F0600000000A002 /* PlanMetaDataResolutionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA11C0DE2F0600000000A001 /* PlanMetaDataResolutionTests.swift */; };
@@ -412,6 +414,7 @@
 		ACDD11BA0000000000000001 /* DictionaryReads.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DictionaryReads.swift; sourceTree = "<group>"; };
 		ACBB12BA0000000000000001 /* BookReads.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookReads.swift; sourceTree = "<group>"; };
 		ACC013BA0000000000000001 /* CommentaryReads.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommentaryReads.swift; sourceTree = "<group>"; };
+		ACC014BA0000000000000001 /* TranslationReads.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranslationReads.swift; sourceTree = "<group>"; };
 		B892295E2F05FE4600A58F81 /* ModuleModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModuleModels.swift; sourceTree = "<group>"; };
 		B89229602F05FE4F00A58F81 /* ModuleSearch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModuleSearch.swift; sourceTree = "<group>"; };
 		D7A1C0A32F0B000000000001 /* ReadingPlanLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReadingPlanLibrary.swift; sourceTree = "<group>"; };
@@ -435,6 +438,7 @@
 		C30500000000000000000005 /* PersonalWriteClaimTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PersonalWriteClaimTests.swift; sourceTree = "<group>"; };
 		ACBB12BA0000000000000003 /* BookReadsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookReadsTests.swift; sourceTree = "<group>"; };
 		ACC013BA0000000000000003 /* CommentaryReadsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommentaryReadsTests.swift; sourceTree = "<group>"; };
+		ACC014BA0000000000000003 /* TranslationReadsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranslationReadsTests.swift; sourceTree = "<group>"; };
 		44F095ECF7C74B68A98A18AE /* UserModulesInventoryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UserModulesInventoryTests.swift; sourceTree = "<group>"; };
 		67E2963852F5BFE919CC9279 /* ImportIndexMeasurementTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportIndexMeasurementTests.swift; sourceTree = "<group>"; };
 		AA11C0DE2F0600000000A001 /* PlanMetaDataResolutionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlanMetaDataResolutionTests.swift; sourceTree = "<group>"; };
@@ -570,6 +574,7 @@
 				ACDD11BA0000000000000001 /* DictionaryReads.swift */,
 				ACBB12BA0000000000000001 /* BookReads.swift */,
 				ACC013BA0000000000000001 /* CommentaryReads.swift */,
+				ACC014BA0000000000000001 /* TranslationReads.swift */,
 				B892295E2F05FE4600A58F81 /* ModuleModels.swift */,
 				B89229602F05FE4F00A58F81 /* ModuleSearch.swift */,
 				D7A1C0A32F0B000000000001 /* ReadingPlanLibrary.swift */,
@@ -807,6 +812,7 @@
 				C30500000000000000000005 /* PersonalWriteClaimTests.swift */,
 				ACBB12BA0000000000000003 /* BookReadsTests.swift */,
 				ACC013BA0000000000000003 /* CommentaryReadsTests.swift */,
+				ACC014BA0000000000000003 /* TranslationReadsTests.swift */,
 				44F095ECF7C74B68A98A18AE /* UserModulesInventoryTests.swift */,
 				67E2963852F5BFE919CC9279 /* ImportIndexMeasurementTests.swift */,
 				AA11C0DE2F0600000000A001 /* PlanMetaDataResolutionTests.swift */,
@@ -1084,6 +1090,7 @@
 				ACDD11BA0000000000000000 /* DictionaryReads.swift in Sources */,
 				ACBB12BA0000000000000000 /* BookReads.swift in Sources */,
 				ACC013BA0000000000000000 /* CommentaryReads.swift in Sources */,
+				ACC014BA0000000000000000 /* TranslationReads.swift in Sources */,
 				B87B2AD72F01FAE7006DC53D /* NavigationHistory.swift in Sources */,
 				B8FC33482B3F4AC7009C544D /* ReaderView.swift in Sources */,
 				E8B7A0022FF0000000000001 /* ReaderMarkers.swift in Sources */,
@@ -1207,6 +1214,7 @@
 				C30500000000000000000006 /* PersonalWriteClaimTests.swift in Sources */,
 				ACBB12BA0000000000000002 /* BookReadsTests.swift in Sources */,
 				ACC013BA0000000000000002 /* CommentaryReadsTests.swift in Sources */,
+				ACC014BA0000000000000002 /* TranslationReadsTests.swift in Sources */,
 				0CC489B6B22445D9B8070F58 /* UserModulesInventoryTests.swift in Sources */,
 				6A5B0ADBA571373CE2DB022F /* ImportIndexMeasurementTests.swift in Sources */,
 				AA11C0DE2F0600000000A002 /* PlanMetaDataResolutionTests.swift in Sources */,

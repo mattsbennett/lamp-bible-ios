@@ -78,31 +78,9 @@ class RealmMigrator {
             return
         }
 
-        // Legacy releases bundled translations that may be intentionally absent
-        // from the new rights-audited module database (for example, retired BBE).
-        // Never migrate a reader default that the replacement app cannot open.
-        let availableTranslationIds = ((try? TranslationDatabase.shared.getAllTranslations()) ?? [])
-            .map(\.id)
-        let migratedTranslationId = resolveMigratedTranslationId(
-            legacy.readerTranslationId,
-            availableIds: availableTranslationIds
-        )
-
-        // Migrate user settings to GRDB
         do {
-            try UserDatabase.shared.updateSettings { settings in
-                settings.selectedPlanIds = legacy.planIds
-                settings.planInAppBible = legacy.planInAppBible
-                settings.planExternalBible = legacy.planExternalBible
-                settings.planWpm = legacy.planWpm
-                settings.planNotification = legacy.planNotification
-                settings.planNotificationHour = legacy.planNotificationHour
-                settings.planNotificationMinute = legacy.planNotificationMinute
-                settings.readerTranslationId = migratedTranslationId
-                settings.readerCrossReferenceSort = legacy.readerCrossReferenceSort
-                settings.readerFontSize = legacy.readerFontSize
-            }
-            print("RealmMigrator: Migrated user settings (translation: \(migratedTranslationId), plans: \(legacy.planIds))")
+            try UserDatabase.shared.updateSettings(settingsUpdate(from: legacy, translations: .shared))
+            print("RealmMigrator: Migrated user settings (plans: \(legacy.planIds))")
         } catch {
             print("RealmMigrator: Failed to migrate user settings: \(error)")
         }
@@ -123,6 +101,30 @@ class RealmMigrator {
         cleanupAllRealmFiles()
 
         print("RealmMigrator: Migration complete!")
+    }
+
+    /// Resolve retired translations only with a full inventory. If it is
+    /// unavailable, migrate the other preferences and keep the current reader.
+    static func settingsUpdate(
+        from legacy: LegacyRealmData, translations: TranslationDatabase
+    ) -> (inout UserSettings) -> Void {
+        let available = try? translations.translationsForIndex()
+        return { settings in
+            settings.selectedPlanIds = legacy.planIds
+            settings.planInAppBible = legacy.planInAppBible
+            settings.planExternalBible = legacy.planExternalBible
+            settings.planWpm = legacy.planWpm
+            settings.planNotification = legacy.planNotification
+            settings.planNotificationHour = legacy.planNotificationHour
+            settings.planNotificationMinute = legacy.planNotificationMinute
+            if let available {
+                settings.readerTranslationId = resolveMigratedTranslationId(
+                    legacy.readerTranslationId, availableIds: available.map(\.id)
+                )
+            }
+            settings.readerCrossReferenceSort = legacy.readerCrossReferenceSort
+            settings.readerFontSize = legacy.readerFontSize
+        }
     }
 
     /// Keep a legacy selection only when that translation is actually present

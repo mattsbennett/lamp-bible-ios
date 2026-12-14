@@ -36,7 +36,6 @@ final class PhoneLibrary: Sendable {
         let archive: URL
         let database: URL
         let listedIdentity: LampFileIdentity
-        var summary: TranslationSummary?
         let opening = OSAllocatedUnfairLock()
 
         init(file: LampInstalledModuleFile, library: LampLibrary) throws {
@@ -65,6 +64,8 @@ final class PhoneLibrary: Sendable {
 
     private struct Listing: Sendable {
         var files: [LampInstalledModuleFile] = []
+        var translations: [LampExactID: TranslationSummary] = [:]
+        var unavailable: Set<LampExactID> = []
         var locations: [LampExactID: Location] = [:]
         // Least recently used first.
         let readers = OSAllocatedUnfairLock(initialState: [Reader]())
@@ -72,6 +73,7 @@ final class PhoneLibrary: Sendable {
         init(files: [LampInstalledModuleFile], phone: PhoneLibrary, previous: Listing?) {
             let library = phone.library
             let modules = library.rootURL.appendingPathComponent("Modules", isDirectory: true).standardizedFileURL.path
+            var catalogTime = Duration.zero
             for file in files {
                 guard file.fileURL.isFileURL,
                       file.fileURL.deletingLastPathComponent().standardizedFileURL.path == modules else {
@@ -80,21 +82,32 @@ final class PhoneLibrary: Sendable {
                 }
                 do {
                     let id = LampExactID(file.module.id)
-                    var location = try Location(file: file, library: library)
+                    let location = try Location(file: file, library: library)
                     if location.kind == .translation {
                         if let old = previous?.locations[id], old.listedIdentity == location.listedIdentity,
-                           let summary = old.summary {
-                            location.summary = summary
+                           let summary = previous?.translations[id] {
+                            translations[id] = summary
                         } else {
-                            location.summary = phone.loadSummary(for: id, at: location)
+                            catalogTime += ContinuousClock().measure {
+                                translations[id] = phone.loadSummary(for: id, at: location)
+                            }
+                            if translations[id] == nil { unavailable.insert(id) }
                         }
                     }
                     self.files.append(file)
                     locations[id] = location
                 } catch {
+                    // A file disappearing between enumeration and stat is
+                    // also an incomplete catalog, not proof of removal.
+                    if file.module.kind == .translation { unavailable.insert(LampExactID(file.module.id)) }
                     let reason = PhoneLibrary.errorCase(error)
                     PhoneLibrary.logger.error("Skipped installed module: \(reason, privacy: .public)")
                 }
+            }
+            if catalogTime > .zero {
+                let count = translations.count
+                let ms = catalogTime.components.seconds * 1000 + catalogTime.components.attoseconds / 1_000_000_000_000_000
+                PhoneLibrary.logger.log("TRANSLATION CATALOG count=\(count, privacy: .public) ms=\(ms, privacy: .public)")
             }
         }
     }
@@ -118,6 +131,7 @@ final class PhoneLibrary: Sendable {
         var published = 0
         var listing: Listing?
         var pending = 0
+        var awaitingTranslations = false
         var firstLoad: DispatchGroup?
         var failure: Error?
     }
@@ -132,7 +146,22 @@ final class PhoneLibrary: Sendable {
     /// Like installedModuleFiles, never starts or waits for a load.
     func summary(moduleID: String, kind: LampModuleKind) -> TranslationSummary? {
         guard kind == .translation else { return nil }
-        return state.withLock { $0.listing?.locations[LampExactID(moduleID)]?.summary }
+        return state.withLock { $0.listing?.translations[LampExactID(moduleID)] }
+    }
+
+    /// Take a memory-only snapshot. Join a pending launch/refresh, or
+    /// schedule a retry. Never synchronously wait here, even on first use.
+    /// A nil unavailable set means no listing has established which IDs exist.
+    func translationCatalog() -> (rows: [LampExactID: TranslationSummary], unavailable: Set<LampExactID>?) {
+        state.withLock { current in
+            if current.listing?.unavailable.isEmpty != true {
+                current.awaitingTranslations = true
+                if current.pending == 0 {
+                    _ = startLoad(&current) { [library] in try await library.installedModuleFiles() }
+                }
+            }
+            return (current.listing?.translations ?? [:], current.listing?.unavailable)
+        }
     }
 
     private func loadSummary(for id: LampExactID, at location: Location) -> TranslationSummary? {
@@ -189,6 +218,8 @@ final class PhoneLibrary: Sendable {
                   current.listing?.locations[id]?.kind == kind else { return false }
             current.listing?.files.removeAll { LampExactID($0.module.id) == id && $0.module.kind == kind }
             current.listing?.locations[id] = nil
+            current.listing?.translations[id] = nil
+            current.listing?.unavailable.remove(id)
             current.listing?.readers.withLock { $0.removeAll { $0.id == id } }
             return true
         }
@@ -255,6 +286,15 @@ final class PhoneLibrary: Sendable {
                         }
                         listing.readers.withLock { $0 = survivors }
                     }
+                    // A persistently unreadable file must not drive a loop
+                    // of notifications and retries. Signal new answers only.
+                    if current.awaitingTranslations,
+                       current.listing == nil || listing.translations.keys.contains(where: { current.listing?.translations[$0] == nil }) {
+                        current.awaitingTranslations = false
+                        DispatchQueue.main.async {
+                            NotificationCenter.default.post(name: .translationsDidChange, object: nil)
+                        }
+                    }
                     current.published = generation
                     current.listing = listing
                     current.failure = nil
@@ -265,6 +305,7 @@ final class PhoneLibrary: Sendable {
                 if current.listing != nil || current.pending == 0 {
                     current.firstLoad?.leave()
                     current.firstLoad = nil
+                    if current.pending == 0 { current.awaitingTranslations = false }
                 }
             }
             _ = try result.get()
@@ -298,7 +339,7 @@ final class PhoneLibrary: Sendable {
     }
     #endif
 
-    enum ReadError: Error { case mainThread }
+    enum ReadError: Error { case mainThread, unresolved }
 
     /// A list or search can still show the other files. Direct lookups
     /// and conversion checks must keep reporting read failures.
@@ -336,11 +377,11 @@ final class PhoneLibrary: Sendable {
         guard let location = listing.locations[id], location.kind == kind else {
             throw LampLibraryError.moduleNotFound(moduleID)
         }
-        let queue = try reader(for: id, at: location, in: listing)
+        let queue = try reader(for: id, at: location, in: listing).queue
         return try queue.read(body)
     }
 
-    private func reader(for id: LampExactID, at location: Location, in listing: Listing) throws -> DatabaseQueue {
+    private func reader(for id: LampExactID, at location: Location, in listing: Listing) throws -> Reader {
         // Serialize misses per module without holding the LRU lock over I/O.
         try location.opening.withLock {
             do {
@@ -355,22 +396,40 @@ final class PhoneLibrary: Sendable {
         }
     }
 
-    private func openReader(for id: LampExactID, at location: Location, in listing: Listing) throws -> DatabaseQueue {
+    private func openReader(for id: LampExactID, at location: Location, in listing: Listing) throws -> Reader {
         while true {
             let identity = try location.identity()
-            let cached = listing.readers.withLock { readers -> DatabaseQueue? in
+            let cached = listing.readers.withLock { readers -> Reader? in
                 guard let index = readers.firstIndex(where: { $0.id == id }) else { return nil }
                 let hit = readers.remove(at: index)
                 guard hit.identity == identity else { return nil }
                 readers.append(hit)
-                return hit.queue
+                return hit
             }
             if let cached { return cached }
 
             guard let queue = try openConnection(for: id, at: location, identity: identity) else { continue }
+            let reader = Reader(id: id, identity: identity, queue: queue)
             listing.readers.withLock { readers in
                 if readers.count == capacity { readers.removeFirst() }
-                readers.append(Reader(id: id, identity: identity, queue: queue))
+                readers.append(reader)
+            }
+            return reader
+        }
+    }
+
+    /// Pin short reads to this open file. An index build must open the
+    /// same version on its own queue, or abandon the attempt on replacement.
+    func translationSource(_ moduleID: String) throws -> InstalledTranslationSource {
+        let listing = try loadedListing()
+        let id = LampExactID(moduleID)
+        guard let location = listing.locations[id], location.kind == .translation else {
+            throw LampLibraryError.moduleNotFound(moduleID)
+        }
+        let reader = try reader(for: id, at: location, in: listing)
+        return InstalledTranslationSource(queue: reader.queue, identity: reader.identity) { [self] in
+            guard let queue = try openConnection(for: id, at: location, identity: reader.identity) else {
+                throw LampLibraryError.moduleNotFound(moduleID)
             }
             return queue
         }
