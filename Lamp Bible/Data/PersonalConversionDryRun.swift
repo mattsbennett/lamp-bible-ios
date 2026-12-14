@@ -28,10 +28,14 @@ struct PersonalConversionDryRun {
     struct Result {
         var items = 0
         var bytesChanged = 0
-        // Count affected writings separately for the decision on rich text.
+        // Count writings once per transformation, even if several fields trim.
+        var trimmed = 0
+        var unwrapped = 0
+        var markdownFootnotes = 0
         var richFootnotes = 0
         var richSummary = 0
         var searchTextChanged = 0
+        var differingColumns = Set<String>()
         var differences: [Difference: Int] = [:]
 
         mutating func add(_ difference: Difference, _ count: Int = 1) {
@@ -41,6 +45,7 @@ struct PersonalConversionDryRun {
         func fields(for kind: ModuleType) -> String {
             var line = "items=\(items) bytesChanged=\(bytesChanged)"
             if kind == .devotional {
+                line += " trimmed=\(trimmed) unwrapped=\(unwrapped) markdownFootnotes=\(markdownFootnotes)"
                 line += " richFootnotes=\(richFootnotes) richSummary=\(richSummary) searchTextChanged=\(searchTextChanged)"
             }
             for field in Difference.allCases {
@@ -62,9 +67,13 @@ struct PersonalConversionDryRun {
             for (_, result) in modules {
                 sum.items += result.items
                 sum.bytesChanged += result.bytesChanged
+                sum.trimmed += result.trimmed
+                sum.unwrapped += result.unwrapped
+                sum.markdownFootnotes += result.markdownFootnotes
                 sum.richFootnotes += result.richFootnotes
                 sum.richSummary += result.richSummary
                 sum.searchTextChanged += result.searchTextChanged
+                sum.differingColumns.formUnion(result.differingColumns)
                 for (key, count) in result.differences { sum.add(key, count) }
             }
             return sum
@@ -73,7 +82,10 @@ struct PersonalConversionDryRun {
         func log(_ emit: (Line) -> Void) {
             let prefix = "LIBRARY DRYRUN \(kind.rawValue)"
             let pictures = kind == .devotional ? " unreferencedFiles=\(unreferencedFiles)" : ""
-            emit(Line(publicText: "\(prefix) count=\(modules.count) \(total.fields(for: kind))\(pictures)"))
+            let sum = total
+            // Only column names from the local archive schemas, never their values.
+            let columns = sum.differingColumns.isEmpty ? "" : " columns=" + sum.differingColumns.sorted().joined(separator: ",")
+            emit(Line(publicText: "\(prefix) count=\(modules.count) \(sum.fields(for: kind))\(pictures)\(columns)"))
             for (id, result) in modules {
                 emit(Line(publicText: "\(prefix) module \(result.fields(for: kind))", moduleID: Scan.Launch.field(id)))
             }
@@ -223,9 +235,11 @@ struct PersonalConversionDryRun {
 
         for index in exports.indices {
             try Task.checkCancellation()
+            guard exports[index].result.differences[.refused] == nil else { continue }
             do {
                 try await stage(exports[index], in: library)
-            } catch LampLibraryError.unsafeModuleIdentifier, LampLibraryError.reservedModuleIdentifier {
+            } catch LampLibraryError.unsafeModuleIdentifier, LampLibraryError.reservedModuleIdentifier,
+                    LampLibraryError.invalidPersonalContent("Add devotional content before saving.") {
                 exports[index].result.add(.refused)
             }
         }
@@ -473,8 +487,14 @@ private extension PersonalConversionDryRun {
                     owner = id
                     let content: String = row["content_json"]
                     let markdown = LampPortableDevotionalMedia.plainMarkdown(from: content) ?? content
-                    let linked = try LampPortableDevotionalMedia.references(in: markdown, devotionalID: id)
-                    names += linked.map(\.filename)
+                    // Core adds Markdown pictures absent from media_json, which can give a false no-go.
+                    do {
+                        let linked = try LampPortableDevotionalMedia.references(in: markdown, devotionalID: id)
+                        names += linked.map(\.filename)
+                    } catch is LampPortableDevotionalMedia.ReferenceError {
+                        // Finish counting the module's rows and listed pictures, but don't stage it.
+                        if export.result.differences[.refused] == nil { export.result.add(.refused) }
+                    }
                 }
                 for name in Set(names.map(LampExactID.init)).map(\.string) {
                     let path = notes ? try NoteMedia.remotePath(filename: name, moduleId: module.id, verseId: verse)
@@ -563,6 +583,7 @@ extension PersonalConversionDryRun {
                 for table in tables {
                     // A compiler assigns highlights fresh row numbers. Match
                     // their spans, including repeated spans, in SQLite order.
+                    // Core deduplicates identical highlights, so repeated spans can give a false no-go.
                     let order: String
                     switch table {
                     case "highlights": order = "ref, sc, ec, style, color"
@@ -604,51 +625,109 @@ extension PersonalConversionDryRun {
         }
     }
 
+    // Saving Markdown rebuilds the array. Require the same IDs, order,
+    // words and formatting, not just matching plain text.
+    private static func markdownRebuildsFootnotes(_ stored: String, from content: String) -> Bool {
+        guard !LampPortableDevotionalContent.isStructured(content),
+              let notes = MarkdownDevotionalConverter.parseFootnotes(from: content),
+              let rebuilt = StoredJSON.string(notes), let expected = canonicalJSON(rebuilt) else { return false }
+        return expected == canonicalJSON(stored)
+    }
+
     // Only project the columns whose encodings differ. A full round trip
     // through LampDevotional would also erase the very losses we look for.
     private static func writingValues(_ old: Row, result: inout Result) throws -> [String: DatabaseValue] {
         let entry = try DevotionalEntry(row: old)
         var row = entry.writingFileRow(moduleID: entry.moduleId)
-        // Core joins an empty tag list and serializes an empty scripture
-        // array. The phone can leave either column NULL for the same list.
+        // Apply writePersonalDevotional's rules to the phone side only.
+        // A changed word (including a replacement title) must still differ.
+        var didTrim = false
+        func trimmed(_ value: String?) -> String? {
+            guard let value else { return nil }
+            let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if text.isEmpty || !LampExactID.same(value, text) { didTrim = true }
+            return text.isEmpty ? nil : text
+        }
+        row.title = trimmed(row.title) ?? "Untitled"
+        row.subtitle = trimmed(row.subtitle)
+        // Keep separators so trimming can't excuse a missing tag.
+        let tags = (row.tags ?? "").components(separatedBy: ",").map {
+            $0.isEmpty ? "" : trimmed($0) ?? ""
+        }.joined(separator: ",")
         var values = [
-            "tags": (row.tags ?? "").databaseValue,
+            "title": row.title.databaseValue,
+            "subtitle": row.subtitle.databaseValue,
+            "author": trimmed(row.author).databaseValue,
+            "date": trimmed(row.date).databaseValue,
+            "category": trimmed(row.category).databaseValue,
+            "series_name": trimmed(row.seriesName).databaseValue,
+            "tags": tags.databaseValue,
             "key_scriptures_json": (row.keyScripturesJSON ?? "[]").databaseValue
         ]
         // Only a single unannotated paragraph is a Markdown wrapper.
         if let text = LampPortableDevotionalMedia.plainMarkdown(from: row.contentJSON) {
+            result.unwrapped += 1
             row.contentJSON = text
             values["content_json"] = text.databaseValue
         }
 
-        // Count the writings losing structure. Compare the
-        // projected words too, so missing or altered text is still a loss.
-        func structured(_ json: String?) -> Bool {
-            guard let json else { return false }
-            return (try? JSONSerialization.jsonObject(with: Data(json.utf8))) != nil
+        // Trim inside JSON strings. Leave malformed or unexpected scalar
+        // values alone so a conversion to NULL will still be reported.
+        func decoded(_ json: String?) -> Any? {
+            guard let json else { return nil }
+            return try? JSONSerialization.jsonObject(with: Data(json.utf8), options: .fragmentsAllowed)
         }
-        let footnotes = structured(row.footnotesJSON)
-        let summary = structured(row.summaryJSON)
-        if footnotes || summary {
+        let summary = decoded(row.summaryJSON)
+        let footnotes = decoded(row.footnotesJSON)
+        let structuredSummary = summary as? [String: Any]
+        let definitions = footnotes as? [Any]
+        var richSummary = false
+        var richFootnotes = false
+        if let text = summary as? String { row.summaryJSON = try LampPersonalFile.jsonFragment(trimmed(text)) }
+        if let text = footnotes as? String { row.footnotesJSON = try LampPersonalFile.jsonFragment(trimmed(text)) }
+        if structuredSummary != nil || definitions != nil {
+            // Core's plainText reader already trims each text leaf. Count
+            // that here, but take the flattened words from core itself.
             let writing = LampPersonalWritingFile.writing(from: row)
-            if footnotes {
-                result.richFootnotes += 1
-                row.footnotesJSON = try LampPersonalFile.jsonFragment(writing.footnotes)
-                values["footnotes_json"] = row.footnotesJSON.databaseValue
-            }
-            if summary {
-                result.richSummary += 1
+            if let object = structuredSummary {
+                _ = trimmed(object["text"] as? String)
+                richSummary = ["annotations", "footnote_refs"].contains {
+                    (object[$0] as? [Any])?.isEmpty == false
+                }
+                if richSummary { result.richSummary += 1 }
                 row.summaryJSON = try LampPersonalFile.jsonFragment(writing.summary)
-                values["summary_json"] = row.summaryJSON.databaseValue
+            }
+            if let definitions, let stored = row.footnotesJSON {
+                for note in definitions {
+                    if didTrim { break }
+                    let content = (note as? [String: Any])?["content"] ?? note
+                    _ = trimmed(content as? String ?? (content as? [String: Any])?["text"] as? String)
+                }
+                if markdownRebuildsFootnotes(stored, from: row.contentJSON) {
+                    result.markdownFootnotes += 1
+                } else {
+                    richFootnotes = true
+                    result.richFootnotes += 1
+                }
+                row.footnotesJSON = try LampPersonalFile.jsonFragment(writing.footnotes)
             }
         }
-        // Search indexes the wrapper, IDs and annotations too. Accept only
-        // the rebuild from the projected source, never arbitrary search text.
-        guard footnotes || summary || values["content_json"] != nil else { return values }
+        if didTrim { result.trimmed += 1 }
+        values["summary_json"] = row.summaryJSON.databaseValue
+        values["footnotes_json"] = row.footnotesJSON.databaseValue
+
+        // Compare the full rebuild, but count only search changes due to
+        // lost structure, even when the same writing also lost a wrapper.
+        guard didTrim || values["content_json"] != nil || structuredSummary != nil || definitions != nil
+        else { return values }
         let search = DevotionalEntry(row: row).searchText
-        if !LampExactID.same(entry.searchText, search) {
-            result.searchTextChanged += 1
-            values["search_text"] = search.databaseValue
+        values["search_text"] = search.databaseValue
+        if richSummary || richFootnotes {
+            if richSummary { row.summaryJSON = entry.summaryJson }
+            if richFootnotes { row.footnotesJSON = entry.footnotesJson }
+            if !LampExactID.same(DevotionalEntry(row: row).searchText, search) {
+                result.searchTextChanged += 1
+            }
         }
         return values
     }
@@ -672,7 +751,10 @@ extension PersonalConversionDryRun {
                     default: return (row[name] as String?) != nil
                     }
                 }
-                if populated(old) || populated(new) { result.add(.notKept) }
+                if populated(old) || populated(new) {
+                    result.add(.notKept)
+                    result.differingColumns.insert(name)
+                }
                 continue
             }
             if case .string(let a) = lhs.storage, case .string(let b) = rhs.storage {
@@ -680,19 +762,13 @@ extension PersonalConversionDryRun {
                 if name.hasSuffix("_json") {
                     // content_json can also hold unwrapped Markdown. Compare
                     // non-JSON text exactly. Keep array order and JSON types.
-                    if name == "content_json" && (!LampPortableDevotionalContent.isStructured(a)
-                                                   || !LampPortableDevotionalContent.isStructured(b)) {
-                        result.add(.json)
-                        continue
-                    }
-                    if let left = canonicalJSON(a), let right = canonicalJSON(b), left == right { continue }
-                    result.add(.json)
-                } else {
-                    result.add(.column)
+                    let markdown = name == "content_json" && (!LampPortableDevotionalContent.isStructured(a)
+                                                               || !LampPortableDevotionalContent.isStructured(b))
+                    if !markdown, let left = canonicalJSON(a), let right = canonicalJSON(b), left == right { continue }
                 }
-            } else if lhs != rhs {
-                result.add(name.hasSuffix("_json") ? .json : .column)
-            }
+            } else if lhs == rhs { continue }
+            result.add(name.hasSuffix("_json") ? .json : .column)
+            result.differingColumns.insert(name)
         }
     }
 
