@@ -113,7 +113,7 @@ final class PersonalConversionDryRunTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: spare), Data([1]))
     }
 
-    func testTrimmedWritingsIncludeBlankTitleAndJSONStrings() async throws {
+    func testTrimmedCountsEachWritingOnceAcrossFieldsAndJSONStrings() async throws {
         let store = try settled()
         try store.write { db in
             try db.execute(sql: """
@@ -135,6 +135,31 @@ final class PersonalConversionDryRunTests: XCTestCase {
         XCTAssertEqual(total.trimmed, 2)
         XCTAssertEqual(total.searchTextChanged, 0)
         XCTAssertTrue(lines.first?.publicText.contains(" trimmed=2 ") == true)
+    }
+
+    func testEmptyAndBlankFieldsDoNotCountAsTrimming() async throws {
+        let store = try settled()
+        try store.write { db in
+            try db.execute(sql: """
+                UPDATE devotional_entries SET title = '  ', subtitle = '', category = '',
+                    summary_json = '""', footnotes_json = '"   "' WHERE id = 'Cafe\u{301}'
+                """)
+        }
+        let reports = await (try diagnostic(store, kind: .devotional)).run { _ in }
+        let total = try XCTUnwrap(reports.first?.total)
+        XCTAssertEqual(total.differences, [:])
+        XCTAssertEqual(total.trimmed, 0)
+    }
+
+    func testBlankTagsDropOutBetweenNonemptyTags() async throws {
+        let store = try settled()
+        try store.write { db in
+            try db.execute(sql: "UPDATE devotional_entries SET tags = ',creation,,  , study ,' WHERE id = 'Café'")
+        }
+        let reports = await (try diagnostic(store, kind: .devotional)).run { _ in }
+        let total = try XCTUnwrap(reports.first?.total)
+        XCTAssertEqual(total.differences, [:])
+        XCTAssertEqual(total.trimmed, 1)
     }
 
     func testUntitledAndChangedWordsStillDifferAndLogOnlyColumnNames() async throws {
@@ -187,6 +212,47 @@ final class PersonalConversionDryRunTests: XCTestCase {
         XCTAssertEqual(total.richSummary, 1)
         XCTAssertEqual(total.searchTextChanged, 1)
         XCTAssertTrue(lines.first?.publicText.contains(" markdownFootnotes=1 ") == true)
+    }
+
+    func testMarkdownFootnotesMustMatchBothReadersExactly() async throws {
+        let store = try settled()
+        let cases = [
+            ("[^two words]: Note", "two words", "Note"),
+            ("Prose [^1]: Note", "1", "Note"),
+            ("[^1]:\nNote", "1", "Note"),
+            ("[^1]: Note", "1", " Note ")
+        ]
+        for (body, id, text) in cases {
+            let stored = try XCTUnwrap(StoredJSON.string([["id": id, "content": text]]))
+            try store.write { db in
+                try db.execute(sql: """
+                    UPDATE devotional_entries SET content_json = ?, footnotes_json = ? WHERE id = 'Café'
+                    """, arguments: [body, stored])
+            }
+            let reports = await (try diagnostic(store, kind: .devotional)).run { _ in }
+            let total = try XCTUnwrap(reports.first?.total)
+            XCTAssertEqual(total.differences, [:], body)
+            XCTAssertEqual(total.markdownFootnotes, 0, body)
+            XCTAssertEqual(total.richFootnotes, 1, body)
+        }
+    }
+
+    func testEmptyFootnotesAndDefinitionsInReverseReferenceOrder() async throws {
+        let store = try settled()
+        try store.write { db in
+            try db.execute(sql: """
+                UPDATE devotional_entries SET footnotes_json = '[]' WHERE id = 'Café';
+                UPDATE devotional_entries SET content_json = 'Read.[^b][^a]' || char(10) ||
+                    '[^a]: First' || char(10) || '[^b]: Second',
+                    footnotes_json = '[{"id":"a","content":"First"},{"id":"b","content":"Second"}]'
+                WHERE id = 'Cafe\u{301}'
+                """)
+        }
+        let reports = await (try diagnostic(store, kind: .devotional)).run { _ in }
+        let total = try XCTUnwrap(reports.first?.total)
+        XCTAssertEqual(total.differences, [:])
+        XCTAssertEqual(total.markdownFootnotes, 1)
+        XCTAssertEqual(total.richFootnotes, 0)
     }
 
     func testMarkdownMustRebuildTheWordsAndCannotHideLostSummaryAnnotations() async throws {
