@@ -787,6 +787,11 @@ final class HighlightPanelModel: ObservableObject {
         return themes.first { $0.highlightColor == color && $0.highlightStyle == style }
     }
 
+    static func saveErrorMessage(_ error: Error) -> String {
+        if error is ModuleDatabase.PersonalWriteError { return error.localizedDescription }
+        return "Couldn’t save the highlight. \(error.localizedDescription)"
+    }
+
     func apply(color: HighlightColor, style: HighlightStyle) {
         highlightError = nil
         guard !creatingSet else { return }
@@ -804,7 +809,7 @@ final class HighlightPanelModel: ObservableObject {
             do {
                 show(try manager.mark(spans, style: style, color: color, to: target, replacing: rows))
             } catch {
-                highlightError = "Couldn’t save the highlight. \(error.localizedDescription)"
+                highlightError = Self.saveErrorMessage(error)
             }
             return
         }
@@ -818,7 +823,7 @@ final class HighlightPanelModel: ObservableObject {
                 themes = Self.themes(setId: resolved.setId)
                 show(try await manager.mark(spans, style: style, color: color, to: resolved))
             } catch {
-                highlightError = "Couldn’t save the highlight. \(error.localizedDescription)"
+                highlightError = Self.saveErrorMessage(error)
             }
         }
     }

@@ -12,6 +12,7 @@ final class HighlightStoreTests: XCTestCase {
 
     private class Probe: ModuleDatabase {
         var refuse = false
+        var failOnRead: Int?
         override func getHighlight(id: Int64) throws -> HighlightEntry? {
             XCTAssertFalse(Thread.isMainThread)
             return try super.getHighlight(id: id)
@@ -21,7 +22,7 @@ final class HighlightStoreTests: XCTestCase {
         override func read<T>(_ block: (Database) throws -> T) throws -> T {
             XCTAssertFalse(Thread.isMainThread)
             reads += 1
-            if refuse { throw HighlightError.noActiveSet }
+            if refuse || reads == failOnRead { throw HighlightError.noActiveSet }
             return try super.read { db in
                 XCTAssertTrue(db.isInsideTransaction)
                 return try block(db)
@@ -49,16 +50,33 @@ final class HighlightStoreTests: XCTestCase {
         return store
     }
 
-    func testPassageUsesOneSnapshotAndOnlyReadsTheSelectedMarks() async throws {
+    func testPassageUsesOneSnapshotForAllSetsMarksAndThemes() async throws {
         let database = try fixture()
         let passage = try await HighlightStore(database: database).passage(
-            translation: "DEMO", chapters: [first, second], activeSetId: "b"
+            translation: "DEMO", chapters: [first, second]
         )
         XCTAssertEqual(database.reads, 1)
         XCTAssertEqual(passage.sets.map(\.id), ["a", "b"])
-        XCTAssertNil(passage.marks[LampExactID("a")])
+        XCTAssertEqual(passage.marks[LampExactID("a")]?[1001001]?.map(\.sc), [2])
         XCTAssertEqual(passage.marks[LampExactID("b")]?[1002001]?.map(\.sc), [1])
         XCTAssertEqual(passage.themes[LampExactID("a")]?.map(\.name), ["a"])
+    }
+
+    func testProbeCountsBothThemeAccessors() async throws {
+        let database = try fixture()
+        try await Task.detached {
+            _ = try database.getHighlightThemes(setId: "a")
+            XCTAssertEqual(database.reads, 1)
+            _ = try database.getAllHighlightThemes()
+            XCTAssertEqual(database.reads, 2)
+        }.value
+    }
+
+    func testClaimMessageAlreadyExplainsTheFailedSave() {
+        let claim = ModuleDatabase.PersonalWriteError.claimed(.highlights)
+        XCTAssertEqual(HighlightPanelModel.saveErrorMessage(claim), claim.localizedDescription)
+        let other = HighlightError.noActiveSet
+        XCTAssertEqual(HighlightPanelModel.saveErrorMessage(other), "Couldn’t save the highlight. \(other.localizedDescription)")
     }
 
     func testFirstPublishedPassageAlreadyHasItsMarks() async throws {
@@ -99,45 +117,158 @@ final class HighlightStoreTests: XCTestCase {
         }
     }
 
-    @MainActor private final class Imports {
+    /// Interleave imports and edits after the snapshot, before publication.
+    /// Keep the number of changes finite even if the retry bound regresses.
+    @MainActor private final class Reads {
         weak var manager: HighlightManager?
-        var reads = 0
+        var count = 0
+        var action: @MainActor (Int, HighlightManager) async throws -> Void = { _, _ in }
 
         func afterRead() async {
-            reads += 1
-            // Finite even if the reader loses its bound.
-            guard reads <= 4, let manager else { return }
-            if reads == 3 {
-                do {
-                    try manager.addHighlight(ref: 1001001, startChar: 6, endChar: 8, style: .highlight,
-                                             color: .pink, to: .init(setId: "a", translationId: "DEMO"))
-                } catch { XCTFail("\(error)") }
-            }
-            await manager.reloadAfterExternalChange()
+            count += 1
+            guard let manager else { return }
+            do { try await action(count, manager) }
+            catch { XCTFail("After read \(count): \(error)") }
         }
     }
 
     func testContinuousImportsLetTheReaderPublishThenCatchUp() async throws {
-        let imports = Imports()
-        let manager = HighlightManager(database: try fixture()) { await imports.afterRead() }
-        imports.manager = manager
+        let store = try fixture()
+        let reads = Reads()
+        let manager = HighlightManager(database: store) { await reads.afterRead() }
+        reads.manager = manager
+        reads.action = { count, manager in
+            if count == 3 {
+                try store.saveHighlight(HighlightEntry(setId: "a", ref: 1001001, sc: 6, ec: 8))
+            }
+            if count <= 4 { await manager.reloadAfterExternalChange() }
+        }
         await manager.loadHighlights(forChapters: [first], translation: "DEMO")
-        XCTAssertEqual(imports.reads, 3)
+        XCTAssertEqual(reads.count, 3)
         XCTAssertEqual(manager.getHighlights(for: 1001001).map(\.sc), [2])
         await manager.pendingReload?.value
         XCTAssertEqual(manager.getHighlights(for: 1001001).map(\.sc), [2, 6])
     }
 
-    func testSwitchingSetsLoadsMarksOnDemandAndKeepsThemesAvailable() async throws {
+    func testLocalMarkAfterTwoImportsIsPresentAtPublication() async throws {
+        let reads = Reads()
+        let manager = HighlightManager(database: try fixture()) { await reads.afterRead() }
+        reads.manager = manager
+        await manager.loadHighlights(forChapters: [first], translation: "DEMO")
+        reads.count = 0
+        reads.action = { count, manager in
+            if count <= 2 { await manager.reloadAfterExternalChange() }
+            if count == 3 {
+                try manager.addHighlight(ref: 1001001, startChar: 6, endChar: 8, style: .highlight,
+                                         color: .pink, to: manager.target)
+            }
+        }
+        await manager.loadSetsForTranslation("DEMO", chapters: [first])
+        XCTAssertEqual(manager.getHighlights(for: 1001001).map(\.sc), [2, 6])
+        XCTAssertEqual(reads.count, 4)
+    }
+
+    func testSetCreatedAfterTwoImportsStaysSelectedAtPublication() async throws {
+        let reads = Reads()
+        let manager = HighlightManager(database: try fixture()) { await reads.afterRead() }
+        reads.manager = manager
+        var created: String?
+        reads.action = { count, manager in
+            if count <= 2 { await manager.reloadAfterExternalChange() }
+            if count == 3 { created = try await manager.createHighlightSet(name: "new").id }
+        }
+        await manager.loadHighlights(forChapters: [first], translation: "DEMO")
+        let id = try XCTUnwrap(created)
+        XCTAssertEqual(manager.activeSetId, id)
+        XCTAssertTrue(manager.availableSets.contains { $0.id == id })
+        XCTAssertEqual(reads.count, 4)
+        manager.beginTranslation("OTHER")
+        let remembered = try await manager.resolved(.init(setId: nil, translationId: "DEMO"))
+        XCTAssertEqual(remembered.setId, id)
+    }
+
+    func testLocalEditsLeaveBothImportRestartsAvailable() async throws {
+        let reads = Reads()
+        let manager = HighlightManager(database: try fixture()) { await reads.afterRead() }
+        reads.manager = manager
+        await manager.loadHighlights(forChapters: [first], translation: "DEMO")
+        reads.count = 0
+        reads.action = { count, manager in
+            switch count {
+            case 1: manager.selectSet("b")
+            case 2: manager.changeTheme(try XCTUnwrap(manager.themes(for: "b").first), removing: true)
+            case 3, 4: await manager.reloadAfterExternalChange()
+            case 5: try manager.removeHighlight(XCTUnwrap(manager.getHighlights(for: 1001001).first))
+            default: break
+            }
+        }
+        await manager.loadSetsForTranslation("DEMO", chapters: [first])
+        XCTAssertEqual(reads.count, 6)
+        XCTAssertEqual(manager.activeSetId, "b")
+        XCTAssertTrue(manager.themes(for: "b").isEmpty)
+        XCTAssertFalse(manager.hasHighlights(for: 1001001))
+        XCTAssertNil(manager.pendingReload)
+    }
+
+    func testRetiredLoadRefreshesTheChaptersStillShown() async throws {
+        let store = try fixture()
+        let reads = Reads()
+        let manager = HighlightManager(database: store) { await reads.afterRead() }
+        reads.manager = manager
+        await manager.loadHighlights(forChapters: [first], translation: "DEMO")
+        reads.action = { count, manager in
+            guard count == 2 else { return }
+            try store.saveHighlight(HighlightEntry(setId: "a", ref: 1001001, sc: 6, ec: 8))
+            await manager.reloadAfterExternalChange()
+        }
+        await manager.loadHighlights(forChapters: [second], translation: "DEMO") { reads.count < 2 }
+        await manager.pendingReload?.value
+        XCTAssertEqual(manager.getHighlights(for: 1001001).map(\.sc), [2, 6])
+    }
+
+    func testFailedReadAfterTwoImportsSchedulesARefresh() async throws {
+        let store = try fixture()
+        store.failOnRead = 3
+        let reads = Reads()
+        let manager = HighlightManager(database: store) { await reads.afterRead() }
+        reads.manager = manager
+        reads.action = { count, manager in
+            if count <= 2 { await manager.reloadAfterExternalChange() }
+        }
+        await manager.loadHighlights(forChapters: [first], translation: "DEMO")
+        XCTAssertTrue(manager.loadFailed)
+        await manager.pendingReload?.value
+        XCTAssertFalse(manager.loadFailed)
+        XCTAssertTrue(manager.hasHighlights(for: 1001001))
+    }
+
+    func testUncachedMarksBoundImportsButRetryALocalEdit() async throws {
+        let store = try fixture()
+        let reads = Reads()
+        // A captured target can outlive its translation. No passage is showing.
+        let target = HighlightManager.Target(setId: "a", translationId: "DEMO")
+        let manager = HighlightManager(database: store) { await reads.afterRead() }
+        reads.manager = manager
+        reads.action = { count, manager in
+            if count == 3 {
+                try manager.addHighlight(ref: 1001001, startChar: 6, endChar: 8, style: .highlight,
+                                         color: .pink, to: target)
+            }
+            if count <= 5 { await manager.reloadAfterExternalChange() }
+        }
+        try await manager.mark([.init(ref: 1001001, sc: 0, ec: 10)], style: .highlight, color: .green, to: target)
+        XCTAssertEqual(reads.count, 4)
+        let saved = try await Task.detached { try store.getHighlights(setId: "a", ref: 1001001) }.value
+        XCTAssertEqual(saved.map(\.sc), [0])
+    }
+
+    func testSwitchingSetsShowsMarksAndEditsImmediately() async throws {
         let store = try fixture()
         let manager = HighlightManager(database: store)
         await manager.loadHighlights(forChapters: [first, second], translation: "DEMO")
         XCTAssertEqual(manager.getHighlights(for: 1001001).map(\.setId), ["a"])
         XCTAssertFalse(manager.hasHighlights(for: 1002001))
         manager.selectSet("b")
-        XCTAssertFalse(manager.hasHighlights(for: 1001001))
-        XCTAssertEqual(manager.themes(for: "b").map(\.name), ["b"])
-        await manager.pendingReload?.value
         XCTAssertEqual(manager.getHighlights(for: 1001001).map(\.setId), ["b"])
         XCTAssertEqual(manager.getHighlights(for: 1002001).map(\.sc), [1])
         XCTAssertEqual(manager.themes(for: "b").map(\.name), ["b"])
@@ -146,11 +277,11 @@ final class HighlightStoreTests: XCTestCase {
         XCTAssertEqual(manager.getHighlights(for: 1002001).last?.id, try XCTUnwrap(added.id))
         try manager.updateHighlight(added, newSc: 6, newEc: 8)
         manager.selectSet("a")
-        await manager.pendingReload?.value
         XCTAssertFalse(manager.hasHighlights(for: 1002001))
         manager.selectSet("b")
-        await manager.pendingReload?.value
         XCTAssertEqual(manager.getHighlights(for: 1002001).map(\.sc), [1, 6])
+        XCTAssertNil(manager.pendingReload)
+        XCTAssertEqual(store.reads, 1)
         try manager.removeHighlight(added)
         XCTAssertEqual(manager.getHighlights(for: 1002001).map(\.sc), [1])
         manager.changeTheme(try XCTUnwrap(manager.themes(for: "b").first), removing: true)

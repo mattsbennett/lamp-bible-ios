@@ -24,7 +24,7 @@ class HighlightManager: ObservableObject {
         didSet {
             UserDefaults.standard.set(highlightsHidden, forKey: "highlightsHidden")
             if oldValue && !highlightsHidden && loadFailed {
-                Task { await reloadAfterExternalChange() }
+                Task { await reloadShownChapters() }
             }
         }
     }
@@ -63,7 +63,9 @@ class HighlightManager: ObservableObject {
     private var passage = HighlightStore.Passage()
     private var shownChapters: [Chapter] = []
     private var loadGeneration = 0
-    private var editGeneration = 0
+    private var localGeneration = 0
+    private var externalGeneration = 0
+    private static let maxExternalRestarts = 2
     private var needsReload = true
     private(set) var loadFailed = false
     private var loading = false
@@ -142,8 +144,15 @@ class HighlightManager: ObservableObject {
         needsReload = true
     }
 
-    /// A newer navigation supersedes a read. A local edit or sync
-    /// during it requires a fresh snapshot of the same destination.
+    /// Sync can finish a module on every read. Only imports can use up
+    /// the two restarts. A snapshot predating a local edit is never safe.
+    private func shouldRestart(local: Int, external: Int, remaining: inout Int) -> Bool {
+        if local != localGeneration { return true }
+        guard external != externalGeneration, remaining > 0 else { return false }
+        remaining -= 1
+        return true
+    }
+
     func loadSetsForTranslation(_ translationId: String, chapters: [Chapter] = [],
                                 isCurrent: () -> Bool = { true }) async {
         guard isCurrent() else { return }
@@ -154,19 +163,28 @@ class HighlightManager: ObservableObject {
         defer {
             if generation == loadGeneration { loading = false }
         }
-        // Sync can finish a module on every read. After two restarts,
-        // let the reader draw and catch up outside its first frame.
-        var restarts = 2
+        var remaining = Self.maxExternalRestarts
         var retried = false
-        while isCurrent() && generation == loadGeneration {
-            let edits = editGeneration
-            let loaded: HighlightStore.Passage
+        while true {
+            let local = localGeneration
+            let external = externalGeneration
+            let result: Result<HighlightStore.Passage, Error>
             do {
-                loaded = try await store.passage(translation: translationId, chapters: chapters, activeSetId: activeSetId)
+                result = .success(try await store.passage(translation: translationId, chapters: chapters))
             } catch {
-                guard isCurrent(), generation == loadGeneration else { return }
-                if restarts > 0 && (!retried || edits != editGeneration) {
-                    restarts -= 1
+                result = .failure(error)
+            }
+            guard generation == loadGeneration else { return }
+            guard isCurrent() else {
+                // Navigation can retire this read without starting another.
+                if needsReload && !shownChapters.isEmpty { scheduleReload() }
+                return
+            }
+            if shouldRestart(local: local, external: external, remaining: &remaining) { continue }
+
+            switch result {
+            case .failure(let error):
+                if remaining > 0 && !retried {
                     retried = true
                     continue
                 }
@@ -179,28 +197,26 @@ class HighlightManager: ObservableObject {
                     passage = .init()
                     highlightsByVerse = [:]
                 }
-                return
+                // A fresh load has its own retry. A persistent read error
+                // without further imports must not queue itself forever.
+                if remaining == 0 { scheduleReload() }
+            case .success(let loaded):
+                shownChapters = chapters
+                passage = loaded
+                loadFailed = false
+                needsReload = external != externalGeneration
+                availableSets = loaded.sets
+                let key = Self.translationKey(translationId)
+                if !availableSets.contains(where: { LampExactID.same($0.id, firstSetIDs[key]) }) {
+                    firstSetIDs[key] = availableSets.first?.id
+                }
+                if !availableSets.contains(where: { LampExactID.same($0.id, activeSetId) }) {
+                    activeSetId = availableSets.first?.id
+                }
+                showActiveSet()
+                themesChanged()
+                if needsReload { scheduleReload() }
             }
-            guard isCurrent(), generation == loadGeneration else { return }
-            if edits != editGeneration && restarts > 0 {
-                restarts -= 1
-                continue
-            }
-            shownChapters = chapters
-            passage = loaded
-            loadFailed = false
-            needsReload = edits != editGeneration
-            availableSets = loaded.sets
-            let key = Self.translationKey(translationId)
-            if !availableSets.contains(where: { LampExactID.same($0.id, firstSetIDs[key]) }) {
-                firstSetIDs[key] = availableSets.first?.id
-            }
-            if !availableSets.contains(where: { LampExactID.same($0.id, activeSetId) }) {
-                activeSetId = availableSets.first?.id
-            }
-            showActiveSet()
-            themesChanged()
-            if needsReload { scheduleReload() }
             return
         }
     }
@@ -221,7 +237,7 @@ class HighlightManager: ObservableObject {
             print("[HighlightManager] Could not change theme: \(error)")
             return
         }
-        editGeneration &+= 1
+        localGeneration &+= 1
         let key = LampExactID(theme.setId)
         var entries = passage.themes[key] ?? []
         entries.removeAll { LampExactID.same($0.id, theme.id) }
@@ -258,7 +274,7 @@ class HighlightManager: ObservableObject {
         let previousSet = activeSetId
         let set = try await store.makeSet(name: name, description: description, translationId: translationId)
         let key = Self.translationKey(translationId)
-        editGeneration &+= 1
+        localGeneration &+= 1
         if forFirstHighlight || firstSetIDs[key] == nil { firstSetIDs[key] = set.id }
 
         if currentTranslationId.map(Self.translationKey) == key {
@@ -292,7 +308,7 @@ class HighlightManager: ObservableObject {
     func deleteHighlightSet(id: String) async throws {
         guard let set = try await store.deleteSet(id: id) else { return }
         let moduleId = set.moduleId
-        editGeneration &+= 1
+        localGeneration &+= 1
         let key = Self.translationKey(set.translationId)
         if LampExactID.same(firstSetIDs[key], id) { firstSetIDs[key] = nil }
 
@@ -304,7 +320,7 @@ class HighlightManager: ObservableObject {
             )
         }
 
-        await reloadAfterExternalChange()
+        await reloadShownChapters()
     }
 
     struct Chapter: Equatable {
@@ -330,7 +346,11 @@ class HighlightManager: ObservableObject {
     }
 
     func reloadAfterExternalChange() async {
-        editGeneration &+= 1
+        externalGeneration &+= 1
+        await reloadShownChapters()
+    }
+
+    private func reloadShownChapters() async {
         needsReload = true
         // The in-flight reader will retry or schedule the refresh.
         guard !loading, let translation = currentTranslationId else { return }
@@ -416,7 +436,7 @@ class HighlightManager: ObservableObject {
     }
 
     private func edit(setId: String, ref: Int, _ change: (inout [HighlightEntry]) -> Void) {
-        editGeneration &+= 1
+        localGeneration &+= 1
         let key = LampExactID(setId)
         guard var rows = cachedMarks(for: Target(setId: setId, translationId: nil), refs: [ref]) else { return }
         var entries = rows[ref] ?? []
@@ -438,11 +458,13 @@ class HighlightManager: ObservableObject {
 
     private func marks(for target: Target, refs: [Int]) async throws -> [Int: [HighlightEntry]] {
         guard let setId = target.setId else { throw HighlightError.noActiveSet }
+        var remaining = Self.maxExternalRestarts
         while true {
             if let rows = cachedMarks(for: target, refs: refs) { return rows }
-            let edits = editGeneration
+            let local = localGeneration
+            let external = externalGeneration
             let rows = try await store.marks(setId: setId, refs: Set(refs))
-            if edits == editGeneration { return rows }
+            if !shouldRestart(local: local, external: external, remaining: &remaining) { return rows }
         }
     }
 
@@ -604,13 +626,10 @@ class HighlightManager: ObservableObject {
     /// Select active set and save preference
     func selectSet(_ setId: String?) {
         guard !LampExactID.same(setId, activeSetId) else { return }
-        editGeneration &+= 1
+        localGeneration &+= 1
         activeSetId = setId
         showActiveSet()
         savePreferences()
-        guard let setId, !shownChapters.isEmpty, passage.marks[LampExactID(setId)] == nil else { return }
-        needsReload = true
-        if !loading { scheduleReload() }
     }
 }
 
