@@ -53,6 +53,7 @@ struct LibraryConversion {
     final class Gate: Sendable {
         private struct State {
             var converting: ModuleType?
+            var retryAfter: [ModuleType: ContinuousClock.Instant] = [:]
             var edits: [ModuleType: Int] = [:]
         }
         private let state = OSAllocatedUnfairLock(initialState: State())
@@ -68,11 +69,20 @@ struct LibraryConversion {
             state.withLock { $0.edits[kind, default: 0] -= 1 }
         }
 
-        func begin(_ kind: ModuleType) throws {
+        func begin(_ kind: ModuleType, at now: ContinuousClock.Instant = .now) throws {
             try state.withLock {
+                if let retry = $0.retryAfter[kind] {
+                    guard now >= retry else { throw Failure.coolingDown }
+                    $0.retryAfter[kind] = nil
+                }
                 guard $0.converting == nil, $0.edits[kind, default: 0] == 0 else { throw SyncError.alreadyRunning }
                 $0.converting = kind
             }
+        }
+
+        // Keep the kind locked until the caller has also cleaned up its scratch files.
+        func coolDown(_ kind: ModuleType, until retry: ContinuousClock.Instant) {
+            state.withLock { $0.retryAfter[kind] = retry }
         }
 
         func end() { state.withLock { $0.converting = nil } }
@@ -80,11 +90,11 @@ struct LibraryConversion {
 
     enum Step: Equatable {
         case preflight, installed(String), staged(String), pruned, checked, beforeFlip, beforeCommit, committed, notified
-        case placingMedia([String])
+        case placingMedia([String]), beforeInstall(String)
     }
 
     enum Failure: Error {
-        case blocked, changed, identity, incomplete, counts, expired, unsupported
+        case blocked, changed, identity, incomplete, counts, expired, unsupported, coolingDown
     }
 
     struct Server {
@@ -127,6 +137,8 @@ struct LibraryConversion {
     var logMedia: (LibraryConversionPreflight.LogLine) -> Void = { $0.write() }
     var availableBytes: (URL) -> Int64? = LibraryConversionPreflight.capacity(at:)
     var logBlocker: (LibraryConversionPreflight.LogLine) -> Void = { $0.write() }
+    var logDeferred: (LibraryConversionPreflight.LogLine) -> Void = { $0.write() }
+    var onRebuildCheck: @Sendable () -> Void = {}
     var hook: (Step) throws -> Void = { _ in }
     var clock: @Sendable () -> ContinuousClock.Instant = { .now }
     var sleepUntil: @Sendable (ContinuousClock.Instant) async throws -> Void = { try await Task.sleep(until: $0) }
@@ -160,21 +172,32 @@ struct LibraryConversion {
         await run(Server(source: source, storage: storage, manifest: manifest))
     }
 
+    private struct Progress {
+        var moduleID: String?
+        var staged = 0
+        var total = 0
+    }
+
     @concurrent func run(_ server: Server?) async {
         guard !kinds.isEmpty else { return }
         let deadline = makeDeadline()
         for kind in kinds where !database.isClaimed(kind) {
             guard !Task.isCancelled, clock() < deadline.instant else { return }
+            var progress = Progress()
             do {
-                try await convert(kind, server: server, deadline: deadline)
-            } catch Failure.blocked {
-                // Preflight logged the blocker.
+                try await convert(kind, server: server, deadline: deadline, progress: &progress)
+            } catch Failure.blocked, Failure.coolingDown {
+                // Already logged when blocked.
+            } catch Failure.expired where !Task.isCancelled {
+                logDeferred(.init(publicText: "Library conversion \(kind.rawValue) continues: staged=\(progress.staged) of \(progress.total)"))
             } catch ModuleRebuild.Failure.notRebuildable(let kind, let id, let column) {
                 // The source changed after preflight. Leave the whole kind unclaimed.
                 logBlocker(.init(publicText: "Library conversion \(kind.rawValue) blocked: notRebuildable \(column)",
                                  moduleID: id))
             } catch {
-                Logger().error("Library conversion \(kind.rawValue, privacy: .public) deferred: \(PhoneLibrary.errorCase(error), privacy: .public)")
+                let reason = PhoneLibrary.errorCase(Task.isCancelled ? CancellationError() : error)
+                logDeferred(.init(publicText: "Library conversion \(kind.rawValue) deferred: \(reason)",
+                                  moduleID: progress.moduleID))
             }
         }
     }
@@ -188,15 +211,17 @@ struct LibraryConversion {
         let clock: @Sendable () -> ContinuousClock.Instant
         let sleepUntil: @Sendable (ContinuousClock.Instant) async throws -> Void
 
-        func check() throws {
+        @discardableResult func check() throws -> ContinuousClock.Instant {
             try Task.checkCancellation()
-            guard clock() < instant else { throw Failure.expired }
+            let now = clock()
+            guard now < instant else { throw Failure.expired }
+            return now
         }
 
         /// The group joins both children before the scratch folder or the gate
         /// can be released. A store that ignores cancellation therefore holds
         /// the gate until it returns, even after the deadline.
-        func remote<Value: Sendable>(_ call: @escaping () async throws -> Value) async throws -> Value {
+        func remote<Value: Sendable>(_ call: @escaping @Sendable () async throws -> Value) async throws -> Value {
             let value = try await withThrowingTaskGroup(of: Value.self) { group in
                 group.addTask {
                     try check()
@@ -229,7 +254,9 @@ struct LibraryConversion {
         }
         guard !expected.isEmpty else { return [:] }
         let folder = report.kind.libraryFolder + "/"
-        let items = try await deadline.remote { try await server.storage.list(directory: folder) } ?? []
+        let items = try await deadline.remote { [storage = server.storage] in
+            try await storage.list(directory: folder)
+        } ?? []
         var files: [LampExactID: LampSyncRemoteEntry] = [:]
         for item in items where !item.isDirectory {
             try deadline.check()
@@ -255,9 +282,9 @@ struct LibraryConversion {
     }
 
     private func convert(
-        _ kind: ModuleType, server: Server?, deadline: Deadline
+        _ kind: ModuleType, server: Server?, deadline: Deadline, progress: inout Progress
     ) async throws {
-        try database.conversionGate.begin(kind)
+        try database.conversionGate.begin(kind, at: clock())
         defer { database.conversionGate.end() }
         try ModuleRebuild.clearTemporaryFiles()
         let source = server?.source
@@ -265,6 +292,7 @@ struct LibraryConversion {
         guard var report = try LibraryConversionPreflight.read(
             database, kind: kind, source: source, availableBytes: availableBytes(database.fileURL)
         ).first else { throw Failure.unsupported }
+        progress.total = report.count
         try requireClear(report)
         var note = try load()
         let installed = try await library.installedModuleFiles()
@@ -303,6 +331,7 @@ struct LibraryConversion {
         var planned: [Entry] = []
         for module in report.modules {
             try deadline.check()
+            progress.moduleID = module.id
             guard let path = module.path else { throw Failure.changed }
             let record = source.flatMap { records?.record(path, in: $0) }
             let revision = record?.installedRevision
@@ -313,7 +342,9 @@ struct LibraryConversion {
                 let member = server.manifest.entry(at: path)
                 var listed = remote.revision ?? (member?.isMember == true ? member?.revision : nil)
                 if listed == nil {
-                    listed = try await deadline.remote { try await server.storage.revision(path: path) }
+                    listed = try await deadline.remote { [storage = server.storage] in
+                        try await storage.revision(path: path)
+                    }
                 }
                 guard let revision, LampSyncConditionalWrite.namesSameRevision(listed, revision) else {
                     logBlocker(.init(publicText: "Library conversion \(kind.rawValue) blocked: waitingForRevision",
@@ -332,6 +363,7 @@ struct LibraryConversion {
             let fingerprint = try database.read { try ConversionInventory.fingerprint(kind, id: module.id, in: $0) }
             planned.append(Entry(id: module.id, path: path, endpoint: source.map(endpoint), recorded: record != nil,
                                  revision: revision, method: method, fingerprint: fingerprint, digest: ""))
+            progress.moduleID = nil
         }
         try hook(.preflight)
         var staged: [Entry] = []
@@ -349,8 +381,12 @@ struct LibraryConversion {
             identities[LampExactID(file.module.id)] = identity
             return digest
         }
+        // The pass budget gates starts. Let one slow module finish and
+        // record its digest so the next pass can move on to the next file.
         for var entry in planned {
+            progress.staged = staged.count
             try deadline.check()
+            progress.moduleID = entry.id
             if let cached = note.entries[kind.rawValue]?.first(where: {
                 LampExactID.same($0.path, entry.path) && LampExactID.same($0.id, entry.id) &&
                 $0.endpoint == entry.endpoint && $0.recorded == entry.recorded &&
@@ -365,15 +401,19 @@ struct LibraryConversion {
                     note.replace(entry, kind: kind)
                     try save(note)
                 }
+                progress.moduleID = nil
                 continue
             }
+            // Checking a stale cached file can itself consume the budget.
+            let start = try deadline.check()
             if let server, entry.method == .fetched {
-                try await fetch(entry, kind: kind, server: server, deadline: deadline)
+                try await fetch(entry, kind: kind, server: server, start: start, budget: deadline)
             } else {
                 try await ModuleRebuild.withDatabase(
-                    kind: kind, moduleID: entry.id, from: database.fileURL, checkDeadline: { try deadline.check() }
+                    kind: kind, moduleID: entry.id, from: database.fileURL, onCopyCheck: onRebuildCheck
                 ) {
-                    try deadline.check()
+                    try hook(.beforeInstall(entry.id))
+                    try Task.checkCancellation()
                     _ = try await library.installReporting(compiledDatabaseAt: $0)
                 }
             }
@@ -386,12 +426,20 @@ struct LibraryConversion {
             note.replace(entry, kind: kind)
             try save(note)
             try hook(.staged(entry.id))
+            let finish = clock()
+            if finish >= deadline.instant {
+                logDeferred(.init(publicText: "Library conversion \(kind.rawValue) ran over: seconds=\(start.duration(to: finish).components.seconds)",
+                                  moduleID: entry.id))
+            }
+            progress.moduleID = nil
         }
 
-        try deadline.check()
+        // Once everything is staged the claim must be able to finish this pass.
+        try Task.checkCancellation()
         // Core records plan removals in the library's UserData.sqlite.
         // The phone reads and syncs selection and progress from UserData/user.db.
         for extra in extras {
+            try Task.checkCancellation()
             guard database.generation == generation,
                   try LampFileIdentity(regularFileAt: extra.fileURL) == extraIdentities[LampExactID(extra.module.id)]
             else { throw Failure.changed }
@@ -406,15 +454,17 @@ struct LibraryConversion {
         let files = try phone.installedModules().filter { $0.module.kind == kind }
         guard files.count == staged.count else { throw Failure.incomplete }
         for entry in staged {
-            try deadline.check()
+            progress.moduleID = entry.id
+            try Task.checkCancellation()
             guard let installed = file(entry.id, kind, in: files),
                   try LampFileIdentity(regularFileAt: installed.fileURL) == identities[LampExactID(entry.id)]
             else { throw Failure.incomplete }
             try ConversionInventory.checkCounts(in: database, phone: phone, kind: kind, id: entry.id)
         }
+        progress.moduleID = nil
         try hook(.checked)
-        try deadline.check()
         try hook(.beforeFlip)
+        try Task.checkCancellation()
         try flip(kind, staged, source: source, generation: generation)
         try hook(.committed)
         await notify(kind)
@@ -436,17 +486,37 @@ struct LibraryConversion {
         }
     }
 
-    private func fetch(_ entry: Entry, kind: ModuleType, server: Server, deadline: Deadline) async throws {
+    private func fetch(
+        _ entry: Entry, kind: ModuleType, server: Server, start: ContinuousClock.Instant, budget: Deadline
+    ) async throws {
+        // The longest store timeout is five minutes. Race only the read:
+        // local work after it has returned is limited by cancellation alone.
+        let backstop = Deadline(instant: start + .seconds(300), clock: clock, sleepUntil: sleepUntil)
         try await LampSyncScratchFile.with { scratch in
             let folder = scratch.deletingLastPathComponent()
             let archive = scratch.appendingPathExtension("lamp")
-            let body = try await deadline.remote { try await server.storage.read(path: entry.path, into: archive) }
-            guard let body, let revision = entry.revision,
-                  LampSyncConditionalWrite.namesSameRevision(body.revision, revision)
-            else { throw Failure.changed }
+            do {
+                let body = try await backstop.remote { [storage = server.storage] in
+                    try await storage.read(path: entry.path, into: archive)
+                }
+                guard let body, let revision = entry.revision,
+                      LampSyncConditionalWrite.namesSameRevision(body.revision, revision)
+                else { throw Failure.changed }
+            } catch {
+                try Task.checkCancellation()
+                let now = clock()
+                guard now >= budget.instant else { throw error }
+                let seconds = start.duration(to: now).components.seconds
+                let retryAfter = 3600
+                database.conversionGate.coolDown(kind, until: now + .seconds(retryAfter))
+                logBlocker(.init(publicText: "Library conversion \(kind.rawValue) blocked: fetchTimedOut seconds=\(seconds) retryAfter=\(retryAfter)",
+                                 moduleID: entry.id))
+                throw Failure.blocked
+            }
             // Canonical read-only .lamp files cannot use a filename fallback.
             // Inspect on disk so media preparation can use the same unpack.
             try LampZlib.decompress(fileAt: archive, to: scratch, maximumBytes: LampZlib.largestModule)
+            try Task.checkCancellation()
             let content = try LampPortableModuleInspector.inspect(databaseAt: scratch)
             guard content.kind == kind, LampExactID.same(content.id, entry.id),
                   LampSyncModuleFiles.matchesContentIdentity(listedID: entry.id, contentID: content.id, isNotes: false)
@@ -458,6 +528,7 @@ struct LibraryConversion {
                 logBlocker(.init(publicText: "Library conversion book blocked: editableBook", moduleID: entry.id))
                 throw Failure.blocked
             }
+            try Task.checkCancellation()
             let prepared = try LampModuleMedia.prepare(
                 databaseAt: scratch, moduleID: entry.id, kind: kind,
                 stagingFolder: folder.appendingPathComponent("media"),
@@ -465,7 +536,8 @@ struct LibraryConversion {
             )
             guard let stripped = prepared.strippedDatabaseURL else {
                 try FileManager.default.removeItem(at: scratch)
-                try deadline.check()
+                try hook(.beforeInstall(entry.id))
+                try Task.checkCancellation()
                 _ = try await library.installReporting(from: archive)
                 return
             }
@@ -473,6 +545,7 @@ struct LibraryConversion {
             do {
                 let paths = server.manifest.paths.sorted()
                 try hook(.placingMedia(paths))
+                try Task.checkCancellation()
                 let report = try ModuleSyncManager.forPass(in: database).placeCarriedMedia(
                     prepared, of: entry.id, type: kind, libraryPaths: paths,
                     stagingFolder: folder.appendingPathComponent("placing"), placed: &placed
@@ -487,7 +560,8 @@ struct LibraryConversion {
                     logMedia(.init(publicText: "Library conversion pictures skipped: \(report.skippedForKind)",
                                    moduleID: entry.id))
                 }
-                try deadline.check()
+                try hook(.beforeInstall(entry.id))
+                try Task.checkCancellation()
                 _ = try await library.installReporting(compiledDatabaseAt: stripped)
             } catch {
                 placed.forEach { $0.removeIfStillHere() }
