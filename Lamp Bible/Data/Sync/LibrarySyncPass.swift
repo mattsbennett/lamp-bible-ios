@@ -2049,6 +2049,10 @@ extension LibrarySyncPass {
     /// change it's for: another follows it, however either was started.
     private static var passAgain = false
 
+    #if DEBUG
+    static func resetPassAgainForTesting() { passAgain = false }
+    #endif
+
     /// Passes ended since launch, however they ended, and whether the one
     /// running has saved its records and cleared the changes it carried:
     /// what a wait on it watches. The records say what's unsent from there,
