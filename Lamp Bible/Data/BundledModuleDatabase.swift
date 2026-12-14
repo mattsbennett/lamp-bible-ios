@@ -1891,9 +1891,7 @@ class TranslationDatabase {
     /// How the translation numbers its verses: the scheme it declares, with
     /// the departures from it its row lists, read as core reads a module's.
     func versification(of translation: TranslationModule) -> LampVersification {
-        (try? verseSource(for: translation.id).read {
-            try LampVersification.declared(in: $0, translationID: translation.id)
-        }) ?? .standard(.english)
+        (try? verseSource(for: translation.id).versification(of: translation)) ?? .standard(.english)
     }
 
     /// What the translation declares was matched to it when its module was
@@ -1924,6 +1922,12 @@ class TranslationDatabase {
         } else {
             return try userDb.getHeadingsForChapter(translationId: translationId, book: book, chapter: chapter)
         }
+    }
+}
+
+extension TranslationVerseSource {
+    func versification(of translation: TranslationModule) throws -> LampVersification {
+        try read { try LampVersification.declared(in: $0, translationID: translation.id) }
     }
 }
 

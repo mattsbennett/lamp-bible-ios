@@ -143,7 +143,7 @@ final class PhoneLibrary: Sendable {
             }
             return try queue.read { try TranslationSummary.read(in: $0, moduleID: id.string) }
         } catch {
-            Self.logger.error("Translation summary unavailable: \(Self.errorCase(error), privacy: .public)")
+            Self.logger.error("Translation summary unavailable: \(String(describing: type(of: error)), privacy: .public)")
             return nil
         }
     }

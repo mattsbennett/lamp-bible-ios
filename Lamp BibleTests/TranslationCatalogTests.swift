@@ -61,7 +61,7 @@ final class TranslationCatalogTests: XCTestCase {
 
     /// The same SQL can be a reasonable scan on HEB1's single verse.
     /// Use the English numbering's actual distribution of chapters instead.
-    private func compileBible(in folder: URL) throws -> URL {
+    private func compileBible(in folder: URL) throws -> ModuleCompilationResult {
         let counts = LampVersification.standard(.english).verseCounts
         var books: [[String: Any]] = []
         for number in 1...66 {
@@ -83,9 +83,7 @@ final class TranslationCatalogTests: XCTestCase {
         )
         XCTAssertEqual(result.tableCounts["books"], 66)
         XCTAssertTrue((30_000...32_000).contains(result.tableCounts["verses"] ?? 0))
-        let url = folder.appendingPathComponent("TEST.sqlite")
-        try LampZlib.decompress(fileAt: result.outputURL, to: url)
-        return url
+        return result
     }
 
     private enum Shape: CaseIterable {
@@ -162,7 +160,9 @@ final class TranslationCatalogTests: XCTestCase {
         XCTAssertEqual(Shape.tierA.union(Shape.tierB), Set(Shape.allCases))
         XCTAssertTrue(Shape.tierA.isDisjoint(with: Shape.tierB))
         let folder = try scratch()
-        let url = try compileBible(in: folder)
+        let result = try compileBible(in: folder)
+        let url = folder.appendingPathComponent("TEST.sqlite")
+        try LampZlib.decompress(fileAt: result.outputURL, to: url)
         try checkPlans(url, variant: "compiler")
         try LampModuleCompiler().finishDatabase(at: url)
         try checkPlans(url, variant: "finished")
@@ -308,27 +308,78 @@ final class TranslationCatalogTests: XCTestCase {
         }
     }
 
+    func testSharedMetadataTakesPrecedenceOverCompactTables() throws {
+        try DatabaseQueue().inDatabase { db in
+            try compact(db, id: "T")
+            try db.execute(sql: """
+                CREATE TABLE translations AS SELECT *, NULL AS file_path, NULL AS file_hash FROM translation_meta;
+                UPDATE translations SET name = 'Shared';
+                """)
+            try TranslationViews.install(in: db, moduleID: "T")
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM sqlite_temp_master WHERE type='view'"), 0)
+            XCTAssertEqual(try String.fetchOne(db, sql: "SELECT name FROM translations"), "Shared")
+        }
+    }
+
+    func testSharedMetadataWithoutVerses() throws {
+        try DatabaseQueue().inDatabase { db in
+            try compact(db, id: "T")
+            try db.execute(sql: """
+                ALTER TABLE translation_meta RENAME TO translations;
+                ALTER TABLE translations ADD COLUMN file_path TEXT;
+                ALTER TABLE translations ADD COLUMN file_hash TEXT;
+                DROP TABLE verses;
+                """)
+            let summary = try TranslationSummary.read(in: db, moduleID: "T")
+            XCTAssertEqual(summary.module.name, "Test")
+            XCTAssertTrue(summary.refs.isEmpty)
+            XCTAssertTrue(summary.chapterCounts.isEmpty)
+        }
+    }
+
+    func testStrongsResultsJoinTranslationViews() async throws {
+        let (phone, _, _) = try await hebrew()
+        try await phone.load()
+        try phone.read(moduleID: "HEB1", kind: .translation) { db in
+            let hits = try StrongsVerseQuery.verses(in: db, translationId: "HEB1", key: "H1254", refs: [1_001_001])
+            XCTAssertEqual(hits.map(\.ref), [1_001_001])
+            XCTAssertEqual(hits.first?.translationId, "HEB1")
+            XCTAssertEqual(hits.first?.translationName, "בראשית")
+            XCTAssertEqual(hits.first?.translationAbbrev, "HEB1")
+        }
+    }
+
     func testSummaryMatchesLanding() async throws {
         let (phone, store, _) = try await hebrew()
+        let bible = try compileBible(in: scratch())
+        try UserModulesFixture.copy(bible, into: store)
+        _ = try await phone.conversionLibrary.install(from: bible.outputURL)
         try await phone.load()
-        let summary = try XCTUnwrap(phone.summary(moduleID: "HEB1", kind: .translation))
-        var expected = try XCTUnwrap(store.getTranslation(id: "HEB1"))
-        expected.fileHash = nil
-        expected.lastSynced = nil
-        expected.createdAt = nil
-        expected.updatedAt = nil
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .sortedKeys
-        XCTAssertEqual(try encoder.encode(summary.module), try encoder.encode(expected))
-        XCTAssertEqual(try encoder.encode(summary.books), try encoder.encode(store.getTranslationBooks(translationId: "HEB1")))
-        try store.read { db in
-            XCTAssertEqual(summary.chapterCounts, try LampTranslationCoverage.chapterCounts(in: db, translationID: "HEB1"))
-            XCTAssertEqual(summary.bookNames, try LampTranslationCoverage.bookNames(in: db, translationID: "HEB1"))
-            XCTAssertEqual(summary.versification.scheme, .original)
-            XCTAssertEqual(summary.tagSources, try LampTranslationSource.declared(in: db, translationID: "HEB1"))
-            XCTAssertEqual(summary.refs, try Int32.fetchAll(db, sql: """
-                SELECT ref FROM translation_verses WHERE translation_id='HEB1' ORDER BY ref
-                """))
+        for id in ["HEB1", "TEST"] {
+            let summary = try XCTUnwrap(phone.summary(moduleID: id, kind: .translation))
+            var expected = try XCTUnwrap(store.getTranslation(id: id))
+            expected.fileHash = nil
+            expected.lastSynced = nil
+            expected.createdAt = nil
+            expected.updatedAt = nil
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            XCTAssertEqual(try encoder.encode(summary.module), try encoder.encode(expected))
+            XCTAssertEqual(try encoder.encode(summary.books), try encoder.encode(store.getTranslationBooks(translationId: id)))
+            let numbering = try store.versification(of: expected)
+            XCTAssertEqual(summary.versification.scheme, numbering.scheme)
+            XCTAssertEqual(summary.versification.verseCounts, numbering.verseCounts)
+            try store.read { db in
+                XCTAssertEqual(summary.chapterCounts, try LampTranslationCoverage.chapterCounts(in: db, translationID: id))
+                XCTAssertEqual(summary.bookNames, try LampTranslationCoverage.bookNames(in: db, translationID: id))
+                XCTAssertEqual(summary.tagSources, try LampTranslationSource.declared(in: db, translationID: id))
+                let refs = try Int32.fetchAll(db, sql: """
+                    SELECT ref FROM translation_verses WHERE translation_id = ? ORDER BY ref
+                    """, arguments: [id])
+                XCTAssertEqual(summary.refs, refs)
+                XCTAssertEqual(refs.map { summary.versification.original(of: Int($0)) },
+                               refs.map { numbering.original(of: Int($0)) })
+            }
         }
     }
 
@@ -344,6 +395,52 @@ final class TranslationCatalogTests: XCTestCase {
             destinationURL: scratch().appendingPathComponent("\(id).lamp")
         )
         _ = try await phone.conversionLibrary.install(from: result.outputURL)
+    }
+
+    func testDecomposedIDSurvivesInstallationAndSummary() async throws {
+        let phone = PhoneLibrary(rootURL: try scratch())
+        let id = "Cafe\u{301}"
+        try await install(id, name: "Coffee", in: phone)
+        try await phone.load()
+        let summary = try XCTUnwrap(phone.summary(moduleID: id, kind: .translation))
+        XCTAssertEqual(Data(summary.module.id.utf8), Data(id.utf8))
+        XCTAssertEqual(Data(try XCTUnwrap(summary.books.first).id.utf8), Data("\(id):1".utf8))
+        XCTAssertEqual(summary.refs, [1_001_001])
+        XCTAssertNil(phone.summary(moduleID: "Café", kind: .translation))
+    }
+
+    func testNullSummaryFieldsIsolateFailureAndRetry() async throws {
+        let phone = PhoneLibrary(rootURL: try scratch())
+        try await install("GOOD", name: "Good", in: phone)
+        try await install("OLD", name: "Old", in: phone)
+        // Keep the listing fixed while substituting older, nullable databases.
+        let files = try await phone.library.installedModuleFiles()
+        let url = try XCTUnwrap(phone.library.installedDatabaseURL(moduleID: "OLD"))
+        let legacy = try scratch().appendingPathComponent("old.sqlite")
+        let writer = try DatabaseQueue(path: legacy.path)
+        try writer.inDatabase { db in
+            try compact(db, id: "OLD")
+            try db.execute(sql: """
+                CREATE TABLE books(id, book_id, name, testament, chapter_count);
+                INSERT INTO books VALUES (1, 'Gen', 'Genesis', 'OT', 3);
+                """)
+        }
+        try writer.close()
+        let intact = try Data(contentsOf: legacy)
+        for mutation in ["UPDATE books SET name=NULL", "UPDATE books SET chapter_count=NULL",
+                         "UPDATE translation_meta SET name=NULL", "UPDATE verses SET ref=NULL WHERE id=1"] {
+            try intact.write(to: url, options: .atomic)
+            let editor = try DatabaseQueue(path: url.path)
+            try editor.inDatabase { try $0.execute(sql: mutation) }
+            try editor.close()
+            try await phone.load { files }
+            XCTAssertNil(phone.summary(moduleID: "OLD", kind: .translation), mutation)
+            XCTAssertEqual(phone.summary(moduleID: "GOOD", kind: .translation)?.module.name, "Good", mutation)
+            XCTAssertEqual(phone.installedModuleFiles?.count, 2, mutation)
+            try intact.write(to: url, options: .atomic)
+            try await phone.load { files }
+            XCTAssertEqual(phone.summary(moduleID: "OLD", kind: .translation)?.module.name, "Test", mutation)
+        }
     }
 
     func testPublicationReuseAndRetry() async throws {
