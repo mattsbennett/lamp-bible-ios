@@ -466,22 +466,39 @@ class ModuleSearch {
             named: shape.named, shown: shape.shown, holdingPhrase: shape.holdsPhrase,
             from: { ($0.moduleType.rawValue, $0.moduleId) }
         )
-        // Keep snippets paired with their hits. Only a tie crossing the
-        // page boundary needs a snippet that core hasn't already cut.
-        var filled = Dictionary(uniqueKeysWithValues: slots.map {
-            let result = page.results[$0]
-            return (LampExactID(result.id), result)
-        })
-        let missing = kept.filter { filled[LampExactID($0.id)] == nil }.compactMap { $0.unsnipped?.hit }
+        let filled = try bookSnippets(for: kept, using: slots.map { page.results[$0] }, query: query)
+        for (index, hit) in zip(slots, filled) {
+            page.results[index] = hit
+        }
+    }
+
+    /// Only a tie crossing the page boundary needs a snippet that core
+    /// hasn't already cut. A section ID names a hit within its own book.
+    func bookSnippets(
+        for kept: [ModuleSearchResult], using page: [ModuleSearchResult], query: LampSearchQuery
+    ) throws -> [ModuleSearchResult] {
+        struct Key: Hashable {
+            let module: LampExactID
+            let section: LampExactID
+
+            init(_ result: ModuleSearchResult) {
+                module = LampExactID(result.moduleId)
+                section = LampExactID(result.id)
+            }
+        }
+        var snippets: [Key: String] = [:]
+        for result in page { snippets[Key(result)] = result.snippet }
+        let missing = kept.filter { snippets[Key($0)] == nil }.compactMap { $0.unsnipped?.hit }
         if !missing.isEmpty {
             try Task.checkCancellation()
             for hit in try database.read({ try Self.snippets(for: missing, in: $0, query: query) }) {
-                let result = Self.bookResult(hit)
-                filled[LampExactID(result.id)] = result
+                snippets[Key(Self.bookResult(hit))] = hit.snippet
             }
         }
-        for (index, hit) in zip(slots, kept) {
-            page.results[index] = filled[LampExactID(hit.id)] ?? hit
+        return kept.map { hit in
+            var result = hit
+            result.snippet = snippets[Key(hit)] ?? hit.snippet
+            return result
         }
     }
 

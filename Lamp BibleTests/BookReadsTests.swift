@@ -126,6 +126,20 @@ final class BookReadsTests: XCTestCase {
         XCTAssertEqual(linked?.title, "Study guide")
     }
 
+    func testRepeatedSectionIDsKeepEachBooksSnippet() throws {
+        let search = ModuleSearch(database: try UserModulesFixture.empty(in: self))
+        func hit(_ book: String, _ snippet: String = "") -> ModuleSearchResult {
+            ModuleSearchResult(id: "first", moduleId: book, moduleName: book, moduleType: .book,
+                               title: "First", snippet: snippet, verseId: nil, rank: 0)
+        }
+        let results = try search.bookSnippets(
+            for: [hit("alpha"), hit("guide"), hit("alpha")],
+            using: [hit("guide", "John"), hit("alpha", "Luke"), hit("alpha", "Luke")],
+            query: LampSearchQuery("first")
+        )
+        XCTAssertEqual(results.map(\.snippet), ["Luke", "John", "Luke"])
+    }
+
     func testTiesVanishedAndDamagedFilesInListsAndSearch() async throws {
         for damage in [false, true] {
             let store = try UserModulesFixture.settled(in: self, editableBook: false)
