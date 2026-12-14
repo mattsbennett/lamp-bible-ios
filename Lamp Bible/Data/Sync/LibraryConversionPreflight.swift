@@ -62,13 +62,14 @@ enum LibraryConversionPreflight {
         var remaining = kinds + PersonalConversionPreflight.kinds
         do {
             let database = try ModuleDatabase(readOnlyAt: modules)
-            let reports = try read(database, source: source, availableBytes: availableBytes(modules))
+            let inputs = try Inputs(database, source: source)
+            let reports = try read(database, inputs: inputs, availableBytes: availableBytes(modules))
             let elapsed = milliseconds
             for report in reports {
                 report.log(backend: backend, milliseconds: elapsed, stdout: stdout, to: log)
             }
             remaining = PersonalConversionPreflight.kinds
-            let personal = try PersonalConversionPreflight.read(database, source: source)
+            let personal = try PersonalConversionPreflight.read(database, inputs: inputs)
             let total = milliseconds
             for report in personal {
                 report.log(backend: backend, milliseconds: total, stdout: stdout, to: log)
@@ -247,8 +248,10 @@ enum LibraryConversionPreflight {
 
     static func registryOwners(in db: Database) throws -> [Row] {
         // Even a row the pass skips owns its ID and takes space.
+        // GRDB reads TEXT as a C string. Preserve embedded NULs in highlight IDs.
         try Row.fetchAll(db, sql: """
-            SELECT m.id, m.type, (b.is_editable != 0 OR m.is_editable != 0) AS editable, m.file_path
+            SELECT CASE WHEN m.type = 'highlights' THEN CAST(m.id AS BLOB) ELSE m.id END AS id,
+                   m.type, (b.is_editable != 0 OR m.is_editable != 0) AS editable, m.file_path
             FROM modules m LEFT JOIN book_modules b ON b.id = m.id
             UNION ALL SELECT id, 'translation', 0, NULL FROM translations
             UNION ALL SELECT id, 'plan', 0, NULL FROM plans
@@ -257,25 +260,41 @@ enum LibraryConversionPreflight {
             """)
     }
 
+    struct Inputs {
+        let source: String?
+        let records: LampSyncFileRecords?
+        let common: [Blocker]
+
+        init(_ database: ModuleDatabase, source: String?) throws {
+            self.source = source
+            records = try source.map { try database.libraryRecords(source: $0) }
+            var reasons = try database.read { try blockers(in: $0, source: source) }
+            if let source, LibrarySyncPass.hasStoredWork(librarySource: source, database: database, records: records) {
+                reasons.append(.hasStoredWork)
+            }
+            common = reasons
+        }
+    }
+
     static func read(
         _ database: ModuleDatabase, kind requested: ModuleType? = nil, source: String?, availableBytes: Int64?
     ) throws -> [Report] {
+        try read(database, kind: requested, inputs: Inputs(database, source: source), availableBytes: availableBytes)
+    }
+
+    private static func read(
+        _ database: ModuleDatabase, kind requested: ModuleType? = nil, inputs: Inputs, availableBytes: Int64?
+    ) throws -> [Report] {
         let selected = kinds.filter { requested == nil || $0 == requested }
-        // The pass takes its own reads, outside the registry snapshot.
-        let storedWork = source.map { LibrarySyncPass.hasStoredWork(librarySource: $0, database: database) } ?? false
-        let records = try source.map { try database.libraryRecords(source: $0) }
         var installed: [ModuleType: [LampExactID: String]] = [:]
         for (kind, id, file, _) in try PhonePassLibrary.installedReadOnlyModules(in: database, claims: []) where selected.contains(kind) {
             installed[kind, default: [:]][LampExactID(id)] = file
         }
         return try database.read { db in
-            var common = try blockers(in: db, source: source)
-            if storedWork { common.append(.hasStoredWork) }
-
             let rows = try registryOwners(in: db)
             let owners = Dictionary(grouping: rows, by: { LampExactID($0["id"]) })
             return try selected.map { kind in
-                var report = Report(kind: kind, availableBytes: availableBytes, common: common)
+                var report = Report(kind: kind, availableBytes: availableBytes, common: inputs.common)
                 for row in rows where (row["type"] as String) == kind.rawValue {
                     let id: String = row["id"]
                     let key = LampExactID(id)
@@ -315,7 +334,7 @@ enum LibraryConversionPreflight {
                     report.largestBytes = max(report.largestBytes, bytes)
                     let file = installed[kind]?[key]
                     module.notSynced = file == nil
-                    checkPath(kind, file: file, source: source, records: records, module: &module)
+                    checkPath(kind, file: file, source: inputs.source, records: inputs.records, module: &module)
                     report.modules.append(module)
                 }
                 if let availableBytes, availableBytes < report.neededBytes {

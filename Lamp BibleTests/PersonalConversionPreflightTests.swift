@@ -14,7 +14,7 @@ final class PersonalConversionPreflightTests: XCTestCase {
         let store = try UserModulesFixture.settled(in: self)
         let marks: [Scan.Check: Int] = [.noRecord: 1, .sets: 1, .highlights: 2, .themes: 2]
         XCTAssertEqual(try Scan.read(store, source: source), [
-            .init(kind: .highlights, modules: [
+            .init(kind: .highlights, installedUnknown: true, modules: [
                 .init(id: "heb1-highlights-2", role: .collection, items: 2, counts: marks),
                 .init(id: "personal-highlights-HEB1", role: .collection, items: 2, counts: marks),
                 .init(id: "verbs", role: .collection, items: 2, counts: marks)
@@ -22,12 +22,12 @@ final class PersonalConversionPreflightTests: XCTestCase {
                 .init(kind: .highlightSet, rows: 3, deletions: 0), .init(kind: .highlight, rows: 6, deletions: 0),
                 .init(kind: .highlightTheme, rows: 6, deletions: 0)
             ]),
-            .init(kind: .notes, modules: [
+            .init(kind: .notes, installedUnknown: true, modules: [
                 .init(id: "class", role: .readOnly, items: 1, counts: [.noRecord: 1]),
                 .init(id: "notes", role: .collection, items: 2, counts: [.noRecord: 1]),
                 .init(id: UserModulesFixture.extraNotes, role: .editable, items: 1, counts: [.invalidID: 1, .noRecord: 1])
             ], ledger: [.init(kind: .note, rows: 4, deletions: 2)]),
-            .init(kind: .devotional, modules: [
+            .init(kind: .devotional, installedUnknown: true, modules: [
                 .init(id: "daily", role: .readOnly, items: 1, counts: [.noRecord: 1]),
                 .init(id: "writing", role: .collection, items: 2, counts: [.noRecord: 1, .relatedIDs: 1, .differentSeriesID: 2])
             ], ledger: [.init(kind: .devotional, rows: 3, deletions: 1)])
@@ -100,6 +100,20 @@ final class PersonalConversionPreflightTests: XCTestCase {
         try check(store, "pendingRevision", .notes, source: source)
     }
 
+    func testSharedLaunchInputs() throws {
+        let store = try clean()
+        let inputs = try LibraryConversionPreflight.Inputs(store, source: source)
+        try store.markPendingModulePublication(moduleId: "notes", type: .notes)
+        var records = LampSyncFileRecords()
+        records.sources[source, default: .init()].files["Notes/notes.lamp"] = .init(pendingRevision: "pending")
+        try store.saveLibraryRecords(records, source: source)
+
+        let reports = try Scan.read(store, inputs: inputs)
+        XCTAssertEqual(reports.flatMap(\.blockers), [])
+        let fresh = try XCTUnwrap(Scan.read(store, source: source).first { $0.kind == .notes })
+        XCTAssertEqual(fresh.blockers, ["pendingPublication", "hasStoredWork", "pendingRevision"])
+    }
+
     func testInvalidID() throws {
         try check(UserModulesFixture.settled(in: self), "invalidID", .notes)
     }
@@ -128,6 +142,7 @@ final class PersonalConversionPreflightTests: XCTestCase {
         _ = try await store.phone.conversionLibrary.install(from: result.outputURL)
         try await store.phone.load()
         try check(store, "idCollision", .notes)
+        XCTAssertFalse(try Scan.read(store, source: nil).contains { $0.installedUnknown })
     }
 
     func testFoldedID() throws {
@@ -153,6 +168,87 @@ final class PersonalConversionPreflightTests: XCTestCase {
         try check(store, "differingPairs", .notes)
     }
 
+    func testSameTextDifferentMetadata() throws {
+        let store = try clean()
+        try store.write { db in
+            try db.execute(sql: """
+                INSERT INTO note_entries (id, module_id, verse_id, book, chapter, verse, content)
+                SELECT 'alternate', module_id, verse_id, book, chapter, verse, content FROM note_entries WHERE module_id = 'class'
+                """)
+        }
+        for (column, value) in [
+            ("title", "Another title"), ("verse_refs_json", "[1001002]"),
+            ("footnotes_json", #"[{"id":"1","content":{"text":"rich"}}]"#),
+            ("media_json", #"[{"filename":"photo.png"}]"#)
+        ] {
+            try store.write { db in
+                try db.execute(sql: "UPDATE note_entries SET \(column) = ? WHERE id = 'alternate'", arguments: [value])
+            }
+            try check(store, "differingPairs", .notes)
+            try store.write { db in
+                try db.execute(sql: "UPDATE note_entries SET \(column) = NULL WHERE id = 'alternate'")
+            }
+        }
+        let notes = try XCTUnwrap(Scan.read(store, source: nil).first { $0.kind == .notes })
+        XCTAssertEqual(notes.count(.duplicateVerses), 1)
+        XCTAssertEqual(notes.blockers, [])
+    }
+
+    func testReadOnlyPaths() throws {
+        let store = try clean()
+        try store.write { db in
+            try db.execute(sql: """
+                UPDATE modules SET file_path = 'other.lamp' WHERE id IN ('class', 'daily', 'notes', 'writing')
+                """)
+        }
+        var records = LampSyncFileRecords()
+        records.sources[source, default: .init()].files["Notes/other.lamp"] = .init(pendingRevision: "pending")
+        try store.saveLibraryRecords(records, source: source)
+        let reports = try Scan.read(store, source: source)
+        XCTAssertEqual(reports.map { $0.count(.pathMismatch) }, [0, 1, 1])
+        XCTAssertEqual(reports.map(\.blockers), [[], ["pendingRevision", "pathMismatch"], ["pathMismatch"]])
+    }
+
+    func testHighlightIDs() throws {
+        let store = try clean()
+        for id in ["review", "REVIEW", "marks+1", ".hidden", "", "a\0b"] {
+            try store.write { db in
+                // A bound String would stop at the NUL.
+                let bytes = Data(id.utf8)
+                try db.execute(sql: """
+                    INSERT INTO modules (id, type, name, file_path, is_editable)
+                    VALUES (CAST(? AS TEXT), 'highlights', 'Marks', '', 1);
+                    INSERT INTO highlight_sets (id, module_id, name, translation_id, created, last_modified)
+                    VALUES (?, CAST(? AS TEXT), 'Set', 'HEB1', 1, 1)
+                    """, arguments: [bytes, "set-" + id, bytes])
+            }
+        }
+        let report = try XCTUnwrap(Scan.read(store, source: nil).first { $0.kind == .highlights })
+        XCTAssertEqual(report.blockers, ["invalidPath"])
+        XCTAssertEqual(report.count(.idCollision), 1)
+        XCTAssertEqual(report.count(.foldedID), 2)
+        XCTAssertEqual(report.count(.invalidID), 3)
+        XCTAssertEqual(report.count(.invalidPath), 3)
+    }
+
+    func testCanonicalDeletion() throws {
+        let store = try clean()
+        try store.write { db in
+            try db.execute(sql: """
+                UPDATE note_entries SET id = 'legacy', last_modified = 10 WHERE module_id = 'class';
+                INSERT INTO personal_sync_ledger (kind, item_key, present_since, deleted_at)
+                VALUES ('note', 'class:1001001', 10050, 10050);
+                """)
+        }
+        let report = try XCTUnwrap(Scan.read(store, source: nil).first { $0.kind == .notes })
+        XCTAssertEqual(report.count(.deletedNotes), 1)
+        XCTAssertEqual(report.blockers, [])
+        try store.write { db in
+            try db.execute(sql: "UPDATE personal_sync_ledger SET present_since = 10051 WHERE item_key = 'class:1001001'")
+        }
+        XCTAssertEqual(try Scan.read(store, source: nil).first { $0.kind == .notes }?.count(.deletedNotes), 0)
+    }
+
     private func invalidReference(_ verse: Int) throws {
         let store = try clean()
         try store.write { db in
@@ -169,6 +265,38 @@ final class PersonalConversionPreflightTests: XCTestCase {
         let store = try clean()
         try FileManager.default.removeItem(at: store.documentsURL.appendingPathComponent("WritingMedia/writing/Café/map.png"))
         try check(store, "missingPictures", .devotional)
+    }
+
+    func testReadOnlyWritingPicture() throws {
+        let store = try clean()
+        try store.write { db in
+            try db.execute(sql: """
+                UPDATE devotional_entries SET media_json = '[{"filename":"missing.png"}]' WHERE module_id = 'daily'
+                """)
+        }
+        let report = try XCTUnwrap(Scan.read(store, source: nil).first { $0.kind == .devotional })
+        XCTAssertEqual(report.count(.readOnlyMissingPictures), 1)
+        XCTAssertEqual(report.count(.missingPictures), 0)
+        XCTAssertEqual(report.blockers, [])
+        try store.write { try $0.execute(sql: "UPDATE modules SET is_editable = 1 WHERE id = 'daily'") }
+        try check(store, "missingPictures", .devotional)
+    }
+
+    func testInvalidMediaAndWritingRole() throws {
+        let store = try clean()
+        try store.write { db in
+            try db.execute(sql: """
+                UPDATE devotional_entries SET media_json = '{' WHERE module_id = 'writing';
+                UPDATE note_entries SET media_json = '{' WHERE module_id = 'class';
+                """)
+        }
+        try check(store, "invalidMedia", .devotional)
+        try store.write { try $0.execute(sql: "UPDATE modules SET is_editable = 0 WHERE id = 'writing'") }
+        let reports = try Scan.read(store, source: nil)
+        XCTAssertEqual(reports.flatMap(\.blockers), [])
+        XCTAssertEqual(reports.map { $0.count(.invalidMedia) }, [0, 1, 2])
+        XCTAssertEqual(reports.map { $0.count(.missingPictures) }, [0, 0, 0])
+        XCTAssertEqual(reports.flatMap(\.modules).first { $0.id == "writing" }?.role, .readOnly)
     }
 
     private func orphanConflict(_ kind: ModuleType, _ module: String, _ key: String) throws {
@@ -196,6 +324,9 @@ final class PersonalConversionPreflightTests: XCTestCase {
         let store = try clean()
         try add("empty", to: store, kind: .highlights)
         try check(store, "noSet", .highlights)
+        let report = try XCTUnwrap(Scan.read(store, source: nil).first { $0.kind == .highlights })
+        XCTAssertEqual(report.settlesByPass(.webdav), "noSet")
+        XCTAssertEqual(report.settlesByPass(.none), "none")
     }
 
     func testMultipleSets() throws {
@@ -213,8 +344,9 @@ final class PersonalConversionPreflightTests: XCTestCase {
         let store = try clean()
         try store.write { db in
             try db.execute(sql: """
-                INSERT INTO note_entries (id, module_id, verse_id, book, chapter, verse, content, footnotes_json, record_change_tag)
-                VALUES ('alternate', 'class', 1001001, 1, 1, 1, 'Opening words.', '[{"id":"1","content":{"text":"rich"}}]', 'tag');
+                UPDATE note_entries SET id = 'alternate', record_change_tag = 'tag',
+                    footnotes_json = '[{"id":"1","content":{"text":"rich"}},{"id":"2"},{"content":[]},{"content":null}]'
+                    WHERE module_id = 'class';
                 INSERT INTO personal_sync_ledger (kind, item_key, deleted_at) VALUES ('note', 'alternate', 1);
                 UPDATE devotional_entries SET subscription_id = 'sub', is_read_only = 1, record_change_tag = 'tag' WHERE id = 'morning';
                 """)
@@ -225,7 +357,8 @@ final class PersonalConversionPreflightTests: XCTestCase {
         let reports = try Scan.read(store, source: nil)
         XCTAssertEqual(reports.flatMap(\.blockers), [])
         let notes = try XCTUnwrap(reports.first { $0.kind == .notes })
-        for field in [Scan.Check.duplicateVerses, .renamedNotes, .renamedLedger, .richFootnotes,
+        XCTAssertEqual(notes.count(.richFootnotes), 2)
+        for field in [Scan.Check.renamedNotes, .renamedLedger,
                       .changeTags, .missingPictures, .unreferencedFiles] {
             XCTAssertEqual(notes.count(field), 1, field.rawValue)
         }
@@ -241,6 +374,8 @@ final class PersonalConversionPreflightTests: XCTestCase {
         for report in reports {
             XCTAssertEqual(report.common, [.backendTransition, .pendingPublication, .pendingManifestChange, .hasStoredWork])
         }
+        let common = "hasStoredWork,pendingManifestChange,pendingPublication"
+        XCTAssertEqual(reports.map { $0.settlesByPass(.webdav) }, [common, common + ",pendingRevision", common + ",pendingRevision"])
         for id in ["notes", "writing"] {
             let module = try XCTUnwrap(reports.flatMap(\.modules).first { $0.id == id })
             XCTAssertEqual(module.counts[.pendingRevision], 1)
@@ -270,7 +405,8 @@ final class PersonalConversionPreflightTests: XCTestCase {
             }
         }
         for text in printed {
-            XCTAssertNotNil(text.range(of: #"^LIBRARY PREFLIGHT (highlights|notes|devotional)( [A-Za-z]+=\d+)+ source=webdav ms=2$"#,
+            XCTAssertTrue(text.contains(" installedUnknown=1 "))
+            XCTAssertNotNil(text.range(of: #"^LIBRARY PREFLIGHT (highlights|notes|devotional)( [A-Za-z]+=\d+)+ settlesByPass=none( [A-Za-z]+=\d+)+ source=webdav ms=2$"#,
                                        options: .regularExpression), text)
         }
     }

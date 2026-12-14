@@ -18054,6 +18054,9 @@ final class LibraryConversionPreflightTests: XCTestCase {
             $0.trimmingCharacters(in: .whitespaces) == "_ = LibraryConversionPreflight.launchTask"
         })
         XCTAssertTrue(scan.contains("static let launchTask: Void = DispatchQueue.global(qos: .utility).async"))
+        let loaded = try XCTUnwrap(scan.range(of: "await PhoneLibrary.launchTask.value"))
+        let started = try XCTUnwrap(scan.range(of: "atLaunch(modules: modules, settings: settings)"))
+        XCTAssertLessThan(loaded.upperBound, started.lowerBound)
         XCTAssertTrue(scan.contains("UserDatabase.shared.getSyncSettings()"))
         XCTAssertFalse(scan.contains("DatabaseQueue("))
     }
