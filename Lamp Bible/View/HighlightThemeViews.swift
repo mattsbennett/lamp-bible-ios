@@ -106,12 +106,7 @@ struct HighlightThemeEditorSheet: View {
 
     private func deleteTheme() {
         if let existing = existingTheme {
-            try? ModuleDatabase.shared.deleteHighlightTheme(id: existing.id)
-            HighlightManager.shared.themesChanged()
-            // To other devices, as a save goes
-            if let set = try? ModuleDatabase.shared.getHighlightSet(id: setId) {
-                Task { try? await ModuleSyncManager.shared.exportModule(id: set.moduleId) }
-            }
+            HighlightManager.shared.changeTheme(existing, removing: true)
         }
         dismiss()
     }
@@ -123,7 +118,8 @@ struct HighlightThemeEditorSheet: View {
 struct HighlightThemesListView: View {
     let set: HighlightSet
 
-    @State private var themes: [HighlightTheme] = []
+    @ObservedObject private var manager = HighlightManager.shared
+    private var themes: [HighlightTheme] { manager.themes(for: set.id) }
     @State private var showingAddTheme = false
     @State private var selectedColorForNew: HighlightColor = .yellow
     @State private var selectedStyleForNew: HighlightStyle = .highlight
@@ -185,37 +181,15 @@ struct HighlightThemesListView: View {
                 saveTheme(updatedTheme)
             }
         }
-        .onAppear {
-            loadThemes()
-        }
-    }
-
-    private func loadThemes() {
-        themes = (try? ModuleDatabase.shared.getHighlightThemes(setId: set.id)) ?? []
     }
 
     private func saveTheme(_ theme: HighlightTheme) {
-        try? ModuleDatabase.shared.saveHighlightTheme(theme)
-        loadThemes()
-        scheduleSyncForSet()
+        manager.changeTheme(theme)
     }
 
     private func deleteThemes(at offsets: IndexSet) {
-        for index in offsets {
-            let theme = themes[index]
-            try? ModuleDatabase.shared.deleteHighlightTheme(id: theme.id)
-        }
-        loadThemes()
-        scheduleSyncForSet()
-    }
-
-    private func scheduleSyncForSet() {
-        // Trigger sync for the highlight module
-        if let module = try? ModuleDatabase.shared.registry.getModule(id: set.moduleId) {
-            Task {
-                try? await ModuleSyncManager.shared.exportModule(id: module.id)
-            }
-        }
+        let shown = themes
+        for index in offsets { manager.changeTheme(shown[index], removing: true) }
     }
 }
 

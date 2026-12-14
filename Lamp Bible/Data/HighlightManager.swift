@@ -14,7 +14,8 @@ import LampModuleKit
 @MainActor
 class HighlightManager: ObservableObject {
     static let shared = HighlightManager(database: .shared)
-    private let database: ModuleDatabase
+    private let store: HighlightStore
+    private let isAppDatabase: Bool
 
     // MARK: - Published State
 
@@ -22,6 +23,9 @@ class HighlightManager: ObservableObject {
     @Published var highlightsHidden: Bool = UserDefaults.standard.bool(forKey: "highlightsHidden") {
         didSet {
             UserDefaults.standard.set(highlightsHidden, forKey: "highlightsHidden")
+            if oldValue && !highlightsHidden && loadFailed {
+                Task { await reloadAfterExternalChange() }
+            }
         }
     }
 
@@ -56,43 +60,52 @@ class HighlightManager: ObservableObject {
 
     // MARK: - Private State
 
-    /// The chapter `highlightsByVerse` holds, and the set it was read from.
-    private var cachedChapters: [Chapter] = []
-    private var cachedSetId: String?
-    /// The chapters the reader shows (a plan reading can take several),
-    /// read again when the set changes.
+    private var passage = HighlightStore.Passage()
     private var shownChapters: [Chapter] = []
+    private var loadGeneration = 0
+    private var editGeneration = 0
+    private var needsReload = true
+    private(set) var loadFailed = false
+    private var loading = false
+
     /// Pending syncs, one per highlights module.
-    private var syncWorkItems: [String: DispatchWorkItem] = [:]
+    private var syncWorkItems: [LampExactID: DispatchWorkItem] = [:]
     private let syncDebounceInterval: TimeInterval = 2.0  // Wait 2 seconds before syncing
 
     // MARK: - Initialization
 
-    init(database: ModuleDatabase) {
-        self.database = database
-        if database.isAppDatabase { loadPreferences() }
+    init(database: ModuleDatabase, afterRead: @escaping @Sendable () async -> Void = {}) {
+        store = HighlightStore(database: database, afterRead: afterRead)
+        isAppDatabase = database.isAppDatabase
+        if isAppDatabase { loadPreferences() }
     }
 
     // MARK: - Sync
 
     /// Schedule a debounced sync for a highlight set's module
     private func scheduleSync(setId: String?) {
-        guard database.isAppDatabase, let setId else { return }
+        guard isAppDatabase, let setId else { return }
 
-        // Get the module ID for the active set
-        guard let set = try? database.getHighlightSet(id: setId) else { return }
-
-        // Cancel any pending sync of the same module
-        syncWorkItems[set.moduleId]?.cancel()
-
-        // Schedule new sync
-        let workItem = DispatchWorkItem { [weak self] in
-            Task { @MainActor in
-                self?.syncWorkItems[set.moduleId] = nil
-                self?.performSync(moduleId: set.moduleId)
+        if let set = availableSets.first(where: { LampExactID.same($0.id, setId) }) {
+            debounce(moduleId: set.moduleId)
+        } else {
+            Task {
+                do {
+                    if let set = try await store.set(id: setId) { debounce(moduleId: set.moduleId) }
+                } catch { print("[HighlightManager] Could not find module: \(error)") }
             }
         }
-        syncWorkItems[set.moduleId] = workItem
+    }
+
+    private func debounce(moduleId: String) {
+        syncWorkItems[LampExactID(moduleId)]?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                self?.syncWorkItems[LampExactID(moduleId)] = nil
+                self?.performSync(moduleId: moduleId)
+            }
+        }
+        syncWorkItems[LampExactID(moduleId)] = workItem
         DispatchQueue.main.asyncAfter(deadline: .now() + syncDebounceInterval, execute: workItem)
     }
 
@@ -110,37 +123,110 @@ class HighlightManager: ObservableObject {
 
     // MARK: - Public API
 
-    /// Load highlight sets for a translation
-    func loadSetsForTranslation(_ translationId: String) {
-        currentTranslationId = translationId
-        let previousSetId = activeSetId
-        defer {
-            // Another set's highlights don't belong on this translation's
-            // text: the chapter about to load reads the new set's.
-            if activeSetId != previousSetId { clearCache() }
+    /// Retire the previous translation's menu and marks as soon as the
+    /// reader starts moving. The first load still has a saved preference.
+    func beginTranslation(_ id: String) {
+        guard !LampExactID.same(currentTranslationId, id) else { return }
+        loadGeneration &+= 1
+        loading = false
+        if let currentTranslationId, Self.translationKey(currentTranslationId) != Self.translationKey(id) {
+            activeSetId = nil
         }
+        loadFailed = false
+        currentTranslationId = id
+        availableSets = []
+        passage = .init()
+        highlightsByVerse = [:]
+        shownChapters = []
+        needsReload = true
+    }
 
-        do {
-            availableSets = try database.getHighlightSets(forTranslation: translationId)
+    /// A newer navigation supersedes a read. A local edit or sync
+    /// during it requires a fresh snapshot of the same destination.
+    func loadSetsForTranslation(_ translationId: String, chapters: [Chapter] = [],
+                                isCurrent: () -> Bool = { true }) async {
+        guard isCurrent() else { return }
+        beginTranslation(translationId)
+        loadGeneration &+= 1
+        let generation = loadGeneration
+        loading = true
+        defer {
+            if generation == loadGeneration { loading = false }
+        }
+        var retried = false
+        while isCurrent() && generation == loadGeneration {
+            let edits = editGeneration
+            let loaded: HighlightStore.Passage
+            do {
+                loaded = try await store.passage(translation: translationId, chapters: chapters)
+            } catch {
+                guard isCurrent(), generation == loadGeneration else { return }
+                if edits != editGeneration { continue }
+                if !retried {
+                    retried = true
+                    continue
+                }
+                loadFailed = true
+                print("[HighlightManager] Error loading highlights: \(error)")
+                needsReload = true
+                if availableSets.isEmpty { activeSetId = nil }
+                if chapters != shownChapters || activeSetId == nil {
+                    shownChapters = chapters
+                    passage = .init()
+                    highlightsByVerse = [:]
+                }
+                return
+            }
+            guard isCurrent(), generation == loadGeneration else { return }
+            if edits != editGeneration { continue }
+            shownChapters = chapters
+            passage = loaded
+            loadFailed = false
+            needsReload = false
+            availableSets = loaded.sets
             let key = Self.translationKey(translationId)
-            // A sync can supply the first set or remove the one we remembered.
-            let remembered = firstSetIDs[key]
-            if !availableSets.contains(where: { LampExactID.same($0.id, remembered) }) {
+            if !availableSets.contains(where: { LampExactID.same($0.id, firstSetIDs[key]) }) {
                 firstSetIDs[key] = availableSets.first?.id
             }
-
-            // If no active set or active set doesn't belong to this translation, select first
-            if let activeId = activeSetId {
-                if !availableSets.contains(where: { $0.id == activeId }) {
-                    activeSetId = availableSets.first?.id
-                }
-            } else {
+            if !availableSets.contains(where: { LampExactID.same($0.id, activeSetId) }) {
                 activeSetId = availableSets.first?.id
             }
+            showActiveSet()
+            themesChanged()
+            return
+        }
+    }
+
+    private func showActiveSet() {
+        highlightsByVerse = activeSetId.flatMap { passage.marks[LampExactID($0)] } ?? [:]
+    }
+
+    func themes(for setId: String) -> [HighlightTheme] {
+        passage.themes[LampExactID(setId)] ?? []
+    }
+
+    func changeTheme(_ theme: HighlightTheme, removing: Bool = false) {
+        do {
+            if removing { try store.deleteTheme(id: theme.id) }
+            else { try store.saveTheme(theme) }
         } catch {
-            print("[HighlightManager] Error loading highlight sets: \(error)")
-            availableSets = []
-            activeSetId = nil
+            print("[HighlightManager] Could not change theme: \(error)")
+            return
+        }
+        editGeneration &+= 1
+        let key = LampExactID(theme.setId)
+        var entries = passage.themes[key] ?? []
+        entries.removeAll { LampExactID.same($0.id, theme.id) }
+        if !removing { entries.append(theme) }
+        passage.themes[key] = entries.sorted { ($0.style, $0.color) < ($1.style, $1.color) }
+        themesChanged()
+        guard isAppDatabase else { return }
+        Task {
+            do {
+                if let set = try await store.set(id: theme.setId) {
+                    try await ModuleSyncManager.shared.exportModule(id: set.moduleId)
+                }
+            } catch { print("[HighlightManager] Could not sync theme: \(error)") }
         }
     }
 
@@ -162,12 +248,14 @@ class HighlightManager: ObservableObject {
             throw HighlightError.noTranslationSelected
         }
         let previousSet = activeSetId
-        let set = try await Self.makeSet(name: name, description: description, translationId: translationId, database: database)
+        let set = try await store.makeSet(name: name, description: description, translationId: translationId)
         let key = Self.translationKey(translationId)
+        editGeneration &+= 1
         if forFirstHighlight || firstSetIDs[key] == nil { firstSetIDs[key] = set.id }
 
         if currentTranslationId.map(Self.translationKey) == key {
-            if !availableSets.contains(where: { $0.id == set.id }) {
+            if !availableSets.contains(where: { LampExactID.same($0.id, set.id) }) {
+                passage.marks[LampExactID(set.id)] = [:]
                 let index = availableSets.firstIndex { LampExactID(set.name) < LampExactID($0.name) }
                 availableSets.insert(set, at: index ?? availableSets.endIndex)
             }
@@ -175,14 +263,12 @@ class HighlightManager: ObservableObject {
             // must stay visible even if sync selected a set in the meantime.
             if forFirstHighlight || LampExactID.same(activeSetId, previousSet) {
                 activeSetId = set.id
-                highlightsByVerse = [:]
-                cachedChapters = shownChapters
-                cachedSetId = set.id
+                showActiveSet()
                 savePreferences()
             }
         }
 
-        guard database.isAppDatabase else { return set }
+        guard isAppDatabase else { return set }
         Task {
             do {
                 try await ModuleSyncManager.shared.exportModule(id: set.moduleId)
@@ -194,63 +280,23 @@ class HighlightManager: ObservableObject {
         return set
     }
 
-    @concurrent nonisolated private static func makeSet(
-        name: String?, description: String?, translationId: String, database: ModuleDatabase
-    ) async throws -> HighlightSet {
-        let translation = try? database.isAppDatabase
-            ? TranslationDatabase.shared.getTranslation(id: translationId)
-            : database.getTranslation(id: translationId)
-        let abbreviation = translation?.abbreviation ?? translationId
-        let setName = name ?? "My \(abbreviation.uppercased()) Highlights"
-        let base = "\(abbreviation.lowercased())-highlights"
-        while true {
-            let moduleId = try await database.registry.availableID(base: base)
-            let now = Int(Date().timeIntervalSince1970)
-            let module = Module(
-                id: moduleId, type: .highlights, name: setName, description: description,
-                filePath: "\(moduleId).lamp", isEditable: true, createdAt: now, updatedAt: now
-            )
-            // Both devices record the translation's original ID.
-            let set = HighlightSet(
-                moduleId: moduleId, name: setName, description: description,
-                translationId: LampTranslationID.original(translationId), created: now, lastModified: now
-            )
-            try Task.checkCancellation()
-            if try database.createHighlightSet(set, module: module) { return set }
-        }
-    }
-
     /// Delete a highlight set
     func deleteHighlightSet(id: String) async throws {
-        guard let set = try database.getHighlightSet(id: id) else {
-            return
-        }
-
+        guard let set = try await store.deleteSet(id: id) else { return }
         let moduleId = set.moduleId
-
-        // Delete the module (cascade will delete set and highlights)
-        try database.deleteModule(id: moduleId)
+        editGeneration &+= 1
         let key = Self.translationKey(set.translationId)
         if LampExactID.same(firstSetIDs[key], id) { firstSetIDs[key] = nil }
 
         // Out of the library: a tombstone the next pass carries to every device.
-        if database.isAppDatabase {
+        if isAppDatabase {
             await ModuleSyncManager.shared.removeFromLibrary(
                 type: .highlights, moduleId: moduleId,
-                storage: await ModuleSyncManager.shared.getStorage()
+                storage: ModuleSyncManager.shared.getStorage()
             )
         }
 
-        // Refresh available sets
-        if let translationId = currentTranslationId {
-            loadSetsForTranslation(translationId)
-        }
-
-        // If deleted set was active, select another
-        if activeSetId == id {
-            activeSetId = availableSets.first?.id
-            savePreferences()
-        }
+        await reloadAfterExternalChange()
     }
 
     struct Chapter: Equatable {
@@ -258,62 +304,19 @@ class HighlightManager: ObservableObject {
         let chapter: Int
     }
 
-    /// Load highlights for a chapter
-    func loadHighlightsForChapter(book: Int, chapter: Int) {
-        loadHighlights(forChapters: [Chapter(book: book, chapter: chapter)])
+    func loadHighlights(forChapters chapters: [Chapter], translation: String,
+                        isCurrent: () -> Bool = { true }) async {
+        if !needsReload, LampExactID.same(translation, currentTranslationId), shownChapters == chapters,
+           !loading { return }
+        await loadSetsForTranslation(translation, chapters: chapters, isCurrent: isCurrent)
     }
 
-    /// Load highlights for the chapters the reader shows together
-    func loadHighlights(forChapters chapters: [Chapter]) {
-        shownChapters = chapters
-        guard let setId = activeSetId else {
-            highlightsByVerse = [:]
-            cachedSetId = nil
-            return
-        }
-
-        // Skip if already cached, from this set
-        if cachedChapters == chapters && cachedSetId == setId {
-            return
-        }
-
-        do {
-            // Group by verse ref
-            var grouped: [Int: [HighlightEntry]] = [:]
-            for chapter in chapters {
-                for highlight in try database.getHighlights(setId: setId, book: chapter.book, chapter: chapter.chapter) {
-                    grouped[highlight.ref, default: []].append(highlight)
-                }
-            }
-
-            highlightsByVerse = grouped
-            cachedChapters = chapters
-            cachedSetId = setId
-        } catch {
-            print("[HighlightManager] Error loading highlights: \(error)")
-            // Nothing cached: the next visit reads the chapter again.
-            clearCache()
-        }
-    }
-
-    /// Highlights written elsewhere (a sync, an import) may be in the shown
-    /// chapter, or in a set new to this translation: read both again.
-    func reloadAfterExternalChange() {
-        themesChanged()
-        if let translationId = currentTranslationId {
-            loadSetsForTranslation(translationId)
-        }
-        clearCache()
-        if !shownChapters.isEmpty {
-            loadHighlights(forChapters: shownChapters)
-        }
-    }
-
-    /// Clear cached highlights (call when chapter changes)
-    func clearCache() {
-        highlightsByVerse = [:]
-        cachedChapters = []
-        cachedSetId = nil
+    func reloadAfterExternalChange() async {
+        editGeneration &+= 1
+        needsReload = true
+        // The in-flight reader will retry before it publishes the page.
+        guard !loading, let translation = currentTranslationId else { return }
+        await loadSetsForTranslation(translation, chapters: shownChapters)
     }
 
     /// Where a new highlight goes: the set and translation as they were
@@ -335,13 +338,23 @@ class HighlightManager: ObservableObject {
         if currentTranslationId.map(Self.translationKey) == key, let activeSetId {
             return Target(setId: activeSetId, translationId: translationId)
         }
+        // A failed read is not evidence that the first set is missing.
+        if loadFailed, currentTranslationId.map(Self.translationKey) == key {
+            guard !loading else { throw HighlightError.noActiveSet }
+            await loadSetsForTranslation(translationId, chapters: shownChapters)
+            guard !loadFailed else { throw HighlightError.noActiveSet }
+            if currentTranslationId.map(Self.translationKey) == key, let activeSetId {
+                return Target(setId: activeSetId, translationId: translationId)
+            }
+        }
         if let first = firstSetIDs[key] {
             return Target(setId: first, translationId: translationId)
         }
 
         // Two marks made while the library loads belong to the same first set.
         let creation: Task<HighlightSet, Error>
-        if let pending = firstSets[key] {
+        let pending = firstSets[key]
+        if let pending {
             creation = pending
         } else {
             creation = Task {
@@ -350,8 +363,13 @@ class HighlightManager: ObservableObject {
             }
             firstSets[key] = creation
         }
-        let set = try await creation.value
-        return Target(setId: set.id, translationId: translationId)
+        do {
+            let set = try await creation.value
+            return Target(setId: set.id, translationId: translationId)
+        } catch is CancellationError where pending != nil {
+            try Task.checkCancellation()
+            return try await resolved(target)
+        }
     }
 
     /// A split always stays in the original highlight's set. New marks
@@ -370,29 +388,59 @@ class HighlightManager: ObservableObject {
         )
 
         // Save and get back the entry with assigned ID
-        highlight = try database.saveHighlight(highlight)
-        try database.updateHighlightSetModified(id: setId)
+        highlight = try store.save(highlight)
 
-        // Update cache with the entry that has the ID, if it shows that set
-        // (the active one, before any chapter of it has been read)
-        if setId == (cachedSetId ?? activeSetId) {
-            highlightsByVerse[ref, default: []].append(highlight)
-        }
+        edit(setId: setId, ref: ref) { $0.append(highlight) }
 
         // Schedule sync
         scheduleSync(setId: highlight.setId)
         return highlight
     }
 
-    /// Marks each span in one style and colour, in the target's set. A
-    /// highlight there lying wholly inside a span is replaced rather than
-    /// drawn over; one that only overlaps it stays beneath (the Mac's rule).
-    @discardableResult
-    func mark(_ spans: [HighlightSpan], style: HighlightStyle, color: HighlightColor, to target: Target) throws -> [HighlightEntry] {
+    private func edit(setId: String, ref: Int, _ change: (inout [HighlightEntry]) -> Void) {
+        editGeneration &+= 1
+        let key = LampExactID(setId)
+        guard var rows = cachedMarks(for: Target(setId: setId, translationId: nil), refs: [ref]) else { return }
+        var entries = rows[ref] ?? []
+        change(&entries)
+        rows[ref] = entries.isEmpty ? nil : entries
+        passage.marks[key] = rows
+        if LampExactID.same(setId, activeSetId) { highlightsByVerse = rows }
+    }
+
+    /// A menu can outlive a page. Only the shown chapters (or a newly
+    /// created, empty set) can answer without going back to disk.
+    func cachedMarks(for target: Target, refs: [Int]) -> [Int: [HighlightEntry]]? {
+        guard let id = target.setId, let rows = passage.marks[LampExactID(id)] else { return nil }
+        guard shownChapters.isEmpty || refs.allSatisfy({ ref in
+            shownChapters.contains { $0.book == ref / 1_000_000 && $0.chapter == ref / 1000 % 1000 }
+        }) else { return nil }
+        return rows
+    }
+
+    private func marks(for target: Target, refs: [Int]) async throws -> [Int: [HighlightEntry]] {
         guard let setId = target.setId else { throw HighlightError.noActiveSet }
+        while true {
+            if let rows = cachedMarks(for: target, refs: refs) { return rows }
+            let edits = editGeneration
+            let rows = try await store.marks(setId: setId, refs: Set(refs))
+            if edits == editGeneration { return rows }
+        }
+    }
+
+    @discardableResult
+    func mark(_ spans: [HighlightSpan], style: HighlightStyle, color: HighlightColor, to target: Target) async throws -> [HighlightEntry] {
+        let rows = try await marks(for: target, refs: spans.map(\.ref))
+        return try mark(spans, style: style, color: color, to: target, replacing: rows)
+    }
+
+    /// Replace only marks wholly inside the selection. Keep partial
+    /// overlaps beneath it. Publish each assigned ID before returning.
+    func mark(_ spans: [HighlightSpan], style: HighlightStyle, color: HighlightColor, to target: Target,
+              replacing rows: [Int: [HighlightEntry]]) throws -> [HighlightEntry] {
         var made: [HighlightEntry] = []
         for span in spans {
-            for covered in try highlights(setId: setId, ref: span.ref) where covered.sc >= span.sc && covered.ec <= span.ec {
+            for covered in rows[span.ref] ?? [] where covered.sc >= span.sc && covered.ec <= span.ec {
                 try removeHighlight(covered)
             }
             made.append(try addHighlight(ref: span.ref, startChar: span.sc, endChar: span.ec, style: style, color: color, to: target))
@@ -400,133 +448,72 @@ class HighlightManager: ObservableObject {
         return made
     }
 
-    /// A set's highlights at a verse: the shown chapter's from the cache.
-    func highlights(setId: String, ref: Int) throws -> [HighlightEntry] {
-        if setId == cachedSetId {
-            return highlightsByVerse[ref] ?? []
-        }
-        return try database.getHighlights(setId: setId, ref: ref)
-    }
-
-    /// Highlight an entire verse (used by verse number menu action).
-    /// `textLength` is the verse's length in Characters as the reader shows
-    /// it; without it, the stored text's.
     func highlightEntireVerse(
         _ ref: Int, textLength shownLength: Int? = nil, to target: Target? = nil,
         onError: @escaping (Error) -> Void
     ) {
         let target = target ?? self.target
-        let textLength: Int
-        if let shownLength {
-            textLength = shownLength
-        } else {
-            guard let translationId = target.translationId else {
-                onError(HighlightError.noTranslationSelected)
-                return
-            }
-
-            // Get the verse text to determine its length
-            guard let verse = try? TranslationDatabase.shared.getVerse(translationId: translationId, ref: ref) else {
-                onError(HighlightError.verseNotFound)
-                return
-            }
-            textLength = verse.text.count
-        }
-        guard textLength > 0 else { return }
-
         let style = selectedStyle
         let color = selectedColor
-        if target.setId != nil {
+        func toggle(_ target: Target, length: Int, rows: [Int: [HighlightEntry]]) throws {
+            guard length > 0 else { return }
+            let full = (rows[ref] ?? []).filter { $0.sc == 0 && $0.ec >= length - 1 }
+            if full.isEmpty {
+                try addHighlight(ref: ref, startChar: 0, endChar: length, style: style, color: color, to: target)
+            } else {
+                for entry in full { try removeHighlight(entry) }
+            }
+        }
+        if let shownLength, let rows = cachedMarks(for: target, refs: [ref]) {
+            do { try toggle(target, length: shownLength, rows: rows) } catch { onError(error) }
+            return
+        }
+        Task {
             do {
-                try toggleVerse(ref, length: textLength, style: style, color: color, target: target)
-            } catch {
-                onError(error)
-            }
-        } else {
-            Task {
-                do {
-                    let resolvedTarget = try await resolved(target)
-                    try toggleVerse(ref, length: textLength, style: style, color: color, target: resolvedTarget)
-                } catch {
-                    onError(error)
+                let length: Int
+                if let shownLength {
+                    length = shownLength
+                } else {
+                    guard let translation = target.translationId else { throw HighlightError.noTranslationSelected }
+                    length = try await store.length(translation: translation, ref: ref)
                 }
-            }
+                guard length > 0 else { return }
+                let destination = try await resolved(target)
+                let rows = try await marks(for: destination, refs: [ref])
+                try toggle(destination, length: length, rows: rows)
+            } catch { onError(error) }
         }
     }
 
-    private func toggleVerse(_ ref: Int, length textLength: Int, style: HighlightStyle, color: HighlightColor, target resolvedTarget: Target) throws {
-        // Check for existing highlights on this verse, in the target's
-        // set: the cache may show another by now
-        let existing: [HighlightEntry]
-        if resolvedTarget.setId == cachedSetId {
-            existing = highlightsByVerse[ref] ?? []
-        } else {
-            let (_, chapter, book) = splitVerseId(ref)
-            existing = try database
-                .getHighlights(setId: resolvedTarget.setId ?? "", book: book, chapter: chapter)
-                .filter { $0.ref == ref }
-        }
-        if existing.contains(where: { $0.sc == 0 && $0.ec >= textLength - 1 }) {
-            // Already fully highlighted - remove it (toggle behavior)
-            for highlight in existing.filter({ $0.sc == 0 && $0.ec >= textLength - 1 }) {
-                try removeHighlight(highlight)
-            }
-        } else {
-            // Add highlight for entire verse
-            try addHighlight(ref: ref, startChar: 0, endChar: textLength, style: style, color: color, to: resolvedTarget)
-        }
+    func removeSearchHit(id: Int64, setId: String) async throws -> Bool {
+        guard let entry = try await store.removeSearchHit(id: id, setId: setId) else { return false }
+        edit(setId: entry.setId, ref: entry.ref) { $0.removeAll { $0.id == id } }
+        scheduleSync(setId: entry.setId)
+        return true
     }
 
-    /// Remove a highlight
     func removeHighlight(_ highlight: HighlightEntry) throws {
         guard let id = highlight.id else { return }
-
-        try database.deleteHighlight(id: id)
-        try database.updateHighlightSetModified(id: highlight.setId)
-
-        // Update cache
-        if var verseHighlights = highlightsByVerse[highlight.ref] {
-            verseHighlights.removeAll { $0.id == id }
-            highlightsByVerse[highlight.ref] = verseHighlights.isEmpty ? nil : verseHighlights
-        }
-
-        // Schedule sync
+        try store.remove(highlight)
+        edit(setId: highlight.setId, ref: highlight.ref) { $0.removeAll { $0.id == id } }
         scheduleSync(setId: highlight.setId)
     }
 
-    /// Update a highlight's character range
     func updateHighlight(_ highlight: HighlightEntry, newSc: Int, newEc: Int) throws {
         guard let id = highlight.id else { return }
-
-        try database.updateHighlight(id: id, sc: newSc, ec: newEc)
-        try database.updateHighlightSetModified(id: highlight.setId)
-
-        // Update cache
-        if var verseHighlights = highlightsByVerse[highlight.ref] {
-            if let idx = verseHighlights.firstIndex(where: { $0.id == id }) {
-                var updated = verseHighlights[idx]
-                updated.sc = newSc
-                updated.ec = newEc
-                verseHighlights[idx] = updated
-                highlightsByVerse[highlight.ref] = verseHighlights
-            }
+        try store.update(highlight, sc: newSc, ec: newEc)
+        edit(setId: highlight.setId, ref: highlight.ref) { entries in
+            guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
+            entries[index].sc = newSc
+            entries[index].ec = newEc
         }
-
-        // Schedule sync
         scheduleSync(setId: highlight.setId)
     }
 
-    /// Remove all highlights for a verse
     func removeHighlightsForVerse(ref: Int) throws {
         guard let setId = activeSetId else { return }
-
-        try database.deleteHighlights(setId: setId, ref: ref)
-        try database.updateHighlightSetModified(id: setId)
-
-        // Update cache
-        highlightsByVerse[ref] = nil
-
-        // Schedule sync
+        try store.remove(setId: setId, ref: ref)
+        edit(setId: setId, ref: ref) { $0.removeAll() }
         scheduleSync(setId: setId)
     }
 
@@ -563,7 +550,7 @@ class HighlightManager: ObservableObject {
     // MARK: - Preferences
 
     private func savePreferences() {
-        guard database.isAppDatabase else { return }
+        guard isAppDatabase else { return }
         UserDefaults.standard.set(activeSetId, forKey: "highlight_active_set_id")
         UserDefaults.standard.set(selectedColor.hex, forKey: "highlight_selected_color")
         UserDefaults.standard.set(selectedStyle.rawValue, forKey: "highlight_selected_style")
@@ -599,12 +586,8 @@ class HighlightManager: ObservableObject {
     /// Select active set and save preference
     func selectSet(_ setId: String?) {
         activeSetId = setId
-        clearCache()
+        showActiveSet()
         savePreferences()
-        // The reader doesn't load its chapter again for a set: read it here.
-        if !shownChapters.isEmpty {
-            loadHighlights(forChapters: shownChapters)
-        }
     }
 }
 

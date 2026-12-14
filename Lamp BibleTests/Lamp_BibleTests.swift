@@ -5181,6 +5181,28 @@ extension UserModulesFixture {
             let path = try LampSyncFolderLayout.modulePath(kind: .init(result.kind), moduleID: result.moduleID)
             files.append((path, try Data(contentsOf: result.outputURL)))
         }
+        return try await agree(store, with: files, in: test, sent: [
+            "Notes/notes.lamp", "Notes/\(extraNotes).lamp", "Writing/writing.lamp",
+            "Highlights/personal-highlights-HEB1.lamp", "Highlights/verbs.lamp", "Highlights/heb1-highlights-2.lamp",
+            "NoteMedia/notes/1001001/map.png", "WritingMedia/writing/Café/map.png", "CommentaryMedia/beginnings/map.png",
+            "CommentaryMedia/origins/map.png", "BookMedia/guide/map.png"
+        ])
+    }
+
+    @MainActor static func agreedPersonal(in test: XCTestCase) async throws -> (
+        store: ModuleDatabase, server: LibraryServer, pass: LibrarySyncPass
+    ) {
+        let (store, files) = try await Task.detached { try personal(in: test) }.value
+        return try await agree(store, with: files, in: test, sent: [
+            "Notes/notes.lamp", "Notes/group.lamp", "Writing/writing.lamp", "Writing/journal.lamp",
+            "Highlights/personal-highlights-HEB1.lamp", "Highlights/verbs.lamp", "Highlights/heb1-highlights-2.lamp",
+            "Highlights/empty.lamp", "NoteMedia/notes/1001001/map.png", "WritingMedia/writing/Café/map.png"
+        ])
+    }
+
+    @MainActor private static func agree(
+        _ store: ModuleDatabase, with files: [(String, Data)], in test: XCTestCase, sent: [String]
+    ) async throws -> (ModuleDatabase, LibraryServer, LibrarySyncPass) {
         let server = LibraryServer()
         await server.seed(LampSyncSettingsStore.path, try LampSyncSettingsBundle().encoded())
         for (path, data) in files { await server.seed(path, data) }
@@ -5194,12 +5216,7 @@ extension UserModulesFixture {
             throw LibrarySyncError.incomplete(["Expected a migrated library"])
         }
         XCTAssertEqual(seed.broughtDown, files.map { $0.0 }.sorted())
-        XCTAssertEqual(seed.sent, [
-            "Notes/notes.lamp", "Notes/\(extraNotes).lamp", "Writing/writing.lamp",
-            "Highlights/personal-highlights-HEB1.lamp", "Highlights/verbs.lamp", "Highlights/heb1-highlights-2.lamp",
-            "NoteMedia/notes/1001001/map.png", "WritingMedia/writing/Café/map.png", "CommentaryMedia/beginnings/map.png",
-            "CommentaryMedia/origins/map.png", "BookMedia/guide/map.png"
-        ].sorted())
+        XCTAssertEqual(seed.sent, sent.sorted())
         XCTAssertEqual(seed.missing, [:])
         XCTAssertEqual(seed.deletedHere, [])
         XCTAssertEqual(seed.deletionsSent, [])
@@ -5210,6 +5227,35 @@ extension UserModulesFixture {
 
 @MainActor
 final class SettledLibraryPassTests: XCTestCase {
+    func testAgreedPersonalPassIsQuiet() async throws {
+        let (store, server, pass) = try await UserModulesFixture.agreedPersonal(in: self)
+        let reports = try await Task.detached {
+            try PersonalConversionPreflight.read(store, source: UserModulesFixture.source)
+        }.value
+        XCTAssertEqual(reports.map(\.kind), [.highlights, .notes, .devotional])
+        XCTAssertEqual(reports.map { $0.modules.reduce(0) { $0 + $1.items } }, [6, 4, 4])
+        XCTAssertEqual(reports.flatMap(\.blockers), [])
+        XCTAssertEqual(reports.map(\.needsPass), [0, 0, 0])
+        let files = await server.files
+        for report in reports {
+            for module in report.modules {
+                let path = try LampSyncFolderLayout.modulePath(kind: .init(report.kind), moduleID: module.id)
+                let remote = try XCTUnwrap(files[path])
+                let record = try XCTUnwrap(store.syncFileRecord(source: UserModulesFixture.source, path: path))
+                XCTAssertEqual(record.lastRevision, remote.revision, path)
+            }
+        }
+
+        guard case .synced(_, let report) = try await pass.run() else { return XCTFail("Expected a synced pass") }
+        let writes = await server.attempts
+        let fetches = await server.fetches.filter { $0 != LampSyncSettingsStore.path }
+        let deletes = await server.deleteAttempts
+        XCTAssertEqual(writes, [])
+        XCTAssertEqual(fetches, [])
+        XCTAssertEqual(deletes, [])
+        XCTAssertEqual(report.line, "nothing to do")
+    }
+
     func testMissingQuizIsReportedAndKeptLocally() async throws {
         let (store, server, pass) = try await UserModulesFixture.agreed(in: self)
         let path = "Quizzes/review.lamp"
@@ -12397,6 +12443,7 @@ final class NotesCollectionFileTests: XCTestCase {
         let queue = try DatabaseQueue()
         try queue.write { db in
             try db.execute(sql: """
+                CREATE TABLE library_claims (kind TEXT PRIMARY KEY, claimed_at INTEGER NOT NULL);
                 CREATE TABLE personal_sync_ledger (
                     kind TEXT NOT NULL, item_key TEXT NOT NULL, present_since INTEGER, deleted_at INTEGER,
                     PRIMARY KEY (kind, item_key)
@@ -13297,8 +13344,8 @@ final class HighlightPanelTests: XCTestCase {
     }
 
     @MainActor
-    func testAMarkReplacesHighlightsWhollyInsideItsWordsAndLeavesOverlapsBeneath() throws {
-        let database = ModuleDatabase.shared
+    func testAMarkReplacesHighlightsWhollyInsideItsWordsAndLeavesOverlapsBeneath() async throws {
+        let database = try UserModulesFixture.empty(in: self)
         let moduleId = "panel-test-\(UUID().uuidString)"
         let now = Int(Date().timeIntervalSince1970)
         try database.saveModule(Module(
@@ -13313,12 +13360,12 @@ final class HighlightPanelTests: XCTestCase {
         )
         try database.saveHighlightSet(set)
 
-        let manager = HighlightManager.shared
+        let manager = HighlightManager(database: database)
         let target = HighlightManager.Target(setId: set.id, translationId: "BSBs")
         let inside = try manager.addHighlight(ref: 1001001, startChar: 4, endChar: 9, style: .highlight, color: .green, to: target)
         let across = try manager.addHighlight(ref: 1001001, startChar: 15, endChar: 30, style: .highlight, color: .pink, to: target)
 
-        let made = try manager.mark([HighlightSpan(ref: 1001001, sc: 0, ec: 20)], style: .underlineSolid, color: .blue, to: target)
+        let made = try await manager.mark([HighlightSpan(ref: 1001001, sc: 0, ec: 20)], style: .underlineSolid, color: .blue, to: target)
 
         let left = try database.getHighlights(setId: set.id, ref: 1001001)
         XCTAssertFalse(left.contains { $0.id == inside.id }, "a highlight wholly inside is replaced")

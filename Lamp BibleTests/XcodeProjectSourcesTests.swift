@@ -102,6 +102,148 @@ final class XcodeProjectSourcesTests: XCTestCase {
         }
     }
 
+    /// Publishing the passage before asking for its marks lets SwiftUI
+    /// draw the words once without them. Both sorts of navigation wait.
+    func testReaderWaitsForMarksBeforePublishingThePassage() throws {
+        let source = try strippingTrivia(viewSource("ReaderView"))
+        let load = try XCTUnwrap(capture(#"private func load\(_ destination: VerseFetch\?.*?\n    \}"#,
+                                         in: source, acrossLines: true).first?[0])
+        let marks = try XCTUnwrap(load.range(of: "await highlightManager.loadHighlights("))
+        let publish = try XCTUnwrap(load.range(of: "loadState.finish("))
+        XCTAssertLessThan(marks.lowerBound, publish.lowerBound)
+        XCTAssertTrue(load[..<marks.lowerBound].contains("case .plan:"))
+        XCTAssertTrue(load[marks.upperBound...].contains("loadState.isCurrent(generation)"))
+    }
+
+    // Check the transaction, not just the file. The same files also write
+    // unrelated kinds. Keep the few shared helpers and pre-claim migrations
+    // below pinned to their current number of statements.
+    func testPersonalWritesCheckTheClaimInTheirTransaction() throws {
+        let files = try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared")
+        for file in files {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            guard text.range(of: #"(?i)\b(insert|update|delete|replace)\b|\.\s*delete(?:One|All)\b"#,
+                             options: .regularExpression) != nil else { continue }
+            let source = try strippingTrivia(text, keepingStrings: true)
+            XCTAssertEqual(try personalWriteBypasses(source, file.lastPathComponent), [], file.lastPathComponent)
+        }
+    }
+
+    private func personalWriteBypasses(_ source: String, _ file: String) throws -> [String] {
+        let tables = [
+            "modules", "note_entries", "devotional_entries", "devotional_media",
+            "devotional_subscriptions", "devotional_publications", "devotional_collection_changes",
+            "highlight_sets", "highlights", "highlight_themes", "personal_sync_ledger",
+            "sync_pending_module_conflicts", "sync_pending_module_publications"
+        ]
+        let verb = #"(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)"#
+        let quote = #"[\"'`\[]?"#
+        let schema = #"(?:\#(quote)\w+["'`\]]?\s*\.\s*)?"#
+        let target = #"(?:(?:\#(tables.joined(separator: "|")))\b|\\\([^)]+\))"#
+        let sql = #"(?i:\b\#(verb)\s+\\?\#(schema)\\?\#(quote)\#(target))"#
+        let records = #"\b(?:Module|NoteEntry|DevotionalEntry|DevotionalSubscription|DevotionalPublication|HighlightSet|HighlightEntry|HighlightTheme)\s*\.\s*delete(?:One|All)\s*\("#
+        let writes = try NSRegularExpression(pattern: sql + "|" + records)
+        let range = NSRange(source.startIndex..., in: source)
+        var remaining = writes.matches(in: source, range: range).map(\.range)
+        guard !remaining.isEmpty else { return [] }
+
+        // Match only through the closing brace at the opening line's indent.
+        // A second write in the same function needs its own check.
+        func allow(_ start: String, count: Int? = nil, after check: String? = nil) throws {
+            let scope = try NSRegularExpression(pattern: #"(?ms)^( *+)\#(start).*?^\1\}"#)
+            for match in scope.matches(in: source, range: range) {
+                var allowed = match.range
+                if let check {
+                    let marker = (source as NSString).range(of: check, range: allowed)
+                    guard marker.location != NSNotFound else { continue }
+                    allowed = NSRange(location: NSMaxRange(marker), length: NSMaxRange(allowed) - NSMaxRange(marker))
+                }
+                let inside = remaining.filter { NSLocationInRange($0.location, allowed) }
+                if let count, inside.count != count { continue }
+                if match.numberOfRanges == 3 {
+                    let kind = (source as NSString).substring(with: match.range(at: 2))
+                    for write in inside {
+                        let statement = (source as NSString).substring(with: write).lowercased()
+                        if statement.contains("note_entries") || statement.contains("noteentry") {
+                            guard kind == ".notes" else { continue }
+                        } else if statement.contains("highlight") {
+                            guard kind == ".highlights" else { continue }
+                        } else if statement.contains("devotional") {
+                            guard kind == ".devotional" else { continue }
+                        }
+                        remaining.removeAll { $0 == write }
+                    }
+                } else {
+                    remaining.removeAll { inside.contains($0) }
+                }
+            }
+        }
+        try allow(#"[^\n]*?\btry (?:\w+\.)?writePersonal\((\.notes|\.devotional|\.highlights|type|module\.type)\) \{ db in[ \t]*\n"#)
+        if file == "ModuleDatabase.swift" {
+            // These migrations and their helpers ran before v49 created library_claims.
+            try allow("var migrator:", count: 16)
+            try allow("static func nameCollectionNotesAsTheMacDoes", count: 1, after: "try requireUnclaimed(.notes, in: db)")
+            try allow("static func nameRemainingCollectionNotesAsTheMacDoes", count: 2, after: "try requireUnclaimed(.notes, in: db)")
+            try allow("static func settleCollectionNoteNames", count: 4, after: "try requireUnclaimed(.notes, in: db)")
+            try allow("static func carryPresenceToCollectionNames", count: 1, after: "try requireUnclaimed(.notes, in: db)")
+            try allow("static func nameHighlightSetsAsTheMacDoes", count: 8, after: "try requireUnclaimed(.highlights, in: db)")
+            try allow("static func nameWritingCollectionAsFormatFourDoes", count: 3, after: "try requireUnclaimed(.devotional, in: db)")
+            try allow("static func moveHighlightLedgerKeys", count: 2, after: "try requireUnclaimed(.highlights, in: db)")
+            try allow("private static func deleteModule", count: 3, after: "try requireUnclaimedModule(id, in: db)")
+            try allow("static func deleteAllEntriesForModule", count: 4, after: "try requireUnclaimedModule(moduleId, in: db)")
+            try allow("func clearPendingModulePublication", count: 1, after: "try Self.requireUnclaimedModule(moduleId, in: db)")
+            try allow("func resetPersonalModule", count: 2, after: "try Self.requireUnclaimedModule(moduleId, in: db)")
+            try allow("func wipeAllSyncableData", count: 8, after: "try Self.requireUnclaimed(kind, in: db)")
+            try allow("func mergePersonalDeletionLedger", count: 1, after: "try Self.requireUnclaimed(Self.owner(of: kind), in: db)")
+            try allow("func applyPersonalDeletionLedger", count: 5, after: "try Self.requireUnclaimed(kind, in: db)")
+            try allow("private static func markPendingModulePublication", count: 1, after: "try requireUnclaimedModule(moduleId, in: db)")
+            // The dynamic targets here are search indexes.
+            try allow("static func acrossABulkImport", count: 1)
+            try allow("func installTriggers", count: 4)
+            try allow("static func repair", count: 1)
+            try allow("private static func rebuildBySwapping", count: 2)
+            try allow("static func upgrade", count: 2)
+        }
+        if file == "ModuleRebuild.swift" {
+            // The destination here is an empty compiled file.
+            try allow("private static func copyCommentary", count: 1)
+            try allow("private static func insert", count: 1)
+        }
+        if file == "ModuleSyncManager.swift" {
+            try allow("private func saveEditableReconciliation", count: 3, after: "try ModuleDatabase.requireUnclaimedModule(module.id, in: db)")
+            // ATTACH precedes BEGIN. All three helpers and their dynamic
+            // copier run between the claim check and COMMIT.
+            let transaction = try XCTUnwrap(capture(
+                #"BEGIN IMMEDIATE TRANSACTION"\)\s+try ModuleDatabase.requireUnclaimed\(type, in: db\).*?try db.execute\(sql: "COMMIT"\)"#,
+                in: source, acrossLines: true
+            ).first?[0])
+            for (name, count) in [("prepareModuleReplacement", 3), ("copySQLiteModuleRows", 5), ("saveImportedModuleMetadata", 1)] {
+                XCTAssertTrue(transaction.contains("try \(name)("))
+                try allow("private func " + name, count: count)
+            }
+            XCTAssertTrue(source.contains("try ModuleDatabase.requireUnclaimed(kind, in: db)\n        try copyRows("))
+            try allow("private static func copyRows", count: 1)
+        }
+        return remaining.map { (source as NSString).substring(with: $0) }
+    }
+
+    func testPersonalWriteGuardCatchesBypasses() throws {
+        let sample = #"""
+            try writePersonal(.notes) { db in
+                try db.execute(sql: "DELETE FROM note_entries")
+                try db.execute(sql: "DELETE FROM highlights")
+            }
+            try write { db in
+                try db.execute(sql: "delete FROM note_entries")
+                try db.execute(sql: "replace into main.[highlight_themes] VALUES (?)")
+                try db.execute(sql: "UPDATE OR ABORT \"devotional_entries\" SET media_json = ?")
+                try db.execute(sql: "INSERT OR IGNORE INTO sync_pending_module_conflicts VALUES (?)")
+                try db.execute(sql: "DELETE FROM \(table)")
+            }
+            """#
+        XCTAssertEqual(try personalWriteBypasses(sample, "AnotherStore.swift").count, 6)
+    }
+
     /// Keep the old inventory, migration and write sites narrow. A new query
     /// in ModuleDatabase itself is just as much a bypass as one in a view.
     func testQuizTablesAreReadOnlyThroughQuizReadsRebuildAndInventory() throws {

@@ -41,6 +41,47 @@ enum UserModulesFixture {
         return store
     }
 
+    /// A convertible collection, editable module and read-only file for
+    /// each of notes and writing. Keep the two pictures and deletion history.
+    /// The first pass brings the read-only files down from the server.
+    static func personal(in test: XCTestCase) throws -> (ModuleDatabase, [(String, Data)]) {
+        let store = try empty(in: test)
+        try notes(in: store, extraNotes: "group")
+        try writings(in: store)
+        try highlights(in: store)
+        try store.write { db in
+            try db.execute(sql: """
+                DELETE FROM sync_pending_module_conflicts;
+                UPDATE devotional_entries SET related_ids = NULL, series_id = series_name;
+                """)
+        }
+        try store.saveModule(Module(id: "journal", type: .devotional, name: "Journal",
+                                    filePath: "journal.lamp", isEditable: true))
+        _ = try store.saveNewDevotionalEntry(DevotionalEntry(
+            id: "evening", moduleId: "journal", title: "Evening", content: "Read John."
+        ))
+        // A set with no marks still publishes its own module ID.
+        try store.saveModule(Module(id: "empty", type: .highlights, name: "Empty",
+                                    filePath: "empty.lamp", isEditable: true))
+        try store.saveHighlightSet(HighlightSet(id: "blank", moduleId: "empty", name: "Empty", translationId: "OTHER"))
+
+        func archived(_ kind: LampModuleKind, id: String, schema: String, populate: (Database) throws -> Void) throws -> Data {
+            try LampPersonalFile.archive(kind: kind, moduleID: id, schema: LampPersonalFile.metaSchema + schema) { db in
+                try db.execute(sql: "INSERT INTO module_meta (id, name, is_editable) VALUES (?, ?, 0)", arguments: [id, id])
+                try populate(db)
+            }
+        }
+        let notes = try archived(.notes, id: "class", schema: LampPersonalNotesFile.schema) { db in
+            try NoteEntry(id: NoteEntry.panelID(moduleId: "class", verseId: verse), moduleId: "class",
+                          verseId: verse, content: "Opening words.", lastModified: second).insert(db)
+        }
+        let writing = try archived(.devotional, id: "daily", schema: LampPersonalWritingFile.schema) { db in
+            try DevotionalEntry(id: "morning", moduleId: "daily", title: "Morning",
+                                content: "Read Genesis.", lastModified: second).insert(db)
+        }
+        return (store, [("Notes/class.lamp", notes), ("Writing/daily.lamp", writing)])
+    }
+
     static func make(
         in test: XCTestCase, editableBook: Bool = true, compiled: (ModuleCompilationResult) throws -> Void = { _ in }
     ) throws -> ModuleDatabase {
@@ -330,7 +371,7 @@ enum UserModulesFixture {
         )
     }
 
-    private static func notes(in store: ModuleDatabase) throws {
+    private static func notes(in store: ModuleDatabase, extraNotes: String = extraNotes) throws {
         let notes = LampSyncLocalDeletion.notesCollectionID
         try store.saveModule(Module(
             id: notes, type: .notes, name: "My Notes", filePath: "\(notes).lamp",

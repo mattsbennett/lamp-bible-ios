@@ -164,6 +164,48 @@ class ModuleDatabase {
         ownership.withLock { $0.claims.contains(kind) }
     }
 
+    enum PersonalWriteError: Error, Equatable {
+        case claimed(ModuleType)
+    }
+
+    /// The flip takes the same write lock. A writer that waited for it must
+    /// see its claim even if the reader's snapshot hasn't caught up yet.
+    static func requireUnclaimed(_ kind: ModuleType, in db: Database) throws {
+        guard kind == .notes || kind == .devotional || kind == .highlights else { return }
+        // Tests catch a personal write outside a transaction; a device still
+        // checks the claim rather than trapping.
+        assert(db.isInsideTransaction, "A personal write checks its claim inside its own transaction")
+        let claim = try db.cachedStatement(sql: "SELECT 1 FROM main.library_claims WHERE kind = ?")
+        if try Int.fetchOne(claim, arguments: [kind.rawValue]) != nil {
+            throw PersonalWriteError.claimed(kind)
+        }
+    }
+
+    func writePersonal<T>(_ kind: ModuleType, _ body: (Database) throws -> T) throws -> T {
+        try write { db in
+            try Self.requireUnclaimed(kind, in: db)
+            return try body(db)
+        }
+    }
+
+    /// Replacing a module can erase its previous owner's rows by cascade.
+    /// Bulk removal also targets the children directly, and outstanding
+    /// publications and conflicts can outlive their module.
+    static func requireUnclaimedModule(_ id: String, in db: Database) throws {
+        let owners = try String.fetchSet(db, sql: """
+            SELECT type FROM modules WHERE id = :id
+            UNION ALL SELECT type FROM sync_pending_module_conflicts WHERE module_id = :id
+            UNION ALL SELECT type FROM sync_pending_module_publications WHERE module_id = :id
+            UNION ALL SELECT 'notes' WHERE EXISTS (SELECT 1 FROM note_entries WHERE module_id = :id)
+            UNION ALL SELECT 'devotional' WHERE EXISTS (SELECT 1 FROM devotional_entries WHERE module_id = :id)
+            UNION ALL SELECT 'devotional' WHERE EXISTS (SELECT 1 FROM devotional_media WHERE module_id = :id)
+            UNION ALL SELECT 'highlights' WHERE EXISTS (SELECT 1 FROM highlight_sets WHERE module_id = :id)
+            """, arguments: ["id": id])
+        for kind in owners.compactMap(ModuleType.init(rawValue:)) {
+            try requireUnclaimed(kind, in: db)
+        }
+    }
+
     let conversionGate = LibraryConversion.Gate()
 
     func recordClaim(_ kind: ModuleType, in db: Database) throws {
@@ -2102,6 +2144,11 @@ class ModuleDatabase {
               try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM modules WHERE id = ?)", arguments: [new]) == false
         else { return }
 
+        // Also called by v43, before claims existed.
+        if try db.tableExists("library_claims") {
+            try requireUnclaimed(.devotional, in: db)
+            try requireUnclaimedModule(old, in: db)
+        }
         let columns = try db.columns(in: "modules").map(\.name)
         var selected: [String] = []
         var arguments = StatementArguments()
@@ -2305,6 +2352,7 @@ class ModuleDatabase {
     /// which carries each one's save time with it.
     static func nameCollectionNotesAsTheMacDoes(in db: Database) throws {
         guard try db.tableExists("note_entries"), try db.tableExists("personal_sync_ledger") else { return }
+        if try db.tableExists("library_claims") { try requireUnclaimed(.notes, in: db) }
         try db.execute(sql: """
             UPDATE note_entries SET id = ? || ':' || verse_id
             WHERE module_id = ? AND id = ? || ':' || verse_id
@@ -2333,6 +2381,7 @@ class ModuleDatabase {
     /// wins. Not where a note already has the new name.
     static func nameRemainingCollectionNotesAsTheMacDoes(in db: Database) throws {
         guard try db.tableExists("note_entries"), try db.tableExists("personal_sync_ledger") else { return }
+        if try db.tableExists("library_claims") { try requireUnclaimed(.notes, in: db) }
         let notes = LampSyncLocalDeletion.notesCollectionID
         let mac = LampPersonalModule.notes.id
         let kind = LampPersonalItemKind.note.rawValue
@@ -2378,6 +2427,7 @@ class ModuleDatabase {
     /// deletion has to reach the Mac's copy all the same.
     static func settleCollectionNoteNames(in db: Database) throws {
         guard try db.tableExists("note_entries"), try db.tableExists("personal_sync_ledger") else { return }
+        if try db.tableExists("library_claims") { try requireUnclaimed(.notes, in: db) }
         let notes = LampSyncLocalDeletion.notesCollectionID
         let mac = LampPersonalModule.notes.id
         // Later by the note's time, and within one second by the exact time
@@ -2443,6 +2493,7 @@ class ModuleDatabase {
     /// after the save still wins.
     static func carryPresenceToCollectionNames(in db: Database) throws {
         guard try db.tableExists("note_entries"), try db.tableExists("personal_sync_ledger") else { return }
+        if try db.tableExists("library_claims") { try requireUnclaimed(.notes, in: db) }
         try db.execute(sql: """
             INSERT INTO personal_sync_ledger (kind, item_key, present_since)
             SELECT ?, n.id, old.present_since
@@ -2471,6 +2522,14 @@ class ModuleDatabase {
             (.highlightTheme, "substr(item_key, 1, length(:old) + 1) = :old || char(31)"),
         ]
         for move in moves {
+            // A notes-only merge can find a default highlight set but no
+            // keys to move. It doesn't need to write highlights in that case.
+            let match: StatementArguments = ["kind": move.kind.rawValue, "old": old]
+            guard try Int.fetchOne(db, sql: """
+                SELECT 1 FROM personal_sync_ledger WHERE kind = :kind AND \(move.match) LIMIT 1
+                """, arguments: match) != nil else { continue }
+            // The original migration predates library_claims.
+            if try db.tableExists("library_claims") { try requireUnclaimed(.highlights, in: db) }
             let arguments: StatementArguments = ["kind": move.kind.rawValue, "old": old, "new": new]
             try db.execute(sql: """
                 INSERT INTO personal_sync_ledger (kind, item_key, present_since, deleted_at)
@@ -2536,6 +2595,7 @@ class ModuleDatabase {
     @discardableResult
     static func nameHighlightSetsAsTheMacDoes(in db: Database) throws -> [String: String] {
         guard try db.tableExists("highlight_sets") else { return [:] }
+        if try db.tableExists("library_claims") { try requireUnclaimed(.highlights, in: db) }
         var renamed: [String: String] = [:]
         // Only a set named for its module, which is how a file that didn't
         // say which set it was left it; a set named otherwise was named so.
@@ -2648,7 +2708,7 @@ class ModuleDatabase {
         key: (T) -> String
     ) throws {
         let encoded = try conflicts.map { (key($0), try JSONEncoder().encode($0)) }
-        try dbQueue.write { db in
+        try writePersonal(type) { db in
             try db.execute(
                 sql: "DELETE FROM sync_pending_module_conflicts WHERE module_id = ? AND type = ?",
                 arguments: [moduleId, type.rawValue]
@@ -2704,12 +2764,13 @@ class ModuleDatabase {
     }
 
     func markPendingModulePublication(moduleId: String, type: ModuleType) throws {
-        try dbQueue.write { db in
+        try writePersonal(type) { db in
             try Self.markPendingModulePublication(moduleId: moduleId, type: type, in: db)
         }
     }
 
     private static func markPendingModulePublication(moduleId: String, type: ModuleType, in db: Database) throws {
+        try requireUnclaimedModule(moduleId, in: db)
         try db.execute(
             sql: "INSERT OR REPLACE INTO sync_pending_module_publications (module_id, type) VALUES (?, ?)",
             arguments: [moduleId, type.rawValue]
@@ -2728,6 +2789,7 @@ class ModuleDatabase {
 
     func clearPendingModulePublication(moduleId: String) throws {
         try dbQueue.write { db in
+            try Self.requireUnclaimedModule(moduleId, in: db)
             try db.execute(
                 sql: "DELETE FROM sync_pending_module_publications WHERE module_id = ?",
                 arguments: [moduleId]
@@ -2736,7 +2798,7 @@ class ModuleDatabase {
     }
 
     func removePendingModuleConflict(moduleId: String, type: ModuleType, key: String) throws -> Bool {
-        try dbQueue.write { db in
+        try writePersonal(type) { db in
             let exists = try Int.fetchOne(
                 db,
                 sql: "SELECT 1 FROM sync_pending_module_conflicts WHERE module_id = ? AND type = ? AND entry_key = ? LIMIT 1",
@@ -2781,7 +2843,7 @@ class ModuleDatabase {
         let claims = claimedKinds
         let taken = try claimedModules(in: claims).contains { LampExactID.same($0.module.id, module.id) }
         try Task.checkCancellation()
-        return try write { db in
+        return try writePersonal(module.type) { db in
             if creation == .defaultCollection, try hasCollection(in: db) { return false }
             let conflict = ModuleSyncError.importFailed("Another module already uses \(module.id).")
             guard !taken else { throw conflict }
@@ -2804,7 +2866,8 @@ class ModuleDatabase {
     }
 
     func saveModule(_ module: Module) throws {
-        try dbQueue.write { db in
+        try writePersonal(module.type) { db in
+            try Self.requireUnclaimedModule(module.id, in: db)
             try module.save(db)
         }
     }
@@ -2816,6 +2879,7 @@ class ModuleDatabase {
     }
 
     private static func deleteModule(id: String, in db: Database) throws {
+        try requireUnclaimedModule(id, in: db)
         try db.execute(
             sql: "DELETE FROM sync_pending_module_conflicts WHERE module_id = ?",
             arguments: [id]
@@ -2866,7 +2930,7 @@ class ModuleDatabase {
     /// Returns the second it was stored as.
     @discardableResult
     func saveNoteEntry(_ entry: NoteEntry, datedAfter: Int? = nil) throws -> Int {
-        try dbQueue.write { db in
+        try writePersonal(.notes) { db in
             var entry = entry
             try Self.carryMedia(db, into: &entry)
             return try Self.saveNote(db, &entry, datedAfter: datedAfter)
@@ -2878,7 +2942,7 @@ class ModuleDatabase {
     /// clock, a presence behind the second it's stored as isn't read as its
     /// record, as core keeps an imported note.
     func saveImportedNoteEntry(_ entry: NoteEntry) throws {
-        try dbQueue.write { db in
+        try writePersonal(.notes) { db in
             var entry = entry
             try Self.carryMedia(db, into: &entry)
             try entry.save(db)
@@ -2931,6 +2995,7 @@ class ModuleDatabase {
     /// that still hold the entry rather than being merged back from them.
     func resetPersonalModule(moduleId: String) throws {
         try dbQueue.write { db in
+            try Self.requireUnclaimedModule(moduleId, in: db)
             for id in try String.fetchAll(db, sql: "SELECT id FROM note_entries WHERE module_id = ?", arguments: [moduleId]) {
                 try Self.recordNoteDeletion(db, id)
             }
@@ -2944,7 +3009,7 @@ class ModuleDatabase {
     }
 
     func deleteNoteEntry(id: String) throws {
-        try dbQueue.write { db in
+        try writePersonal(.notes) { db in
             guard try NoteEntry.exists(db, key: id) else { return }
             try Self.recordNoteDeletion(db, id)
             try NoteEntry.deleteOne(db, key: id)
@@ -2983,7 +3048,7 @@ class ModuleDatabase {
     ) throws {
         let before = Dictionary(base.map { ($0.verseId, $0) }, uniquingKeysWith: { first, _ in first })
         let after = Dictionary(notes.map { ($0.verseId, $0) }, uniquingKeysWith: { first, _ in first })
-        try dbQueue.write { db in
+        try writePersonal(.notes) { db in
             var here = Dictionary(grouping: try NoteEntry
                 .filter(Column("module_id") == moduleId)
                 .filter(Column("book") == book)
@@ -3146,7 +3211,7 @@ class ModuleDatabase {
             // Debug: Log what we're about to save
             print("[ModuleDatabase] Saving entry '\(entry.title)' with mediaJson: \(entry.mediaJson?.prefix(50) ?? "nil")")
 
-            try write { db in
+            try writePersonal(.devotional) { db in
                 try entry.save(db)
                 try Self.recordPersonalPresence(db, .devotional, entry.id)
 
@@ -3189,7 +3254,7 @@ class ModuleDatabase {
     /// is put back, as on the Mac: an edit made after a deletion arrived
     /// wins. Deleted on this device, it isn't.
     func saveHeldDevotionalEntry(_ entry: DevotionalEntry, over base: Int?) throws -> HeldWritingSave {
-        try write { db in
+        try writePersonal(.devotional) { db in
             let savedAt = base ?? 0
             let deletedHere = writingsDeletedHere[LampExactID(entry.id)].map { savedAt <= $0 } ?? false
             let stored = try DevotionalEntry.exists(db, key: entry.id)
@@ -3217,7 +3282,7 @@ class ModuleDatabase {
     /// copy was edited elsewhere since, or deleted: it's left, and the edits
     /// go to a new copy. Returns the second it was stored as.
     func saveKeptCopyEntry(_ entry: DevotionalEntry, over second: Int) throws -> Int? {
-        try write { db in
+        try writePersonal(.devotional) { db in
             var stored = 0
             let outcome = try LampPersonalLedgerStore.saveHeld(
                 db, .devotional, entry.id, storedSecondStatement: Self.writingSecondStatement,
@@ -3240,7 +3305,7 @@ class ModuleDatabase {
     /// choosing between. One dated so late that nothing comes after it
     /// throws, writing nothing.
     func saveNewDevotionalEntry(_ entry: DevotionalEntry, datedAfter: Int? = nil) throws -> Int {
-        try write { db in
+        try writePersonal(.devotional) { db in
             var second = 0
             _ = try LampPersonalLedgerStore.saveHeld(
                 db, .devotional, entry.id, storedSecondStatement: Self.writingSecondStatement,
@@ -3260,7 +3325,7 @@ class ModuleDatabase {
     /// took the row away first, so a save still on its way doesn't put back
     /// what they deleted.
     func deleteDevotionalEntry(id: String, copySavedAt: Int? = nil) throws {
-        try dbQueue.write { db in
+        try writePersonal(.devotional) { db in
             guard try DevotionalEntry.exists(db, key: id) else {
                 if let copySavedAt { noteWritingDeletedHere(db, id, second: copySavedAt) }
                 return
@@ -3274,6 +3339,7 @@ class ModuleDatabase {
     /// Records the deletion of writing `id`, made here, after the save it
     /// removes: read before its row goes.
     static func recordWritingDeletion(_ db: Database, _ id: String) throws {
+        try requireUnclaimed(.devotional, in: db)
         try LampPersonalLedgerStore.recordDeletion(
             db, .devotional, id, storedSecondStatement: writingSecondStatement, now: nowMilliseconds()
         )
@@ -3333,7 +3399,7 @@ class ModuleDatabase {
 
     /// Delete all devotionals for a subscription
     func deleteDevotionalsForSubscription(subscriptionId: String) throws {
-        try dbQueue.write { db in
+        try writePersonal(.devotional) { db in
             try db.execute(sql: "DELETE FROM devotional_entries WHERE subscription_id = ?", arguments: [subscriptionId])
         }
     }
@@ -3341,13 +3407,13 @@ class ModuleDatabase {
     // MARK: - Publication CRUD
 
     func savePublication(_ publication: DevotionalPublication) throws {
-        try dbQueue.write { db in
+        try writePersonal(.devotional) { db in
             try publication.save(db)
         }
     }
 
     func deletePublication(id: String) throws {
-        try dbQueue.write { db in
+        try writePersonal(.devotional) { db in
             _ = try DevotionalPublication.deleteOne(db, key: id)
         }
     }
@@ -3375,13 +3441,13 @@ class ModuleDatabase {
     // MARK: - Subscription CRUD
 
     func saveSubscription(_ subscription: DevotionalSubscription) throws {
-        try dbQueue.write { db in
+        try writePersonal(.devotional) { db in
             try subscription.save(db)
         }
     }
 
     func deleteSubscription(id: String) throws {
-        try dbQueue.write { db in
+        try writePersonal(.devotional) { db in
             _ = try DevotionalSubscription.deleteOne(db, key: id)
         }
     }
@@ -3407,7 +3473,7 @@ class ModuleDatabase {
     }
 
     func updateSubscriptionLastSynced(id: String, lastSynced: Date, version: Int) throws {
-        try dbQueue.write { db in
+        try writePersonal(.devotional) { db in
             try db.execute(
                 sql: """
                     UPDATE devotional_subscriptions
@@ -3420,7 +3486,7 @@ class ModuleDatabase {
     }
 
     func toggleSubscriptionEnabled(id: String, enabled: Bool) throws {
-        try dbQueue.write { db in
+        try writePersonal(.devotional) { db in
             try db.execute(
                 sql: "UPDATE devotional_subscriptions SET is_enabled = ? WHERE id = ?",
                 arguments: [enabled ? 1 : 0, id]
@@ -3437,6 +3503,7 @@ class ModuleDatabase {
     }
 
     static func deleteAllEntriesForModule(moduleId: String, in db: Database) throws {
+        try requireUnclaimedModule(moduleId, in: db)
         try db.execute(sql: "DELETE FROM dictionary_entries WHERE module_id = ?", arguments: [moduleId])
         try db.execute(sql: "DELETE FROM dictionary_articles WHERE module_id = ?", arguments: [moduleId])
         try db.execute(sql: "DELETE FROM commentary_units WHERE module_id = ?", arguments: [moduleId])
@@ -3477,7 +3544,7 @@ class ModuleDatabase {
     }
 
     func importDevotionalEntries(_ entries: [DevotionalEntry]) throws {
-        try dbQueue.write { db in
+        try writePersonal(.devotional) { db in
             for entry in entries {
                 try entry.save(db)
             }
@@ -3918,7 +3985,7 @@ class ModuleDatabase {
     /// Publish the module and its first set together. If another writer
     /// took the ID during the search, choose again instead of overwriting it.
     func createHighlightSet(_ set: HighlightSet, module: Module) throws -> Bool {
-        try dbQueue.write { db in
+        try writePersonal(.highlights) { db in
             // A stale row of a claimed kind is invisible to availableID.
             // Retrying would pick the same ID forever. Let the insert fail.
             if let existing = try ModuleRegistry.oldModule(id: module.id, excluding: [], in: db),
@@ -3934,7 +4001,7 @@ class ModuleDatabase {
 
     /// Save a highlight set
     func saveHighlightSet(_ set: HighlightSet) throws {
-        try dbQueue.write { db in
+        try writePersonal(.highlights) { db in
             try set.save(db)
             try Self.recordPersonalPresence(db, .highlightSet, set.id)
         }
@@ -3945,7 +4012,7 @@ class ModuleDatabase {
     /// of whichever copy changed last, and one renamed without saying when
     /// would be kept here and passed over everywhere else.
     func renameHighlightSets(forModule moduleId: String, name: String, description: String?) throws {
-        try dbQueue.write { db in
+        try writePersonal(.highlights) { db in
             for var set in try HighlightSet.filter(Column("module_id") == moduleId).fetchAll(db)
             where set.name != name || set.description != description {
                 set.name = name
@@ -3958,7 +4025,7 @@ class ModuleDatabase {
 
     /// Delete a highlight set by ID
     func deleteHighlightSet(id: String) throws {
-        try dbQueue.write { db in
+        try writePersonal(.highlights) { db in
             if try HighlightSet.deleteOne(db, key: id) {
                 try Self.recordPersonalDeletion(db, .highlightSet, id)
             }
@@ -4009,7 +4076,7 @@ class ModuleDatabase {
     /// Save a highlight entry and return it with the assigned ID
     @discardableResult
     func saveHighlight(_ highlight: HighlightEntry) throws -> HighlightEntry {
-        try dbQueue.write { db in
+        try writePersonal(.highlights) { db in
             var entry = highlight
             try entry.insert(db)
             try Self.recordPersonalPresence(db, .highlight, Self.ledgerKey(entry))
@@ -4022,7 +4089,7 @@ class ModuleDatabase {
     /// A highlight is known by where it is, so moving one deletes the old
     /// one and saves a new one as far as other devices can tell.
     func updateHighlight(id: Int64, sc: Int, ec: Int) throws {
-        try dbQueue.write { db in
+        try writePersonal(.highlights) { db in
             guard var entry = try HighlightEntry.fetchOne(db, key: id) else { return }
             try Self.recordPersonalDeletion(db, .highlight, Self.ledgerKey(entry))
             entry.sc = sc
@@ -4034,7 +4101,7 @@ class ModuleDatabase {
 
     /// Delete a highlight entry by ID
     func deleteHighlight(id: Int64) throws {
-        try dbQueue.write { db in
+        try writePersonal(.highlights) { db in
             try Self.deleteRecordingHighlights(db, HighlightEntry.filter(key: id))
         }
     }
@@ -4087,7 +4154,7 @@ class ModuleDatabase {
 
     /// Delete all highlights for a specific verse in a set
     func deleteHighlights(setId: String, ref: Int) throws {
-        try dbQueue.write { db in
+        try writePersonal(.highlights) { db in
             try Self.deleteRecordingHighlights(db, HighlightEntry
                 .filter(Column("set_id") == setId)
                 .filter(Column("ref") == ref))
@@ -4096,7 +4163,7 @@ class ModuleDatabase {
 
     /// Delete a highlight that overlaps with given character range
     func deleteHighlight(setId: String, ref: Int, sc: Int, ec: Int) throws {
-        try dbQueue.write { db in
+        try writePersonal(.highlights) { db in
             try Self.deleteRecordingHighlights(db, HighlightEntry
                 .filter(Column("set_id") == setId)
                 .filter(Column("ref") == ref)
@@ -4139,7 +4206,7 @@ class ModuleDatabase {
     /// Import highlights for a set (bulk insert)
     func importHighlights(_ highlights: [HighlightEntry]) throws {
         // A file the user chose to import: its highlights are saved here now.
-        try dbQueue.write { db in
+        try writePersonal(.highlights) { db in
             for var highlight in highlights {
                 try highlight.insert(db)
                 try Self.recordPersonalPresence(db, .highlight, Self.ledgerKey(highlight))
@@ -4149,7 +4216,7 @@ class ModuleDatabase {
 
     /// Delete all highlights for a set
     func deleteAllHighlights(setId: String) throws {
-        try dbQueue.write { db in
+        try writePersonal(.highlights) { db in
             try db.execute(
                 sql: "DELETE FROM highlights WHERE set_id = ?",
                 arguments: [setId]
@@ -4159,7 +4226,7 @@ class ModuleDatabase {
 
     /// Update highlight set's last_modified timestamp
     func updateHighlightSetModified(id: String) throws {
-        try dbQueue.write { db in
+        try writePersonal(.highlights) { db in
             try db.execute(
                 sql: "UPDATE highlight_sets SET last_modified = ? WHERE id = ?",
                 arguments: [Int(Date().timeIntervalSince1970), id]
@@ -4194,7 +4261,7 @@ class ModuleDatabase {
     /// theme would be kept empty, and the set's time also decides whose name
     /// wins when copies merge.
     func saveHighlightTheme(_ theme: HighlightTheme) throws {
-        try dbQueue.write { db in
+        try writePersonal(.highlights) { db in
             try theme.save(db)
             try Self.recordPersonalPresence(db, .highlightTheme, Self.ledgerKey(theme))
         }
@@ -4202,7 +4269,7 @@ class ModuleDatabase {
 
     /// Delete a highlight theme by ID
     func deleteHighlightTheme(id: String) throws {
-        try dbQueue.write { db in
+        try writePersonal(.highlights) { db in
             guard let theme = try HighlightTheme.fetchOne(db, key: id) else { return }
             _ = try theme.delete(db)
             try Self.recordPersonalDeletion(db, .highlightTheme, Self.ledgerKey(theme))
@@ -4242,7 +4309,7 @@ class ModuleDatabase {
 
     /// Import themes for a set (bulk insert/update)
     func importHighlightThemes(_ themes: [HighlightTheme]) throws {
-        try dbQueue.write { db in
+        try writePersonal(.highlights) { db in
             for theme in themes {
                 try theme.save(db)
             }
@@ -4251,7 +4318,7 @@ class ModuleDatabase {
 
     /// Delete all themes for a set
     func deleteAllHighlightThemes(setId: String) throws {
-        try dbQueue.write { db in
+        try writePersonal(.highlights) { db in
             try db.execute(
                 sql: "DELETE FROM highlight_themes WHERE set_id = ?",
                 arguments: [setId]
@@ -4295,6 +4362,9 @@ class ModuleDatabase {
     /// Used when switching sync backends to start fresh.
     func wipeAllSyncableData() throws {
         try dbQueue.write { db in
+            for kind in [ModuleType.highlights, .notes, .devotional] {
+                try Self.requireUnclaimed(kind, in: db)
+            }
             try db.execute(sql: "DELETE FROM sync_pending_module_conflicts")
             try db.execute(sql: "DELETE FROM sync_pending_module_publications")
             // Delete all notes
@@ -4485,12 +4555,13 @@ extension ModuleDatabase {
     /// device leaves them: removed, with any publication pending for them.
     /// Such a module has nothing to export, and kept would stop every pass.
     func removeHighlightModulesWithoutSets() throws -> [String] {
-        try write { db in
+        try writePersonal(.highlights) { db in
             let ids = try String.fetchAll(db, sql: """
                 SELECT id FROM modules WHERE type = ?
                   AND id NOT IN (SELECT module_id FROM highlight_sets)
                 """, arguments: [ModuleType.highlights.rawValue])
             for id in ids {
+                try Self.requireUnclaimedModule(id, in: db)
                 try db.execute(sql: "DELETE FROM sync_pending_module_publications WHERE module_id = ?", arguments: [id])
                 try db.execute(sql: "DELETE FROM modules WHERE id = ?", arguments: [id])
             }
@@ -4670,6 +4741,7 @@ extension ModuleDatabase {
         _ db: Database, _ kind: LampPersonalItemKind, _ key: String,
         at time: Int64 = nowMilliseconds()
     ) throws {
+        try requireUnclaimed(owner(of: kind), in: db)
         try LampPersonalLedgerStore.recordSave(db, kind, key, at: time)
     }
 
@@ -4678,6 +4750,7 @@ extension ModuleDatabase {
         _ db: Database, _ kind: LampPersonalItemKind, _ key: String,
         at time: Int64 = nowMilliseconds()
     ) throws {
+        try requireUnclaimed(owner(of: kind), in: db)
         try LampPersonalLedgerStore.recordDeletion(db, kind, key, at: time)
     }
 
@@ -4699,11 +4772,20 @@ extension ModuleDatabase {
         try read { try Self.personalDeletionLedger(in: $0) }
     }
 
+    private static func owner(of item: LampPersonalItemKind) -> ModuleType {
+        switch item {
+        case .note: .notes
+        case .devotional: .devotional
+        case .highlight, .highlightSet, .highlightTheme: .highlights
+        }
+    }
+
     /// Takes in another device's record: per item, the later save and the
     /// later deletion.
     func mergePersonalDeletionLedger(_ incoming: LampPersonalDeletionLedger) throws {
         try write { db in
             for (kind, entries) in incoming.entries {
+                try Self.requireUnclaimed(Self.owner(of: kind), in: db)
                 for (stated, entry) in entries {
                     let key = kind == .note ? Self.canonicalNoteKey(stated) : stated
                     try db.execute(sql: """
@@ -4739,12 +4821,19 @@ extension ModuleDatabase {
         try write { db in
             let ledger = try Self.personalDeletionLedger(in: db)
             guard ledger.hasDeletions else { return [] }
+            // Old tombstones can outlive their items. Only a deletion
+            // that still has a row to remove writes that kind.
+            var checked = Set<ModuleType>()
+            func check(_ kind: ModuleType) throws {
+                if checked.insert(kind).inserted { try Self.requireUnclaimed(kind, in: db) }
+            }
             var touched = Set<LampExactID>()
             for (table, kind) in [("note_entries", LampPersonalItemKind.note),
                                   ("devotional_entries", .devotional)] {
                 for row in try Row.fetchAll(db, sql: "SELECT id, module_id, last_modified FROM \(table)") {
                     let id: String = row["id"]
                     guard ledger.isDeleted(kind, id, itemModified: row["last_modified"]) else { continue }
+                    try check(Self.owner(of: kind))
                     try db.execute(sql: "DELETE FROM \(table) WHERE id = ?", arguments: [id])
                     touched.insert(LampExactID(row["module_id"]))
                 }
@@ -4752,6 +4841,7 @@ extension ModuleDatabase {
             for row in try Row.fetchAll(db, sql: "SELECT id, module_id, last_modified FROM highlight_sets") {
                 let id: String = row["id"]
                 guard ledger.isDeleted(.highlightSet, id, itemModified: row["last_modified"]) else { continue }
+                try check(.highlights)
                 try db.execute(sql: "DELETE FROM highlights WHERE set_id = ?", arguments: [id])
                 try db.execute(sql: "DELETE FROM highlight_themes WHERE set_id = ?", arguments: [id])
                 try db.execute(sql: "DELETE FROM highlight_sets WHERE id = ?", arguments: [id])
@@ -4762,17 +4852,21 @@ extension ModuleDatabase {
             ).map { (LampExactID($0["id"]), LampExactID($0["module_id"])) })
             for entry in try HighlightEntry.fetchAll(db)
             where ledger.isDeleted(.highlight, Self.ledgerKey(entry), itemModified: nil) {
+                try check(.highlights)
                 _ = try entry.delete(db)
                 if let module = setModules[LampExactID(entry.setId)] { touched.insert(module) }
             }
             for theme in try HighlightTheme.fetchAll(db)
             where ledger.isDeleted(.highlightTheme, Self.ledgerKey(theme), itemModified: nil) {
+                try check(.highlights)
                 _ = try theme.delete(db)
                 if let module = setModules[LampExactID(theme.setId)] { touched.insert(module) }
             }
             for module in touched {
                 let moduleId = module.string
                 let type = try String.fetchOne(db, sql: "SELECT type FROM modules WHERE id = ?", arguments: [moduleId])
+                try Self.requireUnclaimedModule(moduleId, in: db)
+                if type == nil { try check(.notes) }
                 try db.execute(sql: """
                     INSERT OR REPLACE INTO sync_pending_module_publications (module_id, type)
                     VALUES (?, ?)

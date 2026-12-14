@@ -1674,26 +1674,24 @@ struct SearchView: View {
     /// of the reader's own, and only the row that set holds under that ID,
     /// so an ID from elsewhere can never take another highlight with it.
     private func deleteHighlight(_ result: ModuleSearchResult) {
-        guard let id = result.highlightId,
-              let entry = try? ModuleDatabase.shared.getHighlight(id: id),
-              entry.setId == result.moduleId,
-              let set = try? ModuleDatabase.shared.getHighlightSet(id: entry.setId),
-              (try? ModuleDatabase.shared.registry.getModule(id: set.moduleId))?.isEditable == true
-        else { return }
-        do {
-            try HighlightManager.shared.removeHighlight(entry)
-            withAnimation {
-                moduleSearchResults.removeAll { $0.id == result.id }
-                if totalResultCount > 0 { totalResultCount -= 1 }
+        guard let id = result.highlightId else { return }
+        Task {
+            do {
+                guard try await HighlightManager.shared.removeSearchHit(id: id, setId: result.moduleId),
+                      moduleSearchResults.contains(where: { $0.id == result.id }) else { return }
+                withAnimation {
+                    moduleSearchResults.removeAll { $0.id == result.id }
+                    if totalResultCount > 0 { totalResultCount -= 1 }
+                }
+                // More were found than shown: the page is read again, so those
+                // not shown yet stay within reach.
+                if moduleMoreIn.contains(.highlights) {
+                    searchTask?.cancel()
+                    searchTask = Task { await performSearchAsync(showLoadingState: false) }
+                }
+            } catch {
+                print("[Search] Could not remove highlight: \(error)")
             }
-            // More were found than shown: the page is read again, so those
-            // not shown yet stay within reach.
-            if moduleMoreIn.contains(.highlights) {
-                searchTask?.cancel()
-                searchTask = Task { await performSearchAsync(showLoadingState: false) }
-            }
-        } catch {
-            print("[Search] Could not remove highlight: \(error)")
         }
     }
 

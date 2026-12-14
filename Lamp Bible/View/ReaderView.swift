@@ -1726,8 +1726,7 @@ struct ChapterTextView: UIViewRepresentable {
 
                         guard let highlightId = highlight.id else {
                             print("[Highlight] WARNING: Highlight has no ID - reloading...")
-                            let (_, chapter, book) = splitVerseId(selection.ref)
-                            HighlightManager.shared.loadHighlightsForChapter(book: book, chapter: chapter)
+                            await HighlightManager.shared.reloadAfterExternalChange()
                             return
                         }
 
@@ -2296,7 +2295,6 @@ struct ReaderView: View {
                         translationAbbreviation = other.abbreviation
                         translationName = other.name
                         translationId = other.id
-                        HighlightManager.shared.loadSetsForTranslation(other.id)
                         if uncoveredBookIsPlanReading && planReadingIndex >= 0 {
                             loadPlanReading(at: planReadingIndex)
                         } else {
@@ -2728,6 +2726,8 @@ struct ReaderView: View {
             return .read(fetch, generation: loadGeneration)
         }
 
+        func isCurrent(_ generation: Int) -> Bool { generation == loadGeneration }
+
         mutating func finish(_ result: VerseFetch.Read, generation: Int, translationId: String) -> Bool {
             guard generation == loadGeneration else { return false }
             pendingNavigation = nil
@@ -2759,8 +2759,33 @@ struct ReaderView: View {
             return
         }
         if loadState.isNavigating { positionTracker.positions = [:] }
+        highlightManager.beginTranslation(fetch.place.translationId)
         Task {
             let result = await fetch.read(refreshTranslation: refreshTranslation)
+            // The first frame of a passage includes its marks. Wait here,
+            // before finish makes the new text visible, never in onAppear.
+            if case let .passage(loaded, _, _) = result, loadState.isCurrent(generation) {
+                var chapters: [HighlightManager.Chapter] = []
+                switch navigation {
+                case .plan:
+                    for verse in loaded.verses {
+                        let chapter = HighlightManager.Chapter(book: verse.book, chapter: verse.chapter)
+                        if chapters.last != chapter { chapters.append(chapter) }
+                    }
+                case let .chapterOrRange(action, target):
+                    let ref = action == LOADING_HISTORY ? target : nil
+                    let (_, chapter, book) = splitVerseId(ref ?? loaded.verses.first?.ref ?? currentVerseId)
+                    chapters = [.init(book: book, chapter: chapter)]
+                case .refresh:
+                    break
+                }
+                if !navigation.isRefresh {
+                    let id = fetch.place.translationId
+                    await highlightManager.loadHighlights(forChapters: chapters, translation: id) {
+                        loadState.isCurrent(generation) && LampExactID.same(translationId, id)
+                    }
+                }
+            }
             guard loadState.finish(result, generation: generation, translationId: translationId) else { return }
             switch result {
             case let .removed(fallback, next):
@@ -2774,7 +2799,6 @@ struct ReaderView: View {
                 translationAbbreviation = fallback.abbreviation
                 translationName = fallback.name
                 translationId = fallback.id
-                HighlightManager.shared.loadSetsForTranslation(fallback.id)
                 load(next, navigation: landing)
                 return
             case let .passage(_, missing, translation):
@@ -2849,8 +2873,6 @@ struct ReaderView: View {
             // Use explicitly passed translation ID, or fall back to current translation
             let newTranslationId = forTranslationId ?? translationId
             translationId = newTranslationId
-            // Reload highlight sets for the new translation
-            HighlightManager.shared.loadSetsForTranslation(newTranslationId)
             let place = Self.placeInTranslation(newTranslationId, book: currentBook, chapter: currentChapter)
             fetch = .chapter(translationId: newTranslationId, book: place.book, chapter: place.chapter)
 
@@ -2879,10 +2901,6 @@ struct ReaderView: View {
         if !isHistoryNavigation && loadingCase != LOADING_READING {
             NavigationHistory.shared.recordNavigation(to: currentVerseId, isHistoryNavigation: false)
         }
-
-        // Load highlights for the new chapter
-        let (_, newChapter, newBook) = splitVerseId(currentVerseId)
-        HighlightManager.shared.loadHighlightsForChapter(book: newBook, chapter: newChapter)
 
         isLoading = true
         isHistoryNavigation = false
@@ -3998,14 +4016,7 @@ struct ReaderView: View {
                         style: themeEditStyle,
                         existingTheme: themeEditExisting
                     ) { theme in
-                        try? ModuleDatabase.shared.saveHighlightTheme(theme)
-                        HighlightManager.shared.themesChanged()
-                        // Trigger sync
-                        if let set = try? ModuleDatabase.shared.getHighlightSet(id: setId) {
-                            Task {
-                                try? await ModuleSyncManager.shared.exportModule(id: set.moduleId)
-                            }
-                        }
+                        highlightManager.changeTheme(theme)
                     }
                 }
             }
@@ -4037,6 +4048,11 @@ struct ReaderView: View {
                   fetch.shouldReload(for: notice.object, translationId: translationId) else { return }
             load(fetch, navigation: loadState.reloadNavigation, refreshTranslation: true)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { notice in
+            if LibraryModulesChange.types(in: notice).contains(.highlights) {
+                Task { await highlightManager.reloadAfterExternalChange() }
+            }
+        }
         .onAppear {
             // Validate currentVerseId - reset to Genesis 1:1 if invalid
             // Valid verse IDs are >= 1001001 (book 1, chapter 1, verse 1)
@@ -4058,9 +4074,6 @@ struct ReaderView: View {
                 translationAbbreviation = translation.abbreviation
                 translationName = translation.name
             }
-
-            // Load highlight sets for this translation
-            HighlightManager.shared.loadSetsForTranslation(translationId)
 
             // Load plan readings for plan mode, off the main actor; the rest
             // of opening waits for them, since it picks the mode by them.
@@ -4367,13 +4380,6 @@ struct ReaderView: View {
     }
 
     private func finishPlanReading(scrollToEnd: Bool) {
-        var chapters: [HighlightManager.Chapter] = []
-        for verse in verses {
-            let chapter = HighlightManager.Chapter(book: verse.book, chapter: verse.chapter)
-            if chapters.last != chapter { chapters.append(chapter) }
-        }
-        HighlightManager.shared.loadHighlights(forChapters: chapters)
-
         if scrollToEnd, let lastVerse = verses.last {
             currentVerseId = lastVerse.ref
             visibleVerseId = lastVerse.ref
