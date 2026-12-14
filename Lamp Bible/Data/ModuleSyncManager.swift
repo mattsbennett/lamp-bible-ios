@@ -595,7 +595,7 @@ class ModuleSyncManager: ObservableObject {
             // The reader's highlights are cached by chapter: what this
             // wrote isn't in them.
             if type == .highlights, database.isAppDatabase {
-                Task { @MainActor in HighlightManager.shared.reloadAfterExternalChange() }
+                Task { @MainActor in await HighlightManager.shared.reloadAfterExternalChange() }
             }
             // A writing open now may have a newer copy: the assistant's
             // change, or another device's.
@@ -767,6 +767,8 @@ class ModuleSyncManager: ObservableObject {
                 do {
                     // Wrap the actual inserts in a transaction for performance
                     try db.execute(sql: "BEGIN IMMEDIATE TRANSACTION")
+
+                    try ModuleDatabase.requireUnclaimed(type, in: db)
 
                     // Asked inside the transaction, so no edit lands between
                     // the check and the rows it would erase.
@@ -985,7 +987,7 @@ class ModuleSyncManager: ObservableObject {
     /// (`excluding`), and with `filling` giving, as SQL over the source row,
     /// the columns this database sets for itself. Named arguments in
     /// `filling` and `filter` bind from `arguments`.
-    static func copyRows(
+    private static func copyRows(
         from alias: String,
         table: String,
         into destination: String,
@@ -1031,6 +1033,7 @@ class ModuleSyncManager: ObservableObject {
         guard let landing = CompiledModuleLanding.table(table, of: kind) else {
             throw ModuleSyncError.importFailed("No place here for a \(kind.rawValue) module's \(table)")
         }
+        try ModuleDatabase.requireUnclaimed(kind, in: db)
         try copyRows(
             from: alias, table: table, into: landing.destination,
             excluding: Set(landing.notKept.keys), filling: filling, filter: filter, order: order,
@@ -1560,7 +1563,7 @@ class ModuleSyncManager: ObservableObject {
             id: fileInfo.id, type: .notes,
             hash: fileInfo.fileHash, tempURL: tempURL
         )
-        let mergeResult = try database.write { db in
+        let mergeResult = try database.writePersonal(.notes) { db in
             // One note a verse: one twice under two names keeps its newest,
             // where the merge, keying by verse, would keep whichever came
             // first; within one second, by the exact time each was saved.
@@ -1615,7 +1618,7 @@ class ModuleSyncManager: ObservableObject {
             id: fileInfo.id, type: .devotional,
             hash: fileInfo.fileHash, tempURL: tempURL
         )
-        let mergeResult = try database.write { db in
+        let mergeResult = try database.writePersonal(.devotional) { db in
             let localEntries = try DevotionalEntry
                 .filter(Column("module_id") == fileInfo.id)
                 .fetchAll(db)
@@ -1648,6 +1651,7 @@ class ModuleSyncManager: ObservableObject {
         keptLocal: Bool
     ) throws {
         let encoded = try conflicts.map { (key($0), try JSONEncoder().encode($0)) }
+        try ModuleDatabase.requireUnclaimedModule(module.id, in: db)
         try module.save(db)
         try ModuleDatabase.deleteAllEntriesForModule(moduleId: module.id, in: db)
         for entry in entries { try entry.insert(db) }
@@ -1690,7 +1694,7 @@ class ModuleSyncManager: ObservableObject {
                     : []
             )
         }
-        try database.write { db in
+        try database.writePersonal(.highlights) { db in
             let ledger = try ModuleDatabase.personalDeletionLedger(in: db)
             let incomingModified: Int? = meta?["last_modified"]
             // This copy predates the set's deletion; the set here was made again since.
@@ -1698,6 +1702,7 @@ class ModuleSyncManager: ObservableObject {
             let incomingIsNewer = (incomingModified ?? 0) > local.lastModified
 
             if incomingIsNewer, let meta, let name: String = meta["name"] {
+                try ModuleDatabase.requireUnclaimedModule(local.moduleId, in: db)
                 try db.execute(sql: """
                     UPDATE highlight_sets SET name = ?, description = ?, last_modified = ? WHERE id = ?
                     """, arguments: [name, meta["description"] as String?, incomingModified, local.id])

@@ -210,7 +210,7 @@ final class DictionaryReadsTests: XCTestCase {
         guard #available(iOS 26, *) else { throw XCTSkip("Task.immediate needs iOS 26") }
         let store = try UserModulesFixture.empty(in: self)
         let manager = HighlightManager(database: store)
-        manager.loadSetsForTranslation("DEMO")
+        await manager.loadSetsForTranslation("DEMO")
         // Start resolution up to its first suspension. The queued creation
         // can't publish on main until after the edit menu takes its target.
         let first = Task.immediate { try await manager.resolved(manager.target) }
@@ -218,15 +218,15 @@ final class DictionaryReadsTests: XCTestCase {
         XCTAssertNil(menu.setId)
         let a = try await first.value
         let id = try XCTUnwrap(a.setId)
-        try manager.mark([.init(ref: 1001001, sc: 0, ec: 3)], style: .highlight, color: .green, to: a)
+        try await manager.mark([.init(ref: 1001001, sc: 0, ec: 3)], style: .highlight, color: .green, to: a)
         let later = try await manager.resolved(menu)
-        try manager.mark([.init(ref: 1001002, sc: 0, ec: 4)], style: .highlight, color: .pink, to: later)
+        try await manager.mark([.init(ref: 1001002, sc: 0, ec: 4)], style: .highlight, color: .pink, to: later)
         XCTAssertEqual(manager.activeSetId, id)
         XCTAssertEqual(try store.getHighlightSets(forTranslation: "DEMO").map(\.id), [id])
         XCTAssertEqual(try store.getHighlights(setId: id, book: 1, chapter: 1).map(\.ref), [1001001, 1001002])
 
         // The captured translation still owns the mark after the reader moves.
-        manager.loadSetsForTranslation("OTHER")
+        await manager.loadSetsForTranslation("OTHER")
         let away = try await manager.resolved(menu)
         XCTAssertEqual(away.setId, id)
         XCTAssertNil(manager.activeSetId)
@@ -237,8 +237,8 @@ final class DictionaryReadsTests: XCTestCase {
         try store.deleteHighlightSet(id: id)
         let synced = HighlightSet(moduleId: original.moduleId, name: "Synced", translationId: "DEMO")
         try store.saveHighlightSet(synced)
-        manager.loadSetsForTranslation("DEMO")
-        manager.loadSetsForTranslation("OTHER")
+        await manager.loadSetsForTranslation("DEMO")
+        await manager.loadSetsForTranslation("OTHER")
         let refreshed = try await manager.resolved(menu)
         XCTAssertEqual(refreshed.setId, synced.id)
     }
@@ -247,7 +247,7 @@ final class DictionaryReadsTests: XCTestCase {
         guard #available(iOS 26, *) else { throw XCTSkip("Task.immediate needs iOS 26") }
         let store = try UserModulesFixture.empty(in: self)
         let manager = HighlightManager(database: store)
-        manager.loadSetsForTranslation("DEMO")
+        await manager.loadSetsForTranslation("DEMO")
         let target = manager.target
         // Both requests reach the await before either can finish on main.
         let first = Task.immediate { try await manager.resolved(target) }
@@ -265,7 +265,7 @@ final class DictionaryReadsTests: XCTestCase {
     @MainActor func testFirstHighlightActivatesDespiteSyncButSheetKeepsSelection() async throws {
         let store = try UserModulesFixture.empty(in: self)
         let manager = HighlightManager(database: store)
-        manager.loadSetsForTranslation("DEMO")
+        await manager.loadSetsForTranslation("DEMO")
         let menu = manager.target
         // Change the selection after creation starts, just as its set is
         // published, so neither check depends on how long the ID search takes.
@@ -282,7 +282,7 @@ final class DictionaryReadsTests: XCTestCase {
     @MainActor func testExistingSetTogglesVerseBeforeReturning() async throws {
         let store = try UserModulesFixture.empty(in: self)
         let manager = HighlightManager(database: store)
-        manager.loadSetsForTranslation("DEMO")
+        await manager.loadSetsForTranslation("DEMO")
         let set = try await manager.createHighlightSet()
         for count in [1, 0] {
             manager.highlightEntireVerse(1001001, textLength: 5) { XCTFail($0.localizedDescription) }

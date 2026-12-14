@@ -39,7 +39,6 @@ struct HighlightColorPickerView: View {
     @ObservedObject var highlightManager = HighlightManager.shared
     @State private var colors: [HighlightColor] = []
     @State private var draggingColor: HighlightColor?
-    @State private var themes: [String: HighlightTheme] = [:] // key: "colorHex_style"
     @State private var colorForThemeEdit: HighlightColor?
     @State private var showingThemeEditor = false
 
@@ -59,7 +58,6 @@ struct HighlightColorPickerView: View {
                 ForEach(HighlightStyle.allCases, id: \.rawValue) { style in
                     Button(action: {
                         highlightManager.selectStyle(style)
-                        loadThemes() // Reload themes when style changes
                     }) {
                         VStack(spacing: 4) {
                             style.icon
@@ -117,11 +115,9 @@ struct HighlightColorPickerView: View {
         .presentationCompactAdaptation(.popover)
         .onAppear {
             loadColors()
-            loadThemes()
         }
         .onReceive(NotificationCenter.default.publisher(for: .userDatabaseDidChange)) { _ in
             loadColors()
-            loadThemes()
         }
         .sheet(isPresented: $showingThemeEditor) {
             if let color = colorForThemeEdit, let setId = highlightManager.activeSetId {
@@ -132,9 +128,7 @@ struct HighlightColorPickerView: View {
                     style: highlightManager.selectedStyle,
                     existingTheme: existingTheme
                 ) { theme in
-                    try? ModuleDatabase.shared.saveHighlightTheme(theme)
-                    loadThemes()
-                    scheduleSyncForActiveSet()
+                    highlightManager.changeTheme(theme)
                 }
             }
         }
@@ -144,37 +138,15 @@ struct HighlightColorPickerView: View {
         colors = HighlightColorManager.shared.getColors()
     }
 
-    private func loadThemes() {
-        guard let setId = highlightManager.activeSetId else {
-            themes = [:]
-            return
-        }
-
-        if let setThemes = try? ModuleDatabase.shared.getHighlightThemes(setId: setId) {
-            var themeMap: [String: HighlightTheme] = [:]
-            for theme in setThemes {
-                let key = "\(theme.color)_\(theme.style)"
-                themeMap[key] = theme
-            }
-            themes = themeMap
-        }
-    }
-
     private func themeFor(color: HighlightColor) -> HighlightTheme? {
-        let key = "\(color.hex.uppercased())_\(highlightManager.selectedStyle.rawValue)"
-        return themes[key]
+        guard let id = highlightManager.activeSetId else { return nil }
+        return highlightManager.themes(for: id).first {
+            $0.highlightColor == color && $0.highlightStyle == highlightManager.selectedStyle
+        }
     }
 
     private func themeNameFor(color: HighlightColor) -> String? {
         themeFor(color: color)?.name
-    }
-
-    private func scheduleSyncForActiveSet() {
-        guard let setId = highlightManager.activeSetId,
-              let set = try? ModuleDatabase.shared.getHighlightSet(id: setId) else { return }
-        Task {
-            try? await ModuleSyncManager.shared.exportModule(id: set.moduleId)
-        }
     }
 
     private func addColor(_ color: HighlightColor) {
@@ -419,7 +391,6 @@ struct InlineHighlightPicker: View {
     @ObservedObject var highlightManager = HighlightManager.shared
     @State private var colors: [HighlightColor] = []
     @State private var showingFullPicker = false
-    @State private var themes: [String: HighlightTheme] = [:] // key: "colorHex_style"
 
     /// Callback when user wants to edit a theme (color, style, existing theme if any)
     var onEditTheme: ((HighlightColor, HighlightStyle, HighlightTheme?) -> Void)? = nil
@@ -437,7 +408,6 @@ struct InlineHighlightPicker: View {
                     let isSelected = highlightManager.selectedStyle == style
                     Button {
                         highlightManager.selectStyle(style)
-                        loadThemes()
                     } label: {
                         VStack(spacing: 3) {
                             style.icon
@@ -518,11 +488,9 @@ struct InlineHighlightPicker: View {
         }
         .onAppear {
             loadColors()
-            loadThemes()
         }
         .onReceive(NotificationCenter.default.publisher(for: .userDatabaseDidChange)) { _ in
             loadColors()
-            loadThemes()
         }
     }
 
@@ -582,25 +550,11 @@ struct InlineHighlightPicker: View {
         colors = HighlightColorManager.shared.getColors()
     }
 
-    private func loadThemes() {
-        guard let setId = highlightManager.activeSetId else {
-            themes = [:]
-            return
-        }
-
-        if let setThemes = try? ModuleDatabase.shared.getHighlightThemes(setId: setId) {
-            var themeMap: [String: HighlightTheme] = [:]
-            for theme in setThemes {
-                let key = "\(theme.color)_\(theme.style)"
-                themeMap[key] = theme
-            }
-            themes = themeMap
-        }
-    }
-
     private func themeFor(color: HighlightColor) -> HighlightTheme? {
-        let key = "\(color.hex.uppercased())_\(highlightManager.selectedStyle.rawValue)"
-        return themes[key]
+        guard let id = highlightManager.activeSetId else { return nil }
+        return highlightManager.themes(for: id).first {
+            $0.highlightColor == color && $0.highlightStyle == highlightManager.selectedStyle
+        }
     }
 
     private func themeNameFor(color: HighlightColor) -> String? {
@@ -835,36 +789,37 @@ final class HighlightPanelModel: ObservableObject {
 
     func apply(color: HighlightColor, style: HighlightStyle) {
         highlightError = nil
-        if target.setId == nil {
-            guard !creatingSet else { return }
-            creatingSet = true
-            Task {
-                defer { creatingSet = false }
-                do {
-                    target = try await HighlightManager.shared.resolved(target)
-                    themes = Self.themes(setId: target.setId)
-                    applyMark(color: color, style: style)
-                } catch {
-                    highlightError = "Couldn’t create the highlight set. \(error.localizedDescription)"
-                }
-            }
-        } else {
-            applyMark(color: color, style: style)
-        }
-    }
-
-    private func applyMark(color: HighlightColor, style: HighlightStyle) {
-        do {
-            let manager = HighlightManager.shared
-            manager.highlightsHidden = false
-            current = try manager.mark(spans, style: style, color: color, to: target)
+        guard !creatingSet else { return }
+        let manager = HighlightManager.shared
+        manager.highlightsHidden = false
+        func show(_ entries: [HighlightEntry]) {
+            current = entries
             madeHere = true
             self.color = color
             self.style = style
             manager.selectColor(color)
             manager.selectStyle(style)
-        } catch {
-            highlightError = "Couldn’t save the highlight. \(error.localizedDescription)"
+        }
+        if let rows = manager.cachedMarks(for: target, refs: spans.map(\.ref)) {
+            do {
+                show(try manager.mark(spans, style: style, color: color, to: target, replacing: rows))
+            } catch {
+                highlightError = "Couldn’t save the highlight. \(error.localizedDescription)"
+            }
+            return
+        }
+        creatingSet = true
+        let destination = target
+        Task {
+            defer { creatingSet = false }
+            do {
+                let resolved = try await manager.resolved(destination)
+                target = resolved
+                themes = Self.themes(setId: resolved.setId)
+                show(try await manager.mark(spans, style: style, color: color, to: resolved))
+            } catch {
+                highlightError = "Couldn’t save the highlight. \(error.localizedDescription)"
+            }
         }
     }
 
@@ -895,8 +850,11 @@ final class HighlightPanelModel: ObservableObject {
 
     func remove() {
         if madeHere {
-            for highlight in current {
-                try? HighlightManager.shared.removeHighlight(highlight)
+            do {
+                for highlight in current { try HighlightManager.shared.removeHighlight(highlight) }
+            } catch {
+                highlightError = "Couldn’t remove the highlight. \(error.localizedDescription)"
+                return
             }
         } else {
             onRemove()
@@ -932,7 +890,8 @@ final class HighlightPanelModel: ObservableObject {
     }
 
     static func themes(setId: String?) -> [HighlightTheme] {
-        guard let setId, let themes = try? ModuleDatabase.shared.getHighlightThemes(setId: setId) else { return [] }
+        guard let setId else { return [] }
+        let themes = HighlightManager.shared.themes(for: setId)
         let recent = UserDefaults.standard.stringArray(forKey: recentKey) ?? []
         func place(_ theme: HighlightTheme) -> Int { recent.firstIndex(of: recentKeyOf(theme)) ?? Int.max }
         return themes.sorted {

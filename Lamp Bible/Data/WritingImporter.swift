@@ -282,7 +282,7 @@ final class PhoneWritingImportStore: LampWritingImportStore {
     func saveImportedWriting(_ writing: LampDevotional, expecting current: LampDevotional?) throws -> LampDevotional? {
         let names = try editableModuleNames()
         let newWritingModuleID = newWritingModuleID
-        let saved: (moduleID: String, stored: LampDevotional, row: Data?)? = try database.write { db in
+        let saved: (moduleID: String, stored: LampDevotional, row: Data?)? = try database.writePersonal(.devotional) { db in
             let existing = try DevotionalEntry.fetchOne(db, key: writing.id)
             if let existing, !Self.isImportable(existing, names: names) { return nil }
             // The collection chosen for new writing, removed by sync while
@@ -327,7 +327,7 @@ final class PhoneWritingImportStore: LampWritingImportStore {
     /// For undo: removed only while it is still as the import left it.
     func deleteImportedWriting(id: String, expecting current: LampDevotional) throws -> Bool {
         let names = try editableModuleNames()
-        let removed: String? = try database.write { db in
+        let removed: String? = try database.writePersonal(.devotional) { db in
             guard let existing = try DevotionalEntry.fetchOne(db, key: id),
                   Self.isImportable(existing, names: names),
                   Self.writing(of: existing, names: names) == current else { return nil }

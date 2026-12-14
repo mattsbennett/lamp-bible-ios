@@ -106,6 +106,7 @@
 		B85B89B72F1F2A20004B4F61 /* AudioBlockView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B85B89B42F1F2A20004B4F61 /* AudioBlockView.swift */; };
 		B85B89C02F21E000004B4F61 /* HighlightModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = B85B89BF2F21E000004B4F61 /* HighlightModels.swift */; };
 		B85B89C22F21E000004B4F61 /* HighlightManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = B85B89C12F21E000004B4F61 /* HighlightManager.swift */; };
+		C30500000000000000000002 /* HighlightStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C30500000000000000000001 /* HighlightStore.swift */; };
 		B85B89C62F21E000004B4F61 /* HighlightControlsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B85B89C52F21E000004B4F61 /* HighlightControlsView.swift */; };
 		B85B89C82F21E000004B4F61 /* HighlightSetPickerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B85B89C72F21E000004B4F61 /* HighlightSetPickerView.swift */; };
 		B85B89CF2F1C73D7004B4F61 /* UserSettingsSyncManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = B85B89CE2F1C73D7004B4F61 /* UserSettingsSyncManager.swift */; };
@@ -167,6 +168,8 @@
 		699ADDBE09C24C5E8EA86327 /* QuizReadsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB7839D4AB5440E5B0A9A4E9 /* QuizReadsTests.swift */; };
 		2D049CE3EE2C4CC9AC663062 /* PlanReadsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 97929E8471AC41E7BA3128DC /* PlanReadsTests.swift */; };
 		ACDD11BA0000000000000002 /* DictionaryReadsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACDD11BA0000000000000003 /* DictionaryReadsTests.swift */; };
+		C30500000000000000000004 /* HighlightStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C30500000000000000000003 /* HighlightStoreTests.swift */; };
+		C30500000000000000000006 /* PersonalWriteClaimTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C30500000000000000000005 /* PersonalWriteClaimTests.swift */; };
 		ACBB12BA0000000000000002 /* BookReadsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACBB12BA0000000000000003 /* BookReadsTests.swift */; };
 		ACC013BA0000000000000002 /* CommentaryReadsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACC013BA0000000000000003 /* CommentaryReadsTests.swift */; };
 		0CC489B6B22445D9B8070F58 /* UserModulesInventoryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 44F095ECF7C74B68A98A18AE /* UserModulesInventoryTests.swift */; };
@@ -360,6 +363,7 @@
 		B85B89B52F1F2A20004B4F61 /* AudioRecorderSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioRecorderSheet.swift; sourceTree = "<group>"; };
 		B85B89BF2F21E000004B4F61 /* HighlightModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HighlightModels.swift; sourceTree = "<group>"; };
 		B85B89C12F21E000004B4F61 /* HighlightManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HighlightManager.swift; sourceTree = "<group>"; };
+		C30500000000000000000001 /* HighlightStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HighlightStore.swift; sourceTree = "<group>"; };
 		B85B89C52F21E000004B4F61 /* HighlightControlsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HighlightControlsView.swift; sourceTree = "<group>"; };
 		B85B89C72F21E000004B4F61 /* HighlightSetPickerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HighlightSetPickerView.swift; sourceTree = "<group>"; };
 		B85B89CE2F1C73D7004B4F61 /* UserSettingsSyncManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UserSettingsSyncManager.swift; sourceTree = "<group>"; };
@@ -425,6 +429,8 @@
 		CB7839D4AB5440E5B0A9A4E9 /* QuizReadsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuizReadsTests.swift; sourceTree = "<group>"; };
 		97929E8471AC41E7BA3128DC /* PlanReadsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlanReadsTests.swift; sourceTree = "<group>"; };
 		ACDD11BA0000000000000003 /* DictionaryReadsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DictionaryReadsTests.swift; sourceTree = "<group>"; };
+		C30500000000000000000003 /* HighlightStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HighlightStoreTests.swift; sourceTree = "<group>"; };
+		C30500000000000000000005 /* PersonalWriteClaimTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PersonalWriteClaimTests.swift; sourceTree = "<group>"; };
 		ACBB12BA0000000000000003 /* BookReadsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookReadsTests.swift; sourceTree = "<group>"; };
 		ACC013BA0000000000000003 /* CommentaryReadsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommentaryReadsTests.swift; sourceTree = "<group>"; };
 		44F095ECF7C74B68A98A18AE /* UserModulesInventoryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UserModulesInventoryTests.swift; sourceTree = "<group>"; };
@@ -576,6 +582,7 @@
 				B89229942F12032700A58F81 /* NotesImportExportManager.swift */,
 				B85B89BF2F21E000004B4F61 /* HighlightModels.swift */,
 				B85B89C12F21E000004B4F61 /* HighlightManager.swift */,
+				C30500000000000000000001 /* HighlightStore.swift */,
 				B87B2ADA2F022F00006DC53D /* SearchResult.swift */,
 				B88432412F4A814A00A699B9 /* WidgetDataService.swift */,
 				B85B89972F1C73D7004B4F61 /* Sync */,
@@ -793,6 +800,8 @@
 				CB7839D4AB5440E5B0A9A4E9 /* QuizReadsTests.swift */,
 				97929E8471AC41E7BA3128DC /* PlanReadsTests.swift */,
 				ACDD11BA0000000000000003 /* DictionaryReadsTests.swift */,
+				C30500000000000000000003 /* HighlightStoreTests.swift */,
+				C30500000000000000000005 /* PersonalWriteClaimTests.swift */,
 				ACBB12BA0000000000000003 /* BookReadsTests.swift */,
 				ACC013BA0000000000000003 /* CommentaryReadsTests.swift */,
 				44F095ECF7C74B68A98A18AE /* UserModulesInventoryTests.swift */,
@@ -1138,6 +1147,7 @@
 				B89229952F12032700A58F81 /* NotesImportExportManager.swift in Sources */,
 				B85B89C02F21E000004B4F61 /* HighlightModels.swift in Sources */,
 				B85B89C22F21E000004B4F61 /* HighlightManager.swift in Sources */,
+				C30500000000000000000002 /* HighlightStore.swift in Sources */,
 				B85B89C62F21E000004B4F61 /* HighlightControlsView.swift in Sources */,
 				B85B89C82F21E000004B4F61 /* HighlightSetPickerView.swift in Sources */,
 				B89229972F16A00000A58F81 /* NoteConflictView.swift in Sources */,
@@ -1189,6 +1199,8 @@
 				699ADDBE09C24C5E8EA86327 /* QuizReadsTests.swift in Sources */,
 				2D049CE3EE2C4CC9AC663062 /* PlanReadsTests.swift in Sources */,
 				ACDD11BA0000000000000002 /* DictionaryReadsTests.swift in Sources */,
+				C30500000000000000000004 /* HighlightStoreTests.swift in Sources */,
+				C30500000000000000000006 /* PersonalWriteClaimTests.swift in Sources */,
 				ACBB12BA0000000000000002 /* BookReadsTests.swift in Sources */,
 				ACC013BA0000000000000002 /* CommentaryReadsTests.swift in Sources */,
 				0CC489B6B22445D9B8070F58 /* UserModulesInventoryTests.swift in Sources */,

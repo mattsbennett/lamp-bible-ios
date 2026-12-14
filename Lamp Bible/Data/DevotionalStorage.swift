@@ -23,11 +23,13 @@ extension ModuleDatabase {
 
 /// High-level storage operations for devotionals
 class DevotionalStorage {
-    static let shared = DevotionalStorage()
+    static let shared = DevotionalStorage(database: .shared)
 
-    private let db = ModuleDatabase.shared
+    private let db: ModuleDatabase
 
-    private init() {}
+    init(database: ModuleDatabase) {
+        db = database
+    }
 
     // MARK: - CRUD Operations
 
@@ -82,7 +84,7 @@ class DevotionalStorage {
 
     /// Delete all devotionals for a module
     func deleteAllDevotionals(moduleId: String) throws {
-        try db.write { db in
+        try db.writePersonal(.devotional) { db in
             try db.execute(sql: "DELETE FROM devotional_entries WHERE module_id = ?", arguments: [moduleId])
         }
     }
