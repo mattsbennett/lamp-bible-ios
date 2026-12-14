@@ -2255,6 +2255,28 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertTrue(store.isClaimed(.quiz))
     }
 
+    func testMissingOnReadIsBlockedUntilRetry() async throws {
+        let (store, server, online) = try await agreed()
+        let budget = Budget()
+        var job = conversion(store, budget: budget)
+        let path = practice
+        let original = await server.file(path)
+        let vanished = SlowStore(server: server, delay: .read) {
+            budget.advance(2)
+            try await server.delete(path, condition: .unconditional)
+        }
+        var blockers: [LibraryConversionPreflight.LogLine] = []
+        job.logBlocker = { blockers.append($0) }
+        await job.synced(source: source, storage: vanished, manifest: online.manifest)
+        XCTAssertEqual(blockers, [.init(publicText: "Library conversion quiz blocked: missingOnRead retryAfter=20",
+                                        moduleID: "practice")])
+        try await assertNoInstall(store)
+        await server.restore(path, try XCTUnwrap(original))
+        budget.advance(20)
+        await job.run(online)
+        XCTAssertTrue(store.isClaimed(.quiz))
+    }
+
     func testUnknownListingRestsForTenTimesTheReadAtANewRevision() async throws {
         for seconds in [25, 59, 60] {
             let (store, server, _) = try await agreed()
@@ -2569,6 +2591,42 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertTrue(errors.last?.hasSuffix(" retryAfter=10") == true)
     }
 
+    func testListingAndStartFailuresDoubleIndependently() async throws {
+        let (store, server, online) = try await agreed()
+        let budget = Budget()
+        var job = conversion(store, budget: budget)
+        var errors: [String] = []
+        job.logDeferred = { errors.append($0.publicText) }
+        let calls: [(SlowStore.Call, Int)] = [(.list, 10), (.read, 10), (.list, 10), (.read, 20)]
+        for (call, rest) in calls {
+            let failed = SlowStore(server: server, delay: call) {
+                budget.advance(1)
+                throw Stop()
+            }
+            errors.removeAll()
+            await job.synced(source: source, storage: failed, manifest: online.manifest)
+            XCTAssertEqual(errors, ["Library conversion quiz deferred: \(PhoneLibrary.errorCase(Stop())) retryAfter=\(rest)"])
+            budget.advance(rest)
+        }
+    }
+
+    func testFailedListingOmitsUnverifiedStageCount() async throws {
+        let (store, server, online) = try await agreed()
+        let budget = Budget()
+        var job = conversion(store, budget: budget)
+        await server.whileFetching(practice) { budget.advance(25) }
+        await job.run(online)
+        var lines: [String] = []
+        job.logProgress = { lines.append($0.publicText) }
+        let failed = SlowStore(server: server, delay: .list) { throw Stop() }
+        await job.synced(source: source, storage: failed, manifest: online.manifest)
+        XCTAssertEqual(lines, ["Library conversion quiz prepared: modules=2 seconds=0 retryAfter=0"])
+        await job.run(online)
+        XCTAssertTrue(lines.contains("Library conversion quiz prepared: modules=2 staged=1 seconds=0"))
+        let reads = await server.fetches
+        XCTAssertEqual(reads, [practice, review])
+    }
+
     func testLateListingErrorAndCancellationKeepTheirOwnMeaning() async throws {
         let (store, server, online) = try await agreed()
         let budget = Budget()
@@ -2643,6 +2701,76 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertTrue(store.isClaimed(.quiz))
     }
 
+    func testBadDatabaseAndMediaAreRefusedAtTheDownloadedRevision() async throws {
+        let cases = [
+            ("not SQLite", "invalidDatabase"),
+            ("DROP TABLE book_modules", "invalidDatabase"),
+            ("CREATE TABLE module_media (path TEXT)", "invalidMedia")
+        ]
+        for (damage, reason) in cases {
+            let (store, server, online) = try await agreed()
+            let budget = Budget()
+            let path = "Books/guide.lamp"
+            let remote = await server.file(path)
+            let original = try XCTUnwrap(remote)
+            let db = store.documentsURL.appendingPathComponent("bad.sqlite")
+            if damage == "not SQLite" {
+                try Data(repeating: 0xff, count: 4096).write(to: db)
+            } else {
+                try LampZlib.decompress(original.data, to: db)
+                let queue = try DatabaseQueue(path: db.path)
+                try await queue.write { try $0.execute(sql: damage) }
+                try queue.close()
+            }
+            let archive = store.documentsURL.appendingPathComponent("bad.lamp")
+            try LampZlib.compress(fileAt: db, to: archive)
+            let bytes = try Data(contentsOf: archive)
+            await server.restore(path, .init(data: bytes, revision: original.revision))
+            await server.whileFetching(path) { budget.advance(2) }
+            var job = conversion(store, budget: budget, kind: .book)
+            var lines: [LibraryConversionPreflight.LogLine] = []
+            job.logBlocker = { lines.append($0) }
+            await job.run(online)
+            budget.advance(20)
+            await job.run(online)
+            let message = "Library conversion book blocked: \(reason)"
+            XCTAssertEqual(lines, [
+                .init(publicText: message + " retryAfter=20", moduleID: "guide"),
+                .init(publicText: message, moduleID: "guide")
+            ], damage)
+            let reads = await server.fetches
+            XCTAssertEqual(reads, [path], damage)
+            XCTAssertFalse(store.isClaimed(.book), damage)
+        }
+    }
+
+    func testOldRefusalChecksRereadOnlyTheRefusedModuleOnce() async throws {
+        let (store, server, online) = try await agreed()
+        let job = conversion(store, budget: Budget())
+        let original = await server.file(review)
+        let wrong = await server.file(practice)
+        await server.restore(review, .init(data: try XCTUnwrap(wrong).data, revision: original?.revision))
+        await job.run(online)
+        var expected = [practice, review]
+        for version in [nil, -1] as [Int?] {
+            let data = try Data(contentsOf: job.noteURL)
+            var note = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            var refused = try XCTUnwrap(note["refused"] as? [String: [[String: Any]]])
+            var entry = try XCTUnwrap(refused["quiz"]?.first)
+            XCTAssertNotNil(entry["checkVersion"] as? Int)
+            entry["checkVersion"] = version
+            refused["quiz"] = [entry]
+            note["refused"] = refused
+            try JSONSerialization.data(withJSONObject: note).write(to: job.noteURL)
+            await job.run(online)
+            await job.run(online)
+            expected.append(review)
+            let reads = await server.fetches
+            XCTAssertEqual(reads, expected)
+            XCTAssertFalse(store.isClaimed(.quiz))
+        }
+    }
+
     func testRefusedAtThisRevisionNamesTheModuleUntilTheRecordChanges() async throws {
         for reason in ["editableBook", "identity", "ownership"] {
             let (store, server, online) = try await agreed()
@@ -2686,6 +2814,7 @@ final class LibraryConversionTests: XCTestCase {
 
             // Losing the note costs one read. No refusal is a claim.
             try FileManager.default.removeItem(at: job.noteURL)
+            await server.whileFetching(path) { budget.advance(1) }
             await job.run(online)
             await job.run(online)
             let afterLoss = await server.fetches
@@ -2696,6 +2825,19 @@ final class LibraryConversionTests: XCTestCase {
             var records = try store.libraryRecords(source: source)
             records.sources[source, default: .init()].files[path] = .init(installedRevision: revision)
             try store.saveLibraryRecords(records, source: source)
+            // The second failure doubled the rest. A newer record stops
+            // matching the refusal but cannot bypass the endpoint's rest.
+            budget.advance(19)
+            lines.removeAll()
+            var progress: [String] = []
+            job.logProgress = { progress.append($0.publicText) }
+            await job.run(online)
+            XCTAssertTrue(progress.contains("Library conversion book resting: seconds=1"))
+            XCTAssertTrue(lines.isEmpty)
+            let duringRest = await server.fetches
+            XCTAssertEqual(duringRest, [path, path])
+            XCTAssertFalse(store.isClaimed(.book))
+            budget.advance(1)
             await job.run(online)
             let all = await server.fetches
             XCTAssertEqual(all, [path, path, path])
@@ -2774,20 +2916,25 @@ final class LibraryConversionTests: XCTestCase {
     }
 
     func testDeviceFailuresAfterAcceptanceRestAnHour() async throws {
-        for point in ["space", "pictures", "install", "note"] {
+        for point in ["space", "pictures", "install", "note", "refusalNote"] {
             let (store, server, online) = try await agreed()
             let budget = Budget()
             let path = "Books/guide.lamp"
             _ = try await seedCarriedTable(store, server, path: path)
             var job = conversion(store, budget: budget, kind: .book)
             let note = job.noteURL
+            let original = await server.file(path)
+            if point == "refusalNote" {
+                let wrong = await server.file(practice)
+                await server.restore(path, .init(data: try XCTUnwrap(wrong).data, revision: original?.revision))
+            }
             if point == "space" {
                 job.requireFreeSpace = { _, _ in throw CocoaError(.fileWriteOutOfSpace) }
             }
             job.hook = { step in
                 switch (point, step) {
                 case ("pictures", .placingMedia), ("install", .beforeInstall("guide")): throw Stop()
-                case ("note", .installed("guide")):
+                case ("note", .installed("guide")), ("refusalNote", .preflight):
                     try FileManager.default.createDirectory(at: note, withIntermediateDirectories: true)
                 default: break
                 }
@@ -2797,7 +2944,8 @@ final class LibraryConversionTests: XCTestCase {
             await job.run(online)
             XCTAssertEqual(errors.map(\.moduleID), ["guide"], point)
             XCTAssertTrue(errors.first?.publicText.hasSuffix(" retryAfter=3600") == true, point)
-            if point == "note" { try FileManager.default.removeItem(at: note) }
+            if point == "note" || point == "refusalNote" { try FileManager.default.removeItem(at: note) }
+            if point == "refusalNote" { await server.restore(path, try XCTUnwrap(original)) }
             let retry = conversion(store, budget: budget, kind: .book)
             budget.advance(3599)
             await retry.run(online)
