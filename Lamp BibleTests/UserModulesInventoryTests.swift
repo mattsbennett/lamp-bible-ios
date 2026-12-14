@@ -41,7 +41,7 @@ enum UserModulesInventory {
 
             "modules": .undecided("""
                 \(registry) Dictionary metadata goes to module_metadata. Other read-only kinds
-                carry their own metadata. Core lacks a registry for additional editable modules.
+                carry their own metadata. Personal editable records go to editable_modules.
                 """, compiledContent: "module_metadata"),
             "quiz_modules": .undecided(registry, compiledContent: "quiz_modules"),
             "quiz_questions": .module("quiz_questions", of: .quiz),
@@ -63,14 +63,19 @@ enum UserModulesInventory {
             "translation_verses": .module("verses", of: .translation, filling: ["translation_id": translationID]),
             "translation_headings": .module("headings", of: .translation, filling: ["translation_id": translationID]),
 
-            "note_entries": .undecided("""
-                The notes collection goes to UserData.sqlite personal_notes. How will core
-                keep other editable notes modules separate from that collection?
-                """),
-            "devotional_entries": .undecided("""
-                The writing collection goes to UserData.sqlite personal_devotionals.
-                Other editable modules, series_id and related_ids lack a mapping.
-                """),
+            // Collections and editable modules keep their own module_id.
+            // Read-only modules retain their entry tables in installed files.
+            "note_entries": .userData("personal_notes", dropping: [
+                "search_text": "Rebuilt from title, text and footnotes on export.",
+                "record_change_tag": PersonalConversionDryRun.notKept["record_change_tag"]!
+            ]),
+            "devotional_entries": .userData("personal_devotionals", dropping: PersonalConversionDryRun.notKept.merging([
+                "date": "Stored as devotional_date.",
+                "tags": "The comma-separated list becomes tags_json.",
+                "summary_json": "Core holds summary as plain text. Rich structure would be a difference.",
+                "footnotes_json": "Core holds footnotes as plain text. Rich structure would be a difference.",
+                "search_text": "Rebuilt from the writing on export."
+            ]) { original, _ in original }),
             "devotional_media": unused,
             "devotional_publications": unused,
             "devotional_subscriptions": unused,
@@ -78,13 +83,11 @@ enum UserModulesInventory {
                 Local cache invalidation counters. Core starts fresh with personal_revisions
                 and builds its own export caches.
                 """),
-            "highlight_sets": .undecided("module_id has no column in core; where does a set's module live, including with sync off?"),
-            // Both highlights and highlight_themes depend on the undecided highlight_sets via set_id.
+            "highlight_sets": .userData("highlight_sets"),
             "highlights": .userData("highlights"),
             "highlight_themes": .userData("highlight_themes", dropping: [
                 "id": "Derived from set_id, color and style, the composite primary key in core."
             ]),
-            // Also carries keys for other modules' notes, whose note_entries destination is undecided.
             "personal_sync_ledger": .userData("personal_sync_ledger"),
 
             "sync_file_records": .file(".lamp-sync-file-records.json", dropping: [
@@ -98,10 +101,12 @@ enum UserModulesInventory {
                 A request to publish can predate any upload. Core's pendingRevision
                 describes a completed upload. Where do outstanding requests go?
                 """),
-            "sync_pending_module_conflicts": .undecided("""
-                How do module-scoped local and cloud copies map to UserData.sqlite
-                sync_conflicts keys and payload_json?
-                """),
+            "sync_pending_module_conflicts": .userData("sync_conflicts", dropping: [
+                "type": "Mapped to the personal item kind.",
+                "module_id": "Part of the note key or the incoming writing in payload_json.",
+                "entry_key": "Core keys by id, the module's note ID or the writing ID.",
+                "payload": "The cloud copy becomes payload_json. Core reads the local copy live."
+            ]),
             "sync_backend_transition": .undecided("""
                 SyncCoordinator restores the previous provider from this journal.
                 Where will it recover an interrupted switch after the old store retires?

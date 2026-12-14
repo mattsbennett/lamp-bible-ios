@@ -22,7 +22,9 @@ enum LibraryConversionPreflight {
         Task {
             await PhoneLibrary.launchTask.value
             DispatchQueue.global(qos: .utility).async {
-                atLaunch(modules: modules, settings: settings)
+                if let run = atLaunch(modules: modules, settings: settings) {
+                    Task.detached(priority: .utility) { await run.run() }
+                }
             }
         }
     }
@@ -50,11 +52,12 @@ enum LibraryConversionPreflight {
         }
     }
 
+    @discardableResult
     static func atLaunch(
         modules: URL, settings: SyncSettings, availableBytes: (URL) -> Int64? = capacity(at:),
         stdout: (String) -> Void = { print($0) },
         log: (LogLine) -> Void = { $0.write() }
-    ) {
+    ) -> PersonalConversionDryRun? {
         let start = DispatchTime.now().uptimeNanoseconds
         var milliseconds: UInt64 { (DispatchTime.now().uptimeNanoseconds - start) / 1_000_000 }
         let source = librarySource(for: settings)
@@ -74,6 +77,7 @@ enum LibraryConversionPreflight {
             for report in personal {
                 report.log(backend: backend, milliseconds: total, stdout: stdout, to: log)
             }
+            return PersonalConversionDryRun(database: database, reports: personal)
         } catch {
             // The error and the record source can both contain the endpoint.
             let elapsed = milliseconds
@@ -82,6 +86,7 @@ enum LibraryConversionPreflight {
                 let line = "LIBRARY PREFLIGHT \(kind.rawValue) readFailed=\(failure) source=\(backend.rawValue) ms=\(elapsed)"
                 log(LogLine(publicText: line))
             }
+            return nil
         }
     }
 

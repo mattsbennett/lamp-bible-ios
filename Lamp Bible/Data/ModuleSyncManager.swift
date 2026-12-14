@@ -142,6 +142,9 @@ class ModuleSyncManager: ObservableObject {
         self.now = now
         self.database = database
         moduleMedia = ModuleMediaStorage(documentsURL: database.documentsURL)
+        // The launch diagnostic only needs the exporters. It reads conflicts
+        // itself, without restoring UI state or printing a decoding error.
+        if database.readOnly { return }
         do {
             // Before anyone is shown them: a stored conflict whose two sides
             // say the same thing has nothing to choose.
