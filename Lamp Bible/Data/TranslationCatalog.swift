@@ -11,7 +11,7 @@ enum TranslationViews {
             SELECT name FROM main.sqlite_master WHERE type IN ('table', 'view')
             """))
         guard tables.contains("translation_meta"), tables.contains("verses"),
-              !tables.contains("translation_verses") else { return }
+              !tables.contains("translations"), !tables.contains("translation_verses") else { return }
 
         // SQLite doesn't accept bound parameters in a view definition.
         guard !moduleID.utf8.contains(0) else { throw CocoaError(.fileReadCorruptFile) }
@@ -64,7 +64,7 @@ struct TranslationSummary: Sendable {
     static func read(in db: Database, moduleID: String) throws -> TranslationSummary {
         // Shared files may carry the exporting device's sync fields, or
         // omit them. Only the content columns belong to the translation.
-        guard let module = try TranslationModule.fetchOne(db, sql: """
+        guard let metadata = try Row.fetchOne(db, sql: """
             SELECT id, name, abbreviation, description, language, language_name, text_direction,
                    translation_philosophy, year, publisher, copyright, copyright_year, license,
                    source_texts_json, features_json, versification, ? AS file_path, 0 AS is_bundled
@@ -72,21 +72,37 @@ struct TranslationSummary: Sendable {
             """, arguments: ["\(moduleID).lamp", moduleID]) else {
             throw LampLibraryError.moduleNotFound(moduleID)
         }
+        // The models' init(row:) subscripts trap on unexpected NULLs.
+        // Decode through Codable so a malformed file fails just this summary.
+        let decoder = FetchableRecordDecoder()
+        let module = try decoder.decode(TranslationModule.self, from: metadata)
         let books = try db.tableExists("translation_books") || db.viewExists("translation_books")
-            ? TranslationBook.fetchAll(db, sql: """
+            ? Row.fetchAll(db, sql: """
                 SELECT * FROM translation_books WHERE translation_id = ? ORDER BY book_number
-                """, arguments: [moduleID]) : []
+                """, arguments: [moduleID]).map { try decoder.decode(TranslationBook.self, from: $0) } : []
+        let hasVerses = try db.tableExists("translation_verses") || db.viewExists("translation_verses")
         var counts: [Int: Int] = [:]
         for book in books { counts[book.bookNumber] = book.chapterCount }
-        if counts.isEmpty {
+        if hasVerses && counts.isEmpty {
             for row in try Row.fetchAll(db, sql: """
                 SELECT book, MAX(chapter) AS chapters FROM translation_verses
                 WHERE translation_id = ? GROUP BY book
                 """, arguments: [moduleID]) {
-                guard let book: Int = row["book"], let chapters: Int = row["chapters"] else {
+                guard let book = Int.fromDatabaseValue(row["book"]),
+                      let chapters = Int.fromDatabaseValue(row["chapters"]) else {
                     throw CocoaError(.fileReadCorruptFile)
                 }
                 counts[book] = chapters
+            }
+        }
+        var refs: [Int32] = []
+        if hasVerses {
+            let rows = try DatabaseValue.fetchCursor(db, sql: """
+                SELECT ref FROM translation_verses WHERE translation_id = ? ORDER BY ref
+                """, arguments: [moduleID])
+            while let value = try rows.next() {
+                guard let ref = Int32.fromDatabaseValue(value) else { throw CocoaError(.fileReadCorruptFile) }
+                refs.append(ref)
             }
         }
         return try TranslationSummary(
@@ -94,9 +110,7 @@ struct TranslationSummary: Sendable {
             bookNames: LampTranslationCoverage.bookNames(in: db, translationID: moduleID),
             versification: LampVersification.declared(in: db, translationID: moduleID),
             tagSources: LampTranslationSource.parsed(module.sourceTextsJson),
-            refs: Int32.fetchAll(db, sql: """
-                SELECT ref FROM translation_verses WHERE translation_id = ? ORDER BY ref
-                """, arguments: [moduleID])
+            refs: refs
         )
     }
 }

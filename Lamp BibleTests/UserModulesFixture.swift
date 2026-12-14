@@ -96,7 +96,7 @@ enum UserModulesFixture {
         return try LampModuleCompiler().compileSeries(seriesURL: manifest, volumesDirectory: folder)
     }
 
-    private static func copy(_ result: ModuleCompilationResult, into store: ModuleDatabase) throws {
+    static func copy(_ result: ModuleCompilationResult, into store: ModuleDatabase) throws {
         let sqlite = result.outputURL.deletingPathExtension().appendingPathExtension("sqlite")
         try LampZlib.decompress(fileAt: result.outputURL, to: sqlite)
         try store.writeWithoutTransaction { db in
