@@ -1385,21 +1385,6 @@ final class LibraryConversionTests: XCTestCase {
         }
     }
 
-    func testRevisionLookupOnlyForOldStoreModulesOfThisKind() async throws {
-        let (store, server, online) = try await agreed()
-        for path in ["Quizzes/readme.txt", "Quizzes/extra.lamp", review] {
-            await server.restore(path, .init(data: Data(), revision: nil))
-        }
-        var job = conversion(store)
-        var lines: [LibraryConversionPreflight.LogLine] = []
-        job.logBlocker = { lines.append($0) }
-        await job.synced(source: source, storage: online.storage, manifest: .init())
-        let lookups = await server.revisionLookups
-        XCTAssertEqual(lookups, [review])
-        XCTAssertEqual(lines, [.init(publicText: "Library conversion quiz blocked: waitingForRevision", moduleID: "review")])
-        XCTAssertFalse(store.isClaimed(.quiz))
-    }
-
     func testRecordAppearingDuringListingBlocksRebuild() async throws {
         let (store, server, online) = try await agreed()
         let path = review
@@ -2051,18 +2036,24 @@ final class LibraryConversionTests: XCTestCase {
     }
 
     private struct SlowStore: LampSyncRemoteStore {
-        enum Call { case list, revision, read }
+        enum Call { case list, read }
         let server: LibraryServer
         let delay: Call
+        var omitRevisions = false
         let wait: @Sendable () async throws -> Void
 
         func list(directory: String) async throws -> [LampSyncRemoteEntry]? {
             if delay == .list { try await wait() }
-            return await server.list(directory)
+            let entries = await server.list(directory)
+            guard omitRevisions else { return entries }
+            return entries.map {
+                .init(path: $0.path, name: $0.name, isDirectory: $0.isDirectory,
+                      revision: nil, modifiedAt: $0.modifiedAt, size: $0.size)
+            }
         }
 
         func revision(path: String) async throws -> String? {
-            if delay == .revision { try await wait() }
+            try await server.answerRevision(path)
             return await server.visible(path)?.revision
         }
 
@@ -2084,8 +2075,7 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertTrue(files.filter { $0.module.kind == .quiz }.isEmpty)
     }
 
-    func testThreeSlowModulesStageOnceAndClaimOnThirdPass() async throws {
-        let (store, server, online) = try await agreed()
+    private func addThirdQuiz(_ store: ModuleDatabase, _ server: LibraryServer) async throws -> String {
         let third = try compileQuiz(in: store, id: "study", name: "Study")
         try UserModulesFixture.copy(third, into: store)
         let path = "Quizzes/study.lamp"
@@ -2093,6 +2083,12 @@ final class LibraryConversionTests: XCTestCase {
         var records = try store.libraryRecords(source: source)
         records.sources[source, default: .init()].files[path] = .init(installedRevision: revision)
         try store.saveLibraryRecords(records, source: source)
+        return path
+    }
+
+    func testThreeSlowModulesStageOnceAndClaimOnThirdPass() async throws {
+        let (store, server, online) = try await agreed()
+        let path = try await addThirdQuiz(store, server)
         let budget = Budget()
         let slow = SlowStore(server: server, delay: .read) { budget.advance(45) }
         let paths = [practice, review, path]
@@ -2107,34 +2103,205 @@ final class LibraryConversionTests: XCTestCase {
         }
     }
 
+    func testSlowDigestsStillStageOnePerRunWithoutRevisionLookups() async throws {
+        let (store, server, _) = try await agreed()
+        let third = try await addThirdQuiz(store, server)
+        let paths = [practice, review, third]
+        let budget = Budget()
+        let folder = SlowStore(server: server, delay: .read, omitRevisions: true) {}
+        for pass in 1...3 {
+            var job = conversion(store, budget: budget)
+            job.fileDigest = {
+                budget.advance(30)
+                return try LampSyncContentRevision.digest(forFileAt: $0)
+            }
+            var lines: [String] = []
+            job.logProgress = { lines.append($0.publicText) }
+            await job.synced(source: source, storage: folder, manifest: .init())
+            let fetches = await server.fetches
+            let revisions = await server.revisionLookups
+            XCTAssertEqual(revisions, [])
+            XCTAssertEqual(fetches, Array(paths.prefix(pass)))
+            XCTAssertEqual(lines.filter { $0.contains(" prepared:") }, [
+                "Library conversion quiz prepared: modules=3 staged=\(pass - 1) seconds=\(30 * (pass - 1))"
+            ])
+            XCTAssertEqual(store.isClaimed(.quiz), pass == 3)
+        }
+    }
+
     func testOverrunStopsBeforeSecondStartAndReportsProgress() async throws {
         let (store, server, online) = try await agreed()
         let budget = Budget()
         var job = conversion(store, budget: budget)
         var lines: [LibraryConversionPreflight.LogLine] = []
-        job.logDeferred = { lines.append($0) }
+        job.logProgress = { lines.append($0) }
+        job.logDeferred = { XCTFail("Unexpected error: \($0)") }
         await server.whileFetching(practice) { budget.advance(25) }
         await job.run(online)
         XCTAssertFalse(store.isClaimed(.quiz))
         let fetches = await server.fetches
         XCTAssertEqual(fetches, [practice])
         XCTAssertEqual(lines, [
+            .init(publicText: "Library conversion quiz prepared: modules=2 staged=0 seconds=0"),
             .init(publicText: "Library conversion quiz ran over: seconds=25", moduleID: "practice"),
             .init(publicText: "Library conversion quiz continues: staged=1 of 2")
         ])
+        await job.run(online)
+        XCTAssertTrue(store.isClaimed(.quiz))
+        let all = await server.fetches
+        XCTAssertEqual(all, [practice, review])
+    }
+
+    func testLaterStartCountsReusableFileAfterGap() async throws {
+        let (store, server, online) = try await agreed()
+        let third = try await addThirdQuiz(store, server)
+        let budget = Budget()
+        var first = conversion(store, budget: budget)
+        first.hook = { if $0 == .beforeFlip { throw Stop() } }
+        await first.run(online)
+        let files = try await store.phone.conversionLibrary.installedModuleFiles()
+        XCTAssertEqual(files.count, 3)
+        for file in files where file.module.id != "study" {
+            try FileManager.default.removeItem(at: file.fileURL)
+        }
+        var job = conversion(store, budget: budget)
+        var lines: [String] = []
+        job.logProgress = { lines.append($0.publicText) }
+        await server.whileFetching(practice) { budget.advance(20) }
+        await job.run(online)
+        XCTAssertEqual(lines.last, "Library conversion quiz continues: staged=2 of 3")
+        XCTAssertFalse(store.isClaimed(.quiz))
+        await job.run(online)
+        XCTAssertTrue(store.isClaimed(.quiz))
+        let all = await server.fetches
+        XCTAssertEqual(all, [practice, review, third, practice, review])
+    }
+
+    func testEarlierKindBlockedInPlanningOrTailLeavesFirstStartForNextKind() async throws {
+        for tail in [false, true] {
+            let (store, server, online) = try await agreed()
+            let budget = Budget()
+            var job = conversion(store, budget: budget)
+            if tail {
+                job.hook = { if $0 == .beforeFlip { throw Stop() } }
+                await job.run(online)
+                await server.resetLog()
+            } else {
+                await server.seed(review, Data())
+            }
+            var stopped = false
+            job.hook = { step in
+                if tail && step == .beforeFlip && !stopped {
+                    stopped = true
+                    budget.advance(30)
+                    throw Stop()
+                }
+            }
+            job.logBlocker = { line in
+                XCTAssertEqual(line, .init(publicText: "Library conversion quiz blocked: waitingForRevision", moduleID: "review"))
+                stopped = true
+            }
+            if !tail { await server.whileListing("Quizzes") { budget.advance(25) } }
+            job.kinds = [.quiz, .plan]
+            await job.run(online)
+            XCTAssertTrue(stopped)
+            XCTAssertFalse(store.isClaimed(.quiz))
+            XCTAssertTrue(store.isClaimed(.plan))
+            let fetches = await server.fetches
+            XCTAssertEqual(fetches, ["Plans/start.lamp"])
+        }
+    }
+
+    func testLaterKindSharesBudgetButStillPrepares() async throws {
+        let (store, server, online) = try await agreed()
+        let budget = Budget()
+        var job = conversion(store, budget: budget)
+        job.kinds = [.plan, .quiz]
+        var lines: [String] = []
+        job.logProgress = { lines.append($0.publicText) }
+        await server.whileFetching("Plans/start.lamp") { budget.advance(25) }
+        await job.run(online)
+        XCTAssertTrue(store.isClaimed(.plan))
+        XCTAssertEqual(lines.last, "Library conversion quiz continues: staged=0 of 2")
+        let fetches = await server.fetches
+        XCTAssertEqual(fetches, ["Plans/start.lamp"])
+        await job.run(online)
+        XCTAssertTrue(store.isClaimed(.quiz))
+    }
+
+    func testLastModuleBlockerPrecedesEveryFingerprint() async throws {
+        let (store, server, _) = try await agreed()
+        let budget = Budget()
+        var job = conversion(store, budget: budget)
+        var hashes: [String] = []
+        job.fingerprint = { kind, id, db in
+            hashes.append(id)
+            return try ConversionInventory.fingerprint(kind, id: id, in: db)
+        }
+        var blockers: [LibraryConversionPreflight.LogLine] = []
+        job.logBlocker = { blockers.append($0) }
+        let folder = SlowStore(server: server, delay: .list, omitRevisions: true) {}
+        let stale = try LampSyncLibraryManifest().adopting(review, revision: "other", at: 1)
+        await job.synced(source: source, storage: folder, manifest: stale)
+        XCTAssertEqual(hashes, [])
+        XCTAssertEqual(blockers, [.init(publicText: "Library conversion quiz blocked: waitingForRevision", moduleID: "review")])
+        let fetches = await server.fetches
+        XCTAssertEqual(fetches, [])
+        await job.synced(source: source, storage: folder, manifest: .init())
+        XCTAssertEqual(hashes, ["practice", "review"])
+        XCTAssertTrue(store.isClaimed(.quiz))
+    }
+
+    func testUnknownListingChecksReadRevisionAndRestsOnlyAtSixtySeconds() async throws {
+        for seconds in [25, 59, 60] {
+            let (store, server, _) = try await agreed()
+            let original = await server.file(practice)
+            await server.seed(practice, try XCTUnwrap(original).data)
+            let budget = Budget()
+            var job = conversion(store, budget: budget)
+            let folder = SlowStore(server: server, delay: .read, omitRevisions: true) { budget.advance(seconds) }
+            var blockers: [LibraryConversionPreflight.LogLine] = []
+            job.logBlocker = { blockers.append($0) }
+            await job.synced(source: source, storage: folder, manifest: .init())
+            XCTAssertEqual(blockers, [.init(publicText: "Library conversion quiz blocked: waitingForRevision", moduleID: "practice")])
+            let revisions = await server.revisionLookups
+            let fetches = await server.fetches
+            XCTAssertEqual(revisions, [])
+            XCTAssertEqual(fetches, [practice])
+            try await assertNoInstall(store)
+            await server.restore(practice, try XCTUnwrap(original))
+            await job.synced(source: source, storage: LibraryServerStorage(server: server), manifest: .init())
+            XCTAssertEqual(store.isClaimed(.quiz), seconds < 60)
+        }
+    }
+
+    func testSlowListingHasItsOwnMinuteAndAllowsFirstStart() async throws {
+        let (store, server, online) = try await agreed()
+        let budget = Budget()
+        var job = conversion(store, budget: budget)
+        job.availableBytes = { _ in budget.advance(40); return .max }
+        let folder = SlowStore(server: server, delay: .list) { budget.advance(25) }
+        var lines: [String] = []
+        job.logProgress = { lines.append($0.publicText) }
+        await job.synced(source: source, storage: folder, manifest: online.manifest)
+        XCTAssertEqual(budget.deadlines, [budget.start + .seconds(100), budget.start + .seconds(365)])
+        XCTAssertEqual(lines, [
+            "Library conversion quiz prepared: modules=2 staged=0 seconds=65",
+            "Library conversion quiz continues: staged=1 of 2"
+        ])
+        let fetches = await server.fetches
+        XCTAssertEqual(fetches, [practice])
+        XCTAssertFalse(store.isClaimed(.quiz))
     }
 
     private func overrun(_ call: SlowStore.Call, ignoringCancellation: Bool = false) async throws {
         let (store, server, online) = try await agreed()
         let expected = try answers(conversion(store))
-        if call == .revision {
-            await server.restore(practice, .init(data: Data(), revision: nil))
-        }
         let budget = Budget()
         let stopped = OSAllocatedUnfairLock(initialState: false)
         let gate = store.conversionGate
         let slow = SlowStore(server: server, delay: call) {
-            budget.advance(call == .read ? 300 : 20)
+            budget.advance(call == .read ? 300 : 60)
             do {
                 // Watchdog only. The injected timer must cancel this wait.
                 try await Task.sleep(for: .seconds(5))
@@ -2151,8 +2318,8 @@ final class LibraryConversionTests: XCTestCase {
         var lines: [LibraryConversionPreflight.LogLine] = []
         job.logBlocker = { lines.append($0) }
         job.logDeferred = { lines.append($0) }
-        // The ceiling is relative to the module start, not the pass start.
-        job.hook = { if $0 == .preflight { budget.advance(7) } }
+        // Preparation before the call must not shorten either bound.
+        job.availableBytes = { _ in budget.advance(7); return .max }
         await job.synced(source: source, storage: slow, manifest: .init())
         XCTAssertTrue(stopped.withLock { $0 })
         let fetches = await server.fetches
@@ -2161,8 +2328,9 @@ final class LibraryConversionTests: XCTestCase {
         try gate.beginEdit(.quiz)
         gate.endEdit(.quiz)
         guard call == .read else {
-            XCTAssertEqual(budget.deadlines.last, budget.start + .seconds(20))
-            XCTAssertEqual(lines, [.init(publicText: "Library conversion quiz continues: staged=0 of 2")])
+            XCTAssertEqual(budget.deadlines.last, budget.start + .seconds(67))
+            XCTAssertEqual(lines, [.init(publicText: "Library conversion quiz blocked: listTimedOut seconds=60 retryAfter=3600")])
+            try await assertResting(store, server, online, budget)
             return
         }
         XCTAssertEqual(budget.deadlines.last, budget.start + .seconds(307))
@@ -2202,36 +2370,115 @@ final class LibraryConversionTests: XCTestCase {
         try await overrun(.list)
     }
 
-    func testRevisionDeadline() async throws {
-        try await overrun(.revision)
-    }
-
     func testGateWaitsForReadIgnoringCancellation() async throws {
         try await overrun(.read, ignoringCancellation: true)
     }
 
-    func testFailedReadCoolsOnlyItsKindAndOnlyPastBudget() async throws {
-        for seconds in [19, 25] {
+    private func assertResting(
+        _ store: ModuleDatabase, _ server: LibraryServer, _ online: LibraryConversion.Server, _ budget: Budget
+    ) async throws {
+        await server.resetLog()
+        var next = conversion(store, budget: budget)
+        var lines: [LibraryConversionPreflight.LogLine] = []
+        next.logProgress = { lines.append($0) }
+        next.logDeferred = { XCTFail("Unexpected error: \($0)") }
+        budget.advance(17)
+        await next.run(online)
+        XCTAssertEqual(lines, [.init(publicText: "Library conversion quiz resting: seconds=3583")])
+        let listings = await server.listings
+        let revisions = await server.revisionLookups
+        let fetches = await server.fetches
+        XCTAssertEqual(listings, [])
+        XCTAssertEqual(revisions, [])
+        XCTAssertEqual(fetches, [])
+        XCTAssertFalse(store.isClaimed(.quiz))
+    }
+
+    func testReadFailureMeasuresAttemptAndRoutesDeferredToError() async throws {
+        for seconds in [1, 30, 59, 60] {
             let (store, server, online) = try await agreed()
             let budget = Budget()
             var job = conversion(store, budget: budget)
-            var lines: [LibraryConversionPreflight.LogLine] = []
-            job.logDeferred = { lines.append($0) }
-            job.logBlocker = { lines.append($0) }
+            job.hook = { if $0 == .preflight { budget.advance(65) } }
+            var errors: [LibraryConversionPreflight.LogLine] = []
+            var logs: [String] = []
+            job.logDeferred = { errors.append($0) }
+            job.logProgress = { logs.append($0.publicText) }
+            let error = URLError(seconds == 1 ? .notConnectedToInternet : .timedOut)
             let failed = SlowStore(server: server, delay: .read) {
                 budget.advance(seconds)
-                throw URLError(.timedOut)
+                throw error
             }
             await job.synced(source: source, storage: failed, manifest: online.manifest)
             try await assertNoInstall(store)
-            let reason = PhoneLibrary.errorCase(URLError(.timedOut))
-            let message = seconds == 19 ? "deferred: \(reason)" : "blocked: fetchTimedOut seconds=25 retryAfter=3600"
-            XCTAssertEqual(lines, [.init(publicText: "Library conversion quiz \(message)", moduleID: "practice")])
+            let reason = PhoneLibrary.errorCase(error)
+            XCTAssertEqual(errors, seconds < 60 ? [
+                .init(publicText: "Library conversion quiz deferred: \(reason)", moduleID: "practice")
+            ] : [])
+            XCTAssertEqual(logs, ["Library conversion quiz prepared: modules=2 staged=0 seconds=65"])
             var next = conversion(store, budget: budget)
             next.kinds = [.quiz, .plan]
             await next.run(online)
-            XCTAssertEqual(store.isClaimed(.quiz), seconds == 19)
+            XCTAssertEqual(store.isClaimed(.quiz), seconds < 60)
             XCTAssertTrue(store.isClaimed(.plan))
+        }
+    }
+
+    func testAcceptedDownloadIdentityFailureRestsOnlyThatEndpoint() async throws {
+        let (store, server, online) = try await agreed()
+        let budget = Budget()
+        let original = await server.file(practice)
+        let wrong = await server.file(review)
+        await server.restore(practice, .init(data: try XCTUnwrap(wrong).data, revision: original?.revision))
+        var job = conversion(store, budget: budget)
+        var errors: [LibraryConversionPreflight.LogLine] = []
+        job.logDeferred = { errors.append($0) }
+        await job.run(online)
+        try await assertNoInstall(store)
+        let reason = PhoneLibrary.errorCase(LibraryConversion.Failure.identity)
+        XCTAssertEqual(errors, [.init(publicText: "Library conversion quiz deferred: \(reason)", moduleID: "practice")])
+        await server.restore(practice, try XCTUnwrap(original))
+        try await assertResting(store, server, online, budget)
+        var records = try store.libraryRecords(source: source)
+        records.sources[other] = records.sources[source]
+        try store.saveLibraryRecords(records, source: other)
+        await job.synced(source: other, storage: online.storage, manifest: online.manifest)
+        XCTAssertTrue(store.isClaimed(.quiz))
+        let fetches = await server.fetches
+        XCTAssertEqual(fetches, [practice, review])
+    }
+
+    func testAcceptedDownloadRestsThroughStagingFailure() async throws {
+        let (store, server, online) = try await agreed()
+        let budget = Budget()
+        var job = conversion(store, budget: budget)
+        await server.whileFetching(practice) { budget.advance(25) }
+        job.fileDigest = { _ in throw Stop() }
+        var errors: [LibraryConversionPreflight.LogLine] = []
+        job.logDeferred = { errors.append($0) }
+        await job.run(online)
+        XCTAssertEqual(errors, [.init(publicText: "Library conversion quiz deferred: \(PhoneLibrary.errorCase(Stop()))",
+                                      moduleID: "practice")])
+        try await assertResting(store, server, online, budget)
+    }
+
+    func testRebuildFailureRestsOnlyAtSixtySeconds() async throws {
+        for seconds in [1, 59, 60] {
+            let store = try UserModulesFixture.settled(in: self)
+            try store.deleteQuizModule(id: "review")
+            let budget = Budget()
+            var job = conversion(store, budget: budget)
+            job.hook = { step in
+                if step == .beforeInstall("practice") {
+                    budget.advance(seconds)
+                    throw Stop()
+                }
+            }
+            await job.run(nil)
+            XCTAssertEqual(budget.now, budget.start + .seconds(seconds))
+            try await assertNoInstall(store)
+            await conversion(store, budget: budget).run(nil)
+            XCTAssertEqual(store.isClaimed(.quiz), seconds < 60)
         }
     }
 
@@ -2358,7 +2605,7 @@ final class LibraryConversionTests: XCTestCase {
         let started = expectation(description: "reading")
         let stopped = OSAllocatedUnfairLock(initialState: false)
         let slow = SlowStore(server: server, delay: .read) {
-            budget.advance(45)
+            budget.advance(65)
             started.fulfill()
             do {
                 try await Task.sleep(for: .seconds(5))
@@ -2382,6 +2629,25 @@ final class LibraryConversionTests: XCTestCase {
         )])
         try await assertNoInstall(store)
         await conversion(store, budget: budget).run(online)
+        XCTAssertTrue(store.isClaimed(.quiz))
+    }
+
+    func testStoreCancellationDoesNotRestAfterAMinute() async throws {
+        let (store, server, online) = try await agreed()
+        let budget = Budget()
+        var job = conversion(store, budget: budget)
+        var errors: [LibraryConversionPreflight.LogLine] = []
+        job.logDeferred = { errors.append($0) }
+        let cancelled = SlowStore(server: server, delay: .read) {
+            budget.advance(65)
+            throw URLError(.cancelled)
+        }
+        await job.synced(source: source, storage: cancelled, manifest: online.manifest)
+        try await assertNoInstall(store)
+        XCTAssertEqual(errors, [.init(
+            publicText: "Library conversion quiz deferred: \(PhoneLibrary.errorCase(CancellationError()))", moduleID: "practice"
+        )])
+        await job.run(online)
         XCTAssertTrue(store.isClaimed(.quiz))
     }
 
@@ -2418,6 +2684,8 @@ final class LibraryConversionTests: XCTestCase {
     }
 
     @MainActor func testRefreshDuringOverrunQueuesExactlyOnePass() async throws {
+        LibrarySyncPass.resetPassAgainForTesting()
+        defer { LibrarySyncPass.resetPassAgainForTesting() }
         let (store, server, online) = try await agreed()
         let manager = ModuleSyncManager.forPass(in: store)
         let budget = Budget()
@@ -2429,16 +2697,11 @@ final class LibraryConversionTests: XCTestCase {
             reading.fulfill()
             for await _ in resume {}
         }
-        let ended = LibrarySyncPass.passesEnded
-        var scheduled: [Task<Void, Error>] = []
+        var scheduled = 0
         let first = Task {
             try await LibrarySyncPass.withPassGate(manager, schedule: {
                 XCTAssertFalse(manager.isSyncing)
-                scheduled.append(Task {
-                    try await LibrarySyncPass.withPassGate(manager, schedule: { XCTFail("Extra pass") }) {
-                        try await self.migrated(job, server)
-                    }
-                })
+                scheduled += 1
             }) {
                 await job.synced(source: online.source, storage: slow, manifest: online.manifest)
             }
@@ -2452,15 +2715,21 @@ final class LibraryConversionTests: XCTestCase {
                     XCTFail("Entered during the read")
                 }
                 XCTFail("Expected alreadyRunning")
-            } catch SyncError.alreadyRunning {}
+            } catch SyncError.alreadyRunning {
+                continue
+            } catch {
+                XCTFail("Unexpected refresh error: \(error)")
+            }
         }
-        XCTAssertTrue(scheduled.isEmpty)
-        XCTAssertEqual(LibrarySyncPass.passesEnded, ended)
+        XCTAssertEqual(scheduled, 0)
         signal.finish()
         try await first.value
-        XCTAssertEqual(scheduled.count, 1)
-        for pass in scheduled { try await pass.value }
-        XCTAssertEqual(LibrarySyncPass.passesEnded, ended + 2)
+        XCTAssertEqual(scheduled, 1)
+        for _ in 0..<scheduled {
+            try await LibrarySyncPass.withPassGate(manager, schedule: { XCTFail("Extra pass") }) {
+                try await migrated(job, server)
+            }
+        }
         XCTAssertFalse(manager.isSyncing)
         XCTAssertTrue(store.isClaimed(.quiz))
         let fetches = await server.fetches.filter { $0.hasPrefix("Quizzes/") }
@@ -2472,8 +2741,8 @@ final class LibraryConversionTests: XCTestCase {
         var job = conversion(try UserModulesFixture.empty(in: self))
         job.clock = { budget.now }
         job.sleepUntil = { _ in try await Task.sleep(for: .seconds(5)) }
-        let deadline = job.makeDeadline()
-        budget.advance(20)
+        let deadline = job.makeDeadline(from: budget.now, after: .seconds(60))
+        budget.advance(60)
         do {
             try await deadline.remote { XCTFail("Started an expired call") }
             XCTFail("Accepted an expired call")
@@ -2484,7 +2753,7 @@ final class LibraryConversionTests: XCTestCase {
         let job = conversion(try UserModulesFixture.empty(in: self))
         let store = SlowStore(server: LibraryServer(), delay: .read) { throw Stop() }
         do {
-            _ = try await job.makeDeadline().remote { [practice] in try await store.read(path: practice) }
+            _ = try await job.makeDeadline(from: job.clock(), after: .seconds(300)).remote { [practice] in try await store.read(path: practice) }
             XCTFail("Lost the store error")
         } catch is Stop {}
     }

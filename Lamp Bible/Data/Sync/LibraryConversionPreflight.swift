@@ -39,13 +39,13 @@ enum LibraryConversionPreflight {
 
         private static let logger = Logger()
 
-        func write() {
+        func write(level: OSLogType = .default) {
             if let moduleID, let path {
-                Self.logger.log("\(publicText, privacy: .public) id=\(moduleID, privacy: .private) path=\(path, privacy: .private)")
+                Self.logger.log(level: level, "\(publicText, privacy: .public) id=\(moduleID, privacy: .private) path=\(path, privacy: .private)")
             } else if let moduleID {
-                Self.logger.log("\(publicText, privacy: .public) id=\(moduleID, privacy: .private)")
+                Self.logger.log(level: level, "\(publicText, privacy: .public) id=\(moduleID, privacy: .private)")
             } else {
-                Self.logger.log("\(publicText, privacy: .public)")
+                Self.logger.log(level: level, "\(publicText, privacy: .public)")
             }
         }
     }
