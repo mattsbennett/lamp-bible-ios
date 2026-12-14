@@ -181,8 +181,12 @@ final class XcodeProjectSourcesTests: XCTestCase {
         let verb = #"(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)"#
         let quote = #"[\"'`\[]?"#
         let schema = #"(?:\#(quote)\w+["'`\]]?\s*\.\s*)?"#
-        let target = #"(?:(?:\#(tables.joined(separator: "|")))\b|\\\([^)]+\)|"\s*\+\s*\w+)"#
-        let sql = #"(?i:\b\#(verb)\s+\\?\#(schema)\\?\#(quote)\#(target))"#
+        let target = #"(?:(?:\#(tables.joined(separator: "|")))\b|\\\([^)]+\)|"\s*\+\s*\w+|%(?:\d+\$)?@)"#
+        // Literal builders have already been folded. A computed next part
+        // can supply the whole table name, including after a join separator.
+        let joined = #",(?=(?:[^\[\]]|\[[^\]]*\])*\]\s*\.\s*joined\s*\()"#
+        let built = #""\s*(?:\.\s*appending\s*\(|\#(joined))(?=\s*[^"\s\]])"#
+        let sql = #"(?i:\b\#(verb)(?:\s+\\?\#(schema)\\?\#(quote)\#(target)|\s*\#(built)))"#
         let receiver = #"(?:\bTable\s*\(\s*"\w+"\s*\)|\b\w+|\))?"#
         let records = #"(?:\#(receiver)\s*\.\s*|\b)(?:insert|inserted|save|saved|update|upsert|(?:insert|upsert|update)AndFetch|updateChanges|delete|deleteOne|deleteAll|updateAll)\s*\(\s*db\b"#
         // Keep the type-based deletes visible even with a differently named connection.
@@ -208,7 +212,8 @@ final class XcodeProjectSourcesTests: XCTestCase {
             }
             // Raw ledger SQL and computed targets need their own audited
             // helper. A kind check alone says nothing about their rows.
-            if statement.contains("personal_sync_ledger") || statement.contains(#"\("#) || statement.contains("+") { return false }
+            if statement.contains("personal_sync_ledger") || statement.contains(#"\("#) || statement.contains("+") ||
+                statement.contains("%") || statement.hasSuffix(".appending(") || statement.hasSuffix(",") { return false }
             if statement.contains("modules") || statement.contains("sync_pending_") ||
                 statement.hasPrefix("module.") || statement.hasPrefix("syncpending") {
                 let before = NSRange(location: scope.location, length: write.location - scope.location)
@@ -466,10 +471,15 @@ final class XcodeProjectSourcesTests: XCTestCase {
             ["INSERT", "INTO", "devotional_entries"].joined(separator: " ")
             ["DELETE FROM high", "lights"].joined()
             ["DELETE FROM ", "quiz_questions"].joined()
+            String(format: "DELETE FROM %@", table)
+            String(format: "UPDATE %1$@ SET name = ?", table)
+            "UPDATE ".appending(table)
+            ["INSERT INTO ", table].joined()
             """#
         XCTAssertEqual(try personalWriteBypasses(sql, "New.swift"), [
             "DELETE FROM note_entries", "UPDATE highlight_sets", "DELETE FROM note_entries",
-            "INSERT INTO devotional_entries", "DELETE FROM highlights"
+            "INSERT INTO devotional_entries", "DELETE FROM highlights",
+            "DELETE FROM %@", "UPDATE %1$@", #"UPDATE ".appending("#, #"INSERT INTO ","#
         ])
     }
 
