@@ -6,6 +6,69 @@ import XCTest
 @testable import Lamp_Bible
 
 final class ModuleRebuildTests: XCTestCase {
+    func testTranslationRoundTrip() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = try UserModulesFixture.settled(in: self) { result in
+            if result.kind == .translation {
+                try LampZlib.decompress(fileAt: result.outputURL, to: folder.appendingPathComponent(result.moduleID))
+            }
+        }
+        // Land a second translation so its row IDs start above one. Two
+        // headings at the same verse must keep their original order.
+        let json = """
+            {"meta":{"schemaVersion":"1.0","type":"translation","id":"SECOND","name":"Second",
+             "abbreviation":"SEC","language":"en"},
+             "books":[{"number":2,"id":"Exod","name":"Exodus","testament":"OT",
+             "chapters":[{"chapter":1,"headings":[{"beforeVerse":1,"level":2,"text":"Opening"},
+             {"beforeVerse":1,"level":1,"text":"Names"}],
+             "verses":[{"v":1,"content":"Names"},{"v":2,"content":"Families"}]}]}]}
+            """
+        let second = try LampModuleCompiler().compile(
+            data: Data(json.utf8), sourceFilename: "SECOND.json", destinationURL: folder.appendingPathComponent("SECOND.lamp")
+        )
+        try UserModulesFixture.copy(second, into: store)
+        try LampZlib.decompress(fileAt: second.outputURL, to: folder.appendingPathComponent(second.moduleID))
+        for (id, word) in [("HEB1", "ברא"), ("SECOND", "Families")] {
+            let original = folder.appendingPathComponent(id)
+            try await ModuleRebuild.withDatabase(kind: .translation, moduleID: id, from: store.fileURL) { url in
+                let queue = try DatabaseQueue(path: url.path)
+                try await queue.writeWithoutTransaction { db in
+                    try db.execute(sql: "ATTACH DATABASE ? AS original", arguments: [original.path])
+                    XCTAssertEqual(try Row.fetchAll(db, sql: "SELECT * FROM main.module_format"),
+                                   try Row.fetchAll(db, sql: "SELECT * FROM original.module_format"))
+                    for shape in LampModuleCompiledSchema.tables(for: .translation) {
+                        let landing = try XCTUnwrap(CompiledModuleLanding.table(shape.table, of: .translation))
+                        let compiled = try db.columns(in: shape.table)
+                        XCTAssertEqual(compiled.map(\.name), shape.columns)
+                        let held = try store.read { try $0.columns(in: landing.destination) }
+                        for column in compiled where column.isNotNull {
+                            XCTAssertTrue(try XCTUnwrap(held.first { $0.name == column.name }).isNotNull, column.name)
+                        }
+                        let names = shape.columns.filter { landing.notKept[$0] == nil }.joined(separator: ", ")
+                        func rows(_ schema: String) throws -> [Row] {
+                            try Row.fetchAll(db, sql: "SELECT \(names) FROM \(schema).\(shape.table) ORDER BY id")
+                        }
+                        let rebuilt = try rows("main")
+                        XCTAssertFalse(rebuilt.isEmpty)
+                        XCTAssertEqual(rebuilt, try rows("original"), shape.table)
+                        if landing.notKept["id"] != nil {
+                            XCTAssertEqual(try Int.fetchAll(db, sql: "SELECT id FROM main.\(shape.table) ORDER BY id"),
+                                           Array(1..<(rebuilt.count + 1)))
+                        }
+                    }
+                    XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM main.verses_fts WHERE verses_fts MATCH ?",
+                                                    arguments: [word]), 1)
+                }
+                try queue.close()
+                let installed = try await store.phone.library.installReporting(compiledDatabaseAt: url)
+                XCTAssertEqual(installed.module.id, id)
+                XCTAssertEqual(installed.module.kind, .translation)
+            }
+        }
+    }
+
     func testCommentaryVolumeAndSeriesRoundTrip() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)

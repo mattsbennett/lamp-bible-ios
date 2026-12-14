@@ -18202,7 +18202,8 @@ final class LibraryConversionPreflightTests: XCTestCase {
         }
         let all = try reports(store)
         XCTAssertEqual(all.flatMap(\.notSynced), ["start", "roots", "HEB1", "local"])
-        XCTAssertEqual(all.flatMap(\.blockers), [.editableBook, .pendingRevision])
+        // Sync skips HEB1, but claiming translations would expose it as a user file.
+        XCTAssertEqual(all.flatMap(\.blockers), [.editableBook, .pendingRevision, .bundledRow])
         XCTAssertEqual(all.flatMap(\.unrecorded), ["local"])
         XCTAssertEqual(all.flatMap(\.needsPass), ["local"])
         XCTAssertEqual(all.flatMap(\.editableBooks), ["guide"])
@@ -18215,7 +18216,7 @@ final class LibraryConversionPreflightTests: XCTestCase {
             (Preflight.Server(manifest: .init(), listedPaths: [recorded, LampExactID(path)]), .listedWithoutRecord)
         ] {
             let reports = try reports(store, server: server)
-            XCTAssertEqual(reports.first { $0.kind == .translation }?.blockers, [reason])
+            XCTAssertEqual(reports.first { $0.kind == .translation }?.blockers, [.bundledRow, reason])
         }
     }
 
@@ -18254,7 +18255,8 @@ final class LibraryConversionPreflightTests: XCTestCase {
             case .book: XCTAssertEqual(report.modules.first?.collisions, ["quiz"])
             case .translation:
                 XCTAssertEqual(report.notSynced, ["HEB1"])
-                XCTAssertEqual(report.blockers, [.idCollision])
+                // HEB1 still owns its ID. Its bundled flag blocks conversion independently of the plan collision.
+                XCTAssertEqual(report.blockers, [.idCollision, .bundledRow])
                 XCTAssertEqual(report.modules.first?.collisions, ["plan"])
             case .plan:
                 XCTAssertEqual(report.blockers, [.idCollision, .idCollision])
