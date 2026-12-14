@@ -2,6 +2,7 @@ import Foundation
 import GRDB
 import LampCore
 import LampModuleKit
+import os
 import XCTest
 @testable import Lamp_Bible
 
@@ -2001,13 +2002,239 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertEqual(files.map { $0.module.kind }, [.plan])
     }
 
+    // One timer at a time. Expiry can precede registration, and a cancelled
+    // listing timer must not consume the wake-up intended for the read.
+    private final class Budget: Sendable {
+        let start = ContinuousClock.now
+        private let state = OSAllocatedUnfairLock(initialState: (
+            expired: false, timer: AsyncStream<Void>.Continuation?.none
+        ))
+
+        var now: ContinuousClock.Instant {
+            state.withLock { $0.expired ? start + .seconds(20) : start }
+        }
+
+        func sleep(until instant: ContinuousClock.Instant) async throws {
+            XCTAssertEqual(instant, start + .seconds(20))
+            let (ticks, timer) = AsyncStream<Void>.makeStream()
+            let expired = state.withLock {
+                $0.timer = timer
+                return $0.expired
+            }
+            if !expired { for await _ in ticks {} }
+            try Task.checkCancellation()
+        }
+
+        func expire() {
+            let timer = state.withLock {
+                $0.expired = true
+                return $0.timer
+            }
+            timer?.finish()
+        }
+    }
+
+    private func conversion(_ store: ModuleDatabase, budget: Budget) -> LibraryConversion {
+        var job = conversion(store)
+        job.clock = { budget.now }
+        job.sleepUntil = { try await budget.sleep(until: $0) }
+        return job
+    }
+
+    private struct SlowStore: LampSyncRemoteStore {
+        enum Call { case list, revision, read }
+        let server: LibraryServer
+        let delay: Call
+        let wait: @Sendable () async throws -> Void
+
+        func list(directory: String) async throws -> [LampSyncRemoteEntry]? {
+            if delay == .list { try await wait() }
+            return await server.list(directory)
+        }
+
+        func revision(path: String) async throws -> String? {
+            if delay == .revision { try await wait() }
+            return await server.visible(path)?.revision
+        }
+
+        func read(path: String) async throws -> LampSyncRemoteFile? {
+            if delay == .read { try await wait() }
+            return await server.fetch(path)
+        }
+
+        func write(_ data: Data, to path: String, condition: LampSyncWriteCondition) async throws -> String? {
+            XCTFail("Conversion wrote to the store")
+            throw Stop()
+        }
+    }
+
+    private func assertNoInstall(_ store: ModuleDatabase) async throws {
+        XCTAssertFalse(store.isClaimed(.quiz))
+        // The phone's published listing can still be empty after an install.
+        let files = try await store.phone.conversionLibrary.installedModuleFiles()
+        XCTAssertTrue(files.filter { $0.module.kind == .quiz }.isEmpty)
+    }
+
+    private func overrun(_ call: SlowStore.Call, ignoringCancellation: Bool = false) async throws {
+        let (store, server, online) = try await agreed()
+        let expected = try answers(conversion(store))
+        if call == .revision {
+            await server.restore(practice, .init(data: Data(), revision: nil))
+        }
+        let budget = Budget()
+        let stopped = OSAllocatedUnfairLock(initialState: false)
+        let gate = store.conversionGate
+        let slow = SlowStore(server: server, delay: call) {
+            budget.expire()
+            do {
+                // Watchdog only. The injected timer must cancel this wait.
+                try await Task.sleep(for: .seconds(5))
+                XCTFail("Remote call outlived its deadline")
+            } catch is CancellationError {
+                stopped.withLock { $0 = true }
+                if !ignoringCancellation { throw CancellationError() }
+                // Finish the real read despite cancellation, while the gate
+                // still excludes edits. The group must wait for these bytes.
+                XCTAssertThrowsError(try gate.beginEdit(.quiz))
+            }
+        }
+        let job = conversion(store, budget: budget)
+        await job.synced(source: source, storage: slow, manifest: .init())
+        XCTAssertTrue(stopped.withLock { $0 })
+        let fetches = await server.fetches
+        XCTAssertEqual(fetches, ignoringCancellation ? [practice] : [])
+        try await assertNoInstall(store)
+        try gate.beginEdit(.quiz)
+        gate.endEdit(.quiz)
+        if call == .read && !ignoringCancellation {
+            let next = conversion(store)
+            await next.run(online)
+            try await verify(next, server: server, expected: expected)
+        }
+    }
+
+    func testReadDeadlineAndRetry() async throws {
+        try await overrun(.read)
+    }
+
+    func testListDeadline() async throws {
+        try await overrun(.list)
+    }
+
+    func testRevisionDeadline() async throws {
+        try await overrun(.revision)
+    }
+
+    func testGateWaitsForReadIgnoringCancellation() async throws {
+        try await overrun(.read, ignoringCancellation: true)
+    }
+
+    func testLateReadBeatsTimerButDoesNotInstall() async throws {
+        // First expire at the read's return, then during unpacking. In both
+        // cases leave the timer asleep so the synchronous checks must stop us.
+        for expireOn in [1, 2] {
+            let (store, server, online) = try await agreed()
+            let budget = Budget()
+            let checks = OSAllocatedUnfairLock(initialState: 0)
+            await server.whileFetching(practice) { checks.withLock { $0 = 1 } }
+            var job = conversion(store, budget: budget)
+            job.clock = {
+                checks.withLock { count in
+                    guard count > 0 else { return budget.start }
+                    defer { count += 1 }
+                    return count >= expireOn ? budget.start + .seconds(20) + .nanoseconds(1) : budget.start
+                }
+            }
+            await job.run(online)
+            let fetches = await server.fetches
+            XCTAssertEqual(fetches, [practice])
+            try await assertNoInstall(store)
+        }
+    }
+
+    func testDeadlineDuringMediaPlacementSkipsInstall() async throws {
+        let (store, server, online) = try await agreed()
+        _ = try await seedCarriedTable(store, server)
+        let budget = Budget()
+        var job = conversion(store, budget: budget)
+        job.hook = { if case .placingMedia = $0 { budget.expire() } }
+        await job.run(online)
+        XCTAssertGreaterThan(budget.now, budget.start)
+        XCTAssertFalse(store.isClaimed(.quiz))
+        let files = try await store.phone.conversionLibrary.installedModuleFiles()
+        XCTAssertEqual(files.filter { $0.module.kind == .quiz }.map { $0.module.id }, ["practice"])
+    }
+
+    func testRebuildExpiresBetweenTables() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        let budget = Budget()
+        let checks = OSAllocatedUnfairLock(initialState: 0)
+        var job = conversion(store)
+        job.clock = {
+            // The copy runs on ModuleRebuild's worker, outside the Swift task.
+            // Let the header through, then expire before the questions.
+            if withUnsafeCurrentTask(body: { $0 == nil }) {
+                let count = checks.withLock { $0 += 1; return $0 }
+                if count == 2 { budget.expire() }
+            }
+            return budget.now
+        }
+        await job.run(nil)
+        XCTAssertEqual(checks.withLock { $0 }, 2)
+        try await assertNoInstall(store)
+    }
+
+    func testCancellingConversionStopsRead() async throws {
+        let (store, server, online) = try await agreed()
+        let started = expectation(description: "reading")
+        let stopped = OSAllocatedUnfairLock(initialState: false)
+        let slow = SlowStore(server: server, delay: .read) {
+            started.fulfill()
+            do {
+                try await Task.sleep(for: .seconds(5))
+                XCTFail("Read ignored conversion cancellation")
+            } catch is CancellationError {
+                stopped.withLock { $0 = true }
+                throw CancellationError()
+            }
+        }
+        let job = conversion(store)
+        let task = Task { await job.synced(source: online.source, storage: slow, manifest: online.manifest) }
+        await fulfillment(of: [started], timeout: 5)
+        task.cancel()
+        await task.value
+        XCTAssertTrue(stopped.withLock { $0 })
+        try await assertNoInstall(store)
+    }
+
+    func testExpiredDeadlineDoesNotStartCall() async throws {
+        let budget = Budget()
+        var job = conversion(try UserModulesFixture.empty(in: self))
+        job.clock = { budget.now }
+        job.sleepUntil = { _ in try await Task.sleep(for: .seconds(5)) }
+        let deadline = job.makeDeadline()
+        budget.expire()
+        do {
+            try await deadline.remote { XCTFail("Started an expired call") }
+            XCTFail("Accepted an expired call")
+        } catch LibraryConversion.Failure.expired {}
+    }
+
+    func testRemotePreservesStoreError() async throws {
+        let job = conversion(try UserModulesFixture.empty(in: self))
+        let store = SlowStore(server: LibraryServer(), delay: .read) { throw Stop() }
+        do {
+            _ = try await job.makeDeadline().remote { try await store.read(path: self.practice) }
+            XCTFail("Lost the store error")
+        } catch is Stop {}
+    }
+
     func testBudgetResumesFromNote() async throws {
         let (store, server, evidence) = try await agreed()
         let expected = try answers(conversion(store))
-        var job = conversion(store)
-        var instant = ContinuousClock.now
-        job.clock = { instant }
-        job.hook = { if $0 == .staged("practice") { instant += .seconds(21) } }
+        let budget = Budget()
+        var job = conversion(store, budget: budget)
+        job.hook = { if $0 == .staged("practice") { budget.expire() } }
         await job.run(evidence)
         XCTAssertFalse(store.isClaimed(.quiz))
         let first = await server.fetches
