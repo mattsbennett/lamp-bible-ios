@@ -49,7 +49,7 @@ final class CommentaryReadsTests: XCTestCase {
         XCTAssertEqual(grouped.map(\.id), ["origins:1", "origins:2"])
         let books = try reads.getAllCommentaryBooks()
         XCTAssertEqual(books.count, 3)
-        let names = try reads.getCommentarySeriesNames()
+        let names = try reads.getCommentarySeriesNames(onUnavailable: { XCTFail("Skipped a commentary") })
         XCTAssertEqual(names, ["First things", "Origins"])
         var answer = try [encoder.encode(series), encoder.encode(books), encoder.encode(grouped)]
         let modules = try reads.getAllModules()
@@ -89,8 +89,11 @@ final class CommentaryReadsTests: XCTestCase {
             answer += try [encoder.encode(units), encoder.encode(sections)]
             let panel = try XCTUnwrap(reads.commentaryPanelPages(seriesFull: name, bookNumber: number, chapters: .numbered(1...1)))
             XCTAssertEqual(panel.book.moduleId, id)
-            let titles = panel.pages.flatMap(\.units).map(\.title)
-            XCTAssertEqual(titles, units.map(\.title))
+            let panelUnits = panel.pages.flatMap(\.units)
+            XCTAssertEqual(panelUnits.map(\.title), units.map(\.title))
+            let panelIDs = panelUnits.map { reads.claimed && module.seriesId != nil ? $0.id : $0.unitID }
+            XCTAssertEqual(panelIDs, units.map(\.id))
+            answer.append(try encoder.encode(panelIDs))
             let place = CommentaryFrontMatterPlace(moduleID: id, bookNumber: number, sectionID: "places")
             let contents = try XCTUnwrap(reads.commentaryFrontMatterContents(seriesFull: name, bookNumber: number))
             XCTAssertEqual(contents.sections.map(\.sectionID), ["intro", "places"])
@@ -169,8 +172,8 @@ final class CommentaryReadsTests: XCTestCase {
         let store = try UserModulesFixture.settled(in: self)
         try await convert(store)
         XCTAssertThrowsError(try store.commentaries.getCommentarySeriesNames()) { XCTAssertTrue($0 is PhoneLibrary.ReadError) }
-        let names = try await ToolPanelView.readCommentarySeries(bundled: .shared, user: store)
-        XCTAssertTrue(names.contains("Origins"))
+        let list = await ToolPanelView.commentarySeriesList(bundled: .shared, user: store)
+        XCTAssertTrue(list.names.contains("Origins"))
         let request = CommentaryPanelRequest(series: "Origins", book: 2, chapters: .numbered(1...1), fontSize: 17)
         let rows = await ToolPanelView.readCommentaryRows(request, bundled: .shared, user: store)
         XCTAssertEqual(rows?.1.first?.unit.title, "Egypt")
@@ -184,6 +187,137 @@ final class CommentaryReadsTests: XCTestCase {
             return XCTFail("No link")
         }
         XCTAssertEqual(target, place)
+    }
+
+    func testSelectionRequiresCompleteNonemptyList() {
+        typealias List = ToolPanelView.SeriesList
+        XCTAssertNil(List(names: [], failed: false).replacement(for: "Saved", preferred: nil))
+        let names = ["First", "Preferred"]
+        XCTAssertNil(List(names: names, failed: true).replacement(for: "Saved", preferred: "Preferred"))
+        let complete = List(names: names, failed: false)
+        XCTAssertNil(complete.replacement(for: "First", preferred: "Preferred"))
+        XCTAssertEqual(complete.replacement(for: "Missing", preferred: "Preferred"), "Preferred")
+        XCTAssertEqual(complete.replacement(for: "Missing", preferred: nil), "First")
+    }
+
+    func testRetryOnlyOnFailureAndOnlyOnce() throws {
+        var attempts = 0
+        let value = try CommentaryReadRetry.once("link") {
+            attempts += 1
+            if attempts == 1 { throw Missing.link }
+            return "note"
+        }
+        XCTAssertEqual(value, "note")
+        XCTAssertEqual(attempts, 2)
+        attempts = 0
+        XCTAssertThrowsError(try CommentaryReadRetry.once("link") { () -> Void in
+            attempts += 1
+            throw Missing.link
+        })
+        XCTAssertEqual(attempts, 2)
+        attempts = 0
+        XCTAssertThrowsError(try CommentaryReadRetry.once("link") { () -> Void in
+            attempts += 1
+            throw CancellationError()
+        }) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertEqual(attempts, 1)
+    }
+
+    private func origins(_ store: ModuleDatabase, source: String?) throws -> LibraryConversionPreflight.ModuleCheck {
+        let reports = try LibraryConversionPreflight.read(store, kind: .commentary, source: source, availableBytes: .max)
+        return try XCTUnwrap(reports.first?.modules.first { $0.id == "origins" })
+    }
+
+    func testFetchSkipsOnlyRebuildChecks() async throws {
+        let (store, server, _) = try await UserModulesFixture.agreed(in: self)
+        try store.write { db in
+            try db.execute(sql: "UPDATE commentary_units SET footnotes_text = NULL WHERE module_id = 'origins'")
+        }
+        let fetch = try origins(store, source: UserModulesFixture.source)
+        XCTAssertFalse(fetch.noRecord)
+        XCTAssertTrue(fetch.blockers.isEmpty)
+        for source in [nil, "webdav:https://other.invalid/Lamp|reader"] {
+            let rebuild = try origins(store, source: source)
+            XCTAssertEqual(rebuild.noRecord, source != nil)
+            XCTAssertTrue(rebuild.blockers.contains(.notRebuildable))
+            XCTAssertEqual(rebuild.missingColumn, "commentary_units.footnotes_text")
+        }
+        try store.write { db in
+            try db.execute(sql: """
+                UPDATE commentary_units SET footnotes_text = '', parent_id = 'another:parent'
+                WHERE module_id = 'origins'
+                """)
+        }
+        XCTAssertTrue(try origins(store, source: UserModulesFixture.source).blockers.isEmpty)
+        try store.write { try $0.execute(sql: "UPDATE commentary_units SET footnotes_text = NULL WHERE module_id = 'origins'") }
+        try await convert(store, fetching: server)
+    }
+
+    func testWrongSeriesRegistrationBlocksFetchAndRebuild() async throws {
+        let (store, _, _) = try await UserModulesFixture.agreed(in: self)
+        try store.write { db in
+            try db.execute(sql: """
+                INSERT INTO commentary_series(id, name, abbreviation) VALUES ('other', 'Other', 'OT');
+                UPDATE modules SET series_id = 'other' WHERE id = 'origins';
+                """)
+        }
+        for source in [nil, UserModulesFixture.source] {
+            let check = try origins(store, source: source)
+            XCTAssertTrue(check.blockers.contains(.notRebuildable))
+            XCTAssertEqual(check.missingColumn, "modules.series_id")
+        }
+    }
+
+    func testRebuildRejectsArbitraryUnitAndSectionPrefixes() throws {
+        let store = try UserModulesFixture.settled(in: self)
+        try store.write { db in
+            for table in ["commentary_units", "commentary_front_matter"] {
+                for column in ["id", "parent_id"] {
+                    try db.execute(sql: "SAVEPOINT bad_key")
+                    try db.execute(sql: """
+                        UPDATE \(table) SET \(column) = 'another:' || substr(\(column), 9)
+                        WHERE module_id = 'origins' AND \(column) IS NOT NULL
+                        """)
+                    XCTAssertGreaterThan(db.changesCount, 0)
+                    XCTAssertEqual(try ModuleRebuild.missingCommentaryColumn("origins", in: db, schema: "main"),
+                                   "\(table).\(column)")
+                    try db.execute(sql: "ROLLBACK TO bad_key; RELEASE bad_key")
+                }
+            }
+        }
+    }
+
+    func testSeriesLookupsRejectAnotherModulesPrefix() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        try await convert(store)
+        let reads = store.commentaries
+        let units = try reads.getCommentaryUnitsForVerse(moduleId: "origins", verseId: 1_001_001)
+        let parent = try XCTUnwrap(units.first { $0.title == "Creation" })
+        XCTAssertEqual(try reads.getCommentaryUnit(moduleId: "origins", id: parent.id)?.title, "Creation")
+        XCTAssertEqual(try reads.getChildCommentaryUnits(parentId: parent.id).first?.title, "The week")
+        let wrong = "another:" + parent.id.dropFirst("origins:".count)
+        XCTAssertNil(try reads.getCommentaryUnit(moduleId: "origins", id: wrong))
+        XCTAssertTrue(try reads.getChildCommentaryUnits(parentId: wrong).isEmpty)
+    }
+
+    func testInstalledSeriesUsesMetadataRegardlessOfRowID() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        try await convert(store)
+        let files = try store.phone.installedModules()
+        let url = try XCTUnwrap(store.phone.library.installedDatabaseURL(moduleID: "origins"))
+        let writer = try DatabaseQueue(path: url.path)
+        try await writer.write { try $0.execute(sql: "UPDATE series_meta SET id = 'different'") }
+        try writer.close()
+        try await store.phone.load { files }
+        let reads = store.commentaries
+        XCTAssertEqual(try reads.getCommentarySeries(id: "origins")?.name, "Origins")
+        XCTAssertEqual(try reads.getAllCommentarySeries().map(\.id), ["origins"])
+        XCTAssertEqual(try reads.getCommentarySeriesNames(), ["First things", "Origins"])
+        XCTAssertEqual(try reads.getModule(id: "origins")?.seriesId, "origins")
+        let book = try XCTUnwrap(reads.getCommentaryBook(moduleId: "origins", bookNumber: 2))
+        XCTAssertEqual(book.id, "origins:2")
+        XCTAssertEqual(book.moduleId, "origins")
+        XCTAssertEqual(book.seriesFull, "Origins")
     }
 
     func testNullFootnoteTextBlocksKindAndNamesModule() async throws {
@@ -296,6 +430,9 @@ final class CommentaryReadsTests: XCTestCase {
                 try FileManager.default.removeItem(at: file.fileURL)
                 XCTAssertNil(try store.commentaries.getModule(id: "Café"))
             }
+            let list = await ToolPanelView.commentarySeriesList(bundled: .shared, user: store)
+            XCTAssertTrue(list.failed)
+            XCTAssertTrue(list.names.contains("Origins"))
             let surviving = try ranked.ranked(limit: 2).first { $0.moduleId == "beginnings" }
             XCTAssertTrue(try XCTUnwrap(surviving).snippet.contains("<mark>"))
             var remaining: [String] = []
@@ -315,6 +452,12 @@ final class CommentaryReadsTests: XCTestCase {
         XCTAssertThrowsError(try store.registry.allIDs())
         XCTAssertThrowsError(try store.commentaries.searchDatabases(filter: .default))
         XCTAssertThrowsError(try store.registry.contains(id: "absent"))
+        let bundled = BundledModuleDatabase.shared
+        let expected = try bundled.getBundledCommentarySeriesNames()
+        XCTAssertFalse(expected.isEmpty)
+        let list = await ToolPanelView.commentarySeriesList(bundled: bundled, user: store)
+        XCTAssertTrue(list.failed)
+        XCTAssertEqual(list.names, expected)
         let mixed = try store.registry.getAllModules()
         XCTAssertTrue(mixed.contains { $0.type == .notes })
         XCTAssertFalse(mixed.contains { $0.type == .commentary })

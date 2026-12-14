@@ -378,11 +378,13 @@ enum ReaderFootnoteText {
             if Task.isCancelled { return nil }
             guard case .commentary(let number) = module.kind else { continue }
             let id = module.moduleID.string
-            if bundled.isReady, (try? bundled.read({
-                try BundledModuleDatabase.commentaryBook(moduleID: id, bookNumber: number, in: $0)
+            if bundled.isReady, (try? CommentaryReadRetry.once("bundled footnote commentary", {
+                try bundled.read { try BundledModuleDatabase.commentaryBook(moduleID: id, bookNumber: number, in: $0) }
             })) != nil {
                 found.insert(module)
-            } else if (try? reads.getCommentaryBook(moduleId: id, bookNumber: number)) != nil {
+            } else if (try? CommentaryReadRetry.once("footnote commentary", {
+                try reads.getCommentaryBook(moduleId: id, bookNumber: number)
+            })) != nil {
                 found.insert(module)
             }
         }

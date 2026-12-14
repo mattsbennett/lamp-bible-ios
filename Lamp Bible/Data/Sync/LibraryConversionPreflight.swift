@@ -308,10 +308,6 @@ enum LibraryConversionPreflight {
                             module.blockers.append(.notRebuildable)
                         }
                     }
-                    if kind == .commentary, let column = try ModuleRebuild.missingCommentaryColumn(id, in: db, schema: "main") {
-                        module.missingColumn = column
-                        module.blockers.append(.notRebuildable)
-                    }
                     for owner in owners[key] ?? [] {
                         let other: String = owner["type"]
                         if other != kind.rawValue { module.collisions.append(other) }
@@ -339,6 +335,12 @@ enum LibraryConversionPreflight {
                     let file = installed[kind]?[key]
                     module.notSynced = file == nil
                     checkPath(kind, file: file, source: inputs.source, records: inputs.records, module: &module)
+                    if kind == .commentary, let column = try ModuleRebuild.missingCommentaryColumn(
+                        id, in: db, schema: "main", rebuilding: inputs.source == nil || module.noRecord
+                    ) {
+                        module.missingColumn = column
+                        module.blockers.append(.notRebuildable)
+                    }
                     report.modules.append(module)
                 }
                 if let availableBytes, availableBytes < report.neededBytes {

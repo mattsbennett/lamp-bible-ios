@@ -3,12 +3,32 @@ import GRDB
 import LampCore
 import LampModuleKit
 
+/// For secondary reads that have no retry control of their own.
+enum CommentaryReadRetry {
+    static func once<T>(_ operation: String, _ read: () throws -> T) throws -> T {
+        try Task.checkCancellation()
+        do { return try read() }
+        catch is CancellationError { throw CancellationError() }
+        catch {
+            try Task.checkCancellation()
+            do { return try read() }
+            catch {
+                if !(error is CancellationError) { print("Failed to load \(operation) after retry: \(type(of: error))") }
+                throw error
+            }
+        }
+    }
+}
+
 extension ModuleDatabase {
     var commentaries: CommentaryReads { CommentaryReads(store: self, claimed: isClaimed(.commentary)) }
 }
 
 /// One claim snapshot per operation. Core reads the original tables. Only
 /// the phone's records need the columns and keys added by the old import.
+/// In a series, the panel uses core's stored unitID (local in a compiled
+/// file, module-prefixed in the shared database). Phone lookups and search
+/// hits always use the prefixed ID. Volume keys are unchanged in both stores.
 struct CommentaryReads {
     let store: ModuleDatabase
     let claimed: Bool
@@ -36,13 +56,17 @@ struct CommentaryReads {
     }
 
     private func listing<T>(
-        selecting chosen: Set<LampExactID>? = nil, _ body: (Database, String?) throws -> [T]
+        selecting chosen: Set<LampExactID>? = nil, onUnavailable: () -> Void = {},
+        _ body: (Database, String?) throws -> [T]
     ) throws -> [T] {
         try Task.checkCancellation()
         guard claimed else { return try store.read { try body($0, nil) } }
         let ids = try commentaryIDs().filter { chosen?.contains(LampExactID($0)) != false }
         return try ids.flatMap { id in
-            try store.phone.readForListing(moduleID: id, kind: .commentary, { try body($0, id) }) { [] }
+            try store.phone.readForListing(moduleID: id, kind: .commentary, { try body($0, id) }) {
+                onUnavailable()
+                return []
+            }
         }
     }
 
@@ -84,16 +108,14 @@ struct CommentaryReads {
     func getCommentarySeries(id: String) throws -> CommentarySeries? {
         try read(id, missing: nil) { db in
             if !claimed { return try CommentarySeries.fetchOne(db, key: id) }
-            guard try db.tableExists("series_meta", in: "main") else { return nil }
-            return try CommentarySeries.fetchOne(db, sql: "SELECT * FROM series_meta WHERE id = ? COLLATE BINARY", arguments: [id])
+            return try CommentaryRows.series(in: db, module: id)
         }
     }
 
     func getAllCommentarySeries() throws -> [CommentarySeries] {
         let series: [CommentarySeries] = try listing { db, id in
             guard let id else { return try CommentarySeries.fetchAll(db) }
-            guard try db.tableExists("series_meta", in: "main") else { return [] }
-            return try CommentarySeries.fetchAll(db, sql: "SELECT * FROM series_meta WHERE id = ? COLLATE BINARY", arguments: [id])
+            return try CommentaryRows.series(in: db, module: id).map { [$0] } ?? []
         }
         return series.sorted {
             (LampExactID($0.name), LampExactID($0.id)) < (LampExactID($1.name), LampExactID($1.id))
@@ -137,10 +159,10 @@ struct CommentaryReads {
         }
     }
 
-    func getCommentarySeriesNames() throws -> [String] {
-        let names: [String] = try listing { db, id in
-            if let id, try db.tableExists("series_meta", in: "main") {
-                return try String.fetchAll(db, sql: "SELECT name FROM series_meta WHERE id = ?", arguments: [id])
+    func getCommentarySeriesNames(onUnavailable: () -> Void = {}) throws -> [String] {
+        let names: [String] = try listing(onUnavailable: onUnavailable) { db, id in
+            if id != nil, try db.tableExists("series_meta", in: "main") {
+                return try String.fetchAll(db, sql: "SELECT name FROM series_meta LIMIT 1")
             }
             return try String.fetchAll(db, sql: """
                 SELECT DISTINCT series_full FROM commentary_books WHERE series_full IS NOT NULL
@@ -152,7 +174,7 @@ struct CommentaryReads {
     func getCommentaryUnit(moduleId: String, id: String) throws -> CommentaryUnit? {
         guard !id.utf8.contains(0) else { return nil }
         return try read(moduleId, missing: nil) {
-            try CommentaryRows.units(in: $0, module: moduleId, matching: "id = ? COLLATE BINARY", arguments: [id]).first
+            try CommentaryRows.units(in: $0, module: moduleId, matching: .id(id)).first
         }
     }
 
@@ -162,22 +184,21 @@ struct CommentaryReads {
 
     func getCommentaryUnitsForVerseRange(moduleId: String, startVerse: Int, endVerse: Int) throws -> [CommentaryUnit] {
         try read(moduleId, missing: []) {
-            try CommentaryRows.units(in: $0, module: moduleId, matching: "sv <= ? AND coalesce(ev, sv) >= ?",
-                                     arguments: [endVerse, startVerse])
+            try CommentaryRows.units(in: $0, module: moduleId, matching: .verses(startVerse, endVerse))
         }
     }
 
     func getChildCommentaryUnits(parentId: String) throws -> [CommentaryUnit] {
         guard !parentId.utf8.contains(0) else { return [] }
         let units = try listing {
-            try CommentaryRows.units(in: $0, module: $1, matching: "parent_id = ? COLLATE BINARY", arguments: [parentId])
+            try CommentaryRows.units(in: $0, module: $1, matching: .parent(parentId))
         }
         return units.sorted { ($0.orderIndex, LampExactID($0.moduleId)) < ($1.orderIndex, LampExactID($1.moduleId)) }
     }
 
     func getCommentaryUnitsByType(moduleId: String, unitType: CommentaryUnitType) throws -> [CommentaryUnit] {
         try read(moduleId, missing: []) {
-            try CommentaryRows.units(in: $0, module: moduleId, matching: "unit_type = ?", arguments: [unitType.rawValue])
+            try CommentaryRows.units(in: $0, module: moduleId, matching: .type(unitType))
         }
     }
 
@@ -290,6 +311,15 @@ struct CommentaryReads {
 /// The two projections reproduce copyCompiled's keys without changing the
 /// database seen by core's resolver, outline or full-text indexes.
 enum CommentaryRows {
+    // The file owns one metadata row. The phone keys the series and its
+    // books by the installed module ID even if the row has a different ID.
+    static func series(in db: Database, module: String) throws -> CommentarySeries? {
+        guard try db.tableExists("series_meta", in: "main") else { return nil }
+        var series = try CommentarySeries.fetchOne(db, sql: "SELECT * FROM series_meta LIMIT 1")
+        series?.id = module
+        return series
+    }
+
     static func book(seriesFull: String, bookNumber: Int, in db: Database) throws -> CommentaryBook? {
         try CommentaryBook.fetchOne(db, sql: """
             SELECT * FROM commentary_books WHERE series_full = ? AND book_number = ?
@@ -310,12 +340,12 @@ enum CommentaryRows {
         var sql: String
         if let module, try db.tableExists("series_meta", in: "main") {
             sql = """
-                SELECT s.id || ':' || b.book_number AS id, s.id AS module_id,
+                SELECT ? || ':' || b.book_number AS id, ? AS module_id,
                        s.name AS series_full, s.abbreviation AS series_abbrev, b.book_number,
                        b.title, b.author, b.editor, b.publisher, b.year, b.abbreviations_json, b.front_matter_json, b.indices_json
-                FROM commentary_books b CROSS JOIN series_meta s WHERE s.id = ? COLLATE BINARY
+                FROM commentary_books b CROSS JOIN (SELECT name, abbreviation FROM series_meta LIMIT 1) s WHERE 1
                 """
-            arguments += [module]
+            arguments += [module, module]
         } else {
             sql = "SELECT b.* FROM commentary_books b WHERE 1"
             if let module {
@@ -331,20 +361,43 @@ enum CommentaryRows {
         return try CommentaryBook.fetchAll(db, sql: sql, arguments: arguments)
     }
 
-    static func units(
-        in db: Database, module: String?, matching condition: String, arguments: StatementArguments
-    ) throws -> [CommentaryUnit] {
-        if let module, try db.tableExists("series_meta", in: "main") {
-            return try CommentaryUnit.fetchAll(db, sql: """
-                SELECT * FROM (
-                    SELECT ? || ':' || u.id AS id, ? AS module_id, ? || ':' || u.parent_id AS parent_id,
-                           u.rowid AS sequence, u.* FROM commentary_units u
-                ) WHERE \(condition) ORDER BY order_index, sequence
-                """, arguments: [module, module, module] + arguments)
+    enum UnitFilter {
+        case id(String), parent(String), verses(Int, Int), type(CommentaryUnitType)
+    }
+
+    static func units(in db: Database, module: String?, matching filter: UnitFilter) throws -> [CommentaryUnit] {
+        let series = try module.flatMap { try db.tableExists("series_meta", in: "main") ? $0 : nil }
+        let condition: String
+        let arguments: StatementArguments
+        switch filter {
+        case .id(let key), .parent(let key):
+            let local: String
+            if let series {
+                let prefix = (series + ":").utf8
+                guard key.utf8.starts(with: prefix) else { return [] }
+                local = String(decoding: key.utf8.dropFirst(prefix.count), as: UTF8.self)
+            } else {
+                local = key
+            }
+            if case .id = filter { condition = "u.id = ? COLLATE BINARY" }
+            else { condition = "u.parent_id = ? COLLATE BINARY" }
+            arguments = [local]
+        case .verses(let start, let end):
+            condition = "u.sv <= ? AND coalesce(u.ev, u.sv) >= ?"
+            arguments = [end, start]
+        case .type(let type):
+            condition = "u.unit_type = ?"
+            arguments = [type.rawValue]
         }
-        let scope = module == nil ? "" : " AND module_id = ? COLLATE BINARY"
+        if let series {
+            return try CommentaryUnit.fetchAll(db, sql: """
+                SELECT ? || ':' || u.id AS id, ? AS module_id, ? || ':' || u.parent_id AS parent_id, u.*
+                FROM commentary_units u WHERE \(condition) ORDER BY u.order_index, u.rowid
+                """, arguments: [series, series, series] + arguments)
+        }
+        let scope = module == nil ? "" : " AND u.module_id = ? COLLATE BINARY"
         return try CommentaryUnit.fetchAll(db, sql: """
-            SELECT * FROM commentary_units WHERE \(condition)\(scope) ORDER BY order_index, module_id, rowid
+            SELECT u.* FROM commentary_units u WHERE \(condition)\(scope) ORDER BY u.order_index, u.module_id, u.rowid
             """, arguments: arguments + (module.map { StatementArguments([$0]) } ?? StatementArguments()))
     }
 }
