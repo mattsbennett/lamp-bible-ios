@@ -2650,7 +2650,13 @@ struct ToolPanelView: View {
             ProgressView()
             Spacer()
         } else if loadedNotes == nil {
-            Text("Couldn’t load notes.").centeredInVisibleSpace()
+            VStack {
+                Text("Couldn’t load notes.")
+                Button("Retry") {
+                    Task { await loadNote() }
+                }
+            }
+            .centeredInVisibleSpace()
         } else {
             let items = notesListItems
 
@@ -3594,6 +3600,13 @@ struct ToolPanelView: View {
     /// place. A note being edited, or edits not yet saved, are left as they
     /// are; their save, and the pass it starts, bring the two together.
     private func takeInSyncedNotes() async {
+        // Sync may have supplied the collection the failed load needed.
+        // Consume the notification before retrying, even if it fails again.
+        if loadedNotes == nil && !isLoading {
+            syncedNotesWaiting = false
+            await loadNote()
+            return
+        }
         // Busy first: the first load, before it names its chapter, is busy
         // too, and takes the notes once it lands.
         guard !notesAreBusy, !hasEditsNotYetStored else {

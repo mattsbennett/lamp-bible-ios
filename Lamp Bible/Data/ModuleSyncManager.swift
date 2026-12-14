@@ -67,6 +67,41 @@ enum ModuleDocumentError: LocalizedError, Equatable {
     }
 }
 
+/// A collection can go away between loads, even in the same session.
+/// Only callers that overlap share the check. The database work runs
+/// off the main actor in insertModule.
+@MainActor
+private final class DefaultCollectionCreation {
+    nonisolated init() {}
+
+    private var current: Task<Void, Error>?
+
+    func run(_ create: @escaping @MainActor () async throws -> Void) async throws {
+        try Task.checkCancellation()
+        while let attempt = current {
+            let result = await attempt.result
+            try Task.checkCancellation()
+            // Only the owner left its screen. Start or join a fresh attempt.
+            if case .failure(is CancellationError) = result { continue }
+            return try result.get()
+        }
+
+        let attempt = Task {
+            defer { current = nil }
+            try Task.checkCancellation()
+            try await create()
+        }
+        current = attempt
+        let result = await withTaskCancellationHandler {
+            await attempt.result
+        } onCancel: {
+            attempt.cancel()
+        }
+        try Task.checkCancellation()
+        try result.get()
+    }
+}
+
 class ModuleSyncManager: ObservableObject {
     static let shared = ModuleSyncManager(database: .shared)
 
@@ -86,8 +121,8 @@ class ModuleSyncManager: ObservableObject {
 
     /// One pass at a time, archive or library.
     var isSyncing = false
-    private let initialNotesSync = LampSyncOnce()
-    private let initialDevotionalSync = LampSyncOnce()
+    private let notesCreation = DefaultCollectionCreation()
+    private let devotionalCreation = DefaultCollectionCreation()
 
     /// Pending note conflicts that need user resolution
     @Published var pendingConflicts: [NoteConflict] = []
@@ -2390,12 +2425,18 @@ class ModuleSyncManager: ObservableObject {
         return try Data(contentsOf: compiled.outputURL)
     }
 
-    // MARK: - Create Default Notes Module
+    // MARK: - Default collections
 
-    /// Create the default "My Notes" module if it doesn't exist
-    func ensureDefaultNotesModule() async throws {
-        try await initialNotesSync.run {
-            let defaultModule = Module(
+    /// The insert also marks the new collection for publication.
+    private func ensureDefaultCollection(_ module: Module) async throws {
+        if try await database.insertModule(module, creation: .defaultCollection), database.isAppDatabase {
+            await scheduleLibraryPass()
+        }
+    }
+
+    @MainActor func ensureDefaultNotesModule() async throws {
+        try await notesCreation.run {
+            try await self.ensureDefaultCollection(Module(
                 id: "notes",
                 type: .notes,
                 name: "My Notes",
@@ -2403,10 +2444,21 @@ class ModuleSyncManager: ObservableObject {
                 filePath: "notes.lamp",
                 isEditable: true,
                 createdAt: Int(Date().timeIntervalSince1970)
-            )
-            if try await self.database.insertModule(defaultModule, creation: .defaultCollection) {
-                try await self.exportModule(id: defaultModule.id)
-            }
+            ))
+        }
+    }
+
+    @MainActor func ensureDefaultDevotionalsModule() async throws {
+        try await devotionalCreation.run {
+            try await self.ensureDefaultCollection(Module(
+                id: WritingCollection.id,
+                type: .devotional,
+                name: "My Devotionals",
+                description: "Personal devotional writings",
+                filePath: "\(WritingCollection.id).lamp",
+                isEditable: true,
+                createdAt: Int(Date().timeIntervalSince1970)
+            ))
         }
     }
 
@@ -2467,28 +2519,6 @@ class ModuleSyncManager: ObservableObject {
     func deleteDevotional(id: String, moduleId: String, copySavedAt: Int? = nil) async throws {
         try database.deleteDevotionalEntry(id: id, copySavedAt: copySavedAt)
         try await exportModule(id: moduleId)
-    }
-
-    // MARK: - Create Default Devotionals Module
-
-    /// Create the default WritingCollection.id module if it doesn't exist
-    func ensureDefaultDevotionalsModule() async throws {
-        // Coalesce the first pull and default creation. A failed creation or
-        // export must leave the whole operation available for a later retry.
-        try await initialDevotionalSync.run {
-            let defaultModule = Module(
-                id: WritingCollection.id,
-                type: .devotional,
-                name: "My Devotionals",
-                description: "Personal devotional writings",
-                filePath: "\(WritingCollection.id).lamp",
-                isEditable: true,
-                createdAt: Int(Date().timeIntervalSince1970)
-            )
-            if try await self.database.insertModule(defaultModule, creation: .defaultCollection) {
-                try await self.exportModule(id: defaultModule.id)
-            }
-        }
     }
 
     // MARK: - Zlib Decompression

@@ -2692,11 +2692,15 @@ class ModuleDatabase {
 
     func markPendingModulePublication(moduleId: String, type: ModuleType) throws {
         try dbQueue.write { db in
-            try db.execute(
-                sql: "INSERT OR REPLACE INTO sync_pending_module_publications (module_id, type) VALUES (?, ?)",
-                arguments: [moduleId, type.rawValue]
-            )
+            try Self.markPendingModulePublication(moduleId: moduleId, type: type, in: db)
         }
+    }
+
+    private static func markPendingModulePublication(moduleId: String, type: ModuleType, in db: Database) throws {
+        try db.execute(
+            sql: "INSERT OR REPLACE INTO sync_pending_module_publications (module_id, type) VALUES (?, ?)",
+            arguments: [moduleId, type.rawValue]
+        )
     }
 
     func pendingModulePublications(type: ModuleType) throws -> [String] {
@@ -2736,10 +2740,7 @@ class ModuleDatabase {
                 arguments: [moduleId]
             ) != nil
             if !hasMore {
-                try db.execute(
-                    sql: "INSERT OR REPLACE INTO sync_pending_module_publications (module_id, type) VALUES (?, ?)",
-                    arguments: [moduleId, type.rawValue]
-                )
+                try Self.markPendingModulePublication(moduleId: moduleId, type: type, in: db)
             }
             return hasMore
         }
@@ -2775,11 +2776,16 @@ class ModuleDatabase {
             // import may reuse only the exact type recorded in the registry.
             if let type = try String.fetchOne(db, sql: "SELECT type FROM modules WHERE id = ?", arguments: [module.id]),
                !claims.contains(where: { $0.rawValue == type }) {
-                guard creation != .new, type == module.type.rawValue else { throw conflict }
+                guard creation == .ifMissing, type == module.type.rawValue else { throw conflict }
                 return false
             }
             // A retained row of a claimed kind still blocks the insert.
             try module.insert(db)
+            if creation == .defaultCollection {
+                // A retry must never find our new collection without its
+                // publication mark, or mistake an imported one for ours.
+                try Self.markPendingModulePublication(moduleId: module.id, type: module.type, in: db)
+            }
             return true
         }
     }

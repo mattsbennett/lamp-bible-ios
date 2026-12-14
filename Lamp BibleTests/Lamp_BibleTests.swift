@@ -4266,6 +4266,109 @@ final class ModuleDatabaseWriteTests: XCTestCase {
         XCTAssertEqual(try store.pendingModulePublications(type: .notes), ["notes"])
     }
 
+    @MainActor func testDefaultNotesWaiterRetriesWhenOwnerIsCancelled() async throws {
+        guard #available(iOS 26, *) else { throw XCTSkip("Task.immediate needs iOS 26") }
+        let store = try UserModulesFixture.empty(in: self)
+        let manager = ModuleSyncManager(database: store)
+        // Both callers reach their await before the main actor can start
+        // the shared attempt. Cancel its owner while the other is waiting.
+        let owner = Task.immediate { try await manager.ensureDefaultNotesModule() }
+        let waiter = Task.immediate { try await manager.ensureDefaultNotesModule() }
+        owner.cancel()
+        do {
+            try await owner.value
+            XCTFail("The cancelled owner succeeded")
+        } catch is CancellationError {}
+        try await waiter.value
+        XCTAssertEqual(try store.pendingModulePublications(type: .notes), ["notes"])
+    }
+
+    func testDefaultNotesCanBeSavedAfterDeletionAndReset() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let manager = ModuleSyncManager(database: store)
+        let scope = NotesScope(moduleId: "notes", book: 43, chapter: 3)
+        func reopenAndSave() async throws {
+            XCTAssertNil(try store.registry.getModule(id: "notes"))
+            let loaded = await NotesLoad.read(scope, manager: manager, database: store)
+            XCTAssertTrue(try loaded.get().isEmpty)
+            XCTAssertEqual(try store.registry.getModule(id: "notes")?.type, .notes)
+            let note = NoteEntry(moduleId: "notes", verseId: scope.verseId(16), content: "Saved")
+            try store.saveChapterNotes([note], base: [], moduleId: "notes", book: 43, chapter: 3)
+            try await manager.exportModule(id: "notes")
+            XCTAssertEqual(try store.getNotesForChapter(moduleId: "notes", book: 43, chapter: 3).map(\.content), ["Saved"])
+        }
+        try await manager.ensureDefaultNotesModule()
+        try store.deleteModuleAndEntries(id: "notes")
+        try await reopenAndSave()
+        try store.forceResetDatabase()
+        try await reopenAndSave()
+    }
+
+    func testDefaultWritingCanBeSavedAfterDeletionAndReset() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let manager = ModuleSyncManager(database: store)
+        let id = WritingCollection.id
+        func reopenAndSave() async throws {
+            XCTAssertNil(try store.registry.getModule(id: id))
+            try await manager.ensureDefaultDevotionalsModule()
+            XCTAssertEqual(try store.registry.getModule(id: id)?.isEditable, true)
+            let writing = Devotional(
+                meta: DevotionalMeta(id: "reflection", title: "Saved", created: 100, lastModified: nil),
+                markdownContent: "A reflection."
+            )
+            try await manager.saveDevotional(writing, moduleId: id, publishing: false)
+            try await manager.exportModule(id: id)
+            XCTAssertEqual(try store.getDevotionalEntry(id: "reflection")?.title, "Saved")
+        }
+        try await manager.ensureDefaultDevotionalsModule()
+        try store.deleteModuleAndEntries(id: id)
+        try await reopenAndSave()
+        try store.forceResetDatabase()
+        try await reopenAndSave()
+    }
+
+    func testDefaultCreationRetriesFailedPublicationWithoutRepublishing() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let manager = ModuleSyncManager(database: store)
+        for (id, type) in [("notes", ModuleType.notes), (WritingCollection.id, .devotional)] {
+            func ensure() async throws {
+                if type == .notes { try await manager.ensureDefaultNotesModule() }
+                else { try await manager.ensureDefaultDevotionalsModule() }
+            }
+            try store.write { db in
+                try db.execute(sql: """
+                    CREATE TRIGGER refusePublication BEFORE INSERT ON sync_pending_module_publications
+                    BEGIN SELECT RAISE(ABORT, 'publication refused'); END
+                    """)
+            }
+            do {
+                try await ensure()
+                XCTFail("Creation succeeded without recording publication")
+            } catch let error as GRDB.DatabaseError {
+                XCTAssertEqual(error.message, "publication refused")
+            }
+            XCTAssertNil(try store.registry.getModule(id: id))
+            try store.write { try $0.execute(sql: "DROP TRIGGER refusePublication") }
+            try await ensure()
+            XCTAssertEqual(try store.pendingModulePublications(type: type), [id])
+            try store.clearPendingModulePublication(moduleId: id)
+            try await ensure()
+            XCTAssertEqual(try store.pendingModulePublications(type: type), [])
+        }
+    }
+
+    func testReadOnlyDevotionalCannotStandInForDefaultWriting() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let id = WritingCollection.id
+        try store.saveModule(Module(id: id, type: .devotional, name: "Read only", filePath: "\(id).lamp", isEditable: false))
+        do {
+            try await ModuleSyncManager(database: store).ensureDefaultDevotionalsModule()
+            XCTFail("An uneditable module passed for the writing collection")
+        } catch ModuleSyncError.importFailed {}
+        XCTAssertEqual(try store.registry.getModule(id: id)?.isEditable, false)
+        XCTAssertEqual(try store.pendingModulePublications(type: .devotional), [])
+    }
+
     func testDefaultCollectionsInstalledDuringCreationKeepTheirMetadata() async throws {
         let store = try FirstPassStore(at: UserModulesFixture.empty(in: self).fileURL)
         let manager = ModuleSyncManager(database: store)
