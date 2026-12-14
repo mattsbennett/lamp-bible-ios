@@ -55,6 +55,7 @@ enum LibraryConversionPreflight {
     @discardableResult
     static func atLaunch(
         modules: URL, settings: SyncSettings, availableBytes: (URL) -> Int64? = capacity(at:),
+        environment: [String: String] = ProcessInfo.processInfo.environment,
         stdout: (String) -> Void = { print($0) },
         log: (LogLine) -> Void = { $0.write() }
     ) -> PersonalConversionDryRun? {
@@ -77,6 +78,9 @@ enum LibraryConversionPreflight {
             for report in personal {
                 report.log(backend: backend, milliseconds: total, stdout: stdout, to: log)
             }
+            // XCTest's host shares the app's stores and scratch directory.
+            // Only explicit fixture runs should rehearse a conversion there.
+            guard environment["XCTestConfigurationFilePath"] == nil else { return nil }
             return PersonalConversionDryRun(database: database, reports: personal)
         } catch {
             // The error and the record source can both contain the endpoint.

@@ -27,10 +27,18 @@ final class PersonalConversionDryRunTests: XCTestCase {
         return store
     }
 
+    private func scratchDirectory() throws -> URL {
+        let url = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: url, withIntermediateDirectories: false)
+        addTeardownBlock { try FileManager.default.removeItem(at: url) }
+        return url
+    }
+
     private func diagnostic(_ store: ModuleDatabase, kind: ModuleType? = nil) throws -> Run {
         let reader = try ModuleDatabase(readOnlyAt: store.fileURL)
         let reports = try PersonalConversionPreflight.read(reader, source: nil)
-        return Run(database: reader, reports: reports.filter { kind == nil || $0.kind == kind })
+        return Run(database: reader, reports: reports.filter { kind == nil || $0.kind == kind },
+                   temporaryDirectory: try scratchDirectory())
     }
 
     private func assertEqual(_ reports: [Run.Report], file: StaticString = #filePath, line: UInt = #line) {
@@ -47,7 +55,7 @@ final class PersonalConversionDryRunTests: XCTestCase {
         let reports = await (try diagnostic(store)).run { lines.append($0) }
         assertEqual(reports)
         XCTAssertEqual(reports.map { $0.total.items }, [6, 4, 3])
-        // Even a footnote with plain words loses its ID and array structure.
+        // The block writing has no Markdown definition to recover its footnote ID.
         let writing = try XCTUnwrap(lines.first { $0.publicText.hasPrefix("LIBRARY DRYRUN devotional count=") })
         XCTAssertTrue(writing.publicText.contains(" richFootnotes=1 richSummary=0 searchTextChanged=1 "))
         XCTAssertTrue(writing.publicText.contains(" unreferencedFiles=0"))
@@ -64,13 +72,17 @@ final class PersonalConversionDryRunTests: XCTestCase {
 
     func testOriginalFixtureReportsRejectedModuleAndUnrepresentedFields() async throws {
         let store = try UserModulesFixture.settled(in: self)
-        let reports = await (try diagnostic(store)).run { _ in }
+        var lines: [Run.Line] = []
+        let reports = await (try diagnostic(store)).run { lines.append($0) }
         XCTAssertEqual(reports.map(\.kind), [.highlights, .notes, .devotional])
         XCTAssertEqual(reports.map { $0.total.differences }, [
             [:],
             [.refused: 1], // Core refuses extraNotes' module ID.
             [.notKept: 3] // One related_ids and two series IDs distinct from their names.
         ])
+        let columns = lines.filter { $0.publicText.contains(" columns=") }
+        XCTAssertEqual(columns.count, 1)
+        XCTAssertTrue(columns.first?.publicText.hasSuffix(" columns=related_ids,series_id") == true)
     }
 
     func testPlainWrapperRichSummaryAndUnreferencedPicture() async throws {
@@ -95,9 +107,108 @@ final class PersonalConversionDryRunTests: XCTestCase {
         let reports = await run.run { lines.append($0) }
         XCTAssertEqual(reports.first?.total.differences, [:])
         let line = try XCTUnwrap(lines.first?.publicText)
-        XCTAssertTrue(line.contains(" richFootnotes=1 richSummary=1 searchTextChanged=2 "), line)
+        XCTAssertTrue(line.contains(" unwrapped=1 "), line)
+        XCTAssertTrue(line.contains(" richFootnotes=1 richSummary=1 searchTextChanged=1 "), line)
         XCTAssertTrue(line.contains(" unreferencedFiles=1"), line)
         XCTAssertEqual(try Data(contentsOf: spare), Data([1]))
+    }
+
+    func testTrimmedWritingsIncludeBlankTitleAndJSONStrings() async throws {
+        let store = try settled()
+        try store.write { db in
+            try db.execute(sql: """
+                UPDATE devotional_entries SET title = title || ' ', subtitle = '  First light ',
+                    author = ' ', date = ' 2024-10-27 ', category = '', tags = 'creation, study ',
+                    series_id = ' Mornings ', series_name = ' Mornings ',
+                    summary_json = '" Reading Genesis. "', footnotes_json = '"   "'
+                WHERE id = 'Café';
+                UPDATE devotional_entries SET title = '  ', subtitle = ' ', author = ' Reader ',
+                    date = '', category = ' Study ', series_id = NULL, series_name = ' ',
+                    summary_json = '""', footnotes_json = '" Compare John. "'
+                WHERE id = 'Cafe\u{301}'
+                """)
+        }
+        var lines: [Run.Line] = []
+        let reports = await (try diagnostic(store, kind: .devotional)).run { lines.append($0) }
+        let total = try XCTUnwrap(reports.first?.total)
+        XCTAssertEqual(total.differences, [:])
+        XCTAssertEqual(total.trimmed, 2)
+        XCTAssertEqual(total.searchTextChanged, 0)
+        XCTAssertTrue(lines.first?.publicText.contains(" trimmed=2 ") == true)
+    }
+
+    func testUntitledAndChangedWordsStillDifferAndLogOnlyColumnNames() async throws {
+        let store = try settled()
+        try store.write { db in
+            try db.execute(sql: "UPDATE devotional_entries SET title = title || ' ' WHERE id = 'Café'")
+        }
+        var run = try diagnostic(store, kind: .devotional)
+        run.afterStage = { _, root in
+            let queue = try DatabaseQueue(path: root.appendingPathComponent("UserData.sqlite").path)
+            try await queue.write { db in
+                try db.execute(sql: """
+                    UPDATE personal_devotionals SET title = 'Untitled', author = 'Private author',
+                        summary = 'Private summary' WHERE id = 'Café'
+                    """)
+            }
+            try queue.close()
+        }
+        var lines: [Run.Line] = []
+        let reports = await run.run { lines.append($0) }
+        XCTAssertEqual(reports.first?.total.differences, [.column: 3, .json: 1])
+        let line = try XCTUnwrap(lines.first?.publicText)
+        XCTAssertTrue(line.hasSuffix(" columns=author,search_text,summary_json,title"), line)
+        for line in lines {
+            XCTAssertFalse(line.publicText.contains("Private"))
+            XCTAssertFalse(line.publicText.contains("Café"))
+        }
+    }
+
+    func testOnlyRebuildableMarkdownFootnotesAvoidRichLoss() async throws {
+        let store = try settled()
+        try store.write { db in
+            try db.execute(sql: """
+                UPDATE devotional_entries SET content_json = 'Read.[^1]' || char(10) || '[^1]: See John 1.',
+                    summary_json = '{"text":" Reading Genesis. ","annotations":[],"footnote_refs":[]}'
+                WHERE id = 'Café';
+                UPDATE devotional_entries SET content_json = 'Read.[^2]' || char(10) || '[^2]: See John 1.',
+                    footnotes_json = '[{"id":"1","content":"See John 1."}]',
+                    summary_json = '{"text":"Read.","footnote_refs":[{"id":"1","offset":5}]}'
+                WHERE id = 'Cafe\u{301}'
+                """)
+        }
+        var lines: [Run.Line] = []
+        let reports = await (try diagnostic(store, kind: .devotional)).run { lines.append($0) }
+        let total = try XCTUnwrap(reports.first?.total)
+        XCTAssertEqual(total.differences, [:])
+        XCTAssertEqual(total.trimmed, 1)
+        XCTAssertEqual(total.markdownFootnotes, 1)
+        XCTAssertEqual(total.richFootnotes, 1)
+        XCTAssertEqual(total.richSummary, 1)
+        XCTAssertEqual(total.searchTextChanged, 1)
+        XCTAssertTrue(lines.first?.publicText.contains(" markdownFootnotes=1 ") == true)
+    }
+
+    func testMarkdownMustRebuildTheWordsAndCannotHideLostSummaryAnnotations() async throws {
+        let store = try settled()
+        try store.write { db in
+            try db.execute(sql: """
+                UPDATE devotional_entries SET content_json = '[^1]: See John 1.',
+                    summary_json = '{"text":"Read.","annotations":[{"type":"italic","start":0,"end":4}]}'
+                WHERE id = 'Café';
+                UPDATE devotional_entries SET content_json = '[^1]: Different words.',
+                    footnotes_json = '[{"id":"1","content":" See John 1. "}]'
+                WHERE id = 'Cafe\u{301}'
+                """)
+        }
+        let reports = await (try diagnostic(store, kind: .devotional)).run { _ in }
+        let total = try XCTUnwrap(reports.first?.total)
+        XCTAssertEqual(total.differences, [:])
+        XCTAssertEqual(total.trimmed, 1)
+        XCTAssertEqual(total.markdownFootnotes, 1)
+        XCTAssertEqual(total.richFootnotes, 1)
+        XCTAssertEqual(total.richSummary, 1)
+        XCTAssertEqual(total.searchTextChanged, 2)
     }
 
     // Plant one change in the scratch library between import and export.
@@ -218,6 +329,40 @@ final class PersonalConversionDryRunTests: XCTestCase {
         XCTAssertGreaterThan(report.total.differences[.picture] ?? 0, 0)
     }
 
+    private func checkRefusedWritingModule(_ sql: String, file: StaticString = #filePath, line: UInt = #line) async throws {
+        let store = try settled()
+        try store.write { try $0.execute(sql: sql) }
+        var run = try diagnostic(store, kind: .devotional)
+        run.afterStage = { _, root in
+            let writings = try await LampLibrary(rootURL: root).personalDevotionals()
+            XCTAssertTrue(writings.isEmpty, file: file, line: line)
+        }
+        var lines: [Run.Line] = []
+        let reports = await run.run { lines.append($0) }
+        let report = try XCTUnwrap(reports.first, file: file, line: line)
+        XCTAssertEqual(report.modules.count, 2, file: file, line: line)
+        XCTAssertEqual(report.total.items, 3, file: file, line: line)
+        XCTAssertEqual(report.total.differences, [.refused: 1], file: file, line: line)
+        XCTAssertEqual(report.modules.first { $0.id == "writing" }?.result.differences, [.refused: 1], file: file, line: line)
+        XCTAssertEqual(report.modules.first { $0.id == "daily" }?.result.differences, [:], file: file, line: line)
+        XCTAssertFalse(lines.contains { $0.publicText.contains("readFailed") }, file: file, line: line)
+    }
+
+    func testBlankWritingRefusesOnlyItsModule() async throws {
+        try await checkRefusedWritingModule("""
+            UPDATE devotional_entries SET title = ' ', subtitle = NULL, author = NULL, tags = NULL,
+                series_id = NULL, series_name = NULL, summary_json = NULL, key_scriptures_json = NULL,
+                content_json = '  ', footnotes_json = NULL WHERE id = 'Café'
+            """)
+    }
+
+    func testInvalidMarkdownReferencesRefuseTheirModuleOnce() async throws {
+        try await checkRefusedWritingModule("""
+            UPDATE devotional_entries SET content_json = '![Map](lamp-media://another/map.png)'
+            WHERE module_id = 'writing'
+            """)
+    }
+
     func testPopulatedDroppedColumn() async throws {
         let store = try settled()
         try store.write { db in
@@ -293,16 +438,16 @@ final class PersonalConversionDryRunTests: XCTestCase {
         // registers that connection in the WAL shared-memory index.
         var run = try diagnostic(store)
         let before = try snapshot(documents)
-        // Give this run its own tmp so XCTest and other tasks cannot
-        // change the snapshot. Simulate an interrupted earlier launch.
-        let tmp = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        // Simulate an interrupted earlier launch inside this fixture's tmp.
+        let tmp = run.temporaryDirectory
+        guard tmp.standardizedFileURL.path != fm.temporaryDirectory.standardizedFileURL.path else {
+            return XCTFail("Never simulate a killed launch in the host's scratch directory")
+        }
         let parent = tmp.appendingPathComponent("PersonalConversionDryRun", isDirectory: true)
         let abandoned = parent.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try fm.createDirectory(at: abandoned, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: tmp) }
         try Data([1]).write(to: abandoned.appendingPathComponent("private.lamp"))
         try Data([2]).write(to: tmp.appendingPathComponent("unrelated"))
-        run.temporaryDirectory = tmp
         let outside = try snapshot(tmp, excludingScratch: true)
         var folders: [URL] = []
         run.afterStage = { kind, root in
@@ -383,13 +528,28 @@ final class PersonalConversionDryRunTests: XCTestCase {
         XCTAssertFalse(fm.fileExists(atPath: try XCTUnwrap(folder).path))
     }
 
+    func testXCTestHostSkipsRehearsalAndFixturesHaveSeparateScratch() throws {
+        let store = try settled()
+        var lines: [String] = []
+        XCTAssertNil(LibraryConversionPreflight.atLaunch(
+            modules: store.fileURL, settings: .default, environment: ["XCTestConfigurationFilePath": ""],
+            stdout: { _ in }, log: { lines.append($0.publicText) }
+        ))
+        XCTAssertTrue(lines.contains { $0.hasPrefix("LIBRARY PREFLIGHT devotional count=") })
+        let first = try diagnostic(store).temporaryDirectory.standardizedFileURL.path
+        let second = try diagnostic(store).temporaryDirectory.standardizedFileURL.path
+        XCTAssertNotEqual(first, second)
+        XCTAssertNotEqual(first, fm.temporaryDirectory.standardizedFileURL.path)
+    }
+
     func testLaunchReusesPersonalPreflight() async throws {
         let store = try settled()
         var lines: [String] = []
-        let run = try XCTUnwrap(LibraryConversionPreflight.atLaunch(
-            modules: store.fileURL, settings: .default, stdout: { _ in }, log: { lines.append($0.publicText) }
+        var run = try XCTUnwrap(LibraryConversionPreflight.atLaunch(
+            modules: store.fileURL, settings: .default, environment: [:], stdout: { _ in }, log: { lines.append($0.publicText) }
         ))
         XCTAssertTrue(run.database.readOnly)
+        run.temporaryDirectory = try scratchDirectory()
         _ = await run.run { lines.append($0.publicText) }
         let personal = try XCTUnwrap(lines.lastIndex { $0.hasPrefix("LIBRARY PREFLIGHT devotional ") })
         let first = try XCTUnwrap(lines.firstIndex { $0.hasPrefix("LIBRARY DRYRUN ") })
