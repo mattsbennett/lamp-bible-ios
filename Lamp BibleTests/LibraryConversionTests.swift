@@ -127,6 +127,145 @@ final class LibraryConversionTests: XCTestCase {
         try await verify(job, server: server, expected: before)
     }
 
+    func testTranslationRegistryRequiresExactUnbundledOwners() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        try store.write { db in
+            func matches(_ ids: [String]) throws -> Bool {
+                try ConversionInventory.matches(.translation, ids.map(LampExactID.init).sorted(), in: db)
+            }
+            XCTAssertTrue(try matches(["HEB1"]))
+            try db.execute(sql: "UPDATE translations SET is_bundled = 2 WHERE id = 'HEB1'")
+            XCTAssertFalse(try matches(["HEB1"]))
+            try db.execute(sql: "UPDATE translations SET is_bundled = 0 WHERE id = 'HEB1'")
+            for id in ["Cafe\u{301}", "guide", "start", "review"] {
+                try db.execute(sql: """
+                    INSERT INTO translations(id, name, abbreviation, language) VALUES (?, 'Test', 'T', 'en')
+                    """, arguments: [id])
+                XCTAssertFalse(try matches(["HEB1"]))
+                XCTAssertEqual(try matches([id, "HEB1"]), id == "Cafe\u{301}", id)
+                XCTAssertFalse(try matches(["Café", "HEB1"]))
+                try db.execute(sql: "DELETE FROM translations WHERE id = ?", arguments: [id])
+            }
+        }
+    }
+
+    func testTranslationFingerprintIncludesEveryTableAndOnlyThisTranslation() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        try store.write { db in
+            func fingerprint() throws -> String {
+                try ConversionInventory.fingerprint(.translation, id: "HEB1", in: db)
+            }
+            let original = try fingerprint()
+            try db.execute(sql: """
+                INSERT INTO translations(id, name, abbreviation, language) VALUES ('other', 'Test', 'T', 'en');
+                INSERT INTO translation_verses(translation_id, ref, book, chapter, verse, text)
+                VALUES ('other', 1001001, 1, 1, 1, 'Beginning');
+                """)
+            XCTAssertEqual(try fingerprint(), original)
+            for sql in [
+                "UPDATE translations SET versification_mappings = NULL WHERE id = 'HEB1'",
+                "UPDATE translations SET file_hash = 'new' WHERE id = 'HEB1'",
+                "UPDATE translation_books SET chapter_count = 2 WHERE translation_id = 'HEB1'",
+                "UPDATE translation_verses SET cross_references_json = NULL WHERE translation_id = 'HEB1'",
+                "UPDATE translation_headings SET kind = NULL WHERE translation_id = 'HEB1'"
+            ] {
+                let before = try fingerprint()
+                try db.execute(sql: sql)
+                XCTAssertNotEqual(try fingerprint(), before, sql)
+            }
+        }
+    }
+
+    func testTranslationFlipRechecksSameCountEditAndRetries() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        var job = conversion(store, kind: .translation)
+        var reached = false
+        job.hook = { step in
+            if step == .beforeFlip {
+                reached = true
+                try store.write { try $0.execute(sql: "UPDATE translation_headings SET text = 'Changed'") }
+            }
+        }
+        await job.run(nil)
+        XCTAssertTrue(reached)
+        XCTAssertFalse(store.isClaimed(.translation))
+        await conversion(store, kind: .translation).run(nil)
+        XCTAssertTrue(store.isClaimed(.translation))
+        try store.phone.read(moduleID: "HEB1", kind: .translation) { db in
+            XCTAssertEqual(try String.fetchOne(db, sql: "SELECT text FROM translation_headings"), "Changed")
+        }
+    }
+
+    private func translationCheck(_ store: ModuleDatabase, source: String?) throws -> LibraryConversionPreflight.ModuleCheck {
+        let report = try LibraryConversionPreflight.read(store, kind: .translation, source: source, availableBytes: .max)
+        return try XCTUnwrap(report.first?.modules.first { $0.id == "HEB1" })
+    }
+
+    private func recordedTranslation() throws -> ModuleDatabase {
+        let store = try UserModulesFixture.settled(in: self)
+        let path = try LampSyncFolderLayout.modulePath(kind: .translations, moduleID: "HEB1")
+        try store.write { db in
+            try SyncFileRecord(source: source, path: path, lastRevision: "held", uploadedDigest: nil, updatedAt: 1).insert(db)
+        }
+        return store
+    }
+
+    func testBundledTranslationRowBlocksFetchAndRebuildByName() async throws {
+        let store = try recordedTranslation()
+        // SQLite's integer affinity still permits fractional values.
+        for flag in [0.5, 2, 1] {
+            try store.write { try $0.execute(sql: "UPDATE translations SET is_bundled = ?", arguments: [flag]) }
+            let fetch = try translationCheck(store, source: source)
+            XCTAssertFalse(fetch.noRecord)
+            XCTAssertEqual(fetch.blockers, [.bundledRow])
+        }
+        var job = conversion(store, kind: .translation)
+        var lines: [LibraryConversionPreflight.LogLine] = []
+        job.logBlocker = { lines.append($0) }
+        await job.run(nil)
+        XCTAssertEqual(lines, [.init(publicText: "Library conversion translation blocked: bundledRow", moduleID: "HEB1")])
+        XCTAssertFalse(store.isClaimed(.translation))
+        XCTAssertTrue(try store.phone.installedModules().isEmpty)
+        do {
+            try await ModuleRebuild.withDatabase(kind: .translation, moduleID: "HEB1", from: store.fileURL) { _ in
+                XCTFail("Rebuilt a bundled row as a user file")
+            }
+        } catch ModuleRebuild.Failure.missingModule("HEB1") {}
+    }
+
+    func testMissingTranslationBookBlocksOnlyRebuilds() async throws {
+        let store = try recordedTranslation()
+        // The number exists in another translation, and HEB1 still has a book.
+        try store.write { db in
+            try db.execute(sql: """
+                INSERT INTO translations(id, name, abbreviation, language) VALUES ('other', 'Test', 'T', 'en');
+                UPDATE translation_books SET translation_id = 'other', id = 'other:1' WHERE translation_id = 'HEB1';
+                INSERT INTO translation_books(id, translation_id, book_number, book_id, name, testament, chapter_count)
+                VALUES ('HEB1:2', 'HEB1', 2, 'Exod', 'Exodus', 'OT', 1);
+                """)
+        }
+        let fetch = try translationCheck(store, source: source)
+        XCTAssertFalse(fetch.noRecord)
+        XCTAssertTrue(fetch.blockers.isEmpty)
+        for endpoint in [nil, other] {
+            let rebuild = try translationCheck(store, source: endpoint)
+            XCTAssertEqual(rebuild.blockers, [.notRebuildable])
+            XCTAssertEqual(rebuild.missingColumn, "translation_books")
+        }
+        var job = conversion(store, kind: .translation)
+        var lines: [LibraryConversionPreflight.LogLine] = []
+        job.logBlocker = { lines.append($0) }
+        await job.run(nil)
+        XCTAssertEqual(lines, [.init(publicText: "Library conversion translation blocked: notRebuildable translation_books",
+                                     moduleID: "HEB1")])
+        XCTAssertFalse(store.isClaimed(.translation))
+        do {
+            try await ModuleRebuild.withDatabase(kind: .translation, moduleID: "HEB1", from: store.fileURL) { _ in
+                XCTFail("Rebuilt verses without their book")
+            }
+        } catch ModuleRebuild.Failure.notRebuildable(.translation, "HEB1", "translation_books") {}
+    }
+
     func testDictionaryRollbackAndQuietRetry() async throws {
         for fetch in [true, false] {
             let (store, server, evidence) = try await agreed()

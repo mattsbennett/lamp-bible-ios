@@ -114,7 +114,7 @@ enum LibraryConversionPreflight {
     enum Blocker: String {
         case backendTransition, pendingPublication, pendingManifestChange, hasStoredWork
         case missingAgeGroups, duplicateQuestions
-        case missingDuration, missingReadingsJSON, notRebuildable, editableBook
+        case missingDuration, missingReadingsJSON, notRebuildable, editableBook, bundledRow
         case idCollision, invalidID, pathMismatch, pendingRevision, tombstoned, listedWithoutRecord, missingOnServer, lowSpace
 
         var settlesByPass: Bool {
@@ -255,20 +255,6 @@ enum LibraryConversionPreflight {
         return common
     }
 
-    static func registryOwners(in db: Database) throws -> [Row] {
-        // Even a row the pass skips owns its ID and takes space.
-        // GRDB reads TEXT as a C string. Preserve embedded NULs in highlight IDs.
-        try Row.fetchAll(db, sql: """
-            SELECT CASE WHEN m.type = 'highlights' THEN CAST(m.id AS BLOB) ELSE m.id END AS id,
-                   m.type, (b.is_editable != 0 OR m.is_editable != 0) AS editable, m.file_path
-            FROM modules m LEFT JOIN book_modules b ON b.id = m.id
-            UNION ALL SELECT id, 'translation', 0, NULL FROM translations
-            UNION ALL SELECT id, 'plan', 0, NULL FROM plans
-            UNION ALL SELECT id, 'quiz', 0, NULL FROM quiz_modules
-            ORDER BY id, type
-            """)
-    }
-
     struct Inputs {
         let source: String?
         let records: LampSyncFileRecords?
@@ -300,7 +286,7 @@ enum LibraryConversionPreflight {
             installed[kind, default: [:]][LampExactID(id)] = file
         }
         return try database.read { db in
-            let rows = try registryOwners(in: db)
+            let rows = try ConversionInventory.registryOwners(in: db)
             let owners = Dictionary(grouping: rows, by: { LampExactID($0["id"]) })
             return try selected.map { kind in
                 var report = Report(kind: kind, availableBytes: availableBytes, common: inputs.common)
@@ -344,6 +330,17 @@ enum LibraryConversionPreflight {
                     let file = installed[kind]?[key]
                     module.notSynced = file == nil
                     checkPath(kind, file: file, source: inputs.source, records: inputs.records, module: &module)
+                    if kind == .translation {
+                        // The pass skips bundled rows. A claim would expose
+                        // them as user files, even on the fetch path.
+                        if row["bundled"] as Bool {
+                            module.blockers.append(.bundledRow)
+                        } else if inputs.source == nil || module.noRecord,
+                                  try ModuleRebuild.missingTranslationBook(id, in: db, schema: "main") {
+                            module.missingColumn = "translation_books"
+                            module.blockers.append(.notRebuildable)
+                        }
+                    }
                     if kind == .commentary, let column = try ModuleRebuild.missingCommentaryColumn(
                         id, in: db, schema: "main", rebuilding: inputs.source == nil || module.noRecord
                     ) {

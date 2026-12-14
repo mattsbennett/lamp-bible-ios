@@ -7,9 +7,22 @@ import LampModuleKit
 /// Recheck ownership and the rows behind staged work in the transaction
 /// that flips the claim. A reimport can leave IDs and counts unchanged.
 enum ConversionInventory {
+    static func registryOwners(in db: Database) throws -> [Row] {
+        // Even a row the pass skips owns its ID and takes space.
+        // GRDB reads TEXT as a C string. Preserve embedded NULs in highlight IDs.
+        try Row.fetchAll(db, sql: """
+            SELECT CASE WHEN m.type = 'highlights' THEN CAST(m.id AS BLOB) ELSE m.id END AS id,
+                   m.type, (b.is_editable != 0 OR m.is_editable != 0) AS editable, m.file_path, 0 AS bundled
+            FROM modules m LEFT JOIN book_modules b ON b.id = m.id
+            UNION ALL SELECT id, 'translation', 0, NULL, is_bundled != 0 FROM translations
+            UNION ALL SELECT id, 'plan', 0, NULL, 0 FROM plans
+            UNION ALL SELECT id, 'quiz', 0, NULL, 0 FROM quiz_modules
+            ORDER BY id, type
+            """)
+    }
+
     static func matches(_ kind: ModuleType, _ ids: [LampExactID], in db: Database) throws -> Bool {
         let header: String
-        let other: String
         switch kind {
         case .book, .dictionary, .commentary:
             return try String.fetchAll(db, sql: "SELECT id FROM modules WHERE type = ? ORDER BY id",
@@ -18,14 +31,20 @@ enum ConversionInventory {
                     SELECT COUNT(*) FROM modules WHERE type = ? AND id IN
                     (SELECT id FROM quiz_modules UNION ALL SELECT id FROM translations UNION ALL SELECT id FROM plans)
                     """, arguments: [kind.rawValue]) == 0
-        case .quiz: (header, other) = ("quiz_modules", "plans")
-        case .plan: (header, other) = ("plans", "quiz_modules")
+        case .quiz: header = "quiz_modules"
+        case .plan: header = "plans"
+        case .translation:
+            // A row can become bundled between preflight and staging.
+            guard try Int.fetchOne(db, sql: "SELECT 1 FROM translations WHERE is_bundled != 0 LIMIT 1") == nil
+            else { return false }
+            header = "translations"
         default: throw LibraryConversion.Failure.unsupported
         }
+        let others = ["modules", "translations", "plans", "quiz_modules"].filter { $0 != header }
+            .map { "SELECT id FROM \($0)" }.joined(separator: " UNION ALL ")
         return try String.fetchAll(db, sql: "SELECT id FROM \(header) ORDER BY id").map(LampExactID.init) == ids
             && Int.fetchOne(db, sql: """
-                SELECT COUNT(*) FROM \(header) h WHERE h.id IN
-                (SELECT id FROM modules UNION ALL SELECT id FROM translations UNION ALL SELECT id FROM \(other))
+                SELECT COUNT(*) FROM \(header) h WHERE h.id IN (\(others))
                 """) == 0
     }
 
@@ -33,6 +52,16 @@ enum ConversionInventory {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         var hash = SHA256()
+        // The phone's records omit some columns. Hash the complete rows
+        // in landing order, including their table names and local IDs.
+        func hashRows(_ table: String, owner: String) throws {
+            let columns = try db.columns(in: table).map { $0.name.quotedDatabaseIdentifier }.joined(separator: ", ")
+            hash.update(data: Data(table.utf8))
+            let rows = try String.fetchCursor(db, sql: """
+                SELECT json_array(\(columns)) FROM \(table) WHERE \(owner) = ? ORDER BY rowid
+                """, arguments: [id])
+            while let row = try rows.next() { hash.update(data: Data(row.utf8)) }
+        }
         switch kind {
         case .book:
             guard let header = try BookModule.fetchOne(db, key: id), header.isEditable == 0,
@@ -42,17 +71,15 @@ enum ConversionInventory {
             hash.update(data: try encoder.encode(header))
             let rows = try BookSection.filter(Column("module_id") == id).order(Column.rowID).fetchCursor(db)
             while let row = try rows.next() { hash.update(data: try encoder.encode(row)) }
+        case .translation:
+            try hashRows("translations", owner: "id")
+            for table in ["translation_books", "translation_verses", "translation_headings"] {
+                try hashRows(table, owner: "translation_id")
+            }
         case .commentary:
-            // The phone's records don't include media, blocks, declared
-            // IDs or footnote text. Hash all columns, in landing order.
             for table in ["modules", "commentary_series", "commentary_books", "commentary_units", "commentary_front_matter"] {
                 let owner = table == "modules" || table == "commentary_series" ? "id" : "module_id"
-                let columns = try db.columns(in: table).map { $0.name.quotedDatabaseIdentifier }.joined(separator: ", ")
-                hash.update(data: Data(table.utf8))
-                let rows = try String.fetchCursor(db, sql: """
-                    SELECT json_array(\(columns)) FROM \(table) WHERE \(owner) = ? ORDER BY rowid
-                    """, arguments: [id])
-                while let row = try rows.next() { hash.update(data: Data(row.utf8)) }
+                try hashRows(table, owner: owner)
             }
         case .dictionary:
             // Include the bibliography, derived search text, article order
@@ -107,6 +134,20 @@ enum ConversionInventory {
 
     static func checkCounts(in database: ModuleDatabase, phone: PhoneLibrary, kind: ModuleType, id: String) throws {
         switch kind {
+        case .translation:
+            // Compact files expose these names as TEMP views. A shared
+            // file can omit a child table entirely when it has no rows.
+            func counts(_ db: Database) throws -> [Int] {
+                guard try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM translations WHERE id = ? COLLATE BINARY",
+                                       arguments: [id]) == 1 else { throw LibraryConversion.Failure.counts }
+                return try ["translation_books", "translation_verses", "translation_headings"].map { table in
+                    guard try db.tableExists(table) || db.viewExists(table) else { return 0 }
+                    return try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM \(table) WHERE translation_id = ? COLLATE BINARY",
+                                            arguments: [id]) ?? 0
+                }
+            }
+            let expected = try database.read(counts)
+            guard try phone.read(moduleID: id, kind: kind, counts) == expected else { throw LibraryConversion.Failure.counts }
         case .book:
             let count = try database.read { try BookSection.filter(Column("module_id") == id).fetchCount($0) }
             try phone.read(moduleID: id, kind: .book) { db in

@@ -52,6 +52,18 @@ enum ModuleRebuild {
         ])
     }
 
+    // Core's compact chapter reader looks up the book before its verses.
+    static func missingTranslationBook(_ id: String, in db: Database, schema: String) throws -> Bool {
+        let source = schema.quotedDatabaseIdentifier
+        return try Bool.fetchOne(db, sql: """
+            SELECT EXISTS(
+                SELECT book FROM \(source).translation_verses WHERE translation_id = ?
+                EXCEPT
+                SELECT book_number FROM \(source).translation_books WHERE translation_id = ?
+            )
+            """, arguments: [id, id]) == true
+    }
+
     static func commentarySeries(_ id: String, in db: Database, schema: String) throws -> Bool {
         let source = schema.quotedDatabaseIdentifier
         guard let row = try Row.fetchOne(db, sql: """
@@ -249,6 +261,18 @@ enum ModuleRebuild {
         let selection: String
         var selecting = selecting
         switch (kind, shape.table) {
+        case (.translation, "translation_meta"):
+            if try missingTranslationBook(moduleID, in: db, schema: "phone") {
+                throw Failure.notRebuildable(kind, moduleID, "translation_books")
+            }
+            selection = "WHERE id = ? AND is_bundled = 0"
+        case (.translation, "books"):
+            // Landing turned the numeric key into a translation-prefixed string.
+            selecting["id"] = "book_number"
+            selection = "WHERE translation_id = ? ORDER BY book_number"
+        case (.translation, "verses"), (.translation, "headings"):
+            // Each file numbers its own rows in landing order.
+            selection = "WHERE translation_id = ? ORDER BY id"
         case (.book, "book_modules"):
             if let column = try missingBookColumn(moduleID, in: db, schema: "phone") {
                 throw Failure.notRebuildable(kind, moduleID, column)

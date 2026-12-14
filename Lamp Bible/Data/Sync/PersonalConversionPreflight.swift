@@ -135,7 +135,7 @@ enum PersonalConversionPreflight {
     static func read(_ database: ModuleDatabase, inputs: Launch.Inputs) throws -> [Report] {
         let installed = database.phone.installedModuleFiles
         return try database.read { db in
-            let rows = try Launch.registryOwners(in: db)
+            let rows = try ConversionInventory.registryOwners(in: db)
             var owners: [LampExactID: Set<String>] = [:]
             var folded: [String: Set<LampExactID>] = [:]
             func register(_ id: String, _ type: String) {

@@ -30,6 +30,56 @@ final class TranslationCatalogTests: XCTestCase {
         return (phone, store, try XCTUnwrap(phone.library.installedDatabaseURL(moduleID: "HEB1")))
     }
 
+    func testConversionChecksEachCountThroughCompactViews() async throws {
+        let (phone, store, url) = try await hebrew()
+        try await phone.load()
+        func verify() throws {
+            try ConversionInventory.checkCounts(in: store, phone: phone, kind: .translation, id: "HEB1")
+        }
+        for table in ["translation_books", "translation_verses", "translation_headings"] {
+            try verify()
+            try store.write { db in
+                try db.execute(sql: "CREATE TEMP TABLE saved AS SELECT * FROM \(table); DELETE FROM \(table)")
+            }
+            XCTAssertThrowsError(try verify(), table) { error in
+                guard case LibraryConversion.Failure.counts = error else { return XCTFail("\(error)") }
+            }
+            try store.write { db in
+                try db.execute(sql: "INSERT INTO \(table) SELECT * FROM saved; DROP TABLE saved")
+            }
+        }
+        try verify()
+        // The compact child views get their ID from the listing, so their
+        // counts alone cannot detect a different ID in the actual header.
+        let writer = try DatabaseQueue(path: url.path)
+        try await writer.write { try $0.execute(sql: "UPDATE translation_meta SET id = 'other'") }
+        try writer.close()
+        XCTAssertThrowsError(try verify()) { error in
+            guard case LibraryConversion.Failure.counts = error else { return XCTFail("\(error)") }
+        }
+    }
+
+    func testConversionCountsInSharedFileWithoutHeadings() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        let shared = try scratch().appendingPathComponent("shared.sqlite")
+        let queue = try DatabaseQueue(path: shared.path)
+        try await queue.writeWithoutTransaction { db in
+            try db.execute(sql: "ATTACH DATABASE ? AS phone", arguments: [store.fileURL.path])
+            for table in ["translations", "translation_books", "translation_verses"] {
+                try db.execute(sql: "CREATE TABLE main.\(table) AS SELECT * FROM phone.\(table)")
+            }
+        }
+        try queue.close()
+        _ = try await store.phone.library.installReporting(compiledDatabaseAt: shared)
+        try await store.phone.load()
+        func verify() throws {
+            try ConversionInventory.checkCounts(in: store, phone: store.phone, kind: .translation, id: "HEB1")
+        }
+        XCTAssertThrowsError(try verify())
+        try store.write { try $0.execute(sql: "DELETE FROM translation_headings") }
+        try verify()
+    }
+
     func testReadOnlyViewsLeaveInstalledFileAlone() async throws {
         let (phone, _, url) = try await hebrew()
         let identity = try LampFileIdentity(regularFileAt: url)
