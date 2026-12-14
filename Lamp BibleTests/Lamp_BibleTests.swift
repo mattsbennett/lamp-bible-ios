@@ -17880,6 +17880,7 @@ final class ModuleImportQueueTests: XCTestCase {
 
 final class LibraryConversionPreflightTests: XCTestCase {
     private typealias Preflight = LibraryConversionPreflight
+    private let launchKinds = Preflight.kinds + PersonalConversionPreflight.kinds
     private let source = UserModulesFixture.source
     private let other = UserModulesFixture.otherSource
 
@@ -17940,7 +17941,7 @@ final class LibraryConversionPreflightTests: XCTestCase {
         }
         let lines = launch(store.fileURL, with: webdav)
         let summaries = lines.map(\.publicText).filter { $0.contains(" count=") }
-        XCTAssertEqual(summaries.count, Preflight.kinds.count)
+        XCTAssertEqual(summaries.count, launchKinds.count)
         for (kind, line) in zip(Preflight.kinds, summaries) {
             XCTAssertTrue(line.hasPrefix("LIBRARY PREFLIGHT \(kind.rawValue) count="))
             XCTAssertNotNil(line.range(
@@ -17975,8 +17976,8 @@ final class LibraryConversionPreflightTests: XCTestCase {
         let missing = store.fileURL.deletingLastPathComponent().appendingPathComponent("fixture.invalid-reader.db")
         let lines = launch(missing, with: webdav).map(\.publicText)
         XCTAssertFalse(FileManager.default.fileExists(atPath: missing.path))
-        XCTAssertEqual(lines.count, Preflight.kinds.count)
-        for (kind, line) in zip(Preflight.kinds, lines) {
+        XCTAssertEqual(lines.count, launchKinds.count)
+        for (kind, line) in zip(launchKinds, lines) {
             XCTAssertTrue(line.hasPrefix("LIBRARY PREFLIGHT \(kind.rawValue) readFailed="), line)
             XCTAssertTrue(line.contains(" source=webdav ms="), line)
         }
@@ -18023,7 +18024,7 @@ final class LibraryConversionPreflightTests: XCTestCase {
         var logged: [Preflight.LogLine] = []
         Preflight.atLaunch(modules: store.fileURL, settings: webdav, availableBytes: { _ in .max },
                            stdout: { printed.append($0) }, log: { logged.append($0) })
-        XCTAssertEqual(printed.count, Preflight.kinds.count)
+        XCTAssertEqual(printed.count, launchKinds.count)
         XCTAssertEqual(printed, logged.map(\.publicText).filter { $0.contains(" count=") })
         for line in printed {
             XCTAssertFalse(line.contains("My") || line.contains("Plans/") || line.contains(".lamp"))

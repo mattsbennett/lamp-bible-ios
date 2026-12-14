@@ -108,7 +108,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
         let exceptions: [String: [String]] = [
             "LibrarySyncPass.swift": ["SELECT id FROM quiz_modules ORDER BY name"],
             "LibraryConversionPreflight.swift": [
-                "UNION ALL SELECT id, 'quiz', 0 FROM quiz_modules",
+                "UNION ALL SELECT id, 'quiz', 0, NULL FROM quiz_modules",
                 #"size("quiz_questions", "quiz_module_id", ["question_json", "answer_json"])"#
             ],
             "ModuleDatabase.swift": [
@@ -145,7 +145,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
         let exceptions: [String: [String]] = [
             "ICloudModuleStorage.swift": [#""Plans","#],
             "LibraryConversionPreflight.swift": [
-                "UNION ALL SELECT id, 'plan', 0 FROM plans",
+                "UNION ALL SELECT id, 'plan', 0, NULL FROM plans",
                 #"size("plan_days", "plan_id", ["readings_json"])"#
             ],
             "ModuleDatabase.swift": [

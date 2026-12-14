@@ -1,0 +1,320 @@
+//  PersonalConversionPreflight.swift
+//  Lamp Bible
+
+import Foundation
+import GRDB
+import LampCore
+import LampModuleKit
+
+/// A snapshot of the old store before moving personal content. The installed
+/// list is the one already in memory. Never trigger a load from diagnostics.
+enum PersonalConversionPreflight {
+    static let kinds: [ModuleType] = [.highlights, .notes, .devotional]
+    typealias Launch = LibraryConversionPreflight
+
+    enum Role { case collection, editable, readOnly }
+
+    enum Check: String {
+        case invalidID, invalidPath, idCollision, foldedID, pendingRevision, noRecord
+        case sets, highlights, themes, orphanSets, noSet, multipleSets
+        case duplicateVerses, differingPairs, invalidReferences, renamedNotes, renamedLedger, richFootnotes
+        case oldCollection, relatedIDs, differentSeriesID, subscriptions, readOnlyRows
+        case changeTags, missingPictures, unreferencedFiles, conflicts, orphanConflicts
+
+        static func fields(_ kind: ModuleType) -> [Check] {
+            var fields: [Check] = [.invalidID, .invalidPath, .idCollision, .foldedID, .pendingRevision, .noRecord]
+            if kind == .highlights {
+                return fields + [.sets, .highlights, .themes, .orphanSets, .noSet, .multipleSets]
+            }
+            fields += kind == .notes
+                ? [.duplicateVerses, .differingPairs, .invalidReferences, .renamedNotes, .renamedLedger, .richFootnotes]
+                : [.oldCollection, .relatedIDs, .differentSeriesID, .subscriptions, .readOnlyRows]
+            return fields + [.changeTags, .missingPictures, .unreferencedFiles, .conflicts, .orphanConflicts]
+        }
+
+        func blocks(_ kind: ModuleType) -> Bool {
+            switch self {
+            case .invalidID, .invalidPath, .idCollision, .foldedID, .pendingRevision, .orphanSets,
+                 .noSet, .multipleSets, .differingPairs, .invalidReferences, .oldCollection, .orphanConflicts:
+                true
+            case .missingPictures: kind == .devotional
+            default: false
+            }
+        }
+    }
+
+    struct Module: Equatable {
+        let id: String
+        // A conflict or set can survive its owner. Include its flags without
+        // counting a nonexistent module in any of the three roles.
+        let role: Role?
+        var items = 0
+        var counts: [Check: Int] = [:]
+
+        mutating func add(_ check: Check, _ count: Int = 1) {
+            if count > 0 { counts[check, default: 0] += count }
+        }
+    }
+
+    struct Ledger: Equatable {
+        let kind: LampPersonalItemKind
+        let rows: Int
+        let deletions: Int
+    }
+
+    struct Report: Equatable {
+        let kind: ModuleType
+        var common: [Launch.Blocker] = []
+        var modules: [Module] = []
+        var ledger: [Ledger] = []
+        var unreferencedFiles = 0
+
+        func count(_ check: Check) -> Int {
+            if check == .unreferencedFiles { return unreferencedFiles }
+            return modules.reduce(0) { $0 + ($1.counts[check] ?? 0) }
+        }
+
+        // As in the read-only scan, no local record awaits evidence from
+        // a pass. It does not by itself establish a blocker.
+        var needsPass: Int { count(.noRecord) }
+
+        var blockers: [String] {
+            common.map(\.rawValue) + Check.fields(kind).filter { $0.blocks(kind) && count($0) > 0 }.map(\.rawValue)
+        }
+
+        func log(backend: SyncBackend, milliseconds: UInt64, stdout: (String) -> Void,
+                 to emit: (Launch.LogLine) -> Void) {
+            let prefix = "LIBRARY PREFLIGHT \(kind.rawValue)"
+            let roles = modules.compactMap(\.role)
+            var line = "\(prefix) count=\(roles.count) collections=\(roles.filter { $0 == .collection }.count)"
+            line += " editable=\(roles.filter { $0 == .editable }.count) readOnly=\(roles.filter { $0 == .readOnly }.count)"
+            line += " items=\(modules.reduce(0) { $0 + $1.items }) blockers=\(blockers.count)"
+            for reason in [Launch.Blocker.backendTransition, .pendingPublication, .pendingManifestChange, .hasStoredWork] {
+                line += " \(reason.rawValue)=\(common.contains(reason) ? 1 : 0)"
+            }
+            let fields = Check.fields(kind)
+            for field in fields { line += " \(field.rawValue)=\(count(field))" }
+            line += " needsPass=\(needsPass)"
+            for entry in ledger {
+                line += " \(entry.kind.rawValue)Ledger=\(entry.rows) \(entry.kind.rawValue)Deletions=\(entry.deletions)"
+            }
+            line += " source=\(backend.rawValue) ms=\(milliseconds)"
+            stdout(line)
+            emit(.init(publicText: line))
+            for module in modules {
+                let flags = fields.filter { module.counts[$0] != nil && ![.sets, .highlights, .themes].contains($0) }
+                guard !flags.isEmpty else { continue }
+                let detail = flags.map { "\($0.rawValue)=\(module.counts[$0] ?? 0)" }.joined(separator: " ")
+                emit(.init(publicText: "\(prefix) module items=\(module.items) \(detail)", moduleID: Launch.field(module.id)))
+            }
+        }
+    }
+
+    static func read(_ database: ModuleDatabase, source: String?) throws -> [Report] {
+        let storedWork = source.map { LibrarySyncPass.hasStoredWork(librarySource: $0, database: database) } ?? false
+        let records = try source.map { try database.libraryRecords(source: $0) }
+        let installed = database.phone.installedModuleFiles ?? []
+        return try database.read { db in
+            var common = try Launch.blockers(in: db, source: source)
+            if storedWork { common.append(.hasStoredWork) }
+            let rows = try Launch.registryOwners(in: db)
+            var owners: [LampExactID: Set<String>] = [:]
+            var folded: [String: Set<LampExactID>] = [:]
+            func register(_ id: String, _ type: String) {
+                let key = LampExactID(id)
+                owners[key, default: []].insert(type)
+                folded[LampBookMediaFiles.fileSystemKey(id), default: []].insert(key)
+            }
+            for row in rows { register(row["id"], row["type"]) }
+            for file in installed { register(file.module.id, file.module.kind.rawValue) }
+
+            return try kinds.map { kind in
+                var report = Report(kind: kind, common: common)
+                var pictures = Pictures(database: database)
+                var seen = Set<LampExactID>()
+                for row in rows where (row["type"] as String) == kind.rawValue {
+                    let id: String = row["id"]
+                    let key = LampExactID(id)
+                    seen.insert(key)
+                    let editable = (row["editable"] as Int? ?? 0) != 0
+                    let old = kind == .devotional && editable
+                        && id == LampSyncFolderLayout.FormatThree.writingCollectionID
+                    let collection = (kind == .highlights && editable) || old
+                        || (kind == .notes && id == LampSyncLocalDeletion.notesCollectionID)
+                        || (kind == .devotional && id == WritingCollection.id)
+                    var module = Module(id: id, role: collection ? .collection : editable ? .editable : .readOnly)
+                    if old { module.add(.oldCollection) }
+                    if !LampModuleIdentifier.isValid(id) { module.add(.invalidID) }
+                    if owners[key, default: []].count > 1 { module.add(.idCollision) }
+                    if folded[LampBookMediaFiles.fileSystemKey(id), default: []].count > 1 { module.add(.foldedID) }
+                    let content = LampSyncContentKind(kind)
+                    let expected = try? LampSyncFolderLayout.modulePath(kind: content, moduleID: id)
+                    if expected == nil { module.add(.invalidPath) }
+                    let file: String = row["file_path"] ?? ""
+                    let path = editable || file.isEmpty ? expected : "\(content.folder)/\(file)"
+                    if let source, let path {
+                        if let record = records?.record(path, in: source) {
+                            if record.pendingRevision != nil { module.add(.pendingRevision) }
+                        } else {
+                            module.add(.noRecord)
+                        }
+                    }
+                    if kind == .highlights {
+                        try highlights(db, &module)
+                    } else {
+                        if kind == .notes {
+                            try notes(db, &module, &pictures)
+                        } else {
+                            try writings(db, &module, &pictures)
+                        }
+                        try conflicts(db, kind, &module)
+                    }
+                    report.modules.append(module)
+                }
+                let orphanIDs = kind == .highlights
+                    ? try String.fetchAll(db, sql: "SELECT DISTINCT module_id FROM highlight_sets ORDER BY module_id")
+                    : try String.fetchAll(db, sql: """
+                        SELECT DISTINCT module_id FROM sync_pending_module_conflicts WHERE type = ? ORDER BY module_id
+                        """, arguments: [kind.rawValue])
+                for id in orphanIDs where !seen.contains(LampExactID(id)) {
+                    var module = Module(id: id, role: nil)
+                    if kind == .highlights {
+                        try highlights(db, &module)
+                    } else {
+                        try conflicts(db, kind, &module)
+                    }
+                    report.modules.append(module)
+                }
+                if kind != .highlights { report.unreferencedFiles = pictures.unreferenced(kind) }
+                let items: [LampPersonalItemKind] = kind == .highlights
+                    ? [.highlightSet, .highlight, .highlightTheme] : [kind == .notes ? .note : .devotional]
+                for item in items {
+                    let row = try Row.fetchOne(db, sql: """
+                        SELECT COUNT(*) AS total, COUNT(deleted_at) AS deletions FROM personal_sync_ledger WHERE kind = ?
+                        """, arguments: [item.rawValue])
+                    report.ledger.append(Ledger(kind: item, rows: row?["total"] ?? 0, deletions: row?["deletions"] ?? 0))
+                }
+                return report
+            }
+        }
+    }
+
+    private static func highlights(_ db: Database, _ module: inout Module) throws {
+        let sets = try Row.fetchAll(db, sql: """
+            SELECT (SELECT COUNT(*) FROM highlights WHERE set_id = s.id) AS marks,
+                   (SELECT COUNT(*) FROM highlight_themes WHERE set_id = s.id) AS themes
+            FROM highlight_sets s WHERE module_id = ?
+            """, arguments: [module.id])
+        module.add(.sets, sets.count)
+        if module.role == nil { module.add(.orphanSets, sets.count) }
+        else if sets.isEmpty { module.add(.noSet) }
+        else if sets.count > 1 { module.add(.multipleSets) }
+        for set in sets {
+            module.add(.highlights, set["marks"])
+            module.add(.themes, set["themes"])
+            module.items += set["marks"] as Int
+        }
+    }
+
+    private static func notes(_ db: Database, _ module: inout Module, _ pictures: inout Pictures) throws {
+        // For each verse subtract same-text pairs from all pairs. SQLite
+        // groups by bytes, including canonically equivalent spellings.
+        let duplicates = try Row.fetchCursor(db, sql: """
+            SELECT SUM(n) * (SUM(n) - 1) / 2 - SUM(n * (n - 1) / 2) AS differing FROM (
+                SELECT verse_id, COUNT(*) AS n FROM note_entries WHERE module_id = ? GROUP BY verse_id, content
+            ) GROUP BY verse_id HAVING SUM(n) > 1
+            """, arguments: [module.id])
+        while let row = try duplicates.next() {
+            module.add(.duplicateVerses)
+            module.add(.differingPairs, row["differing"])
+        }
+        let entries = try Row.fetchCursor(db, sql: """
+            SELECT n.id, verse_id, media_json, record_change_tag, l.item_key,
+                   (SELECT COUNT(*) FROM json_each(CASE WHEN json_valid(footnotes_json) THEN footnotes_json END)
+                    WHERE CASE WHEN type = 'object' THEN json_type(value, '$.content') END IS NOT 'text') AS rich
+            FROM note_entries n LEFT JOIN personal_sync_ledger l ON l.kind = 'note' AND l.item_key = n.id
+            WHERE module_id = ?
+            """, arguments: [module.id])
+        while let row = try entries.next() {
+            module.items += 1
+            let verse: Int = row["verse_id"]
+            let ref = LampBibleReferenceFormatter.components(of: verse)
+            if !(1...66).contains(ref.book) || ref.chapter < 1 { module.add(.invalidReferences) }
+            if !LampExactID.same(row["id"], NoteEntry.panelID(moduleId: module.id, verseId: verse)) {
+                module.add(.renamedNotes)
+                if (row["item_key"] as String?) != nil { module.add(.renamedLedger) }
+            }
+            module.add(.richFootnotes, row["rich"])
+            if (row["record_change_tag"] as String?) != nil { module.add(.changeTags) }
+            pictures.check(row["media_json"], module: &module) { id, name in
+                try NoteMedia.remotePath(filename: name, moduleId: id, verseId: verse)
+            }
+        }
+    }
+
+    private static func writings(_ db: Database, _ module: inout Module, _ pictures: inout Pictures) throws {
+        let entries = try Row.fetchCursor(db, sql: """
+            SELECT id, media_json, related_ids != '' AS related,
+                   series_id IS NOT NULL AND series_id IS NOT series_name AS different,
+                   subscription_id, is_read_only, record_change_tag FROM devotional_entries WHERE module_id = ?
+            """, arguments: [module.id])
+        while let row = try entries.next() {
+            module.items += 1
+            if (row["related"] as Bool?) == true { module.add(.relatedIDs) }
+            if row["different"] == true { module.add(.differentSeriesID) }
+            if (row["subscription_id"] as String?) != nil { module.add(.subscriptions) }
+            if (row["is_read_only"] as Int?) == 1 { module.add(.readOnlyRows) }
+            if (row["record_change_tag"] as String?) != nil { module.add(.changeTags) }
+            pictures.check(row["media_json"], module: &module) { id, name in
+                try LampPortableDevotionalMedia.iOSRemotePath(moduleID: id, devotionalID: row["id"], filename: name)
+            }
+        }
+    }
+
+    private static func conflicts(_ db: Database, _ kind: ModuleType, _ module: inout Module) throws {
+        // The stored key is a decimal verse for notes and a byte-exact
+        // writing ID otherwise. Match within the conflict's own module.
+        let held = kind == .notes
+            ? """
+              SELECT 1 FROM note_entries WHERE module_id = c.module_id
+                AND verse_id = CAST(c.entry_key AS INTEGER) AND CAST(verse_id AS TEXT) = c.entry_key
+              """
+            : "SELECT 1 FROM devotional_entries WHERE module_id = c.module_id AND id = c.entry_key"
+        let row = try Row.fetchOne(db, sql: """
+            SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE NOT EXISTS (\(held))) AS missing
+            FROM sync_pending_module_conflicts c WHERE type = ? AND module_id = ?
+            """, arguments: [kind.rawValue, module.id])
+        module.add(.conflicts, row?["total"] ?? 0)
+        module.add(.orphanConflicts, row?["missing"] ?? 0)
+    }
+
+    private struct Pictures {
+        let database: ModuleDatabase
+        var referenced = Set<String>()
+
+        mutating func check(_ json: String?, module: inout Module, path: (String, String) throws -> String) {
+            guard let names = try? LampPortableDevotionalMedia.filenames(in: json) else {
+                module.add(.missingPictures)
+                return
+            }
+            for name in names {
+                guard let remotePath = try? path(module.id, name) else {
+                    module.add(.missingPictures)
+                    continue
+                }
+                let url = database.documentsURL.appendingPathComponent(remotePath)
+                if (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+                    referenced.insert(LampBookMediaFiles.fileSystemKey(remotePath))
+                } else {
+                    module.add(.missingPictures)
+                }
+            }
+        }
+
+        func unreferenced(_ kind: ModuleType) -> Int {
+            let folder = kind == .notes ? LampSyncFolderLayout.noteMediaDirectory : LampSyncFolderLayout.devotionalMediaDirectory
+            let files = LibrarySyncPass.mediaFiles(in: database.documentsURL, directory: folder)
+            return files.keys.filter { !referenced.contains(LampBookMediaFiles.fileSystemKey($0)) }.count
+        }
+    }
+}
