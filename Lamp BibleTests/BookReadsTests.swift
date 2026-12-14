@@ -252,9 +252,19 @@ final class BookReadsTests: XCTestCase {
             let evidence = LibraryConversion.Server(source: UserModulesFixture.source,
                                                     storage: LibraryServerStorage(server: server), manifest: manifest)
             await job.run(fetch ? evidence : nil)
+            // A run that rests the kind says for how long; the rest follows
+            // the attempt's own cost, so only the blocker itself is fixed here.
+            func withoutRest(_ lines: [LibraryConversionPreflight.LogLine]) -> [LibraryConversionPreflight.LogLine] {
+                lines.map {
+                    LibraryConversionPreflight.LogLine(
+                        publicText: $0.publicText.replacingOccurrences(
+                            of: #" retryAfter=\d+$"#, with: "", options: .regularExpression),
+                        moduleID: $0.moduleID, path: $0.path)
+                }
+            }
             let blocker = LibraryConversionPreflight.LogLine(publicText: "Library conversion book blocked: editableBook",
                                                              moduleID: "guide")
-            XCTAssertEqual(lines, [blocker])
+            XCTAssertEqual(withoutRest(lines), [blocker])
             let gets = await server.fetches
             XCTAssertTrue(gets.isEmpty)
             XCTAssertFalse(store.isClaimed(.book))
@@ -265,7 +275,7 @@ final class BookReadsTests: XCTestCase {
                 try store.write { try $0.execute(sql: "UPDATE book_modules SET is_editable = 0") }
                 lines.removeAll()
                 await job.run(evidence)
-                XCTAssertEqual(lines, [blocker])
+                XCTAssertEqual(withoutRest(lines), [blocker])
                 XCTAssertFalse(store.isClaimed(.book))
                 try await store.phone.load()
                 XCTAssertFalse(try store.phone.installedModules().contains { $0.module.id == "guide" })
