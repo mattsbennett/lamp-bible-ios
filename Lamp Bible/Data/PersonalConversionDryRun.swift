@@ -31,6 +31,7 @@ struct PersonalConversionDryRun {
         // Count writings once per transformation, even if several fields trim.
         var trimmed = 0
         var unwrapped = 0
+        // Core would show these twice, as a preamble and a numbered list.
         var markdownFootnotes = 0
         var richFootnotes = 0
         var richSummary = 0
@@ -630,8 +631,16 @@ extension PersonalConversionDryRun {
     private static func markdownRebuildsFootnotes(_ stored: String, from content: String) -> Bool {
         guard !LampPortableDevotionalContent.isStructured(content),
               let notes = MarkdownDevotionalConverter.parseFootnotes(from: content),
-              let rebuilt = StoredJSON.string(notes), let expected = canonicalJSON(rebuilt) else { return false }
-        return expected == canonicalJSON(stored)
+              let rebuilt = StoredJSON.string(notes), let expected = canonicalJSON(rebuilt),
+              expected == canonicalJSON(stored) else { return false }
+
+        // Core reads stricter definitions and numbers them in reference order.
+        let numbered = LampDevotionalFootnotes.numbered(content: content, footnotes: nil).footnotes
+        guard numbered.count == notes.count else { return false }
+        var byLabel = Dictionary(uniqueKeysWithValues: numbered.map { (LampExactID($0.label), $0.content) })
+        return notes.allSatisfy {
+            LampExactID.same(byLabel.removeValue(forKey: LampExactID($0.id)), $0.plainText)
+        }
     }
 
     // Only project the columns whose encodings differ. A full round trip
@@ -645,14 +654,14 @@ extension PersonalConversionDryRun {
         func trimmed(_ value: String?) -> String? {
             guard let value else { return nil }
             let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
-            if text.isEmpty || !LampExactID.same(value, text) { didTrim = true }
-            return text.isEmpty ? nil : text
+            guard !text.isEmpty else { return nil }
+            if !LampExactID.same(value, text) { didTrim = true }
+            return text
         }
         row.title = trimmed(row.title) ?? "Untitled"
         row.subtitle = trimmed(row.subtitle)
-        // Keep separators so trimming can't excuse a missing tag.
-        let tags = (row.tags ?? "").components(separatedBy: ",").map {
-            $0.isEmpty ? "" : trimmed($0) ?? ""
+        let tags = (row.tags ?? "").split(separator: ",").compactMap {
+            trimmed(String($0))
         }.joined(separator: ",")
         var values = [
             "title": row.title.databaseValue,
@@ -697,7 +706,7 @@ extension PersonalConversionDryRun {
                 if richSummary { result.richSummary += 1 }
                 row.summaryJSON = try LampPersonalFile.jsonFragment(writing.summary)
             }
-            if let definitions, let stored = row.footnotesJSON {
+            if let definitions, !definitions.isEmpty, let stored = row.footnotesJSON {
                 for note in definitions {
                     if didTrim { break }
                     let content = (note as? [String: Any])?["content"] ?? note
@@ -709,8 +718,8 @@ extension PersonalConversionDryRun {
                     richFootnotes = true
                     result.richFootnotes += 1
                 }
-                row.footnotesJSON = try LampPersonalFile.jsonFragment(writing.footnotes)
             }
+            if definitions != nil { row.footnotesJSON = try LampPersonalFile.jsonFragment(writing.footnotes) }
         }
         if didTrim { result.trimmed += 1 }
         values["summary_json"] = row.summaryJSON.databaseValue
@@ -718,7 +727,8 @@ extension PersonalConversionDryRun {
 
         // Compare the full rebuild, but count only search changes due to
         // lost structure, even when the same writing also lost a wrapper.
-        guard didTrim || values["content_json"] != nil || structuredSummary != nil || definitions != nil
+        guard didTrim || row.title != entry.title || values["content_json"] != nil
+            || structuredSummary != nil || definitions != nil
         else { return values }
         let search = DevotionalEntry(row: row).searchText
         values["search_text"] = search.databaseValue
