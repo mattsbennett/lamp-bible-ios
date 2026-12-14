@@ -144,7 +144,7 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
         try await install(id: series, series: true)
 
         for id in [volume, series] {
-            let page = try Self.page(try ModuleDatabase.shared.commentaryFrontMatter(Self.place(id, "themes"), fontSize: 17))
+            let page = try Self.page(try ModuleDatabase.shared.commentaries.commentaryFrontMatter(Self.place(id, "themes"), fontSize: 17))
             XCTAssertEqual(page.section.sectionID, "themes", id)
             XCTAssertEqual(page.section.title, "Themes", id)
             XCTAssertEqual(page.section.moduleID, id, id)
@@ -160,7 +160,7 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
 
             // Every section the contents lists opens from there.
             for section in page.contents.sections {
-                let opened = try Self.page(try ModuleDatabase.shared.commentaryFrontMatter(page.contents.place(of: section), fontSize: 17))
+                let opened = try Self.page(try ModuleDatabase.shared.commentaries.commentaryFrontMatter(page.contents.place(of: section), fontSize: 17))
                 XCTAssertEqual(opened.section, section, id)
             }
         }
@@ -172,7 +172,7 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
         }
         XCTAssertEqual(stored, "\(series):\(series):43:front:themes")
         // The series' module is the series, not its volume.
-        XCTAssertNil(try ModuleDatabase.shared.commentaryFrontMatter(Self.place("\(series)_John", "themes"), fontSize: 17))
+        XCTAssertNil(try ModuleDatabase.shared.commentaries.commentaryFrontMatter(Self.place("\(series)_John", "themes"), fontSize: 17))
     }
 
     // MARK: 2. Trail, below, neighbours
@@ -264,7 +264,7 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
         XCTAssertEqual(hit.frontMatterPlace, Self.place(id, "themes"))
         XCTAssertNil(hit.verseId)
         XCTAssertTrue(hit.snippet.contains("belief"), hit.snippet)
-        let opened = try Self.page(try ModuleDatabase.shared.commentaryFrontMatter(XCTUnwrap(hit.frontMatterPlace), fontSize: 17))
+        let opened = try Self.page(try ModuleDatabase.shared.commentaries.commentaryFrontMatter(XCTUnwrap(hit.frontMatterPlace), fontSize: 17))
         XCTAssertEqual(opened.section.sectionID, "themes")
     }
 
@@ -297,13 +297,13 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
         let id = "FMD\(UUID().uuidString.prefix(6).uppercased())"
         try await install(id: id, series: false)
 
-        let author = try Self.page(try ModuleDatabase.shared.commentaryFrontMatter(Self.place(id, "author"), fontSize: 17))
+        let author = try Self.page(try ModuleDatabase.shared.commentaries.commentaryFrontMatter(Self.place(id, "author"), fontSize: 17))
         let paragraph = try XCTUnwrap(author.document.blocks.first?.content)
         let styled = author.document.text(for: paragraph)
         let range = try XCTUnwrap(styled.range(of: "the disciple"))
         XCTAssertEqual(styled[range].runs.first?[LampBookTextAttributes.LinkTarget.self], LampLinkTarget(startReference: 43_021_024))
 
-        let themes = try Self.page(try ModuleDatabase.shared.commentaryFrontMatter(Self.place(id, "themes"), fontSize: 17))
+        let themes = try Self.page(try ModuleDatabase.shared.commentaries.commentaryFrontMatter(Self.place(id, "themes"), fontSize: 17))
         XCTAssertEqual(themes.citations.map(\.reference), [43_020_031, 43_002_011, 43_002_001])
         XCTAssertEqual(themes.citations.map(\.text), ["20:31", "2:11", "2:1"])
         XCTAssertEqual(themes.document.fontSize, 17)
@@ -329,7 +329,7 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
             try await install(id: id, series: series, pictures: true)
             try ModuleDatabase.shared.read { db in
                 func lookup() throws -> CommentaryBook {
-                    try XCTUnwrap(try ModuleDatabase.commentaryBook(moduleID: id, bookNumber: 43, in: db), id)
+                    try XCTUnwrap(try CommentaryRows.book(moduleID: id, bookNumber: 43, in: db), id)
                 }
                 func core() throws {
                     let book = try lookup()
@@ -365,7 +365,7 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
         for (id, series) in [("FMP\(suffix)", false), ("FMU\(suffix)", true)] {
             try await install(id: id, series: series, pictures: true)
             let plate = try CommentaryPictureFixture.keep(for: id)
-            let page = try Self.page(try ModuleDatabase.shared.commentaryFrontMatter(Self.place(id, "themes"), fontSize: 17))
+            let page = try Self.page(try ModuleDatabase.shared.commentaries.commentaryFrontMatter(Self.place(id, "themes"), fontSize: 17))
             XCTAssertEqual(Set(page.mediaByID.keys), ["plate", "absent"], id)
             let found = try XCTUnwrap(page.media.lookup.url(for: try XCTUnwrap(page.mediaByID["plate"]), moduleId: id), id)
             XCTAssertEqual(found.standardizedFileURL.path, plate.standardizedFileURL.path, id)
@@ -383,7 +383,7 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
         let id = "FMW\(UUID().uuidString.prefix(6).uppercased())"
         try await install(id: id, series: false, pictures: true)
         try CommentaryPictureFixture.keep(for: id)
-        let page = try Self.page(try ModuleDatabase.shared.commentaryFrontMatter(Self.place(id, "themes"), fontSize: 17))
+        let page = try Self.page(try ModuleDatabase.shared.commentaries.commentaryFrontMatter(Self.place(id, "themes"), fontSize: 17))
         let drawn = await CommentaryPictureFixture.colours(
             CommentaryFrontMatterPageBody(page: page, text: .current, onOpen: { _ in }, onStep: { _ in }, isLazy: false)
         )
@@ -433,7 +433,7 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
         XCTAssertNil(cancelled, "a cancelled read gives nothing, not a missing section")
         let direct = Task { () throws -> CommentaryFrontMatterLoad? in
             withUnsafeCurrentTask { $0?.cancel() }
-            return try user.commentaryFrontMatter(Self.place(two, "themes"), fontSize: 17)
+            return try user.commentaries.commentaryFrontMatter(Self.place(two, "themes"), fontSize: 17)
         }
         switch await direct.result {
         case .success: XCTFail("a cancelled read went on to the end")
@@ -518,21 +518,21 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
         let seriesName = try await install(id: series, series: true, oneRoot: true)
         let user = ModuleDatabase.shared
 
-        let two = try XCTUnwrap(try user.commentaryFrontMatterContents(seriesFull: volumeName, bookNumber: 43))
+        let two = try XCTUnwrap(try user.commentaries.commentaryFrontMatterContents(seriesFull: volumeName, bookNumber: 43))
         XCTAssertEqual(two.moduleID, volume)
         XCTAssertEqual(two.sections.map(\.sectionID), ["intro", "author", "themes", "signs", "outline"])
         XCTAssertEqual(two.entryTitle, "Front Matter")
         let twoEntry = CommentaryFrontMatterEntry(request: CommentaryFrontMatterEntryRequest(series: volumeName, book: 43), contents: two)
         XCTAssertEqual(twoEntry.place, CommentaryFrontMatterPlace(moduleID: volume, bookNumber: 43, sectionID: nil))
 
-        let one = try XCTUnwrap(try user.commentaryFrontMatterContents(seriesFull: seriesName, bookNumber: 43))
+        let one = try XCTUnwrap(try user.commentaries.commentaryFrontMatterContents(seriesFull: seriesName, bookNumber: 43))
         XCTAssertEqual(one.moduleID, series)
         XCTAssertEqual(one.sections.map(\.sectionID), ["intro", "author", "themes", "signs"])
         XCTAssertEqual(one.entryTitle, "Introduction to John")
         let oneEntry = CommentaryFrontMatterEntry(request: CommentaryFrontMatterEntryRequest(series: seriesName, book: 43), contents: one)
         XCTAssertEqual(oneEntry.place, CommentaryFrontMatterPlace(moduleID: series, bookNumber: 43, sectionID: "intro"))
 
-        XCTAssertNil(try user.commentaryFrontMatterContents(seriesFull: seriesName, bookNumber: 44))
+        XCTAssertNil(try user.commentaries.commentaryFrontMatterContents(seriesFull: seriesName, bookNumber: 44))
 
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -550,7 +550,7 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
         try await Self.skipIfSyncing()
         installed.append(older)
         try await ModuleSyncManager.shared.importModuleFromFile(url: compiled, moduleType: .commentary)
-        let none = try XCTUnwrap(try user.commentaryFrontMatterContents(seriesFull: olderName, bookNumber: 43))
+        let none = try XCTUnwrap(try user.commentaries.commentaryFrontMatterContents(seriesFull: olderName, bookNumber: 43))
         XCTAssertEqual(none.moduleID, older)
         XCTAssertTrue(none.sections.isEmpty)
         XCTAssertNil(none.entryTitle)

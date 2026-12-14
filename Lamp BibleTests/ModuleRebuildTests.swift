@@ -6,6 +6,50 @@ import XCTest
 @testable import Lamp_Bible
 
 final class ModuleRebuildTests: XCTestCase {
+    func testCommentaryVolumeAndSeriesRoundTrip() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = try UserModulesFixture.settled(in: self) { result in
+            guard result.kind == .commentary else { return }
+            try LampZlib.decompress(fileAt: result.outputURL, to: folder.appendingPathComponent(result.moduleID))
+        }
+        for id in ["beginnings", "origins"] {
+            let original = folder.appendingPathComponent(id)
+            try await ModuleRebuild.withDatabase(kind: .commentary, moduleID: id, from: store.fileURL) { url in
+                let queue = try DatabaseQueue(path: url.path)
+                try await queue.writeWithoutTransaction { db in
+                    try db.execute(sql: "ATTACH DATABASE ? AS original", arguments: [original.path])
+                    var weak = Set<String>()
+                    for table in ["module_format", "commentary_books", "commentary_units", "commentary_front_matter"]
+                        + (id == "origins" ? ["series_meta"] : []) {
+                        let rows = try Row.fetchAll(db, sql: "SELECT * FROM main.\(table) ORDER BY rowid")
+                        XCTAssertFalse(rows.isEmpty)
+                        XCTAssertEqual(rows, try Row.fetchAll(db, sql: "SELECT * FROM original.\(table) ORDER BY rowid"), table)
+                        guard table != "module_format" else { continue }
+                        let source = table == "series_meta" ? "commentary_series" : table
+                        let held = try store.read { try $0.columns(in: source) }
+                        for column in try db.columns(in: table) where column.isNotNull {
+                            if try !XCTUnwrap(held.first { $0.name == column.name }).isNotNull {
+                                weak.insert("\(table).\(column.name)")
+                            }
+                        }
+                    }
+                    XCTAssertEqual(weak, ["commentary_units.footnotes_text"])
+                    for (table, word) in [("commentary_units", "compare"), ("commentary_front_matter", "places")] {
+                        XCTAssertGreaterThan(try Int.fetchOne(db, sql: """
+                            SELECT count(*) FROM \(table)_fts WHERE \(table)_fts MATCH ?
+                            """, arguments: [word]) ?? 0, 0)
+                    }
+                }
+                try queue.close()
+                let installed = try await store.phone.library.installReporting(compiledDatabaseAt: url)
+                XCTAssertEqual(installed.module.id, id)
+                XCTAssertEqual(installed.module.kind, .commentary)
+            }
+        }
+    }
+
     func testBookRoundTrip() async throws {
         let original = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: original) }

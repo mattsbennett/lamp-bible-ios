@@ -210,7 +210,7 @@ struct BookLibraryView: View {
             return (sorted, genres, changed)
         }.value
         // A read that a later one overtook would hide a book just imported.
-        guard !Task.isCancelled, generation == loadGeneration else { return }
+        guard generation == loadGeneration else { return }
         // Only what changed: a sync pass's poll reloads the shelf every time
         // the user database is written, nearly always to the same books, and
         // setting them anew had the shelf laid out again under the reader's
@@ -242,7 +242,7 @@ struct BookLibraryView: View {
             return titles
         }.value
         guard generation == positionsGeneration else { return }
-        guard !Task.isCancelled, shelf == loadGeneration else { return }
+        guard shelf == loadGeneration else { return }
         if saved != positions { positions = saved }
         if titles != sectionTitles { sectionTitles = titles }
     }

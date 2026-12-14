@@ -484,7 +484,7 @@ final class CommentaryPanelReadTests: XCTestCase {
         for (id, series) in [("LATEV\(suffix)", false), ("LATES\(suffix)", true)] {
             let seriesFull = try await installLateVolume(id: id, series: series)
             let content = try XCTUnwrap(
-                try ModuleDatabase.shared.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: 2...2), id
+                try ModuleDatabase.shared.commentaries.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: .numbered(2...2)), id
             )
             XCTAssertEqual(content.book.moduleId, id)
             let page = try XCTUnwrap(content.pages.first, id)
@@ -497,7 +497,7 @@ final class CommentaryPanelReadTests: XCTestCase {
             }
 
             let range = try XCTUnwrap(
-                try ModuleDatabase.shared.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: 1...2)
+                try ModuleDatabase.shared.commentaries.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: .numbered(1...2))
             )
             try ModuleDatabase.shared.read { db in
                 for (chapter, page) in zip(1...2, range.pages) {
@@ -524,7 +524,7 @@ final class CommentaryPanelReadTests: XCTestCase {
         let seriesFull = try await installLateVolume(id: id, series: false)
         let read = Task { () throws -> CommentaryPanelContent? in
             withUnsafeCurrentTask { $0?.cancel() }
-            return try ModuleDatabase.shared.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: 1...2)
+            return try ModuleDatabase.shared.commentaries.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: .numbered(1...2))
         }
         switch await read.result {
         case .success: XCTFail("a cancelled read went on to the end")
@@ -552,7 +552,7 @@ final class CommentaryPanelReadTests: XCTestCase {
         for (id, series) in [("LATEQ\(suffix)", false), ("LATER\(suffix)", true)] {
             let seriesFull = try await installLateVolume(id: id, series: series, pictures: true)
             try ModuleDatabase.shared.read { db in
-                let book = try XCTUnwrap(try ModuleDatabase.commentaryBook(seriesFull: seriesFull, bookNumber: 43, in: db), id)
+                let book = try XCTUnwrap(try CommentaryRows.book(seriesFull: seriesFull, bookNumber: 43, in: db), id)
                 let module = LampCommentaryReader.Module(id: book.moduleId, name: book.seriesFull ?? seriesFull, abbreviation: book.seriesAbbrev)
                 func pages() throws {
                     for chapter in 1...2 {
@@ -600,7 +600,7 @@ final class CommentaryPanelReadTests: XCTestCase {
         for (id, series) in [("LATEB\(suffix)", false), ("LATET\(suffix)", true)] {
             let seriesFull = try await installLateVolume(id: id, series: series, blocks: true)
             let content = try XCTUnwrap(
-                try ModuleDatabase.shared.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: 1...2), id
+                try ModuleDatabase.shared.commentaries.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: .numbered(1...2)), id
             )
             let stored = try ModuleDatabase.shared.read { db in try Self.storedColumns(module: id, in: db) }
             let units = content.pages.flatMap(\.units)
@@ -633,7 +633,7 @@ final class CommentaryPanelReadTests: XCTestCase {
             let seriesFull = try await installLateVolume(id: id, series: series, pictures: true)
             let plate = try CommentaryPictureFixture.keep(for: id)
             let content = try XCTUnwrap(
-                try ModuleDatabase.shared.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: 1...2), id
+                try ModuleDatabase.shared.commentaries.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: .numbered(1...2)), id
             )
             let rows = try CommentaryPanelPages.rows(content, fontSize: 17)
             let after = try XCTUnwrap(rows.first { $0.unit.startReference == 43_001_022 }, id).drawn
@@ -669,7 +669,7 @@ final class CommentaryPanelReadTests: XCTestCase {
         let other = plate.deletingLastPathComponent().appendingPathComponent("Plate.png")
         try FileManager.default.moveItem(at: plate, to: other)
         let content = try XCTUnwrap(
-            try ModuleDatabase.shared.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: 1...1)
+            try ModuleDatabase.shared.commentaries.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: .numbered(1...1))
         )
         let after = try XCTUnwrap(try CommentaryPanelPages.rows(content, fontSize: 17).first { $0.unit.startReference == 43_001_022 }).drawn
         let named = try XCTUnwrap(after.media.byID["plate"])
@@ -693,7 +693,7 @@ final class CommentaryPanelReadTests: XCTestCase {
         let seriesFull = try await installLateVolume(id: id, series: false, pictures: true)
         try CommentaryPictureFixture.keep(for: id)
         let content = try XCTUnwrap(
-            try ModuleDatabase.shared.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: 1...1)
+            try ModuleDatabase.shared.commentaries.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: .numbered(1...1))
         )
         let rows = try CommentaryPanelPages.rows(content, fontSize: 17)
         let after = try XCTUnwrap(rows.first { $0.unit.startReference == 43_001_022 }).drawn
@@ -718,9 +718,9 @@ final class CommentaryPanelReadTests: XCTestCase {
     func testASeriesWithoutTheBookGivesNone() async throws {
         let id = "LATEN\(UUID().uuidString.prefix(6).uppercased())"
         let seriesFull = try await installLateVolume(id: id, series: false)
-        XCTAssertNotNil(try ModuleDatabase.shared.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: 1...1))
-        XCTAssertNil(try ModuleDatabase.shared.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 1, chapters: 1...1))
-        XCTAssertNil(try ModuleDatabase.shared.commentaryPanelPages(seriesFull: "No such \(id)", bookNumber: 43, chapters: 1...1))
+        XCTAssertNotNil(try ModuleDatabase.shared.commentaries.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 43, chapters: .numbered(1...1)))
+        XCTAssertNil(try ModuleDatabase.shared.commentaries.commentaryPanelPages(seriesFull: seriesFull, bookNumber: 1, chapters: .numbered(1...1)))
+        XCTAssertNil(try ModuleDatabase.shared.commentaries.commentaryPanelPages(seriesFull: "No such \(id)", bookNumber: 43, chapters: .numbered(1...1)))
     }
 
     /// Each bundled series: a chapter's units are the ones the old query

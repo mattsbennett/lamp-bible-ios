@@ -71,7 +71,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
                     return depth > 0
                 }
                 let visible = String(body).replacingOccurrences(
-                    of: #"\bprivate\s+func\s+(?:read|modules|installedPlans|header)\b"#, with: "", options: .regularExpression
+                    of: #"\bprivate\s+func\s+(?:read|modules|installedPlans|header|listing|withBook|folders)\b"#, with: "", options: .regularExpression
                 )
                 accessors += try accessorSignatures(in: visible, declarations: true)
             }
@@ -88,7 +88,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
     // arguments. Keep duplicate declarations so a type-only overload fails
     // closed until it has its own parity check.
     private func accessorSignatures(in source: String, declarations: Bool) throws -> [String] {
-        let prefix = declarations ? #"\bfunc\s+"# : #"\b(?:reads|QuizReads|PlanReads|DictionaryReads|BookReads)\s*\.\s*"#
+        let prefix = declarations ? #"\bfunc\s+"# : #"\b(?:reads|QuizReads|PlanReads|DictionaryReads|BookReads|CommentaryReads)\s*\.\s*"#
         let function = prefix + #"(\w+)\s*(?:<[^>]+>)?\s*\(((?:[^()]|\([^()]*\))*)\)"#
         return try capture(function, in: source).map { match in
             let arguments = match[2].trimmingCharacters(in: .whitespacesAndNewlines)
@@ -177,6 +177,86 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 source = source.replacingOccurrences(of: allowed, with: "")
             }
             XCTAssertEqual(try capture(reads.joined(separator: "|"), in: source).map { $0[0] }, [], file.lastPathComponent)
+        }
+    }
+
+    func testEveryCommentaryAccessorHasAParityCall() throws {
+        try checkParityCalls("CommentaryReads")
+    }
+
+    func testNewestShelfAndPositionsApplyEvenWhenCancelled() throws {
+        let view = try strippingTrivia(viewSource("BookModuleView"))
+        let loads = try XCTUnwrap(capture(#"func loadBooks\(\).*?func prepareBookImport"#, in: view, acrossLines: true).first?[0])
+        XCTAssertFalse(loads.contains("Task.isCancelled"))
+        for check in ["generation == loadGeneration", "generation == positionsGeneration", "shelf == loadGeneration"] {
+            XCTAssertTrue(loads.contains("guard \(check) else { return }"), check)
+        }
+    }
+
+    func testCommentaryReadsStayBehindClaim() throws {
+        let exceptions: [String: [String]] = [
+            "ModuleDatabase.swift": [
+                "SELECT rowid, footnotes_json FROM commentary_units",
+                "DELETE FROM commentary_units", "DELETE FROM commentary_front_matter", "DELETE FROM commentary_books",
+                "CommentarySeries.deleteOne"
+            ],
+            "ModuleSyncManager.swift": [
+                "SELECT max(rowid) FROM commentary_units", "DELETE FROM commentary_series",
+                #"FROM \(dbAlias).series_meta"#, #"FROM \(dbAlias).commentary_books"#
+            ],
+            "ModuleSearch.swift": [
+                "SELECT id, name FROM modules WHERE type = 'commentary' ORDER BY name",
+                "LampModuleSearch.commentarySnippets(for: hits, in: db, query: query)",
+                "LampModuleSearch.commentary(in: db, modules: modules, query: query, limit: limit, snippets: snippets)"
+            ],
+            "CommentaryPanelPages.swift": [
+                "LampCommentaryReader.page(", "LampCommentaryReader.media(",
+                #"SELECT id FROM modules WHERE type = ?", arguments: [ModuleType.commentary.rawValue]"#
+            ],
+            "CommentaryFrontMatterPages.swift": [
+                "LampCommentaryReader.frontMatterSections(", "LampCommentaryReader.frontMatterSection("
+            ],
+            "CommentaryLinkRead.swift": ["LampCommentaryReader.resolve(", "LampCommentaryReader.page("],
+            "SearchView.swift": [
+                "BundledModuleDatabase.shared.read { db in\n            let unit = try CommentaryUnit.filter"
+            ]
+        ]
+        let owners = ["CommentaryReads.swift", "BundledModuleDatabase.swift", "ModuleRebuild.swift", "ConversionInventory.swift"]
+        let files = try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared")
+        for file in files where !owners.contains(file.lastPathComponent) {
+            let source = try String(contentsOf: file, encoding: .utf8)
+            guard source.localizedCaseInsensitiveContains("commentar") || source.contains("series_meta") else { continue }
+            var code = removingOtherKinds(in: try strippingTrivia(source, keepingStrings: true))
+            for allowed in exceptions[file.lastPathComponent] ?? [] {
+                code = code.replacingOccurrences(of: allowed, with: "")
+            }
+            XCTAssertEqual(try commentaryBypasses(in: code), [], file.lastPathComponent)
+        }
+    }
+
+    private func commentaryBypasses(in code: String) throws -> [String] {
+        let patterns = [
+            #"(?i:\b(?:FROM|JOIN)\s+["\x60\[]?(?:\w+\.)?(?:commentary_(?:books|units|series|front_matter)(?:_fts)?|series_meta)\b)"#,
+            #"\bCommentary(?:Rows|Unit|Book|Series|SeriesMeta)\s*\."#,
+            #":\s*(?:\[\s*)?Commentary(?:Unit|Book|Series|SeriesMeta)\s*[\]?]\s*=\s*[^;}]*?\bfetch(?:All|One)\s*\("#,
+            #"\bread(?:ForListing)?\s*\(\s*moduleID:[^,]+,\s*kind:\s*\.commentary\b"#,
+            #"\b(?:LampCommentaryReader\s*\.\s*(?:page|media|resolve|frontMatterSections?)|LampModuleSearch\s*\.\s*commentary\w*)\s*\("#,
+            #"\bdatabase\s*\(\s*"user"\s*,\s*of\s*:"#,
+            #"\bModule\s*\.\s*filter\s*\([^;\n]*?(?:\.commentary\b|"commentary")"#,
+            #"(?i:\b(?:FROM|JOIN)\s+modules\b[^"\n]*\btype\s*=\s*'commentary')"#,
+            #"(?i:\b(?:FROM|JOIN)\s+modules\b)[^"]*"+\s*,\s*arguments\s*:\s*\[[^\]]*\bModuleType\s*\.\s*commentary\s*\.\s*rawValue\b"#
+        ]
+        return try capture(patterns.joined(separator: "|"), in: code).map { $0[0] }
+    }
+
+    func testCommentaryGuardCatchesLegacyReads() throws {
+        for example in [
+            "SELECT * FROM commentary_books", "SELECT * FROM main.commentary_front_matter_fts",
+            "try CommentaryUnit.filter(key: id)", "let series: [CommentarySeries] = try query.fetchAll(db)",
+            "try LampCommentaryReader.page(in: db)", "try phone.read(moduleID: id, kind: .commentary)",
+            #"database("user", of: .commentary)"#
+        ] {
+            XCTAssertFalse(try commentaryBypasses(in: example).isEmpty, example)
         }
     }
 
@@ -322,10 +402,10 @@ final class XcodeProjectSourcesTests: XCTestCase {
             """).isEmpty)
     }
 
-    // The general user database is legal only after the book and quiz
-    // branches have both selected their own sources.
+    // Each converted kind must select its own sources before the default.
     private func removingOtherKinds(in source: String) -> String {
         let otherKinds = #"\bswitch\s+kind\s*\{\s*case\s+\.book:\s*databases\s*=\s*try\s+books\.searchDatabases\(filter: filter\)"#
+            + #"\s*case\s+\.commentary:\s*databases\s*=\s*try\s+commentaries\.searchDatabases\(filter: filter\)"#
             + #"\s*case\s+\.quiz:\s*databases\s*=\s*try\s+self\.userQuizDatabases\(filter: filter\)"#
             + #"\s*default:\s*databases\s*=\s*\[database\("user", of: kind\)\]\s*\}"#
         return source.replacingOccurrences(of: otherKinds, with: "", options: .regularExpression)

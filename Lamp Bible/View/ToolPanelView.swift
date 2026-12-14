@@ -1078,6 +1078,7 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
 /// What the commentary panel shows. A load applies only while these are
 /// still the ones asked for.
 struct CommentaryPanelRequest: Equatable {
+    var revision = 0
     let series: String
     /// The book asked for: the reader's, the away page's, or the first
     /// covered English chapter's (the front matter and "does not include"
@@ -1160,6 +1161,7 @@ struct CommentaryAwayBar: View {
 /// The front matter the commentary panel's entry opens: a series' volume of
 /// a book, on every chapter of the book.
 struct CommentaryFrontMatterEntryRequest: Equatable {
+    var revision = 0
     let series: String
     let book: Int
 }
@@ -1850,6 +1852,12 @@ struct ToolPanelView: View {
 
     // Commentary state
     @State private var commentarySeries: [String] = []
+    @State private var commentaryRevision = 0
+    @State private var seriesGeneration = 0
+    @State private var seriesFailed = false
+    @State private var failedCommentaryRequest: CommentaryPanelRequest?
+    @State private var notesPickerGeneration = 0
+    @State private var writingPickerGeneration = 0
     @AppStorage("selectedCommentarySeries") private var selectedCommentarySeries: String = ""
     @State private var commentaryStrongsKey: String? = nil
     @State private var commentaryPreviewState: PreviewSheetState? = nil
@@ -1972,7 +1980,9 @@ struct ToolPanelView: View {
             .onChange(of: aiFeatures.isEnabled) { leaveChatIfAIOff() }
             // Notes another device changed, taken in by a sync pass.
             .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { notification in
-                guard LibraryModulesChange.types(in: notification).contains(.notes) else { return }
+                let changed = LibraryModulesChange.types(in: notification)
+                if changed.contains(.commentary) { commentaryRevision &+= 1 }
+                guard changed.contains(.notes) else { return }
                 // The module in use may be the one deleted: the picker moves
                 // to one still here, and that module's notes load.
                 Task {
@@ -2430,6 +2440,8 @@ struct ToolPanelView: View {
             // Load notes modules, devotionals modules, and commentary series early for picker
             await loadNotesModules()
             await loadDevotionalsModules()
+        }
+        .task(id: commentaryRevision) {
             await loadCommentarySeriesOnly()
         }
         .onChange(of: panelMode) { _, _ in
@@ -2719,7 +2731,13 @@ struct ToolPanelView: View {
     @ViewBuilder
     private var commentaryContent: some View {
         VStack(spacing: 0) {
-            if selectedCommentarySeries.isEmpty {
+            if seriesFailed || failedCommentaryRequest == commentaryRequest {
+                VStack {
+                    Text("Couldn’t load commentary")
+                    Button("Retry") { commentaryRevision &+= 1 }
+                }
+                .centeredInVisibleSpace()
+            } else if selectedCommentarySeries.isEmpty {
                 VStack(spacing: 12) {
                     Image(systemName: "text.book.closed")
                         .font(.system(size: 40))
@@ -2729,7 +2747,7 @@ struct ToolPanelView: View {
                         .foregroundStyle(.tertiary)
                 }
                 .centeredInVisibleSpace()
-            } else if isCommentaryLoading {
+            } else if isCommentaryLoading || commentaryRowsRequest != commentaryRequest || currentCommentaryNumbering == nil {
                 VStack {
                     Spacer()
                     ProgressView()
@@ -3009,9 +3027,11 @@ struct ToolPanelView: View {
 
     /// The series, book and chapters the commentary panel is showing.
     private var commentaryRequest: CommentaryPanelRequest {
-        CommentaryPanelRequest.shown(
+        var request = CommentaryPanelRequest.shown(
             series: selectedCommentarySeries, reader: commentaryReaderPlace, away: commentaryAway, fontSize: Double(toolFontSize)
         )
+        request.revision = commentaryRevision
+        return request
     }
 
     /// Reads the request's pages off the main actor, from the bundled
@@ -3023,7 +3043,7 @@ struct ToolPanelView: View {
     /// the app target doesn't set approachable concurrency, so a plain
     /// nonisolated async function already leaves its caller's actor, and
     /// `@concurrent` keeps it off main should that setting be turned on.
-    @concurrent nonisolated private static func readCommentaryRows(
+    @concurrent nonisolated static func readCommentaryRows(
         _ request: CommentaryPanelRequest,
         bundled: BundledModuleDatabase,
         user: ModuleDatabase
@@ -3034,7 +3054,7 @@ struct ToolPanelView: View {
     /// The series and book the panel's front-matter entry is for: the
     /// book shown, which on a note's own page may not be the reader's.
     private var commentaryFrontMatterEntryRequest: CommentaryFrontMatterEntryRequest {
-        CommentaryFrontMatterEntryRequest(series: selectedCommentarySeries, book: commentaryRequest.book)
+        CommentaryFrontMatterEntryRequest(revision: commentaryRevision, series: selectedCommentarySeries, book: commentaryRequest.book)
     }
 
     /// The entry read for what the panel shows now; nil while another
@@ -3046,7 +3066,7 @@ struct ToolPanelView: View {
     /// A volume's front-matter sections for the entry, bundled series
     /// first, as the rows are read (`readCommentaryRows`); nil only when
     /// cancelled. Off the main actor.
-    @concurrent nonisolated private static func readCommentaryFrontMatterEntry(
+    @concurrent nonisolated static func readCommentaryFrontMatterEntry(
         _ request: CommentaryFrontMatterEntryRequest,
         bundled: BundledModuleDatabase,
         user: ModuleDatabase
@@ -3056,7 +3076,7 @@ struct ToolPanelView: View {
         // The bundle holds no front matter: a volume installed under its
         // series' name may (found by Codex).
         let contents = try? CommentaryFrontMatterEntry.preferring(fromBundle) {
-            try user.commentaryFrontMatterContents(seriesFull: request.series, bookNumber: request.book)
+            try user.commentaries.commentaryFrontMatterContents(seriesFull: request.series, bookNumber: request.book)
         }
         if Task.isCancelled { return nil }
         return CommentaryFrontMatterEntry(request: request, contents: contents)
@@ -3102,7 +3122,11 @@ struct ToolPanelView: View {
 
         // A child of this task, not a detached one, so the chapter change
         // that cancels this task cancels the read too.
+        failedCommentaryRequest = nil
         guard let (coverage, rows) = await Self.readCommentaryRows(request, bundled: bundledDb, user: userDatabase) else {
+            guard !Task.isCancelled, request == commentaryRequest else { return }
+            failedCommentaryRequest = request
+            isCommentaryLoading = false
             return
         }
 
@@ -3287,7 +3311,11 @@ struct ToolPanelView: View {
     /// Load notes modules for the picker
     private func loadNotesModules() async {
         do {
-            let modules = try moduleDatabase.registry.getAllModules(type: .notes)
+            notesPickerGeneration &+= 1
+            let generation = notesPickerGeneration
+            let database = moduleDatabase
+            let modules = try await Task.detached { try database.registry.getAllModules(type: .notes) }.value
+            guard generation == notesPickerGeneration else { return }
             notesModules = modules.map { ($0.id, $0.name) }
 
             // If no modules exist yet, the default will be created on first use
@@ -3303,7 +3331,11 @@ struct ToolPanelView: View {
     /// Load devotionals modules for the picker
     private func loadDevotionalsModules() async {
         do {
-            let modules = try moduleDatabase.registry.getAllModules(type: .devotional)
+            writingPickerGeneration &+= 1
+            let generation = writingPickerGeneration
+            let database = moduleDatabase
+            let modules = try await Task.detached { try database.registry.getAllModules(type: .devotional) }.value
+            guard generation == writingPickerGeneration else { return }
             devotionalsModules = modules.map { ($0.id, $0.name) }
 
             // If no modules exist yet, the default will be created on first use
@@ -3316,7 +3348,8 @@ struct ToolPanelView: View {
             if devotionalsModules.isEmpty {
                 try await ModuleSyncManager.shared.ensureDefaultDevotionalsModule()
                 // Reload after creating default
-                let updatedModules = try moduleDatabase.registry.getAllModules(type: .devotional)
+                let updatedModules = try await Task.detached { try database.registry.getAllModules(type: .devotional) }.value
+                guard generation == writingPickerGeneration else { return }
                 devotionalsModules = updatedModules.map { ($0.id, $0.name) }
             }
         } catch {
@@ -3324,35 +3357,32 @@ struct ToolPanelView: View {
         }
     }
 
-    /// Load just the commentary series list (for picker availability check)
-    /// Combines bundled commentaries and user module commentaries
+    @concurrent nonisolated static func readCommentarySeries(
+        bundled: BundledModuleDatabase, user: ModuleDatabase
+    ) async throws -> [String] {
+        var names = (try? bundled.getBundledCommentarySeriesNames()) ?? []
+        var seen = Set(names.map(LampExactID.init))
+        for name in try user.commentaries.getCommentarySeriesNames() where seen.insert(LampExactID(name)).inserted {
+            names.append(name)
+        }
+        return names
+    }
+
     private func loadCommentarySeriesOnly() async {
+        seriesGeneration &+= 1
+        let generation = seriesGeneration
         do {
-            // Load bundled commentary series names
-            let bundledSeries = try BundledModuleDatabase.shared.getBundledCommentarySeriesNames()
-
-            // Load user module commentary series names
-            let userSeries = try moduleDatabase.getCommentarySeriesNames()
-
-            // Combine and deduplicate (bundled first, then user modules)
-            var allSeries = bundledSeries
-            for series in userSeries {
-                if !allSeries.contains(series) {
-                    allSeries.append(series)
-                }
-            }
-
-            commentarySeries = allSeries
-            // The one open here, while it's installed; else the reader's
-            // default, as after a reinstall forgets the one open; else the
-            // first there is.
-            if !commentarySeries.isEmpty && (selectedCommentarySeries.isEmpty || !commentarySeries.contains(selectedCommentarySeries)) {
-                let chosen = UserDatabase.shared.getSettings().defaultCommentarySeries
-                selectedCommentarySeries = chosen.flatMap { commentarySeries.contains($0) ? $0 : nil }
-                    ?? commentarySeries.first ?? ""
+            let names = try await Self.readCommentarySeries(bundled: .shared, user: moduleDatabase)
+            guard !Task.isCancelled, generation == seriesGeneration else { return }
+            seriesFailed = false
+            commentarySeries = names
+            if !names.contains(where: { LampExactID.same($0, selectedCommentarySeries) }) {
+                selectedCommentarySeries = names.first { LampExactID.same($0, userSettings.defaultCommentarySeries) }
+                    ?? names.first ?? ""
             }
         } catch {
-            print("Failed to load commentary series: \(error)")
+            guard !Task.isCancelled, generation == seriesGeneration else { return }
+            seriesFailed = true
         }
     }
 

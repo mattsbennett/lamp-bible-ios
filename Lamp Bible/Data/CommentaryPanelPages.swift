@@ -240,7 +240,8 @@ extension CommentaryPanelPages {
         in db: Database,
         book: CommentaryBook,
         series: String,
-        chapters: CommentaryPanelChapters
+        chapters: CommentaryPanelChapters,
+        folders: LampBookMediaFiles.Folders? = nil
     ) throws -> CommentaryPanelContent {
         let module = LampCommentaryReader.Module(
             id: book.moduleId,
@@ -259,7 +260,7 @@ extension CommentaryPanelPages {
         }
         try Task.checkCancellation()
         return CommentaryPanelContent(
-            book: book, pages: pages, media: try CommentaryMedia.read(in: db, module: module, bookNumber: book.bookNumber)
+            book: book, pages: pages, media: try CommentaryMedia.read(in: db, module: module, bookNumber: book.bookNumber, folders: folders)
         )
     }
 
@@ -277,15 +278,19 @@ extension CommentaryPanelPages {
         user: ModuleDatabase
     ) -> (coverage: Bool, rows: [CommentaryPanelRow])? {
         if case .covering(let chapters) = request.chapters, chapters.isEmpty { return (true, []) }
+        let reads = user.commentaries
         var contents: [CommentaryPanelContent] = []
         for book in request.chapters.books(asking: request.book) {
             let fromBundle = try? bundled.commentaryPanelPages(
                 seriesFull: request.series, bookNumber: book, chapters: request.chapters
             )
             if Task.isCancelled { return nil }
-            let content = fromBundle ?? (try? user.commentaryPanelPages(
-                seriesFull: request.series, bookNumber: book, chapters: request.chapters
-            ))
+            let content: CommentaryPanelContent?
+            do {
+                content = try fromBundle ?? reads.commentaryPanelPages(
+                    seriesFull: request.series, bookNumber: book, chapters: request.chapters
+                )
+            } catch { return nil }
             if Task.isCancelled { return nil }
             if let content { contents.append(content) }
         }
@@ -330,21 +335,22 @@ struct CommentaryMedia: Sendable {
     /// apart. Core's statements for the list, then one for the
     /// commentaries, only where it names any. Opens no read of its own.
     static func read(
-        in db: Database, module: LampCommentaryReader.Module, bookNumber: Int
+        in db: Database, module: LampCommentaryReader.Module, bookNumber: Int,
+        folders: LampBookMediaFiles.Folders? = nil
     ) throws -> CommentaryMedia {
         let media = try LampCommentaryReader.media(in: db, module: module, bookNumber: bookNumber)
         guard !media.isEmpty else { return CommentaryMedia(byID: [:], folders: nil) }
         // As the install-time fetch reads them (`commentaryMediaItems`); a
         // database without the table, the bundle's say, has none to clash.
-        let commentaries = (try? String.fetchAll(
+        let locations = folders ?? ModuleMediaStorage.shared.commentaryFolders(for: module.id, among: (try? String.fetchAll(
             db, sql: "SELECT id FROM modules WHERE type = ?", arguments: [ModuleType.commentary.rawValue]
-        )) ?? []
+        )) ?? [])
         return CommentaryMedia(
             byID: Dictionary(
                 media.compactMap(MediaReference.init).map { ($0.id, $0) },
                 uniquingKeysWith: { first, _ in first }
             ),
-            folders: ModuleMediaStorage.shared.commentaryFolders(for: module.id, among: commentaries)
+            folders: locations
         )
     }
 }

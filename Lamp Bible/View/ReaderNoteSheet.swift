@@ -373,23 +373,18 @@ enum ReaderFootnoteText {
                 found.insert(module)
             }
         }
-        func held(_ modules: Set<LinkedModule>, in db: Database, bundled isBundled: Bool) -> Set<LinkedModule> {
-            modules.filter { module in
-                guard case .commentary(let bookNumber) = module.kind else { return false }
-                let book = isBundled
-                    ? try? BundledModuleDatabase.commentaryBook(moduleID: module.moduleID.string, bookNumber: bookNumber, in: db)
-                    : try? ModuleDatabase.commentaryBook(moduleID: module.moduleID.string, bookNumber: bookNumber, in: db)
-                return book != nil
+        let reads = user.commentaries
+        for module in modules {
+            if Task.isCancelled { return nil }
+            guard case .commentary(let number) = module.kind else { continue }
+            let id = module.moduleID.string
+            if bundled.isReady, (try? bundled.read({
+                try BundledModuleDatabase.commentaryBook(moduleID: id, bookNumber: number, in: $0)
+            })) != nil {
+                found.insert(module)
+            } else if (try? reads.getCommentaryBook(moduleId: id, bookNumber: number)) != nil {
+                found.insert(module)
             }
-        }
-        let commentaries = modules.filter { $0.kind != .book }
-        if !commentaries.isEmpty, bundled.isReady {
-            found.formUnion((try? bundled.read { held(commentaries, in: $0, bundled: true) }) ?? [])
-        }
-        if Task.isCancelled { return nil }
-        let rest = commentaries.subtracting(found)
-        if !rest.isEmpty {
-            found.formUnion((try? user.read { held(rest, in: $0, bundled: false) }) ?? [])
         }
         if Task.isCancelled { return nil }
         return found

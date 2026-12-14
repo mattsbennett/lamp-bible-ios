@@ -38,6 +38,7 @@ struct CommentaryFrontMatterPageView: View {
     @State private var localPlaces = ModulePlaceOpener()
     @State private var loaded: Loaded?
     @State private var loads = 0
+    @State private var revision = 0
     @State private var landedLoad = 0
 
     init(
@@ -71,12 +72,15 @@ struct CommentaryFrontMatterPageView: View {
     }
 
     private var request: CommentaryFrontMatterRequest {
-        CommentaryFrontMatterRequest(place: place, fontSize: Double(text.size))
+        CommentaryFrontMatterRequest(place: place, fontSize: Double(text.size), revision: revision)
     }
 
     var body: some View {
         content
             .task(id: request) { await load(request) }
+            .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { notification in
+                if LibraryModulesChange.types(in: notification).contains(.commentary) { revision &+= 1 }
+            }
             .navigationTitle(navigationTitle)
             .navigationBarTitleDisplayMode(.inline)
             .dictionaryArticleFallback($articlePlace, enabled: dictionaryLanding == nil)
@@ -88,7 +92,7 @@ struct CommentaryFrontMatterPageView: View {
     private var content: some View {
         // A step to another section shows it loading rather than leaving
         // the last one to be tapped.
-        if let loaded, loaded.request.place == place {
+        if let loaded, loaded.request == request {
             switch loaded.load {
             case .page(let page):
                 pageView(page, loaded: loaded)
@@ -100,6 +104,11 @@ struct CommentaryFrontMatterPageView: View {
                 }
             case .missing(let contents):
                 scrolled { missing(contents) }
+            case .failed:
+                VStack {
+                    Text("Couldn’t load front matter")
+                    Button("Retry") { revision &+= 1 }
+                }
             }
         } else {
             ProgressView()
@@ -108,7 +117,8 @@ struct CommentaryFrontMatterPageView: View {
     }
 
     private var navigationTitle: String {
-        switch loaded?.load {
+        guard loaded?.request == request else { return "" }
+        return switch loaded?.load {
         case .page(let page)?: page.contents.volumeTitle ?? page.contents.seriesName
         case .top(let contents)?: contents.volumeTitle ?? contents.seriesName
         default: ""

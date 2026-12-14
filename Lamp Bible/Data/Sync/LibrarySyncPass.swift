@@ -754,7 +754,7 @@ struct LibrarySyncPass {
     /// manifest.
     func unsuppliedAttachments(manifest: LampSyncLibraryManifest) throws -> [String] {
         let modules = ModuleSyncManager.forPass(in: database)
-        return try database.registry.oldModules(excluding: [.dictionary, .book])
+        return try database.registry.oldModules(excluding: [.dictionary, .book, .commentary])
             .filter { [.devotional, .notes].contains($0.type) && $0.isEditable }
             .flatMap {
                 try $0.type == .notes

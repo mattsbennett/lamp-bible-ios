@@ -52,6 +52,42 @@ enum ModuleRebuild {
         ])
     }
 
+    static func commentarySeries(_ id: String, in db: Database, schema: String) throws -> Bool {
+        let source = schema.quotedDatabaseIdentifier
+        guard let row = try Row.fetchOne(db, sql: """
+            SELECT series_id, series_id = id AS matches FROM \(source).modules
+            WHERE id = ? AND type = 'commentary'
+            """, arguments: [id]) else { throw Failure.missingModule(id) }
+        guard (row["series_id"] as String?) != nil else { return false }
+        guard (row["matches"] as Bool?) == true,
+              try Int.fetchOne(db, sql: "SELECT 1 FROM \(source).commentary_series WHERE id = ?", arguments: [id]) == 1
+        else { throw Failure.notRebuildable(.commentary, id, "modules.series_id") }
+        return true
+    }
+
+    static func missingCommentaryColumn(_ id: String, in db: Database, schema: String) throws -> String? {
+        let series: Bool
+        do { series = try commentarySeries(id, in: db, schema: schema) }
+        catch Failure.notRebuildable(_, _, let column) { return column }
+        if let column = try missingColumn(id, in: db, schema: schema, required: [
+            ("commentary_books", "module_id", ["id", "book_number"]),
+            ("commentary_units", "module_id", ["id", "book", "sv", "unit_type", "level", "search_text",
+                                               "order_index", "footnotes_text"]),
+            ("commentary_front_matter", "module_id", ["id", "book_number", "section_id", "title", "depth",
+                                                      "order_index", "blocks_json", "search_text"])
+        ] + (series ? [("commentary_series", "id", ["name", "abbreviation"])] : [])) { return column }
+        guard series else { return nil }
+        // Never trim an arbitrary prefix from a legacy key.
+        for table in ["commentary_units", "commentary_front_matter"] {
+            if let column = try String.fetchOne(db, sql: """
+                SELECT CASE WHEN instr(id, module_id || ':') != 1 THEN 'id' ELSE 'parent_id' END
+                FROM \(schema.quotedDatabaseIdentifier).\(table) WHERE module_id = ?
+                AND (instr(id, module_id || ':') != 1 OR instr(parent_id, module_id || ':') != 1) LIMIT 1
+                """, arguments: [id]) { return "\(table).\(column)" }
+        }
+        return nil
+    }
+
     private static func missingColumn(
         _ id: String, in db: Database, schema: String, required: [(String, String, [String])]
     ) throws -> String? {
@@ -103,7 +139,15 @@ enum ModuleRebuild {
                 worker.async {
                     continuation.resume(with: Swift.Result {
                         let compiler = LampModuleCompiler()
-                        try compiler.makeEmptyDatabase(kind: kind, moduleID: moduleID, at: url, asSeries: asSeries)
+                        var series = asSeries
+                        if kind == .commentary {
+                            var config = Configuration()
+                            config.readonly = true
+                            let source = try DatabaseQueue(path: storeURL.path, configuration: config)
+                            series = try source.read { try commentarySeries(moduleID, in: $0, schema: "main") }
+                            try source.close()
+                        }
+                        try compiler.makeEmptyDatabase(kind: kind, moduleID: moduleID, at: url, asSeries: series)
                         try copy(kind: kind, moduleID: moduleID, from: storeURL, to: url, selecting: selecting) {
                             if cancelled.withLock({ $0 }) { throw CancellationError() }
                         }
@@ -135,6 +179,11 @@ enum ModuleRebuild {
             // A deferred transaction writes only main and holds one WAL read
             // snapshot of the phone across the header and all its children.
             try db.inTransaction(.deferred) {
+                if kind == .commentary {
+                    try copyCommentary(moduleID, in: db, checkCancellation: checkCancellation)
+                    try checkCancellation()
+                    return .commit
+                }
                 for (index, shape) in LampModuleCompiledSchema.tables(for: kind).enumerated() {
                     try checkCancellation()
                     try insert(shape, kind: kind, moduleID: moduleID, selecting: selecting[shape.table] ?? [:], in: db)
@@ -145,6 +194,44 @@ enum ModuleRebuild {
             }
         }
         try queue.close()
+    }
+
+    // The series compiler has its own, narrower schema (even description
+    // belongs only to a volume). Copy exactly the columns core created.
+    private static func copyCommentary(
+        _ id: String, in db: Database, checkCancellation: () throws -> Void
+    ) throws {
+        if let column = try missingCommentaryColumn(id, in: db, schema: "phone") {
+            throw Failure.notRebuildable(.commentary, id, column)
+        }
+        let series = try commentarySeries(id, in: db, schema: "phone")
+        guard try db.tableExists("series_meta", in: "main") == series else { throw Failure.missingModule(id) }
+        let tables = (series ? ["series_meta"] : []) + LampModuleCompiledSchema.tables(for: .commentary).map(\.table)
+        for table in tables {
+            try checkCancellation()
+            let metadata = table == "series_meta"
+            let source = metadata ? "commentary_series" : table
+            let owner = metadata ? "id" : "module_id"
+            let columns = try db.columns(in: table).map(\.name)
+            let names = columns.map(\.quotedDatabaseIdentifier).joined(separator: ", ")
+            let values = columns.map { column -> String in
+                if series && !metadata {
+                    if table == "commentary_books" {
+                        if column == "id" { return "'book_' || book_number" }
+                    } else if column == "id" || column == "parent_id" {
+                        return "substr(\(column), length(module_id) + 2)"
+                    }
+                }
+                return column.quotedDatabaseIdentifier
+            }.joined(separator: ", ")
+            try db.execute(sql: """
+                INSERT INTO main.\(table) (\(names))
+                SELECT \(values) FROM phone.\(source) WHERE \(owner) = ? ORDER BY rowid
+                """, arguments: [id])
+            if (metadata || table == "commentary_books") && db.changesCount == 0 {
+                throw Failure.missingModule(id)
+            }
+        }
     }
 
     private static func insert(

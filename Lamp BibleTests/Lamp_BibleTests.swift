@@ -5198,7 +5198,7 @@ extension UserModulesFixture {
             "Notes/notes.lamp", "Notes/\(extraNotes).lamp", "Writing/writing.lamp",
             "Highlights/personal-highlights-HEB1.lamp", "Highlights/verbs.lamp", "Highlights/heb1-highlights-2.lamp",
             "NoteMedia/notes/1001001/map.png", "WritingMedia/writing/Café/map.png", "CommentaryMedia/beginnings/map.png",
-            "BookMedia/guide/map.png"
+            "CommentaryMedia/origins/map.png", "BookMedia/guide/map.png"
         ].sorted())
         XCTAssertEqual(seed.missing, [:])
         XCTAssertEqual(seed.deletedHere, [])
