@@ -1,4 +1,6 @@
 import Foundation
+import GRDB
+import SwiftUI
 import LampModuleKit
 import XCTest
 @testable import Lamp_Bible
@@ -15,20 +17,15 @@ final class HighlightStoreTests: XCTestCase {
             return try super.getHighlight(id: id)
         }
 
-        override func getHighlightSets(forTranslation id: String) throws -> [HighlightSet] {
+        var reads = 0
+        override func read<T>(_ block: (Database) throws -> T) throws -> T {
             XCTAssertFalse(Thread.isMainThread)
+            reads += 1
             if refuse { throw HighlightError.noActiveSet }
-            return try super.getHighlightSets(forTranslation: id)
-        }
-
-        override func getHighlightThemes(setId: String) throws -> [HighlightTheme] {
-            XCTAssertFalse(Thread.isMainThread)
-            return try super.getHighlightThemes(setId: setId)
-        }
-
-        override func getHighlights(setId: String, book: Int, chapter: Int) throws -> [HighlightEntry] {
-            XCTAssertFalse(Thread.isMainThread)
-            return try super.getHighlights(setId: setId, book: book, chapter: chapter)
+            return try super.read { db in
+                XCTAssertTrue(db.isInsideTransaction)
+                return try block(db)
+            }
         }
 
         override func getHighlights(setId: String, ref: Int) throws -> [HighlightEntry] {
@@ -52,13 +49,95 @@ final class HighlightStoreTests: XCTestCase {
         return store
     }
 
-    func testPassageAndSetSwitchHaveTheirMarksAndThemesAtReturn() async throws {
+    func testPassageUsesOneSnapshotAndOnlyReadsTheSelectedMarks() async throws {
+        let database = try fixture()
+        let passage = try await HighlightStore(database: database).passage(
+            translation: "DEMO", chapters: [first, second], activeSetId: "b"
+        )
+        XCTAssertEqual(database.reads, 1)
+        XCTAssertEqual(passage.sets.map(\.id), ["a", "b"])
+        XCTAssertNil(passage.marks[LampExactID("a")])
+        XCTAssertEqual(passage.marks[LampExactID("b")]?[1002001]?.map(\.sc), [1])
+        XCTAssertEqual(passage.themes[LampExactID("a")]?.map(\.name), ["a"])
+    }
+
+    func testFirstPublishedPassageAlreadyHasItsMarks() async throws {
+        let row = TranslationVerse(translationId: "DEMO", ref: 1001001, book: 1, chapter: 1, verse: 1, text: "In the beginning")
+        let next = TranslationVerse(translationId: "DEMO", ref: 1002001, book: 1, chapter: 2, verse: 1, text: "Thus")
+        for navigation in [ReaderView.Navigation.chapterOrRange("current", nil), .plan(scrollToEnd: false)] {
+            let manager = HighlightManager(database: try fixture())
+            var state = ReaderView.LoadState()
+            let fetch: ReaderView.VerseFetch
+            let rows: [TranslationVerse]
+            if case .plan = navigation {
+                manager.activeSetId = "b"
+                fetch = .planReading(translationId: "DEMO", startRef: row.ref, endRef: next.ref)
+                rows = [row, next]
+            } else {
+                fetch = .chapter(translationId: "DEMO", book: 1, chapter: 1)
+                rows = [row]
+            }
+            let loaded = try await ReaderView.LoadedVerses(rows, translationId: "DEMO")
+            guard case let .read(_, generation) = state.begin(fetch, navigation: navigation)
+            else { return XCTFail("Expected a passage read") }
+            // Sample the manager at the actual write to reader state. Looking
+            // after publish returns would miss a frame of unmarked text.
+            var frames: [[Int]] = []
+            let binding = Binding(get: { state }, set: { next in
+                state = next
+                let visible = next.passage(for: "DEMO").verses
+                if !visible.isEmpty {
+                    frames.append(visible.flatMap { manager.getHighlights(for: $0.ref).map(\.ref) })
+                }
+            })
+            let published = await ReaderView.publish(
+                .passage(loaded, missingBook: nil, translation: nil), generation: generation, navigation: navigation,
+                state: binding, translationId: "DEMO", currentVerseId: row.ref, highlightManager: manager
+            )
+            XCTAssertTrue(published)
+            XCTAssertEqual(frames, [rows.map(\.ref)], "\(navigation)")
+        }
+    }
+
+    @MainActor private final class Imports {
+        weak var manager: HighlightManager?
+        var reads = 0
+
+        func afterRead() async {
+            reads += 1
+            // Finite even if the reader loses its bound.
+            guard reads <= 4, let manager else { return }
+            if reads == 3 {
+                do {
+                    try manager.addHighlight(ref: 1001001, startChar: 6, endChar: 8, style: .highlight,
+                                             color: .pink, to: .init(setId: "a", translationId: "DEMO"))
+                } catch { XCTFail("\(error)") }
+            }
+            await manager.reloadAfterExternalChange()
+        }
+    }
+
+    func testContinuousImportsLetTheReaderPublishThenCatchUp() async throws {
+        let imports = Imports()
+        let manager = HighlightManager(database: try fixture()) { await imports.afterRead() }
+        imports.manager = manager
+        await manager.loadHighlights(forChapters: [first], translation: "DEMO")
+        XCTAssertEqual(imports.reads, 3)
+        XCTAssertEqual(manager.getHighlights(for: 1001001).map(\.sc), [2])
+        await manager.pendingReload?.value
+        XCTAssertEqual(manager.getHighlights(for: 1001001).map(\.sc), [2, 6])
+    }
+
+    func testSwitchingSetsLoadsMarksOnDemandAndKeepsThemesAvailable() async throws {
         let store = try fixture()
         let manager = HighlightManager(database: store)
         await manager.loadHighlights(forChapters: [first, second], translation: "DEMO")
         XCTAssertEqual(manager.getHighlights(for: 1001001).map(\.setId), ["a"])
         XCTAssertFalse(manager.hasHighlights(for: 1002001))
         manager.selectSet("b")
+        XCTAssertFalse(manager.hasHighlights(for: 1001001))
+        XCTAssertEqual(manager.themes(for: "b").map(\.name), ["b"])
+        await manager.pendingReload?.value
         XCTAssertEqual(manager.getHighlights(for: 1001001).map(\.setId), ["b"])
         XCTAssertEqual(manager.getHighlights(for: 1002001).map(\.sc), [1])
         XCTAssertEqual(manager.themes(for: "b").map(\.name), ["b"])
@@ -67,8 +146,10 @@ final class HighlightStoreTests: XCTestCase {
         XCTAssertEqual(manager.getHighlights(for: 1002001).last?.id, try XCTUnwrap(added.id))
         try manager.updateHighlight(added, newSc: 6, newEc: 8)
         manager.selectSet("a")
+        await manager.pendingReload?.value
         XCTAssertFalse(manager.hasHighlights(for: 1002001))
         manager.selectSet("b")
+        await manager.pendingReload?.value
         XCTAssertEqual(manager.getHighlights(for: 1002001).map(\.sc), [1, 6])
         try manager.removeHighlight(added)
         XCTAssertEqual(manager.getHighlights(for: 1002001).map(\.sc), [1])

@@ -2750,6 +2750,41 @@ struct ReaderView: View {
         }
     }
 
+    /// Keep the live state and translation across the suspension. A newer
+    /// navigation can retire this result while its marks are being read.
+    static func publish(
+        _ result: VerseFetch.Read, generation: Int, navigation: Navigation,
+        state: Binding<LoadState>, translationId: @autoclosure () -> String,
+        currentVerseId: Int, highlightManager: HighlightManager
+    ) async -> Bool {
+        guard state.wrappedValue.isCurrent(generation), let fetch = state.wrappedValue.currentFetch else { return false }
+        // The first frame of a passage includes its marks. Wait here,
+        // before finish makes the new text visible, never in onAppear.
+        if case let .passage(loaded, _, _) = result {
+            var chapters: [HighlightManager.Chapter] = []
+            switch navigation {
+            case .plan:
+                for verse in loaded.verses {
+                    let chapter = HighlightManager.Chapter(book: verse.book, chapter: verse.chapter)
+                    if chapters.last != chapter { chapters.append(chapter) }
+                }
+            case let .chapterOrRange(action, target):
+                let ref = action == LOADING_HISTORY ? target : nil
+                let (_, chapter, book) = splitVerseId(ref ?? loaded.verses.first?.ref ?? currentVerseId)
+                chapters = [.init(book: book, chapter: chapter)]
+            case .refresh:
+                break
+            }
+            if !navigation.isRefresh {
+                let id = fetch.place.translationId
+                await highlightManager.loadHighlights(forChapters: chapters, translation: id) {
+                    state.wrappedValue.isCurrent(generation) && LampExactID.same(translationId(), id)
+                }
+            }
+        }
+        return state.wrappedValue.finish(result, generation: generation, translationId: translationId())
+    }
+
     private func load(_ destination: VerseFetch?, navigation: Navigation, refreshTranslation: Bool = false) {
         let start = loadState.begin(destination, navigation: navigation)
         guard case let .read(fetch, generation) = start else {
@@ -2762,31 +2797,9 @@ struct ReaderView: View {
         highlightManager.beginTranslation(fetch.place.translationId)
         Task {
             let result = await fetch.read(refreshTranslation: refreshTranslation)
-            // The first frame of a passage includes its marks. Wait here,
-            // before finish makes the new text visible, never in onAppear.
-            if case let .passage(loaded, _, _) = result, loadState.isCurrent(generation) {
-                var chapters: [HighlightManager.Chapter] = []
-                switch navigation {
-                case .plan:
-                    for verse in loaded.verses {
-                        let chapter = HighlightManager.Chapter(book: verse.book, chapter: verse.chapter)
-                        if chapters.last != chapter { chapters.append(chapter) }
-                    }
-                case let .chapterOrRange(action, target):
-                    let ref = action == LOADING_HISTORY ? target : nil
-                    let (_, chapter, book) = splitVerseId(ref ?? loaded.verses.first?.ref ?? currentVerseId)
-                    chapters = [.init(book: book, chapter: chapter)]
-                case .refresh:
-                    break
-                }
-                if !navigation.isRefresh {
-                    let id = fetch.place.translationId
-                    await highlightManager.loadHighlights(forChapters: chapters, translation: id) {
-                        loadState.isCurrent(generation) && LampExactID.same(translationId, id)
-                    }
-                }
-            }
-            guard loadState.finish(result, generation: generation, translationId: translationId) else { return }
+            guard await Self.publish(result, generation: generation, navigation: navigation,
+                                     state: $loadState, translationId: translationId,
+                                     currentVerseId: currentVerseId, highlightManager: highlightManager) else { return }
             switch result {
             case let .removed(fallback, next):
                 let landing = fetch.navigationAfterRemoval(to: next, pending: navigation, currentVerseId: currentVerseId)

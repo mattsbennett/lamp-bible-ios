@@ -67,6 +67,7 @@ class HighlightManager: ObservableObject {
     private var needsReload = true
     private(set) var loadFailed = false
     private var loading = false
+    private(set) var pendingReload: Task<Void, Never>?
 
     /// Pending syncs, one per highlights module.
     private var syncWorkItems: [LampExactID: DispatchWorkItem] = [:]
@@ -153,16 +154,19 @@ class HighlightManager: ObservableObject {
         defer {
             if generation == loadGeneration { loading = false }
         }
+        // Sync can finish a module on every read. After two restarts,
+        // let the reader draw and catch up outside its first frame.
+        var restarts = 2
         var retried = false
         while isCurrent() && generation == loadGeneration {
             let edits = editGeneration
             let loaded: HighlightStore.Passage
             do {
-                loaded = try await store.passage(translation: translationId, chapters: chapters)
+                loaded = try await store.passage(translation: translationId, chapters: chapters, activeSetId: activeSetId)
             } catch {
                 guard isCurrent(), generation == loadGeneration else { return }
-                if edits != editGeneration { continue }
-                if !retried {
+                if restarts > 0 && (!retried || edits != editGeneration) {
+                    restarts -= 1
                     retried = true
                     continue
                 }
@@ -178,11 +182,14 @@ class HighlightManager: ObservableObject {
                 return
             }
             guard isCurrent(), generation == loadGeneration else { return }
-            if edits != editGeneration { continue }
+            if edits != editGeneration && restarts > 0 {
+                restarts -= 1
+                continue
+            }
             shownChapters = chapters
             passage = loaded
             loadFailed = false
-            needsReload = false
+            needsReload = edits != editGeneration
             availableSets = loaded.sets
             let key = Self.translationKey(translationId)
             if !availableSets.contains(where: { LampExactID.same($0.id, firstSetIDs[key]) }) {
@@ -193,6 +200,7 @@ class HighlightManager: ObservableObject {
             }
             showActiveSet()
             themesChanged()
+            if needsReload { scheduleReload() }
             return
         }
     }
@@ -311,10 +319,20 @@ class HighlightManager: ObservableObject {
         await loadSetsForTranslation(translation, chapters: chapters, isCurrent: isCurrent)
     }
 
+    /// A later navigation or reload takes responsibility for its own marks.
+    private func scheduleReload() {
+        let generation = loadGeneration
+        pendingReload = Task { [weak self] in
+            guard let self, generation == loadGeneration, needsReload,
+                  let translation = currentTranslationId else { return }
+            await loadSetsForTranslation(translation, chapters: shownChapters)
+        }
+    }
+
     func reloadAfterExternalChange() async {
         editGeneration &+= 1
         needsReload = true
-        // The in-flight reader will retry before it publishes the page.
+        // The in-flight reader will retry or schedule the refresh.
         guard !loading, let translation = currentTranslationId else { return }
         await loadSetsForTranslation(translation, chapters: shownChapters)
     }
@@ -585,9 +603,14 @@ class HighlightManager: ObservableObject {
 
     /// Select active set and save preference
     func selectSet(_ setId: String?) {
+        guard !LampExactID.same(setId, activeSetId) else { return }
+        editGeneration &+= 1
         activeSetId = setId
         showActiveSet()
         savePreferences()
+        guard let setId, !shownChapters.isEmpty, passage.marks[LampExactID(setId)] == nil else { return }
+        needsReload = true
+        if !loading { scheduleReload() }
     }
 }
 

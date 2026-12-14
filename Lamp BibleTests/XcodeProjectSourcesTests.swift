@@ -108,11 +108,15 @@ final class XcodeProjectSourcesTests: XCTestCase {
         let source = try strippingTrivia(viewSource("ReaderView"))
         let load = try XCTUnwrap(capture(#"private func load\(_ destination: VerseFetch\?.*?\n    \}"#,
                                          in: source, acrossLines: true).first?[0])
-        let marks = try XCTUnwrap(load.range(of: "await highlightManager.loadHighlights("))
-        let publish = try XCTUnwrap(load.range(of: "loadState.finish("))
-        XCTAssertLessThan(marks.lowerBound, publish.lowerBound)
-        XCTAssertTrue(load[..<marks.lowerBound].contains("case .plan:"))
-        XCTAssertTrue(load[marks.upperBound...].contains("loadState.isCurrent(generation)"))
+        XCTAssertTrue(load.contains("await Self.publish("))
+        XCTAssertFalse(load.contains("loadState.finish("))
+        let publish = try XCTUnwrap(capture(#"static func publish\(.*?\n    \}"#,
+                                            in: source, acrossLines: true).first?[0])
+        let marks = try XCTUnwrap(publish.range(of: "await highlightManager.loadHighlights("))
+        let finish = try XCTUnwrap(publish.range(of: "state.wrappedValue.finish("))
+        XCTAssertLessThan(marks.lowerBound, finish.lowerBound)
+        XCTAssertTrue(publish[..<marks.lowerBound].contains("case .plan:"))
+        XCTAssertTrue(publish[marks.upperBound...].contains("state.wrappedValue.isCurrent(generation)"))
     }
 
     // Check the transaction, not just the file. The same files also write
@@ -122,64 +126,132 @@ final class XcodeProjectSourcesTests: XCTestCase {
         let files = try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared")
         for file in files {
             let text = try String(contentsOf: file, encoding: .utf8)
-            guard text.range(of: #"(?i)\b(insert|update|delete|replace)\b|\.\s*delete(?:One|All)\b"#,
+            guard text.range(of: #"(?i)\b(insert|update|delete|replace)\b|\bdb\b|\.\s*delete(?:One|All)\b|"\s*\+"#,
                              options: .regularExpression) != nil else { continue }
             let source = try strippingTrivia(text, keepingStrings: true)
             XCTAssertEqual(try personalWriteBypasses(source, file.lastPathComponent), [], file.lastPathComponent)
         }
     }
 
-    private func personalWriteBypasses(_ source: String, _ file: String) throws -> [String] {
+    private func personalWriteBypasses(_ text: String, _ file: String) throws -> [String] {
+        // Join adjacent SQL literals. This guard follows the app's spelling
+        // of the connection (db), not arbitrary aliases or built-up SQL.
+        let source = text.replacingOccurrences(of: #""\s*\+\s*""#, with: "", options: .regularExpression)
         let tables = [
             "modules", "note_entries", "devotional_entries", "devotional_media",
             "devotional_subscriptions", "devotional_publications", "devotional_collection_changes",
             "highlight_sets", "highlights", "highlight_themes", "personal_sync_ledger",
-            "sync_pending_module_conflicts", "sync_pending_module_publications"
+            #"sync_pending_\w+"#
         ]
         let verb = #"(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)"#
         let quote = #"[\"'`\[]?"#
         let schema = #"(?:\#(quote)\w+["'`\]]?\s*\.\s*)?"#
-        let target = #"(?:(?:\#(tables.joined(separator: "|")))\b|\\\([^)]+\))"#
+        let target = #"(?:(?:\#(tables.joined(separator: "|")))\b|\\\([^)]+\)|"\s*\+\s*\w+)"#
         let sql = #"(?i:\b\#(verb)\s+\\?\#(schema)\\?\#(quote)\#(target))"#
-        let records = #"\b(?:Module|NoteEntry|DevotionalEntry|DevotionalSubscription|DevotionalPublication|HighlightSet|HighlightEntry|HighlightTheme)\s*\.\s*delete(?:One|All)\s*\("#
-        let writes = try NSRegularExpression(pattern: sql + "|" + records)
+        let receiver = #"(?:\bTable\s*\(\s*"\w+"\s*\)|\b\w+|\))?"#
+        let records = receiver + #"\s*\.\s*(?:insert|save|update|upsert|updateChanges|delete|deleteOne|deleteAll|updateAll)\s*\(\s*db\b"#
+        // Keep the type-based deletes visible even with a differently named connection.
+        let deletes = #"\b(?:Module|NoteEntry|DevotionalEntry|DevotionalSubscription|DevotionalPublication|HighlightSet|HighlightEntry|HighlightTheme)\s*\.\s*delete(?:One|All)\s*\("#
+        let ledger = #"\b(?:LampPersonalLedgerStore\s*\.\s*\w+|recordPersonalPresence|recordPersonalDeletion)\s*\(\s*db\b(?:\s*,\s*\.?\w+)?"#
+        // These private helpers borrow the caller's checked transaction.
+        let helpers = #"\b(?:saveNote|recordNoteDeletion|deleteRecordingHighlights)\s*\(\s*db\b"#
+        let writes = try NSRegularExpression(pattern: [sql, records, deletes, ledger, helpers].joined(separator: "|"))
         let range = NSRange(source.startIndex..., in: source)
         var remaining = writes.matches(in: source, range: range).map(\.range)
         guard !remaining.isEmpty else { return [] }
 
-        // Match only through the closing brace at the opening line's indent.
-        // A second write in the same function needs its own check.
-        func allow(_ start: String, count: Int? = nil, after check: String? = nil) throws {
+        let code = source as NSString
+        func checked(_ write: NSRange, in scope: NSRange, kind: String) -> Bool {
+            let statement = code.substring(with: write).lowercased().filter { !$0.isWhitespace }
+            if statement.hasPrefix("lamppersonalledgerstore.") || statement.hasPrefix("recordpersonal") {
+                switch statement.split(separator: ",").last {
+                case ".note": return kind == ".notes"
+                case ".devotional": return kind == ".devotional"
+                case ".highlight", ".highlightset", ".highlighttheme": return kind == ".highlights"
+                default: return false
+                }
+            }
+            // Raw ledger SQL and computed targets need their own audited
+            // helper. A kind check alone says nothing about their rows.
+            if statement.contains("personal_sync_ledger") || statement.contains(#"\("#) || statement.contains("+") { return false }
+            if statement.contains("modules") || statement.contains("sync_pending_") ||
+                statement.hasPrefix("module.") || statement.hasPrefix("syncpending") {
+                let before = NSRange(location: scope.location, length: write.location - scope.location)
+                let check = #"\btry (?:Self\.|ModuleDatabase\.)?requireUnclaimedModule\([\w.]+, in: db\)"#
+                return code.range(of: check, options: .regularExpression, range: before).location != NSNotFound
+            }
+            if statement.contains("note") { return kind == ".notes" }
+            if statement.contains("highlight") || statement.hasPrefix("theme.") || statement.hasPrefix("set.") {
+                return kind == ".highlights"
+            }
+            if statement.contains("devotional") || statement.hasPrefix("dated.") ||
+                statement.hasPrefix("subscription.") || statement.hasPrefix("publication.") {
+                return kind == ".devotional"
+            }
+            if statement.hasPrefix("written.") || statement.hasPrefix("duplicate.") || statement.hasPrefix("row.") {
+                return kind == ".notes"
+            }
+            // An untyped entry occurs in all three kinds. Require a literal
+            // owner there and fail closed on unfamiliar receivers.
+            return statement.hasPrefix("entry.") && [".notes", ".highlights", ".devotional"].contains(kind)
+        }
+
+        // Stop at the closing brace at the opening line's indent. A second
+        // write in the same function needs its own check.
+        func allow(_ start: String, count: Int? = nil, after check: String? = nil, kind: String? = nil) throws {
             let scope = try NSRegularExpression(pattern: #"(?ms)^( *+)\#(start).*?^\1\}"#)
             for match in scope.matches(in: source, range: range) {
                 var allowed = match.range
                 if let check {
-                    let marker = (source as NSString).range(of: check, range: allowed)
+                    let marker = code.range(of: check, range: allowed)
                     guard marker.location != NSNotFound else { continue }
                     allowed = NSRange(location: NSMaxRange(marker), length: NSMaxRange(allowed) - NSMaxRange(marker))
                 }
                 let inside = remaining.filter { NSLocationInRange($0.location, allowed) }
                 if let count, inside.count != count { continue }
-                if match.numberOfRanges == 3 {
-                    let kind = (source as NSString).substring(with: match.range(at: 2))
-                    for write in inside {
-                        let statement = (source as NSString).substring(with: write).lowercased()
-                        if statement.contains("note_entries") || statement.contains("noteentry") {
-                            guard kind == ".notes" else { continue }
-                        } else if statement.contains("highlight") {
-                            guard kind == ".highlights" else { continue }
-                        } else if statement.contains("devotional") {
-                            guard kind == ".devotional" else { continue }
-                        }
-                        remaining.removeAll { $0 == write }
-                    }
-                } else {
-                    remaining.removeAll { inside.contains($0) }
+                let owner = match.numberOfRanges == 3 ? code.substring(with: match.range(at: 2)) : kind
+                remaining.removeAll { write in
+                    guard inside.contains(write) else { return false }
+                    guard let owner else { return true }
+                    return checked(write, in: allowed, kind: owner)
                 }
             }
         }
         try allow(#"[^\n]*?\btry (?:\w+\.)?writePersonal\((\.notes|\.devotional|\.highlights|type|module\.type)\) \{ db in[ \t]*\n"#)
+        if file == "UserDatabase.swift" {
+            for name in ["updateSettings", "addCompletedReading", "removeCompletedReading"] {
+                try allow("func " + name + #"\b"#, count: 1)
+            }
+            try allow("func applyPlanProgress", count: 3)
+        }
+        if file == "PersonalConversionPreflight.swift" {
+            // The preflight only reads one ledger entry.
+            remaining.removeAll { code.substring(with: $0) == "LampPersonalLedgerStore.entry(db, .note" }
+        }
         if file == "ModuleDatabase.swift" {
+            // GRDB writes to other kinds, settings and the file manifest.
+            for name in [
+                "saveCommentaryBook", "saveCommentaryUnit", "saveCommentarySeries", "deleteCommentarySeries",
+                "saveDictionaryEntry", "importDictionaryEntries", "importCommentaryBook", "importCommentaryUnits",
+                "saveTranslation", "deleteTranslation", "saveTranslationBook", "saveTranslationVerse",
+                "saveTranslationHeading", "savePlan", "savePlanDays", "deletePlan", "saveQuizModule",
+                "deleteQuizModule", "importQuizQuestions", "clearPendingManifestChanges"
+            ] {
+                try allow("func " + name + #"\b"#, count: 1)
+            }
+            for name in ["importPlan", "recordSyncUpload", "recordSyncLocalDeletion", "saveLibraryRecords"] {
+                try allow("func " + name + #"\b"#, count: 2)
+            }
+            try allow("func importTranslation", count: 4)
+            try allow("static func carryPendingSyncToFormatFourPaths", count: 2)
+            try allow("private static func saveNote", count: 3, kind: ".notes")
+            try allow("private static func recordNoteDeletion", count: 1, kind: ".notes")
+            try allow("private static func deleteRecordingHighlights", count: 2, kind: ".highlights")
+            try allow("static func recordWritingDeletion", count: 1,
+                      after: "try requireUnclaimed(.devotional, in: db)", kind: ".devotional")
+            for name in ["recordPersonalPresence", "recordPersonalDeletion"] {
+                try allow("static func " + name, count: 1, after: "try requireUnclaimed(owner(of: kind), in: db)")
+            }
             // These migrations and their helpers ran before v49 created library_claims.
             try allow("var migrator:", count: 16)
             try allow("static func nameCollectionNotesAsTheMacDoes", count: 1, after: "try requireUnclaimed(.notes, in: db)")
@@ -192,10 +264,10 @@ final class XcodeProjectSourcesTests: XCTestCase {
             try allow("private static func deleteModule", count: 3, after: "try requireUnclaimedModule(id, in: db)")
             try allow("static func deleteAllEntriesForModule", count: 4, after: "try requireUnclaimedModule(moduleId, in: db)")
             try allow("func clearPendingModulePublication", count: 1, after: "try Self.requireUnclaimedModule(moduleId, in: db)")
-            try allow("func resetPersonalModule", count: 2, after: "try Self.requireUnclaimedModule(moduleId, in: db)")
+            try allow("func resetPersonalModule", count: 3, after: "try Self.requireUnclaimedModule(moduleId, in: db)")
             try allow("func wipeAllSyncableData", count: 8, after: "try Self.requireUnclaimed(kind, in: db)")
             try allow("func mergePersonalDeletionLedger", count: 1, after: "try Self.requireUnclaimed(Self.owner(of: kind), in: db)")
-            try allow("func applyPersonalDeletionLedger", count: 5, after: "try Self.requireUnclaimed(kind, in: db)")
+            try allow("func applyPersonalDeletionLedger", count: 7, after: "try Self.requireUnclaimed(kind, in: db)")
             try allow("private static func markPendingModulePublication", count: 1, after: "try requireUnclaimedModule(moduleId, in: db)")
             // The dynamic targets here are search indexes.
             try allow("static func acrossABulkImport", count: 1)
@@ -210,21 +282,21 @@ final class XcodeProjectSourcesTests: XCTestCase {
             try allow("private static func insert", count: 1)
         }
         if file == "ModuleSyncManager.swift" {
-            try allow("private func saveEditableReconciliation", count: 3, after: "try ModuleDatabase.requireUnclaimedModule(module.id, in: db)")
+            try allow("private func saveEditableReconciliation", count: 5, after: "try ModuleDatabase.requireUnclaimedModule(module.id, in: db)")
             // ATTACH precedes BEGIN. All three helpers and their dynamic
             // copier run between the claim check and COMMIT.
             let transaction = try XCTUnwrap(capture(
                 #"BEGIN IMMEDIATE TRANSACTION"\)\s+try ModuleDatabase.requireUnclaimed\(type, in: db\).*?try db.execute\(sql: "COMMIT"\)"#,
                 in: source, acrossLines: true
             ).first?[0])
-            for (name, count) in [("prepareModuleReplacement", 3), ("copySQLiteModuleRows", 5), ("saveImportedModuleMetadata", 1)] {
+            for (name, count) in [("prepareModuleReplacement", 4), ("copySQLiteModuleRows", 5), ("saveImportedModuleMetadata", 3)] {
                 XCTAssertTrue(transaction.contains("try \(name)("))
                 try allow("private func " + name, count: count)
             }
             XCTAssertTrue(source.contains("try ModuleDatabase.requireUnclaimed(kind, in: db)\n        try copyRows("))
             try allow("private static func copyRows", count: 1)
         }
-        return remaining.map { (source as NSString).substring(with: $0) }
+        return remaining.map { code.substring(with: $0) }
     }
 
     func testPersonalWriteGuardCatchesBypasses() throws {
@@ -234,6 +306,9 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 try db.execute(sql: "DELETE FROM highlights")
             }
             try write { db in
+                try entry.insert(db)
+                try db.execute(sql: "DELETE FROM " + "note_entries")
+                try db.execute(sql: "DELETE FROM " + table)
                 try db.execute(sql: "delete FROM note_entries")
                 try db.execute(sql: "replace into main.[highlight_themes] VALUES (?)")
                 try db.execute(sql: "UPDATE OR ABORT \"devotional_entries\" SET media_json = ?")
@@ -241,7 +316,34 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 try db.execute(sql: "DELETE FROM \(table)")
             }
             """#
-        XCTAssertEqual(try personalWriteBypasses(sample, "AnotherStore.swift").count, 6)
+        XCTAssertEqual(try personalWriteBypasses(sample, "AnotherStore.swift").count, 9)
+        for call in ["entry.save", "entry.update", "entry.upsert", "entry.updateChanges", "entry.delete",
+                     "request.deleteAll", "request.updateAll", #"Table("highlights").deleteAll"#,
+                     "LampPersonalLedgerStore.recordSave"] {
+            XCTAssertEqual(try personalWriteBypasses("try \(call)(db, .note, key)", "New.swift").count, 1, call)
+        }
+    }
+
+    func testPersonalWriteGuardChecksSharedTablesBeforeEachWrite() throws {
+        let sample = #"""
+            try writePersonal(.notes) { db in
+                try module.save(db)
+                try db.execute(sql: "UPDATE modules SET name = ?")
+                try db.execute(sql: "DELETE FROM sync_pending_module_publications")
+                try Self.requireUnclaimedModule(id, in: db)
+                try db.execute(sql: "DELETE FROM sync_pending_module_conflicts")
+                try LampPersonalLedgerStore.saveHeld(db, .note, id)
+                try LampPersonalLedgerStore.recordDeletion(db, .highlight, key)
+                try LampPersonalLedgerStore.recordSave(db, kind, key)
+                try Self.recordPersonalPresence(db, .devotional, key)
+                try db.execute(sql: "DELETE FROM personal_sync_ledger")
+            }
+            """#
+        XCTAssertEqual(try personalWriteBypasses(sample, "New.swift"), [
+            "module.save(db", "UPDATE modules", "DELETE FROM sync_pending_module_publications",
+            "LampPersonalLedgerStore.recordDeletion(db, .highlight", "LampPersonalLedgerStore.recordSave(db, kind",
+            "recordPersonalPresence(db, .devotional", "DELETE FROM personal_sync_ledger"
+        ])
     }
 
     /// Keep the old inventory, migration and write sites narrow. A new query

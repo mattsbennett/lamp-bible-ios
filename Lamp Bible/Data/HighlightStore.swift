@@ -1,8 +1,8 @@
 import Foundation
+import GRDB
 import LampModuleKit
 
-/// Read the sets together with their marks in the passage. A set switch
-/// then takes effect in the same turn as the tap, even in a plan reading.
+/// Read just the selected set's marks, even in a long plan reading.
 /// The old store still assigns a saved mark's ID synchronously.
 struct HighlightStore {
     let database: ModuleDatabase
@@ -15,18 +15,29 @@ struct HighlightStore {
     }
 
     @concurrent nonisolated func passage(
-        translation: String, chapters: [HighlightManager.Chapter]
+        translation: String, chapters: [HighlightManager.Chapter], activeSetId: String?
     ) async throws -> Passage {
-        var result = Passage(sets: try database.getHighlightSets(forTranslation: translation))
-        for set in result.sets {
-            let key = LampExactID(set.id)
-            result.themes[key] = try database.getHighlightThemes(setId: set.id)
-            var grouped: [Int: [HighlightEntry]] = [:]
-            for chapter in chapters {
-                let rows = try database.getHighlights(setId: set.id, book: chapter.book, chapter: chapter.chapter)
-                for row in rows { grouped[row.ref, default: []].append(row) }
+        let result = try database.read { db in
+            let sets = try ModuleDatabase.highlightSets(forTranslation: translation, in: db)
+            var passage = Passage(sets: sets)
+            guard let active = sets.first(where: { LampExactID.same($0.id, activeSetId) }) ?? sets.first
+            else { return passage }
+            if !chapters.isEmpty {
+                var grouped: [Int: [HighlightEntry]] = [:]
+                for chapter in chapters {
+                    let rows = try ModuleDatabase.highlights(
+                        setId: active.id, book: chapter.book, chapter: chapter.chapter, in: db
+                    )
+                    for row in rows { grouped[row.ref, default: []].append(row) }
+                }
+                passage.marks[LampExactID(active.id)] = grouped
             }
-            if !chapters.isEmpty { result.marks[key] = grouped }
+            // The picker can edit any set's themes without selecting it.
+            let ids = sets.map(\.id)
+            let themes = try HighlightTheme.filter(ids.contains(Column("set_id")))
+                .order(Column("style"), Column("color")).fetchAll(db)
+            passage.themes = Dictionary(grouping: themes) { LampExactID($0.setId) }
+            return passage
         }
         await afterRead()
         return result
