@@ -28,6 +28,9 @@ struct BookLibraryView: View {
     @State private var toast: LampToast?
     @State private var hasLoaded = false
     @State private var loadGeneration = 0
+    /// Counts the reloads that changed the books or their genres, so the
+    /// shelves can tell they need drawing again without comparing every book.
+    @State private var shelfRevision = 0
 
     private var isSearching: Bool {
         !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -42,17 +45,6 @@ struct BookLibraryView: View {
                 .contains { $0.localizedCaseInsensitiveContains(query) }
                 || item.book.tags.contains { $0.localizedCaseInsensitiveContains(query) }
         }
-    }
-
-    /// The books read most recently: a way back into them once the library is
-    /// long enough that finding one means scrolling for it.
-    private var recentBooks: [BookLibraryItem] {
-        guard books.count > 3 else { return [] }
-        return books
-            .compactMap { item in positions[item.id].map { (item: item, readAt: $0.updatedAt) } }
-            .sorted { $0.readAt > $1.readAt }
-            .prefix(3)
-            .map(\.item)
     }
 
     var body: some View {
@@ -80,16 +72,20 @@ struct BookLibraryView: View {
             } else {
                 // A shelf of covers, as a bookshop or Apple Books lays one out.
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 30) {
-                        if isSearching {
-                            shelf(nil, filteredBooks, showsImport: false)
-                        } else {
-                            if !recentBooks.isEmpty {
-                                shelf("Continue Reading", recentBooks, showsImport: false)
-                            }
-                            genreShelves
-                        }
-                    }
+                    BookShelves(
+                        revision: shelfRevision,
+                        query: isSearching ? searchText : nil,
+                        books: books,
+                        found: isSearching ? filteredBooks : nil,
+                        genres: genres,
+                        grouping: grouping,
+                        positions: positions,
+                        sectionTitles: sectionTitles,
+                        isImporting: isImporting,
+                        onSelect: { selectedBook = $0 },
+                        onImport: { showingImporter = true }
+                    )
+                    .equatable()
                     .padding(.horizontal, 20)
                     .padding(.top, 8)
                     .padding(.bottom, 32)
@@ -179,112 +175,14 @@ struct BookLibraryView: View {
         }
     }
 
-    /// The whole library, a shelf to each genre in the catalog's order with
-    /// its group named over the first of the group's genres, or one shelf.
-    /// While no book has a genre, as books installed before genres don't,
-    /// it is one shelf rather than a lone "Other Books".
-    @ViewBuilder
-    private var genreShelves: some View {
-        let sections = grouping == .genre
-            ? LampBookGenre.grouped(books, genre: { $0.book.genre }, catalog: genres)
-            : []
-        if sections.count > 1 || sections.first.map({ $0.group != nil }) == true {
-            ForEach(Array(sections.enumerated()), id: \.element.id) { index, section in
-                let opensGroup = section.group != nil && (index == 0 || sections[index - 1].group != section.group)
-                shelf(
-                    section.title,
-                    section.books,
-                    group: opensGroup ? section.group : nil,
-                    showsImport: index == sections.count - 1
-                )
-            }
-        } else {
-            shelf(recentBooks.isEmpty ? nil : "All Books", books, showsImport: true)
-        }
-    }
-
-    private func shelf(
-        _ title: String?,
-        _ items: [BookLibraryItem],
-        group: String? = nil,
-        showsImport: Bool
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            if let title {
-                VStack(alignment: .leading, spacing: 2) {
-                    if let group {
-                        Text(group)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(LampTheme.caption)
-                    }
-                    Text(title)
-                        .font(.title3.weight(.bold))
-                        .accessibilityAddTraits(.isHeader)
-                }
-            }
-            LazyVGrid(
-                columns: [GridItem(.adaptive(minimum: 150, maximum: 210), spacing: 20, alignment: .top)],
-                alignment: .leading,
-                spacing: 28
-            ) {
-                ForEach(items) { row(for: $0) }
-                // The library's last place is the way to add to it, named, as
-                // well as the toolbar's import button.
-                if showsImport {
-                    importTile
-                }
-            }
-        }
-    }
-
-    private var importTile: some View {
-        Button {
-            showingImporter = true
-        } label: {
-            VStack(alignment: .leading, spacing: 10) {
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .strokeBorder(LampTheme.caption.opacity(0.6), style: StrokeStyle(lineWidth: 1.5, dash: [6, 5]))
-                    .background(LampTheme.tileFill.opacity(0.5), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                    .aspectRatio(2 / 3, contentMode: .fit)
-                    .overlay {
-                        VStack(spacing: 10) {
-                            Image(systemName: "plus")
-                                .font(.system(size: 28, weight: .medium))
-                            Text("Import a Book")
-                                .font(.subheadline.weight(.semibold))
-                            Text(".lamp or JSON")
-                                .font(.caption)
-                                .foregroundStyle(LampTheme.caption)
-                        }
-                        .foregroundStyle(Color.primary.opacity(0.75))
-                    }
-                Text(" ")
-                    .font(.subheadline)
-                    .lineLimit(2, reservesSpace: true)
-                    .accessibilityHidden(true)
-            }
-        }
-        .buttonStyle(BookCoverButtonStyle())
-        .disabled(isImporting)
-        .accessibilityLabel("Import a Book")
-    }
-
-    private func row(for item: BookLibraryItem) -> some View {
-        Button {
-            selectedBook = item
-        } label: {
-            BookLibraryRow(item: item, position: positions[item.id], sectionTitle: sectionTitles[item.id])
-        }
-        .buttonStyle(BookCoverButtonStyle())
-    }
-
     /// Reads the shelf off the main actor: every book row, with its
     /// footnote and media JSON, from both databases is too much to fetch
     /// while the screen slides in.
     private func loadBooks() async {
         loadGeneration &+= 1
         let generation = loadGeneration
-        let (loaded, loadedGenres) = await Task.detached(priority: .userInitiated) {
+        let (shown, shownGenres) = (books, genres)
+        let (loaded, loadedGenres, changed) = await Task.detached(priority: .userInitiated) {
             var byID: [String: BookLibraryItem] = [:]
             if let bundled = try? BundledModuleDatabase.shared.getBookModules() {
                 for book in bundled {
@@ -296,16 +194,32 @@ struct BookLibraryView: View {
                     byID[book.id] = BookLibraryItem(book: book, isBundled: false)
                 }
             }
+            // Two books of one title in the same order every read, or an
+            // unchanged shelf would read as changed.
             let sorted = byID.values.sorted {
-                $0.book.title.localizedStandardCompare($1.book.title) == .orderedAscending
+                let order = $0.book.title.localizedStandardCompare($1.book.title)
+                return order == .orderedSame
+                    ? $0.book.id.utf8.lexicographicallyPrecedes($1.book.id.utf8)
+                    : order == .orderedAscending
             }
-            return (sorted, BundledModuleDatabase.shared.bookGenres())
+            let genres = BundledModuleDatabase.shared.bookGenres()
+            // Compared here, off the main actor: a book's whole row, its
+            // footnotes too, is compared.
+            let changed = !BookLibraryItem.sameShelf(sorted, shown) || genres != shownGenres
+            return (sorted, genres, changed)
         }.value
         // A read that a later one overtook would hide a book just imported.
         guard generation == loadGeneration else { return }
-        books = loaded
-        genres = loadedGenres
-        hasLoaded = true
+        // Only what changed: a sync pass's poll reloads the shelf every time
+        // the user database is written, nearly always to the same books, and
+        // setting them anew had the shelf laid out again under the reader's
+        // finger, which threw the scroll thousands of points back up.
+        if changed {
+            books = loaded
+            genres = loadedGenres
+            shelfRevision &+= 1
+        }
+        if !hasLoaded { hasLoaded = true }
         await loadPositions()
     }
 
@@ -320,8 +234,8 @@ struct BookLibraryView: View {
                     ?? (try? BundledModuleDatabase.shared.getBookSectionTitle(id: position.sectionID))
             }
         }.value
-        positions = saved
-        sectionTitles = titles
+        if saved != positions { positions = saved }
+        if titles != sectionTitles { sectionTitles = titles }
     }
 
     private func prepareBookImport(from url: URL) {
@@ -401,10 +315,189 @@ struct BookLibraryView: View {
     }
 }
 
-private struct BookLibraryItem: Identifiable {
+/// The shelves themselves, apart from the screen that holds them, and redrawn
+/// only when what they show changes. The screen is redrawn by much that isn't
+/// the shelves: its grouping is kept with the app's settings, so any setting
+/// a sync pass writes redraws it, as does the plan screen beneath it whenever
+/// the user database changes. Each redraw laid the shelves' lazy grids out
+/// again, and under a finger mid-scroll that threw the list thousands of
+/// points back up.
+private struct BookShelves: View, Equatable {
+    /// The screen's count of reloads that changed the books or genres.
+    let revision: Int
+    /// The search, or nil while there is none.
+    let query: String?
+    let books: [BookLibraryItem]
+    /// The books the search found, or nil while there is no search.
+    let found: [BookLibraryItem]?
+    let genres: [LampBookGenre]
+    let grouping: BookLibraryView.Grouping
+    let positions: [String: LampBookReadingPosition]
+    let sectionTitles: [String: String]
+    let isImporting: Bool
+    let onSelect: (BookLibraryItem) -> Void
+    let onImport: () -> Void
+
+    /// What is shown, by what it comes from: the books and genres by the
+    /// screen's revision of them and the search by its text, not compared
+    /// book by book on every redraw. The actions are the screen's and never
+    /// change what is shown.
+    static func == (lhs: BookShelves, rhs: BookShelves) -> Bool {
+        lhs.revision == rhs.revision && lhs.query == rhs.query
+            && lhs.grouping == rhs.grouping && lhs.positions == rhs.positions
+            && lhs.sectionTitles == rhs.sectionTitles && lhs.isImporting == rhs.isImporting
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 30) {
+            if let found {
+                shelf(nil, found, showsImport: false)
+            } else {
+                if !recentBooks.isEmpty {
+                    shelf("Continue Reading", recentBooks, showsImport: false)
+                }
+                genreShelves
+            }
+        }
+    }
+
+    /// The books read most recently: a way back into them once the library is
+    /// long enough that finding one means scrolling for it.
+    private var recentBooks: [BookLibraryItem] {
+        guard books.count > 3 else { return [] }
+        return books
+            .compactMap { item in positions[item.id].map { (item: item, readAt: $0.updatedAt) } }
+            .sorted { $0.readAt > $1.readAt }
+            .prefix(3)
+            .map(\.item)
+    }
+
+    /// The whole library, a shelf to each genre in the catalog's order with
+    /// its group named over the first of the group's genres, or one shelf.
+    /// While no book has a genre, as books installed before genres don't,
+    /// it is one shelf rather than a lone "Other Books".
+    @ViewBuilder
+    private var genreShelves: some View {
+        let sections = grouping == .genre
+            ? LampBookGenre.grouped(books, genre: { $0.book.genre }, catalog: genres)
+            : []
+        if sections.count > 1 || sections.first.map({ $0.group != nil }) == true {
+            ForEach(Array(sections.enumerated()), id: \.element.id) { index, section in
+                let opensGroup = section.group != nil && (index == 0 || sections[index - 1].group != section.group)
+                shelf(
+                    section.title,
+                    section.books,
+                    group: opensGroup ? section.group : nil,
+                    showsImport: index == sections.count - 1
+                )
+            }
+        } else {
+            shelf(recentBooks.isEmpty ? nil : "All Books", books, showsImport: true)
+        }
+    }
+
+    private func shelf(
+        _ title: String?,
+        _ items: [BookLibraryItem],
+        group: String? = nil,
+        showsImport: Bool
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if let title {
+                VStack(alignment: .leading, spacing: 2) {
+                    if let group {
+                        Text(group)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(LampTheme.caption)
+                    }
+                    Text(title)
+                        .font(.title3.weight(.bold))
+                        .accessibilityAddTraits(.isHeader)
+                }
+            }
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: 150, maximum: 210), spacing: 20, alignment: .top)],
+                alignment: .leading,
+                spacing: 28
+            ) {
+                ForEach(items) { row(for: $0) }
+                // The library's last place is the way to add to it, named, as
+                // well as the toolbar's import button.
+                if showsImport {
+                    importTile
+                }
+            }
+        }
+    }
+
+    private var importTile: some View {
+        Button {
+            onImport()
+        } label: {
+            VStack(alignment: .leading, spacing: 10) {
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .strokeBorder(LampTheme.caption.opacity(0.6), style: StrokeStyle(lineWidth: 1.5, dash: [6, 5]))
+                    .background(LampTheme.tileFill.opacity(0.5), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    .aspectRatio(2 / 3, contentMode: .fit)
+                    .overlay {
+                        VStack(spacing: 10) {
+                            Image(systemName: "plus")
+                                .font(.system(size: 28, weight: .medium))
+                            Text("Import a Book")
+                                .font(.subheadline.weight(.semibold))
+                            Text(".lamp or JSON")
+                                .font(.caption)
+                                .foregroundStyle(LampTheme.caption)
+                        }
+                        .foregroundStyle(Color.primary.opacity(0.75))
+                    }
+                Text(" ")
+                    .font(.subheadline)
+                    .lineLimit(2, reservesSpace: true)
+                    .accessibilityHidden(true)
+            }
+        }
+        .buttonStyle(BookCoverButtonStyle())
+        .disabled(isImporting)
+        .accessibilityLabel("Import a Book")
+    }
+
+    private func row(for item: BookLibraryItem) -> some View {
+        Button {
+            onSelect(item)
+        } label: {
+            BookLibraryRow(item: item, position: positions[item.id], sectionTitle: sectionTitles[item.id])
+        }
+        .buttonStyle(BookCoverButtonStyle())
+    }
+}
+
+private struct BookLibraryItem: Identifiable, Equatable {
     let book: BookModule
     let isBundled: Bool
     var id: String { book.id }
+
+    /// Whether two reads of the shelf hold the same books, to the byte where
+    /// a byte matters: an id and a cover's reference name files and URLs, and
+    /// search matches what a shelf shows, none of which two spellings that
+    /// compare equal as text reach alike.
+    static func sameShelf(_ a: [BookLibraryItem], _ b: [BookLibraryItem]) -> Bool {
+        a.count == b.count && zip(a, b).allSatisfy { x, y in x == y && x.sameBytes(as: y) }
+    }
+
+    private func sameBytes(as other: BookLibraryItem) -> Bool {
+        let mine: [String?] = [
+            book.id, book.title, book.subtitle, book.author, book.description,
+            book.tagsJson, book.coverMediaId, book.mediaJson,
+        ]
+        let theirs: [String?] = [
+            other.book.id, other.book.title, other.book.subtitle, other.book.author, other.book.description,
+            other.book.tagsJson, other.book.coverMediaId, other.book.mediaJson,
+        ]
+        return zip(mine, theirs).allSatisfy { m, t in
+            (m ?? "").utf8.elementsEqual((t ?? "").utf8)
+        }
+    }
 }
 
 /// A book on the shelf: its cover, then its title, author, and where the
