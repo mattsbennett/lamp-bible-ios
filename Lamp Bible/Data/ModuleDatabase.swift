@@ -4130,16 +4130,16 @@ class ModuleDatabase {
 
     /// Get all highlights for a set and chapter (all verses in the chapter)
     func getHighlights(setId: String, book: Int, chapter: Int) throws -> [HighlightEntry] {
-        try read { try Self.highlights(setId: setId, book: book, chapter: chapter, in: $0) }
+        try read { try Self.highlights(setIDs: [setId], book: book, chapter: chapter, in: $0) }
     }
 
-    static func highlights(setId: String, book: Int, chapter: Int, in db: Database) throws -> [HighlightEntry] {
+    static func highlights(setIDs: [String], book: Int, chapter: Int, in db: Database) throws -> [HighlightEntry] {
         // Calculate ref range for the chapter: BBCCC001 to BBCCC999
         let startRef = book * 1_000_000 + chapter * 1000 + 1
         let endRef = book * 1_000_000 + chapter * 1000 + 999
 
         return try HighlightEntry
-            .filter(Column("set_id") == setId)
+            .filter(setIDs.contains(Column("set_id")))
             .filter(Column("ref") >= startRef)
             .filter(Column("ref") <= endRef)
             .order(Column("ref"), Column("sc"))
@@ -4302,14 +4302,14 @@ class ModuleDatabase {
 
     /// Every set's themes
     func getAllHighlightThemes() throws -> [HighlightTheme] {
-        try dbQueue.read { db in
+        try read { db in
             try HighlightTheme.order(Column("name")).fetchAll(db)
         }
     }
 
     /// Get all themes for a highlight set
     func getHighlightThemes(setId: String) throws -> [HighlightTheme] {
-        try dbQueue.read { db in
+        try read { db in
             try HighlightTheme
                 .filter(Column("set_id") == setId)
                 .order(Column("style"), Column("color"))

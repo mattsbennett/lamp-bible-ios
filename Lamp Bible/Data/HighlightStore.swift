@@ -2,7 +2,7 @@ import Foundation
 import GRDB
 import LampModuleKit
 
-/// Read just the selected set's marks, even in a long plan reading.
+/// A set switch must draw its marks in the same turn as the tap.
 /// The old store still assigns a saved mark's ID synchronously.
 struct HighlightStore {
     let database: ModuleDatabase
@@ -15,25 +15,25 @@ struct HighlightStore {
     }
 
     @concurrent nonisolated func passage(
-        translation: String, chapters: [HighlightManager.Chapter], activeSetId: String?
+        translation: String, chapters: [HighlightManager.Chapter]
     ) async throws -> Passage {
         let result = try database.read { db in
             let sets = try ModuleDatabase.highlightSets(forTranslation: translation, in: db)
             var passage = Passage(sets: sets)
-            guard let active = sets.first(where: { LampExactID.same($0.id, activeSetId) }) ?? sets.first
-            else { return passage }
+            guard !sets.isEmpty else { return passage }
+            let ids = sets.map(\.id)
             if !chapters.isEmpty {
-                var grouped: [Int: [HighlightEntry]] = [:]
+                // An empty set is cached too, so its first edit draws immediately.
+                for id in ids { passage.marks[LampExactID(id)] = [:] }
                 for chapter in chapters {
                     let rows = try ModuleDatabase.highlights(
-                        setId: active.id, book: chapter.book, chapter: chapter.chapter, in: db
+                        setIDs: ids, book: chapter.book, chapter: chapter.chapter, in: db
                     )
-                    for row in rows { grouped[row.ref, default: []].append(row) }
+                    for row in rows {
+                        passage.marks[LampExactID(row.setId), default: [:]][row.ref, default: []].append(row)
+                    }
                 }
-                passage.marks[LampExactID(active.id)] = grouped
             }
-            // The picker can edit any set's themes without selecting it.
-            let ids = sets.map(\.id)
             let themes = try HighlightTheme.filter(ids.contains(Column("set_id")))
                 .order(Column("style"), Column("color")).fetchAll(db)
             passage.themes = Dictionary(grouping: themes) { LampExactID($0.setId) }
@@ -46,6 +46,7 @@ struct HighlightStore {
     @concurrent nonisolated func marks(setId: String, refs: Set<Int>) async throws -> [Int: [HighlightEntry]] {
         var result: [Int: [HighlightEntry]] = [:]
         for ref in refs { result[ref] = try database.getHighlights(setId: setId, ref: ref) }
+        await afterRead()
         return result
     }
 

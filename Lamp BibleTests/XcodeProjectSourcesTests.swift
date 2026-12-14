@@ -121,22 +121,57 @@ final class XcodeProjectSourcesTests: XCTestCase {
 
     // Check the transaction, not just the file. The same files also write
     // unrelated kinds. Keep the few shared helpers and pre-claim migrations
-    // below pinned to their current number of statements.
+    // below pinned to the exact matches, in order.
     func testPersonalWritesCheckTheClaimInTheirTransaction() throws {
         let files = try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared")
         for file in files {
             let text = try String(contentsOf: file, encoding: .utf8)
-            guard text.range(of: #"(?i)\b(insert|update|delete|replace)\b|\bdb\b|\.\s*delete(?:One|All)\b|"\s*\+"#,
+            guard text.range(of: #"(?i)\b(insert|update|delete|replace)\b|\bdb\b|\.\s*delete(?:One|All)\b|"\s*\+|\.\s*(?:appending|joined)\b|\bformat\s*:"#,
                              options: .regularExpression) != nil else { continue }
             let source = try strippingTrivia(text, keepingStrings: true)
             XCTAssertEqual(try personalWriteBypasses(source, file.lastPathComponent), [], file.lastPathComponent)
         }
     }
 
+    // Fold common literal SQL builders before checking the target. This is
+    // a source guard, not data flow analysis. It follows the connection
+    // named db and cannot resolve aliases or values built in other statements.
+    private func foldingSQLLiterals(_ text: String) throws -> String {
+        let source = NSMutableString(string: text)
+        let literal = #""(?:\\.|[^"\\\r\n])*""#
+        let list = #"\#(literal)(?:\s*,\s*\#(literal))*"#
+        let builders = try NSRegularExpression(pattern: [
+            #"\[\s*(\#(list))\s*,?\s*\]\s*\.\s*joined\s*\(\s*(?:separator:\s*(\#(literal)))?\s*\)"#,
+            #"\bString\s*\(\s*format:\s*(\#(literal))\s*,\s*(\#(list))"#,
+        ].joined(separator: "|"))
+        let range = NSRange(text.startIndex..., in: text)
+        for match in builders.matches(in: text, range: range).reversed() {
+            func value(_ index: Int) -> String {
+                let range = match.range(at: index)
+                return range.location == NSNotFound ? "" : source.substring(with: range)
+            }
+            let joined = match.range(at: 1).location != NSNotFound
+            let parts = try capture(literal, in: value(joined ? 1 : 4)).map { String($0[0].dropFirst().dropLast()) }
+            if joined {
+                let separator = value(2).dropFirst().dropLast()
+                source.replaceCharacters(in: match.range, with: "\"" + parts.joined(separator: String(separator)) + "\"")
+            } else {
+                var format = value(3)
+                for part in parts {
+                    guard let slot = format.range(of: "%@") else { break }
+                    format.replaceSubrange(slot, with: part)
+                }
+                source.replaceCharacters(in: match.range, with: format)
+            }
+        }
+        return (source as String)
+            .replacingOccurrences(of: #"\.\s*appending\s*\(\s*(\#(literal))\s*\)"#,
+                                  with: " + $1", options: .regularExpression)
+            .replacingOccurrences(of: #""\s*\+\s*""#, with: "", options: .regularExpression)
+    }
+
     private func personalWriteBypasses(_ text: String, _ file: String) throws -> [String] {
-        // Join adjacent SQL literals. This guard follows the app's spelling
-        // of the connection (db), not arbitrary aliases or built-up SQL.
-        let source = text.replacingOccurrences(of: #""\s*\+\s*""#, with: "", options: .regularExpression)
+        let source = try foldingSQLLiterals(text)
         let tables = [
             "modules", "note_entries", "devotional_entries", "devotional_media",
             "devotional_subscriptions", "devotional_publications", "devotional_collection_changes",
@@ -149,7 +184,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
         let target = #"(?:(?:\#(tables.joined(separator: "|")))\b|\\\([^)]+\)|"\s*\+\s*\w+)"#
         let sql = #"(?i:\b\#(verb)\s+\\?\#(schema)\\?\#(quote)\#(target))"#
         let receiver = #"(?:\bTable\s*\(\s*"\w+"\s*\)|\b\w+|\))?"#
-        let records = receiver + #"\s*\.\s*(?:insert|save|update|upsert|updateChanges|delete|deleteOne|deleteAll|updateAll)\s*\(\s*db\b"#
+        let records = #"(?:\#(receiver)\s*\.\s*|\b)(?:insert|inserted|save|saved|update|upsert|(?:insert|upsert|update)AndFetch|updateChanges|delete|deleteOne|deleteAll|updateAll)\s*\(\s*db\b"#
         // Keep the type-based deletes visible even with a differently named connection.
         let deletes = #"\b(?:Module|NoteEntry|DevotionalEntry|DevotionalSubscription|DevotionalPublication|HighlightSet|HighlightEntry|HighlightTheme)\s*\.\s*delete(?:One|All)\s*\("#
         let ledger = #"\b(?:LampPersonalLedgerStore\s*\.\s*\w+|recordPersonalPresence|recordPersonalDeletion)\s*\(\s*db\b(?:\s*,\s*\.?\w+)?"#
@@ -198,8 +233,9 @@ final class XcodeProjectSourcesTests: XCTestCase {
 
         // Stop at the closing brace at the opening line's indent. A second
         // write in the same function needs its own check.
-        func allow(_ start: String, count: Int? = nil, after check: String? = nil, kind: String? = nil) throws {
-            let scope = try NSRegularExpression(pattern: #"(?ms)^( *+)\#(start).*?^\1\}"#)
+        func allow(_ start: String, _ expected: [String]? = nil, after check: String? = nil, kind: String? = nil) throws {
+            let opening = expected == nil ? start : NSRegularExpression.escapedPattern(for: start) + #"(?!\w)"#
+            let scope = try NSRegularExpression(pattern: #"(?ms)^( *+)\#(opening).*?^\1\}"#)
             for match in scope.matches(in: source, range: range) {
                 var allowed = match.range
                 if let check {
@@ -208,7 +244,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
                     allowed = NSRange(location: NSMaxRange(marker), length: NSMaxRange(allowed) - NSMaxRange(marker))
                 }
                 let inside = remaining.filter { NSLocationInRange($0.location, allowed) }
-                if let count, inside.count != count { continue }
+                if let expected, inside.map({ code.substring(with: $0) }) != expected { continue }
                 let owner = match.numberOfRanges == 3 ? code.substring(with: match.range(at: 2)) : kind
                 remaining.removeAll { write in
                     guard inside.contains(write) else { return false }
@@ -219,10 +255,12 @@ final class XcodeProjectSourcesTests: XCTestCase {
         }
         try allow(#"[^\n]*?\btry (?:\w+\.)?writePersonal\((\.notes|\.devotional|\.highlights|type|module\.type)\) \{ db in[ \t]*\n"#)
         if file == "UserDatabase.swift" {
-            for name in ["updateSettings", "addCompletedReading", "removeCompletedReading"] {
-                try allow("func " + name + #"\b"#, count: 1)
-            }
-            try allow("func applyPlanProgress", count: 3)
+            try allow("func updateSettings", ["settings.save(db"])
+            try allow("func addCompletedReading", ["reading.insert(db"])
+            try allow("func removeCompletedReading", ["CompletedReading.deleteOne(db"])
+            try allow("func applyPlanProgress", [
+                ").save(db", "CompletedReading.deleteAll(db", "settings.save(db"
+            ])
         }
         if file == "PersonalConversionPreflight.swift" {
             // The preflight only reads one ledger entry.
@@ -230,71 +268,166 @@ final class XcodeProjectSourcesTests: XCTestCase {
         }
         if file == "ModuleDatabase.swift" {
             // GRDB writes to other kinds, settings and the file manifest.
-            for name in [
-                "saveCommentaryBook", "saveCommentaryUnit", "saveCommentarySeries", "deleteCommentarySeries",
-                "saveDictionaryEntry", "importDictionaryEntries", "importCommentaryBook", "importCommentaryUnits",
-                "saveTranslation", "deleteTranslation", "saveTranslationBook", "saveTranslationVerse",
-                "saveTranslationHeading", "savePlan", "savePlanDays", "deletePlan", "saveQuizModule",
-                "deleteQuizModule", "importQuizQuestions", "clearPendingManifestChanges"
-            ] {
-                try allow("func " + name + #"\b"#, count: 1)
-            }
-            for name in ["importPlan", "recordSyncUpload", "recordSyncLocalDeletion", "saveLibraryRecords"] {
-                try allow("func " + name + #"\b"#, count: 2)
-            }
-            try allow("func importTranslation", count: 4)
-            try allow("static func carryPendingSyncToFormatFourPaths", count: 2)
-            try allow("private static func saveNote", count: 3, kind: ".notes")
-            try allow("private static func recordNoteDeletion", count: 1, kind: ".notes")
-            try allow("private static func deleteRecordingHighlights", count: 2, kind: ".highlights")
-            try allow("static func recordWritingDeletion", count: 1,
-                      after: "try requireUnclaimed(.devotional, in: db)", kind: ".devotional")
-            for name in ["recordPersonalPresence", "recordPersonalDeletion"] {
-                try allow("static func " + name, count: 1, after: "try requireUnclaimed(owner(of: kind), in: db)")
-            }
+            try allow("func saveCommentaryBook", ["book.save(db"])
+            try allow("func saveCommentaryUnit", ["unit.save(db"])
+            try allow("func saveCommentarySeries", ["series.save(db"])
+            try allow("func deleteCommentarySeries", ["CommentarySeries.deleteOne(db"])
+            try allow("func saveDictionaryEntry", ["entry.save(db"])
+            try allow("func importDictionaryEntries", ["entry.save(db"])
+            try allow("func importCommentaryBook", ["book.save(db"])
+            try allow("func importCommentaryUnits", ["unit.save(db"])
+            try allow("func saveTranslation", ["translation.save(db"])
+            try allow("func deleteTranslation", ["TranslationModule.deleteOne(db"])
+            try allow("func saveTranslationBook", ["book.save(db"])
+            try allow("func saveTranslationVerse", ["verse.save(db"])
+            try allow("func saveTranslationHeading", ["heading.save(db"])
+            try allow("func savePlan", ["plan.save(db"])
+            try allow("func savePlanDays", ["day.save(db"])
+            try allow("func deletePlan", ["Plan.deleteOne(db"])
+            try allow("func saveQuizModule", ["module.save(db"])
+            try allow("func deleteQuizModule", ["QuizModule.deleteOne(db"])
+            try allow("func importQuizQuestions", ["question.insert(db"])
+            try allow("func clearPendingManifestChanges", ["DELETE FROM sync_pending_manifest_changes"])
+            try allow("func importPlan", ["plan.save(db", "day.save(db"])
+            try allow("func recordSyncUpload", [").save(db", ").save(db"])
+            try allow("func recordSyncLocalDeletion", ["SyncFileRecord.deleteOne(db", ").save(db"])
+            try allow("func saveLibraryRecords", ["row.delete(db", "row.save(db"])
+            try allow("func importTranslation", [
+                "translation.insert(db", "book.insert(db", "verse.insert(db", "heading.insert(db"
+            ])
+            try allow("static func carryPendingSyncToFormatFourPaths", [
+                "SyncPendingManifestChange.deleteOne(db", "carried.save(db"
+            ])
+            try allow("private static func saveNote", [
+                "LampPersonalLedgerStore.saveHeld(\n            db, .note", "written.insert(db",
+                "written.save(db"
+            ], kind: ".notes")
+            try allow("private static func recordNoteDeletion", [
+                "LampPersonalLedgerStore.recordDeletion(\n            db, .note"
+            ], kind: ".notes")
+            try allow("private static func deleteRecordingHighlights", [
+                "entry.delete(db", "recordPersonalDeletion(db, .highlight"
+            ], kind: ".highlights")
+            try allow("static func recordWritingDeletion", [
+                "LampPersonalLedgerStore.recordDeletion(\n            db, .devotional"
+            ], after: "try requireUnclaimed(.devotional, in: db)", kind: ".devotional")
+            try allow("static func recordPersonalPresence", [
+                "LampPersonalLedgerStore.recordSave(db, kind"
+            ], after: "try requireUnclaimed(owner(of: kind), in: db)")
+            try allow("static func recordPersonalDeletion", [
+                "LampPersonalLedgerStore.recordDeletion(db, kind"
+            ], after: "try requireUnclaimed(owner(of: kind), in: db)")
             // These migrations and their helpers ran before v49 created library_claims.
-            try allow("var migrator:", count: 16)
-            try allow("static func nameCollectionNotesAsTheMacDoes", count: 1, after: "try requireUnclaimed(.notes, in: db)")
-            try allow("static func nameRemainingCollectionNotesAsTheMacDoes", count: 2, after: "try requireUnclaimed(.notes, in: db)")
-            try allow("static func settleCollectionNoteNames", count: 4, after: "try requireUnclaimed(.notes, in: db)")
-            try allow("static func carryPresenceToCollectionNames", count: 1, after: "try requireUnclaimed(.notes, in: db)")
-            try allow("static func nameHighlightSetsAsTheMacDoes", count: 8, after: "try requireUnclaimed(.highlights, in: db)")
-            try allow("static func nameWritingCollectionAsFormatFourDoes", count: 3, after: "try requireUnclaimed(.devotional, in: db)")
-            try allow("static func moveHighlightLedgerKeys", count: 2, after: "try requireUnclaimed(.highlights, in: db)")
-            try allow("private static func deleteModule", count: 3, after: "try requireUnclaimedModule(id, in: db)")
-            try allow("static func deleteAllEntriesForModule", count: 4, after: "try requireUnclaimedModule(moduleId, in: db)")
-            try allow("func clearPendingModulePublication", count: 1, after: "try Self.requireUnclaimedModule(moduleId, in: db)")
-            try allow("func resetPersonalModule", count: 3, after: "try Self.requireUnclaimedModule(moduleId, in: db)")
-            try allow("func wipeAllSyncableData", count: 8, after: "try Self.requireUnclaimed(kind, in: db)")
-            try allow("func mergePersonalDeletionLedger", count: 1, after: "try Self.requireUnclaimed(Self.owner(of: kind), in: db)")
-            try allow("func applyPersonalDeletionLedger", count: 7, after: "try Self.requireUnclaimed(kind, in: db)")
-            try allow("private static func markPendingModulePublication", count: 1, after: "try requireUnclaimedModule(moduleId, in: db)")
+            try allow("var migrator:", [
+                "UPDATE modules", "UPDATE modules", "UPDATE modules", "UPDATE modules", "UPDATE modules",
+                "UPDATE note_entries", "UPDATE note_entries", "DELETE FROM modules", "UPDATE note_entries",
+                "UPDATE modules", "INSERT INTO devotional_entries", "UPDATE modules",
+                "INSERT INTO \\(index.name)", "INSERT INTO devotional_collection_changes",
+                "INSERT INTO devotional_collection_changes", "INSERT INTO devotional_collection_changes"
+            ])
+            try allow("static func nameCollectionNotesAsTheMacDoes", [
+                "UPDATE note_entries"
+            ], after: "try requireUnclaimed(.notes, in: db)")
+            try allow("static func nameRemainingCollectionNotesAsTheMacDoes", [
+                "INSERT INTO personal_sync_ledger", "UPDATE note_entries"
+            ], after: "try requireUnclaimed(.notes, in: db)")
+            try allow("static func settleCollectionNoteNames", [
+                "UPDATE note_entries", "DELETE FROM note_entries", "INSERT INTO personal_sync_ledger",
+                "DELETE FROM personal_sync_ledger"
+            ], after: "try requireUnclaimed(.notes, in: db)")
+            try allow("static func carryPresenceToCollectionNames", [
+                "INSERT INTO personal_sync_ledger"
+            ], after: "try requireUnclaimed(.notes, in: db)")
+            try allow("static func nameHighlightSetsAsTheMacDoes", [
+                "UPDATE highlight_sets", "UPDATE highlight_themes", "DELETE FROM highlights",
+                "DELETE FROM highlight_themes", "DELETE FROM highlight_sets", "UPDATE highlight_sets",
+                "UPDATE highlights", "UPDATE highlight_themes"
+            ], after: "try requireUnclaimed(.highlights, in: db)")
+            try allow("static func nameWritingCollectionAsFormatFourDoes", [
+                "INSERT INTO modules", "UPDATE \\(table)", "DELETE FROM modules"
+            ], after: "try requireUnclaimed(.devotional, in: db)")
+            try allow("static func moveHighlightLedgerKeys", [
+                "INSERT INTO personal_sync_ledger", "DELETE FROM personal_sync_ledger"
+            ], after: "try requireUnclaimed(.highlights, in: db)")
+            try allow("private static func deleteModule", [
+                "DELETE FROM sync_pending_module_conflicts", "DELETE FROM sync_pending_module_publications",
+                "Module.deleteOne(db"
+            ], after: "try requireUnclaimedModule(id, in: db)")
+            try allow("static func deleteAllEntriesForModule", [
+                "DELETE FROM devotional_entries", "DELETE FROM note_entries", "DELETE FROM highlights",
+                "DELETE FROM highlight_sets"
+            ], after: "try requireUnclaimedModule(moduleId, in: db)")
+            try allow("func clearPendingModulePublication", [
+                "DELETE FROM sync_pending_module_publications"
+            ], after: "try Self.requireUnclaimedModule(moduleId, in: db)")
+            try allow("func resetPersonalModule", [
+                "recordNoteDeletion(db", "DELETE FROM note_entries", "DELETE FROM devotional_entries"
+            ], after: "try Self.requireUnclaimedModule(moduleId, in: db)")
+            try allow("func wipeAllSyncableData", [
+                "DELETE FROM sync_pending_module_conflicts", "DELETE FROM sync_pending_module_publications",
+                "DELETE FROM note_entries", "DELETE FROM devotional_entries", "DELETE FROM highlights",
+                "DELETE FROM highlight_themes", "DELETE FROM highlight_sets", "UPDATE modules"
+            ], after: "try Self.requireUnclaimed(kind, in: db)")
+            try allow("func mergePersonalDeletionLedger", [
+                "INSERT INTO personal_sync_ledger"
+            ], after: "try Self.requireUnclaimed(Self.owner(of: kind), in: db)")
+            try allow("func applyPersonalDeletionLedger", [
+                "DELETE FROM \\(table)", "DELETE FROM highlights", "DELETE FROM highlight_themes",
+                "DELETE FROM highlight_sets", "entry.delete(db", "theme.delete(db",
+                "INSERT OR REPLACE INTO sync_pending_module_publications"
+            ], after: "try Self.requireUnclaimed(kind, in: db)")
+            try allow("private static func markPendingModulePublication", [
+                "INSERT OR REPLACE INTO sync_pending_module_publications"
+            ], after: "try requireUnclaimedModule(moduleId, in: db)")
             // The dynamic targets here are search indexes.
-            try allow("static func acrossABulkImport", count: 1)
-            try allow("func installTriggers", count: 4)
-            try allow("static func repair", count: 1)
-            try allow("private static func rebuildBySwapping", count: 2)
-            try allow("static func upgrade", count: 2)
+            try allow("static func acrossABulkImport", ["INSERT INTO \\(index.name)"])
+            try allow("func installTriggers", [
+                "INSERT INTO \\(target)", "INSERT INTO \\(target)", "INSERT INTO \\(target)",
+                "INSERT INTO \\(target)"
+            ])
+            try allow("static func repair", ["INSERT INTO \\(index.name)"])
+            try allow("private static func rebuildBySwapping", [
+                "INSERT INTO \\(fresh)", "INSERT INTO \\(fresh)"
+            ])
+            try allow("static func upgrade", ["INSERT INTO \\(index.name)", "INSERT INTO \\(index.name)"])
         }
         if file == "ModuleRebuild.swift" {
             // The destination here is an empty compiled file.
-            try allow("private static func copyCommentary", count: 1)
-            try allow("private static func insert", count: 1)
+            try allow("private static func copyCommentary", ["INSERT INTO main.\\(table)"])
+            try allow("private static func insert", [
+                "INSERT INTO main.\\(shape.table.quotedDatabaseIdentifier)"
+            ])
         }
         if file == "ModuleSyncManager.swift" {
-            try allow("private func saveEditableReconciliation", count: 5, after: "try ModuleDatabase.requireUnclaimedModule(module.id, in: db)")
+            try allow("private func saveEditableReconciliation", [
+                "module.save(db", "entry.insert(db", "INSERT OR REPLACE INTO sync_pending_module_publications",
+                "DELETE FROM sync_pending_module_conflicts", "INSERT INTO sync_pending_module_conflicts"
+            ], after: "try ModuleDatabase.requireUnclaimedModule(module.id, in: db)")
             // ATTACH precedes BEGIN. All three helpers and their dynamic
             // copier run between the claim check and COMMIT.
             let transaction = try XCTUnwrap(capture(
                 #"BEGIN IMMEDIATE TRANSACTION"\)\s+try ModuleDatabase.requireUnclaimed\(type, in: db\).*?try db.execute\(sql: "COMMIT"\)"#,
                 in: source, acrossLines: true
             ).first?[0])
-            for (name, count) in [("prepareModuleReplacement", 4), ("copySQLiteModuleRows", 5), ("saveImportedModuleMetadata", 3)] {
-                XCTAssertTrue(transaction.contains("try \(name)("))
-                try allow("private func " + name, count: count)
-            }
+            let calls = try capture(#"try (prepareModuleReplacement|copySQLiteModuleRows|saveImportedModuleMetadata)\("#,
+                                    in: transaction).map { $0[1] }
+            XCTAssertEqual(calls, ["prepareModuleReplacement", "copySQLiteModuleRows", "saveImportedModuleMetadata"])
+            // In prepareModuleReplacement, deleteAllEntriesForModule checks
+            // the previous owner before commentary deletes pending rows or
+            // the module. The incoming type check alone cannot protect them.
+            try allow("private func prepareModuleReplacement", [
+                "DELETE FROM sync_pending_module_conflicts", "DELETE FROM sync_pending_module_publications",
+                "Module.deleteOne(db", ").insert(db"
+            ], after: "try ModuleDatabase.deleteAllEntriesForModule(moduleId: id, in: db)")
+            try allow("private func copySQLiteModuleRows", [
+                "INSERT OR REPLACE INTO modules", "INSERT OR REPLACE INTO modules",
+                "INSERT OR REPLACE INTO modules", "INSERT INTO highlight_sets", "INSERT INTO highlights"
+            ])
+            try allow("private func saveImportedModuleMetadata", [
+                ").save(db", "UPDATE modules", ").save(db"
+            ])
             XCTAssertTrue(source.contains("try ModuleDatabase.requireUnclaimed(kind, in: db)\n        try copyRows("))
-            try allow("private static func copyRows", count: 1)
+            try allow("private static func copyRows", ["INSERT INTO \\(destination)"])
         }
         return remaining.map { code.substring(with: $0) }
     }
@@ -317,11 +450,38 @@ final class XcodeProjectSourcesTests: XCTestCase {
             }
             """#
         XCTAssertEqual(try personalWriteBypasses(sample, "AnotherStore.swift").count, 9)
-        for call in ["entry.save", "entry.update", "entry.upsert", "entry.updateChanges", "entry.delete",
+        for call in ["entry.inserted", "entry.saved", "entry.insertAndFetch", "entry.upsertAndFetch",
+                     "entry.updateAndFetch", "insert", "entry.save", "entry.update", "entry.upsert", "entry.updateChanges", "entry.delete",
                      "request.deleteAll", "request.updateAll", #"Table("highlights").deleteAll"#,
                      "LampPersonalLedgerStore.recordSave"] {
             XCTAssertEqual(try personalWriteBypasses("try \(call)(db, .note, key)", "New.swift").count, 1, call)
         }
+    }
+
+    func testPersonalWriteGuardChecksBuiltSQL() throws {
+        let sql = #"""
+            String(format: "DELETE FROM %@ WHERE id = ?", "note_entries")
+            "UPDATE ".appending("highlight_sets SET name = ?")
+            "DELETE ".appending("FROM ").appending("note_entries")
+            ["INSERT", "INTO", "devotional_entries"].joined(separator: " ")
+            ["DELETE FROM high", "lights"].joined()
+            ["DELETE FROM ", "quiz_questions"].joined()
+            """#
+        XCTAssertEqual(try personalWriteBypasses(sql, "New.swift"), [
+            "DELETE FROM note_entries", "UPDATE highlight_sets", "DELETE FROM note_entries",
+            "INSERT INTO devotional_entries", "DELETE FROM highlights"
+        ])
+    }
+
+    func testPersonalWriteGuardRejectsEqualCountSubstitution() throws {
+        let original = """
+            func savePlan() {
+                try plan.save(db)
+            }
+            """
+        XCTAssertEqual(try personalWriteBypasses(original, "ModuleDatabase.swift"), [])
+        let swapped = original.replacingOccurrences(of: "plan.save(db)", with: "entry.insert(db)")
+        XCTAssertEqual(try personalWriteBypasses(swapped, "ModuleDatabase.swift"), ["entry.insert(db"])
     }
 
     func testPersonalWriteGuardChecksSharedTablesBeforeEachWrite() throws {
