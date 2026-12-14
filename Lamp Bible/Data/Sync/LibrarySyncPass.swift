@@ -2113,27 +2113,35 @@ extension LibrarySyncPass {
         // A one-time search index rebuild may be running on its own
         // connection, and this pass writes the content it indexes.
         await SearchIndexMaintenance.waitUntilFinished()
-        let modules = ModuleSyncManager.shared
+        return try await withPassGate(ModuleSyncManager.shared, schedule: { schedule(on: storage, after: 0) }) {
+            var pass = LibrarySyncPass(storage: storage, source: storage.librarySource)
+            pass.makeParticipants = { bundle, versions in
+                try UserSettingsSyncManager.shared.bundleParticipants(
+                    for: bundle, versions: versions.map(\.bundle), storage: storage
+                )
+            }
+            // Only WebDAV ever held the archive; a folder library has none.
+            let archiveRevision = storage is WebDAVModuleStorage && !isInUse(at: storage)
+                ? knownArchiveRevision() : nil
+            // Every pass, scheduled and polled ones too, says whether it got as
+            // far as checking the library's files, for the missing-module marks.
+            SyncCoordinator.shared.libraryCheckStarted(source: pass.source)
+            return try await pass.runIfMigrated(conversion: .live, knownArchiveRevision: archiveRevision)
+        }
+    }
+
+    // The conversion is part of the pass. Even an overrun must finish
+    // before a queued refresh can open the same library for installation.
+    static func withPassGate<Result>(
+        _ modules: ModuleSyncManager, schedule: () -> Void, run: () async throws -> Result
+    ) async throws -> Result {
         guard !modules.isSyncing else {
             passAgain = true
             throw SyncError.alreadyRunning
         }
         takeGate(modules)
-        defer { releaseGate(modules) { schedule(on: storage, after: 0) } }
-
-        var pass = LibrarySyncPass(storage: storage, source: storage.librarySource)
-        pass.makeParticipants = { bundle, versions in
-            try UserSettingsSyncManager.shared.bundleParticipants(
-                for: bundle, versions: versions.map(\.bundle), storage: storage
-            )
-        }
-        // Only WebDAV ever held the archive; a folder library has none.
-        let archiveRevision = storage is WebDAVModuleStorage && !isInUse(at: storage)
-            ? knownArchiveRevision() : nil
-        // Every pass, scheduled and polled ones too, says whether it got as
-        // far as checking the library's files, for the missing-module marks.
-        SyncCoordinator.shared.libraryCheckStarted(source: pass.source)
-        return try await pass.runIfMigrated(conversion: .live, knownArchiveRevision: archiveRevision)
+        defer { releaseGate(modules, schedule: schedule) }
+        return try await run()
     }
 
     // Keep the same pass and conversion wiring for a fixture with its own
