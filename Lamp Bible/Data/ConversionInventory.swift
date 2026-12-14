@@ -137,17 +137,26 @@ enum ConversionInventory {
         case .translation:
             // Compact files expose these names as TEMP views. A shared
             // file can omit a child table entirely when it has no rows.
-            func counts(_ db: Database) throws -> [Int] {
-                guard try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM translations WHERE id = ? COLLATE BINARY",
-                                       arguments: [id]) == 1 else { throw LibraryConversion.Failure.counts }
+            func counts(_ db: Database, wholeFile: Bool) throws -> [Int] {
+                func count(_ table: String, owner: String) throws -> Int {
+                    let scoped = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM \(table) WHERE \(owner) = ? COLLATE BINARY",
+                                                  arguments: [id]) ?? 0
+                    if wholeFile, try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM \(table)") != scoped {
+                        throw LibraryConversion.Failure.counts
+                    }
+                    return scoped
+                }
+                guard try count("translations", owner: "id") == 1 else { throw LibraryConversion.Failure.counts }
                 return try ["translation_books", "translation_verses", "translation_headings"].map { table in
                     guard try db.tableExists(table) || db.viewExists(table) else { return 0 }
-                    return try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM \(table) WHERE translation_id = ? COLLATE BINARY",
-                                            arguments: [id]) ?? 0
+                    return try count(table, owner: "translation_id")
                 }
             }
-            let expected = try database.read(counts)
-            guard try phone.read(moduleID: id, kind: kind, counts) == expected else { throw LibraryConversion.Failure.counts }
+            let expected = try database.read { try counts($0, wholeFile: false) }
+            try phone.read(moduleID: id, kind: kind) { db in
+                let shared = try db.tableExists("translations", in: "main") || db.viewExists("translations", in: "main")
+                guard try counts(db, wholeFile: shared) == expected else { throw LibraryConversion.Failure.counts }
+            }
         case .book:
             let count = try database.read { try BookSection.filter(Column("module_id") == id).fetchCount($0) }
             try phone.read(moduleID: id, kind: .book) { db in

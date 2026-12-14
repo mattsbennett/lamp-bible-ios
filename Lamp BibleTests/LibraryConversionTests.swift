@@ -152,16 +152,16 @@ final class LibraryConversionTests: XCTestCase {
     func testTranslationFingerprintIncludesEveryTableAndOnlyThisTranslation() async throws {
         let store = try UserModulesFixture.settled(in: self)
         try store.write { db in
-            func fingerprint() throws -> String {
-                try ConversionInventory.fingerprint(.translation, id: "HEB1", in: db)
+            func fingerprint(_ id: String = "HEB1") throws -> String {
+                try ConversionInventory.fingerprint(.translation, id: id, in: db)
             }
+            try UserModulesFixture.addTranslation("Café", in: db)
             let original = try fingerprint()
-            try db.execute(sql: """
-                INSERT INTO translations(id, name, abbreviation, language) VALUES ('other', 'Test', 'T', 'en');
-                INSERT INTO translation_verses(translation_id, ref, book, chapter, verse, text)
-                VALUES ('other', 1001001, 1, 1, 1, 'Beginning');
-                """)
+            let composed = try fingerprint("Café")
+            try UserModulesFixture.addTranslation("heb1", in: db)
+            try UserModulesFixture.addTranslation("Cafe\u{301}", in: db)
             XCTAssertEqual(try fingerprint(), original)
+            XCTAssertEqual(try fingerprint("Café"), composed)
             for sql in [
                 "UPDATE translations SET versification_mappings = NULL WHERE id = 'HEB1'",
                 "UPDATE translations SET file_hash = 'new' WHERE id = 'HEB1'",
@@ -231,6 +231,17 @@ final class LibraryConversionTests: XCTestCase {
                 XCTFail("Rebuilt a bundled row as a user file")
             }
         } catch ModuleRebuild.Failure.missingModule("HEB1") {}
+    }
+
+    func testHeadingAloneRequiresItsTranslationBook() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        try store.write { try $0.execute(sql: "UPDATE translation_headings SET book = 2 WHERE translation_id = 'HEB1'") }
+        XCTAssertEqual(try translationCheck(store, source: nil).missingColumn, "translation_books")
+        do {
+            try await ModuleRebuild.withDatabase(kind: .translation, moduleID: "HEB1", from: store.fileURL) { _ in
+                XCTFail("Rebuilt a heading without its book")
+            }
+        } catch ModuleRebuild.Failure.notRebuildable(.translation, "HEB1", "translation_books") {}
     }
 
     func testMissingTranslationBookBlocksOnlyRebuilds() async throws {
