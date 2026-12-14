@@ -98,7 +98,9 @@ final class CommentaryLinkReadTests: XCTestCase {
 
     /// The read in the user's database, inside a read of it.
     private static func read(_ link: LampApplicationLink, in db: Database) throws -> CommentaryLinkOpening? {
-        try CommentaryLinkRead.read(link, fontSize: 17, in: db, books: ModuleDatabase.commentaryBook(moduleID:bookNumber:in:))
+        try CommentaryLinkRead.read(link, fontSize: 17, in: db, books: {
+            try CommentaryRows.book(moduleID: $0, bookNumber: $1, in: $2)
+        })
     }
 
     private static func read(_ link: LampApplicationLink) throws -> CommentaryLinkOpening? {
@@ -221,7 +223,7 @@ final class CommentaryLinkReadTests: XCTestCase {
             let series = try XCTUnwrap(note.book.seriesFull, id)
             func rows(_ chapters: CommentaryPanelChapters) throws -> [CommentaryPanelRow] {
                 let content = try XCTUnwrap(
-                    try ModuleDatabase.shared.commentaryPanelPages(seriesFull: series, bookNumber: 43, chapters: chapters), id
+                    try ModuleDatabase.shared.commentaries.commentaryPanelPages(seriesFull: series, bookNumber: 43, chapters: chapters), id
                 )
                 return try CommentaryPanelPages.rows(content, fontSize: 17)
             }
@@ -280,7 +282,7 @@ final class CommentaryLinkReadTests: XCTestCase {
         let request = CommentaryPanelRequest.shown(series: series, reader: reader, away: away, fontSize: 16)
         XCTAssertEqual(request.chapters, .numbered(2...2))
         let content = try XCTUnwrap(
-            try ModuleDatabase.shared.commentaryPanelPages(seriesFull: series, bookNumber: request.book, chapters: request.chapters)
+            try ModuleDatabase.shared.commentaries.commentaryPanelPages(seriesFull: series, bookNumber: request.book, chapters: request.chapters)
         )
         let rows = try CommentaryPanelPages.rows(content, fontSize: request.fontSize)
         let row = try XCTUnwrap(CommentaryLanding.rowToLand(pending: landing, away: away, series: series, reader: reader, now: Date()))

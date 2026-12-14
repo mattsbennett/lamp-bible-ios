@@ -3523,15 +3523,19 @@ struct CommentaryEntrySheet: View {
     /// Read once, off the main actor, rather than on every render.
     @State private var unit: CommentaryUnit?
     @State private var module: Module?
-    @State private var hasLoaded = false
+    @State private var loadedKey: [LampExactID]?
+    @State private var revision = 0
+    private var key: [LampExactID] { [LampExactID(moduleId), LampExactID(entryId), LampExactID(String(revision))] }
 
     private nonisolated static func read(entryId: String, moduleId: String) -> (CommentaryUnit?, Module?) {
-        let fetchUnit = { (db: Database) in try CommentaryUnit.filter(Column("id") == entryId).fetchOne(db) }
-        let fetchModule = { (db: Database) in try Module.filter(Column("id") == moduleId).fetchOne(db) }
-        return (
-            (try? ModuleDatabase.shared.read(fetchUnit)) ?? (try? BundledModuleDatabase.shared.read(fetchUnit)) ?? nil,
-            (try? ModuleDatabase.shared.read(fetchModule)) ?? (try? BundledModuleDatabase.shared.read(fetchModule)) ?? nil
-        )
+        let reads = ModuleDatabase.shared.commentaries
+        if let unit = try? reads.getCommentaryUnit(moduleId: moduleId, id: entryId) {
+            return (unit, try? reads.getModule(id: moduleId))
+        }
+        return (try? BundledModuleDatabase.shared.read { db in
+            let unit = try CommentaryUnit.filter(Column("id") == entryId && Column("module_id") == moduleId).fetchOne(db)
+            return (unit, try Module.filter(Column("id") == moduleId).fetchOne(db))
+        }) ?? (nil, nil)
     }
 
     private var verseReference: String? {
@@ -3571,7 +3575,7 @@ struct CommentaryEntrySheet: View {
     var body: some View {
         NavigationStack {
             Group {
-                if !hasLoaded {
+                if loadedKey != key {
                     ProgressView()
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if let unit = unit {
@@ -3669,10 +3673,18 @@ struct CommentaryEntrySheet: View {
                         }
                     }
                 } else {
-                    ContentUnavailableView("Entry Not Found", systemImage: "doc.questionmark")
+                    ContentUnavailableView {
+                        Label("Entry Not Found", systemImage: "doc.questionmark")
+                    } actions: {
+                        Button("Retry") { revision &+= 1 }
+                    }
                 }
             }
-            .task(id: entryId) {
+            .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { note in
+                if LibraryModulesChange.types(in: note).contains(.commentary) { revision &+= 1 }
+            }
+            .task(id: key) {
+                let request = key
                 let (entryId, moduleId) = (entryId, moduleId)
                 let (loadedUnit, loadedModule) = await Task.detached(priority: .userInitiated) {
                     Self.read(entryId: entryId, moduleId: moduleId)
@@ -3680,9 +3692,9 @@ struct CommentaryEntrySheet: View {
                 guard !Task.isCancelled else { return }
                 unit = loadedUnit
                 module = loadedModule
-                hasLoaded = true
+                loadedKey = request
             }
-            .navigationTitle(module?.name ?? "Commentary")
+            .navigationTitle(loadedKey == key ? module?.name ?? "Commentary" : "Commentary")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

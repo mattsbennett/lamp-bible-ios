@@ -17,13 +17,17 @@ struct ModuleRegistry {
     private static let logger = Logger(subsystem: "com.neus.Lamp-Bible", category: "ModuleRegistry")
 
     func getModule(id: String) throws -> Module? {
+        guard !id.utf8.contains(0) else { return nil }
         let claims = database.claimedKinds
-        if let other = try oldModule(id: id, excluding: [.dictionary, .book]) { return other }
+        if let other = try oldModule(id: id, excluding: [.dictionary, .book, .commentary]) { return other }
         let books = BookReads(store: database, claimed: claims.contains(.book))
         let dictionaries = DictionaryReads(store: database, claimed: claims.contains(.dictionary))
+        let commentaries = CommentaryReads(store: database, claimed: claims.contains(.commentary))
         // A missing library listing must not hide an old-store owner.
         if !books.claimed, let book = try books.getModule(id: id) { return book }
+        if !commentaries.claimed, let commentary = try commentaries.getModule(id: id) { return commentary }
         if let dictionary = try dictionaries.getModule(id: id) { return dictionary }
+        if commentaries.claimed, let commentary = try commentaries.getModule(id: id) { return commentary }
         return books.claimed ? try books.getModule(id: id) : nil
     }
 
@@ -37,6 +41,7 @@ struct ModuleRegistry {
     }
 
     func getAllModules(type: ModuleType? = nil) throws -> [Module] {
+        if type == .commentary { return try database.commentaries.getAllModules() }
         if type == .book { return try database.books.getAllModules() }
         if type == .dictionary { return try database.dictionaries.getAllModules() }
         if let type {
@@ -44,7 +49,7 @@ struct ModuleRegistry {
         }
         let books = database.books
         let dictionaries = database.dictionaries
-        var modules = try oldModules(excluding: [.dictionary, .book])
+        var modules = try oldModules(excluding: [.dictionary, .book, .commentary])
         do {
             modules += try books.getAllModules()
         } catch {
@@ -59,6 +64,13 @@ struct ModuleRegistry {
             try Task.checkCancellation()
             Self.logger.error("Could not list dictionaries: \(PhoneLibrary.errorCase(error), privacy: .public)")
         }
+        do {
+            modules += try database.commentaries.getAllModules()
+        } catch {
+            if error is CancellationError || error is PhoneLibrary.ReadError { throw error }
+            try Task.checkCancellation()
+            Self.logger.error("Could not list commentaries: \(PhoneLibrary.errorCase(error), privacy: .public)")
+        }
         try Task.checkCancellation()
         return modules
     }
@@ -68,11 +80,12 @@ struct ModuleRegistry {
     func allIDs() throws -> [String] {
         let dictionaries = database.dictionaries
         let books = database.books
-        let others = try oldModules(excluding: [.dictionary, .book]).map(\.id)
-        return try others + dictionaries.dictionaryIDs() + books.bookIDs()
+        let others = try oldModules(excluding: [.dictionary, .book, .commentary]).map(\.id)
+        return try others + dictionaries.dictionaryIDs() + books.bookIDs() + database.commentaries.commentaryIDs()
     }
 
     func contains(id: String) throws -> Bool {
+        guard !id.utf8.contains(0) else { return false }
         let claims = database.claimedKinds
         if try database.claimedModules(in: claims).contains(where: {
             LampExactID.same($0.module.id, id)
@@ -3084,73 +3097,11 @@ class ModuleDatabase {
         }
     }
 
-    func getCommentaryBook(moduleId: String, bookNumber: Int) throws -> CommentaryBook? {
-        try dbQueue.read { db in
-            try CommentaryBook
-                .filter(Column("module_id") == moduleId)
-                .filter(Column("book_number") == bookNumber)
-                .fetchOne(db)
-        }
-    }
-
-    func getCommentaryBooks(moduleId: String) throws -> [CommentaryBook] {
-        try dbQueue.read { db in
-            try CommentaryBook
-                .filter(Column("module_id") == moduleId)
-                .order(Column("book_number"))
-                .fetchAll(db)
-        }
-    }
-
     // MARK: - Commentary Unit CRUD
 
     func saveCommentaryUnit(_ unit: CommentaryUnit) throws {
         try dbQueue.write { db in
             try unit.save(db)
-        }
-    }
-
-    func getCommentaryUnitsForVerse(moduleId: String, verseId: Int) throws -> [CommentaryUnit] {
-        // verseId is in BBCCCVVV format
-        try dbQueue.read { db in
-            // Find units where verseId falls within the sv-ev range
-            try CommentaryUnit
-                .filter(Column("module_id") == moduleId)
-                .filter(Column("sv") <= verseId)
-                .filter(Column("ev") >= verseId || Column("ev") == nil && Column("sv") == verseId)
-                .order(Column("order_index"))
-                .fetchAll(db)
-        }
-    }
-
-    func getCommentaryUnitsForVerseRange(moduleId: String, startVerse: Int, endVerse: Int) throws -> [CommentaryUnit] {
-        try dbQueue.read { db in
-            // Find units that overlap with the given range
-            try CommentaryUnit
-                .filter(Column("module_id") == moduleId)
-                .filter(Column("sv") <= endVerse)
-                .filter(Column("ev") >= startVerse || Column("ev") == nil && Column("sv") >= startVerse && Column("sv") <= endVerse)
-                .order(Column("order_index"))
-                .fetchAll(db)
-        }
-    }
-
-    func getChildCommentaryUnits(parentId: String) throws -> [CommentaryUnit] {
-        try dbQueue.read { db in
-            try CommentaryUnit
-                .filter(Column("parent_id") == parentId)
-                .order(Column("order_index"))
-                .fetchAll(db)
-        }
-    }
-
-    func getCommentaryUnitsByType(moduleId: String, unitType: CommentaryUnitType) throws -> [CommentaryUnit] {
-        try dbQueue.read { db in
-            try CommentaryUnit
-                .filter(Column("module_id") == moduleId)
-                .filter(Column("unit_type") == unitType.rawValue)
-                .order(Column("order_index"))
-                .fetchAll(db)
         }
     }
 
@@ -3163,128 +3114,10 @@ class ModuleDatabase {
         }
     }
 
-    /// Get a commentary series by ID
-    func getCommentarySeries(id: String) throws -> CommentarySeries? {
-        try dbQueue.read { db in
-            try CommentarySeries.fetchOne(db, key: id)
-        }
-    }
-
-    /// Get all commentary series
-    func getAllCommentarySeries() throws -> [CommentarySeries] {
-        try dbQueue.read { db in
-            try CommentarySeries
-                .order(Column("name"))
-                .fetchAll(db)
-        }
-    }
-
     /// Delete a commentary series by ID
     func deleteCommentarySeries(id: String) throws {
         try dbQueue.write { db in
             _ = try CommentarySeries.deleteOne(db, key: id)
-        }
-    }
-
-    /// Get all modules that belong to a specific series
-    func getModulesForSeries(seriesId: String) throws -> [Module] {
-        try dbQueue.read { db in
-            try Module
-                .filter(Column("series_id") == seriesId)
-                .order(Column("name"))
-                .fetchAll(db)
-        }
-    }
-
-    /// Get all commentary books for a specific series
-    func getCommentaryBooksForSeries(seriesId: String) throws -> [CommentaryBook] {
-        try dbQueue.read { db in
-            // Get all modules that belong to this series
-            let moduleIds = try Module
-                .filter(Column("series_id") == seriesId)
-                .fetchAll(db)
-                .map { $0.id }
-
-            guard !moduleIds.isEmpty else { return [] }
-
-            // Get all books for these modules
-            return try CommentaryBook
-                .filter(moduleIds.contains(Column("module_id")))
-                .order(Column("book_number"))
-                .fetchAll(db)
-        }
-    }
-
-    // MARK: - Commentary Series Queries (Legacy - uses series_full field)
-
-    /// Get all unique series names (full names) from commentary books
-    func getCommentarySeriesNames() throws -> [String] {
-        try dbQueue.read { db in
-            let rows = try Row.fetchAll(db, sql: """
-                SELECT DISTINCT series_full FROM commentary_books
-                WHERE series_full IS NOT NULL
-                ORDER BY series_full
-            """)
-            return rows.compactMap { $0["series_full"] as String? }
-        }
-    }
-
-    /// The volume a series, by name, has for a book, inside a read.
-    static func commentaryBook(seriesFull: String, bookNumber: Int, in db: Database) throws -> CommentaryBook? {
-        try CommentaryBook
-            .filter(Column("series_full") == seriesFull)
-            .filter(Column("book_number") == bookNumber)
-            .fetchOne(db)
-    }
-
-    /// A module's volume for a book, inside a read: the module compared by
-    /// its bytes, as a link names it.
-    static func commentaryBook(moduleID: String, bookNumber: Int, in db: Database) throws -> CommentaryBook? {
-        // Bound, an id holding a NUL would end at it.
-        guard !moduleID.utf8.contains(0) else { return nil }
-        return try CommentaryBook.fetchOne(db, sql: """
-            SELECT * FROM commentary_books WHERE module_id = ? COLLATE BINARY AND book_number = ?
-            """, arguments: [moduleID, bookNumber])
-    }
-
-    /// The commentary panel's pages of a series, a chapter range or the
-    /// page of no chapter, in one read; none if the series lacks the book.
-    func commentaryPanelPages(seriesFull: String, bookNumber: Int, chapters: CommentaryPanelChapters) throws -> CommentaryPanelContent? {
-        try dbQueue.read { db in
-            guard let book = try Self.commentaryBook(seriesFull: seriesFull, bookNumber: bookNumber, in: db) else { return nil }
-            return try CommentaryPanelPages.load(in: db, book: book, series: seriesFull, chapters: chapters)
-        }
-    }
-
-    /// The commentary panel's pages of a series for a chapter range.
-    func commentaryPanelPages(seriesFull: String, bookNumber: Int, chapters: ClosedRange<Int>) throws -> CommentaryPanelContent? {
-        try commentaryPanelPages(seriesFull: seriesFull, bookNumber: bookNumber, chapters: .numbered(chapters))
-    }
-
-    /// What a front-matter place opens, in one read; nil where this
-    /// database has no volume of its module for the book.
-    func commentaryFrontMatter(_ place: CommentaryFrontMatterPlace, fontSize: Double) throws -> CommentaryFrontMatterLoad? {
-        try dbQueue.read { db in
-            guard let book = try Self.commentaryBook(moduleID: place.moduleID, bookNumber: place.bookNumber, in: db) else { return nil }
-            return try CommentaryFrontMatterPages.load(in: db, book: book, place: place, fontSize: fontSize)
-        }
-    }
-
-    /// A series' front-matter sections for a book, in one read; nil if the
-    /// series lacks the book.
-    func commentaryFrontMatterContents(seriesFull: String, bookNumber: Int) throws -> CommentaryFrontMatterContents? {
-        try dbQueue.read { db in
-            guard let book = try Self.commentaryBook(seriesFull: seriesFull, bookNumber: bookNumber, in: db) else { return nil }
-            return try CommentaryFrontMatterPages.contents(in: db, book: book, series: seriesFull)
-        }
-    }
-
-    /// Get all commentary books (for module manager grouping)
-    func getAllCommentaryBooks() throws -> [CommentaryBook] {
-        try dbQueue.read { db in
-            try CommentaryBook
-                .order(Column("series_full"), Column("book_number"))
-                .fetchAll(db)
         }
     }
 

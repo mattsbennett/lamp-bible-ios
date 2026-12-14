@@ -60,6 +60,7 @@ struct SplitReaderView: View {
     // Available modules for tool selection in horizontal split
     @State private var notesModules: [Module] = []
     @State private var commentarySeries: [String] = []
+    @State private var toolRevision = 0
     @State private var devotionalsModules: [Module] = []
 
     // Derived from currentVerseId - always in sync
@@ -189,9 +190,12 @@ struct SplitReaderView: View {
                 hasUserScrolled = true
             }
         }
-        .task {
-            // Load available modules for tool selection in horizontal split toolbar
-            await loadToolModules()
+        .task(id: toolRevision) { await loadToolModules() }
+        .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { notification in
+            if LibraryModulesChange.types(in: notification).contains(.commentary) {
+                commentarySeries = []
+                toolRevision &+= 1
+            }
         }
         // Note: Scroll sync is now handled entirely by UIKit via ReaderScrollSpy and ScrollSyncCoordinator
     }
@@ -199,24 +203,15 @@ struct SplitReaderView: View {
     /// These are all database reads. `.task` runs on the main actor, so without
     /// the hop below they'd block the first frame of the reader.
     private func loadToolModules() async {
-        let loaded: (notes: [Module], series: [String], devotionals: [Module]) =
-            await withCheckedContinuation { continuation in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    let notes = (try? ModuleDatabase.shared.registry.getAllModules(type: .notes)) ?? []
-
-                    // Commentary series (bundled + user modules)
-                    var allSeries = (try? BundledModuleDatabase.shared.getBundledCommentarySeriesNames()) ?? []
-                    if let userSeries = try? ModuleDatabase.shared.getCommentarySeriesNames() {
-                        for series in userSeries where !allSeries.contains(series) {
-                            allSeries.append(series)
-                        }
-                    }
-
-                    let devotionals = (try? ModuleDatabase.shared.registry.getAllModules(type: .devotional)) ?? []
-                    continuation.resume(returning: (notes, allSeries, devotionals))
-                }
-            }
-
+        let revision = toolRevision
+        let loaded = await Task.detached(priority: .userInitiated) {
+            let user = ModuleDatabase.shared
+            let notes = (try? user.registry.getAllModules(type: .notes)) ?? []
+            let series = (try? await ToolPanelView.readCommentarySeries(bundled: .shared, user: user)) ?? []
+            let devotionals = (try? user.registry.getAllModules(type: .devotional)) ?? []
+            return (notes: notes, series: series, devotionals: devotionals)
+        }.value
+        guard !Task.isCancelled, revision == toolRevision else { return }
         notesModules = loaded.notes
         commentarySeries = loaded.series
         devotionalsModules = loaded.devotionals

@@ -80,9 +80,9 @@ enum UserModulesFixture {
         try copy(series, into: store)
         try compiled(series)
         let cache = store.fileURL.deletingLastPathComponent().appendingPathComponent("ModuleMediaCache")
-        for (id, kind) in [("guide", LampBookMediaFiles.Kind.book), ("beginnings", .commentary)] {
+        for (id, kind) in [("guide", LampBookMediaFiles.Kind.book), ("beginnings", .commentary), ("origins", .commentary)] {
             let folders = LampBookMediaFiles.cacheFolders(
-                cacheRootURL: cache, moduleID: id, kind: kind, otherModulesOfKind: kind == .book ? [] : ["origins"]
+                cacheRootURL: cache, moduleID: id, kind: kind, otherModulesOfKind: kind == .book ? [] : ["origins", "beginnings"]
             )
             _ = try picture(at: folders.install.appendingPathComponent("map.png"))
         }
@@ -92,6 +92,7 @@ enum UserModulesFixture {
         let manifest = folder.appendingPathComponent("series.json")
         try Data(series.utf8).write(to: manifest)
         try Data(genesis.utf8).write(to: folder.appendingPathComponent("OR_Gen.json"))
+        try Data(exodus.utf8).write(to: folder.appendingPathComponent("OR_Exod.json"))
         return try LampModuleCompiler().compileSeries(seriesURL: manifest, volumesDirectory: folder)
     }
 
@@ -235,7 +236,20 @@ enum UserModulesFixture {
          "editorPreface":"For readers.","introduction":{"text":"The beginning."},
          "abbreviations":[{"abbrev":"LXX","expansion":"Septuagint"}],
          "bibliography":[{"subsection":"General","content":{"text":"A book."}}],
-         "volumes":[{"id":"OR_Gen","book":"Gen","bookNumber":1,"title":"Genesis","author":"J. Smith"}]}
+         "volumes":[{"id":"OR_Gen","book":"Gen","bookNumber":1,"title":"Genesis","author":"J. Smith"},
+                    {"id":"OR_Exod","book":"Exod","bookNumber":2,"title":"Exodus","author":"J. Smith"}]}
+        """#
+
+    // Keep the legacy unit tree and exercise the series compiler's 2.3
+    // block, section and picture paths in the same file.
+    private static let exodus = #"""
+        {"meta":{"schemaVersion":"2.3","id":"OR_Exod","type":"commentary","title":"Exodus",
+          "seriesFull":"Origins","seriesAbbrev":"OR","author":"J. Smith"},
+         "book":"Exod","bookNumber":2,"media":[{"id":"map","type":"image","filename":"map.png","mimeType":"image/png"}],
+         "frontMatter":{"sections":[{"id":"intro","title":"Introduction","sections":[{"id":"places","title":"Places",
+          "blocks":[{"type":"image","mediaId":"map"}]}]}]},
+         "chapters":[{"chapter":1,"sections":[{"id":"opening","title":"Egypt","sv":2001001,"ev":2001031,
+          "blocks":[{"type":"paragraph","content":{"text":"Compare Moses."}}]}]}]}
         """#
 
     private static let genesis = #"""
@@ -701,7 +715,8 @@ final class UserModulesFixtureTests: XCTestCase {
         XCTAssertEqual(next.toDevotional()?.media?.first?.filename, "map.png")
         let root = store.fileURL.deletingLastPathComponent()
         for path in ["ModuleMediaCache/guide/map.png", "CommentaryMediaCache/beginnings/map.png",
-                     "NoteMedia/notes/1001001/map.png", "WritingMedia/writing/Caf\u{e9}/map.png",
+                     "CommentaryMediaCache/origins/map.png", "NoteMedia/notes/1001001/map.png",
+                     "WritingMedia/writing/Caf\u{e9}/map.png",
                      "WritingMedia/writing/Cafe\u{301}/map.png"] {
             XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent(path).path), path)
         }

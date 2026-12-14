@@ -130,6 +130,7 @@ enum CommentaryFrontMatterLoad: Sendable {
     /// No such section: the book's contents, or nil where the module is in
     /// neither database.
     case missing(CommentaryFrontMatterContents?)
+    case failed
 
     var isMissing: Bool {
         if case .missing = self { return true }
@@ -141,6 +142,7 @@ enum CommentaryFrontMatterLoad: Sendable {
 struct CommentaryFrontMatterRequest: Equatable, Sendable {
     let place: CommentaryFrontMatterPlace
     let fontSize: Double
+    var revision = 0
 }
 
 /// A commentary's front matter, all core's: its sections in order by
@@ -178,13 +180,14 @@ enum CommentaryFrontMatterPages {
     }
 
     private static func page(
-        in db: Database, book: CommentaryBook, contents: CommentaryFrontMatterContents, sectionID: String, fontSize: Double
+        in db: Database, book: CommentaryBook, contents: CommentaryFrontMatterContents, sectionID: String, fontSize: Double,
+        folders: LampBookMediaFiles.Folders? = nil
     ) throws -> CommentaryFrontMatterPage? {
         guard let found = try LampCommentaryReader.frontMatterSection(
             in: db, module: module(for: book), bookNumber: book.bookNumber, sectionID: sectionID
         ) else { return nil }
         try Task.checkCancellation()
-        let media = try CommentaryMedia.read(in: db, module: module(for: book), bookNumber: book.bookNumber)
+        let media = try CommentaryMedia.read(in: db, module: module(for: book), bookNumber: book.bookNumber, folders: folders)
         try Task.checkCancellation()
         let document = BookSectionDocument(
             sectionID: found.section.id,
@@ -210,7 +213,8 @@ enum CommentaryFrontMatterPages {
     ///
     /// Throws `CancellationError` once its task is cancelled.
     static func load(
-        in db: Database, book: CommentaryBook, place: CommentaryFrontMatterPlace, fontSize: Double
+        in db: Database, book: CommentaryBook, place: CommentaryFrontMatterPlace, fontSize: Double,
+        folders: LampBookMediaFiles.Folders? = nil
     ) throws -> CommentaryFrontMatterLoad {
         try Task.checkCancellation()
         let contents = try contents(in: db, book: book)
@@ -218,7 +222,7 @@ enum CommentaryFrontMatterPages {
         guard let sectionID = place.sectionID ?? contents.entrySectionID else {
             return contents.sections.isEmpty ? .missing(contents) : .top(contents)
         }
-        guard let page = try page(in: db, book: book, contents: contents, sectionID: sectionID, fontSize: fontSize) else {
+        guard let page = try page(in: db, book: book, contents: contents, sectionID: sectionID, fontSize: fontSize, folders: folders) else {
             return .missing(contents)
         }
         return .page(page)
@@ -236,7 +240,10 @@ enum CommentaryFrontMatterPages {
     ) async -> CommentaryFrontMatterLoad? {
         let fromBundle = try? bundled.commentaryFrontMatter(request.place, fontSize: request.fontSize)
         if Task.isCancelled { return nil }
-        let load = preferring(fromBundle) { try? user.commentaryFrontMatter(request.place, fontSize: request.fontSize) }
+        let load = preferring(fromBundle) {
+            do { return try user.commentaries.commentaryFrontMatter(request.place, fontSize: request.fontSize) }
+            catch { return .failed }
+        }
         if Task.isCancelled { return nil }
         return load ?? .missing(nil)
     }

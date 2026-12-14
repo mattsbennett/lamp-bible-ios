@@ -132,7 +132,7 @@ final class BookReadsTests: XCTestCase {
             ModuleSearchResult(id: "first", moduleId: book, moduleName: book, moduleType: .book,
                                title: "First", snippet: snippet, verseId: nil, rank: 0)
         }
-        let results = try search.bookSnippets(
+        let results = try search.sharedSnippets(
             for: [hit("alpha"), hit("guide"), hit("alpha")],
             using: [hit("guide", "John"), hit("alpha", "Luke"), hit("alpha", "Luke")],
             query: LampSearchQuery("first")

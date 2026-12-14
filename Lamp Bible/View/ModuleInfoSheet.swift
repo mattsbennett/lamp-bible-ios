@@ -21,9 +21,11 @@ struct ModuleInfoSheet: View {
         let id: LampExactID
         let type: ModuleType
         let bundled: Bool
+        let revision: Int
     }
+    @State private var revision = 0
     private var request: Request {
-        Request(id: LampExactID(module.id), type: module.type, bundled: module.isBundled)
+        Request(id: LampExactID(module.id), type: module.type, bundled: module.isBundled, revision: revision)
     }
     @State private var loaded: (request: Request, info: ModuleInfo)?
     @AppStorage("moduleInfoShowsDetails") private var showsDetails = false
@@ -33,6 +35,9 @@ struct ModuleInfoSheet: View {
             List {
                 if let loaded, loaded.request == request {
                     let info = loaded.info
+                    if info.commentaryLoadFailed {
+                        Button("Retry Loading Commentary Details") { revision &+= 1 }
+                    }
                     Section {
                         ForEach(info.about) { row in
                             ModuleInfoRow(row: row)
@@ -59,14 +64,20 @@ struct ModuleInfoSheet: View {
                 }
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { notification in
+            if module.type == .commentary, LibraryModulesChange.types(in: notification).contains(.commentary) {
+                revision &+= 1
+            }
+        }
         .task(id: request) {
+            let requested = request
             // The sync endpoint is the coordinator's, read here; the
             // records are read off the main thread.
             let storage = SyncCoordinator.shared.activeStorage
             let module = module
             let info = await Task.detached { ModuleInfo.read(module, storage: storage) }.value
-            guard !Task.isCancelled else { return }
-            loaded = (request, info)
+            guard !Task.isCancelled, requested == request else { return }
+            loaded = (requested, info)
         }
     }
 }
@@ -109,6 +120,7 @@ struct ModuleInfo {
         let id = UUID()
     }
 
+    var commentaryLoadFailed = false
     var about: [Row] = []
     var details: [Row] = []
 
@@ -124,6 +136,7 @@ struct ModuleInfo {
         let id = moduleID(of: module)
         let record = try? self.record(of: module, id: id, database: database)
         var info = ModuleInfo()
+        info.commentaryLoadFailed = module.type == .commentary && !module.isBundled && record == nil
 
         func text(_ column: String) -> String? {
             record?.value(of: column).flatMap(display)
@@ -202,7 +215,7 @@ struct ModuleInfo {
     }
 
     /// Core reads the record in the layout that owns the module, including
-    /// its archive and database paths once a dictionary or book is installed.
+    /// its archive and database paths once a dictionary, book or commentary is installed.
     private nonisolated static func record(
         of module: DisplayModule, id: String, database: ModuleDatabase
     ) throws -> LampModuleRecord? {
@@ -222,11 +235,13 @@ struct ModuleInfo {
             let tables = try bundled.read { try LampModuleRecord.tables(sharedLayoutIn: $0, kind: module.type, id: stored) }
             return LampModuleRecord(module: installed, storage: .bundled(database: file(at: URL(fileURLWithPath: path))), tables: tables)
         }
-        if module.type == .dictionary || module.type == .book {
+        if [.dictionary, .book, .commentary].contains(module.type) {
             let claimed = database.isClaimed(module.type)
-            let tables = try module.type == .book
-                ? BookReads(store: database, claimed: claimed).recordTables(id: id)
-                : DictionaryReads(store: database, claimed: claimed).recordTables(id: id)
+            let tables = switch module.type {
+            case .book: try BookReads(store: database, claimed: claimed).recordTables(id: id)
+            case .commentary: try CommentaryReads(store: database, claimed: claimed).recordTables(id: id)
+            default: try DictionaryReads(store: database, claimed: claimed).recordTables(id: id)
+            }
             if claimed {
                 guard !tables.isEmpty, let url = database.phone.library.installedDatabaseURL(moduleID: id),
                       let archive = try database.phone.installedModules().first(where: {

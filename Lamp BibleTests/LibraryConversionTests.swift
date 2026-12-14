@@ -111,16 +111,16 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertTrue(LibraryConversion.live.kinds.isEmpty)
     }
 
-    func testProductionConvertsQuizPlanDictionaryAndBook() async throws {
+    func testProductionConvertsQuizPlanDictionaryBookAndCommentary() async throws {
         let kinds = LibraryConversion.productionKinds(in: [:])
-        XCTAssertEqual(kinds, [.quiz, .plan, .dictionary, .book])
+        XCTAssertEqual(kinds, [.quiz, .plan, .dictionary, .book, .commentary])
         let (store, server, _) = try await agreed()
         let support = store.documentsURL.appendingPathComponent("Support")
         let job = LibraryConversion(database: store, phone: store.phone, support: support, kinds: kinds,
                                     availableBytes: { _ in .max })
         let before = try answers(job)
         try await migrated(job, server)
-        XCTAssertEqual(store.claimedKinds, [.quiz, .plan, .dictionary, .book])
+        XCTAssertEqual(store.claimedKinds, [.quiz, .plan, .dictionary, .book, .commentary])
         XCTAssertEqual(try store.plans.getPlan(id: "start")?.name, "Beginnings")
         try await quiet(store, server)
         try await verify(job, server: server, expected: before)
@@ -167,6 +167,115 @@ final class LibraryConversionTests: XCTestCase {
             let files = try reopened.phone.installedModules()
             XCTAssertEqual(files.map(\.module.id).sorted(), replace ? ["roots", "terms"] : ["roots"])
             if replace { XCTAssertEqual(files.first { $0.module.id == "terms" }?.module.name, "Replacement") }
+        }
+    }
+
+    func testCommentaryRollbackAndQuietRetry() async throws {
+        let stops: [Step] = [.preflight, .installed("beginnings"), .installed("origins"),
+                             .staged("origins"), .beforeFlip, .beforeCommit, .committed]
+        for fetch in [true, false] {
+            for stop in stops {
+                try await interruptCommentary(fetch: fetch, at: stop)
+            }
+        }
+    }
+
+    private func interruptCommentary(fetch: Bool, at stop: Step) async throws {
+        let (store, server, evidence) = try await agreed()
+        var job = conversion(store, kind: .commentary)
+        var reached = false
+        let path = "Commentaries/origins.lamp"
+        let before = try store.syncFileRecord(source: source, path: path)
+        job.hook = { step in
+            if step == stop { reached = true; throw Stop() }
+        }
+        await job.run(fetch ? evidence : nil)
+        XCTAssertTrue(reached, "\(stop)")
+        if stop == .staged("origins") {
+            let files = try await store.phone.conversionLibrary.installedModuleFiles()
+            let series = try XCTUnwrap(files.first { $0.module.id == "origins" })
+            try FileManager.default.removeItem(at: series.fileURL)
+        }
+        let reopened = try ModuleDatabase(at: store.fileURL)
+        try await reopened.phone.load()
+        XCTAssertEqual(reopened.isClaimed(.commentary), stop == .committed)
+        if stop != .committed {
+            XCTAssertEqual(try reopened.syncFileRecord(source: source, path: path)?.uploadedDigest, before?.uploadedDigest)
+        }
+        XCTAssertEqual(try reopened.commentaries.getAllCommentaryBooks().count, 3)
+        try await quiet(reopened, server)
+        await conversion(reopened, kind: .commentary).run(fetch ? evidence : nil)
+        XCTAssertEqual(reopened.claimedKinds, [.commentary])
+        XCTAssertEqual(try reopened.commentaries.media(moduleID: "origins").map(\.filename), ["map.png"])
+        try await quiet(reopened, server)
+    }
+
+    func testClaimedCommentaryImportsReplacesAndRemovesInLibrary() async throws {
+        let (store, server, evidence) = try await agreed()
+        await conversion(store, kind: .commentary).run(evidence)
+        XCTAssertTrue(store.isClaimed(.commentary))
+        func volume(id: String, title: String) throws -> URL {
+            let json = """
+                {"meta":{"schemaVersion":"2.3","id":"\(id)","type":"commentary","title":"\(title)",
+                         "seriesFull":"Studies","seriesAbbrev":"ST"},"book":"Gen","bookNumber":1,
+                 "chapters":[{"chapter":1,"sections":[{"id":"start","title":"Beginning","sv":1001001,
+                    "blocks":[{"type":"paragraph","content":{"text":"Read Genesis."}}]}]}]}
+                """
+            let folder = store.documentsURL.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            return try LampModuleCompiler().compile(
+                data: Data(json.utf8), sourceFilename: "\(id).json",
+                destinationURL: folder.appendingPathComponent("\(id).lamp")
+            ).outputURL
+        }
+        let id = "studies"
+        let path = "Commentaries/studies.lamp"
+        let manager = ModuleSyncManager.forPass(in: store)
+        try await manager.importModuleFromFile(url: volume(id: id, title: "First"), moduleType: .commentary)
+        XCTAssertNil(try store.registry.oldModule(id: id, excluding: []))
+        XCTAssertEqual(try store.commentaries.getModule(id: id)?.name, "First")
+        let sent = try await runPass(store, server)
+        XCTAssertEqual(sent.sent, [path])
+        try await quiet(store, server)
+        let revision = await server.seed(path, try Data(contentsOf: volume(id: id, title: "Revised")))
+        _ = try await recordReplacement(revision, at: path, in: evidence.storage)
+        let changed = try await runPass(store, server)
+        XCTAssertEqual(changed.broughtDown, [path])
+        XCTAssertEqual(try store.commentaries.getModule(id: id)?.name, "Revised")
+        try await tombstone(path, on: server)
+        let removed = try await runPass(store, server)
+        XCTAssertEqual(removed.deletedHere, [path])
+        XCTAssertNil(try store.commentaries.getModule(id: id))
+
+        let target = ModuleDeletion(type: .commentary, moduleID: "origins", name: "Origins")
+        try await target.perform(in: store) {
+            ModuleSyncManager.recordModuleRemoval(type: .commentary, moduleId: "origins", source: self.source, database: store)
+        }
+        let local = try await runPass(store, server)
+        XCTAssertTrue(local.deletionsSent.contains("Commentaries/origins.lamp"))
+        XCTAssertNil(try store.commentaries.getCommentarySeries(id: "origins"))
+        XCTAssertEqual(try store.registry.oldModule(id: "origins", excluding: [])?.type, .commentary)
+        try await quiet(store, server)
+    }
+
+    func testCommentaryPrunesOnlyItsUnchangedStage() async throws {
+        for replace in [false, true] {
+            let store = try UserModulesFixture.settled(in: self)
+            var job = conversion(store, kind: .commentary)
+            job.hook = { if $0 == .staged("beginnings") { throw Stop() } }
+            await job.run(nil)
+            XCTAssertFalse(store.isClaimed(.commentary))
+            if replace {
+                try store.write { try $0.execute(sql: "UPDATE commentary_books SET title = 'New' WHERE module_id = 'beginnings'") }
+                try await ModuleRebuild.withDatabase(kind: .commentary, moduleID: "beginnings", from: store.fileURL) {
+                    _ = try await store.phone.library.installReporting(compiledDatabaseAt: $0)
+                }
+            }
+            try store.deleteModuleAndEntries(id: "beginnings")
+            let reopened = try ModuleDatabase(at: store.fileURL)
+            await conversion(reopened, kind: .commentary).run(nil)
+            XCTAssertEqual(reopened.isClaimed(.commentary), !replace)
+            XCTAssertEqual(try reopened.phone.installedModules().map(\.module.id), replace ? ["beginnings"] : ["origins"])
         }
     }
 
@@ -547,6 +656,10 @@ final class LibraryConversionTests: XCTestCase {
         try await checkUploadOnce(kind: .dictionary, path: "Dictionaries/roots.lamp")
     }
 
+    func testRebuiltUnrecordedCommentaryUploadsOnce() async throws {
+        try await checkUploadOnce(kind: .commentary, path: "Commentaries/origins.lamp")
+    }
+
     func testRebuiltUnrecordedBookUploadsOnce() async throws {
         try await checkUploadOnce(kind: .book, path: "Books/guide.lamp")
     }
@@ -916,6 +1029,7 @@ final class LibraryConversionTests: XCTestCase {
             try store.recordClaim(.plan, in: db)
             try store.recordClaim(.dictionary, in: db)
             try store.recordClaim(.book, in: db)
+            try store.recordClaim(.commentary, in: db)
         }
         XCTAssertFalse(side.reconcilesIndependently(review))
         let gathered = try await side.gather()
@@ -923,6 +1037,15 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertTrue(gathered.heldWithoutAFile.contains("Plans/start.lamp"))
         XCTAssertTrue(gathered.heldWithoutAFile.contains("Dictionaries/terms.lamp"))
         XCTAssertTrue(gathered.heldWithoutAFile.contains("Books/guide.lamp"))
+        let path = "Commentaries/origins.lamp"
+        XCTAssertTrue(gathered.heldWithoutAFile.contains(path))
+        let archive = await server.file(path)
+        let series = store.documentsURL.appendingPathComponent("origins.lamp")
+        try XCTUnwrap(archive).data.write(to: series)
+        let manager = ModuleSyncManager.forPass(in: store)
+        XCTAssertTrue(try manager.commentaryMediaItems(moduleId: "origins").isEmpty)
+        XCTAssertEqual(try manager.commentaryMediaItems(moduleId: "origins", claims: side.claims).count, 1)
+        _ = try await side.install(path, from: series)
         let book = await server.file("Books/guide.lamp")
         let url = store.documentsURL.appendingPathComponent("guide.lamp")
         try XCTUnwrap(book).data.write(to: url)
@@ -935,7 +1058,9 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertTrue(try store.phone.installedModules().isEmpty)
 
         // Even a later preflight of the old inventory must see its actual filename.
-        try store.write { try $0.execute(sql: "UPDATE modules SET file_path = 'old.lamp' WHERE id IN ('terms', 'guide')") }
+        try store.write { try $0.execute(sql: "UPDATE modules SET file_path = 'old.lamp' WHERE id IN ('terms', 'guide', 'origins')") }
+        let seriesReport = try LibraryConversionPreflight.read(store, kind: .commentary, source: nil, availableBytes: .max)
+        XCTAssertEqual(seriesReport.first?.modules.first { $0.id == "origins" }?.unexpectedPath, "Commentaries/old.lamp")
         let books = try LibraryConversionPreflight.read(store, kind: .book, source: nil, availableBytes: .max)
         XCTAssertEqual(books.first?.modules.first?.unexpectedPath, "Books/old.lamp")
         let reports = try LibraryConversionPreflight.read(store, kind: .dictionary, source: nil, availableBytes: .max)

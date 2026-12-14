@@ -11,7 +11,7 @@ enum ConversionInventory {
         let header: String
         let other: String
         switch kind {
-        case .book, .dictionary:
+        case .book, .dictionary, .commentary:
             return try String.fetchAll(db, sql: "SELECT id FROM modules WHERE type = ? ORDER BY id",
                                        arguments: [kind.rawValue]).map(LampExactID.init) == ids
                 && Int.fetchOne(db, sql: """
@@ -42,6 +42,18 @@ enum ConversionInventory {
             hash.update(data: try encoder.encode(header))
             let rows = try BookSection.filter(Column("module_id") == id).order(Column.rowID).fetchCursor(db)
             while let row = try rows.next() { hash.update(data: try encoder.encode(row)) }
+        case .commentary:
+            // The phone's records don't include media, blocks, declared
+            // IDs or footnote text. Hash all columns, in landing order.
+            for table in ["modules", "commentary_series", "commentary_books", "commentary_units", "commentary_front_matter"] {
+                let owner = table == "modules" || table == "commentary_series" ? "id" : "module_id"
+                let columns = try db.columns(in: table).map { $0.name.quotedDatabaseIdentifier }.joined(separator: ", ")
+                hash.update(data: Data(table.utf8))
+                let rows = try String.fetchCursor(db, sql: """
+                    SELECT json_array(\(columns)) FROM \(table) WHERE \(owner) = ? ORDER BY rowid
+                    """, arguments: [id])
+                while let row = try rows.next() { hash.update(data: Data(row.utf8)) }
+            }
         case .dictionary:
             // Include the bibliography, derived search text, article order
             // and media. The phone's Codable records omit several of these.
@@ -102,6 +114,30 @@ enum ConversionInventory {
                       try BookSection.fetchCount(db) == count,
                       try BookSection.filter(Column("module_id") == id).fetchCount(db) == count
                 else { throw LibraryConversion.Failure.counts }
+            }
+        case .commentary:
+            func counts(_ db: Database, scoped: Bool) throws -> [Int] {
+                try LampModuleCompiledSchema.tables(for: .commentary).map { shape in
+                    guard try db.tableExists(shape.table) else { return 0 }
+                    let condition = scoped ? " WHERE module_id = ?" : ""
+                    return try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM \(shape.table)\(condition)",
+                                            arguments: scoped ? [id] : []) ?? 0
+                }
+            }
+            let (series, expected) = try database.read {
+                (try ModuleRebuild.commentarySeries(id, in: $0, schema: "main"), try counts($0, scoped: true))
+            }
+            try phone.read(moduleID: id, kind: kind) { db in
+                guard try db.tableExists("series_meta", in: "main") == series, expected.first != 0,
+                      try counts(db, scoped: !series) == expected else { throw LibraryConversion.Failure.counts }
+                if series {
+                    guard try db.tableExists("module_format"),
+                          try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM series_meta WHERE id = ?", arguments: [id]) == 1,
+                          try Int.fetchOne(db, sql: """
+                            SELECT COUNT(*) FROM module_format
+                            WHERE module_id = ? AND module_type = 'commentary' AND format_version != ''
+                            """, arguments: [id]) == 1 else { throw LibraryConversion.Failure.identity }
+                }
             }
         case .dictionary:
             func counts(_ db: Database) throws -> [Int] {

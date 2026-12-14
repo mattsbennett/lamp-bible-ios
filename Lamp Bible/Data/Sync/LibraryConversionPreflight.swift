@@ -308,6 +308,10 @@ enum LibraryConversionPreflight {
                             module.blockers.append(.notRebuildable)
                         }
                     }
+                    if kind == .commentary, let column = try ModuleRebuild.missingCommentaryColumn(id, in: db, schema: "main") {
+                        module.missingColumn = column
+                        module.blockers.append(.notRebuildable)
+                    }
                     for owner in owners[key] ?? [] {
                         let other: String = owner["type"]
                         if other != kind.rawValue { module.collisions.append(other) }
@@ -398,8 +402,9 @@ enum LibraryConversionPreflight {
         case .book:
             return try base + size("book_sections", "module_id", ["content_json", "search_text"])
         case .commentary:
-            return try base + size("commentary_units", "module_id", [
-                "introduction_json", "translation_json", "commentary_json", "footnotes_json", "search_text"
+            return try base + size("commentary_books", "module_id", ["media_json", "front_matter_json"])
+                + size("commentary_units", "module_id", [
+                "introduction_json", "translation_json", "commentary_json", "footnotes_json", "search_text", "blocks_json", "footnotes_text"
             ]) + size("commentary_front_matter", "module_id", ["blocks_json", "search_text"])
         case .translation:
             return try base + size("translation_verses", "translation_id", [

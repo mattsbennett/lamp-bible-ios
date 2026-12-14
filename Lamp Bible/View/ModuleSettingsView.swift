@@ -22,6 +22,7 @@ struct ModuleSettingsView: View {
     @State private var greekLexicons: [(key: String, name: String)] = []
     @State private var hebrewLexicons: [(key: String, name: String)] = []
     @State private var commentarySeries: [String] = []
+    @State private var commentaryLoadFailed = false
     @State private var loadGeneration = 0
 
     // Binding helpers that persist to database
@@ -118,7 +119,11 @@ struct ModuleSettingsView: View {
             }
 
             // MARK: - Commentaries Section
-            if !commentarySeries.isEmpty {
+            if commentaryLoadFailed {
+                Section("Commentaries") {
+                    Button("Retry Loading Commentaries") { Task { await loadModules() } }
+                }
+            } else if !commentarySeries.isEmpty {
                 Section {
                     Picker("Default Commentary", selection: defaultCommentarySeries) {
                         Text("None").tag("")
@@ -172,6 +177,9 @@ struct ModuleSettingsView: View {
         .navigationTitle("Module Settings")
         .navigationBarTitleDisplayMode(.inline)
         .task { await loadModules() }
+        .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { notification in
+            if LibraryModulesChange.types(in: notification).contains(.commentary) { Task { await loadModules() } }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .translationsDidChange)) { _ in
             Task { await loadModules() }
         }
@@ -184,7 +192,7 @@ struct ModuleSettingsView: View {
         let translations: [TranslationModule]
         let greek: [(key: String, name: String)]
         let hebrew: [(key: String, name: String)]
-        let commentaries: [String]
+        let commentaries: [String]?
     }
 
     private func loadModules() async {
@@ -195,24 +203,15 @@ struct ModuleSettingsView: View {
                 translations: (try? TranslationDatabase.shared.getAllTranslations()) ?? [],
                 greek: Self.lexicons(in: "greek"),
                 hebrew: Self.lexicons(in: "hebrew"),
-                commentaries: Self.commentaries()
+                commentaries: try? await ToolPanelView.readCommentarySeries(bundled: .shared, user: .shared)
             )
         }.value
         guard generation == loadGeneration else { return }
         translations = listed.translations
         greekLexicons = listed.greek
         hebrewLexicons = listed.hebrew
-        commentarySeries = listed.commentaries
-    }
-
-    /// The commentaries the panel can open, bundled first, as its picker
-    /// lists them.
-    private nonisolated static func commentaries() -> [String] {
-        var all = (try? BundledModuleDatabase.shared.getBundledCommentarySeriesNames()) ?? []
-        for series in (try? ModuleDatabase.shared.getCommentarySeriesNames()) ?? [] where !all.contains(series) {
-            all.append(series)
-        }
-        return all
+        commentaryLoadFailed = listed.commentaries == nil
+        commentarySeries = listed.commentaries ?? []
     }
 
     /// The bundle's lexicons in a language ("greek" or "hebrew"), and the

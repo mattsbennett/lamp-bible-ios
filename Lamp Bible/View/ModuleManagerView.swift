@@ -313,6 +313,7 @@ struct ModuleListSection {
 struct ModuleLibrarySnapshot {
     var modules: [DisplayModule] = []
     var commentarySeriesGroups: [CommentarySeriesGroup] = []
+    var commentaryLoadFailed = false
     var dictionarySeriesGroups: [DictionarySeriesGroup] = []
     var highlightSets: [HighlightSetDisplay] = []
     var bundledPlans: [Plan] = []
@@ -549,6 +550,7 @@ struct ModuleManagerView: View {
     @State private var showingMarkdownExportPicker: Bool = false
     @State private var markdownExportData: String = ""
     @State private var markdownExportFilename: String = ""
+    @State private var markdownExportGeneration = 0
     @State private var moduleForMarkdownExport: Module? = nil
     @State private var pendingMarkdownContent: String = ""
 
@@ -619,6 +621,9 @@ struct ModuleManagerView: View {
                 .padding(.top, 4)
                 .padding(.bottom, 10)
 
+                if library.commentaryLoadFailed && !isLoading {
+                    Button("Retry Loading Commentaries") { Task { await loadModules() } }
+                }
                 if isLoading {
                     Spacer()
                     ProgressView()
@@ -1160,7 +1165,7 @@ struct ModuleManagerView: View {
             } : nil,
             onMarkdownExport: displayModule.isBundled ? nil : {
                 if let userModule = displayModule.userModule {
-                    exportModuleToMarkdown(userModule)
+                    Task { await exportModuleToMarkdown(userModule) }
                 }
             },
             // By kind: a book marked editable is still one someone installed.
@@ -1435,9 +1440,10 @@ struct ModuleManagerView: View {
         do {
             // First check for series in commentary_series table
             var booksWithSeries = Set<LampExactID>()
-            let userSeries = try database.getAllCommentarySeries()
+            let reads = database.commentaries
+            let userSeries = try reads.getAllCommentarySeries()
             for series in userSeries {
-                let books = try database.getCommentaryBooksForSeries(seriesId: series.id)
+                let books = try reads.getCommentaryBooksForSeries(seriesId: series.id)
                 if !books.isEmpty {
                     booksWithSeries.formUnion(books.map { LampExactID($0.id) })
                     let group = CommentarySeriesGroup(
@@ -1451,19 +1457,19 @@ struct ModuleManagerView: View {
             }
 
             // Also load any legacy user commentaries that use series_full instead of series_id
-            let allUserBooks = try database.getAllCommentaryBooks()
+            let allUserBooks = try reads.getAllCommentaryBooks()
 
             // Group remaining books by series_full
-            var legacySeriesDict: [String: [CommentaryBook]] = [:]
+            var legacySeriesDict: [LampExactID: [CommentaryBook]] = [:]
             for book in allUserBooks where !booksWithSeries.contains(LampExactID(book.id)) {
                 let seriesKey = book.seriesFull ?? "Unknown Series"
-                legacySeriesDict[seriesKey, default: []].append(book)
+                legacySeriesDict[LampExactID(seriesKey), default: []].append(book)
             }
 
             let legacyGroups = legacySeriesDict.map { key, books in
                 CommentarySeriesGroup(
-                    id: "user-legacy-\(key)",
-                    seriesFull: key,
+                    id: "user-legacy-\(key.string)",
+                    seriesFull: key.string,
                     seriesAbbrev: books.first?.seriesAbbrev,
                     books: books.sorted { $0.bookNumber < $1.bookNumber },
                     isBundled: false, bookNamesByNumber: bookNames
@@ -1471,10 +1477,13 @@ struct ModuleManagerView: View {
             }
             allCommentaryGroups.append(contentsOf: legacyGroups)
         } catch {
+            snapshot.commentaryLoadFailed = true
             print("Failed to load user commentary series: \(error)")
         }
 
-        snapshot.commentarySeriesGroups = allCommentaryGroups.sorted { $0.displayName < $1.displayName }
+        snapshot.commentarySeriesGroups = allCommentaryGroups.sorted {
+            ($0.displayName, LampExactID($0.id)) < ($1.displayName, LampExactID($1.id))
+        }
 
         // Load highlight sets with translation info
         var allHighlightSets: [HighlightSetDisplay] = []
@@ -1617,7 +1626,10 @@ struct ModuleManagerView: View {
             case .notes:
                 count = try await MarkdownConverter.importNotesFromMarkdown(pendingMarkdownContent, moduleId: moduleId)
             case .devotional:
-                count = try MarkdownConverter.importDevotionalsFromMarkdown(pendingMarkdownContent, moduleId: moduleId)
+                let content = pendingMarkdownContent
+                count = try await Task.detached {
+                    try MarkdownConverter.importDevotionalsFromMarkdown(content, moduleId: moduleId)
+                }.value
             default:
                 alertMessage = "Markdown import not supported for this module type"
                 showingAlert = true
@@ -1637,20 +1649,23 @@ struct ModuleManagerView: View {
         pendingMarkdownContent = ""
     }
 
-    private func exportModuleToMarkdown(_ module: Module) {
+    private func exportModuleToMarkdown(_ module: Module) async {
+        markdownExportGeneration &+= 1
+        let generation = markdownExportGeneration
         do {
             let markdown: String
             switch module.type {
             case .notes:
-                markdown = try MarkdownConverter.exportNotesToMarkdown(moduleId: module.id)
+                markdown = try await Task.detached { try MarkdownConverter.exportNotesToMarkdown(moduleId: module.id) }.value
             case .devotional:
-                markdown = try MarkdownConverter.exportDevotionalsToMarkdown(moduleId: module.id)
+                markdown = try await Task.detached { try MarkdownConverter.exportDevotionalsToMarkdown(moduleId: module.id) }.value
             default:
                 alertMessage = "Markdown export not supported for this module type"
                 showingAlert = true
                 return
             }
 
+            guard generation == markdownExportGeneration else { return }
             markdownExportData = markdown
             markdownExportFilename = module.type == .devotional
                 ? "\(DevotionalPickerView.displayName(of: module)).md"
@@ -1658,6 +1673,7 @@ struct ModuleManagerView: View {
             moduleForMarkdownExport = module
             showingMarkdownExportPicker = true
         } catch {
+            guard generation == markdownExportGeneration else { return }
             alertMessage = "Export failed: \(error.localizedDescription)"
             showingAlert = true
         }

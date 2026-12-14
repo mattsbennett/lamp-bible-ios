@@ -696,7 +696,9 @@ class ModuleSyncManager: ObservableObject {
                 if claimed { await pass?.finishInstalling() }
                 try await downloadBookMedia(moduleId: fileInfo.id, from: mediaStorage, claims: claims)
             case .commentary:
-                try await downloadCommentaryMedia(moduleId: fileInfo.id, from: mediaStorage, libraryPaths: libraryPaths)
+                if claimed { await pass?.finishInstalling() }
+                try await downloadCommentaryMedia(moduleId: fileInfo.id, from: mediaStorage,
+                                                  libraryPaths: libraryPaths, claims: claims)
             case .dictionary:
                 // A new dictionary must be visible before looking up its
                 // pictures, even inside a batch of pass installs.
@@ -874,7 +876,8 @@ class ModuleSyncManager: ObservableObject {
                 )
             }
         case .commentary where hasMediaFolder:
-            let commentaries = try database.registry.getAllModules(type: .commentary).map(\.id)
+            let reads = CommentaryReads(store: database, claimed: (claims ?? database.claimedKinds).contains(.commentary))
+            let commentaries = try reads.commentaryIDs()
             let ids = LampBookMediaFiles.CommentaryIDs(
                 commentaries: commentaries.contains(where: { $0.utf8.elementsEqual(id.utf8) }) ? commentaries : commentaries + [id],
                 remotePaths: libraryPaths
@@ -2623,13 +2626,13 @@ class ModuleSyncManager: ObservableObject {
     /// server that ignores case, would otherwise be fetched as a new
     /// `study`'s.
     func downloadCommentaryMedia(
-        moduleId: String, from storage: ModuleStorage, libraryPaths: [String] = []
+        moduleId: String, from storage: ModuleStorage, libraryPaths: [String] = [], claims: Set<ModuleType>? = nil
     ) async throws {
         if let unsynced = LampBookMediaFiles.unsynced(commentaryID: moduleId) {
             print("[ModuleSync] \(moduleId): no pictures fetched. \(unsynced.localizedDescription)")
             return
         }
-        let pictures = try commentaryMediaItems(moduleId: moduleId, libraryPaths: libraryPaths)
+        let pictures = try commentaryMediaItems(moduleId: moduleId, libraryPaths: libraryPaths, claims: claims)
         try await downloadPictures(pictures, from: storage)
     }
 
@@ -2693,21 +2696,14 @@ class ModuleSyncManager: ObservableObject {
         if let firstFailure { throw firstFailure }
     }
 
-    /// Each picture a commentary's volumes name, by core's rules: its path
-    /// on the server and where it is kept here. Read in one read: the media
-    /// every volume lists, and the commentaries here, which its folder is
-    /// told apart from, with those `libraryPaths` name. None where core
-    /// gives it no folder here.
-    func commentaryMediaItems(moduleId: String, libraryPaths: [String] = []) throws -> [LampSyncReferencedMedia.Item] {
-        let (media, commentaries) = try database.read { db in
-            let commentaries = try String.fetchAll(
-                db, sql: "SELECT id FROM modules WHERE type = ?", arguments: [ModuleType.commentary.rawValue]
-            )
-            let media = try LampCommentaryReader.media(
-                in: db, module: LampCommentaryReader.Module(id: moduleId, name: moduleId)
-            )
-            return (media, commentaries)
-        }
+    /// Use the same ownership snapshot for the pictures and the other
+    /// commentaries that must be told apart on this filesystem.
+    func commentaryMediaItems(
+        moduleId: String, libraryPaths: [String] = [], claims: Set<ModuleType>? = nil
+    ) throws -> [LampSyncReferencedMedia.Item] {
+        let reads = CommentaryReads(store: database, claimed: (claims ?? database.claimedKinds).contains(.commentary))
+        let commentaries = try reads.commentaryIDs()
+        let media = try reads.media(moduleID: moduleId)
         return LampBookMediaFiles.referencedMedia(
             ofCommentary: moduleId, media: media,
             ids: LampBookMediaFiles.CommentaryIDs(commentaries: commentaries, remotePaths: libraryPaths),

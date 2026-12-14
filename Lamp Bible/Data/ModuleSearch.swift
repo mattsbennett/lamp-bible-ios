@@ -240,7 +240,10 @@ class ModuleSearch {
             let userModules = try database.registry.getAllModules()
 
             // Get series info for commentary modules
-            let commentarySeriesInfo = getCommentarySeriesInfo()
+            let commentarySeriesInfo = Dictionary(
+                ((try? database.commentaries.getAllCommentaryBooks()) ?? []).map { (LampExactID($0.moduleId), $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
 
             for module in userModules {
                 // Skip highlight modules - they're added via highlight sets below
@@ -248,14 +251,14 @@ class ModuleSearch {
                     continue
                 }
 
-                if module.type == .commentary, let seriesInfo = commentarySeriesInfo[module.id] {
+                if module.type == .commentary, let seriesInfo = commentarySeriesInfo[LampExactID(module.id)] {
                     modules.append(SearchableModule(
                         id: module.id,
                         name: module.name,
                         type: module.type,
                         isBundled: false,
-                        seriesAbbrev: seriesInfo.abbrev,
-                        seriesFull: seriesInfo.full
+                        seriesAbbrev: seriesInfo.seriesAbbrev,
+                        seriesFull: seriesInfo.seriesFull
                     ))
                 } else if module.type == .dictionary {
                     // Group user dictionaries by keyType if available
@@ -332,31 +335,6 @@ class ModuleSearch {
         }
     }
 
-    /// Get series info for all commentary modules
-    private func getCommentarySeriesInfo() -> [String: (abbrev: String?, full: String?)] {
-        do {
-            return try database.read { db in
-                let sql = """
-                    SELECT DISTINCT module_id, series_abbrev, series_full
-                    FROM commentary_books
-                    WHERE series_abbrev IS NOT NULL OR series_full IS NOT NULL
-                """
-                let rows = try Row.fetchAll(db, sql: sql)
-                var result: [String: (abbrev: String?, full: String?)] = [:]
-                for row in rows {
-                    let moduleId: String = row["module_id"]
-                    let abbrev: String? = row["series_abbrev"]
-                    let full: String? = row["series_full"]
-                    result[moduleId] = (abbrev: abbrev, full: full)
-                }
-                return result
-            }
-        } catch {
-            print("Failed to get commentary series info: \(error)")
-            return [:]
-        }
-    }
-
     /// Get unique tags from all devotionals
     func getAllDevotionalTags() -> [String] {
         do {
@@ -429,7 +407,8 @@ class ModuleSearch {
             from: sources(query: query, request: request, filter: filter, translations: translations)
         ) else { return ModuleSearchPage(results: [], moreIn: []) }
         var page = try Self.rankedPage(found, limit: limit, perKind: perKind)
-        try orderSharedBooks(in: &page, from: found)
+        try orderSharedHits(.book, in: &page, from: found)
+        try orderSharedHits(.commentary, in: &page, from: found)
         page.scripture = try found.scripture.map { choice in
             // The reading translation is said to have none only where
             // the filter left it among those searched.
@@ -443,20 +422,20 @@ class ModuleSearch {
     }
 
     /// Core breaks equal ranks and turns in discovery order. The shared
-    /// index discovers books by rowid, the files by title and ID. Give core
+    /// index discovers tied modules by rowid, the files by title and ID. Give core
     /// the latter order within the shared index's bounded set of hits.
-    private func orderSharedBooks(
-        in page: inout ModuleSearchPage, from found: LampModuleSearchGathering<ModuleSearchResult>
+    private func orderSharedHits(
+        _ kind: ModuleType, in page: inout ModuleSearchPage, from found: LampModuleSearchGathering<ModuleSearchResult>
     ) throws {
-        let slots = page.results.indices.filter { page.results[$0].unsnipped != nil && page.results[$0].moduleType == .book }
+        let slots = page.results.indices.filter { page.results[$0].unsnipped != nil && page.results[$0].moduleType == kind }
         guard !slots.isEmpty else { return }
         defer {
             for index in slots { page.results[index].unsnipped = nil }
         }
-        let books = found.results.filter { $0.moduleType == .book && $0.unsnipped != nil }
-        guard let first = books.first, books.contains(where: { !LampExactID.same($0.moduleId, first.moduleId) })
+        let hits = found.results.filter { $0.moduleType == kind && $0.unsnipped != nil }
+        guard let first = hits.first, hits.contains(where: { !LampExactID.same($0.moduleId, first.moduleId) })
         else { return }
-        let ordered = books.sorted {
+        let ordered = hits.sorted {
             (LampExactID($0.moduleName), LampExactID($0.moduleId)) < (LampExactID($1.moduleName), LampExactID($1.moduleId))
         }
         let shape = Self.resultShape
@@ -464,9 +443,9 @@ class ModuleSearch {
         let kept = LampModuleSearch.ranked(
             ordered, by: query, limit: slots.count,
             named: shape.named, shown: shape.shown, holdingPhrase: shape.holdsPhrase,
-            from: { ($0.moduleType.rawValue, $0.moduleId) }
+            from: { ($0.moduleType.rawValue, LampModuleSearch.turnStream(module: $0.moduleId, frontMatter: $0.frontMatterPlace != nil)) }
         )
-        let filled = try bookSnippets(for: kept, using: slots.map { page.results[$0] }, query: query)
+        let filled = try sharedSnippets(for: kept, using: slots.map { page.results[$0] }, query: query)
         for (index, hit) in zip(slots, filled) {
             page.results[index] = hit
         }
@@ -474,7 +453,7 @@ class ModuleSearch {
 
     /// Only a tie crossing the page boundary needs a snippet that core
     /// hasn't already cut. A section ID names a hit within its own book.
-    func bookSnippets(
+    func sharedSnippets(
         for kept: [ModuleSearchResult], using page: [ModuleSearchResult], query: LampSearchQuery
     ) throws -> [ModuleSearchResult] {
         struct Key: Hashable {
@@ -492,7 +471,8 @@ class ModuleSearch {
         if !missing.isEmpty {
             try Task.checkCancellation()
             for hit in try database.read({ try Self.snippets(for: missing, in: $0, query: query) }) {
-                snippets[Key(Self.bookResult(hit))] = hit.snippet
+                let result = hit.kind == .commentary ? Self.commentaryResult(hit) : Self.bookResult(hit)
+                snippets[Key(result)] = hit.snippet
             }
         }
         return kept.map { hit in
@@ -553,6 +533,7 @@ class ModuleSearch {
         translations: @escaping () throws -> [String]
     ) -> LampModuleSearchSources<ModuleSearchResult> {
         let bundled = BundledModuleDatabase.shared
+        let commentaries = self.database.commentaries
         let books = self.database.books
         let dictionaries = self.database.dictionaries
         func database(_ id: String, of kind: ModuleType) -> LampModuleSearchDatabase {
@@ -570,6 +551,7 @@ class ModuleSearch {
                 var databases: [LampModuleSearchDatabase]
                 switch kind {
                 case .book: databases = try books.searchDatabases(filter: filter)
+                case .commentary: databases = try commentaries.searchDatabases(filter: filter)
                 case .quiz: databases = try self.userQuizDatabases(filter: filter)
                 default: databases = [database("user", of: kind)]
                 }
@@ -680,8 +662,9 @@ class ModuleSearch {
                 db, sql: "SELECT id, name FROM modules WHERE type = ? ORDER BY name", arguments: [kind.rawValue]
             )
         }
+        let chosen = filter.moduleIds.map { Set($0.map(LampExactID.init)) }
         return rows.map { LampSearchedModule(id: $0["id"], name: $0["name"]) }
-            .filter { filter.moduleIds?.contains($0.id) ?? true }
+            .filter { chosen?.contains(LampExactID($0.id)) != false }
     }
 
     /// Core's results from one of the phone's databases as the phone shows
@@ -702,7 +685,11 @@ class ModuleSearch {
                     articlePlace: hit.opensDictionaryArticle ? hit.place.flatMap(DictionaryArticlePlace.init) : nil
                 )
             }
-        case .commentary: hits.map { commentaryResult($0) }
+        case .commentary: hits.map { hit in
+            var result = commentaryResult(hit, seriesFile: source.hasPrefix("commentary-series:"))
+            if source == "user" { result.unsnipped = (hit, false) }
+            return result
+        }
         case .book: hits.map { hit in
             var result = bookResult(hit)
             if source == "user" { result.unsnipped = (hit, false) }
@@ -954,7 +941,7 @@ class ModuleSearch {
         }
     }
 
-    static func commentaryResult(_ hit: LampModuleSearchResult) -> ModuleSearchResult {
+    static func commentaryResult(_ hit: LampModuleSearchResult, seriesFile: Bool = false) -> ModuleSearchResult {
         // A front-matter section: by its place, under core's id, which no
         // unit shares.
         if case .commentaryFrontMatter(let moduleID, let book, let sectionID, _) = hit.place {
@@ -974,7 +961,8 @@ class ModuleSearch {
         }
         return ModuleSearchResult(
             // The unit, as the commentary sheet opens it.
-            id: String(hit.id.dropFirst("commentary:\(hit.moduleID):".count)),
+            id: (seriesFile ? hit.moduleID + ":" : "") + String(decoding:
+                hit.id.utf8.dropFirst("commentary:\(hit.moduleID):".utf8.count), as: UTF8.self),
             moduleId: hit.moduleID,
             moduleName: hit.moduleName,
             moduleType: .commentary,

@@ -51,7 +51,7 @@ enum CommentaryLinkOpening {
 enum CommentaryLinkRead {
     /// A database's volume of a module for a Bible book, the module compared
     /// by its bytes, one statement: `BundledModuleDatabase.commentaryBook(moduleID:bookNumber:in:)`
-    /// or `ModuleDatabase`'s, for the database read.
+    /// or the projection supplied by CommentaryReads.
     typealias BookLookup = (_ moduleID: String, _ bookNumber: Int, _ db: Database) throws -> CommentaryBook?
 
     /// Where `link` opens in `db`, or nil where `db` holds no volume of its
@@ -63,7 +63,8 @@ enum CommentaryLinkRead {
     /// bundled database's queue isn't reentrant. Throws `CancellationError`
     /// between its steps once its task is cancelled.
     static func read(
-        _ link: LampApplicationLink, fontSize: Double, in db: Database, books: BookLookup
+        _ link: LampApplicationLink, fontSize: Double, in db: Database, books: BookLookup,
+        folders: LampBookMediaFiles.Folders? = nil
     ) throws -> CommentaryLinkOpening? {
         guard let named = place(of: link) else { return .nothing }
         let moduleID = named.moduleID
@@ -95,7 +96,7 @@ enum CommentaryLinkRead {
             guard let found = try pagedUnit(landing, of: book, in: db) else { return passage(of: link) }
             try Task.checkCancellation()
             // Its book's pictures, read with it, as the panel's rows read theirs.
-            let media = try CommentaryMedia.read(in: db, module: module(of: book), bookNumber: book.bookNumber)
+            let media = try CommentaryMedia.read(in: db, module: module(of: book), bookNumber: book.bookNumber, folders: folders)
             try Task.checkCancellation()
             return .note(CommentaryLinkedNote(
                 unit: found.unit,
@@ -121,7 +122,7 @@ enum CommentaryLinkRead {
 
     /// The module a commentary place is in, and the Bible book whose volume
     /// holds it; nil for any other link.
-    private static func place(of link: LampApplicationLink) -> (moduleID: String, bookNumber: Int)? {
+    static func place(of link: LampApplicationLink) -> (moduleID: String, bookNumber: Int)? {
         switch link {
         case .commentaryPassage(let moduleID, let reference, _, _, _, _):
             return (moduleID, reference / 1_000_000)
@@ -217,7 +218,9 @@ final class CommentaryLinkOpener {
         ) : nil
         try Task.checkCancellation()
         let found = try preferring(fromBundle) {
-            try opening(of: link, fontSize: fontSize, reading: user.read, books: ModuleDatabase.commentaryBook(moduleID:bookNumber:in:))
+            do { return try user.commentaries.opening(link, fontSize: fontSize) }
+            catch is CancellationError { throw CancellationError() }
+            catch { return nil }
         }
         try Task.checkCancellation()
         return found ?? CommentaryLinkRead.notInstalled(link)
