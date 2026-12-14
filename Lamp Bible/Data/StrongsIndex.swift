@@ -6,6 +6,7 @@
 import Foundation
 import GRDB
 import LampCore
+import LampModuleKit
 
 /// A database a translation's verses are read from.
 protocol TranslationVerseSource {
@@ -17,6 +18,20 @@ protocol TranslationVerseSource {
     /// What changes whenever this database's verses may have, beyond what
     /// their count and row IDs show.
     var verseStamp: String { get }
+}
+
+struct InstalledTranslationSource: TranslationVerseSource {
+    let queue: DatabaseQueue
+    let identity: LampFileIdentity
+    let open: () throws -> DatabaseQueue
+
+    var verseStamp: String {
+        "installed:\(identity.device):\(identity.inode):\(identity.size):" +
+        "\(identity.modifiedSeconds):\(identity.modifiedNanoseconds):\(identity.changedSeconds):\(identity.changedNanoseconds)"
+    }
+
+    func read<T>(_ block: (Database) throws -> T) throws -> T { try queue.read(block) }
+    func openIndexReader() throws -> DatabaseQueue { try open() }
 }
 
 extension BundledModuleDatabase: TranslationVerseSource {
@@ -58,10 +73,10 @@ final class StrongsIndex: @unchecked Sendable {
 
     private let dbQueue: DatabaseQueue?
     private let lock = NSLock()
-    private var building: Set<String> = []
+    private var building: Set<LampExactID> = []
     /// Core's fingerprint reads every verse, so each is kept for the launch,
     /// against a stamp that is quick to read and changes with a reinstall.
-    private var fingerprints: [String: (stamp: String, fingerprint: String)] = [:]
+    private var fingerprints: [LampExactID: (stamp: String, fingerprint: String)] = [:]
     private let buildQueue = DispatchQueue(label: "com.lampbible.strongsIndex", qos: .utility)
 
     init(dbQueue: DatabaseQueue?) {
@@ -196,20 +211,23 @@ final class StrongsIndex: @unchecked Sendable {
     func fingerprint(of translationId: String, source: TranslationVerseSource) throws -> String {
         let stamp = try Self.stamp(of: translationId, in: source)
         lock.lock()
-        let kept = fingerprints[translationId]
+        let kept = fingerprints[LampExactID(translationId)]
         lock.unlock()
         if let kept, kept.stamp == stamp { return kept.fingerprint }
         let digest = try source.openIndexReader().read { db in
             try LampStrongsIndex.fingerprint(table: "translation_verses", translationID: translationId, in: db)
         }
         lock.lock()
-        fingerprints[translationId] = (stamp, digest)
+        fingerprints[LampExactID(translationId)] = (stamp, digest)
         lock.unlock()
         return digest
     }
 
     /// Read from an index in a millisecond or two.
     static func stamp(of translationId: String, in source: TranslationVerseSource) throws -> String {
+        // The installed file identity already covers every row. A view
+        // has no portable rowid and a count would scan the entire file.
+        if source is InstalledTranslationSource { return source.verseStamp }
         let row = try source.read { db in
             try Row.fetchOne(
                 db,
@@ -233,13 +251,14 @@ final class StrongsIndex: @unchecked Sendable {
             // As installed, across the rename of the IDs ending in "s"; read
             // here, so the installed IDs are known before the main thread asks.
             let readerTranslationId = readerTranslationId.map(TranslationDatabase.shared.held)
-            let tagged = ((try? TranslationDatabase.shared.getAllTranslations()) ?? [])
+            guard let modules = try? TranslationDatabase.shared.translationsForIndex() else { return }
+            let tagged = modules
                 .filter { $0.features?.strongs == true }
                 .sorted { ($0.id == readerTranslationId ? 0 : 1) < ($1.id == readerTranslationId ? 0 : 1) }
-            let installed = Set(tagged.map(\.id))
+            let installed = Set(tagged.map { LampExactID($0.id) })
             try? dbQueue.write { db in
                 let indexed = try String.fetchAll(db, sql: "SELECT DISTINCT translation_id FROM strongs_index_translations")
-                for gone in indexed where !installed.contains(gone) {
+                for gone in indexed where !installed.contains(LampExactID(gone)) {
                     try LampStrongsIndex.remove(translationID: gone, in: db)
                 }
             }
@@ -257,13 +276,13 @@ final class StrongsIndex: @unchecked Sendable {
     /// Queues the translation's index to be built, unless it already is.
     func build(_ translationId: String, from source: TranslationVerseSource) {
         lock.lock()
-        let started = building.insert(translationId).inserted
+        let started = building.insert(LampExactID(translationId)).inserted
         lock.unlock()
         guard started else { return }
         buildQueue.async { [self] in
             defer {
                 lock.lock()
-                building.remove(translationId)
+                building.remove(LampExactID(translationId))
                 lock.unlock()
             }
             do {
@@ -292,22 +311,10 @@ final class StrongsIndex: @unchecked Sendable {
         let digest = try fingerprint(of: translationId, source: source)
         let reader = try source.openIndexReader()
         try dbQueue.write { try LampStrongsIndex.remove(translationID: translationId, in: $0) }
-        let books = try reader.read { db in
-            try Int.fetchAll(
-                db,
-                sql: "SELECT DISTINCT book FROM translation_verses WHERE translation_id = ? ORDER BY book",
-                arguments: [translationId]
-            )
-        }
+        let books = try reader.read { try Self.books(in: $0, translationId: translationId) }
         var count = 0
         for book in books {
-            let verses = try reader.read { db in
-                try Row.fetchAll(db, sql: """
-                    SELECT ref, annotations_json FROM translation_verses
-                    WHERE translation_id = ? AND book = ? AND annotations_json IS NOT NULL
-                    """, arguments: [translationId, book]
-                ).map { row -> (ref: Int, json: String?) in (row["ref"], row["annotations_json"]) }
-            }
+            let verses = try reader.read { try Self.rows(in: $0, translationId: translationId, book: book) }
             try dbQueue.write { db in
                 for verse in verses {
                     try LampStrongsIndex.add(reference: verse.ref, annotationsJSON: verse.json, translationID: translationId, in: db)
@@ -317,5 +324,21 @@ final class StrongsIndex: @unchecked Sendable {
         }
         try dbQueue.write { try LampStrongsIndex.finish(translationID: translationId, fingerprint: digest, in: $0) }
         return count
+    }
+
+    static func books(in db: Database, translationId: String) throws -> [Int] {
+        try Int.fetchAll(db, sql: """
+            SELECT DISTINCT book FROM translation_verses WHERE translation_id = ? ORDER BY book
+            """, arguments: [translationId])
+    }
+
+    static func rows(in db: Database, translationId: String, book: Int) throws -> [(ref: Int, json: String?)] {
+        try Row.fetchAll(db, sql: """
+            SELECT ref, annotations_json FROM translation_verses
+            WHERE translation_id = ? AND book = ? AND annotations_json IS NOT NULL
+            """, arguments: [translationId, book]
+        ).map { row in
+            (try row.translationValue(column: "ref"), try row.translationValue(String.self, column: "annotations_json"))
+        }
     }
 }

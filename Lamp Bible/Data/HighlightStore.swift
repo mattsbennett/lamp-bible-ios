@@ -77,9 +77,9 @@ struct HighlightStore {
     @concurrent nonisolated func makeSet(
         name: String?, description: String?, translationId: String
     ) async throws -> HighlightSet {
-        let translation = try? database.isAppDatabase
+        let translation = try database.isAppDatabase
             ? TranslationDatabase.shared.getTranslation(id: translationId)
-            : database.getTranslation(id: translationId)
+            : database.translations.getTranslation(id: translationId)
         let abbreviation = translation?.abbreviation ?? translationId
         let setName = name ?? "My \(abbreviation.uppercased()) Highlights"
         let base = "\(abbreviation.lowercased())-highlights"

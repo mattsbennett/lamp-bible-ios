@@ -1,0 +1,656 @@
+import Foundation
+import GRDB
+import LampCore
+import LampModuleKit
+import SQLite3
+import os
+import XCTest
+@testable import Lamp_Bible
+
+final class TranslationReadsTests: XCTestCase {
+    private let id = "FIRST"
+    private let ref = 1_001_001
+
+    private func compile(_ id: String, in store: ModuleDatabase, key: String = "H1254") throws -> ModuleCompilationResult {
+        let json = """
+            {"meta":{"schemaVersion":"1.0","type":"translation","id":"\(id)","name":"Parallel",
+             "abbreviation":"\(id)","language":"en","versification":"org","features":{"strongs":true},
+             "sourceTexts":{"annotations":[{"part":"strongs","source":"Test"}]}},
+             "books":[{"number":1,"id":"Gen","name":"Beginnings","testament":"OT","chapters":[
+             {"chapter":1,"headings":[{"beforeVerse":1,"level":2,"text":"Opening","kind":"division"},
+             {"beforeVerse":1,"level":1,"text":"Names"}],
+             "verses":[{"v":0,"content":"Title"},{"v":1,"content":{"text":"Made earth",
+             "annotations":[{"type":"strongs","start":0,"end":4,"data":{"strongs":"\(key)"}}]},
+             "paragraph":true,"crossReferences":[{"offset":4,"refs":[{"sv":43001001}]}]},
+             {"v":3,"content":"Made earth again"}]},
+             {"chapter":3,"verses":[{"v":2,"content":"Water"}]}]}]}
+            """
+        let folder = store.documentsURL.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        return try LampModuleCompiler().compile(
+            data: Data(json.utf8), sourceFilename: "\(id).json",
+            destinationURL: folder.appendingPathComponent("\(id).lamp")
+        )
+    }
+
+    private func install(_ store: ModuleDatabase, rebuild: Bool = false) async throws {
+        for module in ["SECOND", id] {
+            let result = try compile(module, in: store)
+            try UserModulesFixture.copy(result, into: store)
+            if rebuild {
+                try await ModuleRebuild.withDatabase(kind: .translation, moduleID: module, from: store.fileURL) { url in
+                    _ = try await store.phone.conversionLibrary.installReporting(compiledDatabaseAt: url)
+                }
+            } else {
+                _ = try await store.phone.conversionLibrary.install(from: result.outputURL)
+            }
+        }
+    }
+
+    private func claim(_ store: ModuleDatabase) throws {
+        try store.write { db in
+            try store.recordClaim(.translation, in: db)
+            try db.execute(sql: """
+                DELETE FROM translation_headings;
+                DELETE FROM translation_verses;
+                DELETE FROM translation_books;
+                DELETE FROM translations;
+                """)
+        }
+    }
+
+    // Compare content bytes, excluding only local dates, hash and row numbers.
+    private func answers(_ store: ModuleDatabase) throws -> [Data] {
+        let reads = store.translations
+        let api = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        var result: [Data] = []
+        func save<T: Encodable>(_ value: T) throws { result.append(try encoder.encode(value)) }
+        let ids = [id, "SECOND"]
+        XCTAssertEqual(try reads.getAllTranslations().map(\.id).sorted(), ids)
+        let language = "en", missing = "de"
+        XCTAssertEqual(try reads.getTranslationsByLanguage(language).map(\.id).sorted(), ids)
+        XCTAssertTrue(try reads.getTranslationsByLanguage(missing).isEmpty)
+        var module = try XCTUnwrap(reads.getTranslation(id: id))
+        module.fileHash = nil
+        module.lastSynced = nil
+        module.createdAt = nil
+        module.updatedAt = nil
+        try save(module)
+        try save(reads.getTranslationBooks(translationId: id))
+        try save(reads.getTranslationBook(translationId: id, bookNumber: 1))
+        let both = try reads.getVerses(translationIds: ids, ref: ref)
+        XCTAssertEqual(Set(both.keys), Set(ids))
+        XCTAssertEqual(try api.getVerses(translationIds: ids, ref: ref)[id]?.text, "Made earth")
+        var verse = try XCTUnwrap(reads.getVerse(translationId: id, ref: ref))
+        XCTAssertEqual(verse.text, "Made earth")
+        XCTAssertNotNil(verse.crossReferencesJson)
+        verse.id = nil
+        try save(verse)
+        let chapters = [(1, 3), (1, 1)]
+        let pages = try reads.getChapters(translationId: id, chapters: chapters)
+        XCTAssertEqual(pages.map { $0.verses.map(\.verse) }, [[2], [0, 1, 3]])
+        let page = try reads.getChapter(translationId: id, book: 1, chapter: 1)
+        let headings = try reads.getHeadingsForChapter(translationId: id, book: 1, chapter: 1)
+        for list in [page.headings, pages.last?.headings ?? [], headings] {
+            XCTAssertEqual(list.map(\.text), ["Opening", "Names"])
+            try save(list.map { row in var copy = row; copy.id = nil; return copy })
+        }
+        let end = 1_003_002
+        let verses = try reads.getVerseRange(translationId: id, startRef: ref, endRef: end)
+        XCTAssertEqual(verses.map(\.ref), [ref, ref + 2, end])
+        try save(verses.map { row in var copy = row; copy.id = nil; return copy })
+        let stats = try reads.getVerseRangeStats(translationId: id, startRef: ref, endRef: end)
+        XCTAssertEqual(stats.chapterVerseCounts, [2, 1])
+        XCTAssertEqual(stats.wordCount, 6)
+        XCTAssertTrue(try api.getVerseRangeStats(translationId: id, startRef: 0, endRef: 1).isResolved)
+        XCTAssertFalse(try api.getVerseRangeStats(translationId: "absent", startRef: 0, endRef: 1).isResolved)
+        XCTAssertEqual(try reads.getChapterCount(translationId: id, book: 1), 3)
+        XCTAssertEqual(try reads.getVerseCount(translationId: id, book: 1, chapter: 1), 3)
+        XCTAssertEqual(try reads.getVerseNumbers(translationId: id, book: 1, chapter: 1), [0, 1, 3])
+        XCTAssertEqual(try reads.getTotalVerseCount(translationId: id), 4)
+        XCTAssertEqual(try reads.getLastVerseRef(translationId: id, book: 1, chapter: 1), ref + 2)
+        XCTAssertEqual(try reads.titleVerses(translationId: id), [ref - 1])
+        XCTAssertTrue(try reads.verseExists(translationId: id, ref: ref))
+        XCTAssertFalse(try reads.verseExists(translationId: id, ref: ref + 1))
+
+        let key = "H1254"
+        let source = try reads.verseSource(for: id)
+        let index = try StrongsIndex.inMemory()
+        try save(index.fingerprint(of: id, source: source))
+        XCTAssertEqual(try index.buildAndWait(id, from: source), 1)
+        XCTAssertEqual(index.refs(translationId: id, key: key, source: source), [ref])
+        XCTAssertEqual(try reads.countStrongsOccurrences(translationId: id, strongsNum: key, bookRange: nil), 1)
+        let hits = try reads.searchVersesByStrongs(translationId: id, strongsNum: key, bookRange: nil, limit: 1)
+        XCTAssertEqual(hits.map(\.ref), [ref])
+        try save(hits.map(\.snippet))
+        for db in [api, TranslationDatabase(userDb: store, index: index)] {
+            XCTAssertEqual(try db.countStrongsOccurrences(translationId: id, strongsNum: key), 1)
+            XCTAssertEqual(try db.countStrongsOccurrences(translationId: id, strongsNum: key, bookRange: 2...3), 0)
+            XCTAssertEqual(try db.strongsReferences(translationId: id, key: key), [ref])
+            XCTAssertEqual(try db.searchVersesByStrongs(translationId: id, strongsNum: key).map(\.snippet), hits.map(\.snippet))
+            XCTAssertEqual(try db.analyzeStrongs(key: key, translationId: id)?.references, [ref])
+        }
+
+        let selected = Set(ids)
+        let one = try reads.searchVerses(query: "earth", translationIds: selected, bookRange: 1...1, limit: 2)
+        XCTAssertEqual(one.count, 4)
+        try save(one.filter { $0.translationId == id }.map(\.ref))
+        let multi = try api.searchAllTranslations(query: "made earth", translationIds: selected)
+        XCTAssertEqual(Set(multi.map(\.id)), Set(one.map(\.id)))
+        let split = try api.searchAllTranslations(query: "earth", translationIds: selected, limit: 2)
+        XCTAssertEqual(split.map(\.translationId), ids)
+        XCTAssertTrue(try api.searchAllTranslations(query: "earth", translationIds: selected, bookRange: 2...3).isEmpty)
+        return result
+    }
+
+    func testEveryReadOnOriginalArchiveAndRebuild() async throws {
+        for rebuild in [false, true] {
+            let store = try UserModulesFixture.empty(in: self)
+            try await install(store, rebuild: rebuild)
+            try await store.phone.load()
+            let old = store.translations
+            let expected = try answers(store)
+            try claim(store)
+            XCTAssertFalse(old.claimed)
+            XCTAssertNil(try old.getVerse(translationId: id, ref: ref))
+            XCTAssertEqual(try answers(store), expected)
+        }
+    }
+
+    private enum MinimalLayout {
+        case metadataOnly, shared, compact
+
+        func write(to url: URL) throws {
+            let queue = try DatabaseQueue(path: url.path)
+            try queue.write { db in
+                let shared = self != .compact
+                let metadata = shared ? "translations" : "translation_meta"
+                let sync = shared ? ", 'FIRST.lamp' AS file_path, NULL AS file_hash" : ""
+                try db.execute(sql: """
+                    CREATE TABLE \(metadata) AS SELECT 'FIRST' AS id, 'First' AS name, 'F' AS abbreviation,
+                        NULL AS description, 'en' AS language, NULL AS language_name, 'ltr' AS text_direction,
+                        NULL AS translation_philosophy, NULL AS year, NULL AS publisher, NULL AS copyright,
+                        NULL AS copyright_year, NULL AS license, NULL AS source_texts_json,
+                        '{"strongs":true}' AS features_json, 'org' AS versification\(sync);
+                    """)
+                guard self != .metadataOnly else { return }
+                let prefix = shared ? "translation_" : ""
+                let owner = shared ? "translation_id TEXT DEFAULT 'FIRST'," : ""
+                let extra = shared ? ", footnote_refs_json, poetry_json" : ""
+                // Deliberately sparse rowids, with heading titles in reverse alphabetical order.
+                try db.execute(sql: """
+                    CREATE TABLE \(prefix)verses(\(owner) ref, book, chapter, verse, text, annotations_json,
+                        footnotes_json, paragraph\(extra));
+                    INSERT INTO \(prefix)verses(rowid, ref, book, chapter, verse, text, annotations_json, paragraph)
+                    VALUES (41, 1001001, 1, 1, 1, 'Made earth',
+                        '[{"type":"strongs","start":0,"end":4,"data":{"strongs":"H1254"}}]', 1),
+                        (77, 1001003, 1, 1, 3, 'Water', NULL, 0);
+                    CREATE TABLE \(prefix)headings(\(owner) book, chapter, before_verse, level, text);
+                    INSERT INTO \(prefix)headings(rowid, book, chapter, before_verse, level, text)
+                    VALUES (8, 1, 1, 1, 2, 'Opening'), (32, 1, 1, 1, 1, 'Names');
+                    """)
+            }
+            try queue.close()
+        }
+    }
+
+    private func minimalAnswers(_ store: ModuleDatabase, layout: MinimalLayout) throws -> [Data] {
+        let reads = store.translations
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        var result: [Data] = []
+        func save<T: Encodable>(_ value: T) throws { result.append(try encoder.encode(value)) }
+        func content(_ module: TranslationModule) -> TranslationModule {
+            var copy = module
+            copy.fileHash = nil
+            copy.lastSynced = nil
+            copy.createdAt = nil
+            copy.updatedAt = nil
+            return copy
+        }
+        func verse(_ row: TranslationVerse) -> TranslationVerse {
+            var copy = row
+            copy.id = nil
+            return copy
+        }
+        func saveHeadings(_ rows: [TranslationHeading]) throws {
+            XCTAssertEqual(rows.map(\.text), layout == .metadataOnly ? [] : ["Opening", "Names"])
+            try save(rows.map { row in var copy = row; copy.id = nil; return copy })
+        }
+        func saveHits(_ hits: [TranslationSearchResult]) throws {
+            XCTAssertEqual(hits.map(\.ref), layout == .metadataOnly ? [] : [ref])
+            try save(hits.map { [$0.id, $0.translationId, $0.translationName, $0.translationAbbrev, $0.snippet] })
+            try save(hits.map { [$0.ref, $0.book, $0.chapter, $0.verse] })
+            try save(hits.map(\.rank))
+            try save(hits.map(\.rawText))
+        }
+        try save(reads.getAllTranslations().map(content))
+        try save(reads.getTranslationsByLanguage("en").map(content))
+        try save(content(XCTUnwrap(reads.getTranslation(id: id))))
+        try save(reads.getTranslationBooks(translationId: id))
+        try save(reads.getTranslationBook(translationId: id, bookNumber: 1))
+        try save(reads.getVerse(translationId: id, ref: ref).map(verse))
+        try save(reads.getVerses(translationIds: [id], ref: ref).mapValues(verse))
+        try save(reads.getVerseRange(translationId: id, startRef: ref, endRef: ref + 2).map(verse))
+        let page = try reads.getChapter(translationId: id, book: 1, chapter: 1)
+        let pages = try reads.getChapters(translationId: id, chapters: [(1, 1)])
+        XCTAssertEqual(pages.count, 1)
+        for chapter in [page] + pages {
+            try save(chapter.verses.map(verse))
+            try saveHeadings(chapter.headings)
+        }
+        try saveHeadings(reads.getHeadingsForChapter(translationId: id, book: 1, chapter: 1))
+        let stats = try reads.getVerseRangeStats(translationId: id, startRef: ref, endRef: ref + 2)
+        XCTAssertTrue(stats.isResolved)
+        try save(stats.chapterVerseCounts)
+        try save(stats.wordCount)
+        try save(stats.firstBook)
+        try save(reads.getChapterCount(translationId: id, book: 1))
+        try save(reads.getVerseCount(translationId: id, book: 1, chapter: 1))
+        try save(reads.getVerseNumbers(translationId: id, book: 1, chapter: 1))
+        try save(reads.getLastVerseRef(translationId: id, book: 1, chapter: 1))
+        try save(reads.getTotalVerseCount(translationId: id))
+        try save(reads.titleVerses(translationId: id).sorted())
+        try save(reads.verseExists(translationId: id, ref: ref))
+        let source = try reads.verseSource(for: id)
+        try save(StrongsIndex(dbQueue: nil).fingerprint(of: id, source: source))
+        try save(reads.countStrongsOccurrences(translationId: id, strongsNum: "H1254", bookRange: nil))
+        try saveHits(reads.searchVersesByStrongs(translationId: id, strongsNum: "H1254", bookRange: nil, limit: 5))
+        try saveHits(reads.searchVerses(query: "earth", translationIds: [id], bookRange: nil, limit: 5))
+        return result
+    }
+
+    private func checkMinimal(_ layout: MinimalLayout) async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let file = store.documentsURL.appendingPathComponent("FIRST.sqlite")
+        let archive = store.documentsURL.appendingPathComponent("FIRST.lamp")
+        try layout.write(to: file)
+        XCTAssertEqual(try LampPortableModuleInspector.inspect(databaseAt: file, requireImportSchema: true),
+                       LampPortableModuleDescriptor(id: id, kind: .translation))
+        try LampZlib.compress(fileAt: file, to: archive)
+        try await ModuleSyncManager(database: store).importModuleFromFile(url: archive, moduleType: .translation)
+        func columns(_ db: Database) throws -> [Set<String>] {
+            try ["translations", "translation_books", "translation_verses", "translation_headings"].map { table in
+                Set(try Row.fetchAll(db, sql: "PRAGMA table_info(\(table))").map { $0["name"] as String })
+            }
+        }
+        let expectedColumns = try store.read(columns)
+        let expected = try minimalAnswers(store, layout: layout)
+        _ = try await store.phone.conversionLibrary.install(from: archive)
+        try await store.phone.load()
+        try claim(store)
+        XCTAssertTrue(store.translations.complete)
+        let summary = try XCTUnwrap(store.phone.summary(moduleID: id, kind: .translation))
+        XCTAssertEqual(summary.refs, layout == .metadataOnly ? [] : [1_001_001, 1_001_003])
+        XCTAssertEqual(summary.chapterCounts, layout == .metadataOnly ? [:] : [1: 1])
+        XCTAssertEqual(summary.versification.scheme, .original)
+        XCTAssertEqual(try minimalAnswers(store, layout: layout), expected)
+        try store.phone.read(moduleID: id, kind: .translation) { db in
+            XCTAssertEqual(try columns(db), expectedColumns)
+            XCTAssertEqual(try LampTranslationCoverage.chapterCounts(in: db, translationID: id), [:])
+            XCTAssertEqual(try LampVersification.declared(in: db, translationID: id).scheme, .original)
+            guard layout != .metadataOnly else { return }
+            let prefix = layout == .compact ? "" : "translation_"
+            for child in ["verses", "headings"] {
+                let actual = try Row.fetchAll(db, sql: "SELECT id, text FROM temp.translation_\(child) ORDER BY id")
+                let raw = try Row.fetchAll(db, sql: "SELECT rowid AS id, text FROM main.\(prefix)\(child) ORDER BY rowid")
+                XCTAssertEqual(actual.count, 2)
+                XCTAssertEqual(actual, raw)
+            }
+            XCTAssertEqual(try LampStrongsIndex.fingerprint(table: "translation_verses", translationID: id, in: db),
+                           try LampStrongsIndex.fingerprint(table: "main.\(prefix)verses",
+                                                            translationID: layout == .compact ? nil : id, in: db))
+        }
+    }
+
+    func testSharedMetadataOnlyMatchesLanding() async throws { try await checkMinimal(.metadataOnly) }
+    func testSharedWithoutIDsMatchesLanding() async throws { try await checkMinimal(.shared) }
+    func testCompactWithoutIDsMatchesLanding() async throws { try await checkMinimal(.compact) }
+
+    func testCoreReadersChooseLayoutBehindShadowingViews() throws {
+        for layout in [MinimalLayout.compact, .shared] {
+            let store = try UserModulesFixture.empty(in: self)
+            let file = store.documentsURL.appendingPathComponent("FIRST.sqlite")
+            try layout.write(to: file)
+            let queue = try DatabaseQueue(path: file.path)
+            try queue.inDatabase { db in
+                let compact = layout == .compact
+                if compact {
+                    try db.execute(sql: """
+                        CREATE TABLE books(id, book_id, name, testament, chapter_count);
+                        INSERT INTO books VALUES (1, 'Gen', 'Genesis', 'OT', 7);
+                        """)
+                } else {
+                    try db.execute(sql: """
+                        CREATE TABLE translation_books(id, translation_id, book_number, book_id, name, testament, chapter_count);
+                        INSERT INTO translation_books VALUES ('FIRST:1', 'FIRST', 1, 'Gen', 'Genesis', 'OT', 7);
+                        """)
+                }
+                try TranslationViews.install(in: db, moduleID: id)
+                XCTAssertTrue(try db.viewExists("translation_verses", in: "temp"))
+                // Compact files answer for their sole translation. Shared readers scope by ID.
+                XCTAssertEqual(try LampTranslationCoverage.chapterCounts(in: db, translationID: id), [1: 7])
+                XCTAssertEqual(try LampTranslationCoverage.chapterCounts(in: db, translationID: "other"),
+                               compact ? [1: 7] : [:])
+                XCTAssertEqual(try LampVersification.declared(in: db, translationID: "other").scheme,
+                               compact ? .original : .english)
+                let source = try XCTUnwrap(LampStrongsAnalysisReader.VerseSource.find(in: db, translationID: id))
+                XCTAssertEqual(source.table, compact ? "verses" : "translation_verses")
+                XCTAssertEqual(source.translationID, compact ? nil : id)
+                XCTAssertEqual(try LampStrongsIndex.fingerprint(table: source.table, translationID: source.translationID, in: db),
+                               try LampStrongsIndex.fingerprint(table: "main.\(source.table)", translationID: nil, in: db))
+            }
+            try queue.close()
+        }
+    }
+
+    func testReadAfterServerFetch() async throws {
+        let (store, server, _) = try await UserModulesFixture.agreed(in: self)
+        let bundle = await server.file(LampSyncSettingsStore.path)
+        let manifest = try LampSyncSettingsBundle.decode(XCTUnwrap(bundle).data).manifest
+        let conversion = LibraryConversion(database: store, phone: store.phone,
+            support: store.documentsURL.appendingPathComponent("Support"), kinds: [.translation], availableBytes: { _ in .max })
+        await conversion.run(.init(source: UserModulesFixture.source, storage: LibraryServerStorage(server: server),
+                                   manifest: manifest))
+        let fetches = await server.fetches
+        XCTAssertEqual(fetches, ["Translations/HEB1.lamp"])
+        XCTAssertTrue(store.isClaimed(.translation))
+        try store.write { try $0.execute(sql: "DELETE FROM translation_verses") }
+        let api = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
+        XCTAssertEqual(try api.getVerse(translationId: "HEB1", ref: ref)?.text, "בראשית ברא אלהים")
+        XCTAssertEqual(try api.searchAllTranslations(query: "ברא", translationIds: ["HEB1"]).map(\.ref), [ref])
+    }
+
+    func testMainThreadMatrixAndRemovalBypassOldCaches() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        try await install(store)
+        let api = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
+        XCTAssertTrue(api.installedTranslationIDs().contains(id))
+        XCTAssertEqual(api.chapterCounts(translationId: id), [1: 3])
+        XCTAssertEqual(api.ownBookNames(translationId: id), [1: "Beginnings"])
+        try await store.phone.load()
+        try claim(store)
+        try await MainActor.run {
+            let translation = try XCTUnwrap(api.getTranslation(id: id))
+            XCTAssertEqual(try api.getAllTranslations().map(\.id).filter { [id, "SECOND"].contains($0) }, [id, "SECOND"])
+            XCTAssertTrue(api.installedTranslationIDs().contains(id))
+            XCTAssertEqual(api.held([id, "absent"]), [id])
+            XCTAssertEqual(api.hiddenTranslationIDs(in: id), [id])
+            XCTAssertEqual(api.coveredBooks(translationId: id), [1])
+            XCTAssertTrue(api.covers(1, translationId: id))
+            XCTAssertFalse(api.holdsWholeBible(translationId: id))
+            XCTAssertEqual(api.chapterCounts(translationId: id), [1: 3])
+            XCTAssertEqual(api.ownBookNames(translationId: id), [1: "Beginnings"])
+            XCTAssertEqual(api.bookName(1, translationId: id), "Beginnings")
+            XCTAssertEqual(api.bookName(2, translationId: id), "Exodus")
+            XCTAssertEqual(api.versification(of: translation).scheme, store.phone.summary(moduleID: id, kind: .translation)?.versification.scheme)
+            XCTAssertEqual(api.tagSources(of: id).first?.source, "Test")
+            XCTAssertEqual(try api.getTranslationBooks(translationId: id).map(\.id), ["FIRST:1"])
+            XCTAssertEqual(try api.getTranslationBook(translationId: id, bookNumber: 1)?.name, "Beginnings")
+            XCTAssertEqual(try api.getChapterCount(translationId: id, book: 1), 3)
+            XCTAssertEqual(try api.getVerseCount(translationId: id, book: 1, chapter: 1), 3)
+            XCTAssertEqual(try api.getVerseNumbers(translationId: id, book: 1, chapter: 1), [0, 1, 3])
+            XCTAssertEqual(try api.getLastVerseRef(translationId: id, book: 1, chapter: 1), ref + 2)
+            XCTAssertTrue(try api.verseExists(translationId: id, ref: ref))
+            XCTAssertEqual(try api.titleVerses(translationId: id), [ref - 1])
+            XCTAssertEqual(try api.getTotalVerseCount(translationId: id), 4)
+            XCTAssertThrowsError(try store.translations.getVerse(translationId: id, ref: ref)) {
+                XCTAssertEqual($0 as? PhoneLibrary.ReadError, .mainThread)
+            }
+        }
+        try await store.phone.remove(moduleID: id, kind: .translation)
+        await MainActor.run {
+            XCTAssertFalse(api.installedTranslationIDs().contains(id))
+            XCTAssertTrue(api.chapterCounts(translationId: id).isEmpty)
+            XCTAssertTrue(api.ownBookNames(translationId: id).isEmpty)
+        }
+    }
+
+    func testIndexSourceTracksInstalledFileAndRejectsReplacement() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        try await install(store)
+        try await store.phone.load()
+        try claim(store)
+        let api = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
+        let old = try api.verseSource(for: id)
+        let stamp = try StrongsIndex.stamp(of: id, in: old)
+        XCTAssertEqual(stamp, old.verseStamp)
+        let queue = try old.openIndexReader()
+        try await queue.read { db in
+            XCTAssertEqual(sqlite3_db_readonly(db.sqliteConnection, "main"), 1)
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM translation_verses"), 4)
+        }
+        try queue.close()
+        let replacement = try compile(id, in: store, key: "H123")
+        _ = try await store.phone.conversionLibrary.install(from: replacement.outputURL)
+        try await store.phone.load()
+        XCTAssertThrowsError(try old.openIndexReader())
+        let new = try api.verseSource(for: id)
+        XCTAssertNotEqual(try StrongsIndex.stamp(of: id, in: new), stamp)
+        XCTAssertEqual(try api.strongsReferences(translationId: id, key: "H123"), [ref])
+    }
+
+    func testUnknownCatalogJoinsLaunchAndPublishes() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        try await install(store)
+        try claim(store)
+        let phone = store.phone
+        let api = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
+        let notices = OSAllocatedUnfairLock(initialState: 0)
+        let token = NotificationCenter.default.addObserver(forName: .translationsDidChange, object: nil, queue: nil) { _ in
+            guard phone.summary(moduleID: "FIRST", kind: .translation) != nil else { return }
+            XCTAssertTrue(Thread.isMainThread)
+            notices.withLock { $0 += 1 }
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+        try await phone.load {
+            let files = try await phone.library.installedModuleFiles()
+            try await MainActor.run {
+                XCTAssertThrowsError(try api.getTranslation(id: "FIRST")) {
+                    XCTAssertEqual($0 as? PhoneLibrary.ReadError, .unresolved)
+                }
+                let bundled = try XCTUnwrap(api.getTranslation(id: "BSB"))
+                XCTAssertEqual(DeepLinkManager.linkedTranslation("FIRST", in: api), "FIRST")
+                let fetch = ReaderView.VerseFetch.chapter(translationId: "FIRST", book: 1, chapter: 1)
+                let change = fetch.translationAfterChange(preferred: "FIRST", defaultID: bundled.id,
+                                                          lookup: api.getTranslation(id:))
+                guard case .reload(nil) = change else { return XCTFail("Switched before the listing loaded") }
+                XCTAssertNil(try api.translationsForIndex())
+                XCTAssertEqual(try api.getVerseNumbers(translationId: "FIRST", book: 1, chapter: 1), [])
+                XCTAssertFalse(try store.translations.getVerseRangeStats(translationId: "FIRST", startRef: 1, endRef: 2).isResolved)
+            }
+            #if DEBUG
+            XCTAssertEqual(phone.loadCount, 1)
+            #endif
+            return files
+        }
+        await MainActor.run { XCTAssertEqual(notices.withLock { $0 }, 1) }
+        XCTAssertTrue(try XCTUnwrap(api.translationsForIndex()).contains { $0.id == id })
+    }
+
+    func testConfirmedAbsenceSwitchesReaderAndUsesDefaultForLink() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        try claim(store)
+        try await store.phone.load()
+        let api = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
+        try await MainActor.run {
+            XCTAssertNil(try api.getTranslation(id: "FIRST"))
+            XCTAssertNil(DeepLinkManager.linkedTranslation("FIRST", in: api))
+            let bundled = try XCTUnwrap(api.getTranslation(id: "BSB"))
+            let fetch = ReaderView.VerseFetch.chapter(translationId: "FIRST", book: 1, chapter: 1)
+            let change = fetch.translationAfterChange(preferred: "absent", defaultID: bundled.id,
+                                                      lookup: api.getTranslation(id:))
+            guard case .switchTo(let next) = change else { return XCTFail("Kept a removed translation") }
+            XCTAssertEqual(next.id, bundled.id)
+        }
+    }
+
+    func testUnclaimedLookupIgnoresUnloadedLibrary() throws {
+        let store = try UserModulesFixture.empty(in: self)
+        try store.write { try UserModulesFixture.addTranslation(id, in: $0) }
+        let api = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
+        XCTAssertEqual(try api.getTranslation(id: id)?.name, "Test")
+        XCTAssertNil(try api.getTranslation(id: "absent"))
+        XCTAssertTrue(try XCTUnwrap(api.translationsForIndex()).contains { $0.id == id })
+        #if DEBUG
+        XCTAssertEqual(store.phone.loadCount, 0)
+        #endif
+    }
+
+    func testFailedRefreshAfterInstallInvalidatesAbsence() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        try claim(store)
+        let phone = store.phone
+        let api = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
+        try await phone.load()
+        XCTAssertNil(try api.getTranslation(id: id))
+        _ = try await phone.conversionLibrary.install(from: compile(id, in: store).outputURL)
+
+        // Fail the real enumeration, then hold the next load open during lookup.
+        let modules = phone.library.rootURL.appendingPathComponent("Modules")
+        let saved = store.documentsURL.appendingPathComponent("saved")
+        try FileManager.default.moveItem(at: modules, to: saved)
+        try Data().write(to: modules)
+        await phone.refreshAfterChange()
+        try FileManager.default.removeItem(at: modules)
+        try FileManager.default.moveItem(at: saved, to: modules)
+        try await phone.load {
+            XCTAssertNil(phone.installedModuleFiles)
+            XCTAssertThrowsError(try api.getTranslation(id: "FIRST")) {
+                XCTAssertEqual($0 as? PhoneLibrary.ReadError, .unresolved)
+            }
+            return try await phone.library.installedModuleFiles()
+        }
+        XCTAssertEqual(try api.getTranslation(id: id)?.id, id)
+    }
+
+    func testUnavailableSummaryBlocksOnlyItsLookupAndDefersMigrationAndHighlights() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        try await install(store)
+        try claim(store)
+        let phone = store.phone
+        let files = try await phone.library.installedModuleFiles()
+        let url = try XCTUnwrap(phone.library.installedDatabaseURL(moduleID: id))
+        let intact = try Data(contentsOf: url)
+        try Data("broken".utf8).write(to: url, options: .atomic)
+        try await phone.load { files }
+        XCTAssertEqual(phone.installedModuleFiles?.count, 2)
+        XCTAssertNil(phone.summary(moduleID: id, kind: .translation))
+        let api = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
+        let legacy = LegacyRealmData(
+            planIds: "legacy", planInAppBible: true, planExternalBible: nil, planWpm: 200,
+            planNotification: false, planNotificationHour: 9, planNotificationMinute: 0,
+            readerTranslationId: id, readerCrossReferenceSort: "r", readerFontSize: 19, completedReadingIds: []
+        )
+        try intact.write(to: url, options: .atomic)
+        try await phone.load {
+            // Keep the incomplete snapshot fixed until all callers have seen it.
+            XCTAssertThrowsError(try api.getTranslation(id: "FIRST")) {
+                XCTAssertEqual($0 as? PhoneLibrary.ReadError, .unresolved)
+            }
+            XCTAssertEqual(try api.getTranslation(id: "SECOND")?.id, "SECOND")
+            XCTAssertNil(try api.getTranslation(id: "absent"))
+            XCTAssertNil(try api.translationsForIndex())
+            var settings = UserSettings()
+            settings.readerTranslationId = "SECOND"
+            RealmMigrator.settingsUpdate(from: legacy, translations: api)(&settings)
+            XCTAssertEqual(settings.readerTranslationId, "SECOND")
+            XCTAssertEqual(settings.selectedPlanIds, "legacy")
+            let manager = await HighlightManager(database: store)
+            do {
+                _ = try await manager.createHighlightSet(translationId: "FIRST")
+                XCTFail("Created a set from an unavailable translation")
+            } catch {
+                XCTAssertEqual(error as? PhoneLibrary.ReadError, .unresolved)
+            }
+            XCTAssertTrue(try store.getHighlightSets(forTranslation: "FIRST").isEmpty)
+            return files
+        }
+        var settings = UserSettings()
+        RealmMigrator.settingsUpdate(from: legacy, translations: api)(&settings)
+        XCTAssertEqual(settings.readerTranslationId, id)
+    }
+
+    func testFirstReadStartsCatalogWithoutWaiting() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        try await install(store)
+        try claim(store)
+        let api = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
+        let pending = await MainActor.run { store.translations }
+        XCTAssertFalse(pending.complete)
+        XCTAssertTrue(pending.catalog.isEmpty)
+        #if DEBUG
+        XCTAssertEqual(store.phone.loadCount, 1)
+        #endif
+        _ = try store.phone.installedModules()
+        XCTAssertEqual(try api.getTranslation(id: id)?.name, "Parallel")
+        XCTAssertTrue(store.translations.complete)
+        #if DEBUG
+        XCTAssertEqual(store.phone.loadCount, 1)
+        #endif
+    }
+
+    func testIncompleteListingCannotPruneTheIndex() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        try await install(store)
+        try claim(store)
+        let files = try await store.phone.library.installedModuleFiles()
+        let url = try XCTUnwrap(store.phone.library.installedDatabaseURL(moduleID: id))
+        let saved = store.documentsURL.appendingPathComponent("saved")
+        try FileManager.default.moveItem(at: url, to: saved)
+        try await store.phone.load { files }
+        try FileManager.default.moveItem(at: saved, to: url)
+        let api = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
+        try await store.phone.load {
+            XCTAssertNil(try api.translationsForIndex())
+            return files
+        }
+        XCTAssertTrue(try XCTUnwrap(api.translationsForIndex()).contains { $0.id == id })
+    }
+
+    func testSearchSkipsAnUnavailableFile() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        try await install(store)
+        try await store.phone.load()
+        try claim(store)
+        let url = try XCTUnwrap(store.phone.library.installedDatabaseURL(moduleID: id))
+        try Data("broken".utf8).write(to: url, options: .atomic)
+        let api = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
+        XCTAssertThrowsError(try api.getChapter(translationId: id, book: 1, chapter: 1))
+        let hits = try api.searchAllTranslations(query: "earth", translationIds: [id, "SECOND"])
+        XCTAssertEqual(hits.map(\.translationId), ["SECOND", "SECOND"])
+    }
+
+    func testSearchSharesRoomByNameThenExactID() {
+        func hit(_ id: String, _ name: String, _ ref: Int) -> TranslationSearchResult {
+            TranslationSearchResult(id: "\(ref)", translationId: id, translationName: name, translationAbbrev: id,
+                                    ref: ref, book: 1, chapter: 1, verse: ref, snippet: "", rank: 0)
+        }
+        let hits = [hit("Café", "B", 1), hit("Café", "B", 2), hit("Cafe\u{301}", "B", 3),
+                    hit("Cafe\u{301}", "B", 4), hit("Z", "A", 5)]
+        XCTAssertEqual(TranslationDatabase.share(hits, limit: 3).map(\.ref), [5, 3, 1])
+    }
+
+    func testMalformedRowsThrow() throws {
+        try DatabaseQueue().inDatabase { db in
+            try db.execute(sql: """
+                CREATE TABLE translations(id, name, abbreviation);
+                INSERT INTO translations VALUES ('FIRST', 'First', 'F');
+                CREATE TABLE translation_verses(id, translation_id, ref, book, chapter, verse, text, paragraph, annotations_json);
+                INSERT INTO translation_verses VALUES (1, 'FIRST', 1001001, 1, 1, 1, NULL, 0, NULL);
+                CREATE TABLE translation_headings(id, translation_id, book, chapter, before_verse, level, text);
+                INSERT INTO translation_headings VALUES (1, 'FIRST', 1, 1, 1, NULL, 'Opening');
+                """)
+            XCTAssertThrowsError(try TranslationRows.getVerse(db, translationId: id, ref: ref))
+            XCTAssertThrowsError(try TranslationRows.getVerseRange(db, translationId: id, startRef: ref, endRef: ref))
+            XCTAssertThrowsError(try TranslationRows.getHeadingsForChapter(db, translationId: id, book: 1, chapter: 1))
+            XCTAssertThrowsError(try VerseRangeStats.fetch(db, translationId: id, startRef: ref, endRef: ref))
+            XCTAssertThrowsError(try StrongsVerseQuery.verses(in: db, translationId: id, key: "H1254", refs: [ref]))
+            try db.execute(sql: "UPDATE translations SET name = NULL")
+            XCTAssertThrowsError(try TranslationVerseSearch.results(in: db, query: LampSearchQuery("word"),
+                                                                   translationIds: nil, bookRange: nil, limit: 1))
+        }
+    }
+}

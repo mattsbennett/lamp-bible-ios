@@ -87,6 +87,11 @@ class DeepLinkManager: ObservableObject {
 
     private init() {}
 
+    static func linkedTranslation(_ id: String, in database: TranslationDatabase) -> String? {
+        do { return try database.getTranslation(id: id)?.id }
+        catch { return id }
+    }
+
     private static func isModuleFile(_ url: URL) -> Bool {
         url.isFileURL && ["lamp", "json"].contains(url.pathExtension.lowercased())
     }
@@ -142,9 +147,7 @@ class DeepLinkManager: ObservableObject {
 
         switch parsed {
         case .verse(let verseId, _, let translationId):
-            let availableTranslationId = translationId.map(TranslationDatabase.shared.held).flatMap { id in
-                ((try? TranslationDatabase.shared.getTranslation(id: id)) ?? nil) == nil ? nil : id
-            }
+            let availableTranslationId = translationId.flatMap { Self.linkedTranslation($0, in: .shared) }
             print("DeepLinkManager: Navigating to verse \(verseId), translation: \(availableTranslationId ?? "default")")
             openReader(at: verseId, translationID: availableTranslationId)
         case .reading(let verseId, let endVerseId, let openExternal):
@@ -400,6 +403,10 @@ private struct ContentBootstrapView: View {
             LibraryOpening.open()
 
             await bundled.value
+            // The reader resolves its stored ID synchronously on first display.
+            if ModuleDatabase.shared.isClaimed(.translation) {
+                await PhoneLibrary.launchTask.value
+            }
             // Indexed once and kept, so a Strong's search is a lookup.
             StrongsIndex.shared.prepare(readerTranslationId: UserDatabase.shared.getSettings().readerTranslationId)
             RealmMigrator.migrateIfNeeded()
