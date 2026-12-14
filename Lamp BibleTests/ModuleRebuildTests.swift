@@ -69,6 +69,34 @@ final class ModuleRebuildTests: XCTestCase {
         }
     }
 
+    func testSharedTranslationRebuildUsesBookNumber() async throws {
+        let source = try UserModulesFixture.empty(in: self)
+        try source.write { db in
+            try UserModulesFixture.addTranslation("SHARED", in: db)
+            try db.execute(sql: """
+                UPDATE translation_books SET id = 'legacy-key', book_number = 2, book_id = 'Exod', name = 'Exodus';
+                UPDATE translation_verses SET book = 2, ref = 2001001;
+                UPDATE translation_headings SET book = 2;
+                """)
+        }
+        let shared = try UserModulesFixture.sharedTranslation("SHARED", from: source)
+        let archive = source.documentsURL.appendingPathComponent("SHARED.lamp")
+        try LampZlib.compress(fileAt: shared, to: archive)
+        let store = try UserModulesFixture.empty(in: self)
+        try await ModuleSyncManager(database: store).importModuleFromFile(url: archive, moduleType: .translation)
+        try store.read { db in
+            XCTAssertEqual(try String.fetchOne(db, sql: "SELECT id FROM translation_books WHERE book_number = 2"), "legacy-key")
+        }
+        try await ModuleRebuild.withDatabase(kind: .translation, moduleID: "SHARED", from: store.fileURL) { url in
+            let queue = try DatabaseQueue(path: url.path)
+            try await queue.read { db in
+                XCTAssertEqual(try Int.fetchAll(db, sql: "SELECT id FROM books WHERE book_id = 'Exod'"), [2])
+                XCTAssertEqual(try Int.fetchAll(db, sql: "SELECT book FROM verses"), [2])
+                XCTAssertEqual(try Int.fetchAll(db, sql: "SELECT book FROM headings"), [2])
+            }
+        }
+    }
+
     func testCommentaryVolumeAndSeriesRoundTrip() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)

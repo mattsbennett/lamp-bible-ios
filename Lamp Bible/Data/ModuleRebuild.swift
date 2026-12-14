@@ -52,16 +52,18 @@ enum ModuleRebuild {
         ])
     }
 
-    // Core's compact chapter reader looks up the book before its verses.
+    // Core's compact chapter reader looks up the book before its verses and headings.
     static func missingTranslationBook(_ id: String, in db: Database, schema: String) throws -> Bool {
         let source = schema.quotedDatabaseIdentifier
         return try Bool.fetchOne(db, sql: """
             SELECT EXISTS(
                 SELECT book FROM \(source).translation_verses WHERE translation_id = ?
+                UNION
+                SELECT book FROM \(source).translation_headings WHERE translation_id = ?
                 EXCEPT
                 SELECT book_number FROM \(source).translation_books WHERE translation_id = ?
             )
-            """, arguments: [id, id]) == true
+            """, arguments: [id, id, id]) == true
     }
 
     static func commentarySeries(_ id: String, in db: Database, schema: String) throws -> Bool {
@@ -267,7 +269,7 @@ enum ModuleRebuild {
             }
             selection = "WHERE id = ? AND is_bundled = 0"
         case (.translation, "books"):
-            // Landing turned the numeric key into a translation-prefixed string.
+            // A shared file can use any text key. Compact books use the book number.
             selecting["id"] = "book_number"
             selection = "WHERE translation_id = ? ORDER BY book_number"
         case (.translation, "verses"), (.translation, "headings"):

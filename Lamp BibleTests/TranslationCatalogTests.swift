@@ -8,6 +8,41 @@ import SQLite3
 import XCTest
 @testable import Lamp_Bible
 
+extension UserModulesFixture {
+    static func addTranslation(_ id: String, in db: Database, heading: Bool = true) throws {
+        try db.execute(sql: """
+            INSERT INTO translations(id, name, abbreviation, language) VALUES (:id, 'Test', 'T', 'en');
+            INSERT INTO translation_books(id, translation_id, book_number, book_id, name, testament, chapter_count)
+            VALUES (:id || ':1', :id, 1, 'Gen', 'Genesis', 'OT', 1);
+            INSERT INTO translation_verses(translation_id, ref, book, chapter, verse, text)
+            VALUES (:id, 1001001, 1, 1, 1, 'Beginning');
+            """, arguments: ["id": id])
+        if heading {
+            try db.execute(sql: """
+                INSERT INTO translation_headings(translation_id, book, chapter, before_verse, text)
+                VALUES (?, 1, 1, 1, 'Opening')
+                """, arguments: [id])
+        }
+    }
+
+    static func sharedTranslation(_ id: String, from store: ModuleDatabase, headings: Bool = true) throws -> URL {
+        let url = store.documentsURL.appendingPathComponent("\(id).sqlite")
+        let queue = try DatabaseQueue(path: url.path)
+        try queue.writeWithoutTransaction { db in
+            try db.execute(sql: "ATTACH DATABASE ? AS phone", arguments: [store.fileURL.path])
+            var tables = ["translations", "translation_books", "translation_verses"]
+            if headings { tables.append("translation_headings") }
+            for table in tables {
+                let owner = table == "translations" ? "id" : "translation_id"
+                try db.execute(sql: "CREATE TABLE main.\(table) AS SELECT * FROM phone.\(table) WHERE \(owner) = ?",
+                               arguments: [id])
+            }
+        }
+        try queue.close()
+        return url
+    }
+}
+
 final class TranslationCatalogTests: XCTestCase {
     private func scratch() throws -> URL {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -32,7 +67,10 @@ final class TranslationCatalogTests: XCTestCase {
 
     func testConversionChecksEachCountThroughCompactViews() async throws {
         let (phone, store, url) = try await hebrew()
+        try store.write { try UserModulesFixture.addTranslation("Café", in: $0, heading: false) }
+        try await install("Café", name: "Coffee", in: phone)
         try await phone.load()
+        try checkSiblingCounts(store)
         func verify() throws {
             try ConversionInventory.checkCounts(in: store, phone: phone, kind: .translation, id: "HEB1")
         }
@@ -61,23 +99,64 @@ final class TranslationCatalogTests: XCTestCase {
 
     func testConversionCountsInSharedFileWithoutHeadings() async throws {
         let store = try UserModulesFixture.settled(in: self)
-        let shared = try scratch().appendingPathComponent("shared.sqlite")
-        let queue = try DatabaseQueue(path: shared.path)
-        try await queue.writeWithoutTransaction { db in
-            try db.execute(sql: "ATTACH DATABASE ? AS phone", arguments: [store.fileURL.path])
-            for table in ["translations", "translation_books", "translation_verses"] {
-                try db.execute(sql: "CREATE TABLE main.\(table) AS SELECT * FROM phone.\(table)")
+        try store.write { try UserModulesFixture.addTranslation("Café", in: $0, heading: false) }
+        for id in ["HEB1", "Café"] {
+            let shared = try UserModulesFixture.sharedTranslation(id, from: store, headings: false)
+            _ = try await store.phone.library.installReporting(compiledDatabaseAt: shared)
+        }
+        try await store.phone.load()
+        func verify() throws {
+            try ConversionInventory.checkCounts(in: store, phone: store.phone, kind: .translation, id: "HEB1")
+        }
+        XCTAssertThrowsError(try verify()) { error in
+            guard case LibraryConversion.Failure.counts = error else { return XCTFail("\(error)") }
+        }
+        try store.write { try $0.execute(sql: "DELETE FROM translation_headings") }
+        try checkSiblingCounts(store)
+    }
+
+    private func checkSiblingCounts(_ store: ModuleDatabase) throws {
+        func verify() throws {
+            for id in ["HEB1", "Café"] {
+                try ConversionInventory.checkCounts(in: store, phone: store.phone, kind: .translation, id: id)
             }
         }
-        try queue.close()
+        try verify()
+        try store.write { db in
+            try UserModulesFixture.addTranslation("heb1", in: db)
+            try UserModulesFixture.addTranslation("Cafe\u{301}", in: db)
+        }
+        try verify()
+    }
+
+    func testSharedTranslationRejectsExtraRowsInEachTable() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        let shared = try UserModulesFixture.sharedTranslation("HEB1", from: store)
         _ = try await store.phone.library.installReporting(compiledDatabaseAt: shared)
         try await store.phone.load()
         func verify() throws {
             try ConversionInventory.checkCounts(in: store, phone: store.phone, kind: .translation, id: "HEB1")
         }
-        XCTAssertThrowsError(try verify())
-        try store.write { try $0.execute(sql: "DELETE FROM translation_headings") }
         try verify()
+        // A legacy file has no module_format. Refresh its listed identity
+        // after each edit without asking the installer to accept foreign rows.
+        let files = try store.phone.installedModules()
+        let url = try XCTUnwrap(store.phone.library.installedDatabaseURL(moduleID: "HEB1"))
+        let writer = try DatabaseQueue(path: url.path)
+        for table in ["translations", "translation_books", "translation_verses", "translation_headings"] {
+            let owner = table == "translations" ? "id" : "translation_id"
+            try await writer.write { db in
+                try db.execute(sql: "INSERT INTO \(table) (\(owner)) VALUES ('heb1')")
+            }
+            try await store.phone.load { files }
+            XCTAssertThrowsError(try verify(), table) { error in
+                guard case LibraryConversion.Failure.counts = error else { return XCTFail("\(error)") }
+            }
+            try await writer.write { try $0.execute(sql: "DELETE FROM \(table) WHERE \(owner) = 'heb1'") }
+            try await store.phone.load { files }
+            try verify()
+        }
+        try writer.close()
     }
 
     func testReadOnlyViewsLeaveInstalledFileAlone() async throws {
