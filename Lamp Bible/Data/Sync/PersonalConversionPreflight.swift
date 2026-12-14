@@ -16,6 +16,7 @@ enum PersonalConversionPreflight {
 
     enum Check: String {
         case invalidID, invalidPath, idCollision, foldedID, pendingRevision, noRecord
+        case pathMismatch, deletedNotes, invalidMedia, readOnlyMissingPictures
         case sets, highlights, themes, orphanSets, noSet, multipleSets
         case duplicateVerses, differingPairs, invalidReferences, renamedNotes, renamedLedger, richFootnotes
         case oldCollection, relatedIDs, differentSeriesID, subscriptions, readOnlyRows
@@ -26,18 +27,22 @@ enum PersonalConversionPreflight {
             if kind == .highlights {
                 return fields + [.sets, .highlights, .themes, .orphanSets, .noSet, .multipleSets]
             }
+            fields.append(.pathMismatch)
             fields += kind == .notes
-                ? [.duplicateVerses, .differingPairs, .invalidReferences, .renamedNotes, .renamedLedger, .richFootnotes]
+                ? [.duplicateVerses, .differingPairs, .invalidReferences, .renamedNotes, .renamedLedger, .deletedNotes, .richFootnotes]
                 : [.oldCollection, .relatedIDs, .differentSeriesID, .subscriptions, .readOnlyRows]
-            return fields + [.changeTags, .missingPictures, .unreferencedFiles, .conflicts, .orphanConflicts]
+            fields += [.changeTags, .invalidMedia, .missingPictures]
+            if kind == .devotional { fields.append(.readOnlyMissingPictures) }
+            return fields + [.unreferencedFiles, .conflicts, .orphanConflicts]
         }
 
-        func blocks(_ kind: ModuleType) -> Bool {
+        func blocks(_ kind: ModuleType, role: Role?) -> Bool {
             switch self {
-            case .invalidID, .invalidPath, .idCollision, .foldedID, .pendingRevision, .orphanSets,
+            case .invalidID, .idCollision, .foldedID: kind != .highlights
+            case .invalidPath, .pathMismatch, .pendingRevision, .orphanSets,
                  .noSet, .multipleSets, .differingPairs, .invalidReferences, .oldCollection, .orphanConflicts:
                 true
-            case .missingPictures: kind == .devotional
+            case .missingPictures, .invalidMedia: kind == .devotional && (role == .collection || role == .editable)
             default: false
             }
         }
@@ -65,6 +70,7 @@ enum PersonalConversionPreflight {
     struct Report: Equatable {
         let kind: ModuleType
         var common: [Launch.Blocker] = []
+        var installedUnknown = false
         var modules: [Module] = []
         var ledger: [Ledger] = []
         var unreferencedFiles = 0
@@ -79,7 +85,18 @@ enum PersonalConversionPreflight {
         var needsPass: Int { count(.noRecord) }
 
         var blockers: [String] {
-            common.map(\.rawValue) + Check.fields(kind).filter { $0.blocks(kind) && count($0) > 0 }.map(\.rawValue)
+            common.map(\.rawValue) + Check.fields(kind).filter { field in
+                modules.contains { $0.counts[field] != nil && field.blocks(kind, role: $0.role) }
+            }.map(\.rawValue)
+        }
+
+        func settlesByPass(_ backend: SyncBackend) -> String {
+            guard backend.usesRemoteStorage else { return "none" }
+            var names = common.filter(\.settlesByPass).map(\.rawValue)
+            for field in [Check.pendingRevision, .noSet] where count(field) > 0 {
+                names.append(field.rawValue)
+            }
+            return names.isEmpty ? "none" : names.sorted().joined(separator: ",")
         }
 
         func log(backend: SyncBackend, milliseconds: UInt64, stdout: (String) -> Void,
@@ -89,12 +106,13 @@ enum PersonalConversionPreflight {
             var line = "\(prefix) count=\(roles.count) collections=\(roles.filter { $0 == .collection }.count)"
             line += " editable=\(roles.filter { $0 == .editable }.count) readOnly=\(roles.filter { $0 == .readOnly }.count)"
             line += " items=\(modules.reduce(0) { $0 + $1.items }) blockers=\(blockers.count)"
+            line += " installedUnknown=\(installedUnknown ? 1 : 0)"
             for reason in [Launch.Blocker.backendTransition, .pendingPublication, .pendingManifestChange, .hasStoredWork] {
                 line += " \(reason.rawValue)=\(common.contains(reason) ? 1 : 0)"
             }
             let fields = Check.fields(kind)
             for field in fields { line += " \(field.rawValue)=\(count(field))" }
-            line += " needsPass=\(needsPass)"
+            line += " settlesByPass=\(settlesByPass(backend)) needsPass=\(needsPass)"
             for entry in ledger {
                 line += " \(entry.kind.rawValue)Ledger=\(entry.rows) \(entry.kind.rawValue)Deletions=\(entry.deletions)"
             }
@@ -111,12 +129,12 @@ enum PersonalConversionPreflight {
     }
 
     static func read(_ database: ModuleDatabase, source: String?) throws -> [Report] {
-        let storedWork = source.map { LibrarySyncPass.hasStoredWork(librarySource: $0, database: database) } ?? false
-        let records = try source.map { try database.libraryRecords(source: $0) }
-        let installed = database.phone.installedModuleFiles ?? []
+        try read(database, inputs: Launch.Inputs(database, source: source))
+    }
+
+    static func read(_ database: ModuleDatabase, inputs: Launch.Inputs) throws -> [Report] {
+        let installed = database.phone.installedModuleFiles
         return try database.read { db in
-            var common = try Launch.blockers(in: db, source: source)
-            if storedWork { common.append(.hasStoredWork) }
             let rows = try Launch.registryOwners(in: db)
             var owners: [LampExactID: Set<String>] = [:]
             var folded: [String: Set<LampExactID>] = [:]
@@ -126,10 +144,10 @@ enum PersonalConversionPreflight {
                 folded[LampBookMediaFiles.fileSystemKey(id), default: []].insert(key)
             }
             for row in rows { register(row["id"], row["type"]) }
-            for file in installed { register(file.module.id, file.module.kind.rawValue) }
+            for file in installed ?? [] { register(file.module.id, file.module.kind.rawValue) }
 
             return try kinds.map { kind in
-                var report = Report(kind: kind, common: common)
+                var report = Report(kind: kind, common: inputs.common, installedUnknown: installed == nil)
                 var pictures = Pictures(database: database)
                 var seen = Set<LampExactID>()
                 for row in rows where (row["type"] as String) == kind.rawValue {
@@ -141,7 +159,7 @@ enum PersonalConversionPreflight {
                         && id == LampSyncFolderLayout.FormatThree.writingCollectionID
                     let collection = (kind == .highlights && editable) || old
                         || (kind == .notes && id == LampSyncLocalDeletion.notesCollectionID)
-                        || (kind == .devotional && id == WritingCollection.id)
+                        || (kind == .devotional && editable && id == WritingCollection.id)
                     var module = Module(id: id, role: collection ? .collection : editable ? .editable : .readOnly)
                     if old { module.add(.oldCollection) }
                     if !LampModuleIdentifier.isValid(id) { module.add(.invalidID) }
@@ -149,11 +167,14 @@ enum PersonalConversionPreflight {
                     if folded[LampBookMediaFiles.fileSystemKey(id), default: []].count > 1 { module.add(.foldedID) }
                     let content = LampSyncContentKind(kind)
                     let expected = try? LampSyncFolderLayout.modulePath(kind: content, moduleID: id)
-                    if expected == nil { module.add(.invalidPath) }
+                    if expected == nil || id.isEmpty || id.utf8.contains(0) { module.add(.invalidPath) }
                     let file: String = row["file_path"] ?? ""
                     let path = editable || file.isEmpty ? expected : "\(content.folder)/\(file)"
-                    if let source, let path {
-                        if let record = records?.record(path, in: source) {
+                    if kind != .highlights, !editable, let path, !LampExactID.same(path, expected) {
+                        module.add(.pathMismatch)
+                    }
+                    if let source = inputs.source, let path {
+                        if let record = inputs.records?.record(path, in: source) {
                             if record.pendingRevision != nil { module.add(.pendingRevision) }
                         } else {
                             module.add(.noRecord)
@@ -172,7 +193,8 @@ enum PersonalConversionPreflight {
                     report.modules.append(module)
                 }
                 let orphanIDs = kind == .highlights
-                    ? try String.fetchAll(db, sql: "SELECT DISTINCT module_id FROM highlight_sets ORDER BY module_id")
+                    ? try Data.fetchAll(db, sql: "SELECT DISTINCT CAST(module_id AS BLOB) FROM highlight_sets ORDER BY module_id")
+                        .map { String(decoding: $0, as: UTF8.self) }
                     : try String.fetchAll(db, sql: """
                         SELECT DISTINCT module_id FROM sync_pending_module_conflicts WHERE type = ? ORDER BY module_id
                         """, arguments: [kind.rawValue])
@@ -203,8 +225,8 @@ enum PersonalConversionPreflight {
         let sets = try Row.fetchAll(db, sql: """
             SELECT (SELECT COUNT(*) FROM highlights WHERE set_id = s.id) AS marks,
                    (SELECT COUNT(*) FROM highlight_themes WHERE set_id = s.id) AS themes
-            FROM highlight_sets s WHERE module_id = ?
-            """, arguments: [module.id])
+            FROM highlight_sets s WHERE module_id = CAST(? AS TEXT)
+            """, arguments: [Data(module.id.utf8)])
         module.add(.sets, sets.count)
         if module.role == nil { module.add(.orphanSets, sets.count) }
         else if sets.isEmpty { module.add(.noSet) }
@@ -217,11 +239,12 @@ enum PersonalConversionPreflight {
     }
 
     private static func notes(_ db: Database, _ module: inout Module, _ pictures: inout Pictures) throws {
-        // For each verse subtract same-text pairs from all pairs. SQLite
+        // For each verse subtract identical pairs from all pairs. SQLite
         // groups by bytes, including canonically equivalent spellings.
         let duplicates = try Row.fetchCursor(db, sql: """
             SELECT SUM(n) * (SUM(n) - 1) / 2 - SUM(n * (n - 1) / 2) AS differing FROM (
-                SELECT verse_id, COUNT(*) AS n FROM note_entries WHERE module_id = ? GROUP BY verse_id, content
+                SELECT verse_id, COUNT(*) AS n FROM note_entries WHERE module_id = ?
+                GROUP BY verse_id, content, title, verse_refs_json, footnotes_json, media_json
             ) GROUP BY verse_id HAVING SUM(n) > 1
             """, arguments: [module.id])
         while let row = try duplicates.next() {
@@ -229,9 +252,9 @@ enum PersonalConversionPreflight {
             module.add(.differingPairs, row["differing"])
         }
         let entries = try Row.fetchCursor(db, sql: """
-            SELECT n.id, verse_id, media_json, record_change_tag, l.item_key,
+            SELECT n.id, verse_id, media_json, record_change_tag, n.last_modified, l.item_key, l.present_since, l.deleted_at,
                    (SELECT COUNT(*) FROM json_each(CASE WHEN json_valid(footnotes_json) THEN footnotes_json END)
-                    WHERE CASE WHEN type = 'object' THEN json_type(value, '$.content') END IS NOT 'text') AS rich
+                    WHERE CASE WHEN type = 'object' THEN json_type(value, '$.content') END IN ('object', 'array')) AS rich
             FROM note_entries n LEFT JOIN personal_sync_ledger l ON l.kind = 'note' AND l.item_key = n.id
             WHERE module_id = ?
             """, arguments: [module.id])
@@ -240,10 +263,16 @@ enum PersonalConversionPreflight {
             let verse: Int = row["verse_id"]
             let ref = LampBibleReferenceFormatter.components(of: verse)
             if !(1...66).contains(ref.book) || ref.chapter < 1 { module.add(.invalidReferences) }
-            if !LampExactID.same(row["id"], NoteEntry.panelID(moduleId: module.id, verseId: verse)) {
+            let canonical = NoteEntry.panelID(moduleId: module.id, verseId: verse)
+            let entry: LampPersonalDeletionLedger.Entry?
+            if !LampExactID.same(row["id"], canonical) {
                 module.add(.renamedNotes)
                 if (row["item_key"] as String?) != nil { module.add(.renamedLedger) }
+                entry = try LampPersonalLedgerStore.entry(db, .note, canonical)
+            } else {
+                entry = .init(presentSince: row["present_since"], deletedAt: row["deleted_at"])
             }
+            if entry?.isDeleted(itemModified: row["last_modified"]) == true { module.add(.deletedNotes) }
             module.add(.richFootnotes, row["rich"])
             if (row["record_change_tag"] as String?) != nil { module.add(.changeTags) }
             pictures.check(row["media_json"], module: &module) { id, name in
@@ -265,7 +294,8 @@ enum PersonalConversionPreflight {
             if (row["subscription_id"] as String?) != nil { module.add(.subscriptions) }
             if (row["is_read_only"] as Int?) == 1 { module.add(.readOnlyRows) }
             if (row["record_change_tag"] as String?) != nil { module.add(.changeTags) }
-            pictures.check(row["media_json"], module: &module) { id, name in
+            let missing: Check = module.role == .readOnly ? .readOnlyMissingPictures : .missingPictures
+            pictures.check(row["media_json"], module: &module, missing: missing) { id, name in
                 try LampPortableDevotionalMedia.iOSRemotePath(moduleID: id, devotionalID: row["id"], filename: name)
             }
         }
@@ -292,21 +322,22 @@ enum PersonalConversionPreflight {
         let database: ModuleDatabase
         var referenced = Set<String>()
 
-        mutating func check(_ json: String?, module: inout Module, path: (String, String) throws -> String) {
+        mutating func check(_ json: String?, module: inout Module, missing: Check = .missingPictures,
+                            path: (String, String) throws -> String) {
             guard let names = try? LampPortableDevotionalMedia.filenames(in: json) else {
-                module.add(.missingPictures)
+                module.add(.invalidMedia)
                 return
             }
             for name in names {
                 guard let remotePath = try? path(module.id, name) else {
-                    module.add(.missingPictures)
+                    module.add(missing)
                     continue
                 }
                 let url = database.documentsURL.appendingPathComponent(remotePath)
                 if (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
                     referenced.insert(LampBookMediaFiles.fileSystemKey(remotePath))
                 } else {
-                    module.add(.missingPictures)
+                    module.add(missing)
                 }
             }
         }

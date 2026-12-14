@@ -2260,13 +2260,17 @@ extension LibrarySyncPass {
 
     /// A module waiting to go up, a membership change, or a writing's
     /// document or marks unlike what was last sent.
-    nonisolated static func hasStoredWork(librarySource: String, database: ModuleDatabase = .shared) -> Bool {
+    nonisolated static func hasStoredWork(
+        librarySource: String, database: ModuleDatabase = .shared, records: LampSyncFileRecords? = nil
+    ) -> Bool {
         if ModuleType.allCases.contains(where: {
             !((try? database.pendingModulePublications(type: $0).isEmpty) ?? true)
         }) { return true }
         if !((try? database.pendingManifestChanges(source: librarySource).isEmpty) ?? true) { return true }
-        return hasUnsentReviews(source: librarySource, database: database)
-            || hasUnsentDocuments(source: librarySource, database: database)
+        // Preflight already has the records. Keep the pass's lookup lazy.
+        lazy var files = records ?? (try? database.libraryRecords(source: librarySource))
+        return hasUnsentReviews(source: librarySource, database: database, records: files)
+            || hasUnsentDocuments(source: librarySource, database: database, records: files)
     }
 
     /// A writing's document unlike what this device last sent or took in for
