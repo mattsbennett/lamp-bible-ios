@@ -28,6 +28,7 @@ struct BookLibraryView: View {
     @State private var toast: LampToast?
     @State private var hasLoaded = false
     @State private var loadGeneration = 0
+    @State private var positionsGeneration = 0
     /// Counts the reloads that changed the books or their genres, so the
     /// shelves can tell they need drawing again without comparing every book.
     @State private var shelfRevision = 0
@@ -224,6 +225,8 @@ struct BookLibraryView: View {
     }
 
     private func loadPositions() async {
+        positionsGeneration &+= 1
+        let generation = positionsGeneration
         let installed = Set(books.map(\.id))
         let saved = BookReadingState.store().positions().filter { installed.contains($0.key) }
         // Looked up, not kept with the position: a section renamed by a newer
@@ -234,6 +237,7 @@ struct BookLibraryView: View {
                     ?? (try? BundledModuleDatabase.shared.getBookSectionTitle(id: position.sectionID))
             }
         }.value
+        guard generation == positionsGeneration else { return }
         if saved != positions { positions = saved }
         if titles != sectionTitles { sectionTitles = titles }
     }
@@ -322,6 +326,12 @@ struct BookLibraryView: View {
 /// the user database changes. Each redraw laid the shelves' lazy grids out
 /// again, and under a finger mid-scroll that threw the list thousands of
 /// points back up.
+///
+/// A change the shelves do show still lays them out again, as when another
+/// device updates a reading position while the reader scrolls. This can
+/// still move the list because the ScrollView holds several lazy grids in
+/// a plain VStack. We leave it as is because a real change rarely arrives
+/// mid-scroll.
 private struct BookShelves: View, Equatable {
     /// The screen's count of reloads that changed the books or genres.
     let revision: Int
