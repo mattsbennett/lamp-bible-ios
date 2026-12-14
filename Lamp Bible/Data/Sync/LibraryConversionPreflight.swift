@@ -15,7 +15,16 @@ enum LibraryConversionPreflight {
     // Each scene finishes its own splash. Only the first starts the scan,
     // and none waits for it. Sync may already have settled some work.
     static let launchTask: Void = DispatchQueue.global(qos: .utility).async {
-        atLaunch(modules: ModuleDatabase.shared.fileURL, settings: UserDatabase.shared.getSyncSettings() ?? .default)
+        let modules = ModuleDatabase.shared.fileURL
+        let settings = UserDatabase.shared.getSyncSettings() ?? .default
+        // The app has already started loading its inventory. Observe that
+        // snapshot without asking the diagnostic to open the library.
+        Task {
+            await PhoneLibrary.launchTask.value
+            DispatchQueue.global(qos: .utility).async {
+                atLaunch(modules: modules, settings: settings)
+            }
+        }
     }
 
     static func capacity(at url: URL) -> Int64? {
@@ -50,6 +59,7 @@ enum LibraryConversionPreflight {
         var milliseconds: UInt64 { (DispatchTime.now().uptimeNanoseconds - start) / 1_000_000 }
         let source = librarySource(for: settings)
         let backend = source == nil ? SyncBackend.none : settings.backend
+        var remaining = kinds + PersonalConversionPreflight.kinds
         do {
             let database = try ModuleDatabase(readOnlyAt: modules)
             let reports = try read(database, source: source, availableBytes: availableBytes(modules))
@@ -57,11 +67,17 @@ enum LibraryConversionPreflight {
             for report in reports {
                 report.log(backend: backend, milliseconds: elapsed, stdout: stdout, to: log)
             }
+            remaining = PersonalConversionPreflight.kinds
+            let personal = try PersonalConversionPreflight.read(database, source: source)
+            let total = milliseconds
+            for report in personal {
+                report.log(backend: backend, milliseconds: total, stdout: stdout, to: log)
+            }
         } catch {
             // The error and the record source can both contain the endpoint.
             let elapsed = milliseconds
             let failure = field(String(describing: type(of: error)))
-            for kind in kinds {
+            for kind in remaining {
                 let line = "LIBRARY PREFLIGHT \(kind.rawValue) readFailed=\(failure) source=\(backend.rawValue) ms=\(elapsed)"
                 log(LogLine(publicText: line))
             }
@@ -104,7 +120,7 @@ enum LibraryConversionPreflight {
         charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~/"
     )
 
-    private static func field(_ value: String) -> String {
+    static func field(_ value: String) -> String {
         var prefix = ""
         var remaining = 192
         for scalar in value.unicodeScalars {
@@ -229,6 +245,18 @@ enum LibraryConversionPreflight {
         return common
     }
 
+    static func registryOwners(in db: Database) throws -> [Row] {
+        // Even a row the pass skips owns its ID and takes space.
+        try Row.fetchAll(db, sql: """
+            SELECT m.id, m.type, (b.is_editable != 0 OR m.is_editable != 0) AS editable, m.file_path
+            FROM modules m LEFT JOIN book_modules b ON b.id = m.id
+            UNION ALL SELECT id, 'translation', 0, NULL FROM translations
+            UNION ALL SELECT id, 'plan', 0, NULL FROM plans
+            UNION ALL SELECT id, 'quiz', 0, NULL FROM quiz_modules
+            ORDER BY id, type
+            """)
+    }
+
     static func read(
         _ database: ModuleDatabase, kind requested: ModuleType? = nil, source: String?, availableBytes: Int64?
     ) throws -> [Report] {
@@ -244,15 +272,7 @@ enum LibraryConversionPreflight {
             var common = try blockers(in: db, source: source)
             if storedWork { common.append(.hasStoredWork) }
 
-            // Even a row the pass skips owns its ID and takes space.
-            let rows = try Row.fetchAll(db, sql: """
-                SELECT m.id, m.type, (b.is_editable != 0 OR m.is_editable != 0) AS editable
-                FROM modules m LEFT JOIN book_modules b ON b.id = m.id
-                UNION ALL SELECT id, 'translation', 0 FROM translations
-                UNION ALL SELECT id, 'plan', 0 FROM plans
-                UNION ALL SELECT id, 'quiz', 0 FROM quiz_modules
-                ORDER BY id, type
-                """)
+            let rows = try registryOwners(in: db)
             let owners = Dictionary(grouping: rows, by: { LampExactID($0["id"]) })
             return try selected.map { kind in
                 var report = Report(kind: kind, availableBytes: availableBytes, common: common)
