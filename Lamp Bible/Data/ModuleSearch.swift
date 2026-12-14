@@ -240,8 +240,11 @@ class ModuleSearch {
             let userModules = try database.registry.getAllModules()
 
             // Get series info for commentary modules
+            let books = try? CommentaryReadRetry.once("search commentary series") {
+                try database.commentaries.getAllCommentaryBooks()
+            }
             let commentarySeriesInfo = Dictionary(
-                ((try? database.commentaries.getAllCommentaryBooks()) ?? []).map { (LampExactID($0.moduleId), $0) },
+                (books ?? []).map { (LampExactID($0.moduleId), $0) },
                 uniquingKeysWith: { first, _ in first }
             )
 

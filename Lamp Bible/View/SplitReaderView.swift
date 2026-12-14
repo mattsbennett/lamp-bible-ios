@@ -207,9 +207,13 @@ struct SplitReaderView: View {
         let loaded = await Task.detached(priority: .userInitiated) {
             let user = ModuleDatabase.shared
             let notes = (try? user.registry.getAllModules(type: .notes)) ?? []
-            let series = (try? await ToolPanelView.readCommentarySeries(bundled: .shared, user: user)) ?? []
+            var series = await ToolPanelView.commentarySeriesList(bundled: .shared, user: user)
+            if series.failed && !Task.isCancelled {
+                series = await ToolPanelView.commentarySeriesList(bundled: .shared, user: user)
+                if series.failed { print("Couldn’t load all split reader commentary series after retry") }
+            }
             let devotionals = (try? user.registry.getAllModules(type: .devotional)) ?? []
-            return (notes: notes, series: series, devotionals: devotionals)
+            return (notes: notes, series: series.names, devotionals: devotionals)
         }.value
         guard !Task.isCancelled, revision == toolRevision else { return }
         notesModules = loaded.notes

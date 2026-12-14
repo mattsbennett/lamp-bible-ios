@@ -2731,7 +2731,14 @@ struct ToolPanelView: View {
     @ViewBuilder
     private var commentaryContent: some View {
         VStack(spacing: 0) {
-            if seriesFailed || failedCommentaryRequest == commentaryRequest {
+            if seriesFailed && failedCommentaryRequest != commentaryRequest {
+                HStack {
+                    Text("Couldn’t load all commentary series")
+                    Button("Retry") { commentaryRevision &+= 1 }
+                }
+                .padding(.vertical, 6)
+            }
+            if failedCommentaryRequest == commentaryRequest {
                 VStack {
                     Text("Couldn’t load commentary")
                     Button("Retry") { commentaryRevision &+= 1 }
@@ -3357,32 +3364,43 @@ struct ToolPanelView: View {
         }
     }
 
-    @concurrent nonisolated static func readCommentarySeries(
-        bundled: BundledModuleDatabase, user: ModuleDatabase
-    ) async throws -> [String] {
-        var names = (try? bundled.getBundledCommentarySeriesNames()) ?? []
-        var seen = Set(names.map(LampExactID.init))
-        for name in try user.commentaries.getCommentarySeriesNames() where seen.insert(LampExactID(name)).inserted {
-            names.append(name)
+    struct SeriesList: Sendable {
+        let names: [String]
+        let failed: Bool
+
+        nonisolated func replacement(for selection: String, preferred: String?) -> String? {
+            guard !failed, let first = names.first,
+                  !names.contains(where: { LampExactID.same($0, selection) }) else { return nil }
+            return names.first { LampExactID.same($0, preferred) } ?? first
         }
-        return names
+    }
+
+    @concurrent nonisolated static func commentarySeriesList(
+        bundled: BundledModuleDatabase, user: ModuleDatabase
+    ) async -> SeriesList {
+        var failed = !bundled.isReady
+        var names: [String] = []
+        do { names = try bundled.getBundledCommentarySeriesNames() }
+        catch { failed = true }
+        var seen = Set(names.map(LampExactID.init))
+        do {
+            let installed = try user.commentaries.getCommentarySeriesNames(onUnavailable: { failed = true })
+            for name in installed where seen.insert(LampExactID(name)).inserted {
+                names.append(name)
+            }
+        } catch { failed = true }
+        return SeriesList(names: names, failed: failed)
     }
 
     private func loadCommentarySeriesOnly() async {
         seriesGeneration &+= 1
         let generation = seriesGeneration
-        do {
-            let names = try await Self.readCommentarySeries(bundled: .shared, user: moduleDatabase)
-            guard !Task.isCancelled, generation == seriesGeneration else { return }
-            seriesFailed = false
-            commentarySeries = names
-            if !names.contains(where: { LampExactID.same($0, selectedCommentarySeries) }) {
-                selectedCommentarySeries = names.first { LampExactID.same($0, userSettings.defaultCommentarySeries) }
-                    ?? names.first ?? ""
-            }
-        } catch {
-            guard !Task.isCancelled, generation == seriesGeneration else { return }
-            seriesFailed = true
+        let list = await Self.commentarySeriesList(bundled: .shared, user: moduleDatabase)
+        guard !Task.isCancelled, generation == seriesGeneration else { return }
+        seriesFailed = list.failed
+        commentarySeries = list.names
+        if let replacement = list.replacement(for: selectedCommentarySeries, preferred: userSettings.defaultCommentarySeries) {
+            selectedCommentarySeries = replacement
         }
     }
 

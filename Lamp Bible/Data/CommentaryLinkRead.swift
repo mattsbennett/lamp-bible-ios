@@ -218,7 +218,11 @@ final class CommentaryLinkOpener {
         ) : nil
         try Task.checkCancellation()
         let found = try preferring(fromBundle) {
-            do { return try user.commentaries.opening(link, fontSize: fontSize) }
+            do {
+                return try CommentaryReadRetry.once("commentary link") {
+                    try user.commentaries.opening(link, fontSize: fontSize)
+                }
+            }
             catch is CancellationError { throw CancellationError() }
             catch { return nil }
         }
@@ -245,7 +249,9 @@ final class CommentaryLinkOpener {
         books: @escaping CommentaryLinkRead.BookLookup
     ) throws -> CommentaryLinkOpening? {
         do {
-            return try reading { db in try CommentaryLinkRead.read(link, fontSize: fontSize, in: db, books: books) }
+            return try CommentaryReadRetry.once("bundled commentary link") {
+                try reading { db in try CommentaryLinkRead.read(link, fontSize: fontSize, in: db, books: books) }
+            }
         } catch is CancellationError {
             throw CancellationError()
         } catch {

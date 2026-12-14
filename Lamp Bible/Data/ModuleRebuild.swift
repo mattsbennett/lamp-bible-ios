@@ -65,10 +65,13 @@ enum ModuleRebuild {
         return true
     }
 
-    static func missingCommentaryColumn(_ id: String, in db: Database, schema: String) throws -> String? {
+    static func missingCommentaryColumn(_ id: String, in db: Database, schema: String, rebuilding: Bool = true) throws -> String? {
         let series: Bool
         do { series = try commentarySeries(id, in: db, schema: schema) }
         catch Failure.notRebuildable(_, _, let column) { return column }
+        // A fetch replaces the legacy payload. Only the series registration
+        // is needed for both paths, to verify the installed file's layout.
+        guard rebuilding else { return nil }
         if let column = try missingColumn(id, in: db, schema: schema, required: [
             ("commentary_books", "module_id", ["id", "book_number"]),
             ("commentary_units", "module_id", ["id", "book", "sv", "unit_type", "level", "search_text",
