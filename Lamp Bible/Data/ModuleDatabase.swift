@@ -4135,40 +4135,71 @@ class ModuleDatabase {
         }
     }
 
-    /// Wipe all user-syncable data from the local database.
-    /// This includes notes, devotionals, and highlights.
-    /// Used when switching sync backends to start fresh.
-    func wipeAllSyncableData() throws {
-        try dbQueue.write { db in
-            for kind in [ModuleType.highlights, .notes, .devotional] {
-                try Self.requireUnclaimed(kind, in: db)
-            }
-            try db.execute(sql: "DELETE FROM sync_pending_module_conflicts")
-            try db.execute(sql: "DELETE FROM sync_pending_module_publications")
-            // Delete all notes
-            try db.execute(sql: "DELETE FROM note_entries")
+    enum WipeStep { case forgotRecords, erasedLibrary }
 
-            // Delete all devotionals
-            try db.execute(sql: "DELETE FROM devotional_entries")
-
-            // Delete all highlights, themes, and highlight sets
-            try db.execute(sql: "DELETE FROM highlights")
-            try db.execute(sql: "DELETE FROM highlight_themes")
-            try db.execute(sql: "DELETE FROM highlight_sets")
-
-            // The rows no longer match these module snapshots. Force the next
-            // provider import even when its file has the old provider's hash.
-            try db.execute(sql: """
-                UPDATE modules SET file_hash = NULL, last_synced = NULL
-                WHERE type IN ('notes', 'devotional', 'highlights')
-                """)
-
-            // A committed wipe makes the new provider choice safe to use.
-            try db.execute(sql: "DELETE FROM sync_backend_transition WHERE id = 1")
-
-            print("[ModuleDatabase] Wiped all syncable data (notes, devotionals, highlights, themes)")
+    private static func forgetPersonalRecords(in db: Database) throws {
+        let paths = try String.fetchAll(db, sql: "SELECT DISTINCT path FROM sync_file_records")
+        for path in paths {
+            guard let type = LibrarySyncPass.moduleType(of: path), PersonalConversionPreflight.kinds.contains(type) else { continue }
+            try db.execute(sql: "DELETE FROM sync_file_records WHERE path = ?", arguments: [path])
         }
     }
+
+    /// Forget agreements before either store loses its copy. After an interruption
+    /// the provider marker survives and the next pass compares the files by value.
+    @concurrent
+    func wipeAllSyncableData(defaults: UserDefaults? = nil, hook: (WipeStep) async throws -> Void = { _ in }) async throws {
+        let generation = self.generation
+        let claims = try write { db in
+            try Self.forgetPersonalRecords(in: db)
+            return try Self.personalClaims(in: db)
+        }
+        let passDefaults = defaults ?? (isAppDatabase ? UserDefaults.standard : nil)
+        passDefaults?.removeObject(forKey: LibrarySyncPass.rejectedHighlightsKey)
+        try await hook(.forgotRecords)
+        if !claims.isEmpty {
+            let groups: Set<LampPersonalDataKind> = Set(claims.map {
+                $0 == .highlights ? .highlights : $0 == .notes ? .notes : .writing
+            })
+            try await phone.library.erasePersonalData(kinds: groups, includingLedger: false, keepingModules: true)
+        }
+        try await hook(.erasedLibrary)
+        try write { db in
+            guard self.generation == generation, try Self.personalClaims(in: db) == claims else {
+                throw LibraryConversion.ClaimChange.userData
+            }
+            let unclaimed = PersonalConversionPreflight.kinds.filter { !claims.contains($0) }
+            for kind in unclaimed { try Self.requireUnclaimed(kind, in: db) }
+            let frozen = claims.map(\.rawValue)
+            let placeholders = frozen.map { _ in "?" }.joined(separator: ",")
+            try db.execute(sql: "DELETE FROM sync_pending_module_conflicts WHERE type NOT IN (\(placeholders))",
+                           arguments: StatementArguments(frozen))
+            try db.execute(sql: "DELETE FROM sync_pending_module_publications WHERE type NOT IN (\(placeholders))",
+                           arguments: StatementArguments(frozen))
+            if !claims.contains(.notes) { try db.execute(sql: "DELETE FROM note_entries") }
+            if !claims.contains(.devotional) { try db.execute(sql: "DELETE FROM devotional_entries") }
+            if !claims.contains(.highlights) {
+                try db.execute(sql: "DELETE FROM highlights")
+                try db.execute(sql: "DELETE FROM highlight_themes")
+                try db.execute(sql: "DELETE FROM highlight_sets")
+            }
+            for kind in unclaimed {
+                try db.execute(sql: "UPDATE modules SET file_hash = NULL, last_synced = NULL WHERE type = ?",
+                               arguments: [kind.rawValue])
+            }
+            try Self.forgetPersonalRecords(in: db)
+            try db.execute(sql: "DELETE FROM sync_backend_transition WHERE id = 1")
+        }
+    }
+
+    #if DEBUG
+    @concurrent func debugReset() async throws {
+        try forceResetDatabase()
+        try await phone.library.erasePersonalData(
+            kinds: [.highlights, .notes, .writing], includingLedger: true, keepingModules: false
+        )
+    }
+    #endif
 }
 
 // MARK: - Array Chunking Extension
@@ -4303,12 +4334,16 @@ extension ModuleDatabase {
     /// A file this device deleted. The tombstone records which copy it
     /// deleted, so a copy put back later is told apart from it.
     func recordSyncLocalDeletion(source: String, path: String, at time: Date = Date()) throws {
+        try recordSyncLocalDeletion(source: source, path: path, milliseconds: Self.nowMilliseconds(time))
+    }
+
+    func recordSyncLocalDeletion(source: String, path: String, milliseconds: Int64) throws {
         try write { db in
             let deleted = try SyncFileRecord.fetchOne(db, key: ["source": source, "path": path])
             _ = try SyncFileRecord.deleteOne(db, key: ["source": source, "path": path])
             try SyncPendingManifestChange(
                 source: source, path: path, change: .delete,
-                revision: deleted?.pendingRevision ?? deleted?.lastRevision, at: Self.nowMilliseconds(time)
+                revision: deleted?.pendingRevision ?? deleted?.lastRevision, at: milliseconds
             ).save(db)
         }
     }
@@ -4412,7 +4447,10 @@ extension ModuleDatabase {
 
     /// What a pass left in `records` for this endpoint, replacing what was
     /// kept for it before: a path the pass forgot is forgotten here too.
-    func saveLibraryRecords(_ records: LampSyncFileRecords, source: String, at time: Date = Date()) throws {
+    func saveLibraryRecords(
+        _ records: LampSyncFileRecords, source: String, at time: Date = Date(),
+        settledRejections: [SyncPendingManifestChange] = []
+    ) throws {
         let files = records.sources[source]?.files ?? [:]
         let now = Self.nowMilliseconds(time)
         try write { db in
@@ -4422,8 +4460,13 @@ extension ModuleDatabase {
             // record so the next pass can date its deletion after the upload.
             let deletions = try SyncPendingManifestChange.filter(Column("source") == source)
                 .filter(Column("change") == "delete").fetchAll(db)
-            let deleted = Set(deletions.compactMap { change in
-                LampSyncFolderLayout.kind(of: change.path) == .writingDocument ? nil : LampExactID(change.path)
+            let settled = Dictionary(uniqueKeysWithValues: settledRejections.map { (LampExactID($0.path), $0) })
+            let deleted = Set(deletions.compactMap { change -> LampExactID? in
+                let path = LampExactID(change.path)
+                // Only the exact deletion settled by a later highlights
+                // upload can be ignored. A new deletion still wins here.
+                if settled[path] == change { return nil }
+                return LampSyncFolderLayout.kind(of: change.path) == .writingDocument ? nil : path
             })
             let kept = try SyncFileRecord.filter(Column("source") == source).fetchAll(db)
             let before = Dictionary(uniqueKeysWithValues: kept.map { (LampExactID($0.path), $0) })
@@ -4493,12 +4536,17 @@ extension ModuleDatabase {
         try read { try Self.personalDeletionLedger(in: $0) }
     }
 
-    private static func owner(of item: LampPersonalItemKind) -> ModuleType {
+    static func owner(of item: LampPersonalItemKind) -> ModuleType {
         switch item {
         case .note: .notes
         case .devotional: .devotional
         case .highlight, .highlightSet, .highlightTheme: .highlights
         }
+    }
+
+    private static func personalClaims(in db: Database) throws -> Set<ModuleType> {
+        let rows = try String.fetchAll(db, sql: "SELECT kind FROM library_claims")
+        return Set(rows.compactMap(ModuleType.init(rawValue:))).intersection(PersonalConversionPreflight.kinds)
     }
 
     /// Takes in another device's record: per item, the later save and the
@@ -4524,6 +4572,7 @@ extension ModuleDatabase {
                         """, arguments: [kind.rawValue, key, entry.presentSince, entry.deletedAt])
                 }
             }
+            guard try !Self.personalClaims(in: db).contains(.highlights) else { return }
             // Entries under a flattened set name, which the server still
             // holds from devices that didn't know the set's own, taken under
             // the set's name where only one set here can be meant.
@@ -4544,13 +4593,14 @@ extension ModuleDatabase {
             guard ledger.hasDeletions else { return [] }
             // Old tombstones can outlive their items. Only a deletion
             // that still has a row to remove writes that kind.
+            let claims = try Self.personalClaims(in: db)
             var checked = Set<ModuleType>()
             func check(_ kind: ModuleType) throws {
                 if checked.insert(kind).inserted { try Self.requireUnclaimed(kind, in: db) }
             }
             var touched = Set<LampExactID>()
             for (table, kind) in [("note_entries", LampPersonalItemKind.note),
-                                  ("devotional_entries", .devotional)] {
+                                  ("devotional_entries", .devotional)] where !claims.contains(Self.owner(of: kind)) {
                 for row in try Row.fetchAll(db, sql: "SELECT id, module_id, last_modified FROM \(table)") {
                     let id: String = row["id"]
                     guard ledger.isDeleted(kind, id, itemModified: row["last_modified"]) else { continue }
@@ -4559,29 +4609,31 @@ extension ModuleDatabase {
                     touched.insert(LampExactID(row["module_id"]))
                 }
             }
-            for row in try Row.fetchAll(db, sql: "SELECT id, module_id, last_modified FROM highlight_sets") {
-                let id: String = row["id"]
-                guard ledger.isDeleted(.highlightSet, id, itemModified: row["last_modified"]) else { continue }
-                try check(.highlights)
-                try db.execute(sql: "DELETE FROM highlights WHERE set_id = ?", arguments: [id])
-                try db.execute(sql: "DELETE FROM highlight_themes WHERE set_id = ?", arguments: [id])
-                try db.execute(sql: "DELETE FROM highlight_sets WHERE id = ?", arguments: [id])
-                touched.insert(LampExactID(row["module_id"]))
-            }
-            let setModules = Dictionary(uniqueKeysWithValues: try Row.fetchAll(
-                db, sql: "SELECT id, module_id FROM highlight_sets"
-            ).map { (LampExactID($0["id"]), LampExactID($0["module_id"])) })
-            for entry in try HighlightEntry.fetchAll(db)
-            where ledger.isDeleted(.highlight, Self.ledgerKey(entry), itemModified: nil) {
-                try check(.highlights)
-                _ = try entry.delete(db)
-                if let module = setModules[LampExactID(entry.setId)] { touched.insert(module) }
-            }
-            for theme in try HighlightTheme.fetchAll(db)
-            where ledger.isDeleted(.highlightTheme, Self.ledgerKey(theme), itemModified: nil) {
-                try check(.highlights)
-                _ = try theme.delete(db)
-                if let module = setModules[LampExactID(theme.setId)] { touched.insert(module) }
+            if !claims.contains(.highlights) {
+                for row in try Row.fetchAll(db, sql: "SELECT id, module_id, last_modified FROM highlight_sets") {
+                    let id: String = row["id"]
+                    guard ledger.isDeleted(.highlightSet, id, itemModified: row["last_modified"]) else { continue }
+                    try check(.highlights)
+                    try db.execute(sql: "DELETE FROM highlights WHERE set_id = ?", arguments: [id])
+                    try db.execute(sql: "DELETE FROM highlight_themes WHERE set_id = ?", arguments: [id])
+                    try db.execute(sql: "DELETE FROM highlight_sets WHERE id = ?", arguments: [id])
+                    touched.insert(LampExactID(row["module_id"]))
+                }
+                let setModules = Dictionary(uniqueKeysWithValues: try Row.fetchAll(
+                    db, sql: "SELECT id, module_id FROM highlight_sets"
+                ).map { (LampExactID($0["id"]), LampExactID($0["module_id"])) })
+                for entry in try HighlightEntry.fetchAll(db)
+                where ledger.isDeleted(.highlight, Self.ledgerKey(entry), itemModified: nil) {
+                    try check(.highlights)
+                    _ = try entry.delete(db)
+                    if let module = setModules[LampExactID(entry.setId)] { touched.insert(module) }
+                }
+                for theme in try HighlightTheme.fetchAll(db)
+                where ledger.isDeleted(.highlightTheme, Self.ledgerKey(theme), itemModified: nil) {
+                    try check(.highlights)
+                    _ = try theme.delete(db)
+                    if let module = setModules[LampExactID(theme.setId)] { touched.insert(module) }
+                }
             }
             for module in touched {
                 let moduleId = module.string

@@ -783,12 +783,18 @@ struct SettingsView: View {
                 .alert("Reset Database?", isPresented: $showingDatabaseResetAlert) {
                     Button("Cancel", role: .cancel) { }
                     Button("Reset", role: .destructive) {
-                        do {
-                            try ModuleDatabase.shared.forceResetDatabase()
-                            generator.notificationOccurred(.success)
-                        } catch {
-                            print("Failed to reset database: \(error)")
-                            generator.notificationOccurred(.error)
+                        Task {
+                            do {
+                                try await LibrarySyncPass.withPassGate(.shared, schedule: {
+                                    Task { await ModuleSyncManager.shared.scheduleLibraryPass() }
+                                }) {
+                                    try await ModuleDatabase.shared.debugReset()
+                                }
+                                generator.notificationOccurred(.success)
+                            } catch {
+                                print("Failed to reset database: \(error)")
+                                generator.notificationOccurred(.error)
+                            }
                         }
                     }
                 } message: {

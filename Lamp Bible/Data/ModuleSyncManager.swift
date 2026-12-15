@@ -1571,12 +1571,15 @@ class ModuleSyncManager: ObservableObject {
                 SELECT item_key, present_since FROM personal_sync_ledger
                 WHERE kind = ? AND present_since IS NOT NULL
                 """, arguments: [LampPersonalItemKind.note.rawValue]).map {
-                    ($0["item_key"] as String, $0["present_since"] as Int64)
+                    (LampExactID($0["item_key"]), $0["present_since"] as Int64)
                 }, uniquingKeysWith: max)
             let localEntries = Dictionary(
                 grouping: try NoteEntry.filter(Column("module_id") == fileInfo.id).fetchAll(db), by: \.verseId
             ).values.compactMap { copies in
-                copies.max { ($0.lastModified ?? 0, saved[$0.id] ?? 0) < ($1.lastModified ?? 0, saved[$1.id] ?? 0) }
+                copies.max {
+                    ($0.lastModified ?? 0, saved[LampExactID($0.id)] ?? 0)
+                        < ($1.lastModified ?? 0, saved[LampExactID($1.id)] ?? 0)
+                }
             }
             let result = mergeNoteEntries(
                 local: localEntries,
@@ -1811,11 +1814,12 @@ class ModuleSyncManager: ObservableObject {
         }
         let local = allLocal.filter(isLive)
         let cloud = allCloud.filter(isLive)
-        let incomingByID = cloud.reduce(into: [String: DevotionalEntry]()) { result, entry in
-            if result[entry.id] == nil { result[entry.id] = entry }
-        }
+        // Match the merge's first copy of each byte-exact ID when migrating media.
+        let incomingByID = Dictionary(
+            cloud.lazy.map { (LampExactID($0.id), $0) }, uniquingKeysWith: { first, _ in first }
+        )
         let migratedLocal = local.map { current -> DevotionalEntry in
-            guard let incoming = incomingByID[current.id],
+            guard let incoming = incomingByID[LampExactID(current.id)],
                   current.mediaJson == nil,
                   incoming.mediaJson != nil,
                   let markdown = LampPortableDevotionalMedia.plainMarkdown(
@@ -1830,7 +1834,7 @@ class ModuleSyncManager: ObservableObject {
         let merged = LampSyncMerge.records(
             local: migratedLocal,
             incoming: cloud,
-            key: { $0.id },
+            key: { LampExactID($0.id) },
             modified: { $0.lastModified },
             sameContent: Self.sameDevotionalContent
         )
@@ -1839,7 +1843,7 @@ class ModuleSyncManager: ObservableObject {
                   let cloud = conflict.incoming.toDevotional() else {
                 throw ModuleSyncError.importFailed("Cannot decode conflicting devotional \(conflict.key)")
             }
-            return DevotionalConflict(id: conflict.key, localEntry: local, cloudEntry: cloud)
+            return DevotionalConflict(id: conflict.key.string, localEntry: local, cloudEntry: cloud)
         }
         return DevotionalMergeResult(
             entriesToSave: merged.recordsToSave,
@@ -1939,8 +1943,11 @@ class ModuleSyncManager: ObservableObject {
             return list.compactMap { $0 as? [String: Any] }
         }
         let ours = entries(local)
-        let seen = Set(ours.compactMap { $0["id"] as? String })
-        let theirs = entries(cloud).filter { ($0["id"] as? String).map { !seen.contains($0) } ?? false }
+        func mediaID(_ entry: [String: Any]) -> LampExactID? {
+            (entry["id"] as? String).map(LampExactID.init)
+        }
+        let seen = Set(ours.compactMap(mediaID))
+        let theirs = entries(cloud).filter { mediaID($0).map { !seen.contains($0) } ?? false }
         guard !theirs.isEmpty else { return local ?? cloud }
         guard let data = try? JSONSerialization.data(withJSONObject: ours + theirs, options: [.sortedKeys]) else {
             return local
@@ -2053,10 +2060,10 @@ class ModuleSyncManager: ObservableObject {
             // Notes merge by verse ID, so retain both texts in one note.
             // A second row for the same verse would be dropped next pull.
             let localFootnotes = conflict.localEntry.footnotes ?? []
-            let localFootnoteIDs = Set(localFootnotes.map(\.id))
+            let localFootnoteIDs = Set(localFootnotes.map { LampExactID($0.id) })
             let cloudFootnotes = (conflict.cloudEntry.footnotes ?? []).map { footnote in
                 var copy = footnote
-                if localFootnoteIDs.contains(copy.id) {
+                if localFootnoteIDs.contains(LampExactID(copy.id)) {
                     copy.id = "cloud:\(UUID().uuidString)"
                 }
                 return copy

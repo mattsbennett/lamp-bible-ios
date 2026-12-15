@@ -39,6 +39,25 @@ final class XcodeProjectSourcesTests: XCTestCase {
         return try String(contentsOf: file, encoding: .utf8)
     }
 
+    func testPersonalPassAndErasureBoundaries() throws {
+        var erasers: [String] = []
+        for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            guard ["erasePersonalData", "LampSyncLibraryPass", "LampSyncBundleLedgers"].contains(where: text.contains)
+            else { continue }
+            let code = try strippingTrivia(text)
+            XCTAssertTrue(try capture(#"\bLampSyncLibraryPass\s*(?:\.\s*init\s*)?\("#, in: code).isEmpty, file.path)
+            XCTAssertTrue(try capture(#"\bLampSyncBundleLedgers\s*\.\s*apply\s*\("#, in: code).isEmpty, file.path)
+            var owner = ""
+            for call in try capture(#"\bfunc\s+(\w+)\s*\(|\berasePersonalData\s*\("#, in: code) {
+                if call[0].hasPrefix("func") { owner = call[1] }
+                else { erasers.append("\(file.lastPathComponent):\(owner)") }
+            }
+        }
+        XCTAssertEqual(erasers.sorted(), ["LibraryConversion.swift:discard", "ModuleDatabase.swift:debugReset",
+                                          "ModuleDatabase.swift:wipeAllSyncableData"])
+    }
+
     func testVersePreviewViewsDocumentUnreadablePassages() throws {
         for name in ["SearchView", "ToolPanelView", "ReadingsView", "ReaderView"] {
             let header = try viewSource(name).components(separatedBy: "\nimport ").first ?? ""

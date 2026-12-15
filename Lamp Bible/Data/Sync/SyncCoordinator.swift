@@ -237,6 +237,31 @@ class SyncCoordinator: ObservableObject {
         }
     }
 
+    static func wipePersonalData(
+        in database: ModuleDatabase, manager: ModuleSyncManager,
+        schedule: () -> Void, hook: (ModuleDatabase.WipeStep) async throws -> Void = { _ in }
+    ) async throws {
+        try await LibrarySyncPass.withPassGate(manager, waiting: true, schedule: schedule) {
+            // A running pass can still read or install writing documents.
+            if database.isAppDatabase {
+                let fileManager = FileManager.default
+                let documents = LibrarySyncPass.documentStore.rootURL
+                let setAside = Self.setAsideDocumentsURL
+                if fileManager.fileExists(atPath: setAside.path) { try fileManager.removeItem(at: setAside) }
+                if fileManager.fileExists(atPath: documents.path) {
+                    try fileManager.moveItem(at: documents, to: setAside)
+                }
+            }
+            do {
+                try await database.wipeAllSyncableData(hook: hook)
+            } catch {
+                if database.isAppDatabase { try? Self.settleSetAsideDocuments(restoring: true) }
+                throw error
+            }
+            if database.isAppDatabase { try? Self.settleSetAsideDocuments(restoring: false) }
+        }
+    }
+
     /// Switch to a new sync backend with option to migrate or wipe data.
     /// - Parameters:
     ///   - backend: The new backend to switch to
@@ -297,27 +322,9 @@ class SyncCoordinator: ObservableObject {
                     return (previous: previousSettings, selected: selectedSettings)
                 },
                 wipeLocal: {
-                    // The writings' documents go with the writings, so none
-                    // of the old library's goes up to the new endpoint. Set
-                    // aside first, while the switch can still be undone, and
-                    // removed only once the wipe has committed its end; a
-                    // stop between the two is settled by the next recovery.
-                    let fileManager = FileManager.default
-                    let documents = LibrarySyncPass.documentStore.rootURL
-                    let setAside = Self.setAsideDocumentsURL
-                    if fileManager.fileExists(atPath: setAside.path) { try fileManager.removeItem(at: setAside) }
-                    if fileManager.fileExists(atPath: documents.path) {
-                        try fileManager.moveItem(at: documents, to: setAside)
-                    }
-                    do {
-                        try ModuleDatabase.shared.wipeAllSyncableData()
-                    } catch {
-                        // Left set aside if this fails too: the switch's
-                        // record still stands, and recovery puts them back.
-                        try? Self.settleSetAsideDocuments(restoring: true)
-                        throw error
-                    }
-                    try? Self.settleSetAsideDocuments(restoring: false)
+                    try await Self.wipePersonalData(in: .shared, manager: .shared, schedule: {
+                        Task { await ModuleSyncManager.shared.scheduleLibraryPass() }
+                    })
                     try ModuleSyncManager.shared.reloadPendingModuleConflicts()
                 },
                 rollbackBackend: { selection in

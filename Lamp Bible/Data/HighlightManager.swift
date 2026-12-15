@@ -116,7 +116,7 @@ class HighlightManager: ObservableObject {
     private func performSync(moduleId: String) {
         Task {
             do {
-                try await ModuleSyncManager.shared.exportModule(id: moduleId)
+                try await store.sync(moduleID: moduleId, using: .shared)
                 print("[HighlightManager] Synced highlights module: \(moduleId)")
             } catch {
                 print("[HighlightManager] Failed to sync highlights: \(error)")
@@ -252,7 +252,7 @@ class HighlightManager: ObservableObject {
         Task {
             do {
                 if let set = try await store.set(id: theme.setId) {
-                    try await ModuleSyncManager.shared.exportModule(id: set.moduleId)
+                    try await store.sync(moduleID: set.moduleId, using: .shared)
                 }
             } catch { print("[HighlightManager] Could not sync theme: \(error)") }
         }
@@ -299,7 +299,7 @@ class HighlightManager: ObservableObject {
         guard isAppDatabase else { return set }
         Task {
             do {
-                try await ModuleSyncManager.shared.exportModule(id: set.moduleId)
+                try await store.sync(moduleID: set.moduleId, using: .shared)
                 print("[HighlightManager] Synced new highlights module: \(set.moduleId)")
             } catch {
                 print("[HighlightManager] Failed to sync new highlights module: \(error)")
