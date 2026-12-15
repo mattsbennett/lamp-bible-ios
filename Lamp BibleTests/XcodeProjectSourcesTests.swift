@@ -48,9 +48,9 @@ final class XcodeProjectSourcesTests: XCTestCase {
     func testClaimedCatalogWaitIsBoundedBeforeIndexAndReader() throws {
         let file = repositoryRoot.appendingPathComponent("Lamp Bible/LampBibleApp.swift")
         let source = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
-        let wait = try XCTUnwrap(source.range(of: #"if\s+ModuleDatabase\.shared\.isClaimed\(\.translation\)\s*\{\s*await PhoneLibrary\.waitForLaunch\(\)\s*\}"#,
+        let wait = try XCTUnwrap(source.range(of: #"if ModuleDatabase\.shared\.isClaimed\(\.translation\), !\(await PhoneLibrary\.waitForLaunch\(\)\) \{\s*pendingListing = PhoneLibrary\.launchTask\s*\}"#,
                                               options: .regularExpression))
-        for step in ["StrongsIndex.shared.prepare(", "isReady = true"] {
+        for step in ["LibraryOpening.prepareTranslationIndexes(afterTimeout: pendingListing)", "StrongsIndex.shared.prepare(", "isReady = true"] {
             XCTAssertLessThan(wait.upperBound, try XCTUnwrap(source.range(of: step)).lowerBound, step)
         }
     }
@@ -82,8 +82,8 @@ final class XcodeProjectSourcesTests: XCTestCase {
         XCTAssertEqual(try capture(#"\buserDb\s*\.\s*read\s*[(\{]"#, in: unified).count, 2)
     }
 
-    /// Pin local aliases by file and count. A name like "database" alone
-    /// says nothing about whether a call goes through the claim.
+    /// Pin local aliases by file and count. This is a tripwire, not proof
+    /// of the receiver's type or that a call goes through the claim.
     func testTranslationRegistryReceivers() throws {
         var calls: [String: [String]] = [:]
         for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
@@ -102,8 +102,11 @@ final class XcodeProjectSourcesTests: XCTestCase {
             "StrongsAnalysisView.swift": Array(repeating: "database.getAllTranslations", count: 4),
             // The two sides of the facade, and its old-store queries.
             "BundledModuleDatabase.swift": ["bundledDb.getAllTranslations", "reads.getAllTranslations",
-                                            "bundledDb.getTranslation", "reads.getTranslation"],
-            "TranslationReads.swift": ["TranslationRows.getAllTranslations"],
+                                            "bundledDb.getTranslation", "reads.getTranslation",
+                                            "bundledDb.getTranslationBooks", "reads.getTranslationBooks",
+                                            "bundledDb.getTranslationBook", "reads.getTranslationBook"],
+            "TranslationReads.swift": ["TranslationRows.getAllTranslations", "TranslationRows.getTranslationsByLanguage",
+                                       "TranslationRows.getTranslationBook", "TranslationRows.getTranslationBooks"],
             "ModuleDatabase.swift": ["TranslationRows.getAllTranslations"],
             // Inventory, replacement and sharing before the claim.
             "LibrarySyncPass.swift": ["database.getAllTranslations", "ModuleDatabase.shared.getTranslation"],
@@ -114,7 +117,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
     }
 
     private func registryReceivers(in code: String) throws -> [String] {
-        let pattern = #"(\b\w+(?:\s*\.\s*\w+)*)?\s*\.\s*(getTranslation(?=\s*\(\s*id\s*:)|getAllTranslations(?=\s*\())"#
+        let pattern = #"(\b\w+(?:\s*\.\s*\w+)*)?\s*\.\s*(getTranslation(?=\s*\(\s*id\s*:)|(?:getAllTranslations|getTranslationsByLanguage|getTranslationBooks?)(?=\s*\())"#
         return try capture(pattern, in: code).compactMap { match in
             let receiver = match[1].filter { !$0.isWhitespace }
             if receiver == "TranslationDatabase.shared" || receiver.hasSuffix(".translations") { return nil }
@@ -127,9 +130,13 @@ final class XcodeProjectSourcesTests: XCTestCase {
             try database.getTranslation(id: id)
             try userDb
                 .getAllTranslations()
+            try db.getTranslationsByLanguage("en")
+            try local.getTranslationBook(translationId: id, bookNumber: 1)
+            try local.getTranslationBooks(translationId: id)
             try TranslationDatabase.shared.getTranslation(id: id)
             try store.translations.getAllTranslations()
-            """), ["database.getTranslation", "userDb.getAllTranslations"])
+            """), ["database.getTranslation", "userDb.getAllTranslations", "db.getTranslationsByLanguage",
+                   "local.getTranslationBook", "local.getTranslationBooks"])
     }
 
     func testTranslationReadsStayBehindClaim() throws {

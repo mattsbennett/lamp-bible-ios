@@ -1388,13 +1388,18 @@ class TranslationDatabase {
 
     private func held(_ id: String, reads: @autoclosure () -> TranslationReads) -> String {
         guard LampTranslationID.equivalents(of: id).count > 1 else { return id }
-        return LampTranslationID.held(id, among: installedTranslationIDs(reads())) ?? id
+        // The exact ID may still turn up alongside its bundled spelling.
+        let snapshot = reads()
+        guard snapshot.complete else { return id }
+        return LampTranslationID.held(id, among: installedTranslationIDs(snapshot)) ?? id
     }
 
     /// A stored list of IDs, each resolved, those not installed left out,
     /// each translation once.
     func held(_ ids: [String]) -> [String] {
-        let installed = Set(installedTranslationIDs().map(LampExactID.init))
+        let reads = userDb.translations
+        guard reads.complete else { return ids }
+        let installed = Set(installedTranslationIDs(reads).map(LampExactID.init))
         var seen = Set<LampExactID>()
         return ids.compactMap { id in
             guard let match = ([id] + LampTranslationID.equivalents(of: id)).first(where: { installed.contains(LampExactID($0)) }),
