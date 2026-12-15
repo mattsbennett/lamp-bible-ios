@@ -1,0 +1,580 @@
+import Foundation
+import GRDB
+import LampCore
+import LampModuleKit
+import XCTest
+@testable import Lamp_Bible
+
+final class PersonalConversionTests: XCTestCase {
+    private typealias Step = LibraryConversion.Step
+    private let fm = FileManager.default
+    private struct Killed: Error {}
+
+    private func job(_ store: ModuleDatabase, _ kind: ModuleType) -> LibraryConversion {
+        LibraryConversion(database: store, phone: store.phone, support: store.documentsURL.appendingPathComponent("Support"),
+                          kinds: [kind])
+    }
+
+    private func backups(_ store: ModuleDatabase, _ kind: ModuleType) throws -> [URL] {
+        let folder = store.documentsURL.appendingPathComponent("Set Aside")
+        return try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix("Before moving \(kind.rawValue) ") }
+    }
+
+    private func writeLibrary(_ library: LampLibrary, _ body: (Database) throws -> Void) throws {
+        let queue = try DatabaseQueue(path: library.rootURL.appendingPathComponent("UserData.sqlite").path)
+        try queue.write(body)
+        try queue.close()
+    }
+
+    private func assertEmpty(_ store: ModuleDatabase, _ kind: ModuleType) async throws {
+        let library = store.phone.library
+        let files = try await library.installedModuleFiles()
+        XCTAssertFalse(files.contains { $0.module.kind == kind })
+        let ledger = try await library.personalDeletionLedger()
+        for item in PersonalConversionPreflight.ledgerKinds(kind) {
+            XCTAssertTrue(ledger.entries(of: item).isEmpty)
+        }
+        XCTAssertFalse(try PersonalConversion(database: store, library: library).hasPersonalRows(kind))
+    }
+
+    private func verify(_ store: ModuleDatabase, kind: ModuleType) async throws {
+        let library = store.phone.library
+        XCTAssertEqual(store.claimedKinds, [kind])
+        let modules = try await library.editableModules()
+        switch kind {
+        case .highlights:
+            let sets = try await library.highlightSets()
+            XCTAssertEqual(sets.count, 4)
+            XCTAssertEqual(sets.first { $0.id == "blank" }?.moduleID, "empty")
+            let marks = try await library.verseHighlights(translationID: "HEB1", reference: UserModulesFixture.verse)
+            XCTAssertEqual(marks.count, 6)
+            for set in sets where set.id != "blank" {
+                let themes = try await library.highlightThemes(setID: set.id)
+                XCTAssertEqual(themes.count, 2)
+            }
+        case .notes:
+            XCTAssertEqual(modules.map(\.id), ["group"])
+            let verse = UserModulesFixture.verse
+            let local = try await library.verseNotes(reference: verse)
+            let group = try await library.verseNotes(reference: verse, moduleID: "group")
+            let last = try await library.verseNotes(reference: verse + 2)
+            XCTAssertEqual(local.map(\.content), ["In the beginning.[^1]\n![Map](media/map)"])
+            XCTAssertEqual(group.map(\.content), ["Read together."])
+            XCTAssertEqual(last.map(\.content), ["Pictures removed."])
+        case .devotional:
+            XCTAssertEqual(modules.map(\.id), ["journal"])
+            let ids = try await library.heldWritingIDs()
+            XCTAssertEqual(ids.map(LampExactID.init).sorted(), ["Café", "Cafe\u{301}", "evening"].map(LampExactID.init).sorted())
+        default: XCTFail()
+        }
+    }
+
+    func testInterruptionAndRelaunchAtEveryBoundary() async throws {
+        for kind in PersonalConversionPreflight.kinds {
+            let first = kind == .highlights ? "empty" : kind == .notes ? "group" : "journal"
+            for stop in [Step.exported, .backedUp, .joined, .staged(first), .personalStaged,
+                         .checked, .beforeFlip, .beforeCommit, .committed] {
+                let (store, _) = try UserModulesFixture.personal(in: self)
+                var conversion = job(store, kind)
+                var reached = false
+                conversion.hook = { step in
+                    XCTAssertFalse(Thread.isMainThread)
+                    if step == stop { reached = true; throw Killed() }
+                }
+                await conversion.run(nil)
+                let label = "\(kind) \(stop)"
+                XCTAssertTrue(reached, label)
+                XCTAssertEqual(store.isClaimed(kind), stop == .committed, label)
+                let reopened = try ModuleDatabase(at: store.fileURL)
+                XCTAssertEqual(reopened.isClaimed(kind), stop == .committed, label)
+                await job(reopened, kind).run(nil)
+                try await verify(reopened, kind: kind)
+                let again = try ModuleDatabase(at: store.fileURL)
+                await job(again, kind).run(nil)
+                try await verify(again, kind: kind)
+                XCTAssertEqual(try backups(again, kind).count, 1, label)
+            }
+        }
+    }
+
+    func testAgreedHighlightsKeepEmptySetAndUploadHistory() async throws {
+        let (store, server, _) = try await UserModulesFixture.agreedPersonal(in: self)
+        let bundle = await server.file(LampSyncSettingsStore.path)
+        let manifest = try LampSyncSettingsBundle.decode(XCTUnwrap(bundle).data).manifest
+        let source = UserModulesFixture.source
+        let records = try store.libraryRecords(source: source)
+        await job(store, .highlights).synced(source: source, storage: LibraryServerStorage(server: server), manifest: manifest)
+        try await verify(store, kind: .highlights)
+        XCTAssertEqual(try store.libraryRecords(source: source).sources[source]?.files, records.sources[source]?.files)
+        let fetches = await server.fetches
+        XCTAssertTrue(fetches.isEmpty)
+    }
+
+    func testLastWriteBeforeClaimRestagesAndLaterWriteSeesClaim() async throws {
+        let (store, _) = try UserModulesFixture.personal(in: self)
+        let writer = try ModuleDatabase(at: store.fileURL)
+        var conversion = job(store, .highlights)
+        conversion.hook = { step in
+            if step == .beforeFlip {
+                try writer.renameHighlightSets(forModule: "verbs", name: "Last edit", description: nil)
+            }
+        }
+        await conversion.run(nil)
+        XCTAssertFalse(store.isClaimed(.highlights))
+        let reopened = try ModuleDatabase(at: store.fileURL)
+        await job(reopened, .highlights).run(nil)
+        let sets = try await reopened.phone.library.highlightSets()
+        XCTAssertEqual(sets.first { $0.id == "verbs" }?.name, "Last edit")
+        XCTAssertEqual(sets.count, 4)
+        XCTAssertThrowsError(try writer.renameHighlightSets(forModule: "verbs", name: "Too late", description: nil)) {
+            XCTAssertEqual($0 as? ModuleDatabase.PersonalWriteError, .claimed(.highlights))
+        }
+    }
+
+    func testFlipRechecksModuleSetSettlementLedgerAndConflicts() async throws {
+        for reason in ["module", "publication", "ledger", "conflict", "sync"] {
+            let (store, _) = try UserModulesFixture.personal(in: self)
+            var conversion = job(store, .notes)
+            var reached = false
+            conversion.isSyncOff = { !reached || reason != "sync" }
+            conversion.hook = { step in
+                guard step == .beforeFlip else { return }
+                switch reason {
+                case "module":
+                    try store.saveModule(Module(id: "late", type: .notes, name: "Late", filePath: "late.lamp", isEditable: true))
+                case "publication":
+                    try store.markPendingModulePublication(moduleId: "group", type: .notes)
+                case "ledger":
+                    try store.write { try LampPersonalLedgerStore.recordDeletion($0, .note, "group:1001002", at: 55) }
+                case "conflict":
+                    try self.addConflict(store)
+                default: break
+                }
+                reached = true
+            }
+            await conversion.run(nil)
+            XCTAssertTrue(reached, reason)
+            XCTAssertFalse(store.isClaimed(.notes), reason)
+            XCTAssertFalse(try ModuleDatabase(at: store.fileURL).isClaimed(.notes), reason)
+        }
+    }
+
+    private func addConflict(_ store: ModuleDatabase) throws {
+        let local = try XCTUnwrap(store.getNoteEntry(id: "personal-notes:1001001"))
+        var cloud = local
+        cloud.content = "A different reading."
+        try store.replacePendingModuleConflicts(
+            moduleId: "notes", type: .notes,
+            conflicts: [NoteConflict(id: "1001001", verseId: local.verseId, localEntry: local, cloudEntry: cloud)],
+            key: { $0.id }
+        )
+    }
+
+    func testBackupPrecedesJoinAndKeepsCloudCopyAndOriginalLedger() async throws {
+        let (store, _) = try UserModulesFixture.personal(in: self)
+        try addConflict(store)
+        let key = "personal-notes:1001001"
+        try store.write { try LampPersonalLedgerStore.recordDeletion($0, .note, key, at: 4_000_000_000_000) }
+        let original = try store.personalDeletionLedger().entry(.note, key)
+        var steps: [Step] = []
+        var conversion = job(store, .notes)
+        conversion.hook = { steps.append($0) }
+        await conversion.run(nil)
+        XCTAssertEqual(steps, [.preflight, .exported, .backedUp, .joined, .staged("group"), .staged("notes"),
+                               .personalStaged, .checked, .beforeFlip, .beforeCommit, .committed, .notified])
+        try await verify(store, kind: .notes)
+        let folder = try XCTUnwrap(backups(store, .notes).first)
+        XCTAssertTrue(folder.lastPathComponent.hasSuffix("Z"))
+        let files = try fm.contentsOfDirectory(atPath: folder.path)
+        XCTAssertEqual(Set(files), ["0.lamp", "1.lamp", "1-cloud.lamp", "1-cloud.lamp.json", "ledger-0.json"])
+        let saved = try LampPersonalDeletionLedger.decode(Data(contentsOf: folder.appendingPathComponent("ledger-0.json")))
+        XCTAssertEqual(saved.entry(.note, key), original)
+        XCTAssertTrue(saved.entries(of: .highlight).isEmpty)
+        let library = store.phone.library
+        let ledger = try await library.personalDeletionLedger()
+        XCTAssertGreaterThan(try XCTUnwrap(ledger.entry(.note, key)?.presentSince), 4_000_000_000_000)
+        let pending = try await library.pendingSyncConflicts()
+        XCTAssertEqual(pending.map(\.itemKey), [key])
+        let picture = library.rootURL.appendingPathComponent("Media/Notes/1001001/map.png")
+        let old = store.documentsURL.appendingPathComponent("NoteMedia/notes/1001001/map.png")
+        XCTAssertEqual(try Data(contentsOf: picture), try Data(contentsOf: old))
+        await job(store, .highlights).run(nil)
+        XCTAssertEqual(store.claimedKinds, [.notes, .highlights])
+        let after = try await library.pendingSyncConflicts()
+        XCTAssertEqual(after.map(\.itemKey), [key])
+    }
+
+    func testSameCountDifferentTextDiscardsOnlyThisKind() async throws {
+        let (store, _) = try UserModulesFixture.personal(in: self)
+        await job(store, .highlights).run(nil)
+        var conversion = job(store, .notes)
+        let library = store.phone.library
+        var reached = false
+        conversion.hook = { step in
+            if step == .personalStaged {
+                try self.writeLibrary(library) {
+                    try $0.execute(sql: "UPDATE personal_notes SET content = 'Different' WHERE module_id = 'group'")
+                }
+                reached = true
+            }
+        }
+        await conversion.run(nil)
+        XCTAssertTrue(reached)
+        XCTAssertEqual(store.claimedKinds, [.highlights])
+        let modules = try await library.editableModules()
+        let notes = try await library.verseNotes(reference: UserModulesFixture.verse)
+        let sets = try await library.highlightSets()
+        XCTAssertTrue(modules.isEmpty)
+        XCTAssertTrue(notes.isEmpty)
+        XCTAssertEqual(sets.count, 4)
+        XCTAssertEqual(try store.getNoteEntry(id: "group:1001001")?.content, "Read together.")
+    }
+
+    func testForeignStagingIsNeverErased() async throws {
+        let (store, _) = try UserModulesFixture.personal(in: self)
+        var conversion = job(store, .notes)
+        conversion.hook = { if $0 == .personalStaged { throw Killed() } }
+        await conversion.run(nil)
+        let before = try await store.phone.library.personalDeletionLedger()
+        XCTAssertFalse(before.entries(of: .note).isEmpty)
+        try store.forceResetDatabase()
+        let reopened = try ModuleDatabase(at: store.fileURL)
+        var retry = job(reopened, .notes)
+        var blocked: [String] = []
+        retry.logBlocker = { blocked.append($0.publicText) }
+        await retry.run(nil)
+        XCTAssertEqual(blocked, ["Library conversion notes blocked: libraryOnly"])
+        XCTAssertFalse(reopened.isClaimed(.notes))
+        let notes = try await reopened.phone.library.verseNotes(reference: UserModulesFixture.verse, moduleID: "group")
+        XCTAssertEqual(notes.map(\.content), ["Read together."])
+        let after = try await reopened.phone.library.personalDeletionLedger()
+        XCTAssertEqual(after, before)
+    }
+
+    func testStagingNoteForAnotherLibraryCannotAuthorizeDiscard() async throws {
+        let (store, _) = try UserModulesFixture.personal(in: self)
+        var conversion = job(store, .notes)
+        conversion.hook = { if $0 == .personalStaged { throw Killed() } }
+        await conversion.run(nil)
+        XCTAssertTrue(fm.fileExists(atPath: conversion.noteURL.path))
+
+        let replacement = try UserModulesFixture.empty(in: self)
+        var foreign = LampPersonalDeletionLedger()
+        foreign.recordDeletion(.note, "foreign", at: 42)
+        try await replacement.phone.library.mergePersonalDeletionLedger(foreign)
+        let reopened = try ModuleDatabase(at: store.fileURL)
+        var retry = LibraryConversion(database: reopened, phone: replacement.phone, support: conversion.support, kinds: [.notes])
+        var blocked: [String] = []
+        retry.logBlocker = { blocked.append($0.publicText) }
+        await retry.run(nil)
+        XCTAssertEqual(blocked, ["Library conversion notes blocked: libraryOnly"])
+        XCTAssertFalse(reopened.isClaimed(.notes))
+        let after = try await replacement.phone.library.personalDeletionLedger()
+        XCTAssertEqual(after, foreign)
+    }
+
+    func testForeignLedgerAloneBlocksBeforeBackup() async throws {
+        for kind in PersonalConversionPreflight.kinds {
+            for item in PersonalConversionPreflight.ledgerKinds(kind) {
+                let (store, _) = try UserModulesFixture.personal(in: self)
+                var foreign = LampPersonalDeletionLedger()
+                foreign.recordDeletion(item, "foreign", at: 42)
+                try await store.phone.library.mergePersonalDeletionLedger(foreign)
+                var conversion = job(store, kind)
+                var blocked: [String] = []
+                conversion.logBlocker = { blocked.append($0.publicText) }
+                await conversion.run(nil)
+                XCTAssertEqual(blocked, ["Library conversion \(kind.rawValue) blocked: libraryOnly"])
+                XCTAssertFalse(store.isClaimed(kind))
+                XCTAssertFalse(fm.fileExists(atPath: conversion.noteURL.path))
+                XCTAssertFalse(fm.fileExists(atPath: store.documentsURL.appendingPathComponent("Set Aside").path))
+                let after = try await store.phone.library.personalDeletionLedger()
+                XCTAssertEqual(after, foreign)
+            }
+        }
+    }
+
+    func testReadOnlyModuleBlocksWholeKindBeforeStaging() async throws {
+        let (store, _, _) = try await UserModulesFixture.agreedPersonal(in: self)
+        for (kind, id) in [(ModuleType.notes, "class"), (.devotional, "daily")] {
+            var conversion = job(store, kind)
+            var blocked: [LibraryConversionPreflight.LogLine] = []
+            conversion.logBlocker = { blocked.append($0) }
+            conversion.hook = { XCTFail("Unexpected step \($0)") }
+            await conversion.run(nil)
+            XCTAssertEqual(blocked, [.init(publicText: "Library conversion \(kind.rawValue) blocked: readOnly", moduleID: id)])
+            XCTAssertFalse(store.isClaimed(kind))
+            XCTAssertFalse(fm.fileExists(atPath: conversion.noteURL.path))
+            XCTAssertFalse(fm.fileExists(atPath: store.documentsURL.appendingPathComponent("Set Aside").path))
+            try await assertEmpty(store, kind)
+        }
+    }
+
+    func testRealStageRefusesReadOnlyInstallEvenWithoutPreflightBlock() async throws {
+        let (store, _, _) = try await UserModulesFixture.agreedPersonal(in: self)
+        let reports = try PersonalConversionPreflight.read(store, source: nil)
+        for var scan in reports where scan.kind != .highlights {
+            scan.modules.removeAll { $0.role != .readOnly }
+            XCTAssertEqual(scan.modules.count, 1)
+            let library = store.phone.library
+            let move = PersonalConversion(database: store, library: library)
+            do {
+                _ = try await LampSyncScratchFile.with { file in
+                    try await move.compare(scan, exporter: .forPass(in: store), folder: file.deletingLastPathComponent())
+                }
+                XCTFail("Installed a read-only phone export")
+            } catch PersonalConversion.Failure.readOnly {}
+            let files = try await library.installedModuleFiles()
+            XCTAssertTrue(files.isEmpty)
+        }
+    }
+
+    func testGenerationChangesDespiteIdenticalEmptyInventory() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        var conversion = job(store, .highlights)
+        var reset = false
+        conversion.hook = { step in
+            if step == .beforeFlip {
+                try store.forceResetDatabase()
+                reset = true
+            }
+        }
+        await conversion.run(nil)
+        XCTAssertTrue(reset)
+        XCTAssertFalse(try ModuleDatabase(at: store.fileURL).isClaimed(.highlights))
+    }
+
+    func testGateAndRestPreventAnotherStart() async throws {
+        let (store, _) = try UserModulesFixture.personal(in: self)
+        let start = ContinuousClock.now
+        var conversion = job(store, .highlights)
+        var attempts = 0
+        conversion.clock = { start }
+        conversion.hook = { step in
+            guard step == .preflight else { return }
+            attempts += 1
+            throw Killed()
+        }
+        try store.conversionGate.beginEdit(.highlights)
+        await conversion.run(nil)
+        store.conversionGate.endEdit(.highlights)
+        XCTAssertEqual(attempts, 0)
+        _ = try store.conversionGate.failed(.highlights, endpoint: nil, from: start - .seconds(1), to: start)
+        await conversion.run(nil)
+        XCTAssertEqual(attempts, 0)
+        conversion.clock = { start + .seconds(11) }
+        await conversion.run(nil)
+        XCTAssertEqual(attempts, 1)
+    }
+
+    func testRefusedBackupStopsBeforeLedgerAndImport() async throws {
+        let (store, _) = try UserModulesFixture.personal(in: self)
+        let parent = store.documentsURL.appendingPathComponent("Set Aside")
+        try Data([1]).write(to: parent)
+        var steps: [Step] = []
+        var conversion = job(store, .notes)
+        conversion.hook = { steps.append($0) }
+        await conversion.run(nil)
+        XCTAssertEqual(steps, [.preflight, .exported])
+        XCTAssertFalse(store.isClaimed(.notes))
+        let ledger = try await store.phone.library.personalDeletionLedger()
+        XCTAssertTrue(ledger.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: parent), Data([1]))
+    }
+
+    private func convertWithServerRecord(
+        agreed: Bool = true, time: Int64 = 1234, change: (inout Module) -> Void = { _ in },
+        tamper: Bool = false
+    ) async throws -> ModuleDatabase {
+        let (store, _) = try UserModulesFixture.personal(in: self)
+        let server = LibraryServer()
+        let path = "Notes/group.lamp"
+        var record = try XCTUnwrap(store.registry.oldModule(id: "group", excluding: []))
+        change(&record)
+        let schema = LampPersonalFile.metaSchema + LampPersonalNotesFile.schema
+        let data = try LampPersonalFile.archive(kind: .notes, moduleID: "group", schema: schema) { db in
+            try db.execute(sql: "ALTER TABLE module_meta ADD COLUMN renamed_at INTEGER")
+            try db.execute(sql: """
+                INSERT INTO module_meta (id, name, description, author, version, renamed_at)
+                VALUES ('group', ?, ?, ?, ?, ?)
+                """, arguments: [record.name, record.description, record.author, record.version, time])
+        }
+        let revision = await server.seed(path, data)
+        let source = UserModulesFixture.source
+        var records = LampSyncFileRecords()
+        records.sources[source, default: .init()].files[path] = .init(installedRevision: agreed ? revision : "older")
+        try store.saveLibraryRecords(records, source: source)
+        var conversion = job(store, .notes)
+        var blocked: [String] = []
+        conversion.logBlocker = { blocked.append($0.publicText) }
+        if tamper {
+            conversion.hook = { step in
+                if step == .personalStaged {
+                    try self.writeLibrary(store.phone.library) {
+                        try $0.execute(sql: "UPDATE editable_modules SET renamed_at = 9999 WHERE id = 'group'")
+                        XCTAssertEqual($0.changesCount, 1)
+                    }
+                }
+            }
+        }
+        await conversion.synced(source: source, storage: LibraryServerStorage(server: server), manifest: .init())
+        let fetches = await server.fetches
+        XCTAssertEqual(fetches, agreed ? [path] : [])
+        if tamper {
+            XCTAssertTrue(blocked.contains { $0.contains(" column=1 ") }, "\(blocked)")
+            XCTAssertFalse(store.isClaimed(.notes))
+            try await assertEmpty(store, .notes)
+        } else {
+            XCTAssertEqual(blocked, [])
+            try await verify(store, kind: .notes)
+        }
+        return store
+    }
+
+    func testOnlyAnAgreedRevisionSuppliesRenameTime() async throws {
+        for agreed in [true, false] {
+            let store = try await convertWithServerRecord(agreed: agreed)
+            let module = try await store.phone.library.editableModule(id: "group")
+            XCTAssertEqual(module?.renamedAt, agreed ? 1234 : nil)
+        }
+    }
+
+    func testChangedStagedRenameTimeBlocksClaim() async throws {
+        _ = try await convertWithServerRecord(tamper: true)
+    }
+
+    func testDifferentServerRecordClaimsWithoutRenameTime() async throws {
+        let changes: [(inout Module) -> Void] = [
+            { $0.name = "Other" }, { $0.description = nil }, { $0.author = "" }, { $0.version = "2.0" }
+        ]
+        for change in changes {
+            let store = try await convertWithServerRecord(change: change)
+            let module = try await store.phone.library.editableModule(id: "group")
+            XCTAssertNil(module?.renamedAt)
+        }
+    }
+
+    func testNegativeServerRenameTimeClaimsUndated() async throws {
+        let store = try await convertWithServerRecord(time: -1)
+        let module = try await store.phone.library.editableModule(id: "group")
+        XCTAssertNil(module?.renamedAt)
+    }
+
+    func testRetryReplacesStagedPresenceWithPhoneDeletion() async throws {
+        let (store, _) = try UserModulesFixture.personal(in: self)
+        let mark = try XCTUnwrap(store.getAllHighlights(setId: "verbs").first)
+        let key = ModuleDatabase.ledgerKey(mark)
+        try store.write { try LampPersonalLedgerStore.recordDeletion($0, .highlight, key, at: 4_000_000_000_000) }
+        var conversion = job(store, .highlights)
+        conversion.hook = { if $0 == .personalStaged { throw Killed() } }
+        await conversion.run(nil)
+        let staged = try await store.phone.library.personalDeletionLedger()
+        XCTAssertGreaterThan(try XCTUnwrap(staged.entry(.highlight, key)?.presentSince), 4_000_000_000_000)
+        try store.deleteHighlight(id: XCTUnwrap(mark.id))
+        let reopened = try ModuleDatabase(at: store.fileURL)
+        let phone = try reopened.personalDeletionLedger()
+        await job(reopened, .highlights).run(nil)
+        XCTAssertTrue(reopened.isClaimed(.highlights))
+        let library = reopened.phone.library
+        let marks = try await library.verseHighlights(translationID: "HEB1", reference: mark.ref)
+        XCTAssertEqual(marks.count, 5)
+        XCTAssertFalse(marks.contains { $0.setID == mark.setId && $0.startOffset == mark.sc && $0.endOffset == mark.ec })
+        let ledger = try await library.personalDeletionLedger()
+        XCTAssertEqual(ledger.entries, phone.entries.filter { PersonalConversionPreflight.ledgerKinds(.highlights).contains($0.key) })
+    }
+
+    func testExtraStagedLedgerKeyBlocksDiscardsAndRetries() async throws {
+        let (store, _) = try UserModulesFixture.personal(in: self)
+        var conversion = job(store, .notes)
+        var blocked: [String] = []
+        conversion.logBlocker = { blocked.append($0.publicText) }
+        conversion.hook = { step in
+            if step == .personalStaged {
+                try self.writeLibrary(store.phone.library) {
+                    try LampPersonalLedgerStore.recordDeletion($0, .note, "extra", at: 42)
+                }
+            }
+        }
+        await conversion.run(nil)
+        XCTAssertTrue(blocked.contains { $0.contains(" ledger=1 ") }, "\(blocked)")
+        XCTAssertFalse(store.isClaimed(.notes))
+        try await assertEmpty(store, .notes)
+        let reopened = try ModuleDatabase(at: store.fileURL)
+        await job(reopened, .notes).run(nil)
+        try await verify(reopened, kind: .notes)
+    }
+
+    func testNotesRetryPreservesClaimedKindsLedger() async throws {
+        let (store, _) = try UserModulesFixture.personal(in: self)
+        await job(store, .highlights).run(nil)
+        await job(store, .devotional).run(nil)
+        XCTAssertEqual(store.claimedKinds, [.highlights, .devotional])
+        // Compare the stored keys by byte, including both spellings of Café.
+        func otherRows() throws -> [Row] {
+            let file = store.phone.library.rootURL.appendingPathComponent("UserData.sqlite")
+            var config = Configuration()
+            config.readonly = true
+            let queue = try DatabaseQueue(path: file.path, configuration: config)
+            return try queue.read {
+                try Row.fetchAll($0, sql: """
+                    SELECT kind, CAST(item_key AS BLOB), present_since, deleted_at FROM personal_sync_ledger
+                    WHERE kind != 'note' ORDER BY kind, item_key
+                    """)
+            }
+        }
+        let before = try otherRows()
+        let kinds = Set(before.map { $0["kind"] as String })
+        XCTAssertTrue(kinds.contains("highlight"))
+        XCTAssertTrue(kinds.contains("devotional"))
+        var conversion = job(store, .notes)
+        conversion.hook = { if $0 == .personalStaged { throw Killed() } }
+        await conversion.run(nil)
+        XCTAssertFalse(store.isClaimed(.notes))
+        let reopened = try ModuleDatabase(at: store.fileURL)
+        await job(reopened, .notes).run(nil)
+        XCTAssertEqual(reopened.claimedKinds, [.notes, .highlights, .devotional])
+        XCTAssertEqual(try otherRows(), before)
+    }
+
+    func testRepeatedFailedCompareBacksUpOnlyChangedInputs() async throws {
+        let (store, _) = try UserModulesFixture.personal(in: self)
+        var conversion = job(store, .notes)
+        let start = ContinuousClock.now
+        conversion.clock = { start }
+        var failures = 0
+        conversion.logBlocker = { if $0.publicText.contains(" column=1 ") { failures += 1 } }
+        conversion.hook = { step in
+            if step == .personalStaged {
+                try self.writeLibrary(store.phone.library) {
+                    try $0.execute(sql: "UPDATE editable_modules SET renamed_at = 9999 WHERE id = 'group'")
+                }
+            }
+        }
+        await conversion.run(nil)
+        await conversion.run(nil)
+        XCTAssertEqual(failures, 2)
+        XCTAssertEqual(try backups(store, .notes).count, 1)
+        try store.write { try LampPersonalLedgerStore.recordDeletion($0, .note, "group:1001002", at: 55) }
+        await conversion.run(nil)
+        await conversion.run(nil)
+        XCTAssertEqual(failures, 4)
+        let copies = try backups(store, .notes)
+        XCTAssertEqual(copies.count, 2)
+        let ledgers = try copies.map { try Data(contentsOf: $0.appendingPathComponent("ledger-0.json")) }
+        XCTAssertEqual(Set(ledgers).count, 2)
+        XCTAssertFalse(store.isClaimed(.notes))
+    }
+
+    func testPreflightStopsBeforeBackupsOrStaging() async throws {
+        let (store, _) = try UserModulesFixture.personal(in: self)
+        try store.saveModule(Module(id: "unpaired", type: .highlights, name: "New", filePath: "new.lamp", isEditable: true))
+        var conversion = job(store, .highlights)
+        var blocked: [String] = []
+        conversion.logBlocker = { blocked.append($0.publicText) }
+        await conversion.run(nil)
+        XCTAssertEqual(blocked, ["Library conversion highlights blocked: noSet"])
+        XCTAssertFalse(store.isClaimed(.highlights))
+        XCTAssertFalse(fm.fileExists(atPath: conversion.noteURL.path))
+    }
+}
