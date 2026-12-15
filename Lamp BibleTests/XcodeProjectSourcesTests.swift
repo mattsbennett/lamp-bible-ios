@@ -45,6 +45,72 @@ final class XcodeProjectSourcesTests: XCTestCase {
         try checkParityCalls("TranslationReads")
     }
 
+    func testTranslationResolutionStaysInResolver() throws {
+        for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            guard text.contains("LampTranslationID") || text.contains("complete") ||
+                    text.contains("indexCatalog") || text.contains("translationsForIndex") ||
+                    file.lastPathComponent == "BundledModuleDatabase.swift" else { continue }
+            var code = try strippingTrivia(text)
+            if file.lastPathComponent == "BundledModuleDatabase.swift" {
+                let start = try XCTUnwrap(code.range(of: "class TranslationDatabase {")).lowerBound
+                code = String(code[start...])
+                let resolver = try XCTUnwrap(code.range(of: #"(?s)private func resolve\(.*?\n    \}"#,
+                                                         options: [.regularExpression], range: nil))
+                code.removeSubrange(resolver)
+                XCTAssertTrue(try capture(#"(?<!func )\bisTranslationBundled\s*\(|\bcatalog\s*(?:\.\s*rows\s*)?\["#, in: code).isEmpty)
+                XCTAssertEqual(try capture(#"catch\s+LampLibraryError\.moduleNotFound"#, in: code).count, 1)
+            }
+            if file.lastPathComponent != "PhoneLibrary.swift" {
+                // UserDatabase's reading progress has an unrelated changes.complete.
+                if file.lastPathComponent == "UserDatabase.swift" {
+                    code = code.replacingOccurrences(of: "changes.complete", with: "")
+                }
+                XCTAssertTrue(try capture(#"\.\s*complete\b|\btranslationsForIndex\b|\bindexCatalog\b"#, in: code).isEmpty, file.path)
+            }
+            XCTAssertTrue(try capture(#"\bLampTranslationID\s*\.\s*held\s*\("#, in: code).isEmpty, file.path)
+        }
+    }
+
+    func testTranslationProductionRequiresCoreProbe() throws {
+        let data = repositoryRoot.appendingPathComponent("Lamp Bible/Data")
+        let conversion = try strippingTrivia(String(contentsOf: data.appendingPathComponent("LibraryConversion.swift"), encoding: .utf8))
+        let kinds = try XCTUnwrap(capture(#"static func productionKinds\(.*?\n    \}"#, in: conversion, acrossLines: true).first?[0])
+        let phone = try strippingTrivia(String(contentsOf: data.appendingPathComponent("PhoneLibrary.swift"), encoding: .utf8))
+        let initializer = try XCTUnwrap(capture(#"init\(rootURL:.*?\n    \}"#, in: phone, acrossLines: true).first?[0])
+        if kinds.contains(".translation") {
+            XCTAssertTrue(initializer.contains("installedDatabaseExists"), "Translation conversion requires the throwing core probe")
+            XCTAssertTrue(try capture(#"probe\s*:[^,]*=\s*nil"#, in: initializer).isEmpty)
+        }
+    }
+
+    func testTranslationAccessorMatrixMatchesSource() throws {
+        let data = repositoryRoot.appendingPathComponent("Lamp Bible/Data/BundledModuleDatabase.swift")
+        let code = try strippingTrivia(String(contentsOf: data, encoding: .utf8))
+        let database = try XCTUnwrap(capture(#"class TranslationDatabase \{.*?\n\}"#, in: code, acrossLines: true).first?[0])
+        let methods = try capture(#"\n    func (\w+)\s*\("#, in: database).map { $0[1] }
+            .filter { !["getAllTranslations", "installedTranslationIDs", "forgetCoverage"].contains($0) }
+        let tests = repositoryRoot.appendingPathComponent("Lamp BibleTests/TranslationReadsTests.swift")
+        let source = try strippingTrivia(String(contentsOf: tests, encoding: .utf8), keepingStrings: true)
+        let matrix = try XCTUnwrap(capture(#"func testTranslationAccessorMatrix\(.*?\n    \}"#, in: source, acrossLines: true).first?[0])
+        let rows = try capture(#"check\("(\w+)","#, in: matrix).map { $0[1] }
+        XCTAssertFalse(rows.isEmpty)
+        XCTAssertEqual(methods.sorted(), rows.sorted())
+    }
+
+    func testTranslationPublicationRechecksSceneAndCoverage() throws {
+        let reader = try strippingTrivia(viewSource("ReaderView"))
+        let receive = try XCTUnwrap(capture(#"publisher\(for: \.translationsDidChange\).*?\n        \}"#,
+                                            in: reader, acrossLines: true).first?[0])
+        XCTAssertTrue(receive.contains("Self.sceneTranslationUpdate("))
+        XCTAssertTrue(receive.contains("translationId = update"))
+        XCTAssertTrue(receive.contains("fetch.shouldReload(for: update == nil ? notice.object : nil, translationId: previous)"))
+        XCTAssertTrue(receive.contains("fetch.renamed(to:"))
+        XCTAssertTrue(reader.contains("database.covers(place.book, translationId: place.translationId) == false"))
+        XCTAssertTrue(reader.contains("covers(book, translationId: $0.id) == true"))
+        XCTAssertTrue(reader.contains("covers(book, translationId: translationId) == false"))
+    }
+
     func testClaimedCatalogWaitIsBoundedBeforeIndexAndReader() throws {
         let file = repositoryRoot.appendingPathComponent("Lamp Bible/LampBibleApp.swift")
         let source = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
@@ -76,10 +142,11 @@ final class XcodeProjectSourcesTests: XCTestCase {
         let highlight = try strippingTrivia(String(contentsOf: data.appendingPathComponent("HighlightStore.swift"), encoding: .utf8))
         XCTAssertTrue(highlight.contains("@concurrent nonisolated func length(translation:"))
         let unified = try strippingTrivia(String(contentsOf: data.appendingPathComponent("BundledModuleDatabase.swift"), encoding: .utf8))
-        XCTAssertEqual(try capture(#"\blet reads = textReads\(\)"#, in: unified).count, 14)
+        XCTAssertEqual(try capture(#"request: \.text\b"#, in: unified).count, 13)
+        XCTAssertTrue(unified.contains("request == .text && reads.claimed && Thread.isMainThread"))
         XCTAssertTrue(unified.contains("assertionFailure("))
         XCTAssertFalse(unified.contains("userDb.get"))
-        XCTAssertEqual(try capture(#"\buserDb\s*\.\s*read\s*[(\{]"#, in: unified).count, 2)
+        XCTAssertEqual(try capture(#"\buserDb\s*\.\s*read\s*[(\{]"#, in: unified).count, 1)
     }
 
     /// Pin local aliases by file and count. This is a tripwire, not proof
@@ -101,10 +168,11 @@ final class XcodeProjectSourcesTests: XCTestCase {
             "SearchView.swift": ["database.getAllTranslations"],
             "StrongsAnalysisView.swift": Array(repeating: "database.getAllTranslations", count: 4),
             // The two sides of the facade, and its old-store queries.
-            "BundledModuleDatabase.swift": ["bundledDb.getAllTranslations", "reads.getAllTranslations",
-                                            "bundledDb.getTranslation", "reads.getTranslation",
-                                            "bundledDb.getTranslationBooks", "reads.getTranslationBooks",
-                                            "bundledDb.getTranslationBook", "reads.getTranslationBook"],
+            "StrongsIndex.swift": ["database.getAllTranslations"],
+            "RealmMigrator.swift": ["translations.getAllTranslations"],
+            "ReaderView.swift": ["database.getTranslation"],
+            "BundledModuleDatabase.swift": ["reads.getTranslation", "reads.getAllTranslations",
+                                            "reads.getTranslationBooks", "reads.getTranslationBook"],
             "TranslationReads.swift": ["TranslationRows.getAllTranslations", "TranslationRows.getTranslationsByLanguage",
                                        "TranslationRows.getTranslationBook", "TranslationRows.getTranslationBooks"],
             "ModuleDatabase.swift": ["TranslationRows.getAllTranslations"],
@@ -220,7 +288,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
                     return depth > 0
                 }
                 let visible = String(body).replacingOccurrences(
-                    of: #"\bprivate\s+func\s+(?:read|modules|installedPlans|header|listing|withBook|folders)\b"#, with: "", options: .regularExpression
+                    of: #"\bprivate\s+func\s+(?:read|summary|modules|installedPlans|header|listing|withBook|folders)\b"#, with: "", options: .regularExpression
                 )
                 accessors += try accessorSignatures(in: visible, declarations: true)
             }

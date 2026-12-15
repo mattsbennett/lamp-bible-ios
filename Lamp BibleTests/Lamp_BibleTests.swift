@@ -10248,26 +10248,34 @@ final class TranslationIDRenameTests: XCTestCase {
 
     /// The hidden list under each state of the rename: only the old ID
     /// installed, only the new, and both, which stay apart.
-    func testTheHiddenListHidesByEitherSpellingButKeepsBothApart() {
-        let hidden = { (list: String, installed: [String]) in
-            TranslationDatabase.hiddenTranslationIDs(in: list, installed: installed)
+    func testTheHiddenListHidesByEitherSpellingButKeepsBothApart() throws {
+        func hidden(_ list: String, _ installed: [String]) throws -> Set<String> {
+            let store = try UserModulesFixture.empty(in: self)
+            try store.write { db in
+                for id in installed { try UserModulesFixture.addTranslation(id, in: db) }
+            }
+            return TranslationDatabase(userDb: store).hiddenTranslationIDs(in: list)
         }
-        XCTAssertEqual(hidden("BSBs", ["BSBs", "KJVs"]), ["BSBs"])
-        XCTAssertEqual(hidden("BSBs", ["BSB", "KJV"]), ["BSB"], "An old ID hides the new one it became")
-        XCTAssertEqual(hidden("BSB", ["BSBs", "KJVs"]), ["BSBs"])
-        XCTAssertEqual(hidden("ESVs", ["ESVs", "ESV"]), ["ESVs"], "Both installed: each hidden by its own ID")
-        XCTAssertEqual(hidden("ESV,Gone", ["ESVs", "ESV"]), ["ESV"])
-        XCTAssertEqual(hidden("", ["BSB"]), [])
+        // Neither spelling of ESV is bundled. Exercise each on its own and together.
+        XCTAssertEqual(try hidden("ESVs", ["ESVs"]), ["ESVs"])
+        XCTAssertEqual(try hidden("ESVs", ["ESV"]), ["ESV"])
+        XCTAssertEqual(try hidden("ESV", ["ESVs"]), ["ESVs"])
+        XCTAssertEqual(try hidden("ESVs", ["ESVs", "ESV"]), ["ESVs"])
+        XCTAssertEqual(try hidden("ESV,Gone", ["ESVs", "ESV"]), ["ESV"])
+        XCTAssertEqual(try hidden("", []), [])
     }
 
-    /// A legacy selection kept where its translation is installed under
-    /// either spelling, and BSB found as the fallback under either.
-    func testALegacySelectionSurvivesTheRename() {
-        XCTAssertEqual(RealmMigrator.resolveMigratedTranslationId("BSBs", availableIds: ["ASV", "BSB", "KJV"]), "BSB")
-        XCTAssertEqual(RealmMigrator.resolveMigratedTranslationId("KJVs", availableIds: ["ASV", "BSB", "KJV"]), "KJV")
-        XCTAssertEqual(RealmMigrator.resolveMigratedTranslationId("BBE", availableIds: ["ASV", "BSB", "KJV"]), "BSB")
-        XCTAssertEqual(RealmMigrator.resolveMigratedTranslationId("BBE", availableIds: ["ASVs", "BSBs"]), "BSBs")
-        XCTAssertEqual(RealmMigrator.resolveMigratedTranslationId("ESVs", availableIds: ["ESVs", "ESV"]), "ESVs")
+    func testALegacySelectionSurvivesTheRename() throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let api = TranslationDatabase(userDb: store)
+        XCTAssertEqual(try RealmMigrator.resolveMigratedTranslationId("BSBs", in: api), "BSB")
+        XCTAssertEqual(try RealmMigrator.resolveMigratedTranslationId("KJVs", in: api), "KJV")
+        XCTAssertEqual(try RealmMigrator.resolveMigratedTranslationId("BBE", in: api), "BSB")
+        try store.write { db in
+            for id in ["BSBs", "ESVs", "ESV"] { try UserModulesFixture.addTranslation(id, in: db) }
+        }
+        XCTAssertEqual(try RealmMigrator.resolveMigratedTranslationId("BBE", in: api), "BSBs")
+        XCTAssertEqual(try RealmMigrator.resolveMigratedTranslationId("ESVs", in: api), "ESVs")
     }
 
     /// A highlight set records its translation's first ID and is found under

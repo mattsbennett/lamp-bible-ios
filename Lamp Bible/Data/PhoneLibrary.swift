@@ -12,6 +12,7 @@ final class PhoneLibrary: Sendable {
     let library: LampLibrary
     // Packing on this actor must never queue a reader behind the conversion.
     let conversionLibrary: LampLibrary
+    private let probe: (@Sendable (String) throws -> Bool)?
     private let capacity: Int
     private let isMainThread: @Sendable () -> Bool
     private let now: @Sendable () -> ContinuousClock.Instant
@@ -21,6 +22,7 @@ final class PhoneLibrary: Sendable {
     private let preparations: [LampModuleKind: Preparation]
 
     init(rootURL: URL? = nil, capacity: Int = 24,
+         probe: (@Sendable (String) throws -> Bool)? = nil,
          preparations: [LampModuleKind: Preparation] = [
              .translation: { try TranslationViews.install(in: $0, moduleID: $1) }
          ],
@@ -33,6 +35,7 @@ final class PhoneLibrary: Sendable {
         let library = LampLibrary(rootURL: rootURL, bundledModulesArchiveURL: nil)
         self.library = library
         conversionLibrary = LampLibrary(rootURL: library.rootURL, bundledModulesArchiveURL: nil)
+        self.probe = probe
         self.capacity = capacity
         self.preparations = preparations
         self.now = now
@@ -75,6 +78,7 @@ final class PhoneLibrary: Sendable {
     private struct Listing: Sendable {
         var files: [LampInstalledModuleFile] = []
         var translations: [LampExactID: TranslationSummary] = [:]
+        var otherKinds: Set<LampExactID> = []
         var unavailable: Set<LampExactID> = []
         var nextRetry: ContinuousClock.Instant?
         var locations: [LampExactID: Location] = [:]
@@ -91,8 +95,9 @@ final class PhoneLibrary: Sendable {
                     PhoneLibrary.logger.error("Skipped installed module outside Modules")
                     continue
                 }
+                let id = LampExactID(file.module.id)
+                if file.module.kind != .translation { otherKinds.insert(id) }
                 do {
-                    let id = LampExactID(file.module.id)
                     var location = try Location(file: file, library: library)
                     if location.kind == .translation {
                         // Reuse successes and unexpired failures only for the
@@ -151,6 +156,9 @@ final class PhoneLibrary: Sendable {
         var started = 0
         var published = 0
         var listing: Listing?
+        // Readers keep the memo belonging to their snapshot. A late probe
+        // can never put its result into the next generation.
+        var absence = OSAllocatedUnfairLock(initialState: [LampExactID: Bool]())
         var pending = 0
         var awaitingTranslations = false
         // Enumeration can fail before there is a listing, or invalidate one.
@@ -173,16 +181,57 @@ final class PhoneLibrary: Sendable {
         return state.withLock { $0.listing?.translations[LampExactID(moduleID)] }
     }
 
-    /// Take a memory-only snapshot. Join a pending launch/refresh, or
-    /// schedule a retry. Never synchronously wait here, even on first use.
-    /// A nil unavailable set means no listing has established which IDs exist.
-    func translationCatalog() -> (rows: [LampExactID: TranslationSummary], unavailable: Set<LampExactID>?) {
+    struct TranslationCatalog: Sendable {
+        let rows: [LampExactID: TranslationSummary]
+        let unavailable: Set<LampExactID>?
+        fileprivate let otherKinds: Set<LampExactID>
+        fileprivate let probe: (@Sendable (String) throws -> Bool)?
+        fileprivate let absence: OSAllocatedUnfairLock<[LampExactID: Bool]>
+        fileprivate let firstLoad: DispatchGroup?
+
+        enum Entry {
+            case readable(TranslationSummary), unreadable, absent, unknown
+        }
+
+        func entry(_ id: LampExactID) -> Entry {
+            if let row = rows[id] { return .readable(row) }
+            if unavailable?.contains(id) == true { return .unreadable }
+            return provesAbsence(id) ? .absent : .unknown
+        }
+
+        /// Only for IDs missing from both translation sets. Until core can
+        /// distinguish ENOENT from a failed stat, a published inventory is
+        /// the only evidence available. Keep conversion off in that mode.
+        private func provesAbsence(_ id: LampExactID) -> Bool {
+            guard let probe else { return unavailable != nil }
+            if otherKinds.contains(id) { return true }
+            return absence.withLock { memo in
+                if let known = memo[id] { return known }
+                let absent = (try? probe(id.string)) == false
+                memo[id] = absent
+                return absent
+            }
+        }
+
+        /// Join only the attempt this snapshot saw, including a failed
+        /// attempt. Do not start a second enumeration after an error.
+        func waitForFirstListing() {
+            firstLoad?.wait()
+        }
+    }
+
+    /// Taking the snapshot never waits for the listing or probes a file.
+    func translationCatalog() -> TranslationCatalog {
         state.withLock { current in
             if current.listing?.unavailable.isEmpty != true {
                 current.awaitingTranslations = true
                 requestCatalog(&current)
             }
-            return (current.listing?.translations ?? [:], current.listing?.unavailable)
+            return TranslationCatalog(
+                rows: current.listing?.translations ?? [:], unavailable: current.listing?.unavailable,
+                otherKinds: current.listing?.otherKinds ?? [], probe: probe, absence: current.absence,
+                firstLoad: current.firstLoad
+            )
         }
     }
 
@@ -289,12 +338,15 @@ final class PhoneLibrary: Sendable {
         // another load overlapped the removal, get a fresh inventory.
         let id = LampExactID(moduleID)
         let removed = state.withLock { current in
+            current.absence = .init(initialState: [:])
             guard current.published == published, current.pending == 0,
                   current.listing?.locations[id]?.kind == kind else { return false }
             current.listing?.files.removeAll { LampExactID($0.module.id) == id && $0.module.kind == kind }
             current.listing?.locations[id] = nil
+            current.listing?.otherKinds.remove(id)
             current.listing?.translations[id] = nil
             current.listing?.unavailable.remove(id)
+            if kind == .translation { announceTranslations() }
             current.listing?.readers.withLock { $0.removeAll { $0.id == id } }
             return true
         }
@@ -310,6 +362,7 @@ final class PhoneLibrary: Sendable {
         } catch {
             state.withLock {
                 if $0.published == published {
+                    $0.absence = .init(initialState: [:])
                     $0.listing = nil
                     $0.failure = error
                 }
@@ -329,11 +382,21 @@ final class PhoneLibrary: Sendable {
         try await task.value
     }
 
+    /// Posted with this library as its object: readers treat any object
+    /// that isn't a translation ID as "reload", and a test can tell its own
+    /// library's announcements from a leftover one's.
+    private func announceTranslations() {
+        DispatchQueue.main.async { [self] in
+            NotificationCenter.default.post(name: .translationsDidChange, object: self)
+        }
+    }
+
     private func startLoad(
         _ state: inout State, files: @escaping @Sendable () async throws -> [LampInstalledModuleFile]
     ) -> Task<Void, Error> {
         state.retryTask?.cancel()
         state.retryTask = nil
+        state.absence = .init(initialState: [:])
         state.started += 1
         let generation = state.started
         state.pending += 1
@@ -365,11 +428,11 @@ final class PhoneLibrary: Sendable {
                     }
                     // A persistently unreadable file must not drive a loop
                     // of notifications and retries. Signal new answers only.
-                    if listing.translations.keys.contains(where: { current.listing?.translations[$0] == nil }) {
-                        DispatchQueue.main.async {
-                            NotificationCenter.default.post(name: .translationsDidChange, object: nil)
-                        }
+                    if current.listing?.translations.keys != listing.translations.keys ||
+                        current.listing?.unavailable != listing.unavailable {
+                        announceTranslations()
                     }
+                    current.absence = .init(initialState: [:])
                     current.published = generation
                     current.listing = listing
                     current.retryEnumerationAfter = nil

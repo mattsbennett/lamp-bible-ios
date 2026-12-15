@@ -707,17 +707,15 @@ private enum BookReaderLayout {
 /// footnotes. Either cache can need a database read after a library change.
 private struct BookReaderReferences {
     var names: [Int: String] = [:]
-    var translations: [String] = []
     var preferred = UserSettings().readerTranslationId
 
     func held(_ id: String) -> String {
-        LampTranslationID.held(id, among: translations) ?? id
+        TranslationDatabase.shared.held(id)
     }
 
     @concurrent static func load() async -> Self {
         let books = (try? BundledModuleDatabase.shared.getAllBooks()) ?? []
         return Self(names: Dictionary(uniqueKeysWithValues: books.map { ($0.id, $0.name) }),
-                    translations: TranslationDatabase.shared.installedTranslationIDs(),
                     preferred: UserDatabase.shared.getSettings().readerTranslationId)
     }
 }
@@ -907,6 +905,9 @@ struct BookModuleView: View {
             )
         }
         .task(id: LampExactID(moduleId)) { await loadBook() }
+        .onReceive(NotificationCenter.default.publisher(for: .translationsDidChange)) { _ in
+            referenceGeneration &+= 1
+        }
         .task(id: referenceGeneration) {
             let loaded = await BookReaderReferences.load()
             guard !Task.isCancelled else { return }

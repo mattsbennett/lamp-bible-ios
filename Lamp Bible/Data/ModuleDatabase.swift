@@ -141,6 +141,7 @@ class ModuleDatabase {
     // Conversion, the pass and hand edits must see the same inventory.
     // A fixture owns its own library, including across a simulated relaunch.
     let phone: PhoneLibrary
+    let legacyTranslations = LegacyTranslationCatalog()
 
     private static func phoneLibrary(for url: URL) -> PhoneLibrary {
         if url.standardizedFileURL.path == defaultURL.standardizedFileURL.path { return .shared }
@@ -252,13 +253,14 @@ class ModuleDatabase {
     /// cannot tell a caller that. Found by a Codex review.
     var generation: UUID { ownership.withLock { $0.generation } }
 
-    init(at url: URL, migrate: ((DatabaseQueue) throws -> Void)? = nil) throws {
+    init(at url: URL, phone: PhoneLibrary? = nil, migrate: ((DatabaseQueue) throws -> Void)? = nil) throws {
         fileURL = url
-        phone = Self.phoneLibrary(for: url)
+        self.phone = phone ?? Self.phoneLibrary(for: url)
         readOnly = false
         isAppDatabase = url.standardizedFileURL.path == Self.defaultURL.standardizedFileURL.path
         self.migrate = migrate
         try setupDatabase()
+        if migrate == nil && !isClaimed(.translation) { legacyTranslations.observe(dbQueue) }
     }
 
     /// Diagnostics use the pass's queries on their own queue. Never create,
@@ -495,6 +497,7 @@ class ModuleDatabase {
                 defer { isRecovering = false }
 
                 try recoverCorruptedDatabase()
+                legacyTranslations.observe(dbQueue)
                 return true
             }
             return true
@@ -539,6 +542,7 @@ class ModuleDatabase {
         try openDatabase()
         try migrateDatabase()
 
+        legacyTranslations.observe(dbQueue)
         lastCorruptionError = nil
         // Its translations went with it: forget what they covered and were
         // called, or a lookup would still find them.

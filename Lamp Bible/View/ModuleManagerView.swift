@@ -463,6 +463,12 @@ struct ModuleDeletion: Sendable {
         }
     }
 
+    func wasDefault(_ stored: String, in translations: TranslationDatabase) -> Bool {
+        // An unknown spelling passes through unchanged. Only deleting
+        // that exact ID can reset the default in this case.
+        LampExactID.same(translations.held(stored), moduleID)
+    }
+
     func perform(in database: ModuleDatabase, removed: () async -> Void) async throws {
         try database.conversionGate.beginEdit(type)
         defer { database.conversionGate.endEdit(type) }
@@ -474,7 +480,7 @@ struct ModuleDeletion: Sendable {
         case .translation:
             // Resolve the default while this translation can still answer to it.
             let settings = UserDatabase.shared.getSettings()
-            let wasDefault = LampExactID.same(settings.readerTranslation, moduleID)
+            let wasDefault = self.wasDefault(settings.readerTranslationId, in: TranslationDatabase(userDb: database))
             if database.isClaimed(type) {
                 try await database.phone.remove(moduleID: moduleID, kind: type)
             } else {

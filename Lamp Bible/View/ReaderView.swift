@@ -2291,9 +2291,10 @@ struct ReaderView: View {
     /// Said in place of an empty page when the translation lacks the book.
     @ViewBuilder
     private var uncoveredBookNotice: some View {
-        if let book = uncoveredBook, verses.isEmpty, !loadState.isNavigating {
+        if let book = uncoveredBook, verses.isEmpty, !loadState.isNavigating,
+           TranslationDatabase.shared.covers(book, translationId: translationId) == false {
             // The interface's English name: the translation has none for it.
-            let bookName = (try? BundledModuleDatabase.shared.getBook(id: book))?.name ?? "this book"
+            let bookName = BundledModuleDatabase.shared.englishBookNames[book] ?? "this book"
             ContentUnavailableView {
                 Label("Not in \(translationAbbreviation)", systemImage: "book.closed")
             } description: {
@@ -2332,7 +2333,7 @@ struct ReaderView: View {
             near: language,
             among: candidates,
             language: { $0.language },
-            covers: { TranslationDatabase.shared.covers(book, translationId: $0.id) }
+            covers: { TranslationDatabase.shared.covers(book, translationId: $0.id) == true }
         )
     }
 
@@ -2513,8 +2514,7 @@ struct ReaderView: View {
             return LampTranslationID.equivalents(of: place.translationId).contains { $0.utf8.elementsEqual(changedID.utf8) }
         }
 
-        @concurrent nonisolated func run() async throws -> LoadedVerses {
-            let database = TranslationDatabase.shared
+        @concurrent nonisolated func run(database: TranslationDatabase = .shared) async throws -> LoadedVerses {
             switch self {
             case let .chapter(translationId, book, chapter):
                 let content = try database.getChapter(translationId: translationId, book: book, chapter: chapter)
@@ -2536,6 +2536,7 @@ struct ReaderView: View {
         }
 
         enum Read {
+            case unavailable
             case passage(LoadedVerses, missingBook: Int?, translation: TranslationModule?)
             case removed(fallback: TranslationModule, fetch: VerseFetch)
         }
@@ -2561,15 +2562,14 @@ struct ReaderView: View {
         }
 
         @concurrent nonisolated func read(
-            refreshTranslation: Bool,
-            lookup: @Sendable (String) throws -> TranslationModule? = { try TranslationDatabase.shared.getTranslation(id: $0) }
+            refreshTranslation: Bool, database: TranslationDatabase = .shared,
+            lookup: (@Sendable (String) throws -> TranslationModule?)? = nil
         ) async -> Read {
-            let database = TranslationDatabase.shared
             var translation: TranslationModule?
             if refreshTranslation {
                 switch translationAfterChange(
                     preferred: UserDatabase.shared.getSettings().readerTranslation,
-                    defaultID: UserSettings().readerTranslation, lookup: lookup
+                    defaultID: UserSettings().readerTranslation, lookup: lookup ?? database.getTranslation(id:)
                 ) {
                 case .reload(let selected):
                     translation = selected
@@ -2579,12 +2579,12 @@ struct ReaderView: View {
             }
             let loaded: LoadedVerses
             do {
-                loaded = try await run()
+                loaded = try await run(database: database)
             } catch {
                 print("ReaderView: Error loading verses: \(error)")
-                loaded = .empty
+                return .unavailable
             }
-            let missing = loaded.verses.isEmpty && !database.covers(place.book, translationId: place.translationId)
+            let missing = loaded.verses.isEmpty && database.covers(place.book, translationId: place.translationId) == false
             return .passage(loaded, missingBook: missing ? place.book : nil, translation: translation)
         }
 
@@ -2598,6 +2598,15 @@ struct ReaderView: View {
                 return pending.isRefresh ? .plan(scrollToEnd: false) : pending
             default:
                 return .chapterOrRange(LOADING_READING, nil)
+            }
+        }
+
+        /// A rename changes only the ID, never the requested passage.
+        func renamed(to id: String) -> VerseFetch {
+            switch self {
+            case let .chapter(_, book, chapter): .chapter(translationId: id, book: book, chapter: chapter)
+            case let .range(_, start, end): .range(translationId: id, startRef: start, endRef: end)
+            case let .planReading(_, start, end): .planReading(translationId: id, startRef: start, endRef: end)
             }
         }
 
@@ -2810,6 +2819,9 @@ struct ReaderView: View {
                                      state: $loadState, translationId: translationId,
                                      currentVerseId: currentVerseId, highlightManager: highlightManager) else { return }
             switch result {
+            case .unavailable:
+                uncoveredBook = nil
+                return
             case let .removed(fallback, next):
                 let landing = fetch.navigationAfterRemoval(to: next, pending: navigation, currentVerseId: currentVerseId)
                 if case .planReading = next {
@@ -4066,9 +4078,15 @@ struct ReaderView: View {
             .statusBarHidden(toolbarsHidden)
         }
         .onReceive(NotificationCenter.default.publisher(for: .translationsDidChange)) { notice in
+            let previous = translationId
+            let update = Self.sceneTranslationUpdate(
+                restored: previous, preferred: userSettings.readerTranslationId, database: .shared
+            )
+            if let update { translationId = update }
             guard let fetch = loadState.currentFetch,
-                  fetch.shouldReload(for: notice.object, translationId: translationId) else { return }
-            load(fetch, navigation: loadState.reloadNavigation, refreshTranslation: true)
+                  fetch.shouldReload(for: update == nil ? notice.object : nil, translationId: previous) else { return }
+            load(update.map { fetch.renamed(to: $0) } ?? fetch,
+                 navigation: loadState.reloadNavigation, refreshTranslation: true)
         }
         .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { notice in
             if LibraryModulesChange.types(in: notice).contains(.highlights) {

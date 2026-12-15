@@ -15,12 +15,13 @@ enum UserModulesFixture {
     private static let second = 1_730_000_000
     private static let digest = String(repeating: "ab", count: 32)
 
-    static func empty(in test: XCTestCase) throws -> ModuleDatabase {
+    static func empty(in test: XCTestCase, probe: (@Sendable (String) throws -> Bool)? = nil) throws -> ModuleDatabase {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         test.addTeardownBlock { assertSharedLibraryIsEmpty() }
         test.addTeardownBlock { try FileManager.default.removeItem(at: folder) }
-        return try ModuleDatabase(at: folder.appendingPathComponent("usermodules.db"))
+        let phone = PhoneLibrary(rootURL: folder.appendingPathComponent("Support/Library"), probe: probe)
+        return try ModuleDatabase(at: folder.appendingPathComponent("usermodules.db"), phone: phone)
     }
 
     /// Keep the other endpoint's agreement, but none of the invented

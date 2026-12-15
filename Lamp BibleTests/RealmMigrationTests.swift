@@ -164,21 +164,17 @@ final class RealmMigrationTests: XCTestCase {
         XCTAssertEqual(data.readerTranslationId, RealmMigrator.fallbackTranslationId)
     }
 
-    func testRetiredLegacyTranslationSelectionFallsBackToBSB() {
-        let resolved = RealmMigrator.resolveMigratedTranslationId(
-            "BBE",
-            availableIds: ["ASVs", "BSBs", "WEBs", "YLT"]
-        )
-
+    func testRetiredLegacyTranslationSelectionFallsBackToBSB() throws {
+        let store = try UserModulesFixture.empty(in: self)
+        try store.write { try UserModulesFixture.addTranslation("BSBs", in: $0) }
+        let resolved = try RealmMigrator.resolveMigratedTranslationId("BBE", in: TranslationDatabase(userDb: store))
         XCTAssertEqual(resolved, "BSBs")
     }
 
-    func testAvailableLegacyTranslationSelectionIsPreserved() {
-        let resolved = RealmMigrator.resolveMigratedTranslationId(
-            "YLT",
-            availableIds: ["ASVs", "BSBs", "WEBs", "YLT"]
-        )
-
+    func testAvailableLegacyTranslationSelectionIsPreserved() throws {
+        let store = try UserModulesFixture.empty(in: self)
+        try store.write { try UserModulesFixture.addTranslation("BSBs", in: $0) }
+        let resolved = try RealmMigrator.resolveMigratedTranslationId("YLT", in: TranslationDatabase(userDb: store))
         XCTAssertEqual(resolved, "YLT")
     }
 
