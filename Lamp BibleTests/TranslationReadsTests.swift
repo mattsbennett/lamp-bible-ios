@@ -1579,6 +1579,35 @@ final class TranslationReadsTests: XCTestCase {
         XCTAssertThrowsError(try TranslationDatabase(userDb: legacy).searchAllTranslations(query: "earth", translationIds: [id]))
     }
 
+    func testBibleSearchFallsBackForDeletedSubjectBeforeAndAfterClaim() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let result = try compile("SECOND", in: store, key: "H9999", word: "earthprobe")
+        try UserModulesFixture.copy(result, into: store)
+        _ = try await store.phone.conversionLibrary.install(from: result.outputURL)
+        for claimed in [false, true] {
+            if claimed {
+                try claim(store)
+                try await store.phone.load()
+            }
+            let api = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
+            XCTAssertNil(try api.resolvedID("DELETED"))
+            for strongs in [false, true] {
+                let context = "claimed = \(claimed), strongs = \(strongs)"
+                do {
+                    let page = try BibleSearch.run(query: strongs ? "H9999" : "earthprobe", strongs: strongs,
+                                                   translationId: "DELETED", bookRange: 1...1, shown: 5, database: api)
+                    XCTAssertEqual(page.scripture?.note(shortName: { $0 }), "None in DELETED", context)
+                    XCTAssertEqual(page.scripture?.choice.translationID, "SECOND", context)
+                    XCTAssertEqual(page.total, strongs ? 1 : 2, context)
+                    XCTAssertEqual(page.results.map(\.id).sorted(), strongs ? [ref] : [ref, ref + 2], context)
+                    XCTAssertEqual(page.unsearched, [], context)
+                } catch {
+                    XCTFail("\(context) threw \(error)")
+                }
+            }
+        }
+    }
+
     func testBibleSearchRequiresSubjectAndSkipsUnreadCandidate() async throws {
         let (_, api) = try await searchFixture()
         for strongs in [false, true] {
@@ -1692,6 +1721,29 @@ final class TranslationReadsTests: XCTestCase {
         XCTAssertEqual(found.unsearched, [])
     }
 
+    func testHighlightReadFailureKeepsCompletedPreferredSearch() async throws {
+        final class FailedHighlightRead: TranslationDatabase {
+            override func getVerseTexts(translationId: String, refs: Set<Int>) throws -> [Int: String] {
+                throw CocoaError(.fileReadUnknown)
+            }
+        }
+        let (store, _) = try await searchFixture()
+        let api = FailedHighlightRead(userDb: store, index: StrongsIndex(dbQueue: nil))
+        let set = "marks"
+        try store.saveModule(Module(id: set, type: .highlights, name: set, filePath: set + ".lamp", isEditable: true))
+        try store.saveHighlightSet(HighlightSet(id: set, moduleId: set, name: set, translationId: "SECOND"))
+        try store.saveHighlight(HighlightEntry(setId: set, ref: ref, sc: 0, ec: 4))
+        var filter = ModuleSearchFilter()
+        filter.types = [.translation, .highlights]
+        filter.moduleIds = ["SECOND", "EMPTY", set]
+        filter.preferredTranslationId = "SECOND"
+        let page = try ModuleSearch(database: store, translationDb: api).searchByKind(query: "earthprobe", filter: filter)
+        XCTAssertEqual(page.unsearched, ["SECOND"])
+        XCTAssertEqual(page.scripture?.preferred, "SECOND")
+        XCTAssertFalse(page.preferredUnsearched)
+        XCTAssertEqual(SearchHistoryStore.historyCount(page.results.count, preferredUnsearched: page.preferredUnsearched), 2)
+    }
+
     func testSearchHighlightsReportsOnlyTheFailedTranslation() async throws {
         let (store, api) = try await searchFixture()
         for name in [id, "SECOND"] {
@@ -1706,6 +1758,13 @@ final class TranslationReadsTests: XCTestCase {
         let page = try ModuleSearch(database: store, translationDb: api).searchByKind(query: "", filter: filter)
         XCTAssertEqual(page.unsearched, [id])
         XCTAssertEqual(page.results.compactMap(\.translationId), ["SECOND"])
+    }
+
+    func testSearchOmissionCountsTranslationsSeparatelyFromLibrary() {
+        XCTAssertEqual(SearchScripture.omission(["the library", "A"], shortName: { $0 }),
+                       "Couldn’t search the library and 1 translation")
+        XCTAssertEqual(SearchScripture.omission(["A", "B", "the library"], shortName: { $0 }),
+                       "Couldn’t search the library and 2 translations")
     }
 
     func testSearchHistoryNeedsCompletedSubject() {

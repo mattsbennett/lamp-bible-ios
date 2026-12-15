@@ -39,6 +39,13 @@ final class XcodeProjectSourcesTests: XCTestCase {
         return try String(contentsOf: file, encoding: .utf8)
     }
 
+    func testVersePreviewViewsDocumentUnreadablePassages() throws {
+        for name in ["SearchView", "ToolPanelView", "ReadingsView", "ReaderView"] {
+            let header = try viewSource(name).components(separatedBy: "\nimport ").first ?? ""
+            XCTAssertTrue(header.contains("verse preview") && header.contains("read"), name)
+        }
+    }
+
     /// Count actual calls in the parity exercise, not a second hand-written
     /// list of names. Include extensions and flag overloads for explicit coverage.
     func testEveryTranslationAccessorHasAParityCall() throws {

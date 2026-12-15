@@ -90,11 +90,14 @@ struct SearchScripture: Equatable {
     var fellBack: Bool { preferred.map { !LampExactID.same($0, choice.translationID) } ?? false }
 
     static func omission(_ ids: [String], shortName: (String) -> String) -> String? {
+        if ids.contains(TranslationSearchPage.library) {
+            let count = ids.filter { $0 != TranslationSearchPage.library }.count
+            let library = "Couldn’t search the library"
+            return count == 0 ? library : "\(library) and \(count) translation\(count == 1 ? "" : "s")"
+        }
         switch ids.count {
         case 0: return nil
-        case 1:
-            let name = ids[0] == TranslationSearchPage.library ? ids[0] : shortName(ids[0])
-            return "Couldn’t search \(name)"
+        case 1: return "Couldn’t search \(shortName(ids[0]))"
         default: return "\(ids.count) translations couldn’t be searched"
         }
     }
@@ -413,6 +416,9 @@ class ModuleSearch {
     /// kinds that had more than they kept.
     func searchByKind(query: String, filter: ModuleSearchFilter = .default, limit: Int = 50) throws -> ModuleSearchPage {
         let request = Self.request(query: query, filter: filter)
+        // A failed highlight read belongs in the warning, but only a
+        // failed Scripture search can suppress the preferred result and history.
+        var missedHighlights = Set<LampExactID>()
         var missed = Set<LampExactID>()
         func unsearched(_ id: String) { missed.insert(LampExactID(id)) }
         var listed: [String]?
@@ -458,12 +464,13 @@ class ModuleSearch {
         let perKind = limit + 1
         guard let found = try LampModuleSearch.gather(
             request, perKind: perKind,
-            from: sources(query: query, request: request, filter: filter, translations: translations, unsearched: unsearched)
+            from: sources(query: query, request: request, filter: filter, translations: translations,
+                          unsearched: unsearched, missedHighlight: { missedHighlights.insert(LampExactID($0)) })
         ) else { return ModuleSearchPage(results: [], moreIn: []) }
         var page = try Self.rankedPage(found, limit: limit, perKind: perKind)
         try orderSharedHits(.book, in: &page, from: found)
         try orderSharedHits(.commentary, in: &page, from: found)
-        page.unsearched = missed.sorted().map(\.string)
+        page.unsearched = missed.union(missedHighlights).sorted().map(\.string)
         let searched = preferred.flatMap { id in
             listed?.contains(where: { LampExactID.same($0, id) }) == true ? id : nil
         }
@@ -587,7 +594,8 @@ class ModuleSearch {
         request: LampModuleSearchRequest,
         filter: ModuleSearchFilter,
         translations: @escaping () throws -> [String],
-        unsearched: @escaping (String) -> Void
+        unsearched: @escaping (String) -> Void,
+        missedHighlight: @escaping (String) -> Void
     ) -> LampModuleSearchSources<ModuleSearchResult> {
         let bundled = BundledModuleDatabase.shared
         let commentaries = self.database.commentaries
@@ -643,7 +651,7 @@ class ModuleSearch {
                 return results
             },
             plans: { limit in try self.searchPlans(query: query, filter: filter, limit: limit) },
-            highlights: { limit in try self.searchHighlights(query: query, filter: filter, limit: limit, unsearched: unsearched) }
+            highlights: { limit in try self.searchHighlights(query: query, filter: filter, limit: limit, unsearched: missedHighlight) }
         )
     }
 
