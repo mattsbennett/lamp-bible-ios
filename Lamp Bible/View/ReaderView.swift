@@ -2044,6 +2044,15 @@ private let LOADING_READING = "reading"
 private let LOADING_HISTORY = "history"
 
 struct ReaderView: View {
+    /// A new scene starts with the saved ID. A restored scene only needs a
+    /// write when the catalog has established a different installed spelling.
+    static func sceneTranslationUpdate(
+        restored: String, preferred: String, database: TranslationDatabase
+    ) -> String? {
+        let held = database.held(restored.isEmpty ? preferred : restored)
+        return LampExactID.same(held, restored) ? nil : held
+    }
+
     /// Serif or sans for scripture, under the key the Mac reader uses.
     @AppStorage("reader.typeface") private var readerTypeface = LampProseTypeface.serif.rawValue
     @AppStorage(LampTextScale.readerLineSpacingKey) private var readerLineSpacing = LampTextScale.readerLineSpacing.defaultValue
@@ -4073,14 +4082,10 @@ struct ReaderView: View {
                 currentVerseId = 1001001
             }
 
-            // Initialize translation from user default if not already set in scene storage
-            if translationId.isEmpty {
-                translationId = userSettings.readerTranslation
-            } else {
-                // A restored scene's translation as installed, as the
-                // settings are read: "BSBs" is "BSB" once the bundle says so.
-                let held = TranslationDatabase.shared.held(translationId)
-                if held != translationId { translationId = held }
+            if let update = Self.sceneTranslationUpdate(
+                restored: translationId, preferred: userSettings.readerTranslationId, database: .shared
+            ) {
+                translationId = update
             }
             // Always update the display metadata to match the current translationId
             if let translation = try? TranslationDatabase.shared.getTranslation(id: translationId) {

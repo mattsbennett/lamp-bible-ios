@@ -268,6 +268,20 @@ class DeepLinkManager: ObservableObject {
 /// screen, before the splash is drawn.
 @MainActor
 enum LibraryOpening {
+    /// Start with what is available when the splash ends. After a timeout
+    /// the second pass picks up late translations and skips current indexes.
+    @discardableResult
+    static func prepareTranslationIndexes(
+        afterTimeout pending: Task<Void, Never>?, prepare: @escaping @MainActor () -> Void
+    ) -> Task<Void, Never>? {
+        prepare()
+        guard let pending else { return nil }
+        return Task {
+            await pending.value
+            prepare()
+        }
+    }
+
     private(set) static var isOpen = false
     /// The latest change of scene's work, held while the library opens:
     /// coming back to the foreground replaces going to the background's,
@@ -404,11 +418,13 @@ private struct ContentBootstrapView: View {
 
             await bundled.value
             // The reader resolves its stored ID synchronously on first display.
-            if ModuleDatabase.shared.isClaimed(.translation) {
-                await PhoneLibrary.waitForLaunch()
+            var pendingListing: Task<Void, Never>?
+            if ModuleDatabase.shared.isClaimed(.translation), !(await PhoneLibrary.waitForLaunch()) {
+                pendingListing = PhoneLibrary.launchTask
             }
-            // Indexed once and kept, so a Strong's search is a lookup.
-            StrongsIndex.shared.prepare(readerTranslationId: UserDatabase.shared.getSettings().readerTranslationId)
+            LibraryOpening.prepareTranslationIndexes(afterTimeout: pendingListing) {
+                StrongsIndex.shared.prepare(readerTranslationId: UserDatabase.shared.getSettings().readerTranslationId)
+            }
             RealmMigrator.migrateIfNeeded()
             WidgetDataService.shared.writeAll()
             withAnimation { isReady = true }

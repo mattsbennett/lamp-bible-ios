@@ -669,6 +669,78 @@ final class TranslationCatalogTests: XCTestCase {
         }
     }
 
+    func testWaitingCatalogRetriesOnceAtDeadlineWithoutAnotherRead() async throws {
+        try await checkCatalogRetry(failEnumeration: true)
+        try await checkCatalogRetry(failEnumeration: false)
+    }
+
+    private func checkCatalogRetry(failEnumeration: Bool) async throws {
+        let start = ContinuousClock.now
+        let clock = OSAllocatedUnfairLock(initialState: start)
+        let (timer, fire) = AsyncStream<Void>.makeStream()
+        defer { fire.finish() }
+        let scheduled = expectation(description: "One retry scheduled")
+        let recovered = expectation(description: "Recovered translation announced")
+        let phone = PhoneLibrary(
+            rootURL: try scratch(),
+            preparations: [.translation: { db, id in
+                if clock.withLock({ $0 }) == start { throw CocoaError(.fileReadNoPermission) }
+                try TranslationViews.install(in: db, moduleID: id)
+            }],
+            now: { clock.withLock { $0 } },
+            sleepUntil: { deadline in
+                XCTAssertEqual(deadline, start + .seconds(60))
+                scheduled.fulfill()
+                for await _ in timer {}
+            }
+        )
+        try await install("LATE", name: "Late", in: phone)
+        let token = NotificationCenter.default.addObserver(forName: .translationsDidChange, object: nil, queue: nil) { _ in
+            guard phone.summary(moduleID: "LATE", kind: .translation) != nil else { return }
+            XCTAssertTrue(Thread.isMainThread)
+            recovered.fulfill()
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+        do {
+            try await phone.load {
+                // A reader joins a load before enumeration or a summary fails.
+                XCTAssertNil(phone.translationCatalog().unavailable)
+                if failEnumeration { throw CocoaError(.fileReadNoPermission) }
+                return try await phone.library.installedModuleFiles()
+            }
+            XCTAssertFalse(failEnumeration)
+        } catch let error as CocoaError {
+            XCTAssertTrue(failEnumeration)
+            XCTAssertEqual(error.code, .fileReadNoPermission)
+        }
+        await fulfillment(of: [scheduled], timeout: 5)
+        for _ in 0..<50 { XCTAssertTrue(phone.translationCatalog().rows.isEmpty) }
+        clock.withLock { $0 += .seconds(60) }
+        fire.finish()
+        await fulfillment(of: [recovered], timeout: 5)
+        XCTAssertEqual(phone.summary(moduleID: "LATE", kind: .translation)?.module.name, "Late")
+        #if DEBUG
+        XCTAssertEqual(phone.loadCount, 2)
+        #endif
+    }
+
+    func testOnlyNewTranslationKeysNotifyEvenWithoutWaitingReaders() async throws {
+        let phone = PhoneLibrary(rootURL: try scratch())
+        await MainActor.run {} // Drain previous publications before observing this fixture.
+        let notices = OSAllocatedUnfairLock(initialState: 0)
+        let token = NotificationCenter.default.addObserver(forName: .translationsDidChange, object: nil, queue: nil) { _ in
+            notices.withLock { $0 += 1 }
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+        try await phone.load()
+        await MainActor.run { XCTAssertEqual(notices.withLock { $0 }, 0) }
+        try await install("NEW", name: "New", in: phone)
+        try await phone.load()
+        await MainActor.run { XCTAssertEqual(notices.withLock { $0 }, 1) }
+        try await phone.load()
+        await MainActor.run { XCTAssertEqual(notices.withLock { $0 }, 1) }
+    }
+
     func testPublicationReuseAndRetry() async throws {
         let main = OSAllocatedUnfairLock(initialState: true)
         let opens = OSAllocatedUnfairLock(initialState: 0)

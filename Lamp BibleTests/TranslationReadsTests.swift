@@ -465,8 +465,77 @@ final class TranslationReadsTests: XCTestCase {
         XCTAssertEqual(try api.strongsReferences(translationId: id, key: "H123"), [ref])
     }
 
+    func testClaimedReaderKeepsExactIDUntilListingCanResolveIt() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        try claim(store)
+        let phone = store.phone
+        let api = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
+        _ = try await phone.conversionLibrary.install(from: compile("KJVs", in: store).outputURL)
+        let saved = ["KJVs", "unknown", "BSBs", "KJVs"]
+        try await phone.load {
+            // Hold publication until both a restored and a new scene have opened.
+            try await MainActor.run {
+                XCTAssertFalse(store.translations.complete)
+                XCTAssertEqual(try api.getTranslation(id: "KJV")?.id, "KJV")
+                XCTAssertEqual(api.held("KJVs"), "KJVs")
+                XCTAssertEqual(api.held(saved), saved)
+                XCTAssertNil(ReaderView.sceneTranslationUpdate(restored: "KJVs", preferred: "BSB", database: api))
+                XCTAssertEqual(ReaderView.sceneTranslationUpdate(restored: "", preferred: "KJVs", database: api), "KJVs")
+            }
+            return try await phone.library.installedModuleFiles()
+        }
+        XCTAssertTrue(store.translations.complete)
+        XCTAssertEqual(try api.getTranslation(id: "KJVs")?.name, "Parallel")
+        XCTAssertEqual(api.held(saved), ["KJVs", "BSB"])
+        try await phone.remove(moduleID: "KJVs", kind: .translation)
+        await MainActor.run {
+            XCTAssertEqual(api.held("KJVs"), "KJV")
+            XCTAssertEqual(ReaderView.sceneTranslationUpdate(restored: "KJVs", preferred: "BSB", database: api), "KJV")
+        }
+    }
+
+    func testListingFinishesFirstAndCancelsLaunchTimer() async {
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        let (timer, stop) = AsyncStream<Void>.makeStream()
+        let cancelled = expectation(description: "Launch timer cancelled")
+        let listing = Task { for await _ in gate {} }
+        let wait = Task {
+            await PhoneLibrary.waitForLaunch(listing) { _ in
+                await withTaskCancellationHandler {
+                    release.finish()
+                    for await _ in timer {}
+                } onCancel: {
+                    cancelled.fulfill()
+                }
+            }
+        }
+        await fulfillment(of: [cancelled], timeout: 5)
+        stop.finish()
+        let finished = await wait.value
+        XCTAssertTrue(finished)
+    }
+
+    @MainActor
+    func testIndexPreparationRepeatsOnlyAfterLateListingFinishes() async {
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        var published = false
+        let listing = Task {
+            for await _ in gate {}
+            published = true
+        }
+        var passes: [Bool] = []
+        let retry = LibraryOpening.prepareTranslationIndexes(afterTimeout: listing) { passes.append(published) }
+        XCTAssertEqual(passes, [false])
+        release.finish()
+        await retry?.value
+        XCTAssertEqual(passes, [false, true])
+        XCTAssertNil(LibraryOpening.prepareTranslationIndexes(afterTimeout: nil) { passes.append(published) })
+        XCTAssertEqual(passes, [false, true, true])
+    }
+
     func testStalledLaunchStopsHoldingSplashAndStillPublishes() async throws {
         let store = try UserModulesFixture.empty(in: self)
+        try await install(store)
         try claim(store)
         let phone = store.phone
         let (gate, release) = AsyncStream<Void>.makeStream()
@@ -476,7 +545,7 @@ final class TranslationReadsTests: XCTestCase {
                 try await phone.load {
                     entered.fulfill()
                     for await _ in gate {}
-                    return []
+                    return try await phone.library.installedModuleFiles()
                 }
             } catch { XCTFail("Listing failed: \(error)") }
         }
@@ -494,7 +563,9 @@ final class TranslationReadsTests: XCTestCase {
         release.finish()
         await listing.value
         await wait.value
+        XCTAssertEqual(phone.summary(moduleID: id, kind: .translation)?.module.name, "Parallel")
         XCTAssertTrue(store.translations.complete)
+        XCTAssertEqual(store.translations.catalog.count, 2)
     }
 
     func testUnknownCatalogJoinsLaunchAndPublishes() async throws {
@@ -579,6 +650,11 @@ final class TranslationReadsTests: XCTestCase {
         try FileManager.default.moveItem(at: modules, to: saved)
         try Data().write(to: modules)
         await phone.refreshAfterChange()
+        #if DEBUG
+        let failed = phone.loadCount
+        for _ in 0..<50 { XCTAssertFalse(store.translations.complete) }
+        XCTAssertEqual(phone.loadCount, failed, "The failed enumeration must survive invalidating the listing")
+        #endif
         try FileManager.default.removeItem(at: modules)
         try FileManager.default.moveItem(at: saved, to: modules)
         try await phone.load {
@@ -612,6 +688,8 @@ final class TranslationReadsTests: XCTestCase {
         try intact.write(to: url, options: .atomic)
         try await phone.load {
             // Keep the incomplete snapshot fixed until all callers have seen it.
+            XCTAssertEqual(api.held("BSBs"), "BSBs")
+            XCTAssertEqual(api.held(["BSBs", "FIRST"]), ["BSBs", "FIRST"])
             XCTAssertThrowsError(try api.getTranslation(id: "FIRST")) {
                 XCTAssertEqual($0 as? PhoneLibrary.ReadError, .unresolved)
             }

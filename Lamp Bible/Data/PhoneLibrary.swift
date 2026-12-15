@@ -15,6 +15,7 @@ final class PhoneLibrary: Sendable {
     private let capacity: Int
     private let isMainThread: @Sendable () -> Bool
     private let now: @Sendable () -> ContinuousClock.Instant
+    private let sleepUntil: @Sendable (ContinuousClock.Instant) async throws -> Void
     private static let summaryBackoff = Duration.seconds(60)
     typealias Preparation = @Sendable (Database, String) throws -> Void
     private let preparations: [LampModuleKind: Preparation]
@@ -24,6 +25,9 @@ final class PhoneLibrary: Sendable {
              .translation: { try TranslationViews.install(in: $0, moduleID: $1) }
          ],
          now: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
+         sleepUntil: @escaping @Sendable (ContinuousClock.Instant) async throws -> Void = {
+             try await Task.sleep(until: $0, clock: .continuous)
+         },
          isMainThread: @escaping @Sendable () -> Bool = { Thread.isMainThread }) {
         precondition(capacity > 0)
         let library = LampLibrary(rootURL: rootURL, bundledModulesArchiveURL: nil)
@@ -32,6 +36,7 @@ final class PhoneLibrary: Sendable {
         self.capacity = capacity
         self.preparations = preparations
         self.now = now
+        self.sleepUntil = sleepUntil
         self.isMainThread = isMainThread
     }
 
@@ -148,6 +153,9 @@ final class PhoneLibrary: Sendable {
         var listing: Listing?
         var pending = 0
         var awaitingTranslations = false
+        // Enumeration can fail before there is a listing, or invalidate one.
+        var retryEnumerationAfter: ContinuousClock.Instant?
+        var retryTask: Task<Void, Never>?
         var firstLoad: DispatchGroup?
         var failure: Error?
     }
@@ -172,11 +180,35 @@ final class PhoneLibrary: Sendable {
         state.withLock { current in
             if current.listing?.unavailable.isEmpty != true {
                 current.awaitingTranslations = true
-                if current.pending == 0, (current.listing?.nextRetry.map { $0 <= now() } ?? true) {
-                    _ = startLoad(&current) { [library] in try await library.installedModuleFiles() }
-                }
+                requestCatalog(&current)
             }
             return (current.listing?.translations ?? [:], current.listing?.unavailable)
+        }
+    }
+
+    /// Coalesce redraws into one retry. A failed retry alone doesn't request
+    /// another one, but a reader joining a load can still ask for one.
+    private func requestCatalog(_ current: inout State) {
+        guard current.pending == 0 else { return }
+        let deadline = current.retryEnumerationAfter ?? current.listing?.nextRetry
+        guard let deadline, deadline > now() else {
+            if deadline != nil { current.awaitingTranslations = false }
+            _ = startLoad(&current) { [library] in try await library.installedModuleFiles() }
+            return
+        }
+        guard current.retryTask == nil else { return }
+        current.retryTask = Task { [weak self, sleepUntil] in
+            do { try await sleepUntil(deadline) } catch { return }
+            guard let self else { return }
+            state.withLock { current in
+                guard !Task.isCancelled else { return }
+                current.retryTask = nil
+                if current.listing?.unavailable.isEmpty == true {
+                    current.awaitingTranslations = false
+                } else {
+                    self.requestCatalog(&current)
+                }
+            }
         }
     }
 
@@ -300,6 +332,8 @@ final class PhoneLibrary: Sendable {
     private func startLoad(
         _ state: inout State, files: @escaping @Sendable () async throws -> [LampInstalledModuleFile]
     ) -> Task<Void, Error> {
+        state.retryTask?.cancel()
+        state.retryTask = nil
         state.started += 1
         let generation = state.started
         state.pending += 1
@@ -331,28 +365,26 @@ final class PhoneLibrary: Sendable {
                     }
                     // A persistently unreadable file must not drive a loop
                     // of notifications and retries. Signal new answers only.
-                    if current.awaitingTranslations,
-                       current.listing == nil || listing.translations.keys.contains(where: { current.listing?.translations[$0] == nil }) {
-                        current.awaitingTranslations = false
+                    if listing.translations.keys.contains(where: { current.listing?.translations[$0] == nil }) {
                         DispatchQueue.main.async {
                             NotificationCenter.default.post(name: .translationsDidChange, object: nil)
                         }
                     }
                     current.published = generation
                     current.listing = listing
+                    current.retryEnumerationAfter = nil
+                    if listing.unavailable.isEmpty { current.awaitingTranslations = false }
                     current.failure = nil
-                case .failure(let error) where current.listing == nil:
-                    current.failure = error
-                case .failure where generation > current.published:
-                    // Failed enumeration leaves the old snapshot in service.
-                    current.listing?.nextRetry = now() + Self.summaryBackoff
+                case .failure(let error) where generation > current.published:
+                    if current.listing == nil { current.failure = error }
+                    current.retryEnumerationAfter = now() + Self.summaryBackoff
                 default: break
                 }
                 if current.listing != nil || current.pending == 0 {
                     current.firstLoad?.leave()
                     current.firstLoad = nil
-                    if current.pending == 0 { current.awaitingTranslations = false }
                 }
+                if current.awaitingTranslations { requestCatalog(&current) }
             }
             _ = try result.get()
         }
