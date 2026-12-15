@@ -450,6 +450,11 @@ class HighlightManager: ObservableObject {
         } else {
             provisionalID -= 1
             highlight.id = provisionalID
+            edit(setId: setId, ref: ref) { entries in
+                if let key = highlight.libraryKey { entries.removeAll { $0.libraryKey == key } }
+                entries.append(highlight)
+            }
+            return highlight
         }
 
         edit(setId: setId, ref: ref) { $0.append(highlight) }
@@ -610,6 +615,16 @@ class HighlightManager: ObservableObject {
         let queued = try persist(.move(highlight, newSc, newEc)) == nil
         edit(setId: highlight.setId, ref: highlight.ref) { entries in
             guard let index = entries.firstIndex(where: { queued ? $0.key == highlight.key : $0.id == id }) else { return }
+            if queued {
+                guard highlight.sc != newSc || highlight.ec != newEc else { return }
+                var destination = highlight
+                destination.sc = newSc
+                destination.ec = newEc
+                if let key = destination.libraryKey, entries.contains(where: { $0.libraryKey == key }) {
+                    entries.remove(at: index)
+                    return
+                }
+            }
             entries[index].sc = newSc
             entries[index].ec = newEc
         }
