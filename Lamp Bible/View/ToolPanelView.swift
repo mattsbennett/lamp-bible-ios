@@ -1684,7 +1684,7 @@ struct NoteSectionCell: View {
     /// Opens the passage, with what surrounds it, in a sheet.
     let onShowPassage: ((Int) -> Void)?
     /// Where the note's pictures are on this device, by id.
-    var media: [String: URL] = [:]
+    var media: NotePictureMap = [:]
     /// Asks for a picture to put in the note open in the editor.
     var onAddPicture: ((Int) -> Void)? = nil
 
@@ -3996,8 +3996,9 @@ struct ToolPanelView: View {
         let verseId = scope.verseId(sections[index].verseStart ?? 0)
         do {
             let ref = try notesStore.savePicture(image, moduleId: scope.moduleId, verseId: verseId)
-            sections[index].mediaJson = try NoteMedia.appending(ref, to: sections[index].mediaJson)
-            let media = notesStore.pictures(sections[index].mediaJson, moduleId: scope.moduleId, verseId: verseId)
+            let json = try NoteMedia.appending(ref, to: sections[index].mediaJson)
+            let media = try notesStore.picturesAfterAdding(ref, to: json, moduleId: scope.moduleId, verseId: verseId)
+            sections[index].mediaJson = json
             guard let url = media[ref.id] else { return }
             pictureInserted = true
             noteEditor.insertPicture(id: ref.id, at: url, media: media)
@@ -4483,13 +4484,14 @@ struct ToolPanelView: View {
 
         // Its pictures are filed under the verse it starts at.
         if let scope = loadedNotes, let oldStart = sections[index].verseStart, oldStart != start,
-           !notesStore.pictures(mediaJson, moduleId: scope.moduleId, verseId: scope.verseId(oldStart)).isEmpty {
+           notesStore.claimed || !notesStore.pictures(mediaJson, moduleId: scope.moduleId, verseId: scope.verseId(oldStart)).isEmpty {
             do {
                 try notesStore.movePictures(
-                    moduleId: scope.moduleId, from: scope.verseId(oldStart), to: scope.verseId(start)
+                    moduleId: scope.moduleId, from: scope.verseId(oldStart), to: scope.verseId(start), mediaJson: mediaJson
                 )
             } catch {
                 print("[Notes] Failed to move a note's pictures: \(error)")
+                if notesStore.claimed { return }
             }
         }
 
@@ -5181,8 +5183,8 @@ private struct NoteContentRenderer {
     /// The note as the reader sees it, worked out once for each text, size
     /// and set of pictures here: the text view and the preview sheet read
     /// the same references.
-    static func cached(_ content: String, fontSize: CGFloat, media: [String: URL] = [:]) -> RenderResult {
-        let pictures = media.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value.path)" }.joined(separator: ",")
+    static func cached(_ content: String, fontSize: CGFloat, media: NotePictureMap = [:]) -> RenderResult {
+        let pictures = media.cacheKey
         // The panel's typeface and spacing are part of what a note looks
         // like, so of what is cached for it.
         let text = LampToolText.current
@@ -5196,7 +5198,7 @@ private struct NoteContentRenderer {
     /// Render note content: its Markdown, then every verse it refers to as a
     /// tappable reference, whether written out ("John 3:16") or linked, and
     /// footnote markers as superscript.
-    static func render(_ content: String, fontSize: CGFloat, media: [String: URL] = [:]) -> RenderResult {
+    static func render(_ content: String, fontSize: CGFloat, media: NotePictureMap = [:]) -> RenderResult {
         // In the panel's typeface, at its line spacing, as the rest of it is.
         let toolText = LampToolText.current
         let rendered = NoteMarkdown.render(
@@ -5418,7 +5420,7 @@ struct InteractiveNoteContentView: View {
     /// A tap anywhere but on a verse, with where it was in the text.
     var onPlainTap: ((CGPoint) -> Void)? = nil
     /// Where the note's pictures are on this device, by id.
-    var media: [String: URL] = [:]
+    var media: NotePictureMap = [:]
 
     @State private var previewState: PreviewSheetState? = nil
 

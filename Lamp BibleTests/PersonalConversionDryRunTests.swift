@@ -398,7 +398,8 @@ final class PersonalConversionDryRunTests: XCTestCase {
         var run = try diagnostic(store, kind: .notes)
         run.afterStage = { _, root in
             let library = LampLibrary(rootURL: root)
-            let pending = try await library.pendingSyncConflicts()
+            let pending = try await library.pendingSyncConflicts(kind: .note)
+                + library.pendingSyncConflicts(kind: .devotional)
             XCTAssertEqual(pending.count, 1)
             try await library.discardSyncConflict(id: XCTUnwrap(pending.first).id)
         }

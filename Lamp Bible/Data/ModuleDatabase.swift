@@ -3057,6 +3057,25 @@ class ModuleDatabase {
         }
     }
 
+    /// The panel describes its own edits against the loaded chapter. The
+    /// old store also removes a blank base row when its section disappears.
+    static func chapterChanges(
+        _ notes: [NoteEntry], base: [NoteEntry], exactFootnoteIDs: Bool
+    ) -> (saved: [NoteEntry], removed: [NoteEntry]) {
+        let before = Dictionary(base.map { ($0.verseId, $0) }, uniquingKeysWith: { first, _ in first })
+        let after = Dictionary(notes.map { ($0.verseId, $0) }, uniquingKeysWith: { first, _ in first })
+        let saved = notes.filter { note in
+            guard !isBlank(note) else { return false }
+            guard let was = before[note.verseId] else { return true }
+            return noteChanged(from: was, to: note, exactFootnoteIDs: exactFootnoteIDs)
+        }
+        let removed = before.values.filter { was in
+            guard let note = after[was.verseId] else { return true }
+            return isBlank(note) && !isBlank(was)
+        }
+        return (saved, removed)
+    }
+
     /// Saves a chapter's notes as the notes panel holds them, in one
     /// transaction, changing only what the person changed.
     ///
@@ -3081,8 +3100,7 @@ class ModuleDatabase {
     func saveChapterNotes(
         _ notes: [NoteEntry], base: [NoteEntry], moduleId: String, book: Int, chapter: Int
     ) throws {
-        let before = Dictionary(base.map { ($0.verseId, $0) }, uniquingKeysWith: { first, _ in first })
-        let after = Dictionary(notes.map { ($0.verseId, $0) }, uniquingKeysWith: { first, _ in first })
+        let changes = Self.chapterChanges(notes, base: base, exactFootnoteIDs: false)
         try writePersonal(.notes) { db in
             var here = Dictionary(grouping: try NoteEntry
                 .filter(Column("module_id") == moduleId)
@@ -3090,9 +3108,8 @@ class ModuleDatabase {
                 .filter(Column("chapter") == chapter)
                 .order(Column("id"))
                 .fetchAll(db), by: \.verseId)
-            for var note in notes where !Self.isBlank(note) {
-                if let was = before[note.verseId], !Self.noteChanged(from: was, to: note) { continue }
-                var rows = here.removeValue(forKey: note.verseId) ?? []
+            for var note in changes.saved {
+                let rows = here.removeValue(forKey: note.verseId) ?? []
                 guard !rows.isEmpty else {
                     // Inserted, never saved over: a note in another module
                     // can hold the same id, and is not this one.
@@ -3114,11 +3131,8 @@ class ModuleDatabase {
                 // of the newest, under one id.
                 try Self.saveNote(db, &note, datedAfter: rows.compactMap(\.lastModified).max())
             }
-            for (verse, was) in before {
-                // Taken out of the chapter, or emptied of what it had.
-                let removed = after[verse].map { Self.isBlank($0) && !Self.isBlank(was) } ?? true
-                guard removed else { continue }
-                for row in here.removeValue(forKey: verse) ?? [] {
+            for was in changes.removed {
+                for row in here.removeValue(forKey: was.verseId) ?? [] {
                     try Self.recordNoteDeletion(db, row.id)
                     _ = try row.delete(db)
                 }
@@ -3133,11 +3147,15 @@ class ModuleDatabase {
 
     /// Whether a note says something different. Not its title, which the
     /// panel only ever sets to its verses.
-    static func noteChanged(from current: NoteEntry, to note: NoteEntry) -> Bool {
-        let footnotes = { (entry: NoteEntry) in (entry.footnotes ?? []).map { [$0.id, $0.plainText] } }
+    static func noteChanged(from current: NoteEntry, to note: NoteEntry, exactFootnoteIDs: Bool) -> Bool {
+        // The old panel compares both fields as text. Library IDs are byte keys.
+        func sameFootnote(_ a: UserNotesFootnote, _ b: UserNotesFootnote) -> Bool {
+            let sameID = exactFootnoteIDs ? LampExactID.same(a.id, b.id) : a.id == b.id
+            return sameID && a.plainText == b.plainText
+        }
         return current.content != note.content
             || (current.verseRefs ?? []) != (note.verseRefs ?? [])
-            || footnotes(current) != footnotes(note)
+            || !(current.footnotes ?? []).elementsEqual(note.footnotes ?? [], by: sameFootnote)
             || (note.mediaJson != nil && !LampSyncJSONComparison.sameValue(current.mediaJson, note.mediaJson))
     }
 

@@ -14,7 +14,11 @@ final class NotesStoreTests: XCTestCase {
         for id in ids {
             try db.saveModule(Module(id: id, type: .notes, name: "Study", filePath: "\(id).lamp", isEditable: true))
         }
-        return NotesStore(database: db, manager: ModuleSyncManager(database: db))
+        let manager = ModuleSyncManager(database: db)
+        // Even a picture-only test must finish the manager's detached read
+        // before UserModulesFixture removes the database and its sidecars.
+        addTeardownBlock { [load = manager.initialConflictLoad] in await load?.value }
+        return NotesStore(database: db, manager: manager)
     }
 
     private func row(_ id: String, verse: Int = 1, module: String = "notes", time: Int = 100) -> NoteEntry {
@@ -83,38 +87,505 @@ final class NotesStoreTests: XCTestCase {
         try await check("publish") { try await store.publish(moduleId: "notes") }
     }
 
-    func testClaimRefusesEveryDatabaseOperation() async throws {
-        let store = try fixture()
-        let conflict = try pending(store)
-        try store.database.write { db in
-            try row("stale").insert(db)
-            try store.database.recordClaim(.notes, in: db)
+    private final class FixtureManager: ModuleSyncManager {
+        let scheduled = OSAllocatedUnfairLock(initialState: 0)
+        override func scheduleLibraryPass() async { scheduled.withLock { $0 += 1 } }
+    }
+
+    @concurrent private func claimedNotes() async throws -> NotesStore {
+        let database = try UserModulesFixture.empty(in: self)
+        try database.saveModule(Module(id: "notes", type: .notes, name: "Study", filePath: "notes.lamp", isEditable: true))
+        try database.write { db in
+            try row("frozen").insert(db)
+            try database.recordClaim(.notes, in: db)
         }
+        let manager = FixtureManager(database: database)
+        await manager.initialConflictLoad?.value
+        return NotesStore(database: database, manager: manager)
+    }
+
+    private func setAside(_ store: NotesStore, module: String = "notes", verse: Int = 1) async throws {
+        let library = store.database.phone.library
+        let owner = NoteMedia.isKeptByVerse(module) ? LampPersonalModule.notes.id : module
+        let ref = scope.verseId(verse)
+        let id = LampLibrary.noteID(moduleID: owner, reference: ref)
+        func copy(_ text: String, time: TimeInterval, end: Int) -> LampVerseNote {
+            .init(id: id, moduleID: owner, reference: ref, title: "\(text) title", content: text,
+                  verseReferences: [end], footnotes: [.init(id: "one", kind: "f", content: "\(text) footnote")],
+                  mediaJSON: #"[{"id":"\#(text)","type":"image","filename":"\#(text).jpg","mimeType":"image/jpeg"}]"#,
+                  lastModified: Date(timeIntervalSince1970: time))
+        }
+        try await library.saveVerseNote(copy("local", time: 4_000_000_000, end: 2), preserveLastModified: true)
+        let file = store.database.documentsURL.appendingPathComponent("\(module).lamp")
+        try LampPersonalNotesFile.archive([copy("cloud", time: 4_000_000_010, end: 3)], moduleID: module).write(to: file)
+        let result = try await library.setAsideSyncConflicts(from: file)
+        XCTAssertEqual(result.setAside, [id])
+    }
+
+    func testClaimRoutesEveryOperationAndFreezesOldStore() async throws {
+        let store = try await claimedNotes()
+        let library = store.database.phone.library
         let observer = try DatabaseQueue(path: store.database.fileURL.path)
         func version() throws -> Int {
             try observer.read { try XCTUnwrap(Int.fetchOne($0, sql: "PRAGMA data_version")) }
         }
         let before = try version()
-        func refused(_ body: () async throws -> Void, line: UInt = #line) async {
-            do {
-                try await body()
-                XCTFail("Answered after claim", line: line)
-            } catch {
-                XCTAssertEqual(error as? ModuleDatabase.PersonalWriteError, .claimed(.notes), line: line)
+        let ref = scope.verseId(1)
+        // Phone imports always write the canonical ID. A separate legacy row
+        // would be outside the verse-based save and deletion checked here.
+        let count = try await store.importNotes([
+            .init(verseId: ref, content: "newer", lastModified: 123),
+            .init(verseId: scope.verseId(2), content: "second")
+        ], into: "notes", named: "Study")
+        XCTAssertEqual(count, 2)
+        let chapter = try await store.chapter(scope, creatingMyNotes: true)
+        XCTAssertEqual(chapter.map(\.content), ["newer", "second"])
+        let note = try await store.note(moduleId: "notes", verseId: ref, named: "legacy")
+        XCTAssertEqual(note?.id, LampLibrary.noteID(moduleID: LampPersonalModule.notes.id, reference: ref))
+        XCTAssertEqual(note?.content, "newer")
+        XCTAssertEqual(note?.moduleId, "notes")
+        XCTAssertEqual(note?.lastModified, 123)
+        let rows = try await store.all(moduleId: "notes")
+        XCTAssertEqual(rows.map(\.content), ["newer", "second"])
+        try await store.saveChapter([.general(content: "intro")], base: chapter, in: scope)
+        let saved = try await library.verseNotes()
+        XCTAssertEqual(saved.map(\.content), ["intro"])
+        _ = try await store.importNotes([.init(verseId: ref, content: "class")], into: "group", named: "Group")
+        let group = try await library.verseNotes(moduleID: "group")
+        XCTAssertEqual(group.map(\.content), ["class"])
+        try await setAside(store)
+        try await setAside(store, module: "group")
+        let list = try await store.conflicts(droppingSettled: true)
+        XCTAssertEqual(list?.moduleId, "group")
+        XCTAssertEqual(list?.conflicts.count, 1)
+        let resolved = try await store.resolve(XCTUnwrap(list?.conflicts.first), in: "group", keeping: .keepCloud)
+        XCTAssertTrue(resolved)
+        let next = try await store.conflicts(droppingSettled: false)
+        XCTAssertEqual(next?.moduleId, "notes")
+        try await store.publish(moduleId: "notes")
+        XCTAssertEqual((store.manager as? FixtureManager)?.scheduled.withLock { $0 }, 1)
+        try await store.reset(moduleId: "notes")
+        let cleared = try await library.verseNotes()
+        XCTAssertTrue(cleared.isEmpty)
+        let other = try await library.verseNotes(moduleID: "group")
+        XCTAssertEqual(other.map(\.content), ["cloud"])
+        XCTAssertEqual(try version(), before)
+    }
+
+    func testClaimedChapterDatesOnlyEditsAndLedgersOneRemoval() async throws {
+        let store = try await claimedNotes()
+        let library = store.database.phone.library
+        _ = try await store.importNotes([
+            .init(verseId: scope.verseId(1), content: "one", verseRefs: [4], lastModified: 101,
+                  footnotes: [.init(id: "f", content: .text("aside"), type: "note")]),
+            .init(verseId: scope.verseId(2), content: "two", lastModified: 102),
+            .init(verseId: scope.verseId(3), content: "three", lastModified: 103)
+        ], into: "notes", named: "Study")
+        let base = try await store.chapter(scope, creatingMyNotes: false)
+        XCTAssertEqual(base.first?.footnotes?.first?.type, "note")
+        try await library.setPersonalVerseNote(reference: scope.verseId(4), content: "arrived")
+        let queue = try DatabaseQueue(path: library.rootURL.appendingPathComponent("UserData.sqlite").path)
+        func revision() throws -> Int {
+            try queue.read { try XCTUnwrap(Int.fetchOne($0, sql: "SELECT revision FROM personal_revisions WHERE kind='note'")) }
+        }
+        let before = try revision()
+        try await store.saveChapter([.verse(1, content: "edited"), .verse(2, content: "two")], base: base, in: scope)
+        XCTAssertEqual(try revision(), before + 1)
+        let rows = try await library.verseNotes()
+        XCTAssertEqual(rows.map(\.content), ["edited", "two", "arrived"])
+        XCTAssertEqual(rows.first?.verseReferences, [])
+        XCTAssertEqual(rows.first?.footnotes, [])
+        XCTAssertGreaterThan(try XCTUnwrap(rows.first?.lastModified.timeIntervalSince1970), 101)
+        XCTAssertEqual(rows.first { $0.content == "two" }?.lastModified.timeIntervalSince1970, 102)
+        let ledger = try await library.personalDeletionLedger()
+        XCTAssertEqual(ledger.entries(of: .note).filter { $0.value.deletedAt != nil }.map(\.key), ["personal-notes:1001003"])
+    }
+
+    func testClaimedBlankSectionsNeverCreateLedgerEntries() async throws {
+        let store = try await claimedNotes()
+        try await store.saveChapter([.general(content: ""), .verse(2, content: "")],
+                                    base: [.general(content: ""), .verse(1, content: "")], in: scope)
+        let ledger = try await store.database.phone.library.personalDeletionLedger()
+        XCTAssertTrue(ledger.isEmpty, "\(ledger)")
+    }
+
+    func testClaimedRemovalDoesNotRedateRemoteDeletion() async throws {
+        let store = try await claimedNotes()
+        let library = store.database.phone.library
+        let base: [NoteSection] = [.verse(1, content: "still on screen")]
+        let id = LampLibrary.noteID(moduleID: LampPersonalModule.notes.id, reference: scope.verseId(1))
+        // Sync already removed the row while the pane held its base.
+        var remote = LampPersonalDeletionLedger()
+        remote.recordDeletion(.note, id, at: 123)
+        try await library.mergePersonalDeletionLedger(remote)
+        try await store.saveChapter([], base: base, in: scope)
+        let ledger = try await library.personalDeletionLedger()
+        XCTAssertEqual(ledger.entry(.note, id)?.deletedAt, 123)
+    }
+
+    func testClaimedDatedAndUndatedImportsKeepPictureList() async throws {
+        let store = try await claimedNotes()
+        let library = store.database.phone.library
+        let verse = scope.verseId(1)
+        let (json, _) = try picture(store)
+        try await library.setPersonalVerseNote(reference: verse, content: "before", mediaJSON: json)
+
+        _ = try await store.importNotes([.init(verseId: verse, content: "dated", lastModified: 123)],
+                                        into: "notes", named: "Study")
+        let dated = try await library.verseNotes(reference: verse).first
+        XCTAssertEqual(dated?.content, "dated")
+        XCTAssertEqual(dated?.mediaJSON, json)
+
+        _ = try await store.importNotes([.init(verseId: verse, content: "undated")],
+                                        into: "notes", named: "Study")
+        let undated = try await library.verseNotes(reference: verse).first
+        XCTAssertEqual(undated?.content, "undated")
+        XCTAssertEqual(undated?.mediaJSON, json)
+    }
+
+    // This records the decision. testClaimedPaneWithNilMediaKeepsPictureThatArrivedWhileTyping guards it.
+    @MainActor
+    func testClaimedPaneRemovingLastPictureLinkKeepsPictureList() async throws {
+        let store = try await claimedNotes()
+        let library = store.database.phone.library
+        let (json, ref) = try picture(store)
+        try await library.setPersonalVerseNote(reference: scope.verseId(1),
+                                               content: "caption\n![](media/\(ref.id))", mediaJSON: json)
+        let pane = NotesPane()
+        let loaded = await pane.loadNote(scope, store: store)
+        XCTAssertTrue(loaded)
+        // The editor returns Markdown only. Removing the last link cannot
+        // send an empty picture list while the note itself survives.
+        await pane.save(in: scope, store: store, lateEdit: ("v1", "caption")).value
+        XCTAssertEqual(pane.load.savedSections.first?.mediaJson, json)
+        let rows = try await library.verseNotes()
+        XCTAssertEqual(rows.first?.content, "caption")
+        XCTAssertEqual(rows.first?.mediaJSON, json)
+    }
+
+    @MainActor
+    func testClaimedPaneWithNilMediaKeepsPictureThatArrivedWhileTyping() async throws {
+        let store = try await claimedNotes()
+        let library = store.database.phone.library
+        let verse = scope.verseId(1)
+        try await library.setPersonalVerseNote(reference: verse, content: "before")
+        let pane = NotesPane()
+        let loaded = await pane.loadNote(scope, store: store)
+        XCTAssertTrue(loaded)
+        let index = try XCTUnwrap(pane.sections.firstIndex { $0.verseStart == 1 })
+        XCTAssertNil(pane.sections[index].mediaJson)
+        pane.sections[index].content = "edited"
+        let (json, _) = try picture(store)
+        try await library.setPersonalVerseNote(reference: verse, content: "before", mediaJSON: json)
+        await pane.save(in: scope, store: store).value
+        let rows = try await library.verseNotes()
+        XCTAssertEqual(rows.first?.content, "edited")
+        XCTAssertEqual(rows.first?.mediaJSON, json)
+    }
+
+    private func picture(_ store: NotesStore, module: String = "notes") throws -> (String, DevotionalMediaReference) {
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 3, height: 3)).image {
+            $0.fill(CGRect(x: 0, y: 0, width: 3, height: 3))
+        }
+        let ref = try store.savePicture(image, moduleId: module, verseId: scope.verseId(1))
+        return (try NoteMedia.appending(ref, to: nil), ref)
+    }
+
+    func testClaimedRangeMovesPicturesBeforeDeletingOriginal() async throws {
+        let store = try await claimedNotes()
+        let root = store.database.phone.library.rootURL.appendingPathComponent("Media/Notes")
+        let (json, ref) = try picture(store)
+        let old = scope.verseId(1), new = scope.verseId(3)
+        try store.movePictures(moduleId: "notes", from: scope.verseId(5), to: scope.verseId(7))
+        let base: [NoteSection] = [.verseRange(start: 1, end: 2, content: "words", mediaJson: json)]
+        try await store.saveChapter(base, base: [], in: scope)
+        let data = try Data(contentsOf: root.appendingPathComponent("1001001/\(ref.filename)"))
+        try store.movePictures(moduleId: "notes", from: old, to: new)
+        try await store.saveChapter([.verseRange(start: 3, end: 4, content: "words", mediaJson: json)], base: base, in: scope)
+        let target = try XCTUnwrap(store.pictures(json, moduleId: "notes", verseId: new)[ref.id])
+        XCTAssertEqual(target.path, root.appendingPathComponent("1001003/\(ref.filename)").path)
+        XCTAssertEqual(try Data(contentsOf: target), data)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("1001001").path))
+        let (shared, other) = try picture(store, module: "group")
+        try store.movePictures(moduleId: "group", from: old, to: new)
+        XCTAssertEqual(store.pictures(shared, moduleId: "group", verseId: new)[other.id]?.path,
+                       root.appendingPathComponent("module-group/\(other.filename)").path)
+    }
+
+    func testChapterFlipRetriesOnceWithPictures() async throws {
+        var store = try fixture()
+        let db = store.database
+        await store.manager.initialConflictLoad?.value
+        let (json, ref) = try picture(store)
+        let source = try XCTUnwrap(store.pictures(json, moduleId: "notes", verseId: scope.verseId(1))[ref.id])
+        let data = try Data(contentsOf: source)
+        store.beforeWrite = { try db.write { try db.recordClaim(.notes, in: $0) } }
+        try await store.saveChapter([.verse(1, content: "words", mediaJson: json)], base: [], in: scope)
+        XCTAssertTrue(try db.getNotesForChapter(moduleId: "notes", book: 1, chapter: 1).isEmpty)
+        let notes = try await db.phone.library.verseNotes()
+        XCTAssertEqual(notes.map(\.content), ["words"])
+        XCTAssertEqual(notes.first?.mediaJSON, json)
+        let queue = try DatabaseQueue(path: db.phone.library.rootURL.appendingPathComponent("UserData.sqlite").path)
+        let revision = try await queue.read { try Int.fetchOne($0, sql: "SELECT revision FROM personal_revisions WHERE kind='note'") }
+        XCTAssertEqual(revision, 1)
+        let copied = try XCTUnwrap(store.pictures(json, moduleId: "notes", verseId: scope.verseId(1))[ref.id])
+        XCTAssertEqual(try Data(contentsOf: copied), data)
+        XCTAssertEqual(try Data(contentsOf: source), data)
+    }
+
+    func testPictureInsertionFindsFileWhenClaimPrecedesEditorLookup() throws {
+        let store = try fixture()
+        let (json, ref) = try picture(store)
+        let db = store.database
+        try db.write { try db.recordClaim(.notes, in: $0) }
+        let map = try store.picturesAfterAdding(ref, to: json, moduleId: "notes", verseId: scope.verseId(1))
+        let folder = db.phone.library.rootURL.appendingPathComponent("Media/Notes/1001001")
+        XCTAssertEqual(map[ref.id]?.path, folder.appendingPathComponent(ref.filename).path)
+    }
+
+    func testPictureSavedBeforeDebouncedClaimIsCopiedOnlyWhenMissing() async throws {
+        let store = try fixture()
+        let db = store.database
+        let (json, ref) = try picture(store)
+        let verse = scope.verseId(1)
+        let old = try XCTUnwrap(store.pictures(json, moduleId: "notes", verseId: verse)[ref.id])
+        let data = try Data(contentsOf: old)
+        try db.write { try db.recordClaim(.notes, in: $0) }
+        let first: [NoteSection] = [.verse(1, content: "first", mediaJson: json)]
+        try await store.saveChapter(first, base: [], in: scope)
+        let target = try XCTUnwrap(store.pictures(json, moduleId: "notes", verseId: verse)[ref.id])
+        XCTAssertEqual(try Data(contentsOf: target), data)
+        try Data("newer".utf8).write(to: target)
+        try await store.saveChapter([.verse(1, content: "second", mediaJson: json)], base: first, in: scope)
+        XCTAssertEqual(try Data(contentsOf: target), Data("newer".utf8))
+    }
+
+    func testClaimedPictureIDsStayByteExactThroughEditorMap() async throws {
+        let store = try await claimedNotes()
+        let verse = scope.verseId(1)
+        let folder = try store.pictureFolder(moduleId: "notes", verseId: verse)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        var json: String?
+        for (id, name) in [("é", "a.jpg"), ("e\u{301}", "b.jpg")] {
+            try Data().write(to: folder.appendingPathComponent(name))
+            json = try NoteMedia.appending(.init(id: id, type: .image, filename: name, mimeType: "image/jpeg"), to: json)
+        }
+        let pictures = store.pictures(json, moduleId: "notes", verseId: verse)
+        XCTAssertEqual(pictures["é"]?.lastPathComponent, "a.jpg")
+        XCTAssertEqual(pictures["e\u{301}"]?.lastPathComponent, "b.jpg")
+        let editor = pictures.editorJSON
+        XCTAssertTrue(editor.contains("a.jpg"))
+        XCTAssertTrue(editor.contains("b.jpg"))
+    }
+
+    func testClaimedMoveFailureLeavesOriginalPicturesForRetry() async throws {
+        let store = try await claimedNotes()
+        let from = scope.verseId(1), to = scope.verseId(3)
+        let (json, ref) = try picture(store)
+        let original = try XCTUnwrap(store.pictures(json, moduleId: "notes", verseId: from)[ref.id])
+        let target = try store.pictureFolder(moduleId: "notes", verseId: to)
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        let collision = target.appendingPathComponent(ref.filename)
+        try Data("different".utf8).write(to: collision)
+        XCTAssertThrowsError(try store.movePictures(moduleId: "notes", from: from, to: to))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: original.path))
+        XCTAssertEqual(try Data(contentsOf: collision), Data("different".utf8))
+        try FileManager.default.removeItem(at: collision)
+        try store.movePictures(moduleId: "notes", from: from, to: to)
+        XCTAssertEqual(try Data(contentsOf: original), try Data(contentsOf: collision))
+    }
+
+    func testBlankImportCannotDeleteClaimedNote() async throws {
+        let store = try await claimedNotes()
+        let library = store.database.phone.library
+        try await library.setPersonalVerseNote(reference: scope.verseId(1), content: "keep")
+        let before = try await library.personalDeletionLedger()
+        let count = try await store.importNotes([
+            .init(verseId: scope.verseId(1), content: ""),
+            .init(verseId: scope.verseId(2), content: "  ")
+        ], into: "notes", named: "Study")
+        XCTAssertEqual(count, 0)
+        let rows = try await library.verseNotes()
+        let after = try await library.personalDeletionLedger()
+        XCTAssertEqual(rows.map(\.content), ["keep"])
+        XCTAssertEqual(before, after)
+    }
+
+    func testBlankDatedImportSkipsClaimedNote() async throws {
+        let store = try await claimedNotes()
+        let library = store.database.phone.library
+        let verse = scope.verseId(1)
+        try await library.setPersonalVerseNote(reference: verse, content: "keep")
+        let before = try await library.verseNotes()
+        let count = try await store.importNotes([
+            .init(verseId: verse, title: " ", content: "\n", lastModified: 123)
+        ], into: "notes", named: "Study")
+        XCTAssertEqual(count, 0)
+        let after = try await library.verseNotes()
+        XCTAssertEqual(after, before)
+    }
+
+    func testClaimedPaneCarriesForeignTitle() async throws {
+        let store = try await claimedNotes()
+        let library = store.database.phone.library
+        try await library.setPersonalVerseNote(reference: scope.verseId(1), title: "From Mac", content: "first")
+        let base = try await store.chapter(scope, creatingMyNotes: false)
+        try await store.saveChapter([.verse(1, content: "second")], base: base, in: scope)
+        let rows = try await library.verseNotes()
+        XCTAssertEqual(rows.first?.title, "From Mac")
+        XCTAssertEqual(rows.first?.content, "second")
+    }
+
+    func testLibraryChoicesMatchOldChoicesAndResolveOnlyOnce() async throws {
+        for choice in [ConflictResolution.keepLocal, .keepCloud, .keepBoth] {
+            let store = try await claimedNotes()
+            try await setAside(store)
+            let list = try await store.conflicts(droppingSettled: false)
+            let conflict = try XCTUnwrap(list?.conflicts.first)
+            XCTAssertEqual(conflict.libraryID, "note:personal-notes:1001001")
+            XCTAssertEqual(conflict.locationDescription, "Genesis 1:1")
+            let payload = try JSONEncoder().encode(conflict)
+            let old = try JSONDecoder().decode(NoteConflict.self, from: payload)
+            XCTAssertNil(old.libraryID)
+            XCTAssertNil(old.libraryCopies)
+            let original = try fixture()
+            try original.manager.saveNoteChoice(old, resolution: choice, moduleId: "notes")
+            let expectedRows = try await original.all(moduleId: "notes")
+            let expected = try XCTUnwrap(expectedRows.first)
+            let last = try await store.resolve(conflict, in: "notes", keeping: choice)
+            XCTAssertTrue(last)
+            let library = store.database.phone.library
+            let rows = try await library.verseNotes()
+            XCTAssertEqual(rows.count, 1)
+            let result = try XCTUnwrap(rows.first)
+            XCTAssertEqual(result.content, expected.content)
+            XCTAssertEqual(result.title, expected.title)
+            XCTAssertEqual(result.verseReferences, expected.verseRefs)
+            XCTAssertEqual(result.footnotes.map(\.content), expected.footnotes?.map(\.plainText))
+            XCTAssertEqual(Set(result.footnotes.map { LampExactID($0.id) }).count, result.footnotes.count)
+            XCTAssertTrue(LampSyncJSONComparison.sameValue(result.mediaJSON, expected.mediaJson))
+            XCTAssertGreaterThan(result.lastModified.timeIntervalSince1970, 4_000_000_010)
+            let remaining = try await library.pendingSyncConflicts(kind: .note)
+            XCTAssertTrue(remaining.isEmpty)
+            let again = try await store.resolve(conflict, in: "notes", keeping: choice)
+            XCTAssertFalse(again)
+            let after = try await library.verseNotes()
+            XCTAssertEqual(after, rows)
+        }
+    }
+
+    func testSingleSideChoicesRejectReplacedIncomingCopy() async throws {
+        let store = try await claimedNotes()
+        try await setAside(store)
+        let library = store.database.phone.library
+        let list = try await store.conflicts(droppingSettled: false)
+        let shown = try XCTUnwrap(list?.conflicts.first)
+        let before = try await library.verseNotes()
+        let replacement = LampVerseNote(id: shown.cloudEntry.id, reference: shown.verseId,
+                                        content: "replacement", lastModified: Date(timeIntervalSince1970: 4_000_000_010))
+        let file = store.database.documentsURL.appendingPathComponent("notes.lamp")
+        try LampPersonalNotesFile.archive([replacement], moduleID: "notes").write(to: file)
+        let result = try await library.setAsideSyncConflicts(from: file)
+        XCTAssertEqual(result.setAside, [replacement.id])
+        for choice in [ConflictResolution.keepCloud, .keepLocal] {
+            let accepted = try await store.resolve(shown, in: "notes", keeping: choice)
+            XCTAssertFalse(accepted)
+            let after = try await library.verseNotes()
+            XCTAssertEqual(after, before)
+            let pending = try await store.conflicts(droppingSettled: false)
+            XCTAssertEqual(pending?.conflicts.first?.cloudEntry.content, "replacement")
+        }
+    }
+
+    @MainActor
+    func testStaleKeepBothReturnsFalseAndReloadsChangedPair() async throws {
+        let store = try await claimedNotes()
+        try await setAside(store)
+        let manager = store.manager
+        try await manager.reloadPendingModuleConflicts()
+        let stale = try XCTUnwrap(manager.pendingConflicts.first)
+        let library = store.database.phone.library
+        try await library.setPersonalVerseNote(reference: stale.verseId, content: "new local")
+        let accepted = try await store.resolve(stale, in: "notes", keeping: .keepBoth)
+        XCTAssertFalse(accepted)
+        manager.resolveConflict(stale, resolution: .keepBoth)
+        try await manager.conflictTask?.value
+        XCTAssertEqual(manager.pendingConflicts.map(\.localEntry.content), ["new local"])
+        XCTAssertEqual(manager.pendingConflicts.map(\.cloudEntry.content), ["cloud"])
+        XCTAssertEqual((manager as? FixtureManager)?.scheduled.withLock { $0 }, 0)
+        let rows = try await library.verseNotes()
+        XCTAssertEqual(rows.map(\.content), ["new local"])
+    }
+
+    func testWritingConflictsLoadWhenClaimedNotesThrow() async throws {
+        let store = try await claimedNotes()
+        let meta = DevotionalMeta(id: "entry", title: "Writing")
+        let conflict = DevotionalConflict(id: meta.id, localEntry: Devotional(meta: meta, markdownContent: "here"),
+                                          cloudEntry: Devotional(meta: meta, markdownContent: "there"))
+        try store.database.replacePendingModuleConflicts(moduleId: "writing", type: .devotional,
+                                                         conflicts: [conflict], key: { $0.id })
+        let url = store.database.phone.library.rootURL.appendingPathComponent("UserData.sqlite")
+        let queue = try DatabaseQueue(path: url.path)
+        try await queue.write { try $0.execute(sql: "ALTER TABLE sync_conflicts RENAME COLUMN detected TO hidden") }
+        do {
+            try await store.manager.reloadPendingModuleConflicts()
+            XCTFail("Expected a failed notes read")
+        } catch {
+            XCTAssertTrue(String(describing: error).contains("sync_conflicts"), "\(error)")
+        }
+        XCTAssertEqual(store.manager.devotionalConflictModuleId, "writing")
+        XCTAssertEqual(store.manager.pendingDevotionalConflicts.map(\.id), ["entry"])
+    }
+
+    @MainActor
+    func testClaimedStoreRoutesOffMain() async throws {
+        // The library is an actor. Check the caller too, at the synchronous
+        // ownership check before the first database access in each operation.
+        final class Probe: ModuleDatabase {
+            let calls = OSAllocatedUnfairLock(initialState: [Bool]())
+            override func isClaimed(_ kind: ModuleType) -> Bool {
+                if kind == .notes { calls.withLock { $0.append(Thread.isMainThread) } }
+                return super.isClaimed(kind)
             }
         }
-        await refused { _ = try await store.chapter(scope, creatingMyNotes: false) }
-        await refused { _ = try await store.note(moduleId: "notes", verseId: scope.verseId(1), named: nil) }
-        await refused { _ = try await store.all(moduleId: "notes") }
-        await refused { try await store.saveChapter([.general(content: "New")], base: [], in: scope) }
-        await refused { _ = try await store.importNotes([], into: "new", named: "Study") }
-        await refused { try await store.reset(moduleId: "notes") }
-        await refused { try await store.publish(moduleId: "notes") }
-        await refused { _ = try await store.conflicts(droppingSettled: true) }
-        await refused { _ = try await store.resolve(conflict, in: "notes", keeping: .keepCloud) }
-        XCTAssertEqual(try version(), before)
-        XCTAssertEqual(store.pictureFolder(moduleId: "notes", verseId: 1).path,
-                       store.database.documentsURL.appendingPathComponent("NoteMedia/notes/1").path)
+        let fixture = try await claimedNotes()
+        let db = try await Task.detached {
+            try Probe(at: fixture.database.fileURL, phone: fixture.database.phone)
+        }.value
+        let store = NotesStore(database: db, manager: FixtureManager(database: db))
+        await store.manager.initialConflictLoad?.value
+        try await setAside(store)
+        @MainActor func check(_ name: String, _ operation: @MainActor () async throws -> Void) async throws {
+            db.calls.withLock { $0.removeAll() }
+            try await operation()
+            let threads = db.calls.withLock { $0 }
+            XCTAssertFalse(threads.isEmpty, name)
+            XCTAssertFalse(threads.contains(true), name)
+        }
+        try await check("chapter") { _ = try await store.chapter(scope, creatingMyNotes: true) }
+        try await check("note") { _ = try await store.note(moduleId: "notes", verseId: scope.verseId(1), named: nil) }
+        try await check("all") { _ = try await store.all(moduleId: "notes") }
+        try await check("save") { try await store.saveChapter([.general(content: "new")], base: [], in: scope) }
+        try await check("import") {
+            _ = try await store.importNotes([.init(verseId: scope.verseId(2), content: "text")], into: "notes", named: "Study")
+        }
+        var pending: NoteConflict?
+        try await check("conflicts") { pending = try await store.conflicts(droppingSettled: false)?.conflicts.first }
+        try await check("resolve") { _ = try await store.resolve(XCTUnwrap(pending), in: "notes", keeping: .keepLocal) }
+        try await check("publish") { try await store.publish(moduleId: "notes") }
+        try await check("reset") { try await store.reset(moduleId: "notes") }
+    }
+
+    func testClaimedChapterRecognizesByteDistinctFootnoteIDs() async throws {
+        let store = try await claimedNotes()
+        func draft(_ id: String) -> [NoteSection] {
+            [.verse(1, content: "same", footnotes: [.init(id: id, content: .text("words"))])]
+        }
+        let base = draft("é")
+        try await store.saveChapter(base, base: [], in: scope)
+        try await store.saveChapter(draft("e\u{301}"), base: base, in: scope)
+        let rows = try await store.database.phone.library.verseNotes()
+        XCTAssertTrue(LampExactID.same(rows.first?.footnotes.first?.id, "e\u{301}"))
     }
 
     func testMissingOrUnrelatedHintFallsBackToNewestOnVerse() async throws {
@@ -296,7 +767,7 @@ final class NotesStoreTests: XCTestCase {
         let manager = store.manager
         try await manager.reloadPendingModuleConflicts()
         // The fixture refuses both the writes and the following reads.
-        try store.database.write { try store.database.recordClaim(.notes, in: $0) }
+        try store.database.write { try $0.execute(sql: "DROP TABLE sync_pending_module_conflicts") }
         manager.resolveAllConflicts(resolution: .keepLocal)
         XCTAssertTrue(manager.pendingConflicts.isEmpty)
         try await manager.conflictTask?.value
@@ -624,7 +1095,7 @@ final class NotesStoreTests: XCTestCase {
         defer { XCTAssertEqual(try paths(), before) }
         let verse = scope.verseId(3)
         for id in ["notes", "group"] {
-            let folder = NotesStore.shared.pictureFolder(moduleId: id, verseId: verse)
+            let folder = try NotesStore.shared.pictureFolder(moduleId: id, verseId: verse)
             let expected = media.appendingPathComponent(id == "notes" ? "notes/\(NoteMedia.owner(verse))" : id)
             XCTAssertEqual(folder.standardizedFileURL.path, expected.standardizedFileURL.path)
         }
@@ -635,7 +1106,7 @@ final class NotesStoreTests: XCTestCase {
             context.fill(CGRect(x: 0, y: 0, width: 3, height: 3))
         }
         for id in ["notes", "group"] {
-            let folder = store.pictureFolder(moduleId: id, verseId: 1)
+            let folder = try store.pictureFolder(moduleId: id, verseId: 1)
             let expected = root.appendingPathComponent(id == "notes" ? "notes/1" : "group")
             guard folder.standardizedFileURL.path == expected.standardizedFileURL.path else {
                 return XCTFail("Refusing to write outside the fixture")
