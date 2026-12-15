@@ -145,7 +145,7 @@ struct LibraryConversion {
     }
 
     enum ClaimChange: String, Error {
-        case settlement, modules, ledger, conflicts, userData, record, sync
+        case settlement, modules, ledger, conflicts, userData, library, record, sync
     }
 
     struct Server {
@@ -1011,7 +1011,7 @@ private extension LibraryConversion {
         note.personal?[kind.rawValue] = stage
         try save(note)
 
-        let report = try await LampSyncScratchFile.with { file in
+        let (report, fingerprint) = try await LampSyncScratchFile.with { file in
             try await move.compare(scan, exporter: .forPass(in: database),
                                    folder: file.deletingLastPathComponent(), snapshot: snapshot)
         }
@@ -1042,6 +1042,7 @@ private extension LibraryConversion {
                     else { throw ClaimChange.record }
                 }
             }
+            guard try move.libraryFingerprint(kind) == fingerprint else { throw ClaimChange.library }
         }
     }
 

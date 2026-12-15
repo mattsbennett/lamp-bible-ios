@@ -173,6 +173,27 @@ final class PersonalConversionTests: XCTestCase {
         }
     }
 
+    func testFlipRechecksLibraryAndRestagesNotes() async throws {
+        let store = try personal()
+        var conversion = job(store, .notes)
+        var deferred: [String] = []
+        conversion.logDeferred = { deferred.append($0.publicText) }
+        conversion.hook = { step in
+            guard step == .beforeFlip else { return }
+            try self.writeLibrary(store.phone.library) {
+                try $0.execute(sql: "UPDATE personal_notes SET content = 'Late edit' WHERE id = 'personal-notes:1001001'")
+                XCTAssertEqual($0.changesCount, 1)
+            }
+        }
+        await conversion.run(nil)
+        XCTAssertTrue(deferred.first?.contains("deferred: changed library ") == true, "\(deferred)")
+        XCTAssertFalse(store.isClaimed(.notes))
+        let reopened = try ModuleDatabase(at: store.fileURL)
+        XCTAssertFalse(reopened.isClaimed(.notes))
+        await job(reopened, .notes).run(nil)
+        try await verify(reopened, kind: .notes)
+    }
+
     func testWritingLossBlocksOnlyTheRealMove() async throws {
         let annotated = #"{"text":"Read.","annotations":[{"type":"italic","start":0,"end":4}]}"#
         let cases = [
@@ -273,6 +294,54 @@ final class PersonalConversionTests: XCTestCase {
         return message
     }
 
+    func testMalformedConflictMediaRefusesOnlyItsWritingModule() async throws {
+        let store = try personal()
+        try writingConflict(store)
+        // Corrupt the stash after import so the archive writer sees the
+        // missing filename, past the phone's input media checks.
+        func damage(_ library: LampLibrary) throws {
+            try writeLibrary(library) {
+                try $0.execute(sql: """
+                    UPDATE sync_conflicts SET payload_json = json_set(payload_json, '$.mediaJSON', '[{}]')
+                    WHERE kind = 'devotional' AND id = 'evening'
+                    """)
+                XCTAssertEqual($0.changesCount, 1)
+            }
+        }
+        let reader = try ModuleDatabase(readOnlyAt: store.fileURL)
+        let reports = try PersonalConversionPreflight.read(reader, source: nil)
+        var dry = PersonalConversionDryRun(database: reader, reports: reports, temporaryDirectory: store.documentsURL)
+        dry.afterStage = { kind, root in
+            if kind == .devotional { try damage(LampLibrary(rootURL: root)) }
+        }
+        let results = await dry.run { _ in }
+        XCTAssertEqual(Set(results.map(\.kind)), [.notes, .devotional, .highlights])
+        for report in results {
+            if report.kind == .devotional {
+                let journal = try XCTUnwrap(report.modules.first { $0.id == "journal" })
+                XCTAssertEqual(journal.result.differences, [.conflictCopy: 1, .refused: 1])
+                XCTAssertEqual(report.total.differences, journal.result.differences)
+            } else {
+                XCTAssertEqual(report.total.differences, [:])
+            }
+        }
+
+        var conversion = job(store, .devotional)
+        conversion.kinds = [.devotional, .notes, .highlights]
+        conversion.hook = { step in
+            if step == .staged("journal") { try damage(store.phone.library) }
+        }
+        var blocked: [LibraryConversionPreflight.LogLine] = []
+        conversion.logBlocker = { blocked.append($0) }
+        await conversion.run(nil)
+        XCTAssertEqual(store.claimedKinds, [.notes, .highlights])
+        XCTAssertEqual(blocked.compactMap(\.moduleID), ["journal"])
+        let fields = try XCTUnwrap(blocked.first).publicText.split(separator: " ")
+        XCTAssertTrue(fields.contains("conflictCopy=1"))
+        XCTAssertTrue(fields.contains("refused=1"))
+        try await assertEmpty(store, .devotional)
+    }
+
     func testWritingConflictFlatteningRefusesEachLoss() async throws {
         let rich = DevotionalAnnotatedText(text: "Read.", annotations: [.init(type: .emphasis, start: 0, end: 4)])
         let cases: [(String, String, (inout Devotional) -> Void)] = [
@@ -284,10 +353,25 @@ final class PersonalConversionTests: XCTestCase {
                 $0.footnotes = [.init(id: "1", content: .plain("See John 1."))]
             })
         ]
+        func journal(_ store: ModuleDatabase) async throws -> PersonalConversionDryRun.Result {
+            let reader = try ModuleDatabase(readOnlyAt: store.fileURL)
+            let reports = try PersonalConversionPreflight.read(reader, source: nil).filter { $0.kind == .devotional }
+            let dry = PersonalConversionDryRun(database: reader, reports: reports, temporaryDirectory: store.documentsURL)
+            let results = await dry.run { _ in }
+            return try XCTUnwrap(results.first?.modules.first { $0.id == "journal" }?.result)
+        }
         for (field, column, change) in cases {
             let store = try personal()
+            let held = try await journal(store)
             try writingConflict(store, change: change)
-            try await refusal(store, .devotional, fields: ["conflictCopy=1", "\(field)=1", "notKept=1", "columns=\(column)"])
+            let pending = try await journal(store)
+            XCTAssertEqual(pending.trimmed, held.trimmed, field)
+            XCTAssertEqual(pending.unwrapped, held.unwrapped, field)
+            XCTAssertEqual(pending.searchTextChanged, held.searchTextChanged, field)
+            XCTAssertEqual(pending.markdownFootnotes, held.markdownFootnotes, field)
+            XCTAssertEqual(pending.flattenedFootnotes, held.flattenedFootnotes, field)
+            XCTAssertEqual(pending.richSummary, held.richSummary, field)
+            try await refusal(store, .devotional, fields: ["conflictCopy=1", "\(field)=0", "notKept=1", "columns=\(column)"])
         }
     }
 
@@ -365,6 +449,35 @@ final class PersonalConversionTests: XCTestCase {
                 guard step == .personalStaged else { return }
                 try self.writeLibrary(store.phone.library) {
                     try $0.execute(sql: "UPDATE sync_conflicts SET id = 'personal-notes:1001003'")
+                }
+            }
+        }
+    }
+
+    func testNoteNotHeldRefusesByName() async throws {
+        let store = try personal()
+        try addConflict(store) {
+            $0.verseId = 1_001_002
+            $0.id = "personal-notes:1001002"
+        }
+        try await refusal(store, .notes, fields: ["notHeld=1", "conflictCopy=1"])
+    }
+
+    func testWritingAlreadyMatchingRefusesByName() async throws {
+        let store = try personal()
+        let local = try XCTUnwrap(store.getDevotionalEntry(id: "evening")?.toDevotional())
+        try writingConflict(store) { $0 = local }
+        try await refusal(store, .devotional, fields: ["alreadyMatching=1", "conflictCopy=1"])
+    }
+
+    func testWrongStashOwnerCountsConflictCopy() async throws {
+        let store = try personal()
+        try addConflict(store)
+        try await refusal(store, .notes) { job in
+            job.hook = { step in
+                guard step == .personalStaged else { return }
+                try self.writeLibrary(store.phone.library) {
+                    try $0.execute(sql: "UPDATE sync_conflicts SET payload_json = json_set(payload_json, '$.moduleID', 'group')")
                 }
             }
         }
