@@ -1021,7 +1021,7 @@ private extension LibraryConversion {
             try await discard()
             let failure = report.modules.first { $0.result.firstPictureMismatch != nil }
                 ?? report.modules.first { !$0.result.differences.isEmpty }
-            let message = "Library conversion \(kind.rawValue) blocked: \(total.fields(for: kind))"
+            let message = "Library conversion \(kind.rawValue) blocked: \(total.fields(for: kind))\(total.columns)"
             progress.queue(.init(publicText: message, moduleID: failure?.id, path: failure?.result.firstPictureMismatch),
                            to: logBlocker)
             throw Failure.blocked
@@ -1051,7 +1051,13 @@ private extension LibraryConversion {
         // UTC timestamps sort in creation order. A repeated failed compare
         // needs another backup only if an input or the last copy changed.
         let prefix = "Before moving \(kind.rawValue) "
+        let temporaryPrefix = ".lamp-conversion-backup-"
         let entries = try fm.contentsOfDirectory(at: parent, includingPropertiesForKeys: [.isDirectoryKey])
+        for entry in entries where entry.lastPathComponent.hasPrefix(temporaryPrefix) {
+            if try entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true {
+                try fm.removeItem(at: entry)
+            }
+        }
         let newest = entries.filter {
             $0.lastPathComponent.hasPrefix(prefix) && (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
         }.max { $0.lastPathComponent < $1.lastPathComponent }
@@ -1063,7 +1069,7 @@ private extension LibraryConversion {
         let target = parent.appendingPathComponent(name, isDirectory: true)
         // Keep private inputs for comparison even if someone opens or
         // replaces a backup in Files. Never overwrite an earlier attempt.
-        let temporary = parent.appendingPathComponent(".\(UUID().uuidString)", isDirectory: true)
+        let temporary = parent.appendingPathComponent(temporaryPrefix + UUID().uuidString, isDirectory: true)
         do {
             try copyBackup(folder, temporary)
             try fm.moveItem(at: temporary, to: target)

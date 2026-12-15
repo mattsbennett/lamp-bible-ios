@@ -357,7 +357,7 @@ final class PersonalConversionPreflightTests: XCTestCase {
         let reports = try Scan.read(store, source: nil)
         XCTAssertEqual(reports.flatMap(\.blockers), [])
         let notes = try XCTUnwrap(reports.first { $0.kind == .notes })
-        XCTAssertEqual(notes.count(.richFootnotes), 2)
+        XCTAssertEqual(notes.count(.flattenedFootnotes), 2)
         for field in [Scan.Check.renamedNotes, .renamedLedger,
                       .changeTags, .missingPictures, .unreferencedFiles] {
             XCTAssertEqual(notes.count(field), 1, field.rawValue)
