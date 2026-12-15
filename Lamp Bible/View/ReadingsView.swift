@@ -5,6 +5,8 @@
 //  Created by Matthew Bennett on 2024-02-12.
 //
 
+// A verse preview shows no text when its passage can’t be read, as in SearchView.
+
 import SwiftUI
 
 /// A day's readings in one plan: how much there is, a way through all of it

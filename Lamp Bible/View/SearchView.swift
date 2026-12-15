@@ -3879,7 +3879,9 @@ enum BibleSearch {
         func fallback<Match>(
             limit: Int, verses: (String, Int) throws -> [Match]
         ) throws -> (scripture: SearchScripture, matches: [Match])? {
-            guard let subject = try database.resolvedID(translationId) else { throw PhoneLibrary.ReadError.unresolved }
+            // Restored history can name a deleted translation. Keep its
+            // name for the heading when absence is certain. Lookup errors propagate.
+            let subject = try database.resolvedID(translationId) ?? translationId
             let inventory = try database.translationsForSearch()
             unsearched = inventory.unsearched.filter { !LampExactID.same($0, subject) }
             let others = inventory.modules.filter {

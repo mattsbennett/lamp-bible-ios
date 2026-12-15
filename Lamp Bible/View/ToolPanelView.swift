@@ -5,6 +5,8 @@
 //  Created by Claude on 2024-12-27.
 //
 
+// A verse preview shows no text when its passage can’t be read, as in SearchView.
+
 import Foundation
 import GRDB
 import SwiftUI
