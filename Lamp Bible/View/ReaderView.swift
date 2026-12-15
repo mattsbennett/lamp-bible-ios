@@ -2748,8 +2748,13 @@ struct ReaderView: View {
 
         mutating func finish(_ result: VerseFetch.Read, generation: Int, translationId: String) -> Bool {
             guard generation == loadGeneration else { return false }
+            guard let currentFetch, currentFetch.place.translationId.utf8.elementsEqual(translationId.utf8) else {
+                pendingNavigation = nil
+                return false
+            }
+            // The next catalog publication retries the same landing and scroll.
+            if case .unavailable = result { return true }
             pendingNavigation = nil
-            guard let currentFetch, currentFetch.place.translationId.utf8.elementsEqual(translationId.utf8) else { return false }
             if case .passage(let loaded, _, _) = result {
                 loadedPassage = loaded
                 contentGeneration = generation

@@ -135,25 +135,58 @@ final class LegacyTranslationCatalog {
         var unavailable: Set<LampExactID> = []
     }
 
-    private let current = OSAllocatedUnfairLock(initialState: Snapshot?.none)
-    private var observation: AnyDatabaseCancellable?
-    var snapshot: Snapshot? { current.withLock { $0 } }
-
-    func observe(_ queue: DatabaseQueue) {
-        observation = DatabaseRegionObservation(
-            tracking: TranslationModule.all(), TranslationBook.all(), TranslationVerse.all()
-        ).start(in: queue, onError: { [weak self] _ in
-            self?.current.withLock { $0 = nil }
-        }, onChange: { [weak self] db in
-            self?.publish(db)
-        })
-        do { try queue.read { publish($0) } }
-        catch { current.withLock { $0 = nil } }
+    // A reset replaces the queue. Retire its snapshot, observer and any
+    // scheduled retry together so an old queue can never publish over it.
+    private final class Observation {
+        let current = OSAllocatedUnfairLock(initialState: Snapshot?.none)
+        var token: AnyDatabaseCancellable?
     }
 
-    private func publish(_ db: Database) {
+    private let active = OSAllocatedUnfairLock(initialState: Observation())
+    var snapshot: Snapshot? { active.withLock { $0 }.current.withLock { $0 } }
+
+    typealias ScheduleRetry = @Sendable (@escaping @Sendable () -> Void) -> Void
+
+    func observe(_ queue: DatabaseQueue, scheduleRetry: @escaping ScheduleRetry = {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 60, execute: $0)
+    }) {
+        let observation = Observation()
+        active.withLock { $0 = observation }
+        start(observation, in: queue, scheduleRetry: scheduleRetry, retrying: false)
+    }
+
+    private func start(_ observation: Observation, in queue: DatabaseQueue,
+                       scheduleRetry: @escaping ScheduleRetry, retrying: Bool) {
+        // GRDB reports region setup errors synchronously on the writer.
+        // Leave it before retrying, and never publish an unobserved read.
+        var failed = false
+        observation.token = DatabaseRegionObservation(
+            tracking: TranslationModule.all(), TranslationBook.all(), TranslationVerse.all()
+        ).start(in: queue, onError: { _ in
+            failed = true
+        }, onChange: { [weak observation] db in
+            if let observation { Self.publish(db, to: observation) }
+        })
+        if failed {
+            scheduleRetry { [weak self, weak queue, weak observation] in
+                guard let self, let queue, let observation else { return }
+                start(observation, in: queue, scheduleRetry: scheduleRetry, retrying: true)
+            }
+            return
+        }
+        do { try queue.read { Self.publish($0, to: observation) } }
+        catch { observation.current.withLock { $0 = nil } }
+        if retrying {
+            DispatchQueue.main.async { [weak self, weak observation] in
+                guard let self, let observation, active.withLock({ $0 === observation }), snapshot != nil else { return }
+                NotificationCenter.default.post(name: .translationsDidChange, object: self)
+            }
+        }
+    }
+
+    private static func publish(_ db: Database, to observation: Observation) {
         guard let ids = try? String.fetchAll(db, sql: "SELECT id FROM translations") else {
-            current.withLock { $0 = nil }
+            observation.current.withLock { $0 = nil }
             return
         }
         var next = Snapshot()
@@ -166,6 +199,6 @@ final class LegacyTranslationCatalog {
             next.modules[key] = module
             next.summaries[key] = try? TranslationSummary.read(in: db, module: module)
         }
-        current.withLock { [next] in $0 = next }
+        observation.current.withLock { [next] in $0 = next }
     }
 }

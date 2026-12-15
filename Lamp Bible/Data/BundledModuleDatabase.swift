@@ -71,8 +71,8 @@ class BundledModuleDatabase {
             bundledTranslations = try? getAllTranslations()
             // The bundle opens on the bootstrap worker. Keep shape and
             // coverage lookups off SQLite even on the reader's first frame.
-            for module in bundledTranslations ?? [] {
-                summaries[LampExactID(module.id)] = try? read { try TranslationSummary.read(in: $0, module: module) }
+            summaries = Self.loadSummaries(bundledTranslations ?? []) { module in
+                try self.read { try TranslationSummary.read(in: $0, module: module) }
             }
             print("BundledModuleDatabase: Successfully opened bundled_modules.db")
             // List all tables for debugging
@@ -83,6 +83,24 @@ class BundledModuleDatabase {
         } catch {
             print("BundledModuleDatabase: Failed to open database: \(error)")
         }
+    }
+
+    static func loadSummaries(
+        _ modules: [TranslationModule],
+        reportFailures: (Int) -> Void = { count in
+            Logger(subsystem: "com.neus.Lamp-Bible", category: "BundledModuleDatabase")
+                .error("Bundled translation summaries failed=\(count, privacy: .public)")
+        },
+        read: (TranslationModule) throws -> TranslationSummary
+    ) -> [LampExactID: TranslationSummary] {
+        var summaries: [LampExactID: TranslationSummary] = [:]
+        var failures = 0
+        for module in modules {
+            do { summaries[LampExactID(module.id)] = try read(module) }
+            catch { failures += 1 }
+        }
+        if failures > 0 { reportFailures(failures) }
+        return summaries
     }
 
     /// Decompress the bundled database to Application Support if not already done
@@ -1438,7 +1456,10 @@ class TranslationDatabase {
     }
 
     private func installedTranslationIDs(_ reads: TranslationReads) -> [String] {
-        if reads.claimed { return (try? allTranslations(reads).map(\.id)) ?? [] }
+        // A partial display list during recovery must never enter the cache.
+        if reads.claimed || (Thread.isMainThread && reads.legacy == nil) {
+            return (try? allTranslations(reads).map(\.id)) ?? []
+        }
         coverageLock.lock()
         if let installed {
             coverageLock.unlock()

@@ -12,7 +12,7 @@ final class PhoneLibrary: Sendable {
     let library: LampLibrary
     // Packing on this actor must never queue a reader behind the conversion.
     let conversionLibrary: LampLibrary
-    private let probe: (@Sendable (String) throws -> Bool)?
+    private let probe: @Sendable (String) throws -> Bool
     private let capacity: Int
     private let isMainThread: @Sendable () -> Bool
     private let now: @Sendable () -> ContinuousClock.Instant
@@ -22,7 +22,9 @@ final class PhoneLibrary: Sendable {
     private let preparations: [LampModuleKind: Preparation]
 
     init(rootURL: URL? = nil, capacity: Int = 24,
-         probe: (@Sendable (String) throws -> Bool)? = nil,
+         probe: @escaping @Sendable (LampLibrary, String) throws -> Bool = {
+             try $0.installedDatabaseExists(moduleID: $1)
+         },
          preparations: [LampModuleKind: Preparation] = [
              .translation: { try TranslationViews.install(in: $0, moduleID: $1) }
          ],
@@ -35,7 +37,7 @@ final class PhoneLibrary: Sendable {
         let library = LampLibrary(rootURL: rootURL, bundledModulesArchiveURL: nil)
         self.library = library
         conversionLibrary = LampLibrary(rootURL: library.rootURL, bundledModulesArchiveURL: nil)
-        self.probe = probe
+        self.probe = { try probe(library, $0) }
         self.capacity = capacity
         self.preparations = preparations
         self.now = now
@@ -90,12 +92,13 @@ final class PhoneLibrary: Sendable {
             let modules = library.rootURL.appendingPathComponent("Modules", isDirectory: true).standardizedFileURL.path
             var catalogTime = Duration.zero
             for file in files {
+                let id = LampExactID(file.module.id)
                 guard file.fileURL.isFileURL,
                       file.fileURL.deletingLastPathComponent().standardizedFileURL.path == modules else {
+                    if file.module.kind == .translation { unavailable.insert(id) }
                     PhoneLibrary.logger.error("Skipped installed module outside Modules")
                     continue
                 }
-                let id = LampExactID(file.module.id)
                 if file.module.kind != .translation { otherKinds.insert(id) }
                 do {
                     var location = try Location(file: file, library: library)
@@ -123,7 +126,7 @@ final class PhoneLibrary: Sendable {
                 } catch {
                     // A file disappearing between enumeration and stat is
                     // also an incomplete catalog, not proof of removal.
-                    if file.module.kind == .translation { unavailable.insert(LampExactID(file.module.id)) }
+                    if file.module.kind == .translation { unavailable.insert(id) }
                     let reason = PhoneLibrary.errorCase(error)
                     PhoneLibrary.logger.error("Skipped installed module: \(reason, privacy: .public)")
                 }
@@ -185,7 +188,7 @@ final class PhoneLibrary: Sendable {
         let rows: [LampExactID: TranslationSummary]
         let unavailable: Set<LampExactID>?
         fileprivate let otherKinds: Set<LampExactID>
-        fileprivate let probe: (@Sendable (String) throws -> Bool)?
+        fileprivate let probe: @Sendable (String) throws -> Bool
         fileprivate let absence: OSAllocatedUnfairLock<[LampExactID: Bool]>
         fileprivate let firstLoad: DispatchGroup?
 
@@ -199,11 +202,9 @@ final class PhoneLibrary: Sendable {
             return provesAbsence(id) ? .absent : .unknown
         }
 
-        /// Only for IDs missing from both translation sets. Until core can
-        /// distinguish ENOENT from a failed stat, a published inventory is
-        /// the only evidence available. Keep conversion off in that mode.
+        /// A database omitted from the inventory may still exist. Only a
+        /// different listed kind or a definitive miss proves absence.
         private func provesAbsence(_ id: LampExactID) -> Bool {
-            guard let probe else { return unavailable != nil }
             if otherKinds.contains(id) { return true }
             return absence.withLock { memo in
                 if let known = memo[id] { return known }
