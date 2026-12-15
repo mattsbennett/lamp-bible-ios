@@ -64,19 +64,33 @@ enum LibraryConversionPreflight {
         let source = librarySource(for: settings)
         let backend = source == nil ? SyncBackend.none : settings.backend
         var remaining = kinds + PersonalConversionPreflight.kinds
+        var claimed: Set<ModuleType> = []
+
+        func logKinds(_ kinds: [ModuleType], unclaimed: (ModuleType, UInt64) -> Void) {
+            let elapsed = milliseconds
+            for kind in kinds {
+                guard claimed.contains(kind) else {
+                    unclaimed(kind, elapsed)
+                    continue
+                }
+                let line = "LIBRARY PREFLIGHT \(kind.rawValue) claimed source=\(backend.rawValue) ms=\(elapsed)"
+                stdout(line)
+                log(LogLine(publicText: line))
+            }
+        }
+
         do {
             let database = try ModuleDatabase(readOnlyAt: modules)
+            claimed = Set(remaining.filter(database.isClaimed))
             let inputs = try Inputs(database, source: source)
-            let reports = try read(database, inputs: inputs, availableBytes: availableBytes(modules))
-            let elapsed = milliseconds
-            for report in reports {
-                report.log(backend: backend, milliseconds: elapsed, stdout: stdout, to: log)
+            let reports = try read(database, inputs: inputs, availableBytes: availableBytes(modules), excluding: claimed)
+            logKinds(kinds) { kind, elapsed in
+                reports.first { $0.kind == kind }?.log(backend: backend, milliseconds: elapsed, stdout: stdout, to: log)
             }
             remaining = PersonalConversionPreflight.kinds
-            let personal = try PersonalConversionPreflight.read(database, inputs: inputs)
-            let total = milliseconds
-            for report in personal {
-                report.log(backend: backend, milliseconds: total, stdout: stdout, to: log)
+            let personal = try PersonalConversionPreflight.read(database, inputs: inputs, excluding: claimed)
+            logKinds(remaining) { kind, elapsed in
+                personal.first { $0.kind == kind }?.log(backend: backend, milliseconds: elapsed, stdout: stdout, to: log)
             }
             // XCTest's host shares the app's stores and scratch directory.
             // Only explicit fixture runs should rehearse a conversion there.
@@ -84,9 +98,8 @@ enum LibraryConversionPreflight {
             return PersonalConversionDryRun(database: database, reports: personal)
         } catch {
             // The error and the record source can both contain the endpoint.
-            let elapsed = milliseconds
             let failure = field(String(describing: type(of: error)))
-            for kind in remaining {
+            logKinds(remaining) { kind, elapsed in
                 let line = "LIBRARY PREFLIGHT \(kind.rawValue) readFailed=\(failure) source=\(backend.rawValue) ms=\(elapsed)"
                 log(LogLine(publicText: line))
             }
@@ -278,11 +291,12 @@ enum LibraryConversionPreflight {
     }
 
     private static func read(
-        _ database: ModuleDatabase, kind requested: ModuleType? = nil, inputs: Inputs, availableBytes: Int64?
+        _ database: ModuleDatabase, kind requested: ModuleType? = nil, inputs: Inputs, availableBytes: Int64?,
+        excluding claimed: Set<ModuleType> = []
     ) throws -> [Report] {
-        let selected = kinds.filter { requested == nil || $0 == requested }
+        let selected = kinds.filter { !claimed.contains($0) && (requested == nil || $0 == requested) }
         var installed: [ModuleType: [LampExactID: String]] = [:]
-        for (kind, id, file, _) in try PhonePassLibrary.installedReadOnlyModules(in: database, claims: []) where selected.contains(kind) {
+        for (kind, id, file, _) in try PhonePassLibrary.installedReadOnlyModules(in: database, claims: claimed) where selected.contains(kind) {
             installed[kind, default: [:]][LampExactID(id)] = file
         }
         return try database.read { db in

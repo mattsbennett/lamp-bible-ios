@@ -18922,6 +18922,34 @@ final class LibraryConversionPreflightTests: XCTestCase {
         XCTAssertEqual(Preflight.librarySource(for: webdav), source)
     }
 
+    private func launchClaiming(_ kind: ModuleType) throws -> [String] {
+        let store = try UserModulesFixture.make(in: self)
+        try store.write { db in
+            try db.execute(sql: "INSERT INTO library_claims VALUES (?, 1)", arguments: [kind.rawValue])
+        }
+        var printed: [String] = []
+        var logged: [Preflight.LogLine] = []
+        Preflight.atLaunch(modules: store.fileURL, settings: webdav, availableBytes: { _ in .max },
+                           stdout: { printed.append($0) }, log: { logged.append($0) })
+        let prefix = "LIBRARY PREFLIGHT \(kind.rawValue) "
+        let lines = logged.filter { $0.publicText.hasPrefix(prefix) }
+        let summary = try XCTUnwrap(lines.first?.publicText)
+        XCTAssertNotNil(summary.range(of: #"^\#(prefix)claimed source=webdav ms=\d+$"#, options: .regularExpression), summary)
+        XCTAssertEqual(lines, [.init(publicText: summary)])
+        XCTAssertEqual(printed.filter { $0.hasPrefix(prefix) }, [summary])
+        return logged.map(\.publicText)
+    }
+
+    func testLaunchReportsOnlyClaimForClaimedQuiz() async throws {
+        let lines = try launchClaiming(.quiz)
+        XCTAssertTrue(lines.contains { $0.hasPrefix("LIBRARY PREFLIGHT plan count=1 neededBytes=")
+            && $0.contains(" blockers=") && $0.contains(" source=webdav ms=") })
+    }
+
+    func testLaunchReportsOnlyClaimForClaimedHighlights() async throws {
+        _ = try launchClaiming(.highlights)
+    }
+
     func testLaunchUsesActiveEndpointAndReportsTemporaryBlockers() throws {
         let store = try UserModulesFixture.make(in: self)
         try store.write { db in

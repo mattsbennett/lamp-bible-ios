@@ -136,7 +136,11 @@ enum PersonalConversionPreflight {
         try read(database, inputs: Launch.Inputs(database, source: source))
     }
 
-    static func read(_ database: ModuleDatabase, inputs: Launch.Inputs, kind requested: ModuleType? = nil) throws -> [Report] {
+    static func read(
+        _ database: ModuleDatabase, inputs: Launch.Inputs, kind requested: ModuleType? = nil,
+        excluding claimed: Set<ModuleType> = []
+    ) throws -> [Report] {
+        let selected = kinds.filter { !claimed.contains($0) && (requested == nil || requested == $0) }
         let installed = database.phone.installedModuleFiles
         return try database.read { db in
             let rows = try ConversionInventory.registryOwners(in: db)
@@ -150,7 +154,7 @@ enum PersonalConversionPreflight {
             for row in rows { register(row["id"], row["type"]) }
             for file in installed ?? [] { register(file.module.id, file.module.kind.rawValue) }
 
-            return try kinds.filter { requested == nil || requested == $0 }.map { kind in
+            return try selected.map { kind in
                 var report = Report(kind: kind, common: inputs.common, installedUnknown: installed == nil)
                 var pictures = Pictures(database: database)
                 var seen = Set<LampExactID>()
