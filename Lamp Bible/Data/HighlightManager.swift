@@ -60,6 +60,9 @@ class HighlightManager: ObservableObject {
 
     // MARK: - Private State
 
+    @Published var writeFailure: String?
+    private(set) var writeTail: Task<Void, Never>?
+    private var provisionalID: Int64 = 0
     private var passage = HighlightStore.Passage()
     private var shownChapters: [Chapter] = []
     private var loadGeneration = 0
@@ -89,6 +92,10 @@ class HighlightManager: ObservableObject {
     private func scheduleSync(setId: String?) {
         guard isAppDatabase, let setId else { return }
 
+        if store.claimed {
+            Task { await ModuleSyncManager.shared.scheduleLibraryPass() }
+            return
+        }
         if let set = availableSets.first(where: { LampExactID.same($0.id, setId) }) {
             debounce(moduleId: set.moduleId)
         } else {
@@ -170,7 +177,12 @@ class HighlightManager: ObservableObject {
             let external = externalGeneration
             let result: Result<HighlightStore.Passage, Error>
             do {
-                result = .success(try await store.passage(translation: translationId, chapters: chapters))
+                await writeTail?.value
+                let start = DispatchTime.now().uptimeNanoseconds
+                let loaded = try await store.passage(translation: translationId, chapters: chapters)
+                let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+                print("[HighlightManager] \(loaded.storeName) passage read \(String(format: "%.2f", ms)) ms")
+                result = .success(loaded)
             } catch {
                 result = .failure(error)
             }
@@ -235,8 +247,7 @@ class HighlightManager: ObservableObject {
 
     func changeTheme(_ theme: HighlightTheme, removing: Bool = false) {
         do {
-            if removing { try store.deleteTheme(id: theme.id) }
-            else { try store.saveTheme(theme) }
+            try persist(.theme(theme, removing: removing))
         } catch {
             print("[HighlightManager] Could not change theme: \(error)")
             return
@@ -248,7 +259,7 @@ class HighlightManager: ObservableObject {
         if !removing { entries.append(theme) }
         passage.themes[key] = entries.sorted { ($0.style, $0.color) < ($1.style, $1.color) }
         themesChanged()
-        guard isAppDatabase else { return }
+        guard isAppDatabase, !store.claimed else { return }
         Task {
             do {
                 if let set = try await store.set(id: theme.setId) {
@@ -310,6 +321,7 @@ class HighlightManager: ObservableObject {
 
     /// Delete a highlight set
     func deleteHighlightSet(id: String) async throws {
+        await writeTail?.value
         guard let set = try await store.deleteSet(id: id) else { return }
         let moduleId = set.moduleId
         localGeneration &+= 1
@@ -321,7 +333,7 @@ class HighlightManager: ObservableObject {
         if LampExactID.same(activeSetId, id) { selectSet(availableSets.first?.id) }
 
         // Out of the library: a tombstone the next pass carries to every device.
-        if isAppDatabase {
+        if isAppDatabase, !moduleId.isEmpty {
             await ModuleSyncManager.shared.removeFromLibrary(
                 type: .highlights, moduleId: moduleId,
                 storage: ModuleSyncManager.shared.getStorage()
@@ -433,14 +445,48 @@ class HighlightManager: ObservableObject {
             color: color
         )
 
-        // Save and get back the entry with assigned ID
-        highlight = try store.save(highlight)
+        if let saved = try persist(.add(highlight))?.saved {
+            highlight = saved
+        } else {
+            provisionalID -= 1
+            highlight.id = provisionalID
+        }
 
         edit(setId: setId, ref: ref) { $0.append(highlight) }
 
-        // Schedule sync
-        scheduleSync(setId: highlight.setId)
         return highlight
+    }
+
+    /// A tap draws before this turn ends. A later read waits for all
+    /// edits already submitted, even if the reader has since moved.
+    @discardableResult
+    private func persist(_ edit: HighlightStore.Edit) throws -> HighlightStore.Written? {
+        if let written = try store.writeHere(edit) {
+            if case .theme = edit { return written }
+            scheduleSync(setId: edit.setID)
+            return written
+        }
+        writeTail = Task { [writeTail] in
+            await writeTail?.value
+            do {
+                try await store.writeLibrary(edit)
+                scheduleSync(setId: edit.setID)
+            } catch {
+                let message = switch edit {
+                case .add: "Couldn’t save the highlight."
+                case .remove: "Couldn’t remove the highlight."
+                case .move: "Couldn’t move the highlight."
+                case .clear: "Couldn’t clear the highlights."
+                case .theme: "Couldn’t change the theme."
+                }
+                writeFailure = "\(message) \(error.localizedDescription)"
+                localGeneration &+= 1
+                // A reload waits for the tail, so it must run outside this task.
+                needsReload = true
+                if !loading { scheduleReload() }
+            }
+        }
+        return nil
     }
 
     private func edit(setId: String, ref: Int, _ change: (inout [HighlightEntry]) -> Void) {
@@ -471,6 +517,7 @@ class HighlightManager: ObservableObject {
             if let rows = cachedMarks(for: target, refs: refs) { return rows }
             let local = localGeneration
             let external = externalGeneration
+            await writeTail?.value
             let rows = try await store.marks(setId: setId, refs: Set(refs))
             if !shouldRestart(local: local, external: external, remaining: &remaining) { return rows }
         }
@@ -533,36 +580,45 @@ class HighlightManager: ObservableObject {
         }
     }
 
-    func removeSearchHit(id: Int64, setId: String) async throws -> Bool {
-        guard let entry = try await store.removeSearchHit(id: id, setId: setId) else { return false }
-        edit(setId: entry.setId, ref: entry.ref) { $0.removeAll { $0.id == id } }
-        scheduleSync(setId: entry.setId)
-        return true
+    func removeSearchHit(_ entry: HighlightEntry, setId: String) async throws -> Bool {
+        guard LampExactID.same(entry.setId, setId) else { return false }
+        let removal = Task { [writeTail] in
+            await writeTail?.value
+            guard try await store.removeSearchHit(entry) else { return false }
+            edit(setId: entry.setId, ref: entry.ref) { entries in
+                if let index = entries.firstIndex(where: { $0.key == entry.key }) { entries.remove(at: index) }
+            }
+            scheduleSync(setId: entry.setId)
+            return true
+        }
+        writeTail = Task { _ = await removal.result }
+        return try await removal.value
     }
 
     func removeHighlight(_ highlight: HighlightEntry) throws {
         guard let id = highlight.id else { return }
-        try store.remove(highlight)
-        edit(setId: highlight.setId, ref: highlight.ref) { $0.removeAll { $0.id == id } }
-        scheduleSync(setId: highlight.setId)
+        let queued = try persist(.remove(highlight)) == nil
+        edit(setId: highlight.setId, ref: highlight.ref) { entries in
+            if let index = entries.firstIndex(where: { queued ? $0.key == highlight.key : $0.id == id }) {
+                entries.remove(at: index)
+            }
+        }
     }
 
     func updateHighlight(_ highlight: HighlightEntry, newSc: Int, newEc: Int) throws {
         guard let id = highlight.id else { return }
-        try store.update(highlight, sc: newSc, ec: newEc)
+        let queued = try persist(.move(highlight, newSc, newEc)) == nil
         edit(setId: highlight.setId, ref: highlight.ref) { entries in
-            guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
+            guard let index = entries.firstIndex(where: { queued ? $0.key == highlight.key : $0.id == id }) else { return }
             entries[index].sc = newSc
             entries[index].ec = newEc
         }
-        scheduleSync(setId: highlight.setId)
     }
 
     func removeHighlightsForVerse(ref: Int) throws {
         guard let setId = activeSetId else { return }
-        try store.remove(setId: setId, ref: ref)
+        try persist(.clear(setId, ref))
         edit(setId: setId, ref: ref) { $0.removeAll() }
-        scheduleSync(setId: setId)
     }
 
     /// Toggle highlight mode

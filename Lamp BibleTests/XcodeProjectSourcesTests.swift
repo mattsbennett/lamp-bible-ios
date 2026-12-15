@@ -126,6 +126,55 @@ final class XcodeProjectSourcesTests: XCTestCase {
         }
     }
 
+    /// Pin the remaining sync calls by owner, method and count. This
+    /// checks call sites, not control flow inside a permitted function.
+    func testHighlightsStayBehindTheStore() throws {
+        let allowed = Set([
+            "HighlightStore", "ModuleDatabase", "LibraryConversion", "PersonalConversionDryRun",
+            "Sync/PersonalConversionPreflight", "Sync/LibraryConversionPreflight"
+        ].map { "Lamp Bible/Data/\($0).swift" })
+        let calls = [
+            #"get(?:All)?Highlight(?:Sets?|Themes?|Count)?|getAllHighlights|getUniqueHighlightColors"#,
+            #"saveHighlight(?:Set|Theme)?|renameHighlightSets|importHighlight(?:s|Themes)"#,
+            #"delete(?:All)?Highlight(?:Set|s|Themes?)?|updateHighlightSetModified|removeHighlightModulesWithoutSets"#,
+            #"moveHighlightLedgerKeys|flattenedHighlightSetNames|nameHighlightSetsAsTheMacDoes"#,
+            // The manager has similarly named methods with different labels.
+            #"getHighlights(?=\s*\(\s*setId:)|updateHighlight(?=\s*\(\s*id:)"#,
+            #"createHighlightSet(?=\s*\([^)]*\bmodule:)"#,
+            #"highlightSets(?=\s*\(\s*forTranslation:)|highlights(?=\s*\(\s*setIDs:)"#
+        ].joined(separator: "|")
+        let pattern = #"\bfunc\s+(\w+)\s*\(|\.\s*(\#(calls))\s*\("#
+        var sites: [String: Int] = [:]
+        for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
+            let path = String(file.path.dropFirst(repositoryRoot.path.count + 1))
+            if allowed.contains(path) { continue }
+            let source = try String(contentsOf: file, encoding: .utf8)
+            guard source.contains("Highlight") || source.contains("highlight") else { continue }
+            var code = try strippingTrivia(source)
+            if path.hasPrefix("Lamp Bible/View/") {
+                if path == "Lamp Bible/View/HighlightSetPickerView.swift" {
+                    code = code.replacingOccurrences(of: "highlightManager.deleteHighlightSet(", with: "managerDelete(")
+                }
+                let direct = #"\bModuleDatabase\s*\.\s*shared\s*\.\s*\w*[Hh]ighlight\w*\s*\("#
+                XCTAssertTrue(try capture(direct, in: code).isEmpty, path)
+            }
+            var owner = ""
+            for match in try capture(pattern, in: code) {
+                if !match[1].isEmpty { owner = match[1] }
+                else { sites["\(path):\(owner).\(match[2])", default: 0] += 1 }
+            }
+        }
+        XCTAssertEqual(sites, [
+            "Lamp Bible/Data/ModuleSyncManager.swift:copyModuleRows.getHighlightSets": 2,
+            "Lamp Bible/Data/ModuleSyncManager.swift:exportHighlightModuleToSQLite.getHighlightSets": 1,
+            "Lamp Bible/Data/ModuleSyncManager.swift:exportHighlightModuleToSQLite.getAllHighlights": 1,
+            "Lamp Bible/Data/ModuleSyncManager.swift:exportHighlightModuleToSQLite.getHighlightThemes": 1,
+            "Lamp Bible/Data/Sync/LibrarySyncPass.swift:gather.getHighlightSets": 2,
+            "Lamp Bible/Data/Sync/LibrarySyncPass.swift:installModule.getHighlightSets": 2,
+            "Lamp Bible/Data/Sync/LibrarySyncPass.swift:settleEmptiedHighlightModules.removeHighlightModulesWithoutSets": 1
+        ])
+    }
+
     func testPersonalPassAndErasureBoundaries() throws {
         var erasers: [String] = []
         for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {

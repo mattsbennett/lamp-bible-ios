@@ -31,8 +31,8 @@ struct ModuleSearchResult: Identifiable {
     var strongsKey: String? = nil
     var highlightColor: String? = nil  // Hex color for highlight results
     var highlightStyle: HighlightStyle? = nil  // Style for highlight results
-    /// A highlight result's own row, in the set `moduleId` names.
-    var highlightId: Int64? = nil
+    /// A hit can outlive the database that numbered it.
+    var highlight: HighlightEntry?
     /// A highlight's own translation, which its offsets count into.
     var translationId: String? = nil
     /// Whether the result's text holds the query's words together, which
@@ -206,7 +206,7 @@ class ModuleSearch {
     // MARK: - Available Modules
 
     /// Get all searchable modules for filter UI
-    func getSearchableModules() -> [SearchableModule] {
+    func getSearchableModules(highlights: HighlightStore.SearchSource? = nil) -> [SearchableModule] {
         var modules: [SearchableModule] = []
 
         // Bundled dictionaries, as the bundle lists them - grouped by language
@@ -330,7 +330,7 @@ class ModuleSearch {
 
         // Highlight sets
         do {
-            let highlightSets = try database.getAllHighlightSets()
+            let highlightSets = try (highlights ?? HighlightStore(database: database).oldSearchSource(includeMarks: false)).sets
             for set in highlightSets {
                 modules.append(SearchableModule(
                     id: set.id,
@@ -383,15 +383,11 @@ class ModuleSearch {
 
     /// Get all unique highlight colors used across all highlight sets
     /// Returns default colors plus any custom colors found in highlights
-    func getAllHighlightColors() -> [HighlightColor] {
+    func getAllHighlightColors(_ source: HighlightStore.SearchSource) -> [HighlightColor] {
         var colors = Set(HighlightColor.defaultColors.map { $0.hex })
 
         // Add any custom colors from existing highlights
-        if let customHexes = try? database.getUniqueHighlightColors() {
-            for hex in customHexes {
-                colors.insert(hex.uppercased())
-            }
-        }
+        for hex in source.colors { colors.insert(hex.uppercased()) }
 
         // Return sorted by default order first, then custom colors
         let defaultHexes = Set(HighlightColor.defaultColors.map { $0.hex })
@@ -414,7 +410,8 @@ class ModuleSearch {
     /// core gathers and shares the Mac's (`LampModuleSearch.gather`): each
     /// kind's best, so a common word's verses can't take every place, and the
     /// kinds that had more than they kept.
-    func searchByKind(query: String, filter: ModuleSearchFilter = .default, limit: Int = 50) throws -> ModuleSearchPage {
+    func searchByKind(query: String, filter: ModuleSearchFilter = .default, limit: Int = 50,
+                      highlights: HighlightStore.SearchSource? = nil) throws -> ModuleSearchPage {
         let request = Self.request(query: query, filter: filter)
         // A failed highlight read belongs in the warning, but only a
         // failed Scripture search can suppress the preferred result and history.
@@ -464,7 +461,7 @@ class ModuleSearch {
         let perKind = limit + 1
         guard let found = try LampModuleSearch.gather(
             request, perKind: perKind,
-            from: sources(query: query, request: request, filter: filter, translations: translations,
+            from: sources(query: query, request: request, filter: filter, highlights: highlights, translations: translations,
                           unsearched: unsearched, missedHighlight: { missedHighlights.insert(LampExactID($0)) })
         ) else { return ModuleSearchPage(results: [], moreIn: []) }
         var page = try Self.rankedPage(found, limit: limit, perKind: perKind)
@@ -593,6 +590,7 @@ class ModuleSearch {
         query: String,
         request: LampModuleSearchRequest,
         filter: ModuleSearchFilter,
+        highlights: HighlightStore.SearchSource?,
         translations: @escaping () throws -> [String],
         unsearched: @escaping (String) -> Void,
         missedHighlight: @escaping (String) -> Void
@@ -651,7 +649,7 @@ class ModuleSearch {
                 return results
             },
             plans: { limit in try self.searchPlans(query: query, filter: filter, limit: limit) },
-            highlights: { limit in try self.searchHighlights(query: query, filter: filter, limit: limit, unsearched: missedHighlight) }
+            highlights: { limit in try self.searchHighlights(source: highlights, query: query, filter: filter, limit: limit, unsearched: missedHighlight) }
         )
     }
 
@@ -1330,15 +1328,18 @@ class ModuleSearch {
 
     /// Search highlights - either by verse text or by color only
     private func searchHighlights(
-        query: String, filter: ModuleSearchFilter, limit: Int, unsearched: (String) -> Void
+        source: HighlightStore.SearchSource?, query: String, filter: ModuleSearchFilter, limit: Int,
+        unsearched: (String) -> Void
     ) throws -> [ModuleSearchResult] {
-        // Get highlight sets to search
-        let allSets = try database.getAllHighlightSets()
-        var setsToSearch: [HighlightSet] = allSets
-
-        // Filter by module IDs (highlight set IDs)
+        let snapshot = try source ?? HighlightStore(database: database).oldSearchSource()
+        guard !snapshot.failed else {
+            unsearched(TranslationSearchPage.library)
+            return []
+        }
+        var setsToSearch = snapshot.sets
         if let moduleIds = filter.moduleIds {
-            setsToSearch = setsToSearch.filter { moduleIds.contains($0.id) }
+            let wanted = Set(moduleIds.map(LampExactID.init))
+            setsToSearch = setsToSearch.filter { wanted.contains(LampExactID($0.id)) }
         }
 
         // Filter by translation IDs (for color search filtering by translation)
@@ -1358,20 +1359,8 @@ class ModuleSearch {
         // colour alone keeps this order.
         let searchQuery = LampSearchQuery(query)
         let hasTextQuery = !searchQuery.isEmpty && !searchQuery.plainText.isEmpty
-        var sets: [(id: String, highlights: [LampVerseHighlight])] = []
-        for set in setsToSearch {
-            let highlights = try database.getAllHighlights(setId: set.id)
-            sets.append((set.id, highlights.compactMap { entry in
-                entry.id.map { id in
-                    LampVerseHighlight(
-                        id: id, setID: set.id, translationID: set.translationId, reference: entry.ref,
-                        startOffset: entry.sc, endOffset: entry.ec,
-                        style: LampHighlightStyle(rawValue: entry.style) ?? .highlight, color: entry.color
-                    )
-                }
-            }))
-        }
-        let names = Dictionary(setsToSearch.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+        let sets = setsToSearch.map { (id: $0.id, highlights: snapshot.marks[LampExactID($0.id)] ?? []) }
+        let names = Dictionary(uniqueKeysWithValues: setsToSearch.map { (LampExactID($0.id), $0.name) })
         let hits = try LampModuleSearch.highlights(
             in: sets, query: hasTextQuery ? searchQuery : nil, colors: filter.highlightColors,
             styles: filter.highlightStyles, themes: filter.highlightThemes,
@@ -1393,7 +1382,7 @@ class ModuleSearch {
             var result = ModuleSearchResult(
                 id: "highlight-\(hit.setID)-\(highlight.id)",
                 moduleId: hit.setID,
-                moduleName: names[hit.setID] ?? hit.setID,
+                moduleName: names[LampExactID(hit.setID)] ?? hit.setID,
                 moduleType: .highlights,
                 title: "\(bookName) \(chapter):\(verse)",
                 // The verse, its highlighted words marked for styling, as core
@@ -1407,7 +1396,9 @@ class ModuleSearch {
             )
             result.highlightColor = LampHighlightSearch.normalizedColor(highlight.color)
             result.highlightStyle = HighlightStyle(highlight.style)
-            result.highlightId = highlight.id
+            var entry = HighlightEntry(highlight)
+            if let stored = snapshot.unknownStyles[highlight.id] { entry.style = stored }
+            result.highlight = entry
             // Stored as the translation's first ID: as installed.
             result.translationId = translationDb.held(highlight.translationID)
             result.holdsPhrase = hit.holdsPhrase

@@ -133,6 +133,7 @@ struct HighlightSetDisplay: Identifiable {
     let module: Module
     let translationName: String
     let highlightCount: Int
+    var librarySetID: String? = nil
 }
 
 // MARK: - Display Module (unified wrapper for bundled and user modules)
@@ -268,8 +269,8 @@ enum ModuleListRow: Identifiable {
         case .module(let module):
             return module.deletion.map { [$0] } ?? []
         case .highlight(let set):
-            // Deleting the owning module cascades to its sets and highlights.
-            return [.init(type: .highlights, moduleID: set.module.id, name: set.set.name)]
+            return [.init(type: .highlights, moduleID: set.module.id, name: set.set.name,
+                          librarySetID: set.librarySetID)]
         case .dictionaries(let group):
             return group.modules.compactMap(\.deletion)
         case .commentaries(let group):
@@ -437,9 +438,15 @@ struct ModuleDeletion: Sendable {
     let moduleID: String
     let name: String
 
+    var librarySetID: String? = nil
+
     static func distinct(_ targets: [Self]) -> [Self] {
+        var sets = Set<LampExactID>()
         var seen: [ModuleType: Set<LampExactID>] = [:]
-        return targets.filter { seen[$0.type, default: []].insert(LampExactID($0.moduleID)).inserted }
+        return targets.filter { target in
+            if let id = target.librarySetID { return sets.insert(LampExactID(id)).inserted }
+            return seen[target.type, default: []].insert(LampExactID(target.moduleID)).inserted
+        }
     }
 
     static func run(_ targets: [Self], delete: (Self) async throws -> Void) async -> [String] {
@@ -457,10 +464,10 @@ struct ModuleDeletion: Sendable {
     /// Shared by the row menus and the selection. The caller reloads once
     /// after the last target. Only the storage lookup needs the main actor.
     fileprivate func perform() async throws {
-        try await perform(in: .shared) {
+        try await perform(in: .shared, removedID: { moduleID in
             let sync = ModuleSyncManager.shared
             await sync.removeFromLibrary(type: type, moduleId: moduleID, storage: await sync.getStorage())
-        }
+        })
     }
 
     func wasDefault(_ stored: String, in translations: TranslationDatabase) -> Bool {
@@ -470,6 +477,10 @@ struct ModuleDeletion: Sendable {
     }
 
     func perform(in database: ModuleDatabase, removed: () async -> Void) async throws {
+        try await perform(in: database, removedID: { _ in await removed() })
+    }
+
+    private func perform(in database: ModuleDatabase, removedID: (String) async -> Void) async throws {
         try database.conversionGate.beginEdit(type)
         defer { database.conversionGate.endEdit(type) }
         switch type {
@@ -493,11 +504,20 @@ struct ModuleDeletion: Sendable {
                     }
                 }
             }
-        case .highlights, .commentary, .dictionary, .book, .notes, .devotional, .quiz:
+        case .highlights:
+            let store = HighlightStore(database: database)
+            if let librarySetID {
+                // Only the current publication path, if any, can go to sync.
+                guard let deleted = try await store.deleteSet(id: librarySetID) else {
+                    throw ModuleSyncError.moduleNotFound(librarySetID)
+                }
+                if !deleted.moduleId.isEmpty { await removedID(deleted.moduleId) }
+                return
+            }
+            try await store.deleteModule(id: moduleID)
+        case .commentary, .dictionary, .book, .notes, .devotional, .quiz:
             if database.isClaimed(type) {
                 try await database.phone.remove(moduleID: moduleID, kind: type)
-            } else if type == .highlights {
-                try database.deleteModule(id: moduleID)
             } else if type == .quiz {
                 throw ModuleSyncError.moduleNotEditable(moduleID)
             } else {
@@ -505,7 +525,7 @@ struct ModuleDeletion: Sendable {
                 try database.deleteModuleAndEntries(id: moduleID)
             }
         }
-        await removed()
+        await removedID(moduleID)
     }
 }
 
@@ -564,7 +584,13 @@ struct ModuleManagerView: View {
     @State private var showingCreateModule: Bool = false
 
     // Edit module metadata
-    @State private var moduleToEdit: Module? = nil
+    private struct MetadataEdit: Identifiable {
+        let module: Module
+        var librarySetID: String? = nil
+        var id: LampExactID { LampExactID(librarySetID ?? module.id) }
+    }
+
+    @State private var moduleToEdit: MetadataEdit?
 
     /// Says an import finished, which otherwise showed only as a new row.
     @State private var toast: LampToast? = nil
@@ -1090,9 +1116,9 @@ struct ModuleManagerView: View {
         .fullScreenCover(item: $selectedBookModule) { module in
             BookModuleView(moduleId: module.id)
         }
-        .sheet(item: $moduleToEdit) { module in
-            ModuleEditSheet(module: module) { updatedModule in
-                Task { await saveModuleMetadata(updatedModule) }
+        .sheet(item: $moduleToEdit) { edit in
+            ModuleEditSheet(module: edit.module) { updatedModule in
+                Task { await saveModuleMetadata(updatedModule, librarySetID: edit.librarySetID) }
             }
         }
     }
@@ -1116,7 +1142,7 @@ struct ModuleManagerView: View {
         case .highlight(let set):
             HighlightSetModuleRow(
                 highlightSet: set,
-                onEdit: { moduleToEdit = set.module },
+                onEdit: { moduleToEdit = MetadataEdit(module: set.module, librarySetID: set.librarySetID) },
                 onDelete: { delete(row.deletions) },
                 missing: missing(.highlights, set.module.id),
                 selection: check
@@ -1166,7 +1192,7 @@ struct ModuleManagerView: View {
             missing: displayModule.isBundled ? nil : missing(displayModule.type, ModuleInfo.moduleID(of: displayModule)),
             onEdit: (displayModule.isEditable && !displayModule.isBundled) ? {
                 if let userModule = displayModule.userModule {
-                    moduleToEdit = userModule
+                    moduleToEdit = MetadataEdit(module: userModule)
                 }
             } : nil,
             onMarkdownExport: displayModule.isBundled ? nil : {
@@ -1220,7 +1246,7 @@ struct ModuleManagerView: View {
         let storage = SyncCoordinator.shared.activeStorage
         libraryRead?.cancel()
         let read = Task.detached(priority: .userInitiated) {
-            var snapshot = Self.readLibrary(database: database)
+            var snapshot = await Self.readLibrary(database: database)
             snapshot.missing = MissingModule.index(missing, moduleIDs: missingIDs, storage: storage)
             return snapshot
         }
@@ -1234,7 +1260,7 @@ struct ModuleManagerView: View {
         isLoading = false
     }
 
-    private nonisolated static func readLibrary(database: ModuleDatabase) -> ModuleLibrarySnapshot {
+    private nonisolated static func readLibrary(database: ModuleDatabase) async -> ModuleLibrarySnapshot {
         var snapshot = ModuleLibrarySnapshot()
         var allModules: [DisplayModule] = []
 
@@ -1494,11 +1520,8 @@ struct ModuleManagerView: View {
         // Load highlight sets with translation info
         var allHighlightSets: [HighlightSetDisplay] = []
         do {
-            let sets = try database.getAllHighlightSets()
-            for set in sets {
-                // Get the module for this highlight set
-                guard let module = try database.registry.getModule(id: set.moduleId) else { continue }
-
+            for row in try await HighlightStore(database: database).listing() {
+                let set = row.set
                 // Get translation name
                 let translationName: String
                 if let translation = try? TranslationDatabase.shared.getTranslation(id: set.translationId) {
@@ -1507,15 +1530,13 @@ struct ModuleManagerView: View {
                     translationName = set.translationId
                 }
 
-                // Get highlight count
-                let count = (try? database.getHighlightCount(setId: set.id)) ?? 0
-
                 allHighlightSets.append(HighlightSetDisplay(
                     id: set.id,
                     set: set,
-                    module: module,
+                    module: row.module,
                     translationName: translationName,
-                    highlightCount: count
+                    highlightCount: row.count,
+                    librarySetID: row.librarySetID
                 ))
             }
         } catch {
@@ -1589,20 +1610,18 @@ struct ModuleManagerView: View {
         }
     }
 
-    private func saveModuleMetadata(_ module: Module) async {
+    private func saveModuleMetadata(_ module: Module, librarySetID: String?) async {
         do {
             print("[ModuleManager] Saving module metadata: id=\(module.id), name=\(module.name), description=\(module.description ?? "nil")")
 
-            // Save module metadata to database
-            try database.saveModule(module)
-
-            // If this is a highlights module, also update the highlight set name/description
             if module.type == .highlights {
-                try database.renameHighlightSets(forModule: module.id, name: module.name, description: module.description)
+                let store = HighlightStore(database: database)
+                try await store.rename(module, librarySetID: librarySetID)
+                try await store.sync(moduleID: module.id, using: syncManager)
+            } else {
+                try database.saveModule(module)
+                try await syncManager.exportModule(id: module.id)
             }
-
-            // Export to sync the updated metadata to cloud
-            try await syncManager.exportModule(id: module.id)
 
             await loadModules()
             print("[ModuleManager] Module metadata saved successfully")

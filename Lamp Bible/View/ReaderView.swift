@@ -4095,6 +4095,15 @@ struct ReaderView: View {
             load(update.map { fetch.renamed(to: $0) } ?? fetch,
                  navigation: loadState.reloadNavigation, refreshTranslation: true)
         }
+        // SplitReaderView embeds this reader too. Present the failure once.
+        .alert("Highlights", isPresented: Binding(
+            get: { highlightManager.writeFailure != nil },
+            set: { if !$0 { highlightManager.writeFailure = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(highlightManager.writeFailure ?? "")
+        }
         .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { notice in
             if LibraryModulesChange.types(in: notice).contains(.highlights) {
                 Task { await highlightManager.reloadAfterExternalChange() }

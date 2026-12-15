@@ -669,7 +669,8 @@ struct SearchView: View {
         let restoredMode = moduleSearchMode
         Task { @MainActor in
             let known = await Task.detached(priority: .userInitiated) {
-                Set(ModuleSearch.shared.getSearchableModules().map(\.id))
+                let source = await Self.highlightSource(includeMarks: false)
+                return Set(ModuleSearch.shared.getSearchableModules(highlights: source).map(\.id))
             }.value
             guard generation == restoreGeneration, moduleSearchText == restoredText,
                   searchScope == restoredScope, moduleSearchMode == restoredMode else { return }
@@ -1069,8 +1070,12 @@ struct SearchView: View {
         }
     }
 
-    /// The modules, tags and colours the filters offer: a dozen table reads,
-    /// and a pass over every highlight for its colour, so off the main actor.
+    @concurrent private nonisolated static func highlightSource(includeMarks: Bool) async -> HighlightStore.SearchSource {
+        do { return try await HighlightStore(database: .shared).searchSource(includeMarks: includeMarks) }
+        catch { return .init(failed: true) }
+    }
+
+    /// Load modules, tags, themes and distinct colours off the main actor.
     /// The filters keep what they had until the new lists arrive, and a load
     /// that a later one overtakes drops its result.
     private func loadFilterOptions() {
@@ -1078,12 +1083,17 @@ struct SearchView: View {
         let generation = filterLoadGeneration
         let moduleSearch = moduleSearch
         Task {
-            let (modules, tags, colors, marks) = await Task.detached(priority: .userInitiated) {
-                (
-                    moduleSearch.getSearchableModules(),
+            let (modules, tags, colors, marks, translations) = await Task.detached(priority: .userInitiated) {
+                let source = await Self.highlightSource(includeMarks: false)
+                let translations = (try? TranslationDatabase.shared.getAllTranslations()) ?? []
+                return (
+                    moduleSearch.getSearchableModules(highlights: source),
                     moduleSearch.getAllDevotionalTags(),
-                    moduleSearch.getAllHighlightColors(),
-                    HighlightMarkChoices.load()
+                    moduleSearch.getAllHighlightColors(source),
+                    HighlightMarkChoices.load(source),
+                    translations.filter { translation in
+                        source.sets.contains { LampTranslationID.sameTranslation($0.translationId, translation.id) }
+                    }
                 )
             }.value
             guard generation == filterLoadGeneration else { return }
@@ -1091,6 +1101,7 @@ struct SearchView: View {
             availableTags = tags
             availableHighlightColors = colors
             markChoices = marks
+            highlightTranslations = translations
         }
     }
 
@@ -1298,15 +1309,7 @@ struct SearchView: View {
     }
 
     /// Translations that have highlight sets
-    private var highlightTranslations: [TranslationModule] {
-        let highlightSets = (try? ModuleDatabase.shared.getAllHighlightSets()) ?? []
-        let translationIds = Set(highlightSets.map { $0.translationId })
-        let allTranslations = (try? TranslationDatabase.shared.getAllTranslations()) ?? []
-        // A set records its translation's first ID: either spelling counts.
-        return allTranslations.filter { translation in
-            translationIds.contains { LampTranslationID.sameTranslation($0, translation.id) }
-        }
-    }
+    @State private var highlightTranslations: [TranslationModule] = []
 
     // MARK: - Module Filter Section
 
@@ -1700,7 +1703,7 @@ struct SearchView: View {
         .id(result.id)
         .listRowSeparator(isLast ? .hidden : .visible, edges: .bottom)
         .swipeActions(edge: .trailing) {
-            if result.moduleType == .highlights, result.highlightId != nil {
+            if result.moduleType == .highlights, result.highlight != nil {
                 Button(role: .destructive) {
                     deleteHighlight(result)
                 } label: {
@@ -1710,17 +1713,16 @@ struct SearchView: View {
         }
     }
 
-    /// Removes a highlight found, as the reader removes one: only from a set
-    /// of the reader's own, and only the row that set holds under that ID,
-    /// so an ID from elsewhere can never take another highlight with it.
+    /// A hit can outlive a claim. Remove one copy by its stored key,
+    /// even if a refresh has since given that mark another row number.
     private func deleteHighlight(_ result: ModuleSearchResult) {
-        guard let id = result.highlightId else { return }
+        guard let entry = result.highlight else { return }
         Task {
             do {
-                guard try await HighlightManager.shared.removeSearchHit(id: id, setId: result.moduleId),
-                      moduleSearchResults.contains(where: { $0.id == result.id }) else { return }
+                guard try await HighlightManager.shared.removeSearchHit(entry, setId: result.moduleId),
+                      let index = moduleSearchResults.firstIndex(where: { $0.highlight?.key == entry.key }) else { return }
                 withAnimation {
-                    moduleSearchResults.removeAll { $0.id == result.id }
+                    moduleSearchResults.remove(at: index)
                     if totalResultCount > 0 { totalResultCount -= 1 }
                 }
                 // More were found than shown: the page is read again, so those
@@ -2054,7 +2056,10 @@ struct SearchView: View {
         let filterToSearch = filter
         let submitted = currentHistoryEntry
         let read = Task.detached(priority: .userInitiated) {
-            Result { try moduleSearch.searchByKind(query: searchQuery, filter: filterToSearch, limit: limit) }
+            let source = filterToSearch.types.contains(.highlights) ? await Self.highlightSource(includeMarks: true) : nil
+            return Result {
+                try moduleSearch.searchByKind(query: searchQuery, filter: filterToSearch, limit: limit, highlights: source)
+            }
         }
         let outcome = await withTaskCancellationHandler { await read.value } onCancel: { read.cancel() }
         guard !Task.isCancelled else { return }
@@ -4208,9 +4213,10 @@ private struct HighlightedVerseContent: View {
         let (highlightSetId, verseId) = (highlightSetId, verseId)
         let loaded = await Task.detached(priority: .userInitiated) { () -> (String?, [HighlightEntry])? in
             // Get the highlight set to find the translation
-            guard let set = try? ModuleDatabase.shared.getHighlightSet(id: highlightSetId) else { return nil }
+            let store = HighlightStore(database: .shared)
+            guard let set = try? await store.set(id: highlightSetId) else { return nil }
             let text = (try? TranslationDatabase.shared.getVerse(translationId: set.translationId, ref: verseId))?.text
-            let highlights = (try? ModuleDatabase.shared.getHighlights(setId: highlightSetId, ref: verseId)) ?? []
+            let highlights = (try? await store.marks(setId: highlightSetId, refs: [verseId])[verseId]) ?? []
             return (text, highlights)
         }.value
         guard !Task.isCancelled, let loaded else { return }

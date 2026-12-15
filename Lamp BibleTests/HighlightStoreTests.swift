@@ -1,5 +1,6 @@
 import Foundation
 import GRDB
+import LampCore
 import SwiftUI
 import LampModuleKit
 import XCTest
@@ -35,7 +36,7 @@ final class HighlightStoreTests: XCTestCase {
         }
     }
 
-    private func fixture() throws -> Probe {
+    nonisolated private func fixture() throws -> Probe {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         addTeardownBlock { try FileManager.default.removeItem(at: folder) }
@@ -363,11 +364,11 @@ final class HighlightStoreTests: XCTestCase {
         let store = try fixture()
         let manager = HighlightManager(database: store)
         await manager.loadHighlights(forChapters: [first], translation: "DEMO")
-        let id = try XCTUnwrap(manager.getHighlights(for: 1001001).first?.id)
-        let other = try await manager.removeSearchHit(id: id, setId: "b")
+        let entry = try XCTUnwrap(manager.getHighlights(for: 1001001).first)
+        let other = try await manager.removeSearchHit(entry, setId: "b")
         XCTAssertFalse(other)
         XCTAssertTrue(manager.hasHighlights(for: 1001001))
-        let removed = try await manager.removeSearchHit(id: id, setId: "a")
+        let removed = try await manager.removeSearchHit(entry, setId: "a")
         XCTAssertTrue(removed)
         XCTAssertFalse(manager.hasHighlights(for: 1001001))
         await manager.reloadAfterExternalChange()
@@ -420,5 +421,353 @@ final class HighlightStoreTests: XCTestCase {
         await pause.resume()
         await reading.value
         XCTAssertEqual(manager.getHighlights(for: 1001001).last?.id, try XCTUnwrap(mark.id))
+    }
+
+    private func flip(_ database: ModuleDatabase) async {
+        await LibraryConversion(database: database, phone: database.phone,
+                                support: database.documentsURL.appendingPathComponent("Support"),
+                                kinds: [.highlights]).run(nil)
+        XCTAssertTrue(database.isClaimed(.highlights))
+    }
+
+    private func frozen(_ database: ModuleDatabase) throws -> [[Row]] {
+        try database.read { db in
+            try ["modules", "highlight_sets", "highlights", "highlight_themes", "personal_sync_ledger"].map {
+                try Row.fetchAll(db, sql: "SELECT * FROM \($0) ORDER BY rowid")
+            }
+        }
+    }
+
+    func testClaimedEditsUseKeysAndLeaveOldTablesFrozen() async throws {
+        let (database, _) = try UserModulesFixture.personal(in: self)
+        await flip(database)
+        let before = try frozen(database)
+        let store = HighlightStore(database: database)
+        let manager = HighlightManager(database: database)
+        let ref = UserModulesFixture.verse
+        await manager.loadHighlights(forChapters: [first], translation: "HEB1")
+        manager.selectSet("verbs")
+        let entries = manager.getHighlights(for: ref)
+        XCTAssertEqual(entries.map(\.sc), [0, 7])
+        var stale = try XCTUnwrap(entries.first)
+        stale.id = entries.last?.id
+        try manager.removeHighlight(stale)
+        XCTAssertEqual(manager.getHighlights(for: ref).map(\.sc), [7])
+        try manager.updateHighlight(XCTUnwrap(entries.last), newSc: 8, newEc: 11)
+        let theme = HighlightTheme(setId: "verbs", color: .blue, style: .underlineDotted, name: "Blue")
+        manager.changeTheme(theme)
+        await manager.loadSetsForTranslation("HEB1", chapters: [first])
+        XCTAssertEqual(manager.getHighlights(for: ref).map(\.sc), [8])
+        XCTAssertTrue(manager.themes(for: "verbs").contains(theme))
+        manager.changeTheme(theme, removing: true)
+        try manager.removeHighlightsForVerse(ref: ref)
+        await manager.writeTail?.value
+        let rows = try await store.marks(setId: "verbs", refs: [ref])
+        XCTAssertTrue(rows[ref, default: []].isEmpty)
+        let again = try await store.passage(translation: "HEB1", chapters: [first])
+        XCTAssertFalse(again.themes[LampExactID("verbs"), default: []].contains(theme))
+        let made = try await manager.createHighlightSet(name: "New")
+        XCTAssertEqual(made.moduleId, "heb1-highlights")
+        let next = try await manager.createHighlightSet(name: "Next")
+        XCTAssertEqual(next.moduleId, "heb1-highlights-3")
+        try await manager.deleteHighlightSet(id: made.id)
+        let deleted = try await store.set(id: made.id)
+        XCTAssertNil(deleted)
+        XCTAssertNil(manager.writeFailure)
+        XCTAssertEqual(try frozen(database), before)
+    }
+
+    func testWriteMeetingFlipLandsOnce() async throws {
+        let (database, _) = try UserModulesFixture.personal(in: self)
+        // This connection took its ownership snapshot before the other one committed.
+        let writer = try ModuleDatabase(at: database.fileURL, phone: database.phone)
+        let manager = HighlightManager(database: writer)
+        await flip(database)
+        XCTAssertFalse(writer.isClaimed(.highlights))
+        try manager.addHighlight(ref: 1001000, startChar: 0, endChar: 2, style: .highlight, color: .pink,
+                                 to: .init(setId: "verbs", translationId: "HEB1"))
+        await manager.writeTail?.value
+        let marks = try await database.phone.library.verseHighlights(setIDs: ["verbs"], references: [1001000])
+        XCTAssertEqual(marks.count, 1)
+        XCTAssertTrue(try database.getHighlights(setId: "verbs", ref: 1001000).isEmpty)
+    }
+
+    func testClaimedTapDrawsImmediatelyAndReadWaitsForFIFO() async throws {
+        let (database, _) = try UserModulesFixture.personal(in: self)
+        await flip(database)
+        let manager = HighlightManager(database: database)
+        await manager.loadHighlights(forChapters: [first], translation: "HEB1")
+        manager.selectSet("verbs")
+        let ref = 1001000
+        let mark = try manager.addHighlight(ref: ref, startChar: 0, endChar: 2, style: .highlight,
+                                            color: .pink, to: manager.target)
+        XCTAssertLessThan(try XCTUnwrap(mark.id), 0)
+        XCTAssertEqual(manager.getHighlights(for: ref).map(\.sc), [0])
+        try manager.removeHighlight(mark)
+        XCTAssertFalse(manager.hasHighlights(for: ref))
+        try manager.addHighlight(ref: ref, startChar: 3, endChar: 7, style: .highlight,
+                                 color: .green, to: manager.target)
+        XCTAssertEqual(manager.getHighlights(for: ref).map(\.sc), [3])
+        await manager.loadSetsForTranslation("HEB1", chapters: [first])
+        XCTAssertEqual(manager.getHighlights(for: ref).map(\.sc), [3])
+        XCTAssertGreaterThan(try XCTUnwrap(manager.getHighlights(for: ref).first?.id), 0)
+        await manager.writeTail?.value
+        let saved = try await database.phone.library.verseHighlights(setIDs: ["verbs"], references: [ref])
+        XCTAssertEqual(saved.map(\.startOffset), [3])
+    }
+
+    func testRefusedSaveReloadsAndReportsFailure() async throws {
+        let (database, _) = try UserModulesFixture.personal(in: self)
+        await flip(database)
+        let manager = HighlightManager(database: database)
+        await manager.loadHighlights(forChapters: [first], translation: "OTHER")
+        try await database.phone.library.deleteHighlightSet(id: "blank")
+        try manager.addHighlight(ref: 1001001, startChar: 0, endChar: 2, style: .highlight,
+                                 color: .pink, to: manager.target)
+        XCTAssertTrue(manager.hasHighlights(for: 1001001))
+        await manager.writeTail?.value
+        await manager.pendingReload?.value
+        XCTAssertNotNil(manager.writeFailure)
+        XCTAssertFalse(manager.hasHighlights(for: 1001001))
+        let sets = try await database.phone.library.highlightSets(translationID: "OTHER")
+        XCTAssertTrue(sets.isEmpty)
+    }
+
+    func testOpenReaderKeepsMarksUntilClaimedSnapshotPublishes() async throws {
+        let (database, _) = try UserModulesFixture.personal(in: self)
+        let reads = Reads()
+        let manager = HighlightManager(database: database) { await reads.afterRead() }
+        reads.manager = manager
+        await manager.loadHighlights(forChapters: [first], translation: "HEB1")
+        manager.selectSet("verbs")
+        let ref = UserModulesFixture.verse
+        var frames: [[Int]] = []
+        let observer = manager.$highlightsByVerse.sink { frames.append($0[ref, default: []].map(\.sc)) }
+        defer { observer.cancel() }
+        await flip(database)
+        try await database.phone.library.saveVerseHighlight(translationID: "HEB1", reference: ref,
+                                                             startOffset: 12, endOffset: 14, setID: "verbs")
+        reads.action = { _, manager in XCTAssertEqual(manager.getHighlights(for: ref).map(\.sc), [0, 7]) }
+        await manager.reloadAfterExternalChange()
+        XCTAssertEqual(frames, [[0, 7], [0, 7, 12]])
+    }
+
+    func testModuleListRenameAndDeleteUseLiveOwners() async throws {
+        let (database, _) = try UserModulesFixture.personal(in: self)
+        await flip(database)
+        let store = HighlightStore(database: database)
+        let registry = database.registry
+        XCTAssertNil(try registry.getModule(id: "verbs"))
+        XCTAssertFalse(try registry.getAllModules().contains { $0.type == .highlights })
+        XCTAssertTrue(try registry.getAllModules(type: .highlights).isEmpty)
+        XCTAssertFalse(try registry.allIDs().contains("verbs"))
+        let rows = try await store.listing()
+        let row = try XCTUnwrap(rows.first { $0.set.id == "blank" })
+        XCTAssertEqual(rows.first { $0.set.id == "verbs" }?.count, 2)
+        var module = row.module
+        module.name = "Renamed"
+        try await store.rename(module)
+        let renamed = try await store.set(id: "blank")
+        XCTAssertEqual(renamed?.name, "Renamed")
+        var removed = false
+        try await ModuleDeletion(type: .highlights, moduleID: "empty", name: module.name)
+            .perform(in: database) { removed = true }
+        XCTAssertTrue(removed)
+        let after = try await store.listing()
+        XCTAssertFalse(after.contains { $0.set.id == "blank" })
+        XCTAssertEqual(try database.getHighlightSet(id: "blank")?.name, "Empty")
+    }
+
+    func testPickedHighlightsBecomePersonalRowsWithoutInstallation() async throws {
+        let (database, _) = try UserModulesFixture.personal(in: self)
+        await flip(database)
+        let manager = ModuleSyncManager.forPass(in: database)
+        let url = database.documentsURL.appendingPathComponent("picked.lamp")
+        let set = HighlightSet(id: "hand", moduleId: "picked", name: "Study", translationId: "HEB1")
+        try ModuleSyncManager.highlightsArchive(set, moduleID: "picked", highlights: [
+            HighlightEntry(setId: "hand", ref: 1001001, sc: 1, ec: 5)
+        ], themes: []).write(to: url)
+        let document = try await ModuleSyncManager.readDocument(at: url)
+        try await manager.importDocument(document)
+        let name = await manager.existingModuleName(of: document)
+        XCTAssertEqual(name, "Study")
+        let files = try await database.phone.library.installedModuleFiles()
+        XCTAssertFalse(files.contains { $0.module.kind == .highlights })
+        let held = try await HighlightStore(database: database).set(id: "hand")
+        XCTAssertEqual(held?.moduleId, "picked")
+        let marks = try await database.phone.library.verseHighlights(setIDs: ["hand"])
+        XCTAssertEqual(marks.map(\.startOffset), [1])
+        XCTAssertNil(try database.getHighlightSet(id: "hand"))
+    }
+
+    private final class Verses: TranslationDatabase {
+        override func getVerseTexts(translationId: String, refs: Set<Int>) throws -> [Int: String] {
+            Dictionary(uniqueKeysWithValues: refs.map { ($0, "In the beginning God created") })
+        }
+    }
+
+    func testSearchRemovesUnknownStoredStyle() async throws {
+        let database = try await Task.detached {
+            let database = try self.fixture()
+            try database.write { db in
+                try db.execute(sql: "UPDATE highlights SET style = 91 WHERE set_id = 'a'")
+            }
+            return database
+        }.value
+        let manager = HighlightManager(database: database)
+        await manager.loadHighlights(forChapters: [first], translation: "DEMO")
+        let search = ModuleSearch(database: database, translationDb: Verses(userDb: database, index: StrongsIndex(dbQueue: nil)))
+        let hit = try await Task.detached {
+            var filter = ModuleSearchFilter()
+            filter.types = [.highlights]
+            filter.moduleIds = ["a"]
+            filter.listsHighlights = true
+            return try search.searchByKind(query: "", filter: filter).results.first?.highlight
+        }.value
+        let removed = try await manager.removeSearchHit(XCTUnwrap(hit), setId: "a")
+        XCTAssertTrue(removed)
+        XCTAssertFalse(manager.hasHighlights(for: 1001001))
+        let count = try await HighlightStore(database: database).count(setID: "a")
+        XCTAssertEqual(count, 0)
+    }
+
+    func testFilterOptionsSkipMarkReadsBeforeAndAfterClaim() async throws {
+        let database = try await Task.detached { try UserModulesFixture.personal(in: self).0 }.value
+        let store = HighlightStore(database: database, willReadSearchMarks: { XCTFail("Read highlight rows") })
+        for claimed in [false, true] {
+            if claimed { await flip(database) }
+            let options = try await store.searchSource(includeMarks: false)
+            XCTAssertFalse(options.failed)
+            XCTAssertTrue(options.sets.contains { $0.id == "verbs" })
+            XCTAssertFalse(options.colors.isEmpty)
+            XCTAssertFalse(options.themes.isEmpty)
+            XCTAssertTrue(options.marks.isEmpty)
+        }
+    }
+
+    func testModuleListRenamesAndDeletesUnnamedSetsSeparately() async throws {
+        let database = try await Task.detached { try UserModulesFixture.personal(in: self).0 }.value
+        await flip(database)
+        let store = HighlightStore(database: database)
+        let ids = ["Café", "Cafe\u{301}"]
+        for (index, id) in ids.enumerated() {
+            try await database.phone.library.saveHighlightSet(.init(id: id, name: "Set \(index)", translationID: "DEMO"))
+        }
+        let rows = try await store.listing().filter { $0.set.moduleId.isEmpty }
+        XCTAssertEqual(rows.count, 2)
+        let targets = ModuleDeletion.distinct(rows.flatMap { row in
+            ModuleListRow.highlight(.init(id: row.set.id, set: row.set, module: row.module,
+                                          translationName: "DEMO", highlightCount: row.count,
+                                          librarySetID: row.librarySetID)).deletions
+        })
+        XCTAssertEqual(targets.count, 2)
+        for (index, row) in rows.enumerated() {
+            var module = row.module
+            module.name = "New \(index)"
+            do { try await store.rename(module, librarySetID: row.librarySetID) }
+            catch { XCTFail("Rename failed: \(error)") }
+        }
+        for (index, target) in targets.enumerated() {
+            let current = try await store.set(id: rows[index].set.id)
+            XCTAssertEqual(current?.name, "New \(index)")
+            try await target.perform(in: database) {}
+            let deleted = try await store.set(id: rows[index].set.id)
+            XCTAssertNil(deleted)
+        }
+    }
+
+    func testSearchUsesLiveMarksAndRemovesByKey() async throws {
+        let (database, _) = try UserModulesFixture.personal(in: self)
+        await flip(database)
+        let library = database.phone.library
+        let ref = UserModulesFixture.verse
+        try await library.deleteVerseHighlights(setID: "verbs", reference: ref)
+        let added = try await library.saveVerseHighlight(translationID: "HEB1", reference: ref,
+                                                         startOffset: 12, endOffset: 16, setID: "verbs")
+        let search = ModuleSearch(database: database, translationDb: Verses(userDb: database, index: StrongsIndex(dbQueue: nil)))
+        let source = try await HighlightStore(database: database).searchSource()
+        let page = try await Task.detached {
+            var filter = ModuleSearchFilter()
+            filter.types = [.highlights]
+            filter.moduleIds = ["verbs"]
+            filter.listsHighlights = true
+            let failed = try search.searchByKind(query: "", filter: filter, highlights: .init(failed: true))
+            XCTAssertEqual(failed.unsearched, [TranslationSearchPage.library])
+            return try search.searchByKind(query: "", filter: filter, highlights: source)
+        }.value
+        XCTAssertEqual(page.results.compactMap { $0.highlight?.sc }, [12])
+        let hit = try XCTUnwrap(page.results.first?.highlight)
+        try await library.deleteVerseHighlight(id: added.id)
+        try await library.saveVerseHighlight(translationID: "HEB1", reference: ref,
+                                              startOffset: 12, endOffset: 16, setID: "verbs")
+        try await library.saveVerseHighlight(translationID: "HEB1", reference: ref,
+                                              startOffset: 12, endOffset: 16, color: "123456", setID: "verbs")
+        let manager = HighlightManager(database: database)
+        let removed = try await manager.removeSearchHit(hit, setId: "verbs")
+        XCTAssertTrue(removed)
+        let remaining = try await library.verseHighlights(setIDs: ["verbs"], references: [ref])
+        XCTAssertEqual(remaining.map(\.color), ["123456"])
+        XCTAssertEqual(try database.getHighlightCount(setId: "verbs"), 2)
+    }
+
+    func testPickerRefusesToDeleteADisputedModulePath() async throws {
+        let (database, _) = try UserModulesFixture.personal(in: self)
+        await flip(database)
+        let library = database.phone.library
+        try await library.recordHighlightSetModuleID("verbs", forSet: "blank")
+        do {
+            try await HighlightManager(database: database).deleteHighlightSet(id: "verbs")
+            XCTFail("A deletion would tombstone the other live set's path")
+        } catch ModuleSyncError.moduleNotEditable("verbs") {}
+        let sets = try await library.highlightSets()
+        XCTAssertEqual(sets.filter { $0.moduleID == "verbs" }.count, 2)
+    }
+
+    func testLegacyHandImportUsesPickedNameOnlyWhenFree() async throws {
+        let (database, _) = try UserModulesFixture.personal(in: self)
+        await flip(database)
+        let manager = ModuleSyncManager.forPass(in: database)
+        let flattened = "personal-highlights-DEMO"
+        for id in ["legacy", "group", flattened] {
+            let set = HighlightSet(id: id == flattened ? id : "set-" + id,
+                                   moduleId: id, name: "Study", translationId: "DEMO")
+            let body = try ModuleSyncManager.highlightsArchive(set, moduleID: id, highlights: [], themes: [])
+            let file = database.documentsURL.appendingPathComponent(id + ".sqlite")
+            try LampZlib.decompress(body).write(to: file)
+            let queue = try DatabaseQueue(path: file.path)
+            try await queue.write { try $0.execute(sql: "DROP TABLE module_format") }
+            try queue.close()
+            let url = database.documentsURL.appendingPathComponent(id + ".lamp")
+            try (Data(contentsOf: file) as NSData).compressed(using: .zlib).write(to: url)
+            try await manager.importModuleFromFile(url: url, moduleType: .highlights)
+            let sets = try await database.phone.library.highlightSets()
+            let expected = id == flattened ? "personal-highlights:DEMO" : set.id
+            let imported = try XCTUnwrap(sets.first { LampExactID.same($0.id, expected) })
+            XCTAssertEqual(imported.moduleID, id == "group" ? nil : id)
+        }
+        XCTAssertEqual(try database.registry.getModule(id: "group")?.type, .notes)
+    }
+
+    func testExactSetIDsKeepSeparateNamesCountsAndSearchResults() async throws {
+        let (database, _) = try UserModulesFixture.personal(in: self)
+        await flip(database)
+        let library = database.phone.library
+        let store = HighlightStore(database: database)
+        let composed = "Caf\u{e9}"
+        let decomposed = "Cafe\u{301}"
+        for (id, name) in [(composed, "apple"), (decomposed, "Zoo")] {
+            try await library.saveHighlightSet(.init(id: id, name: name, translationID: "DEMO"))
+        }
+        try await library.saveVerseHighlight(translationID: "DEMO", reference: 1001000,
+                                              startOffset: 1, endOffset: 3, setID: decomposed)
+        let set = try await store.set(id: decomposed)
+        XCTAssertEqual(set?.name, "Zoo")
+        let snapshot = try await store.passage(translation: "DEMO", chapters: [first])
+        XCTAssertEqual(snapshot.sets.map(\.exactID), [LampExactID(decomposed), LampExactID(composed)])
+        let count = try await store.count(setID: composed)
+        XCTAssertEqual(count, 0)
+        let source = try await store.searchSource()
+        XCTAssertNil(source.marks[LampExactID(composed)])
+        XCTAssertEqual(source.marks[LampExactID(decomposed)]?.map(\.reference), [1001000])
     }
 }

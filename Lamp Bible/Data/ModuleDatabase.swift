@@ -16,10 +16,14 @@ struct ModuleRegistry {
     let database: ModuleDatabase
     private static let logger = Logger(subsystem: "com.neus.Lamp-Bible", category: "ModuleRegistry")
 
+    private func excluded(_ claims: Set<ModuleType>) -> Set<ModuleType> {
+        claims.intersection([.notes, .devotional, .highlights]).union([.dictionary, .book, .commentary])
+    }
+
     func getModule(id: String) throws -> Module? {
         guard !id.utf8.contains(0) else { return nil }
         let claims = database.claimedKinds
-        if let other = try oldModule(id: id, excluding: [.dictionary, .book, .commentary]) { return other }
+        if let other = try oldModule(id: id, excluding: excluded(claims)) { return other }
         let books = BookReads(store: database, claimed: claims.contains(.book))
         let dictionaries = DictionaryReads(store: database, claimed: claims.contains(.dictionary))
         let commentaries = CommentaryReads(store: database, claimed: claims.contains(.commentary))
@@ -44,12 +48,14 @@ struct ModuleRegistry {
         if type == .commentary { return try database.commentaries.getAllModules() }
         if type == .book { return try database.books.getAllModules() }
         if type == .dictionary { return try database.dictionaries.getAllModules() }
+        let claims = database.claimedKinds
         if let type {
+            if excluded(claims).contains(type) { return [] }
             return try database.read { try Module.filter(Column("type") == type.rawValue).fetchAll($0) }
         }
         let books = database.books
         let dictionaries = database.dictionaries
-        var modules = try oldModules(excluding: [.dictionary, .book, .commentary])
+        var modules = try oldModules(excluding: excluded(claims))
         do {
             modules += try books.getAllModules()
         } catch {
@@ -80,7 +86,7 @@ struct ModuleRegistry {
     func allIDs() throws -> [String] {
         let dictionaries = database.dictionaries
         let books = database.books
-        let others = try oldModules(excluding: [.dictionary, .book, .commentary]).map(\.id)
+        let others = try oldModules(excluding: excluded(database.claimedKinds)).map(\.id)
         return try others + dictionaries.dictionaryIDs() + books.bookIDs() + database.commentaries.commentaryIDs()
     }
 
