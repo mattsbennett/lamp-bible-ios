@@ -1023,14 +1023,64 @@ final class PersonalConversionTests: XCTestCase {
         XCTAssertEqual(attempts, 1)
     }
 
-    private func interruptedNotes() async throws -> ModuleDatabase {
+    private func interruptedNotes(claimHighlights: Bool = false) async throws -> ModuleDatabase {
         let store = try personal()
+        if claimHighlights { await job(store, .highlights).run(nil) }
         var conversion = job(store, .notes)
         conversion.hook = { if $0 == .personalStaged { throw Killed() } }
         await conversion.run(nil)
         let reopened = try ModuleDatabase(at: store.fileURL)
         XCTAssertTrue(try PersonalConversion(database: reopened, library: reopened.phone.library).hasPersonalRows(.notes))
         return reopened
+    }
+
+    func testRetryDiscardsStagingErasureButKeepsBothSourcesNotesRecords() async throws {
+        try await retryKeepingNotesRecords(interruptedNotes())
+    }
+
+    func testDiscardForgetsEarlierClaimedHighlightsErasureAndKeepsNotesRecords() async throws {
+        let store = try await interruptedNotes(claimHighlights: true)
+        XCTAssertTrue(store.isClaimed(.highlights))
+        XCTAssertFalse(store.isClaimed(.notes))
+        let path = "Highlights/verbs.lamp"
+        try store.write { db in
+            try SyncFileRecord(source: UserModulesFixture.otherSource, path: path,
+                               lastRevision: "old", updatedAt: 1).save(db)
+        }
+        try await store.phone.library.erasePersonalData(kinds: [.highlights], keepingModules: true)
+        let pending = try await store.phone.library.pendingErasure()
+        XCTAssertEqual(pending.paths, ["Highlights/"])
+        XCTAssertEqual(try store.syncSources(recording: path), [UserModulesFixture.otherSource])
+        try await retryKeepingNotesRecords(store)
+        XCTAssertEqual(try store.syncSources(recording: path), [])
+    }
+
+    private func retryKeepingNotesRecords(_ store: ModuleDatabase) async throws {
+        try store.write { db in
+            for source in [UserModulesFixture.source, UserModulesFixture.otherSource] {
+                for path in ["Notes/notes.lamp", "Notes/group.lamp"] {
+                    try SyncFileRecord(source: source, path: path, lastRevision: "old", uploadedDigest: "digest",
+                                       updatedAt: 12, offered: Data("{}".utf8)).save(db)
+                }
+            }
+        }
+        func agreements() throws -> [Row] {
+            try store.read { db in
+                try Row.fetchAll(db, sql: """
+                    SELECT CAST(source AS BLOB), CAST(path AS BLOB), CAST(last_revision AS BLOB),
+                           CAST(uploaded_digest AS BLOB), updated_at, CAST(pending_revision AS BLOB), offered
+                    FROM sync_file_records WHERE path IN ('Notes/notes.lamp', 'Notes/group.lamp')
+                    ORDER BY source, path
+                    """)
+            }
+        }
+        let before = try agreements()
+        XCTAssertEqual(before.count, 4)
+        await job(store, .notes).run(nil)
+        XCTAssertTrue(store.isClaimed(.notes))
+        let pending = try await store.phone.library.pendingErasure()
+        XCTAssertEqual(pending.paths, [])
+        XCTAssertEqual(try agreements(), before)
     }
 
     func testRetryDiscardsBoundStageBeforeNewBlocker() async throws {

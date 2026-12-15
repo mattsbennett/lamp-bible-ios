@@ -4146,11 +4146,34 @@ class ModuleDatabase {
 
     enum WipeStep { case forgotRecords, erasedLibrary }
 
-    private static func forgetPersonalRecords(in db: Database) throws {
+    private static func forgetRecords(in db: Database, matching matches: (String) -> Bool) throws {
         let paths = try String.fetchAll(db, sql: "SELECT DISTINCT path FROM sync_file_records")
-        for path in paths {
-            guard let type = LibrarySyncPass.moduleType(of: path), PersonalConversionPreflight.kinds.contains(type) else { continue }
+        for path in paths where matches(path) {
             try db.execute(sql: "DELETE FROM sync_file_records WHERE path = ?", arguments: [path])
+        }
+    }
+
+    private static func forgetPersonalRecords(in db: Database) throws {
+        try forgetRecords(in: db) { path in
+            guard let type = LibrarySyncPass.moduleType(of: path) else { return false }
+            return PersonalConversionPreflight.kinds.contains(type)
+        }
+    }
+
+    /// An unclaimed kind's records still describe the old store. Core queues
+    /// one folder for highlights, even when there are no sets left to name.
+    func forgetErasedRecords(_ paths: [String], claims: Set<ModuleType>) throws {
+        let folder = LampSyncContentKind.highlights.folder + "/"
+        let allSets = claims.contains(.highlights) && paths.contains { LampExactID.same($0, folder) }
+        let files = Set(paths.compactMap { path -> LampExactID? in
+            guard let kind = LibrarySyncPass.moduleType(of: path), claims.contains(kind) else { return nil }
+            return LampExactID(path)
+        })
+        guard allSets || !files.isEmpty else { return }
+        try write { db in
+            try Self.forgetRecords(in: db) { path in
+                files.contains(LampExactID(path)) || (allSets && path.utf8.starts(with: folder.utf8))
+            }
         }
     }
 
@@ -4199,6 +4222,19 @@ class ModuleDatabase {
             try Self.forgetPersonalRecords(in: db)
             try db.execute(sql: "DELETE FROM sync_backend_transition WHERE id = 1")
         }
+        // The transition has committed. Leave unfinished cleanup for the next
+        // pass so a failure here cannot roll the provider back.
+        guard !claims.isEmpty else { return }
+        var step = "pendingErasure"
+        do {
+            let pending = try await phone.library.pendingErasure()
+            step = "forgetErasedRecords"
+            try forgetErasedRecords(pending.paths, claims: claims)
+            step = "clearPendingErasure"
+            try await phone.library.clearPendingErasure(pending)
+        } catch {
+            Logger().error("Wipe cleanup deferred at \(step, privacy: .public) (\(PhoneLibrary.errorCase(error), privacy: .public))")
+        }
     }
 
     #if DEBUG
@@ -4207,6 +4243,8 @@ class ModuleDatabase {
         try await phone.library.erasePersonalData(
             kinds: [.highlights, .notes, .writing], includingLedger: true, keepingModules: false
         )
+        let pending = try await phone.library.pendingErasure()
+        try await phone.library.clearPendingErasure(pending)
     }
     #endif
 }
