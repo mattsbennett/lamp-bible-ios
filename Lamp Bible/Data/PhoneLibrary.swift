@@ -12,6 +12,7 @@ final class PhoneLibrary: Sendable {
     private static let logger = Logger(subsystem: "com.neus.Lamp-Bible", category: "PhoneLibrary")
 
     let library: LampLibrary
+    let planMetadata: PlanMetaDataCache
     // Packing on this actor must never queue a reader behind the conversion.
     let conversionLibrary: LampLibrary
     private let probe: @Sendable (String) throws -> Bool
@@ -38,6 +39,7 @@ final class PhoneLibrary: Sendable {
         precondition(capacity > 0)
         let library = LampLibrary(rootURL: rootURL, bundledModulesArchiveURL: nil)
         self.library = library
+        planMetadata = rootURL == nil ? .shared : PlanMetaDataCache()
         conversionLibrary = LampLibrary(rootURL: library.rootURL, bundledModulesArchiveURL: nil)
         self.probe = { try probe(library, $0) }
         self.capacity = capacity
@@ -354,6 +356,7 @@ final class PhoneLibrary: Sendable {
             return true
         }
         if !removed { await refreshAfterChange() }
+        if kind == .translation { planMetadata.invalidate(translationID: moduleID) }
     }
 
     /// The install already committed. Leave the next reader able to retry

@@ -870,6 +870,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
     private let useArchive: Bool
     private let archiveDigests: @Sendable () -> [String: String]
     private var needsRefresh = false
+    private var installedTranslations: Set<LampExactID> = []
     private var batchInstalls: [LampExactID: ModuleType] = [:]
     private var preferredCopies: [String: URL] = [:]
     private lazy var modules = ModuleSyncManager.forPass(in: database)
@@ -1772,7 +1773,10 @@ actor PhonePassLibrary: LampSyncPassLibrary {
     // Include each committed install in the next ID and folder checks,
     // even if fetching its pictures fails before the batch refresh.
     func didInstall(_ type: ModuleType, id: String) {
-        if claims.contains(type) { needsRefresh = true }
+        if claims.contains(type) {
+            needsRefresh = true
+            if type == .translation { installedTranslations.insert(LampExactID(id)) }
+        }
         batchInstalls[LampExactID(id)] = type
         if type != .book { otherModuleIDs.insert(id) }
         if type == .commentary, !commentaryIDs.ids.contains(where: { LampExactID.same($0, id) }) {
@@ -1786,7 +1790,14 @@ actor PhonePassLibrary: LampSyncPassLibrary {
     func finishInstalling() async {
         guard needsRefresh else { return }
         needsRefresh = false
+        let changed = installedTranslations
+        installedTranslations.removeAll()
         await database.phone.refreshAfterChange()
+        // Readers must see the refreshed summaries when they rebuild, even
+        // for a replacement whose ID didn't change the catalog's keys.
+        for id in changed {
+            database.phone.planMetadata.invalidate(translationID: id.string)
+        }
     }
 
     // A claimed archive is live, unlike a pass's scratch export. Core
@@ -2782,9 +2793,13 @@ extension ModuleSyncManager {
     /// this copy, so it replaces whatever the server has at the path, written
     /// under the revision there now. The upload is recorded for the manifest.
     func publishImportedFile(
-        _ data: Data, type: ModuleType, moduleId: String, fileName: String,
-        to storage: any LibraryEndpoint
+        type: ModuleType, moduleId: String, fileName: String,
+        to storage: any LibraryEndpoint, contents: () throws -> Data
     ) async throws {
+        // Claimed imports are files. Only the pass publishes their bytes
+        // and records the revision, never the retired registry row.
+        guard !database.isClaimed(type) else { return }
+        let data = try contents()
         let path = "\(storage.directoryName(for: type))/\(fileName)"
         let source = storage.librarySource
         let current = try await storage.revision(path: path)
@@ -2792,19 +2807,18 @@ extension ModuleSyncManager {
             data, to: path, in: storage, condition: current.map { .ifRevision($0) } ?? .ifAbsent
         ).revision(at: path)
         if type == .translation {
-            if var translation = try ModuleDatabase.shared.getTranslation(id: moduleId) {
+            if var translation = try database.getTranslation(id: moduleId) {
                 translation.fileHash = revision
-                try ModuleDatabase.shared.saveTranslation(translation)
+                try database.saveTranslation(translation)
             }
-        } else if var module = try ModuleDatabase.shared.registry.getModule(id: moduleId) {
+        } else if var module = try database.registry.getModule(id: moduleId) {
             module.fileHash = revision
-            try ModuleDatabase.shared.saveModule(module)
+            try database.saveModule(module)
         }
-        try ModuleDatabase.shared.recordSyncUpload(
+        try database.recordSyncUpload(
             source: source, path: path, digest: LibrarySyncPass.digest(data),
             revision: revision, replacing: current
         )
-        await LibrarySyncPass.schedule(on: storage)
     }
 }
 
