@@ -57,11 +57,12 @@ final class PersonalConversionDryRunTests: XCTestCase {
         XCTAssertEqual(reports.map { $0.total.items }, [6, 4, 3])
         // The block writing has no Markdown definition to recover its footnote ID.
         let writing = try XCTUnwrap(lines.first { $0.publicText.hasPrefix("LIBRARY DRYRUN devotional count=") })
-        XCTAssertTrue(writing.publicText.contains(" richFootnotes=1 richSummary=0 searchTextChanged=1 "))
+        XCTAssertTrue(writing.publicText.contains(" flattenedFootnotes=1 richSummary=0 searchTextChanged=1 "))
         XCTAssertTrue(writing.publicText.contains(" unreferencedFiles=0"))
         XCTAssertEqual(lines.count, 11)
         XCTAssertEqual(lines.compactMap(\.moduleID).count, 8)
         for line in lines {
+            XCTAssertTrue(line.publicText.contains(" conflictCopy=0 "), line.publicText)
             XCTAssertNotNil(line.publicText.range(
                 of: #"^LIBRARY DRYRUN (highlights|notes|devotional)( module)?( [a-zA-Z]+=\d+)+$"#,
                 options: .regularExpression
@@ -108,7 +109,7 @@ final class PersonalConversionDryRunTests: XCTestCase {
         XCTAssertEqual(reports.first?.total.differences, [:])
         let line = try XCTUnwrap(lines.first?.publicText)
         XCTAssertTrue(line.contains(" unwrapped=1 "), line)
-        XCTAssertTrue(line.contains(" richFootnotes=1 richSummary=1 searchTextChanged=1 "), line)
+        XCTAssertTrue(line.contains(" flattenedFootnotes=1 richSummary=1 searchTextChanged=1 "), line)
         XCTAssertTrue(line.contains(" unreferencedFiles=1"), line)
         XCTAssertEqual(try Data(contentsOf: spare), Data([1]))
     }
@@ -208,7 +209,7 @@ final class PersonalConversionDryRunTests: XCTestCase {
         XCTAssertEqual(total.differences, [:])
         XCTAssertEqual(total.trimmed, 1)
         XCTAssertEqual(total.markdownFootnotes, 1)
-        XCTAssertEqual(total.richFootnotes, 1)
+        XCTAssertEqual(total.flattenedFootnotes, 1)
         XCTAssertEqual(total.richSummary, 1)
         XCTAssertEqual(total.searchTextChanged, 1)
         XCTAssertTrue(lines.first?.publicText.contains(" markdownFootnotes=1 ") == true)
@@ -233,7 +234,7 @@ final class PersonalConversionDryRunTests: XCTestCase {
             let total = try XCTUnwrap(reports.first?.total)
             XCTAssertEqual(total.differences, [:], body)
             XCTAssertEqual(total.markdownFootnotes, 0, body)
-            XCTAssertEqual(total.richFootnotes, 1, body)
+            XCTAssertEqual(total.flattenedFootnotes, 1, body)
         }
     }
 
@@ -252,7 +253,7 @@ final class PersonalConversionDryRunTests: XCTestCase {
         let total = try XCTUnwrap(reports.first?.total)
         XCTAssertEqual(total.differences, [:])
         XCTAssertEqual(total.markdownFootnotes, 1)
-        XCTAssertEqual(total.richFootnotes, 0)
+        XCTAssertEqual(total.flattenedFootnotes, 0)
     }
 
     func testMarkdownMustRebuildTheWordsAndCannotHideLostSummaryAnnotations() async throws {
@@ -272,7 +273,7 @@ final class PersonalConversionDryRunTests: XCTestCase {
         XCTAssertEqual(total.differences, [:])
         XCTAssertEqual(total.trimmed, 1)
         XCTAssertEqual(total.markdownFootnotes, 1)
-        XCTAssertEqual(total.richFootnotes, 1)
+        XCTAssertEqual(total.flattenedFootnotes, 1)
         XCTAssertEqual(total.richSummary, 1)
         XCTAssertEqual(total.searchTextChanged, 2)
     }
@@ -366,7 +367,7 @@ final class PersonalConversionDryRunTests: XCTestCase {
             try await library.discardSyncConflict(id: XCTUnwrap(pending.first).id)
         }
         let reports = await run.run { _ in }
-        XCTAssertEqual(reports.first?.total.differences, [.conflicts: 1])
+        XCTAssertEqual(reports.first?.total.differences, [.conflicts: 1, .conflictCopy: 1])
     }
 
     func testPictureDigest() async throws {

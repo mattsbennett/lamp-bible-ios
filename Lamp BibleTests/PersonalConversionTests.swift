@@ -11,6 +11,13 @@ final class PersonalConversionTests: XCTestCase {
     private let fm = FileManager.default
     private struct Killed: Error {}
 
+    private func personal() throws -> ModuleDatabase {
+        let (store, _) = try UserModulesFixture.personal(in: self)
+        // The real move refuses even a plain footnote array until writing can keep it.
+        try store.write { try $0.execute(sql: "UPDATE devotional_entries SET footnotes_json = NULL") }
+        return store
+    }
+
     private func job(_ store: ModuleDatabase, _ kind: ModuleType) -> LibraryConversion {
         LibraryConversion(database: store, phone: store.phone, support: store.documentsURL.appendingPathComponent("Support"),
                           kinds: [kind])
@@ -76,7 +83,7 @@ final class PersonalConversionTests: XCTestCase {
             let first = kind == .highlights ? "empty" : kind == .notes ? "group" : "journal"
             for stop in [Step.exported, .backedUp, .joined, .staged(first), .personalStaged,
                          .checked, .beforeFlip, .beforeCommit, .committed] {
-                let (store, _) = try UserModulesFixture.personal(in: self)
+                let store = try personal()
                 var conversion = job(store, kind)
                 var reached = false
                 conversion.hook = { step in
@@ -99,6 +106,39 @@ final class PersonalConversionTests: XCTestCase {
         }
     }
 
+    func testCancellationAfterStagingAndInsideClaimRetriesWithoutRest() async throws {
+        for stop in [Step.personalStaged, .beforeCommit] {
+            let store = try personal()
+            var conversion = job(store, .notes)
+            let time = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
+            conversion.clock = { time.withLock { $0 } }
+            var steps: [Step] = []
+            var deferred: [String] = []
+            conversion.logDeferred = { deferred.append($0.publicText) }
+            conversion.hook = { step in
+                steps.append(step)
+                if step == stop {
+                    time.withLock { $0 += .seconds(1) }
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }
+            }
+            await Task { await conversion.run(nil) }.value
+            XCTAssertEqual(steps.last, stop)
+            XCTAssertFalse(store.isClaimed(.notes))
+            XCTAssertFalse(try ModuleDatabase(at: store.fileURL).isClaimed(.notes))
+            XCTAssertEqual(deferred.count, 1)
+            XCTAssertFalse(deferred.contains { $0.contains("retryAfter=") })
+            let move = PersonalConversion(database: store, library: store.phone.library)
+            XCTAssertTrue(try move.hasPersonalRows(.notes))
+            conversion.hook = { step in
+                if step == .preflight { XCTAssertFalse(try move.hasPersonalRows(.notes)) }
+            }
+            conversion.logProgress = { XCTFail($0.publicText) }
+            await conversion.run(nil)
+            try await verify(store, kind: .notes)
+        }
+    }
+
     func testAgreedHighlightsKeepEmptySetAndUploadHistory() async throws {
         let (store, server, _) = try await UserModulesFixture.agreedPersonal(in: self)
         let bundle = await server.file(LampSyncSettingsStore.path)
@@ -113,7 +153,7 @@ final class PersonalConversionTests: XCTestCase {
     }
 
     func testLastWriteBeforeClaimRestagesAndLaterWriteSeesClaim() async throws {
-        let (store, _) = try UserModulesFixture.personal(in: self)
+        let store = try personal()
         let writer = try ModuleDatabase(at: store.fileURL)
         var conversion = job(store, .highlights)
         conversion.hook = { step in
@@ -136,7 +176,7 @@ final class PersonalConversionTests: XCTestCase {
     func testWritingLossBlocksOnlyTheRealMove() async throws {
         let annotated = #"{"text":"Read.","annotations":[{"type":"italic","start":0,"end":4}]}"#
         let cases = [
-            ("richFootnotes", "footnotes_json = '[{\"id\":\"1\",\"content\":\(annotated)}]'"),
+            ("flattenedFootnotes", "footnotes_json = '[{\"id\":\"1\",\"content\":\(annotated)}]'"),
             ("richSummary", "summary_json = '\(annotated)'"),
             ("markdownFootnotes", """
                 content_json = 'Read.[^1]' || char(10) || '[^1]: See John 1.',
@@ -144,7 +184,7 @@ final class PersonalConversionTests: XCTestCase {
                 """)
         ]
         for (field, assignment) in cases {
-            let (store, _) = try UserModulesFixture.personal(in: self)
+            let store = try personal()
             try store.write { try $0.execute(sql: "UPDATE devotional_entries SET \(assignment) WHERE id = 'evening'") }
             let reader = try ModuleDatabase(readOnlyAt: store.fileURL)
             let reports = try PersonalConversionPreflight.read(reader, source: nil).filter { $0.kind == .devotional }
@@ -166,7 +206,247 @@ final class PersonalConversionTests: XCTestCase {
         }
     }
 
-    private func conflictPictures(_ store: ModuleDatabase, kind: ModuleType) throws -> (phone: URL, library: URL) {
+    func testSharedFixtureStillExercisesPlainFootnoteLoss() async throws {
+        let (store, _) = try UserModulesFixture.personal(in: self)
+        try await refusal(store, .devotional, fields: ["flattenedFootnotes=1", "notKept=1", "columns=footnotes_json"])
+    }
+
+    private func writingConflict(_ store: ModuleDatabase, change: (inout Devotional) -> Void = { _ in }) throws {
+        let local = try XCTUnwrap(store.getDevotionalEntry(id: "evening")?.toDevotional())
+        var cloud = local
+        cloud.markdownContent = "Other words."
+        change(&cloud)
+        try store.replacePendingModuleConflicts(
+            moduleId: "journal", type: .devotional,
+            conflicts: [DevotionalConflict(id: local.id, localEntry: local, cloudEntry: cloud)], key: { $0.id }
+        )
+    }
+
+    func testPlainConflictCopiesClaim() async throws {
+        let store = try personal()
+        try addConflict(store)
+        try writingConflict(store)
+        for kind in [ModuleType.notes, .devotional] {
+            await job(store, kind).run(nil)
+            XCTAssertTrue(store.isClaimed(kind))
+        }
+        let pending = try await store.phone.library.pendingSyncConflicts()
+        XCTAssertEqual(Set(pending.map(\.itemKey)), ["personal-notes:1001001", "evening"])
+    }
+
+    func testEveryChangedCopyCountsOnce() async throws {
+        let store = try personal()
+        let copies = try [1_001_001, 1_001_003].map { verse in
+            let local = try XCTUnwrap(store.getNoteEntry(id: "personal-notes:\(verse)"))
+            var cloud = local
+            cloud.content = "Other words."
+            return NoteConflict(id: String(verse), verseId: verse, localEntry: local, cloudEntry: cloud)
+        }
+        try store.replacePendingModuleConflicts(moduleId: "notes", type: .notes, conflicts: copies, key: { $0.id })
+        try await refusal(store, .notes, fields: ["conflictCopy=2", "columns=content,search_text"]) {
+            $0.hook = { step in
+                guard step == .personalStaged else { return }
+                try self.writeLibrary(store.phone.library) {
+                    try $0.execute(sql: "UPDATE sync_conflicts SET payload_json = json_set(payload_json, '$.content', 'Edited')")
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    private func refusal(
+        _ store: ModuleDatabase, _ kind: ModuleType, fields: [String] = ["conflictCopy=1"],
+        configure: (inout LibraryConversion) throws -> Void = { _ in },
+        file: StaticString = #filePath, line: UInt = #line
+    ) async throws -> String {
+        var conversion = job(store, kind)
+        try configure(&conversion)
+        var blocked: [String] = []
+        conversion.logBlocker = { blocked.append($0.publicText) }
+        await conversion.run(nil)
+        XCTAssertFalse(store.isClaimed(kind), "\(fields)", file: file, line: line)
+        let message = try XCTUnwrap(blocked.first, "\(fields)", file: file, line: line)
+        for field in fields {
+            XCTAssertTrue(message.split(separator: " ").contains(Substring(field)), "\(field) in \(message)", file: file, line: line)
+        }
+        try await assertEmpty(store, kind)
+        return message
+    }
+
+    func testWritingConflictFlatteningRefusesEachLoss() async throws {
+        let rich = DevotionalAnnotatedText(text: "Read.", annotations: [.init(type: .emphasis, start: 0, end: 4)])
+        let cases: [(String, String, (inout Devotional) -> Void)] = [
+            ("richSummary", "summary_json", { $0.summary = .annotated(rich) }),
+            ("flattenedFootnotes", "footnotes_json", { $0.footnotes = [.init(id: "1", content: .plain("Read."))] }),
+            ("flattenedFootnotes", "footnotes_json", { $0.footnotes = [.init(id: "1", content: .annotated(rich))] }),
+            ("markdownFootnotes", "footnotes_json", {
+                $0.markdownContent = "Read.[^1]\n[^1]: See John 1."
+                $0.footnotes = [.init(id: "1", content: .plain("See John 1."))]
+            })
+        ]
+        for (field, column, change) in cases {
+            let store = try personal()
+            try writingConflict(store, change: change)
+            try await refusal(store, .devotional, fields: ["conflictCopy=1", "\(field)=1", "notKept=1", "columns=\(column)"])
+        }
+    }
+
+    func testWritingConflictPopulatedColumnsRefuse() async throws {
+        let values = ["related_ids": "'other'", "series_id": "'different'", "record_change_tag": "'tag'",
+                      "subscription_id": "'subscription'", "is_read_only": "1"]
+        XCTAssertEqual(Set(values.keys), Set(PersonalConversionDryRun.notKept.keys))
+        for (column, value) in values {
+            let store = try personal()
+            try writingConflict(store) {
+                if column == "related_ids" { $0.relatedDevotionals = ["other"] }
+                if column == "series_id" { $0.meta.series = .init(id: "different", name: "Series", order: 1) }
+            }
+            try await refusal(store, .devotional, fields: ["conflictCopy=1", "notKept=1", "columns=\(column)"]) { job in
+                // DevotionalConflict can't express these three portable fields.
+                // Plant each in the unpacked input the compare reads.
+                guard column != "related_ids", column != "series_id" else { return }
+                job.copyBackup = { source, target in
+                    try self.fm.copyItem(at: source, to: target)
+                    let files = try self.fm.contentsOfDirectory(at: source.deletingLastPathComponent(),
+                                                               includingPropertiesForKeys: nil)
+                    let input = try XCTUnwrap(files.first { $0.pathExtension == "cloud" })
+                    let queue = try DatabaseQueue(path: input.path)
+                    try queue.write { try $0.execute(sql: "UPDATE devotional_entries SET \(column) = \(value)") }
+                    try queue.close()
+                }
+            }
+        }
+    }
+
+    func testNoteConflictLostColumnsRefuse() async throws {
+        let cases: [(String, (inout NoteEntry) -> Void)] = [
+            ("record_change_tag", { $0.recordChangeTag = "tag" }),
+            ("footnotes_json", { $0.footnotesJson = #"[{"id":"1","content":{"text":"Words","annotations":[{}]}}]"# }),
+            ("verse_refs_json", { $0.verseRefsJson = #"[43001001,"other"]"# })
+        ]
+        for (column, change) in cases {
+            let store = try personal()
+            try addConflict(store, change: change)
+            let message = try await refusal(store, .notes)
+            XCTAssertTrue(message.contains(" columns=\(column)"), message)
+        }
+    }
+
+    func testNoteConflictIntroductionTitleSubstitutionRefuses() async throws {
+        let store = try personal()
+        try store.saveImportedNoteEntry(NoteEntry(id: "personal-notes:1001000", moduleId: "notes", verseId: 1_001_000,
+                                                  title: "My heading", content: "Heading text.", lastModified: 123))
+        try addConflict(store, verse: 1_001_000) { $0.title = "Introduction" }
+        try await refusal(store, .notes, fields: ["conflictCopy=1", "columns=search_text,title"])
+    }
+
+    func testEditedStashPayloadCountsOnceAndNamesColumns() async throws {
+        let store = try personal()
+        try addConflict(store)
+        let message = try await refusal(store, .notes, fields: ["conflictCopy=1", "columns=content,media_json,search_text"]) {
+            $0.hook = { step in
+                guard step == .personalStaged else { return }
+                try self.writeLibrary(store.phone.library) {
+                    try $0.execute(sql: """
+                        UPDATE sync_conflicts SET payload_json = json_set(payload_json, '$.content', 'Private words',
+                                                                          '$.mediaJSON', '[]')
+                        """)
+                }
+            }
+        }
+        XCTAssertFalse(message.contains("Private words"))
+    }
+
+    func testSwappedStashKeyAtSameCountRefuses() async throws {
+        let store = try personal()
+        try addConflict(store)
+        try await refusal(store, .notes, fields: ["conflictCopy=1", "conflicts=2"]) {
+            $0.hook = { step in
+                guard step == .personalStaged else { return }
+                try self.writeLibrary(store.phone.library) {
+                    try $0.execute(sql: "UPDATE sync_conflicts SET id = 'personal-notes:1001003'")
+                }
+            }
+        }
+    }
+
+    func testAlreadyMatchingRefusesUntilCleared() async throws {
+        let store = try personal()
+        let local = try XCTUnwrap(store.getNoteEntry(id: "personal-notes:1001001"))
+        try addConflict(store) { $0 = local }
+        try await refusal(store, .notes, fields: ["alreadyMatching=1", "conflictCopy=1"])
+        try store.replacePendingModuleConflicts(moduleId: "notes", type: .notes, conflicts: [NoteConflict](), key: { $0.id })
+        let reopened = try ModuleDatabase(at: store.fileURL)
+        await job(reopened, .notes).run(nil)
+        try await verify(reopened, kind: .notes)
+    }
+
+    func testNotHeldAndSkippedAnswersAreNamed() async throws {
+        let store = try personal()
+        try writingConflict(store) { $0.meta.id = "missing" }
+        try await refusal(store, .devotional, fields: ["notHeld=1", "conflictCopy=1"])
+
+        let other = try personal()
+        let local = try XCTUnwrap(other.getDevotionalEntry(id: "Café")?.toDevotional())
+        let cloud = try XCTUnwrap(other.getDevotionalEntry(id: "evening")?.toDevotional())
+        try other.replacePendingModuleConflicts(
+            moduleId: "writing", type: .devotional,
+            conflicts: [DevotionalConflict(id: local.id, localEntry: local, cloudEntry: cloud)], key: { $0.id }
+        )
+        try await refusal(other, .devotional, fields: ["skipped=1", "conflictCopy=1"])
+    }
+
+    func testUndatedConflictAcceptsOnlyWriterSuppliedDates() async throws {
+        let store = try personal()
+        try writingConflict(store) {
+            $0.meta.created = 0
+            $0.meta.lastModified = nil
+        }
+        await job(store, .devotional).run(nil)
+        try await verify(store, kind: .devotional)
+        let id = LampSyncConflict.identifier(kind: .devotional, itemKey: "evening")
+        guard case .devotional(_, let copy) = try await store.phone.library.syncConflictCopies(id: id)
+        else { return XCTFail("Missing undated copy") }
+        XCTAssertNil(copy.created)
+        XCTAssertNil(copy.lastModified)
+    }
+
+    func testChangedOrLostConflictDatesRefuse() async throws {
+        for (phone, stash) in [(123, "null"), (123, "456"), (0, "456")] {
+            let store = try personal()
+            try writingConflict(store) {
+                $0.meta.created = phone
+                $0.meta.lastModified = phone
+            }
+            try await refusal(store, .devotional, fields: ["conflictCopy=1", "columns=created,last_modified"]) {
+                $0.hook = { step in
+                    guard step == .personalStaged else { return }
+                    try self.writeLibrary(store.phone.library) {
+                        try $0.execute(sql: """
+                            UPDATE sync_conflicts SET payload_json =
+                                json_set(payload_json, '$.created', \(stash), '$.lastModified', \(stash))
+                            """)
+                    }
+                }
+            }
+        }
+    }
+
+    func testWritingMarkdownOnlyPictureIsCopiedAndItsAddedMetadataDiffers() async throws {
+        let store = try personal()
+        let folders = try conflictPictures(store, kind: .devotional)
+        try await refusal(store, .devotional, fields: ["conflictCopy=1", "picture=0", "columns=media_json"]) {
+            $0.hook = { step in
+                if step == .personalStaged {
+                    XCTAssertEqual(try Data(contentsOf: folders.library.appendingPathComponent("photo.png")), Data([2]))
+                }
+            }
+        }
+    }
+
+    private func conflictPictures(
+        _ store: ModuleDatabase, kind: ModuleType, listPhoto: Bool = false
+    ) throws -> (phone: URL, library: URL) {
         let image = DevotionalMediaReference(id: "remote", type: .image, filename: "remote.png", mimeType: "image/png")
         let notes = kind == .notes
         let owner = notes ? "1001001" : "evening"
@@ -182,14 +462,12 @@ final class PersonalConversionTests: XCTestCase {
                 key: { $0.id }
             )
         } else {
-            let local = try XCTUnwrap(store.getDevotionalEntry(id: owner)?.toDevotional())
-            var cloud = local
-            cloud.markdownContent = text
-            cloud.media = [image]
-            try store.replacePendingModuleConflicts(
-                moduleId: "journal", type: kind,
-                conflicts: [DevotionalConflict(id: owner, localEntry: local, cloudEntry: cloud)], key: { $0.id }
-            )
+            let photo = DevotionalMediaReference(id: "lamp-media://evening/photo.png", type: .image,
+                                                 filename: "photo.png", mimeType: "image/png")
+            try writingConflict(store) {
+                $0.markdownContent = text
+                $0.media = listPhoto ? [image, photo] : [image]
+            }
         }
         let phone = store.documentsURL.appendingPathComponent(notes ? "NoteMedia/notes/1001001" : "WritingMedia/journal/evening")
         let root = store.phone.library.rootURL
@@ -200,15 +478,16 @@ final class PersonalConversionTests: XCTestCase {
         return (phone, library)
     }
 
-    func testConflictPicturesIncludeMetadataAndMarkdown() async throws {
+    func testConflictPicturesUseMetadataAndIgnoreNoteMarkdown() async throws {
         for kind in [ModuleType.notes, .devotional] {
-            let (store, _) = try UserModulesFixture.personal(in: self)
-            let folders = try conflictPictures(store, kind: kind)
+            let store = try personal()
+            let folders = try conflictPictures(store, kind: kind, listPhoto: true)
             await job(store, kind).run(nil)
             try await verify(store, kind: kind)
             let pending = try await store.phone.library.pendingSyncConflicts()
             XCTAssertEqual(pending.count, 1)
-            for name in ["remote.png", "photo.png"] {
+            if kind == .notes { XCTAssertFalse(fm.fileExists(atPath: folders.library.appendingPathComponent("photo.png").path)) }
+            for name in kind == .notes ? ["remote.png"] : ["remote.png", "photo.png"] {
                 XCTAssertEqual(try Data(contentsOf: folders.library.appendingPathComponent(name)),
                                try Data(contentsOf: folders.phone.appendingPathComponent(name)))
             }
@@ -218,9 +497,9 @@ final class PersonalConversionTests: XCTestCase {
     func testConflictPictureMissingOrChangedBlocksAndNamesFile() async throws {
         for kind in [ModuleType.notes, .devotional] {
             for missing in [true, false] {
-                let (store, _) = try UserModulesFixture.personal(in: self)
+                let store = try personal()
                 let folders = try conflictPictures(store, kind: kind)
-                let name = missing ? "remote.png" : "photo.png"
+                let name = missing || kind == .notes ? "remote.png" : "photo.png"
                 if missing { try fm.removeItem(at: folders.phone.appendingPathComponent(name)) }
                 var conversion = job(store, kind)
                 var blocked: [LibraryConversionPreflight.LogLine] = []
@@ -247,7 +526,7 @@ final class PersonalConversionTests: XCTestCase {
         let source = UserModulesFixture.source
         let path = "Notes/notes.lamp"
         for change in ["revision", "pending", "removed", "added"] {
-            let (store, _) = try UserModulesFixture.personal(in: self)
+            let store = try personal()
             var records = LampSyncFileRecords()
             if change != "added" {
                 records.sources[source, default: .init()].files[path] = .init(installedRevision: "old")
@@ -276,7 +555,7 @@ final class PersonalConversionTests: XCTestCase {
         let source = UserModulesFixture.source
         let path = "Notes/group.lamp"
         for deleted in [false, true] {
-            let (store, _) = try UserModulesFixture.personal(in: self)
+            let store = try personal()
             var manifest = try LampSyncLibraryManifest().recordingWrite(path, revision: "held", replacing: nil, at: 1)
             if deleted {
                 manifest = try manifest.removing(path, at: 2, revision: "held")
@@ -318,7 +597,7 @@ final class PersonalConversionTests: XCTestCase {
     }
 
     func testFlipRejectsReplacedUserData() async throws {
-        let (store, _) = try UserModulesFixture.personal(in: self)
+        let store = try personal()
         var conversion = job(store, .notes)
         let file = store.phone.library.rootURL.appendingPathComponent("UserData.sqlite")
         let saved = file.appendingPathExtension("original")
@@ -337,7 +616,7 @@ final class PersonalConversionTests: XCTestCase {
     func testFlipRechecksModuleSetSettlementLedgerAndConflicts() async throws {
         for (reason, check) in [("module", "modules"), ("publication", "settlement"), ("ledger", "ledger"),
                                 ("conflict", "conflicts"), ("sync", "sync")] {
-            let (store, _) = try UserModulesFixture.personal(in: self)
+            let store = try personal()
             var conversion = job(store, .notes)
             var reached = false
             var deferred: [String] = []
@@ -366,19 +645,22 @@ final class PersonalConversionTests: XCTestCase {
         }
     }
 
-    private func addConflict(_ store: ModuleDatabase) throws {
-        let local = try XCTUnwrap(store.getNoteEntry(id: "personal-notes:1001001"))
+    private func addConflict(
+        _ store: ModuleDatabase, verse: Int = UserModulesFixture.verse, change: (inout NoteEntry) -> Void = { _ in }
+    ) throws {
+        let local = try XCTUnwrap(store.getNoteEntry(id: "personal-notes:\(verse)"))
         var cloud = local
         cloud.content = "A different reading."
+        change(&cloud)
         try store.replacePendingModuleConflicts(
             moduleId: "notes", type: .notes,
-            conflicts: [NoteConflict(id: "1001001", verseId: local.verseId, localEntry: local, cloudEntry: cloud)],
+            conflicts: [NoteConflict(id: String(verse), verseId: local.verseId, localEntry: local, cloudEntry: cloud)],
             key: { $0.id }
         )
     }
 
     func testBackupPrecedesJoinAndKeepsCloudCopyAndOriginalLedger() async throws {
-        let (store, _) = try UserModulesFixture.personal(in: self)
+        let store = try personal()
         try addConflict(store)
         let key = "personal-notes:1001001"
         try store.write { try LampPersonalLedgerStore.recordDeletion($0, .note, key, at: 4_000_000_000_000) }
@@ -412,7 +694,7 @@ final class PersonalConversionTests: XCTestCase {
     }
 
     func testSameCountDifferentTextDiscardsOnlyThisKind() async throws {
-        let (store, _) = try UserModulesFixture.personal(in: self)
+        let store = try personal()
         await job(store, .highlights).run(nil)
         var conversion = job(store, .notes)
         let library = store.phone.library
@@ -438,7 +720,7 @@ final class PersonalConversionTests: XCTestCase {
     }
 
     func testForeignStagingIsNeverErased() async throws {
-        let (store, _) = try UserModulesFixture.personal(in: self)
+        let store = try personal()
         var conversion = job(store, .notes)
         conversion.hook = { if $0 == .personalStaged { throw Killed() } }
         await conversion.run(nil)
@@ -459,7 +741,7 @@ final class PersonalConversionTests: XCTestCase {
     }
 
     func testStagingNoteForAnotherLibraryCannotAuthorizeDiscard() async throws {
-        let (store, _) = try UserModulesFixture.personal(in: self)
+        let store = try personal()
         var conversion = job(store, .notes)
         conversion.hook = { if $0 == .personalStaged { throw Killed() } }
         await conversion.run(nil)
@@ -483,7 +765,7 @@ final class PersonalConversionTests: XCTestCase {
     func testForeignLedgerAloneBlocksBeforeBackup() async throws {
         for kind in PersonalConversionPreflight.kinds {
             for item in PersonalConversionPreflight.ledgerKinds(kind) {
-                let (store, _) = try UserModulesFixture.personal(in: self)
+                let store = try personal()
                 var foreign = LampPersonalDeletionLedger()
                 foreign.recordDeletion(item, "foreign", at: 42)
                 try await store.phone.library.mergePersonalDeletionLedger(foreign)
@@ -552,7 +834,7 @@ final class PersonalConversionTests: XCTestCase {
     }
 
     func testGateAndRestPreventAnotherStart() async throws {
-        let (store, _) = try UserModulesFixture.personal(in: self)
+        let store = try personal()
         let start = ContinuousClock.now
         var conversion = job(store, .highlights)
         var attempts = 0
@@ -575,7 +857,7 @@ final class PersonalConversionTests: XCTestCase {
     }
 
     private func interruptedNotes() async throws -> ModuleDatabase {
-        let (store, _) = try UserModulesFixture.personal(in: self)
+        let store = try personal()
         var conversion = job(store, .notes)
         conversion.hook = { if $0 == .personalStaged { throw Killed() } }
         await conversion.run(nil)
@@ -608,7 +890,7 @@ final class PersonalConversionTests: XCTestCase {
                         """)
                 }
             } else {
-                (store, _) = try UserModulesFixture.personal(in: self)
+                store = try personal()
                 if reason == "preflight" {
                     try store.markPendingModulePublication(moduleId: "group", type: .notes)
                 } else if reason == "libraryOnly" {
@@ -655,7 +937,7 @@ final class PersonalConversionTests: XCTestCase {
     }
 
     func testSetAsideFileUsesNextFolder() async throws {
-        let (store, _) = try UserModulesFixture.personal(in: self)
+        let store = try personal()
         let file = store.documentsURL.appendingPathComponent("Set Aside")
         try Data([1]).write(to: file)
         await job(store, .notes).run(nil)
@@ -668,13 +950,14 @@ final class PersonalConversionTests: XCTestCase {
     }
 
     func testInterruptedBackupNeverPublishesPartialFolder() async throws {
-        let (store, _) = try UserModulesFixture.personal(in: self)
+        let store = try personal()
         let parent = store.documentsURL.appendingPathComponent("Set Aside")
         var steps: [Step] = []
         var conversion = job(store, .notes)
         conversion.hook = { steps.append($0) }
         var interrupted = false
         conversion.copyBackup = { source, target in
+            XCTAssertTrue(target.lastPathComponent.hasPrefix(".lamp-conversion-backup-"))
             try self.fm.createDirectory(at: target, withIntermediateDirectories: false)
             try self.fm.copyItem(at: source.appendingPathComponent("0.lamp"), to: target.appendingPathComponent("0.lamp"))
             XCTAssertTrue(try self.backups(store, .notes).isEmpty)
@@ -693,7 +976,7 @@ final class PersonalConversionTests: XCTestCase {
         agreed: Bool = true, time: Int64 = 1234, change: (inout Module) -> Void = { _ in },
         tamper: Bool = false
     ) async throws -> ModuleDatabase {
-        let (store, _) = try UserModulesFixture.personal(in: self)
+        let store = try personal()
         let server = LibraryServer()
         let path = "Notes/group.lamp"
         var record = try XCTUnwrap(store.registry.oldModule(id: "group", excluding: []))
@@ -768,7 +1051,7 @@ final class PersonalConversionTests: XCTestCase {
     }
 
     func testRetryReplacesStagedPresenceWithPhoneDeletion() async throws {
-        let (store, _) = try UserModulesFixture.personal(in: self)
+        let store = try personal()
         let mark = try XCTUnwrap(store.getAllHighlights(setId: "verbs").first)
         let key = ModuleDatabase.ledgerKey(mark)
         try store.write { try LampPersonalLedgerStore.recordDeletion($0, .highlight, key, at: 4_000_000_000_000) }
@@ -791,7 +1074,7 @@ final class PersonalConversionTests: XCTestCase {
     }
 
     func testExtraStagedLedgerKeyBlocksDiscardsAndRetries() async throws {
-        let (store, _) = try UserModulesFixture.personal(in: self)
+        let store = try personal()
         var conversion = job(store, .notes)
         var blocked: [String] = []
         conversion.logBlocker = { blocked.append($0.publicText) }
@@ -811,8 +1094,61 @@ final class PersonalConversionTests: XCTestCase {
         try await verify(reopened, kind: .notes)
     }
 
+    func testUnmatchedSetRecordAndRowsOutsideExportsRefuse() async throws {
+        let cases: [(ModuleType, String)] = [
+            (.highlights, """
+                INSERT INTO highlight_sets (id, name, translation_id, created, last_modified, module_id)
+                VALUES ('extra', 'Extra', 'OTHER', 1, 1, 'outside')
+                """),
+            (.highlights, """
+                INSERT INTO highlight_themes (set_id, color, style, name) VALUES ('blank', 'unknown', 999, 'Extra')
+                """),
+            (.notes, "INSERT INTO editable_modules (id, kind, name, created) VALUES ('extra', 'notes', 'Extra', 1)"),
+            (.notes, """
+                INSERT INTO personal_notes (id, module_id, verse_id, book, chapter, verse, content, last_modified)
+                VALUES ('extra:1001001', 'extra', 1001001, 1, 1, 1, 'Extra', 1)
+                """),
+            (.notes, """
+                INSERT INTO personal_notes (id, module_id, verse_id, book, chapter, verse, content, last_modified)
+                VALUES ('wrong', 'group', 1001002, 1, 1, 2, 'Extra', 1)
+                """),
+            (.devotional, """
+                INSERT INTO personal_devotionals
+                    (id, module_id, title, tags_json, key_scriptures_json, content, created, last_modified)
+                VALUES ('extra', 'outside', 'Extra', '[]', '[]', 'More', 1, 1)
+                """)
+        ]
+        for (kind, sql) in cases {
+            let store = try personal()
+            try await refusal(store, kind, fields: ["item=1"]) {
+                $0.hook = { step in
+                    if step == .personalStaged {
+                        try self.writeLibrary(store.phone.library) { try $0.execute(sql: sql) }
+                    }
+                }
+            }
+        }
+    }
+
+    func testExtraStashRefusesEvenWithAllPhoneCopiesMatched() async throws {
+        let store = try personal()
+        try addConflict(store)
+        try await refusal(store, .notes, fields: ["conflicts=1", "conflictCopy=0"]) {
+            $0.hook = { step in
+                if step == .personalStaged {
+                    try self.writeLibrary(store.phone.library) {
+                        try $0.execute(sql: """
+                            INSERT INTO sync_conflicts (kind, id, detected, payload_json)
+                            SELECT kind, 'personal-notes:1001003', detected, payload_json FROM sync_conflicts
+                            """)
+                    }
+                }
+            }
+        }
+    }
+
     func testNotesRetryPreservesClaimedKindsLedger() async throws {
-        let (store, _) = try UserModulesFixture.personal(in: self)
+        let store = try personal()
         await job(store, .highlights).run(nil)
         await job(store, .devotional).run(nil)
         XCTAssertEqual(store.claimedKinds, [.highlights, .devotional])
@@ -844,7 +1180,7 @@ final class PersonalConversionTests: XCTestCase {
     }
 
     func testRepeatedFailedCompareBacksUpOnlyChangedInputs() async throws {
-        let (store, _) = try UserModulesFixture.personal(in: self)
+        let store = try personal()
         var conversion = job(store, .notes)
         let start = ContinuousClock.now
         conversion.clock = { start }
@@ -858,7 +1194,13 @@ final class PersonalConversionTests: XCTestCase {
             }
         }
         await conversion.run(nil)
+        let parent = try store.setAsideParent()
+        let stale = parent.appendingPathComponent(".lamp-conversion-backup-" + UUID().uuidString)
+        let unrelated = parent.appendingPathComponent("." + UUID().uuidString)
+        for folder in [stale, unrelated] { try fm.createDirectory(at: folder, withIntermediateDirectories: false) }
         await conversion.run(nil)
+        XCTAssertFalse(fm.fileExists(atPath: stale.path))
+        XCTAssertTrue(fm.fileExists(atPath: unrelated.path))
         XCTAssertEqual(failures, 2)
         XCTAssertEqual(try backups(store, .notes).count, 1)
         try store.write { try LampPersonalLedgerStore.recordDeletion($0, .note, "group:1001002", at: 55) }
@@ -873,7 +1215,7 @@ final class PersonalConversionTests: XCTestCase {
     }
 
     func testPreflightStopsBeforeBackupsOrStaging() async throws {
-        let (store, _) = try UserModulesFixture.personal(in: self)
+        let store = try personal()
         try store.saveModule(Module(id: "unpaired", type: .highlights, name: "New", filePath: "new.lamp", isEditable: true))
         var conversion = job(store, .highlights)
         var blocked: [String] = []

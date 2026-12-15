@@ -22,7 +22,7 @@ enum PersonalConversionPreflight {
         case invalidID, invalidPath, idCollision, foldedID, pendingRevision, noRecord
         case pathMismatch, deletedNotes, invalidMedia, readOnlyMissingPictures
         case sets, highlights, themes, orphanSets, noSet, multipleSets
-        case duplicateVerses, differingPairs, invalidReferences, renamedNotes, renamedLedger, richFootnotes
+        case duplicateVerses, differingPairs, invalidReferences, renamedNotes, renamedLedger, flattenedFootnotes
         case oldCollection, relatedIDs, differentSeriesID, subscriptions, readOnlyRows
         case changeTags, missingPictures, unreferencedFiles, conflicts, orphanConflicts
 
@@ -33,7 +33,7 @@ enum PersonalConversionPreflight {
             }
             fields.append(.pathMismatch)
             fields += kind == .notes
-                ? [.duplicateVerses, .differingPairs, .invalidReferences, .renamedNotes, .renamedLedger, .deletedNotes, .richFootnotes]
+                ? [.duplicateVerses, .differingPairs, .invalidReferences, .renamedNotes, .renamedLedger, .deletedNotes, .flattenedFootnotes]
                 : [.oldCollection, .relatedIDs, .differentSeriesID, .subscriptions, .readOnlyRows]
             fields += [.changeTags, .invalidMedia, .missingPictures]
             if kind == .devotional { fields.append(.readOnlyMissingPictures) }
@@ -275,7 +275,7 @@ enum PersonalConversionPreflight {
                 entry = .init(presentSince: row["present_since"], deletedAt: row["deleted_at"])
             }
             if entry?.isDeleted(itemModified: row["last_modified"]) == true { module.add(.deletedNotes) }
-            module.add(.richFootnotes, row["rich"])
+            module.add(.flattenedFootnotes, row["rich"])
             if (row["record_change_tag"] as String?) != nil { module.add(.changeTags) }
             pictures.check(row["media_json"], module: &module) { id, name in
                 try NoteMedia.remotePath(filename: name, moduleId: id, verseId: verse)

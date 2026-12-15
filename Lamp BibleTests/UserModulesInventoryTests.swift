@@ -76,7 +76,7 @@ enum UserModulesInventory {
                 "date": "Stored as devotional_date.",
                 "tags": "Stored as tags_json. An absent list exports as an empty string.",
                 "summary_json": "Compare the summary text and count lost structure in richSummary.",
-                "footnotes_json": "Compare the footnote text and count lost structure in richFootnotes.",
+                "footnotes_json": "Compare the footnote text and count lost structure in flattenedFootnotes.",
                 "search_text": "Compare the rebuilt text and count projected changes in searchTextChanged."
             ]),
             "devotional_media": unused,

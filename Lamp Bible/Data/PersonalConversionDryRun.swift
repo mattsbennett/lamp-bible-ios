@@ -20,7 +20,8 @@ struct PersonalConversionDryRun {
     var sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
 
     enum Difference: String, CaseIterable {
-        case item, column, json, notKept, ledger, conflicts, picture, moduleID, refused, changedDuringRead
+        case item, column, json, notKept, ledger, conflicts, conflictCopy, picture, moduleID, refused, changedDuringRead
+        case notHeld, alreadyMatching, skipped
     }
 
     struct Result {
@@ -31,7 +32,7 @@ struct PersonalConversionDryRun {
         var unwrapped = 0
         // Core would show these twice, as a preamble and a numbered list.
         var markdownFootnotes = 0
-        var richFootnotes = 0
+        var flattenedFootnotes = 0
         var richSummary = 0
         var searchTextChanged = 0
         var firstPictureMismatch: String?
@@ -42,13 +43,34 @@ struct PersonalConversionDryRun {
             if count > 0 { differences[difference, default: 0] += count }
         }
 
+        var losses: Int { flattenedFootnotes + richSummary + markdownFootnotes }
+
+        // Only names from the local archive schemas, never their values.
+        var columns: String {
+            differingColumns.isEmpty ? "" : " columns=" + differingColumns.sorted().joined(separator: ",")
+        }
+
+        mutating func include(_ result: Result) {
+            items += result.items
+            bytesChanged += result.bytesChanged
+            trimmed += result.trimmed
+            unwrapped += result.unwrapped
+            markdownFootnotes += result.markdownFootnotes
+            flattenedFootnotes += result.flattenedFootnotes
+            richSummary += result.richSummary
+            searchTextChanged += result.searchTextChanged
+            differingColumns.formUnion(result.differingColumns)
+            for (key, count) in result.differences { add(key, count) }
+        }
+
         func fields(for kind: ModuleType) -> String {
             var line = "items=\(items) bytesChanged=\(bytesChanged)"
             if kind == .devotional {
                 line += " trimmed=\(trimmed) unwrapped=\(unwrapped) markdownFootnotes=\(markdownFootnotes)"
-                line += " richFootnotes=\(richFootnotes) richSummary=\(richSummary) searchTextChanged=\(searchTextChanged)"
+                line += " flattenedFootnotes=\(flattenedFootnotes) richSummary=\(richSummary) searchTextChanged=\(searchTextChanged)"
             }
             for field in Difference.allCases {
+                if [.notHeld, .alreadyMatching, .skipped].contains(field), differences[field] == nil { continue }
                 line += " \(field.rawValue)=\(differences[field, default: 0])"
             }
             return line
@@ -64,18 +86,7 @@ struct PersonalConversionDryRun {
 
         var total: Result {
             var sum = unassigned
-            for (_, result) in modules {
-                sum.items += result.items
-                sum.bytesChanged += result.bytesChanged
-                sum.trimmed += result.trimmed
-                sum.unwrapped += result.unwrapped
-                sum.markdownFootnotes += result.markdownFootnotes
-                sum.richFootnotes += result.richFootnotes
-                sum.richSummary += result.richSummary
-                sum.searchTextChanged += result.searchTextChanged
-                sum.differingColumns.formUnion(result.differingColumns)
-                for (key, count) in result.differences { sum.add(key, count) }
-            }
+            for (_, result) in modules { sum.include(result) }
             return sum
         }
 
@@ -83,9 +94,7 @@ struct PersonalConversionDryRun {
             let prefix = "LIBRARY DRYRUN \(kind.rawValue)"
             let pictures = kind == .devotional ? " unreferencedFiles=\(unreferencedFiles)" : ""
             let sum = total
-            // Only column names from the local archive schemas, never their values.
-            let columns = sum.differingColumns.isEmpty ? "" : " columns=" + sum.differingColumns.sorted().joined(separator: ",")
-            emit(Line(publicText: "\(prefix) count=\(modules.count) \(sum.fields(for: kind))\(pictures)\(columns)"))
+            emit(Line(publicText: "\(prefix) count=\(modules.count) \(sum.fields(for: kind))\(pictures)\(sum.columns)"))
             for (id, result) in modules {
                 emit(Line(publicText: "\(prefix) module \(result.fields(for: kind))", moduleID: Scan.Launch.field(id)))
             }
@@ -216,7 +225,11 @@ struct PersonalConversion {
             }
             changes = counts
             ledger = try PersonalConversion.ledgerRows(db, kinds: Scan.ledgerKinds(kind))
-            conflicts = try Row.fetchAll(db, sql: """
+            conflicts = try Self.conflictRows(kind, in: db)
+        }
+
+        static func conflictRows(_ kind: ModuleType, in db: Database) throws -> [Conflict] {
+            try Row.fetchAll(db, sql: """
                 SELECT module_id, entry_key, payload FROM sync_pending_module_conflicts
                 WHERE type = ? ORDER BY module_id, entry_key
                 """, arguments: [kind.rawValue]).map {
@@ -246,19 +259,30 @@ struct PersonalConversion {
         }
     }
 
+    private struct Cloud {
+        let file: URL
+        let before: URL
+        let keys: Set<LampExactID>
+        var setAside = Set<LampExactID>()
+    }
+
     private struct Export {
         let module: Module
         let role: Scan.Role
         let changes: Int64
         let file: URL
-        let cloud: URL?
-        let conflicts: Int
+        var cloud: Cloud?
         let before: URL
         var renamedAt: Int64?
         var setID: String?
         var pictures: [Picture] = []
         var held: [Key: Held] = [:]
         var result = Result()
+
+        var owner: String {
+            guard role == .collection else { return module.id }
+            return module.type == .notes ? LampPersonalModule.notes.id : LampPersonalModule.writing.id
+        }
     }
 
     func compare(
@@ -272,6 +296,7 @@ struct PersonalConversion {
         var report = Report(kind: kind)
         var exports: [Export] = []
         var records = Records()
+        let pending = try snapshot?.conflicts ?? database.read { try Snapshot.conflictRows(kind, in: $0) }
         for (index, owner) in scan.modules.enumerated() {
             try Task.checkCancellation()
             guard let role = owner.role, owner.counts[.invalidPath] == nil,
@@ -295,17 +320,17 @@ struct PersonalConversion {
             }
             try Task.checkCancellation()
             try bytes.write(to: file)
-            let (cloud, count) = try conflicts(module, snapshot: snapshot, in: backup.appendingPathComponent("\(index)-cloud.lamp"))
             let before = try unpack(file, to: folder.appendingPathComponent("\(kind.rawValue)-\(index).sqlite"))
+            let cloud = try conflicts(module, pending: pending.filter { $0.module == LampExactID(module.id) },
+                                      backup: snapshot != nil, file: backup.appendingPathComponent("\(index)-cloud.lamp"),
+                                      before: before.appendingPathExtension("cloud"))
             try Task.checkCancellation()
-            var export = Export(module: module, role: role, changes: changes, file: file, cloud: cloud,
-                                conflicts: count, before: before)
+            var export = Export(module: module, role: role, changes: changes, file: file, cloud: cloud, before: before)
             try inspect(&export, root: root, records: &records)
             // The other copy may be the only one that names a picture.
             // It contributes no held items or change dates.
             if let cloud {
-                let copy = try unpack(cloud, to: before.appendingPathExtension("cloud"))
-                try readOnly(copy) { try inspectEntries($0, export: &export, root: root, conflict: true) }
+                try readOnly(cloud.before) { try inspectEntries($0, export: &export, root: root, conflict: true) }
             }
             exports.append(export)
         }
@@ -337,7 +362,7 @@ struct PersonalConversion {
             let id = LampExactID(exports[index].module.id)
             exports[index].renamedAt = LampSyncEditableModules.renameTime(dates[id])
             do {
-                try await stage(exports[index], in: library)
+                try await stage(&exports[index], in: library)
                 try hook(.staged(exports[index].module.id))
             } catch LampLibraryError.unsafeModuleIdentifier, LampLibraryError.reservedModuleIdentifier,
                     LampLibraryError.invalidPersonalContent("Add devotional content before saving.") {
@@ -350,23 +375,12 @@ struct PersonalConversion {
         let staged = try readOnly(root.appendingPathComponent("UserData.sqlite")) {
             try Self.ledgerRows($0, kinds: scan.ledger.map(\.kind))
         }
-        // pendingSyncConflicts also retires resolved conflicts, including
-        // those of other kinds. Inspect only the keys of this kind here.
-        var conflictKeys = try readOnly(root.appendingPathComponent("UserData.sqlite")) { db -> Set<Key> in
-            guard kind != .highlights else { return [] }
-            let item: LampPersonalItemKind = kind == .notes ? .note : .devotional
-            let keys = try Data.fetchAll(db, sql: "SELECT CAST(id AS BLOB) FROM sync_conflicts WHERE kind = ?",
-                                         arguments: [item.rawValue])
-            return Set(keys.map { Key(item, String(decoding: $0, as: UTF8.self)) })
-        }
         var remaining = try Self.ledgerDifferences(rows, staged, exports: exports)
         for var export in exports {
             try Task.checkCancellation()
             let id = export.module.id
             for key in export.held.keys where remaining.remove(key) != nil { export.result.add(.ledger) }
             if export.result.differences[.refused] == nil {
-                let actual = export.held.keys.filter { conflictKeys.remove($0) != nil }.count
-                export.result.add(.conflicts, abs(export.conflicts - actual))
                 for picture in export.pictures {
                     try Task.checkCancellation()
                     if try !picture.matches() {
@@ -377,6 +391,9 @@ struct PersonalConversion {
                             ) ?? picture.source.lastPathComponent
                         }
                     }
+                }
+                if let cloud = export.cloud {
+                    try await compareCopies(cloud, export: &export)
                 }
                 do {
                     try await compareArchive(&export, in: library)
@@ -389,8 +406,11 @@ struct PersonalConversion {
             // The projection measures these changes even when all the
             // flattened words match. Only a rehearsal can accept them.
             if !dryRun {
-                let result = export.result
-                export.result.add(.notKept, result.richFootnotes + result.richSummary + result.markdownFootnotes)
+                export.result.add(.notKept, export.result.losses)
+                if export.result.richSummary > 0 { export.result.differingColumns.insert("summary_json") }
+                if export.result.flattenedFootnotes + export.result.markdownFootnotes > 0 {
+                    export.result.differingColumns.insert("footnotes_json")
+                }
             }
             if try database.devotionalCollectionChanges(moduleID: id) != export.changes {
                 export.result.add(.changedDuringRead)
@@ -398,19 +418,18 @@ struct PersonalConversion {
             report.modules.append((id, export.result))
         }
         report.unassigned.add(.ledger, remaining.count)
-        report.unassigned.add(.conflicts, conflictKeys.count)
+        try readOnly(root.appendingPathComponent("UserData.sqlite")) {
+            try Self.checkCoverage($0, kind: kind, exports: exports, result: &report.unassigned)
+        }
         return report
     }
 
-    private func conflicts(_ module: Module, snapshot: Snapshot?, in file: URL) throws -> (URL?, Int) {
-        let saved = snapshot?.conflicts.filter { $0.module == LampExactID(module.id) }.map(\.payload)
-        let payloads = try saved ?? database.read { db in
-            try Data.fetchAll(db, sql: """
-                SELECT payload FROM sync_pending_module_conflicts WHERE type = ? AND module_id = ? ORDER BY entry_key
-                """, arguments: [module.type.rawValue, module.id])
-        }
-        guard !payloads.isEmpty else { return (nil, 0) }
-        if snapshot != nil {
+    private func conflicts(
+        _ module: Module, pending: [Snapshot.Conflict], backup: Bool, file: URL, before: URL
+    ) throws -> Cloud? {
+        guard !pending.isEmpty else { return nil }
+        let payloads = pending.map(\.payload)
+        if backup {
             try JSONEncoder().encode(payloads).write(to: file.appendingPathExtension("json"))
         }
         let decoder = JSONDecoder()
@@ -419,14 +438,23 @@ struct PersonalConversion {
             try ModuleSyncManager.notesArchive(notes, moduleID: module.id).write(to: file)
         } else {
             let writings = try payloads.map {
-                DevotionalEntry(from: try decoder.decode(DevotionalConflict.self, from: $0).cloudEntry, moduleId: module.id)
+                let copy = try decoder.decode(DevotionalConflict.self, from: $0).cloudEntry
+                var row = DevotionalEntry(from: copy, moduleId: module.id)
+                // The app initializer dates a new writing now. Preserve absent dates here.
+                row.created = copy.meta.created ?? 0
+                row.lastModified = copy.meta.lastModified
+                return row
             }
             try ModuleSyncManager.writingsArchive(writings, moduleID: module.id, name: module.name).write(to: file)
         }
-        return (file, payloads.count)
+        let keys = pending.map { conflict -> LampExactID in
+            guard module.type == .notes, let verse = Int(conflict.key.string) else { return conflict.key }
+            return LampExactID(NoteEntry.panelID(moduleId: module.id, verseId: verse))
+        }
+        return Cloud(file: file, before: try unpack(file, to: before), keys: Set(keys))
     }
 
-    private func stage(_ export: Export, in library: LampLibrary) async throws {
+    private func stage(_ export: inout Export, in library: LampLibrary) async throws {
         let module = export.module
         for picture in export.pictures {
             try Task.checkCancellation()
@@ -456,7 +484,11 @@ struct PersonalConversion {
         }
         if let cloud = export.cloud {
             try Task.checkCancellation()
-            _ = try await library.setAsideSyncConflicts(from: cloud)
+            let answer = try await library.setAsideSyncConflicts(from: cloud.file)
+            export.cloud?.setAside = Set(answer.setAside.map(LampExactID.init))
+            export.result.add(.notHeld, answer.notHeld.count)
+            export.result.add(.alreadyMatching, answer.alreadyMatching.count)
+            export.result.add(.skipped, answer.skippedIDs.count)
         }
     }
 }
@@ -633,16 +665,17 @@ private extension PersonalConversion {
             } else {
                 owner = id
             }
-            let content: String = notes ? row["content"] : row["content_json"]
-            let markdown = notes ? content : LampPortableDevotionalMedia.plainMarkdown(from: content) ?? content
-            // A lamp-media link names a file directly. A media/id link
-            // resolves through the metadata already read above.
-            do {
-                let linked = try LampPortableDevotionalMedia.references(in: markdown, devotionalID: owner)
-                names += linked.map(\.filename)
-            } catch is LampPortableDevotionalMedia.ReferenceError {
-                // Count the remaining rows and listed pictures, but don't stage the module.
-                if export.result.differences[.refused] == nil { export.result.add(.refused) }
+            // Only writings can name a file directly outside the media list.
+            if !notes {
+                let content: String = row["content_json"]
+                let markdown = LampPortableDevotionalMedia.plainMarkdown(from: content) ?? content
+                do {
+                    let linked = try LampPortableDevotionalMedia.references(in: markdown, devotionalID: owner)
+                    names += linked.map(\.filename)
+                } catch is LampPortableDevotionalMedia.ReferenceError {
+                    // Count the remaining rows and listed pictures, but don't stage the module.
+                    if export.result.differences[.refused] == nil { export.result.add(.refused) }
+                }
             }
             for name in Set(names.map(LampExactID.init)).map(\.string) {
                 let path = notes ? try NoteMedia.remotePath(filename: name, moduleId: module.id, verseId: verse)
@@ -683,6 +716,103 @@ extension PersonalConversionDryRun {
 }
 
 private extension PersonalConversion {
+    // An archive only sees rows under its own module or set. Check the
+    // other direction too. Reading pendingSyncConflicts would retire rows.
+    private static func checkCoverage(_ db: Database, kind: ModuleType, exports: [Export], result: inout Result) throws {
+        func ids(_ sql: String, _ arguments: StatementArguments = []) throws -> Set<Data> {
+            Set(try Data.fetchAll(db, sql: sql, arguments: arguments))
+        }
+        let staged = exports.filter { $0.result.differences[.refused] == nil }
+        if kind == .highlights {
+            let sets = try ids("SELECT CAST(id AS BLOB) FROM highlight_sets")
+            let covered = staged.compactMap { $0.setID.map { Data($0.utf8) } }
+            result.add(.item, sets.subtracting(covered).count)
+            // The document writer can omit a theme it cannot decode. Even
+            // when every exported span and theme matched, none may be left.
+            let rows = try Int.fetchOne(db, sql: """
+                SELECT (SELECT COUNT(*) FROM highlights) + (SELECT COUNT(*) FROM highlight_themes)
+                """)
+            let entries = staged.reduce(0) { $0 + $1.held.count } - covered.count
+            result.add(.item, (rows ?? 0) - entries)
+            return
+        }
+        let editable = try ids("SELECT CAST(id AS BLOB) FROM editable_modules WHERE kind = ?", [kind.rawValue])
+        let records = staged.filter { $0.role == .editable }.map { Data($0.module.id.utf8) }
+        result.add(.item, editable.symmetricDifference(records).count)
+        let table = kind == .notes ? "personal_notes" : "personal_devotionals"
+        // A noncanonical note key can be invisible even in an exported module.
+        let covered = Dictionary(staged.filter { $0.role != .readOnly }.map { (Data($0.owner.utf8), $0.held) },
+                                 uniquingKeysWith: { first, _ in first })
+        let rows = try Row.fetchCursor(db, sql: "SELECT CAST(module_id AS BLOB), CAST(id AS BLOB) FROM \(table)")
+        while let row = try rows.next() {
+            try Task.checkCancellation()
+            let owner: Data = row[0], id: Data = row[1]
+            let key = Key(kind == .notes ? .note : .devotional, String(decoding: id, as: UTF8.self))
+            if covered[owner]?[key] == nil || !key.id.string.utf8.elementsEqual(id) { result.add(.item) }
+        }
+        let conflict: LampSyncConflict.Kind = kind == .notes ? .note : .devotional
+        let stashes = try ids("SELECT CAST(id AS BLOB) FROM sync_conflicts WHERE kind = ?", [conflict.rawValue])
+        let keys = staged.compactMap(\.cloud).flatMap { $0.keys.map { Data($0.string.utf8) } }
+        result.add(.conflicts, stashes.symmetricDifference(keys).count)
+    }
+
+    // Match by the phone's pending key, even when another held item could
+    // take its place without changing the number of stashes.
+    private func compareCopies(_ cloud: Cloud, export: inout Export) async throws {
+        let notes = export.module.type == .notes
+        let table = notes ? "note_entries" : "devotional_entries"
+        let rows = try readOnly(cloud.before) { try Row.fetchAll($0, sql: "SELECT * FROM \(table)") }
+        var expected = cloud.keys
+        for row in rows {
+            try Task.checkCancellation()
+            let key = LampExactID(row["id"])
+            guard expected.remove(key) != nil else { continue }
+            guard cloud.setAside.contains(key) else {
+                export.result.add(.conflictCopy)
+                continue
+            }
+            let id = LampSyncConflict.identifier(kind: notes ? .note : .devotional, itemKey: key.string)
+            let archive: Data
+            var undated = Set<String>()
+            switch try await library.syncConflictCopies(id: id) {
+            case .note(_, let copy) where notes && LampExactID.same(copy.moduleID, export.owner):
+                archive = try LampPersonalNotesFile.archive([copy], moduleID: export.module.id)
+            case .devotional(_, let copy) where !notes && LampExactID.same(copy.moduleID, export.owner):
+                if copy.created == nil { undated.insert("created") }
+                if copy.lastModified == nil { undated.insert("last_modified") }
+                do {
+                    archive = try LampPersonalWritingFile.archive(
+                        [copy], moduleID: export.module.id, normalizingMediaIn: library.rootURL
+                    )
+                } catch LampWebDAVCompatibilityError.missingDevotionalMedia {
+                    export.result.add(.conflictCopy)
+                    export.result.add(.refused)
+                    continue
+                }
+            default:
+                export.result.add(.conflictCopy)
+                continue
+            }
+            var result = Result()
+            try await LampSyncScratchFile.with { file in
+                try archive.write(to: file)
+                try readOnly(unpack(file)) { db in
+                    guard let copy = try Row.fetchOne(db, sql: "SELECT * FROM \(table)") else {
+                        result.add(.item)
+                        return
+                    }
+                    try Self.compare(row, copy, table: table, role: export.role, renamedAt: nil,
+                                     undated: undated, result: &result)
+                }
+            }
+            if !result.differences.isEmpty || (!dryRun && result.losses > 0) {
+                result.add(.conflictCopy)
+            }
+            export.result.include(result)
+        }
+        export.result.add(.conflictCopy, expected.count)
+    }
+
     enum RowKey: Comparable {
         case id(LampExactID)
         case theme(LampExactID, Int)
@@ -839,7 +969,7 @@ private extension PersonalConversion {
         let structuredSummary = summary as? [String: Any]
         let definitions = footnotes as? [Any]
         var richSummary = false
-        var richFootnotes = false
+        var flattenedFootnotes = false
         if let text = summary as? String { row.summaryJSON = try LampPersonalFile.jsonFragment(trimmed(text)) }
         if let text = footnotes as? String { row.footnotesJSON = try LampPersonalFile.jsonFragment(trimmed(text)) }
         if structuredSummary != nil || definitions != nil {
@@ -863,8 +993,8 @@ private extension PersonalConversion {
                 if markdownRebuildsFootnotes(stored, from: row.contentJSON) {
                     result.markdownFootnotes += 1
                 } else {
-                    richFootnotes = true
-                    result.richFootnotes += 1
+                    flattenedFootnotes = true
+                    result.flattenedFootnotes += 1
                 }
             }
             if definitions != nil { row.footnotesJSON = try LampPersonalFile.jsonFragment(writing.footnotes) }
@@ -880,9 +1010,9 @@ private extension PersonalConversion {
         else { return values }
         let search = DevotionalEntry(row: row).searchText
         values["search_text"] = search.databaseValue
-        if richSummary || richFootnotes {
+        if richSummary || flattenedFootnotes {
             if richSummary { row.summaryJSON = entry.summaryJson }
-            if richFootnotes { row.footnotesJSON = entry.footnotesJson }
+            if flattenedFootnotes { row.footnotesJSON = entry.footnotesJson }
             if !LampExactID.same(DevotionalEntry(row: row).searchText, search) {
                 result.searchTextChanged += 1
             }
@@ -891,7 +1021,8 @@ private extension PersonalConversion {
     }
 
     private static func compare(
-        _ old: Row, _ new: Row, table: String, role: Scan.Role, renamedAt: Int64?, result: inout Result
+        _ old: Row, _ new: Row, table: String, role: Scan.Role, renamedAt: Int64?,
+        undated: Set<String> = [], result: inout Result
     ) throws {
         let personal = role != .readOnly
         let writing = personal && table == "devotional_entries"
@@ -906,6 +1037,15 @@ private extension PersonalConversion {
             if table == "highlights", name == "id" { continue }
             let lhs: DatabaseValue = projected[name] ?? (old.hasColumn(name) ? old[name] : .null)
             let rhs: DatabaseValue = new.hasColumn(name) ? new[name] : .null
+            // The writer stamps an absent date with the clock. A real
+            // phone date must survive, even if the clock happens to match.
+            if undated.contains(name) {
+                if lhs != .null && lhs != 0.databaseValue {
+                    result.add(.column)
+                    result.differingColumns.insert(name)
+                }
+                continue
+            }
             if personal, PersonalConversionDryRun.notKept[name] != nil {
                 func populated(_ row: Row) -> Bool {
                     switch name {
