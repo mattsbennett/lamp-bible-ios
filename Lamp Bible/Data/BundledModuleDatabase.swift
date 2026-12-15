@@ -17,6 +17,8 @@ import LampModuleKit
 /// Read-only access to bundled modules database (translations, future: commentaries, dictionaries)
 /// This database is shipped with the app and cannot be modified by users.
 /// Supports both uncompressed (.db) and zlib-compressed (.db.zlib) bundles.
+/// Reading summaries once at open costs time linear in bundled verses.
+/// Device measurement (ms per 100k refs): pending.
 class BundledModuleDatabase {
     static let shared = BundledModuleDatabase()
 
@@ -30,6 +32,9 @@ class BundledModuleDatabase {
     /// Immutable bundled registry — see `isTranslationBundled`.
     fileprivate private(set) var bundledTranslations: [TranslationModule]?
     fileprivate private(set) var summaries: [LampExactID: TranslationSummary] = [:]
+    #if DEBUG
+    private(set) var summaryReadCounts: [LampExactID: Int] = [:]
+    #endif
     private(set) var englishBookNames: [Int: String] = [:]
 
     private init() {
@@ -74,9 +79,19 @@ class BundledModuleDatabase {
             bundledTranslations = try? getAllTranslations()
             // The bundle opens on the bootstrap worker. Keep shape and
             // coverage lookups off SQLite even on the reader's first frame.
-            summaries = Self.loadSummaries(bundledTranslations ?? []) { module in
-                try self.read { try TranslationSummary.read(in: $0, module: module) }
+            let modules = bundledTranslations ?? []
+            let start = DispatchTime.now().uptimeNanoseconds
+            summaries = Self.loadSummaries(modules) { module in
+                #if DEBUG
+                self.summaryReadCounts[LampExactID(module.id), default: 0] += 1
+                #endif
+                return try self.read { try TranslationSummary.read(in: $0, module: module) }
             }
+            let ms = (DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+            let refs = summaries.values.reduce(0) { $0 + $1.refs.count }
+            let failed = modules.count - summaries.count
+            Logger(subsystem: "com.neus.Lamp-Bible", category: "BundledModuleDatabase")
+                .notice("BUNDLED SUMMARIES count=\(modules.count, privacy: .public) refs=\(refs, privacy: .public) failed=\(failed, privacy: .public) ms=\(ms, privacy: .public)")
             print("BundledModuleDatabase: Successfully opened bundled_modules.db")
             // List all tables for debugging
             let tables = try dbQueue!.read { db in

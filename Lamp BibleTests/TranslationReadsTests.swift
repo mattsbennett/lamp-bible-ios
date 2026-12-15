@@ -921,6 +921,65 @@ final class TranslationReadsTests: XCTestCase {
         XCTAssertNil(store.legacyTranslations.snapshot)
     }
 
+    #if DEBUG
+    func testLegacyPublicationOnlyOnTranslationCommits() throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let catalog = store.legacyTranslations
+        XCTAssertEqual(catalog.publicationCount, 1, "open")
+        try store.write { try UserModulesFixture.addTranslation(id, in: $0) }
+        XCTAssertEqual(catalog.publicationCount, 2, "one commit across all tables")
+        for sql in [
+            "UPDATE translations SET name = 'Updated'",
+            "UPDATE translation_books SET name = 'Updated'",
+            "UPDATE translation_verses SET text = 'Updated'"
+        ] {
+            let before = catalog.publicationCount
+            try store.write { try $0.execute(sql: sql) }
+            XCTAssertEqual(catalog.publicationCount, before + 1, sql)
+        }
+
+        // Headings belong to the translation but aren't part of its summary.
+        let before = catalog.publicationCount
+        try store.write { db in
+            try db.execute(sql: "UPDATE translation_headings SET text = 'Updated'")
+            XCTAssertEqual(db.changesCount, 1)
+        }
+        XCTAssertEqual(catalog.publicationCount, before)
+    }
+
+    func testLegacyPublicationOncePerImportAndDelete() throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let catalog = store.legacyTranslations
+        let before = catalog.publicationCount
+        try store.importTranslation(
+            TranslationModule(id: id, name: "Test", abbreviation: "T", language: "en"),
+            books: [TranslationBook(translationId: id, bookNumber: 1, bookId: "Gen",
+                                    name: "Genesis", testament: "OT", chapterCount: 1)],
+            verses: [TranslationVerse(translationId: id, ref: ref, book: 1, chapter: 1, verse: 1, text: "Beginning")],
+            headings: []
+        )
+        XCTAssertEqual(catalog.publicationCount, before + 1, "import")
+        let imported = catalog.publicationCount
+        try store.deleteTranslation(id: id)
+        XCTAssertEqual(catalog.publicationCount, imported + 1, "delete")
+    }
+
+    func testBundledSummariesReadOncePerProcess() throws {
+        let bundle = BundledModuleDatabase.shared
+        let modules = try bundle.getAllTranslations()
+        XCTAssertFalse(modules.isEmpty)
+        let store = try UserModulesFixture.empty(in: self)
+        for _ in 0..<2 {
+            let api = TranslationDatabase(userDb: store)
+            XCTAssertGreaterThan(try api.getTotalVerseCount(translationId: "BSB"), 0)
+            XCTAssertTrue(BundledModuleDatabase.shared === bundle)
+        }
+        for module in modules {
+            XCTAssertEqual(bundle.summaryReadCounts[LampExactID(module.id)], 1)
+        }
+    }
+    #endif
+
     func testBundledSummaryFailuresReportedOnceByCount() throws {
         let store = try UserModulesFixture.empty(in: self)
         let modules = ["first", "good", "last"].map {
