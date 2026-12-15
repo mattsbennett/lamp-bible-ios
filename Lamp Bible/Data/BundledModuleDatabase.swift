@@ -5,6 +5,9 @@
 //  Created by Claude on 2025-01-11.
 //
 
+// The English fallback in versification(of:) is safe only because analysis
+// takes its modules from the display list in the same operation.
+
 import Foundation
 import GRDB
 import os
@@ -1590,30 +1593,85 @@ class TranslationDatabase {
 
     // MARK: - Unified Search
 
+    /// A display list omits unreadable files. Pair it with the omissions
+    /// from the same publication, including files with no location.
+    func translationsForSearch() throws -> (modules: [TranslationModule], unsearched: [String]) {
+        let reads = try userDb.translations.forSearch()
+        return (try allTranslations(reads), unreadableTranslations(reads))
+    }
+
+    func unreadableTranslations(_ snapshot: TranslationReads? = nil) -> [String] {
+        guard let catalog = (snapshot ?? userDb.translations).catalog else { return [] }
+        return catalog.unavailable?.sorted().map(\.string) ?? [TranslationSearchPage.library]
+    }
+
     func searchAllTranslations(
         query: String,
         translationIds: Set<String>? = nil,
         bookRange: ClosedRange<Int>? = nil,
         limit: Int = 50
-    ) throws -> [TranslationSearchResult] {
-        let reads = userDb.translations
-        if reads.claimed && translationIds == nil && Thread.isMainThread { throw PhoneLibrary.ReadError.mainThread }
+    ) throws -> TranslationSearchPage {
+        var reads = userDb.translations
+        if reads.claimed && Thread.isMainThread { throw PhoneLibrary.ReadError.mainThread }
+        // An exact bundled selection needs no personal listing. Even if
+        // enumeration stalls, those verses are already searchable.
+        if reads.claimed, reads.catalog?.unavailable == nil,
+           translationIds?.allSatisfy({ id in
+               bundledDb.bundledTranslations?.contains { LampExactID.same($0.id, id) } == true
+           }) != true {
+            reads = try reads.forSearch()
+        }
+        try Task.checkCancellation()
         var bundled = Set<String>(), user = Set<String>()
+        var missed = Set<LampExactID>()
         for id in translationIds ?? [] {
-            try route(id, reads: reads, request: .text, absent: ()) { target in
-                if target.bundled { bundled.insert(target.id) } else { user.insert(target.id) }
+            switch resolve(id, reads: reads) {
+            case .bundled(let module): bundled.insert(module.id)
+            case .readable(let module, _): user.insert(module.id)
+            case .absent: continue
+            case .unreadable(let exact): missed.insert(LampExactID(exact))
+            case .unknown:
+                guard reads.claimed else { throw PhoneLibrary.ReadError.unresolved }
+                missed.insert(LampExactID(reads.catalog?.unavailable == nil ? TranslationSearchPage.library : id))
             }
         }
         var results: [TranslationSearchResult] = []
         if translationIds == nil || !bundled.isEmpty {
             results += try bundledDb.searchVerses(query: query, translationIds: translationIds == nil ? nil : bundled,
-                                                   bookRange: bookRange, limit: limit)
+                                                  bookRange: bookRange, limit: limit)
         }
         if translationIds == nil || !user.isEmpty {
-            results += try reads.searchVerses(query: query, translationIds: translationIds == nil ? nil : user,
-                                             bookRange: bookRange, limit: limit)
+            if reads.claimed && reads.catalog?.unavailable == nil {
+                missed.insert(LampExactID(TranslationSearchPage.library))
+            } else {
+                let page = try reads.searchVerses(query: query, translationIds: translationIds == nil ? nil : user,
+                                                  bookRange: bookRange, limit: limit)
+                results += page.results
+                missed.formUnion(page.unsearched.map(LampExactID.init))
+            }
         }
-        return Self.share(results, limit: limit)
+        try Task.checkCancellation()
+        return TranslationSearchPage(results: Self.share(results, limit: limit), unsearched: missed.sorted().map(\.string))
+    }
+
+    /// A highlight set must see one version of its translation, even if
+    /// sync replaces the file during the read.
+    func getVerseTexts(translationId: String, refs: Set<Int>) throws -> [Int: String] {
+        try route(translationId, reads: userDb.translations, request: .text, absent: [:]) { target in
+            try target.source().read { db in
+                var texts: [Int: String] = [:]
+                // Stay below SQLite's parameter limit for a heavily marked Bible.
+                let ordered = Array(refs)
+                for start in stride(from: 0, to: ordered.count, by: 900) {
+                    try Task.checkCancellation()
+                    let chunk = ordered[start...].prefix(900)
+                    let rows = try TranslationVerse.filter(Column("translation_id") == target.id)
+                        .filter(chunk.contains(Column("ref"))).fetchAll(db)
+                    for verse in rows { texts[verse.ref] = verse.text }
+                }
+                return texts
+            }
+        }
     }
 
     static func share(_ allResults: [TranslationSearchResult], limit: Int) -> [TranslationSearchResult] {

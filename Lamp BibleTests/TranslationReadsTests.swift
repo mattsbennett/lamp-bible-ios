@@ -3,6 +3,7 @@ import GRDB
 import LampCore
 import LampModuleKit
 import SQLite3
+import SwiftUI
 import os
 import XCTest
 @testable import Lamp_Bible
@@ -11,7 +12,7 @@ final class TranslationReadsTests: XCTestCase {
     private let id = "FIRST"
     private let ref = 1_001_001
 
-    private func compile(_ id: String, in store: ModuleDatabase, key: String = "H1254") throws -> ModuleCompilationResult {
+    private func compile(_ id: String, in store: ModuleDatabase, key: String = "H1254", word: String = "earth") throws -> ModuleCompilationResult {
         let json = """
             {"meta":{"schemaVersion":"1.0","type":"translation","id":"\(id)","name":"Parallel",
              "abbreviation":"\(id)","language":"en","versification":"org","features":{"strongs":true},
@@ -19,10 +20,10 @@ final class TranslationReadsTests: XCTestCase {
              "books":[{"number":1,"id":"Gen","name":"Beginnings","testament":"OT","chapters":[
              {"chapter":1,"headings":[{"beforeVerse":1,"level":2,"text":"Opening","kind":"division"},
              {"beforeVerse":1,"level":1,"text":"Names"}],
-             "verses":[{"v":0,"content":"Title"},{"v":1,"content":{"text":"Made earth",
+             "verses":[{"v":0,"content":"Title"},{"v":1,"content":{"text":"Made \(word)",
              "annotations":[{"type":"strongs","start":0,"end":4,"data":{"strongs":"\(key)"}}]},
              "paragraph":true,"crossReferences":[{"offset":4,"refs":[{"sv":43001001}]}]},
-             {"v":3,"content":"Made earth again"}]},
+             {"v":3,"content":"Made \(word) again"}]},
              {"chapter":3,"verses":[{"v":2,"content":"Water"}]}]}]}
             """
         let folder = store.documentsURL.appendingPathComponent(UUID().uuidString)
@@ -134,14 +135,16 @@ final class TranslationReadsTests: XCTestCase {
         }
 
         let selected = Set(ids)
+        XCTAssertEqual(try reads.forSearch().claimed, reads.claimed)
         let one = try reads.searchVerses(query: "earth", translationIds: selected, bookRange: 1...1, limit: 2)
-        XCTAssertEqual(one.count, 4)
-        try save(one.filter { $0.translationId == id }.map(\.ref))
+        XCTAssertTrue(one.unsearched.isEmpty)
+        XCTAssertEqual(one.results.count, 4)
+        try save(one.results.filter { $0.translationId == id }.map(\.ref))
         let multi = try api.searchAllTranslations(query: "made earth", translationIds: selected)
-        XCTAssertEqual(Set(multi.map(\.id)), Set(one.map(\.id)))
+        XCTAssertEqual(Set(multi.results.map(\.id)), Set(one.results.map(\.id)))
         let split = try api.searchAllTranslations(query: "earth", translationIds: selected, limit: 2)
-        XCTAssertEqual(split.map(\.translationId), ids)
-        XCTAssertTrue(try api.searchAllTranslations(query: "earth", translationIds: selected, bookRange: 2...3).isEmpty)
+        XCTAssertEqual(split.results.map(\.translationId), ids)
+        XCTAssertTrue(try api.searchAllTranslations(query: "earth", translationIds: selected, bookRange: 2...3).results.isEmpty)
         return result
     }
 
@@ -258,7 +261,7 @@ final class TranslationReadsTests: XCTestCase {
         try save(StrongsIndex(dbQueue: nil).fingerprint(of: id, source: source))
         try save(reads.countStrongsOccurrences(translationId: id, strongsNum: "H1254", bookRange: nil))
         try saveHits(reads.searchVersesByStrongs(translationId: id, strongsNum: "H1254", bookRange: nil, limit: 5))
-        try saveHits(reads.searchVerses(query: "earth", translationIds: [id], bookRange: nil, limit: 5))
+        try saveHits(reads.searchVerses(query: "earth", translationIds: [id], bookRange: nil, limit: 5).results)
         return result
     }
 
@@ -393,7 +396,7 @@ final class TranslationReadsTests: XCTestCase {
         try store.write { try $0.execute(sql: "DELETE FROM translation_verses") }
         let api = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
         XCTAssertEqual(try api.getVerse(translationId: "HEB1", ref: ref)?.text, "בראשית ברא אלהים")
-        XCTAssertEqual(try api.searchAllTranslations(query: "ברא", translationIds: ["HEB1"]).map(\.ref), [ref])
+        XCTAssertEqual(try api.searchAllTranslations(query: "ברא", translationIds: ["HEB1"]).results.map(\.ref), [ref])
     }
 
     func testMainThreadMatrixAndRemovalBypassOldCaches() async throws {
@@ -671,7 +674,7 @@ final class TranslationReadsTests: XCTestCase {
             let module = TranslationModule(id: id, name: id, abbreviation: id, language: "en")
             func check(_ name: String, _ family: Family, _ answer: () throws -> Bool) {
                 let label = "\(name) for \(id)"
-                let unresolved = (unknown && family != .drawing) ||
+                let unresolved = (unknown && family != .drawing && family != .search) ||
                     (unavailable && [.metadata, .text, .source].contains(family))
                 do {
                     let correct = try answer()
@@ -723,9 +726,13 @@ final class TranslationReadsTests: XCTestCase {
             check("getHeadingsForChapter", .text) { try api.getHeadingsForChapter(translationId: id, book: 1, chapter: 1).isEmpty == !known }
             check("getVerseRange", .text) { try api.getVerseRange(translationId: id, startRef: ref, endRef: ref).count == (known ? 1 : 0) }
             check("getVerseRangeStats", .text) { try api.getVerseRangeStats(translationId: id, startRef: ref, endRef: ref).isResolved == known }
-            // Search skips unopenable files, unlike a direct passage read.
+            check("getVerseTexts", .text) {
+                try api.getVerseTexts(translationId: id, refs: [ref]).keys.sorted() == (known ? [ref] : [])
+            }
             check("searchAllTranslations", .search) {
-                try api.searchAllTranslations(query: "earth", translationIds: [id], limit: 1).map(\.translationId) == (known ? [held] : [])
+                let page = try api.searchAllTranslations(query: "earth", translationIds: [id], limit: 1)
+                return page.results.map(\.translationId) == (known ? [held] : [])
+                    && page.unsearched == (unknown || unavailable ? [held] : [])
             }
             check("verseSource", .source) { try api.verseSource(for: id).verseStamp.hasPrefix(bundled ? "bundled:" : "installed:") }
             let key = "H1254"
@@ -1394,17 +1401,294 @@ final class TranslationReadsTests: XCTestCase {
         XCTAssertFalse(try kept("gone"))
     }
 
-    func testSearchSkipsAnUnavailableFile() async throws {
+    private func searchFixture() async throws -> (ModuleDatabase, TranslationDatabase) {
         let store = try UserModulesFixture.empty(in: self)
-        try await install(store)
-        try await store.phone.load()
+        for name in [id, "SECOND", "EMPTY"] {
+            let result = try compile(name, in: store, key: name == "EMPTY" ? "H1254" : "H9999",
+                                     word: name == "EMPTY" ? "water" : "earthprobe")
+            _ = try await store.phone.conversionLibrary.install(from: result.outputURL)
+        }
         try claim(store)
+        try await store.phone.load()
         let url = try XCTUnwrap(store.phone.library.installedDatabaseURL(moduleID: id))
         try Data("broken".utf8).write(to: url, options: .atomic)
+        return (store, TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil)))
+    }
+
+    func testSearchReportsFailedOpenAndLostLocation() async throws {
+        let (store, api) = try await searchFixture()
+        let files = try XCTUnwrap(store.phone.installedModuleFiles)
+        let url = try XCTUnwrap(store.phone.library.installedDatabaseURL(moduleID: id))
+        func check() throws {
+            let selected = try api.searchAllTranslations(query: "earthprobe", translationIds: [id, "SECOND", "absent"])
+            XCTAssertEqual(selected.results.map(\.translationId), ["SECOND", "SECOND"])
+            XCTAssertEqual(selected.unsearched, [id])
+            let sweep = try api.searchAllTranslations(query: "earthprobe")
+            XCTAssertEqual(sweep.results.map(\.translationId), ["SECOND", "SECOND"])
+            XCTAssertEqual(sweep.unsearched, [id])
+            let direct = try store.translations.searchVerses(query: "earthprobe", translationIds: [id], bookRange: nil, limit: 1)
+            XCTAssertEqual(direct.unsearched, [id])
+        }
+        try check() // Failed open after resolving present.
+        try FileManager.default.removeItem(at: url)
+        try check() // No file after resolving present.
+        try await store.phone.load { files }
+        XCTAssertEqual(api.unreadableTranslations(), [id])
+        try check() // A failed stat removed the location from the listing.
+    }
+
+    func testSearchPropagatesQueryFailureButGatherKeepsOtherTranslations() async throws {
+        let (store, api) = try await searchFixture()
+        let url = try XCTUnwrap(store.phone.library.installedDatabaseURL(moduleID: "EMPTY"))
+        // Still a translation file, but the metadata query can no longer run.
+        try DatabaseQueue(path: url.path).inDatabase { db in
+            try db.execute(sql: "DROP TABLE IF EXISTS translation_meta; DROP TABLE IF EXISTS translations")
+        }
+        XCTAssertThrowsError(try api.searchAllTranslations(query: "earthprobe", translationIds: ["EMPTY"])) {
+            XCTAssertTrue($0 is GRDB.DatabaseError)
+        }
+        var filter = ModuleSearchFilter()
+        filter.types = [.translation]
+        filter.moduleIds = ["EMPTY", "SECOND"]
+        filter.preferredTranslationId = "EMPTY"
+        let page = try ModuleSearch(database: store, translationDb: api).searchByKind(query: "earthprobe", filter: filter)
+        XCTAssertEqual(page.results.map(\.moduleId), ["SECOND", "SECOND"])
+        XCTAssertEqual(page.unsearched, ["EMPTY"])
+        XCTAssertNil(page.scripture?.preferred)
+    }
+
+    func testSearchWithoutListingReportsLibraryOnce() async throws {
+        let store = try UserModulesFixture.empty(in: self, probe: { _ in true })
+        try claim(store)
+        do {
+            try await store.phone.load { throw CocoaError(.fileReadUnknown) }
+            XCTFail("Expected failed enumeration")
+        } catch {}
+        let api = TranslationDatabase(userDb: store)
+        XCTAssertEqual(try api.searchAllTranslations(query: "earth", translationIds: [id]).unsearched, ["the library"])
+        XCTAssertEqual(try api.searchAllTranslations(query: "earth", limit: 1).unsearched, ["the library"])
+        #if DEBUG
+        XCTAssertEqual(store.phone.loadCount, 1)
+        #endif
+    }
+
+    func testBundledSearchDoesNotWaitForPersonalListing() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        try claim(store)
+        let api = TranslationDatabase(userDb: store)
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        let entered = expectation(description: "Listing in progress")
+        let listing = Task {
+            try await store.phone.load {
+                entered.fulfill()
+                for await _ in gate {}
+                return []
+            }
+        }
+        await fulfillment(of: [entered], timeout: 5)
+        let answered = expectation(description: "Bundled verses available before the listing")
+        let search = Task.detached {
+            let result = try api.searchAllTranslations(query: "earth", translationIds: ["BSB"], limit: 1)
+            XCTAssertEqual(result.results.first?.translationId, "BSB")
+            answered.fulfill()
+        }
+        await fulfillment(of: [answered], timeout: 5)
+        release.finish()
+        try await listing.value
+        try await search.value
+    }
+
+    func testSearchStillThrowsOnMainCancellationAndLegacyFailure() async throws {
+        let (store, api) = try await searchFixture()
+        try await MainActor.run {
+            for ids: Set<String>? in [[self.id], ["BSB"], nil] {
+                XCTAssertThrowsError(try api.searchAllTranslations(query: "earth", translationIds: ids, limit: 1)) {
+                    XCTAssertEqual($0 as? PhoneLibrary.ReadError, .mainThread)
+                }
+            }
+        }
+        let cancelled = Task.detached {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try store.translations.searchVerses(query: "earth", translationIds: ["SECOND"], bookRange: nil, limit: 1)
+        }
+        do {
+            _ = try await cancelled.value
+            XCTFail("Expected cancellation")
+        } catch is CancellationError {}
+        let legacy = try UserModulesFixture.empty(in: self)
+        try legacy.write { try $0.execute(sql: "ALTER TABLE translations RENAME TO inaccessible_translations") }
+        XCTAssertThrowsError(try TranslationDatabase(userDb: legacy).searchAllTranslations(query: "earth", translationIds: [id]))
+    }
+
+    func testBibleSearchRequiresSubjectAndSkipsUnreadCandidate() async throws {
+        let (_, api) = try await searchFixture()
+        for strongs in [false, true] {
+            func search(_ subject: String) throws -> (Int, [SearchResult], SearchScripture?, [String]) {
+                try BibleSearch.run(query: strongs ? "H9999" : "earthprobe", strongs: strongs,
+                                    translationId: subject, bookRange: 1...1, shown: 5, database: api)
+            }
+            XCTAssertThrowsError(try search(id), "strongs = \(strongs)")
+            let (total, verses, scripture, unsearched) = try search("EMPTY")
+            XCTAssertEqual(scripture?.preferred, "EMPTY")
+            XCTAssertEqual(scripture?.choice.translationID, "SECOND")
+            XCTAssertEqual(total, strongs ? 1 : 2)
+            XCTAssertEqual(verses.map(\.id).sorted(), strongs ? [ref] : [ref, ref + 2])
+            XCTAssertEqual(unsearched, [id])
+        }
+    }
+
+    func testBibleSearchPropagatesSecondCountAndVerseFailure() async throws {
+        final class FailingRead: TranslationDatabase {
+            var failCount = true
+            override func countStrongsOccurrences(translationId: String, strongsNum: String,
+                                                   bookRange: ClosedRange<Int>?) throws -> Int {
+                if failCount && translationId == "SECOND" { throw CocoaError(.fileReadUnknown) }
+                return try super.countStrongsOccurrences(translationId: translationId, strongsNum: strongsNum, bookRange: bookRange)
+            }
+            override func searchVersesByStrongs(translationId: String, strongsNum: String,
+                                                 bookRange: ClosedRange<Int>?, limit: Int) throws -> [TranslationSearchResult] {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+        }
+        let (store, _) = try await searchFixture()
+        let api = FailingRead(userDb: store, index: StrongsIndex(dbQueue: nil))
+        for count in [true, false] {
+            api.failCount = count
+            XCTAssertThrowsError(try BibleSearch.run(query: "H9999", strongs: true, translationId: "EMPTY",
+                                                     bookRange: 1...1, shown: 5, database: api)) {
+                XCTAssertEqual(($0 as? CocoaError)?.code, count ? .fileReadUnknown : .fileReadCorruptFile)
+            }
+        }
+    }
+
+    func testSearchByKindPreservesCommentaryAndTaggedVerses() async throws {
+        let (store, api) = try await searchFixture()
+        let search = ModuleSearch(database: store, translationDb: api)
+        var filter = ModuleSearchFilter()
+        filter.types = [.translation, .commentary]
+        filter.moduleIds = [id, "BSB", "SECOND", "tske"]
+        filter.preferredTranslationId = id
+        let page = try search.searchByKind(query: "earth", filter: filter)
+        XCTAssertTrue(page.results.contains { $0.moduleType == .commentary })
+        XCTAssertEqual(try XCTUnwrap(page.scripture).choice.translationID, "BSB")
+        XCTAssertNil(page.scripture?.preferred)
+        XCTAssertTrue(page.preferredUnsearched)
+        XCTAssertEqual(page.unsearched, [id])
+
+        filter.types = [.translation]
+        filter.strongsKey = "H9999"
+        filter.preferredTranslationId = nil
+        filter.moduleIds = [id, "SECOND"]
+        let byKey = try search.searchByKind(query: "", filter: filter)
+        XCTAssertEqual(byKey.results.map(\.moduleId), ["SECOND"])
+        XCTAssertEqual(byKey.unsearched, [id])
+
+        // No location, so the missing translation never reaches the verses closure.
+        let files = try XCTUnwrap(store.phone.installedModuleFiles)
+        try FileManager.default.removeItem(at: XCTUnwrap(store.phone.library.installedDatabaseURL(moduleID: id)))
+        try await store.phone.load { files }
+        XCTAssertEqual(try search.searchByKind(query: "", filter: filter).unsearched, [id])
+        filter.moduleIds = ["SECOND"]
+        XCTAssertEqual(try search.searchByKind(query: "", filter: filter).unsearched, [])
+    }
+
+    func testSearchByKindReportsUnknownPreferredAndFilteredAlias() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        try claim(store)
+        let phone = store.phone
+        _ = try await phone.conversionLibrary.install(from: compile("ESV", in: store).outputURL)
+        let files = try await phone.library.installedModuleFiles()
+        _ = try await phone.conversionLibrary.install(from: compile("KJVs", in: store).outputURL)
+        try FileManager.default.removeItem(at: XCTUnwrap(phone.library.installedDatabaseURL(moduleID: "ESV")))
+        try await phone.load { files }
+        let search = ModuleSearch(database: store, translationDb: TranslationDatabase(userDb: store))
+        var filter = ModuleSearchFilter()
+        filter.types = [.translation]
+        for (requested, missed) in [("ESVs", "ESV"), ("KJVs", "KJVs")] {
+            filter.moduleIds = [requested, "BSB"]
+            filter.preferredTranslationId = requested
+            let page = try search.searchByKind(query: "earth", filter: filter, limit: 2)
+            XCTAssertEqual(page.unsearched, [missed])
+            XCTAssertTrue(page.preferredUnsearched)
+            XCTAssertNil(page.scripture?.preferred)
+            XCTAssertFalse(page.results.isEmpty)
+        }
+    }
+
+    func testStrongSubjectWithRecoveredTextIsNotCountedAsMissing() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        try claim(store)
+        let phone = store.phone
+        _ = try await phone.conversionLibrary.install(from: compile(id, in: store).outputURL)
+        let files = try await phone.library.installedModuleFiles()
+        let url = try XCTUnwrap(phone.library.installedDatabaseURL(moduleID: id))
+        let intact = try Data(contentsOf: url)
+        try Data("broken".utf8).write(to: url, options: .atomic)
+        try await phone.load { files }
+        try intact.write(to: url, options: .atomic)
         let api = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
-        XCTAssertThrowsError(try api.getChapter(translationId: id, book: 1, chapter: 1))
-        let hits = try api.searchAllTranslations(query: "earth", translationIds: [id, "SECOND"])
-        XCTAssertEqual(hits.map(\.translationId), ["SECOND", "SECOND"])
+        XCTAssertEqual(api.unreadableTranslations(), [id])
+        let found = try BibleSearch.run(query: "H9999", strongs: true, translationId: id, bookRange: 1...1,
+                                        shown: 5, database: api)
+        XCTAssertEqual(found.unsearched, [])
+    }
+
+    func testSearchHighlightsReportsOnlyTheFailedTranslation() async throws {
+        let (store, api) = try await searchFixture()
+        for name in [id, "SECOND"] {
+            let set = "marks-" + name
+            try store.saveModule(Module(id: set, type: .highlights, name: set, filePath: set + ".lamp", isEditable: true))
+            try store.saveHighlightSet(HighlightSet(id: set, moduleId: set, name: set, translationId: name))
+            try store.saveHighlight(HighlightEntry(setId: set, ref: ref, sc: 0, ec: 4))
+        }
+        var filter = ModuleSearchFilter()
+        filter.types = [.highlights]
+        filter.listsHighlights = true
+        let page = try ModuleSearch(database: store, translationDb: api).searchByKind(query: "", filter: filter)
+        XCTAssertEqual(page.unsearched, [id])
+        XCTAssertEqual(page.results.compactMap(\.translationId), ["SECOND"])
+    }
+
+    func testSearchHistoryNeedsCompletedSubject() {
+        let submitted = LampSearchHistory.Entry(query: "earth", kinds: [.translation], translationID: "FIRST")
+        XCTAssertTrue(SearchHistoryStore.stillCurrent(submitted, submitted))
+        var changed = submitted
+        changed.query = "water"
+        XCTAssertFalse(SearchHistoryStore.stillCurrent(submitted, changed))
+        changed = submitted
+        changed.translationID = "SECOND"
+        XCTAssertFalse(SearchHistoryStore.stillCurrent(submitted, changed))
+        XCTAssertNil(SearchHistoryStore.historyCount(nil))
+        XCTAssertNil(SearchHistoryStore.historyCount(0))
+        XCTAssertNil(SearchHistoryStore.historyCount(3, preferredUnsearched: true))
+        XCTAssertEqual(SearchHistoryStore.historyCount(3), 3)
+    }
+
+    @MainActor func testSearchNoteWithAndWithoutUnsearched() throws {
+        let scripture = SearchScripture(preferred: nil, choice: LampScriptureChoice(translationID: "B", alsoIn: ["C"]))
+        let complete = try XCTUnwrap(scripture.note(shortName: { $0 }))
+        let partial = try XCTUnwrap(scripture.note(shortName: { $0 }, unsearched: ["A"]))
+        XCTAssertEqual(complete, "Also in C")
+        XCTAssertEqual(partial, "Also in C · Couldn’t search A")
+        func width(_ note: String) throws -> Int {
+            try XCTUnwrap(ImageRenderer(content: Text(note).font(.caption).fixedSize()).cgImage).width
+        }
+        XCTAssertGreaterThan(try width(partial), try width(complete))
+        XCTAssertEqual(SearchScripture.omission(["A", "B"], shortName: { $0 }), "2 translations couldn’t be searched")
+        XCTAssertEqual(SearchScripture.omission(["the library"], shortName: { $0 }), "Couldn’t search the library")
+        XCTAssertNil(SearchScripture.omission([], shortName: { $0 }))
+    }
+
+    func testComparisonRequiresEveryReadForAbsence() async throws {
+        let (_, api) = try await searchFixture()
+        var comparison = TranslationComparison()
+        XCTAssertTrue(comparison.taggedNowhere([]))
+        XCTAssertEqual(comparison.renderingNote(othersTagIt: false), "No other installed translation tags this word.")
+        let result = Result { try api.analyzeStrongs(key: "H9999", translationId: id, includingVerseText: false) }
+        XCTAssertNil(comparison.accept(result, for: id))
+        XCTAssertEqual(comparison.unsearched, [id])
+        XCTAssertFalse(comparison.taggedNowhere([]))
+        XCTAssertEqual(comparison.renderingNote(othersTagIt: false), "Couldn’t search FIRST.")
     }
 
     func testSearchSharesRoomByNameThenExactID() {

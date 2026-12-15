@@ -5,6 +5,9 @@
 //  Created by Claude on 2024-12-28.
 //
 
+// A verse preview still draws text or nothing when its passage can't be
+// read, as in ToolPanelView, ReadingsView and ReaderView.
+
 import SwiftUI
 import LampCore
 import GRDB
@@ -106,6 +109,8 @@ class SearchStateManager: ObservableObject {
     /// Where the verses came from when the translation searched had none:
     /// the translation with the most matches. Nil for its own.
     @Published var bibleScripture: SearchScripture? = nil
+    @Published var bibleSearchFailed = false
+    @Published var bibleUnsearched: [String] = []
     @Published var bibleResultsVisible: Bool = false
     var bibleScrollToId: Int? = nil  // Not @Published - only read on appear
 
@@ -121,6 +126,8 @@ class SearchStateManager: ObservableObject {
     /// Where the page of every kind took Scripture from: the reading
     /// translation, or the one with the most matches where it had none.
     @Published var moduleScripture: SearchScripture? = nil
+    @Published var moduleSearchFailed = false
+    @Published var moduleUnsearched: [String] = []
     @Published var moduleResultsVisible: Bool = false
     var moduleScrollToId: String? = nil  // Not @Published - only read on appear
 
@@ -137,6 +144,8 @@ class SearchStateManager: ObservableObject {
         bibleSearchResults = []
         bibleTotalResultCount = 0
         bibleScripture = nil
+        bibleSearchFailed = false
+        bibleUnsearched = []
         bibleResultsVisible = false
         bibleScrollToId = nil
     }
@@ -153,6 +162,8 @@ class SearchStateManager: ObservableObject {
         moduleMoreIn = []
         moduleTypeFocus = nil
         moduleScripture = nil
+        moduleSearchFailed = false
+        moduleUnsearched = []
         moduleResultLimit = Self.modulePage
         moduleResultsVisible = false
         moduleScrollToId = nil
@@ -171,6 +182,17 @@ struct ModuleSearchHistoryEntry: Codable, Equatable {
 /// The phone's search history, one list for both scopes as core keeps the
 /// Mac's, each entry with the filters it ran with. Kept on this device only.
 enum SearchHistoryStore {
+    /// Other translations can be missing from a completed search. Its
+    /// subject must have answered, even if another kind supplied the hits.
+    static func historyCount(_ count: Int?, preferredUnsearched: Bool = false) -> Int? {
+        guard !preferredUnsearched, let count, count > 0 else { return nil }
+        return count
+    }
+
+    static func stillCurrent(_ submitted: LampSearchHistory.Entry, _ current: LampSearchHistory.Entry) -> Bool {
+        LampExactID.same(submitted.id, current.id) && LampExactID.same(submitted.query, current.query)
+    }
+
     static let key = "unifiedSearchHistory"
     static let legacyBibleKey = "searchHistory"
     static let legacyModuleKey = "moduleSearchHistory"
@@ -508,9 +530,9 @@ struct SearchView: View {
 
     /// Whether the current translation carries Strong's tags, as its features
     /// say: read, not searched for, since `"strongs": false` names the word too.
-    private var translationHasStrongsAnnotations: Bool {
+    private var translationHasStrongsAnnotations: Bool? {
         guard let translation = try? TranslationDatabase.shared.getTranslation(id: translationId) else {
-            return false
+            return nil
         }
         return translation.features?.strongs == true
     }
@@ -580,9 +602,9 @@ struct SearchView: View {
     }
 
     /// Keeps the search on screen; core decides whether it is worth keeping.
-    private func recordSearch(resultCount: Int) {
+    private func recordSearch(_ submitted: LampSearchHistory.Entry, resultCount: Int) {
         var history = searchHistory
-        if history.record(currentHistoryEntry, resultCount: resultCount) {
+        if history.record(submitted, resultCount: resultCount) {
             searchHistoryData = history.encoded()
         }
     }
@@ -747,6 +769,9 @@ struct SearchView: View {
                     } else if !resultsVisible {
                         // Prompt to submit search
                         readyToSearchState
+                    } else if searchScope == .modules ? stateManager.moduleSearchFailed : stateManager.bibleSearchFailed {
+                        ContentUnavailableView("Search Failed", systemImage: "exclamationmark.triangle",
+                                               description: Text("Lamp couldn’t finish the search. Please try again."))
                     } else if searchScope == .modules {
                         if moduleSearchResults.isEmpty {
                             moduleNoResultsState
@@ -1092,7 +1117,7 @@ struct SearchView: View {
                 .accessibilityLabel("Search mode")
                 .accessibilityValue(moduleSearchMode.displayName)
                 .tint(Color.secondary)
-            } else if translationHasStrongsAnnotations {
+            } else if translationHasStrongsAnnotations == true {
                 // Bible search mode selector (only if translation supports Strong's)
                 Menu {
                     ForEach(SearchMode.allCases, id: \.self) { mode in
@@ -1452,7 +1477,16 @@ struct SearchView: View {
         )
     }
 
+    @ViewBuilder
     private var moduleNoResultsState: some View {
+        if let note = SearchScripture.omission(stateManager.moduleUnsearched, shortName: SearchScripture.shortName(of:)) {
+            ContentUnavailableView("Search Incomplete", systemImage: "exclamationmark.triangle", description: Text(note))
+        } else {
+            moduleNoResultsMessage
+        }
+    }
+
+    private var moduleNoResultsMessage: some View {
         let description: String = {
             if moduleSearchMode == .highlightColor {
                 if !currentSearchText.isEmpty {
@@ -1504,6 +1538,12 @@ struct SearchView: View {
                         Text("\(totalResultCount) results")
                     }
                 }
+            }
+
+            // There may be no Scripture section at all, or only highlights.
+            if !moduleSearchResults.contains(where: { $0.moduleType == .translation }),
+               let note = SearchScripture.omission(stateManager.moduleUnsearched, shortName: SearchScripture.shortName(of:)) {
+                Text(note).font(.footnote).foregroundStyle(.secondary)
             }
 
             // Grouped results by module type
@@ -1738,7 +1778,16 @@ struct SearchView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    @ViewBuilder
     private var noResultsState: some View {
+        if let note = SearchScripture.omission(stateManager.bibleUnsearched, shortName: SearchScripture.shortName(of:)) {
+            ContentUnavailableView("Search Incomplete", systemImage: "exclamationmark.triangle", description: Text(note))
+        } else {
+            noResultsMessage
+        }
+    }
+
+    private var noResultsMessage: some View {
         ContentUnavailableView(
             "No Results",
             systemImage: "doc.text.magnifyingglass",
@@ -1748,7 +1797,7 @@ struct SearchView: View {
 
     private var noResultsDescription: String {
         if searchMode == .strongs {
-            if translationHasStrongsAnnotations {
+            if translationHasStrongsAnnotations != false {
                 return "No verses found with Strong's number \"\(currentSearchText.uppercased())\"."
             } else {
                 return "\(translationAbbreviation) does not include Strong's annotations. Switch to a Strong's-annotated translation to search by Strong's numbers."
@@ -1802,7 +1851,7 @@ struct SearchView: View {
         // names the passage as that translation does.
         let bookNames = TranslationDatabase.shared.ownBookNames(translationId: translationId)
         let reference = LampSearchQuery(query).reference(bookNames: bookNames)
-        let strongsKey = searchScope == .bible && searchMode == .text && translationHasStrongsAnnotations
+        let strongsKey = searchScope == .bible && searchMode == .text && translationHasStrongsAnnotations == true
             ? LampStrongsKey.typedKey(query) : nil
         if reference != nil || strongsKey != nil {
             VStack(spacing: 0) {
@@ -1845,15 +1894,7 @@ struct SearchView: View {
         searchTask?.cancel()
         resultsVisible = true
 
-        searchTask = Task {
-            await performSearchAsync()
-            guard !Task.isCancelled else { return }
-
-            // Module history is kept in performModuleSearchAsync.
-            if searchScope == .bible {
-                recordSearch(resultCount: totalResultCount)
-            }
-        }
+        searchTask = Task { await performSearchAsync() }
         // Note: Search state is automatically preserved in stateManager
     }
 
@@ -1874,21 +1915,14 @@ struct SearchView: View {
     private func performBibleSearchAsync(showLoadingState: Bool = true) async {
         let query = bibleSearchText.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
 
-        // Different validation for different modes
-        if searchMode == .strongs {
-            guard isValidStrongsQuery(query) else {
-                searchResults = []
-                totalResultCount = 0
-                stateManager.bibleScripture = nil
-                return
-            }
-        } else {
-            guard query.count >= 2 else {
-                searchResults = []
-                totalResultCount = 0
-                stateManager.bibleScripture = nil
-                return
-            }
+        stateManager.bibleSearchFailed = false
+        stateManager.bibleUnsearched = []
+        guard searchMode == .strongs ? isValidStrongsQuery(query) : query.count >= 2 else {
+            searchResults = []
+            totalResultCount = 0
+            stateManager.bibleScripture = nil
+            isSearching = false
+            return
         }
 
         if showLoadingState {
@@ -1901,18 +1935,33 @@ struct SearchView: View {
         let translationId = translationId
         let bookRange = bookRange
         let shown = resultLimit
-        let found = await Task.detached(priority: .userInitiated) {
-            BibleSearch.run(
+        let submitted = currentHistoryEntry
+        let read = Task.detached(priority: .userInitiated) {
+            try BibleSearch.run(
                 query: query, strongs: isStrongs, translationId: translationId, bookRange: bookRange, shown: shown
             )
-        }.value
+        }
+        let outcome = await withTaskCancellationHandler { await read.result } onCancel: { read.cancel() }
         guard !Task.isCancelled else { return }
-        totalResultCount = found.total
-        searchResults = found.results
-        stateManager.bibleScripture = found.scripture
-
-        if showLoadingState {
-            isSearching = false
+        isSearching = false
+        guard SearchHistoryStore.stillCurrent(submitted, currentHistoryEntry) else {
+            resultsVisible = false
+            return
+        }
+        switch outcome {
+        case .success(let found):
+            totalResultCount = found.total
+            searchResults = found.results
+            stateManager.bibleScripture = found.scripture
+            stateManager.bibleUnsearched = found.unsearched
+            if showLoadingState, let count = SearchHistoryStore.historyCount(found.total) {
+                recordSearch(submitted, resultCount: count)
+            }
+        case .failure:
+            stateManager.bibleSearchFailed = true
+            searchResults = []
+            stateManager.bibleScripture = nil
+            totalResultCount = 0
         }
     }
 
@@ -1984,7 +2033,10 @@ struct SearchView: View {
         let hasKeyFilter = filter.strongsKey != nil
         let listsHighlights = filter.listsHighlights
 
+        stateManager.moduleSearchFailed = false
+        stateManager.moduleUnsearched = []
         guard hasQuery || hasKeyFilter || listsHighlights else {
+            isSearching = false
             moduleSearchResults = []
             stateManager.moduleScripture = nil
             totalResultCount = 0
@@ -2000,12 +2052,18 @@ struct SearchView: View {
         let moduleSearch = moduleSearch
         let limit = resultLimit
         let filterToSearch = filter
+        let submitted = currentHistoryEntry
         let read = Task.detached(priority: .userInitiated) {
             Result { try moduleSearch.searchByKind(query: searchQuery, filter: filterToSearch, limit: limit) }
         }
         let outcome = await withTaskCancellationHandler { await read.value } onCancel: { read.cancel() }
         guard !Task.isCancelled else { return }
-
+        isSearching = false
+        guard SearchHistoryStore.stillCurrent(submitted, currentHistoryEntry),
+              filterToSearch.preferredTranslationId.map({ LampExactID.same($0, translationId) }) != false else {
+            resultsVisible = false
+            return
+        }
         do {
             let page = try outcome.get()
             // Use negative count to signal "more available" (e.g., -100 means "100+")
@@ -2014,17 +2072,17 @@ struct SearchView: View {
             moduleMoreIn = page.moreIn
             stateManager.moduleScripture = page.scripture
 
-            recordSearch(resultCount: page.results.count)
+            stateManager.moduleUnsearched = page.unsearched
+            if let count = SearchHistoryStore.historyCount(page.results.count, preferredUnsearched: page.preferredUnsearched) {
+                recordSearch(submitted, resultCount: count)
+            }
         } catch {
+            stateManager.moduleSearchFailed = true
             print("Module search failed: \(error)")
             moduleSearchResults = []
             moduleMoreIn = []
             stateManager.moduleScripture = nil
             totalResultCount = 0
-        }
-
-        if showLoadingState {
-            isSearching = false
         }
     }
 
@@ -2047,7 +2105,7 @@ struct SearchView: View {
     /// Strong's search, where the translation has the tags.
     private func detectInitialStrongsSearch() {
         let query = bibleSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if isValidStrongsQuery(query) && translationHasStrongsAnnotations {
+        if isValidStrongsQuery(query) && translationHasStrongsAnnotations == true {
             searchMode = .strongs
         }
     }
@@ -2095,8 +2153,11 @@ struct SearchView: View {
     /// reading translation, and "also in KJV" or "also in 3 other
     /// translations".
     private var scriptureNote: String? {
-        guard moduleTypeFocus == nil else { return nil }
-        return stateManager.moduleScripture?.note(shortName: SearchScripture.shortName(of:))
+        let missed = stateManager.moduleUnsearched
+        if moduleTypeFocus == nil, let scripture = stateManager.moduleScripture {
+            return scripture.note(shortName: SearchScripture.shortName(of:), unsearched: missed)
+        }
+        return SearchScripture.omission(missed, shortName: SearchScripture.shortName(of:))
     }
 
     /// Shows one type's results alone, a page of them, from its header's
@@ -3805,73 +3866,74 @@ enum BibleSearch {
         strongs isStrongs: Bool,
         translationId: String,
         bookRange: ClosedRange<Int>?,
-        shown: Int
-    ) -> (total: Int, results: [SearchResult], scripture: SearchScripture?) {
-        let database = TranslationDatabase.shared
-        // As installed now: a selection kept from before a module was
-        // removed or renamed ("ESVs", with ESV installed) searches ESV,
-        // rather than nothing and then whichever has the most matches.
-        let translationId = database.held(translationId)
+        shown: Int,
+        database: TranslationDatabase = .shared
+    ) throws -> (total: Int, results: [SearchResult], scripture: SearchScripture?, unsearched: [String]) {
+        try Task.checkCancellation()
         func listed(_ results: some Sequence<TranslationSearchResult>) -> [SearchResult] {
             results.map { SearchResult(searchResult: $0, bookName: BookOsisCache.shared.displayName(for: $0.book)) }
         }
-        // Another translation's choice and matches, by core's rule, where
-        // this one has none; nil where none has any either.
+        var unsearched: [String] = []
+        // Only after a completed empty read. Don't search the subject a
+        // second time as a candidate, including under its previous ID.
         func fallback<Match>(
-            among translations: [TranslationModule], limit: Int,
-            verses: (String, Int) throws -> [Match]
-        ) -> (scripture: SearchScripture, matches: [Match])? {
-            guard let found = try? LampScriptureChoice.choose(
-                preferred: translationId, order: translations.map(\.id), limit: limit, verses: verses
-            ), found.choice.translationID != translationId else { return nil }
-            return (SearchScripture(preferred: translationId, choice: found.choice), found.matches)
+            limit: Int, verses: (String, Int) throws -> [Match]
+        ) throws -> (scripture: SearchScripture, matches: [Match])? {
+            guard let subject = try database.resolvedID(translationId) else { throw PhoneLibrary.ReadError.unresolved }
+            let inventory = try database.translationsForSearch()
+            unsearched = inventory.unsearched.filter { !LampExactID.same($0, subject) }
+            let others = inventory.modules.filter {
+                !LampExactID.same($0.id, subject) && (!isStrongs || $0.features?.strongs == true)
+            }
+            guard let found = try LampScriptureChoice.choose(
+                preferred: subject, order: others.map(\.id), limit: limit, verses: { id, count in
+                    try Task.checkCancellation()
+                    do {
+                        return try verses(id, count)
+                    } catch {
+                        try Task.checkCancellation()
+                        if error is CancellationError || error as? PhoneLibrary.ReadError == .mainThread { throw error }
+                        unsearched.append(id)
+                        return []
+                    }
+                }
+            ) else { return nil }
+            return (SearchScripture(preferred: subject, choice: found.choice), found.matches)
         }
-        let translations = (try? database.getAllTranslations()) ?? []
+        var scripture: SearchScripture?
         if isStrongs {
-            // Counted apart from the verses listed: each listed verse is
-            // marked, and a common key tags thousands.
             let key = LampStrongsKey.typedKey(query) ?? LampStrongsKey.normalized(query)
             var shownId = translationId
-            var scripture: SearchScripture?
-            var total = (try? database.countStrongsOccurrences(
+            var total = try database.countStrongsOccurrences(
                 translationId: translationId, strongsNum: key, bookRange: bookRange
-            )) ?? 0
-            if total == 0, let found = fallback(
-                among: translations.filter { $0.features?.strongs == true }, limit: 10000,
-                verses: { id, limit in
-                    try database.strongsReferences(translationId: id, key: key, bookRange: bookRange, limit: limit)
-                }
-            ) {
+            )
+            if total == 0, let found = try fallback(limit: 10000, verses: { id, limit in
+                try database.strongsReferences(translationId: id, key: key, bookRange: bookRange, limit: limit)
+            }) {
                 shownId = found.scripture.choice.translationID
                 scripture = found.scripture
-                total = (try? database.countStrongsOccurrences(
+                total = try database.countStrongsOccurrences(
                     translationId: shownId, strongsNum: key, bookRange: bookRange
-                )) ?? 0
+                )
             }
-            let verses = (try? database.searchVersesByStrongs(
-                translationId: shownId,
-                strongsNum: key,
-                bookRange: bookRange,
-                limit: shown
-            )) ?? []
-            return (total, listed(verses), scripture)
+            let verses = try database.searchVersesByStrongs(
+                translationId: shownId, strongsNum: key, bookRange: bookRange, limit: shown
+            )
+            return (total, listed(verses), scripture, unsearched)
         }
-        // Text search using GRDB FTS5. The query goes in as typed: the
-        // searcher applies the shared grammar, and stripping its quotes
-        // first would lose the phrases they mark.
-        let search = { (id: String, limit: Int) throws -> [TranslationSearchResult] in
-            try database.searchAllTranslations(
+        func search(_ id: String, _ limit: Int) throws -> [TranslationSearchResult] {
+            let page = try database.searchAllTranslations(
                 query: query, translationIds: [id], bookRange: bookRange, limit: limit
             )
+            guard page.unsearched.isEmpty else { throw PhoneLibrary.ReadError.unresolved }
+            return page.results
         }
-        // A high limit, to get the total count.
-        var results = (try? search(translationId, 10000)) ?? []
-        var scripture: SearchScripture?
-        if results.isEmpty, let found = fallback(among: translations, limit: 10000, verses: search) {
+        var results = try search(translationId, 10000)
+        if results.isEmpty, let found = try fallback(limit: 10000, verses: search) {
             results = found.matches
             scripture = found.scripture
         }
-        return (results.count, listed(results.prefix(shown)), scripture)
+        return (results.count, listed(results.prefix(shown)), scripture, unsearched)
     }
 }
 
@@ -3934,7 +3996,8 @@ private struct BibleResultsListView: View {
                     HStack {
                         Group {
                             if let scripture, scripture.fellBack,
-                               let none = scripture.note(shortName: SearchScripture.shortName(of:), includingAlsoIn: false) {
+                               let none = scripture.note(shortName: SearchScripture.shortName(of:), includingAlsoIn: false,
+                                                         unsearched: stateManager.bibleUnsearched) {
                                 // "None in BSB · 12 results in KJV"
                                 let shown = SearchScripture.shortName(of: scripture.choice.translationID)
                                 if totalResultCount > resultLimit {

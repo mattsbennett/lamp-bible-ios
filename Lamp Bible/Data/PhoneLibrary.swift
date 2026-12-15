@@ -1,3 +1,5 @@
+// Off main, the wait for the first listing has no timeout. If enumeration
+// stalls, as many concurrent text reads as cores can starve the cooperative pool.
 import Foundation
 import GRDB
 import LampCore

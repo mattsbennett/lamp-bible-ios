@@ -130,7 +130,8 @@ final class XcodeProjectSourcesTests: XCTestCase {
         let excluded = [
             "index", "coverage", "coverageGeneration", "installed", "ownNames",
             "resolve", "route", "shape", "counts", "cached", "allTranslations", "analyze", "share",
-            "forgetCoverage", "installedTranslationIDs", "installedTranslationIDs", "getAllTranslations"
+            "forgetCoverage", "installedTranslationIDs", "installedTranslationIDs", "getAllTranslations",
+            "translationsForSearch", "unreadableTranslations"
         ]
         let tests = repositoryRoot.appendingPathComponent("Lamp BibleTests/TranslationReadsTests.swift")
         let source = try strippingTrivia(String(contentsOf: tests, encoding: .utf8), keepingStrings: true)
@@ -166,7 +167,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
     /// A new text read needs a thread audit, including calls through a
     /// local variable. This counts calls, it cannot follow a moved closure.
     func testTranslationTextReadSites() throws {
-        let calls = #"\.\s*(?:getVerses?|getChapters?|getVerseRange(?:Stats)?|searchAllTranslations|searchVersesByStrongs|countStrongsOccurrences|analyzeStrongs(?:ByReadingEveryVerse)?|strongsReferences|getHeadingsForChapter|verseSource)\s*\("#
+        let calls = #"\.\s*(?:getVerses?|getChapters?|getVerseRange(?:Stats)?|getVerseTexts|searchAllTranslations|searchVersesByStrongs|countStrongsOccurrences|analyzeStrongs(?:ByReadingEveryVerse)?|strongsReferences|getHeadingsForChapter|verseSource)\s*\("#
         var counts: [String: Int] = [:]
         let files = try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared")
         for file in files where !["BundledModuleDatabase.swift", "TranslationReads.swift"].contains(file.lastPathComponent) {
@@ -207,7 +208,6 @@ final class XcodeProjectSourcesTests: XCTestCase {
             "ReaderPlaces.swift": ["database.getTranslation", "database.getTranslation"],
             "CommentaryLanding.swift": ["database.getTranslation"],
             "ModuleSearch.swift": ["translationDb.getAllTranslations"],
-            "SearchView.swift": ["database.getAllTranslations"],
             "StrongsAnalysisView.swift": Array(repeating: "database.getAllTranslations", count: 4),
             // The two sides of the facade, and its old-store queries.
             "StrongsIndex.swift": ["database.getAllTranslations", "database.getTranslation"],
@@ -247,6 +247,11 @@ final class XcodeProjectSourcesTests: XCTestCase {
             try store.translations.getAllTranslations()
             """), ["database.getTranslation", "userDb.getAllTranslations", "db.getTranslationsByLanguage",
                    "local.getTranslationBook", "local.getTranslationBooks"])
+    }
+
+    func testTranslationSearchCannotSilentlySkipFiles() throws {
+        let file = repositoryRoot.appendingPathComponent("Lamp Bible/Data/TranslationReads.swift")
+        XCTAssertFalse(try String(contentsOf: file, encoding: .utf8).contains("ifUnavailable"))
     }
 
     func testTranslationReadsStayBehindClaim() throws {
