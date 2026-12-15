@@ -516,6 +516,152 @@ final class HighlightStoreTests: XCTestCase {
         XCTAssertEqual(saved.map(\.startOffset), [3])
     }
 
+    func testClaimedAddOfAlreadyVisibleKeyLeavesOneCopy() async throws {
+        let (database, _) = try UserModulesFixture.personal(in: self)
+        await flip(database)
+        let manager = HighlightManager(database: database)
+        await manager.loadHighlights(forChapters: [first], translation: "OTHER")
+        let ref = 1001001
+        let target = HighlightManager.Target(setId: "blank", translationId: nil)
+        let mark = try manager.addHighlight(ref: ref, startChar: 4, endChar: 8, style: .highlight,
+                                            color: .pink, to: target)
+        let key = try XCTUnwrap(mark.libraryKey)
+        XCTAssertEqual(manager.getHighlights(for: ref).map(\.libraryKey), [key])
+
+        // The trailing part of a split can match a mark already on screen.
+        try manager.addHighlight(ref: ref, startChar: 4, endChar: 8, style: .highlight,
+                                 color: .pink, to: target)
+        XCTAssertEqual(manager.getHighlights(for: ref).map(\.libraryKey), [key])
+        await manager.writeTail?.value
+        XCTAssertNil(manager.writeFailure)
+        let saved = try await database.phone.library.verseHighlights(setIDs: ["blank"])
+        XCTAssertEqual(saved.map(\.key), [key])
+    }
+
+    @concurrent private func installTrigger(_ sql: String, in library: LampLibrary) async throws {
+        let queue = try DatabaseQueue(path: library.rootURL.appendingPathComponent("UserData.sqlite").path)
+        try await queue.write { try $0.execute(sql: sql) }
+        try queue.close()
+    }
+
+    func testFailedMoveKeepsOnlyOriginalSpanAndLedger() async throws {
+        // Refuse each half separately. A save-first implementation leaks the
+        // destination on DELETE failure, a delete-first one loses the source on INSERT failure.
+        for operation in ["INSERT", "DELETE"] {
+            let database = try await Task.detached { try UserModulesFixture.personal(in: self).0 }.value
+            await flip(database)
+            let library = database.phone.library
+            let original = try await library.saveVerseHighlight(inExistingSet: .init(
+                setID: "blank", reference: 1001001, startOffset: 1, endOffset: 4, color: "ABCDEF"
+            ))
+            let before = try await library.personalDeletionLedger()
+            try await installTrigger("""
+                CREATE TRIGGER refuse_move BEFORE \(operation) ON highlights
+                BEGIN SELECT RAISE(ABORT, 'refused move'); END
+                """, in: library)
+            do {
+                try await HighlightStore(database: database).writeLibrary(.move(HighlightEntry(original), 2, 6))
+                XCTFail("Expected \(operation) to fail")
+            } catch let error as GRDB.DatabaseError {
+                XCTAssertEqual(error.message, "refused move")
+            }
+            let rows = try await library.verseHighlights(setIDs: ["blank"])
+            let after = try await library.personalDeletionLedger()
+            XCTAssertEqual(rows, [original], operation)
+            XCTAssertEqual(after, before, operation)
+        }
+    }
+
+    func testAddAfterPassDeletesCheckedSetPublishesFailure() async throws {
+        let database = try await Task.detached { try UserModulesFixture.personal(in: self).0 }.value
+        await flip(database)
+        let library = database.phone.library
+        let manager = HighlightManager(database: database)
+        await manager.loadHighlights(forChapters: [first], translation: "OTHER")
+        let target = manager.target
+        XCTAssertEqual(target.setId, "blank")
+        var incoming = LampPersonalDeletionLedger()
+        incoming.recordDeletion(.highlightSet, "blank", at: 4_000_000_000_000)
+        try await library.mergePersonalDeletionLedger(incoming)
+        try await library.applyPersonalDeletionLedger()
+        let sets = try await library.highlightSets()
+        XCTAssertFalse(sets.contains { $0.id == "blank" })
+
+        try manager.addHighlight(ref: 1001001, startChar: 1, endChar: 4, style: .highlight, color: .pink, to: target)
+        await manager.writeTail?.value
+        await manager.pendingReload?.value
+        let error = LampLibraryError.highlightSetNotFound("blank")
+        XCTAssertEqual(manager.writeFailure, "Couldn’t save the highlight. \(error.localizedDescription)")
+        let after = try await library.highlightSets()
+        let rows = try await library.verseHighlights(setIDs: ["blank"])
+        XCTAssertFalse(after.contains { $0.id == "blank" })
+        XCTAssertTrue(rows.isEmpty)
+        XCTAssertFalse(manager.hasHighlights(for: 1001001))
+    }
+
+    func testRemoveDeletesBothCopiesAndRecordsOneDeletion() async throws {
+        let database = try await Task.detached { try UserModulesFixture.personal(in: self).0 }.value
+        await flip(database)
+        let library = database.phone.library
+        let key = LampVerseHighlightKey(setID: "blank", reference: 1001001, startOffset: 1, endOffset: 4,
+                                        style: .underlineSolid, color: "ABCDEF")
+        let original = try await library.saveVerseHighlight(inExistingSet: key)
+        try await library.saveVerseHighlight(inExistingSet: key)
+        // The ledger upserts, so counting final rows alone would miss a second write.
+        try await installTrigger("""
+            CREATE TRIGGER refuse_repeat BEFORE UPDATE OF deleted_at ON personal_sync_ledger
+            WHEN OLD.kind = 'highlight' AND OLD.deleted_at IS NOT NULL
+            BEGIN SELECT RAISE(ABORT, 'repeat deletion'); END
+            """, in: library)
+        let manager = HighlightManager(database: database)
+        await manager.loadHighlights(forChapters: [first], translation: "OTHER")
+        let copies = try await library.verseHighlights(setIDs: ["blank"])
+        XCTAssertEqual(copies.map(\.key), [key, key])
+        XCTAssertEqual(manager.getHighlights(for: key.reference).count, 1)
+        try manager.removeHighlight(HighlightEntry(original))
+        await manager.writeTail?.value
+        XCTAssertNil(manager.writeFailure)
+        XCTAssertFalse(manager.hasHighlights(for: key.reference))
+        let rows = try await library.verseHighlights(setIDs: ["blank"])
+        XCTAssertTrue(rows.isEmpty)
+        let ledger = try await library.personalDeletionLedger()
+        let deleted = ledger.entries(of: .highlight).filter { $0.value.deletedAt != nil }
+        XCTAssertEqual(deleted.keys.map { LampExactID($0) }, [LampExactID(key.ledgerKey)])
+    }
+
+    func testClaimedMoveMergesAndSearchRemovesEveryCopy() async throws {
+        let database = try await Task.detached { try UserModulesFixture.personal(in: self).0 }.value
+        await flip(database)
+        let library = database.phone.library
+        let source = try await library.saveVerseHighlight(inExistingSet: .init(
+            setID: "blank", reference: 1001001, startOffset: 1, endOffset: 4
+        ))
+        try await library.saveVerseHighlight(inExistingSet: source.key)
+        let destination = try await library.saveVerseHighlight(inExistingSet: .init(
+            setID: "blank", reference: 1001001, startOffset: 2, endOffset: 6
+        ))
+        let copy = try await library.saveVerseHighlight(inExistingSet: destination.key)
+        let manager = HighlightManager(database: database)
+        await manager.loadHighlights(forChapters: [first], translation: "OTHER")
+        try manager.updateHighlight(HighlightEntry(source), newSc: 2, newEc: 6)
+        await manager.writeTail?.value
+        XCTAssertNil(manager.writeFailure)
+        let expected = Set([destination.id, copy.id])
+        XCTAssertEqual(manager.getHighlights(for: source.reference).compactMap(\.id), [copy.id])
+        let merged = try await library.verseHighlights(setIDs: ["blank"])
+        XCTAssertEqual(Set(merged.map(\.id)), expected)
+
+        var stale = HighlightEntry(destination)
+        stale.style = 91
+        let wrongStyle = try await manager.removeSearchHit(stale, setId: "blank")
+        XCTAssertFalse(wrongStyle)
+        let removed = try await manager.removeSearchHit(HighlightEntry(destination), setId: "blank")
+        XCTAssertTrue(removed)
+        XCTAssertFalse(manager.hasHighlights(for: source.reference))
+        let remaining = try await library.verseHighlights(setIDs: ["blank"])
+        XCTAssertTrue(remaining.isEmpty)
+    }
+
     func testRefusedSaveReloadsAndReportsFailure() async throws {
         let (database, _) = try UserModulesFixture.personal(in: self)
         await flip(database)

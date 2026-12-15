@@ -43,7 +43,11 @@ struct HighlightStore {
                     ($0.style, $0.color) < ($1.style, $1.color)
                 }
             }
-            for mark in snapshot.highlights {
+            // One edit acts on every copy. Show only the topmost one so a
+            // partial erase never splits or moves the same key twice.
+            var seen = Set<LampVerseHighlightKey>()
+            let visible = snapshot.highlights.reversed().filter { seen.insert($0.key).inserted }
+            for mark in visible.reversed() {
                 result.marks[LampExactID(mark.setID), default: [:]][mark.reference, default: []].append(HighlightEntry(mark))
             }
             await afterRead()
@@ -114,10 +118,8 @@ struct HighlightStore {
                     .first(where: { $0.key == entry.key }) else { return false }
             if try writeHere(.remove(current)) != nil { return true }
         }
-        // K11: delete only the row resolved by this hit's key inside the chain.
-        guard let current = try await matching(entry) else { return false }
-        try await library.deleteVerseHighlight(id: current.id)
-        return true
+        guard let key = entry.libraryKey else { return false }
+        return try await library.deleteVerseHighlight(key: key)
     }
 
     @concurrent func count(setID: String) async throws -> Int {
@@ -381,34 +383,28 @@ struct HighlightStore {
         return result
     }
 
-    // K11: resolve the key inside the chain. Only this fresh library ID can be deleted.
-    private func matching(_ entry: HighlightEntry) async throws -> LampVerseHighlight? {
-        try await library.verseHighlights(setIDs: [entry.setId], references: [entry.ref])
-            .first { HighlightEntry($0).key == entry.key }
-    }
-
-    private func save(_ entry: HighlightEntry) async throws {
-        // K11: refuse a missing set before core can recreate it.
-        guard let set = try await librarySet(entry.setId) else { throw HighlightError.noActiveSet }
-        try await library.saveVerseHighlight(
-            translationID: set.translationID, reference: entry.ref, startOffset: entry.sc,
-            endOffset: entry.ec, style: entry.highlightStyle.core, color: entry.color, setID: entry.setId
-        )
-    }
-
-    @concurrent func writeLibrary(_ edit: Edit) async throws {
+    @discardableResult
+    @concurrent func writeLibrary(_ edit: Edit) async throws -> Written {
         switch edit {
-        case .add(let entry): try await save(entry)
+        case .add(let entry):
+            guard let key = entry.libraryKey else { throw HighlightError.highlightNotFound }
+            let rows = try await library.verseHighlights(setIDs: [key.setID], references: [key.reference])
+            if let existing = rows.first(where: { $0.key == key }) {
+                return Written(saved: HighlightEntry(existing))
+            }
+            let saved = try await library.saveVerseHighlight(inExistingSet: key)
+            return Written(saved: HighlightEntry(saved))
         case .remove(let entry):
-            if let current = try await matching(entry) { try await library.deleteVerseHighlight(id: current.id) }
+            guard let key = entry.libraryKey else { return Written() }
+            try await library.deleteVerseHighlight(key: key)
         case .move(var entry, let sc, let ec):
-            guard entry.sc != sc || entry.ec != ec else { return }
-            guard let current = try await matching(entry) else { throw HighlightError.highlightNotFound }
-            // K11: save first so a failed move cannot lose the original.
+            guard entry.sc != sc || entry.ec != ec else { return Written() }
+            guard let source = entry.libraryKey else { throw HighlightError.highlightNotFound }
             entry.sc = sc
             entry.ec = ec
-            try await save(entry)
-            try await library.deleteVerseHighlight(id: current.id)
+            guard let destination = entry.libraryKey,
+                  try await library.moveVerseHighlight(from: source, to: destination)
+            else { throw HighlightError.highlightNotFound }
         case .clear(let id, let ref):
             try await library.deleteVerseHighlights(setID: id, reference: ref)
         case .theme(let theme, let removing):
@@ -423,11 +419,19 @@ struct HighlightStore {
                 ))
             }
         }
+        return Written()
     }
 }
 
 extension HighlightEntry {
     var key: LampExactID { LampExactID(ModuleDatabase.ledgerKey(self)) }
+
+    // An old search hit can outlive the claim. Never substitute the display
+    // style for an unknown stored style when identifying a library row.
+    var libraryKey: LampVerseHighlightKey? {
+        guard let style = LampHighlightStyle(rawValue: style) else { return nil }
+        return .init(setID: setId, reference: ref, startOffset: sc, endOffset: ec, style: style, color: color)
+    }
 
     init(_ mark: LampVerseHighlight) {
         self.init(id: mark.id, setId: mark.setID, ref: mark.reference, sc: mark.startOffset,

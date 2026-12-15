@@ -4711,7 +4711,11 @@ final class LibraryRecordMappingTests: XCTestCase {
             return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: NSObject])
         }
 
-        let allowedOmissions: [String: String] = [:] // Codable key to reason
+        let allowedOmissions: [String: String] = [ // Codable key to reason
+            // The phone never calls keptOverInstall yet, so it has no offers
+            // to keep. Stage 5 commit 8 stores them before notes turn on.
+            "offered": "the phone makes no offers until keptOverInstall is wired",
+        ]
         let expected = try fields(record)
         let restored = try saveAndLoad(record, "initial save")
         let actual = try fields(restored)
@@ -5607,7 +5611,7 @@ final class SettledLibraryPassTests: XCTestCase {
         return path
     }
 
-    func testClaimedInstallAgreesOwnExportAndBothChangedRepublishesUnion() async throws {
+    func testClaimedInstallSendsKeptMarksNextPassAndBothChangedRepublishesUnion() async throws {
         let (store, server, pass) = try await settledHighlights()
         let library = store.phone.library
         let path = try await putHighlights(server, setID: "verbs", id: "verbs", ref: 1_001_003)
@@ -5618,6 +5622,11 @@ final class SettledLibraryPassTests: XCTestCase {
         XCTAssertEqual(gets, [path])
         let incoming = try await library.verseHighlights(translationID: "HEB1", reference: 1_001_003)
         XCTAssertEqual(incoming.map(\.setID), ["verbs"])
+        // The download omitted local marks. Core leaves its digest pending
+        // and the phone publishes the merged set on the next gather.
+        let kept = try await synced(pass)
+        XCTAssertEqual(kept.broughtDown, [])
+        XCTAssertEqual(kept.sent, [path])
         try await quiet(pass, server)
 
         try await library.saveVerseHighlight(translationID: "HEB1", reference: 1_001_004, startOffset: 0,
