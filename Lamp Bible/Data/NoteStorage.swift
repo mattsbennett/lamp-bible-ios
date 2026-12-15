@@ -193,6 +193,9 @@ struct NoteConflict: Codable, Identifiable {
 
     // Filled when loading the list, never when rendering or decoding a payload.
     var locationDescription = ""
+    // Keep the exact copies the reader saw. A newer pair can have the same ID and dates.
+    var libraryID: String?
+    var libraryCopies: LampSyncConflictCopies?
 
     mutating func loadLocation() {
         let book = verseId / 1000000

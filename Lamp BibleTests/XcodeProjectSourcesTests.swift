@@ -68,9 +68,6 @@ final class XcodeProjectSourcesTests: XCTestCase {
             var code = try strippingTrivia(String(contentsOf: file, encoding: .utf8), keepingStrings: true)
             switch path {
             case "Lamp Bible/Data/NotesStore.swift":
-                for name in ["LampLibrary", "phone.library", "LampSync"] {
-                    XCTAssertFalse(code.contains(name), name)
-                }
                 continue
             case "Lamp Bible/Data/ModuleSyncManager.swift":
                 let names = [

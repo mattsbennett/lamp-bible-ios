@@ -200,17 +200,31 @@ class ModuleSyncManager: ObservableObject {
     var dropsSettledConflicts: Bool { database.isAppDatabase }
 
     @concurrent nonisolated private func loadConflicts() async throws {
-        let notes = try await notesStore.conflicts(droppingSettled: dropsSettledConflicts)
-        let devotionals = try database.firstPendingModuleConflicts(type: .devotional, as: DevotionalConflict.self)
+        // Publish each successful read even when the other kind is unreadable.
+        // Report the error after updating the lists, retaining the failed list.
+        let notes: Result<(moduleId: String, conflicts: [NoteConflict])?, Error>
+        do {
+            notes = .success(try await notesStore.conflicts(droppingSettled: dropsSettledConflicts))
+        } catch { notes = .failure(error) }
+        let devotionals = Result {
+            if dropsSettledConflicts { try dropSettledPendingConflicts(.devotional) }
+            return try database.firstPendingModuleConflicts(type: .devotional, as: DevotionalConflict.self)
+        }
         await MainActor.run {
-            self.conflictModuleId = notes?.moduleId
-            // Resolve All has already taken the remaining choices off screen.
-            let hidden = notes.flatMap { resolving[LampExactID($0.moduleId)] }
-            self.pendingConflicts = notes?.conflicts.filter { hidden?.contains(LampExactID($0.id)) != true } ?? []
-            self.devotionalConflictModuleId = devotionals?.moduleId
-            self.pendingDevotionalConflicts = devotionals?.conflicts ?? []
+            if case .success(let list) = notes {
+                self.conflictModuleId = list?.moduleId
+                // Resolve All has already taken the remaining choices off screen.
+                let hidden = list.flatMap { resolving[LampExactID($0.moduleId)] }
+                self.pendingConflicts = list?.conflicts.filter { hidden?.contains(LampExactID($0.id)) != true } ?? []
+            }
+            if case .success(let list) = devotionals {
+                self.devotionalConflictModuleId = list?.moduleId
+                self.pendingDevotionalConflicts = list?.conflicts ?? []
+            }
             if !restoredConflicts { restoredConflicts = true }
         }
+        _ = try notes.get()
+        _ = try devotionals.get()
     }
 
     // MARK: - Availability
@@ -2066,8 +2080,8 @@ class ModuleSyncManager: ObservableObject {
     /// say the same thing, so there is nothing for anyone to choose. They
     /// would otherwise stay until the remote file changed again, and block
     /// publishing the module meanwhile.
-    private func dropSettledPendingConflicts() throws {
-        if let notes = try database.firstPendingModuleConflicts(type: .notes, as: NoteConflict.self) {
+    private func dropSettledPendingConflicts(_ kind: ModuleType) throws {
+        if kind == .notes, let notes = try database.firstPendingModuleConflicts(type: .notes, as: NoteConflict.self) {
             for conflict in notes.conflicts
             where Self.sameNoteContent(conflict.localEntry, conflict.cloudEntry) {
                 _ = try database.removePendingModuleConflict(
@@ -2075,7 +2089,7 @@ class ModuleSyncManager: ObservableObject {
                 )
             }
         }
-        if let devotionals = try database.firstPendingModuleConflicts(
+        if kind == .devotional, let devotionals = try database.firstPendingModuleConflicts(
             type: .devotional, as: DevotionalConflict.self
         ) {
             for conflict in devotionals.conflicts where Self.sameDevotionalContent(
@@ -2090,7 +2104,7 @@ class ModuleSyncManager: ObservableObject {
     }
 
     func oldNoteConflicts(droppingSettled: Bool) throws -> (moduleId: String, conflicts: [NoteConflict])? {
-        if droppingSettled && dropsSettledConflicts { try dropSettledPendingConflicts() }
+        if droppingSettled && dropsSettledConflicts { try dropSettledPendingConflicts(.notes) }
         return try database.firstPendingModuleConflicts(type: .notes, as: NoteConflict.self)
     }
 
@@ -2127,7 +2141,8 @@ class ModuleSyncManager: ObservableObject {
                 try await loadConflicts()
             } catch {
                 // A refusal can also prevent the reload (e.g. a claim).
-                if last == nil, LampExactID.same(conflictModuleId, moduleId) {
+                if last == nil, LampExactID.same(conflictModuleId, moduleId),
+                   !pendingConflicts.contains(where: { LampExactID.same($0.id, conflict.id) }) {
                     // Resolve All removes every row at index zero. Restore
                     // in the same binary key order as the pending list.
                     let place = pendingConflicts.firstIndex { key < LampExactID($0.id) }
@@ -2170,38 +2185,42 @@ class ModuleSyncManager: ObservableObject {
             try database.saveNoteEntry(entry, datedAfter: bothCopies)
 
         case .keepBoth:
-            // Notes merge by verse ID, so retain both texts in one note.
-            // A second row for the same verse would be dropped next pull.
-            let localFootnotes = conflict.localEntry.footnotes ?? []
-            let localFootnoteIDs = Set(localFootnotes.map { LampExactID($0.id) })
-            let cloudFootnotes = (conflict.cloudEntry.footnotes ?? []).map { footnote in
-                var copy = footnote
-                if localFootnoteIDs.contains(LampExactID(copy.id)) {
-                    copy.id = "cloud:\(UUID().uuidString)"
-                }
-                return copy
-            }
-            let references = Array(Set(
-                (conflict.localEntry.verseRefs ?? [])
-                    + (conflict.cloudEntry.verseRefs ?? [])
-            )).sorted()
-            let entry = NoteEntry(
-                id: currentID,
-                moduleId: moduleId,
-                verseId: conflict.verseId,
-                title: conflict.localEntry.title ?? conflict.cloudEntry.title,
-                content: conflict.localEntry.content
-                    + "\n\n[From other device]\n"
-                    + conflict.cloudEntry.content,
-                verseRefs: references,
-                lastModified: nil,
-                footnotes: localFootnotes + cloudFootnotes,
-                mediaJson: Self.combinedMedia(
-                    conflict.localEntry.mediaJson, conflict.cloudEntry.mediaJson
-                )
-            )
+            let entry = Self.mergedNote(conflict, id: currentID, moduleId: moduleId)
             try database.saveNoteEntry(entry, datedAfter: bothCopies)
         }
+    }
+
+    static func mergedNote(_ conflict: NoteConflict, id: String, moduleId: String) -> NoteEntry {
+        // Notes merge by verse ID, so retain both texts in one note.
+        // A second row for the same verse would be dropped next pull.
+        let localFootnotes = conflict.localEntry.footnotes ?? []
+        let localFootnoteIDs = Set(localFootnotes.map { LampExactID($0.id) })
+        let cloudFootnotes = (conflict.cloudEntry.footnotes ?? []).map { footnote in
+            var copy = footnote
+            if localFootnoteIDs.contains(LampExactID(copy.id)) {
+                copy.id = "cloud:\(UUID().uuidString)"
+            }
+            return copy
+        }
+        let references = Array(Set(
+            (conflict.localEntry.verseRefs ?? [])
+                + (conflict.cloudEntry.verseRefs ?? [])
+        )).sorted()
+        return NoteEntry(
+            id: id,
+            moduleId: moduleId,
+            verseId: conflict.verseId,
+            title: conflict.localEntry.title ?? conflict.cloudEntry.title,
+            content: conflict.localEntry.content
+                + "\n\n[From other device]\n"
+                + conflict.cloudEntry.content,
+            verseRefs: references,
+            lastModified: nil,
+            footnotes: localFootnotes + cloudFootnotes,
+            mediaJson: Self.combinedMedia(
+                conflict.localEntry.mediaJson, conflict.cloudEntry.mediaJson
+            )
+        )
     }
 
     /// Resolve all conflicts with the same choice

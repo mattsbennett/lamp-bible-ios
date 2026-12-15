@@ -31,27 +31,50 @@ struct NotesStore {
 
     static let shared = NotesStore(database: .shared, manager: .shared)
 
-    private func requireOldStore() throws {
-        if database.isClaimed(.notes) { throw ModuleDatabase.PersonalWriteError.claimed(.notes) }
+    var claimed: Bool { database.isClaimed(.notes) }
+    private var library: LampLibrary { database.phone.library }
+
+    private static func owner(_ moduleId: String) -> String {
+        NoteMedia.isKeptByVerse(moduleId) ? LampPersonalModule.notes.id : moduleId
+    }
+
+    // All three library reads put the newest copy first within each verse.
+    private static func newest(_ notes: [LampVerseNote]) -> [NoteEntry] {
+        var seen = Set<Int>()
+        return notes.compactMap { seen.insert($0.reference).inserted ? NoteEntry($0) : nil }
+    }
+
+    private func libraryChapter(_ scope: NotesScope) async throws -> [NoteEntry] {
+        try await Self.newest(library.verseNotes(
+            bookNumber: scope.book, chapterNumber: scope.chapter, moduleID: Self.owner(scope.moduleId)
+        ))
     }
 
     @concurrent nonisolated func chapter(_ scope: NotesScope, creatingMyNotes: Bool) async throws -> [NoteSection] {
-        try requireOldStore()
-        if creatingMyNotes { try await manager.ensureDefaultNotesModule() }
+        if creatingMyNotes && !claimed {
+            do { try await manager.ensureDefaultNotesModule() }
+            catch ModuleDatabase.PersonalWriteError.claimed(.notes) {}
+        }
         try Task.checkCancellation()
         let start = DispatchTime.now().uptimeNanoseconds
-        let entries = try database.getNotesForChapter(
-            moduleId: scope.moduleId, book: scope.book, chapter: scope.chapter
-        )
+        let useLibrary = claimed
+        let entries = useLibrary
+            ? try await libraryChapter(scope)
+            : try database.getNotesForChapter(moduleId: scope.moduleId, book: scope.book, chapter: scope.chapter)
         let sections = NotesLoad.sections(entries)
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
-        print("[NotesStore] ModuleDatabase chapter read \(String(format: "%.2f", ms)) ms")
+        let source = useLibrary ? "LampLibrary" : "ModuleDatabase"
+        print("[NotesStore] \(source) chapter read \(String(format: "%.2f", ms)) ms")
         await afterRead()
         return sections
     }
 
     @concurrent nonisolated func note(moduleId: String, verseId: Int, named id: String?) async throws -> NoteEntry? {
-        try requireOldStore()
+        if claimed {
+            let rows = try await library.verseNotes(reference: verseId, moduleID: Self.owner(moduleId))
+            await afterRead()
+            return rows.first.map(NoteEntry.init)
+        }
         let rows = try database.getNotesForVerse(moduleId: moduleId, verseId: verseId)
         await afterRead()
         if let id, let row = rows.first(where: { LampExactID.same($0.id, id) }) { return row }
@@ -59,11 +82,15 @@ struct NotesStore {
     }
 
     @concurrent nonisolated func all(moduleId: String) async throws -> [NoteEntry] {
-        try requireOldStore()
-        let rows = try database.read { db in
-            try NoteEntry.filter(Column("module_id") == moduleId)
-                .order(Column("book"), Column("chapter"), Column("verse"))
-                .fetchAll(db)
+        let rows: [NoteEntry]
+        if claimed {
+            rows = try await Self.newest(library.verseNotes(moduleID: Self.owner(moduleId)))
+        } else {
+            rows = try database.read { db in
+                try NoteEntry.filter(Column("module_id") == moduleId)
+                    .order(Column("book"), Column("chapter"), Column("verse"))
+                    .fetchAll(db)
+            }
         }
         await afterRead()
         return rows
@@ -72,13 +99,38 @@ struct NotesStore {
     @concurrent nonisolated func saveChapter(
         _ sections: [NoteSection], base: [NoteSection], in scope: NotesScope
     ) async throws {
-        try requireOldStore()
+        let useLibrary = claimed
         try await beforeWrite()
-        try database.saveChapterNotes(
-            convertSectionsToEntries(sections, in: scope),
-            base: convertSectionsToEntries(base, in: scope),
-            moduleId: scope.moduleId, book: scope.book, chapter: scope.chapter
-        )
+        let entries = convertSectionsToEntries(sections, in: scope)
+        let original = convertSectionsToEntries(base, in: scope)
+        if !useLibrary {
+            do {
+                return try database.saveChapterNotes(
+                    entries, base: original, moduleId: scope.moduleId, book: scope.book, chapter: scope.chapter
+                )
+            } catch ModuleDatabase.PersonalWriteError.claimed(.notes) {}
+        }
+
+        let changes = ModuleDatabase.chapterChanges(entries, base: original, exactFootnoteIDs: true)
+        // Use the live chapter to carry titles and skip notes already deleted.
+        // Comparing the draft to it instead of its base would overwrite sync arrivals.
+        let current = try await libraryChapter(scope)
+        let stored = Dictionary(uniqueKeysWithValues: current.map { ($0.verseId, $0) })
+        var operations: [LampLibrary.VerseNoteOperation] = []
+        for var note in changes.saved {
+            if let title = stored[note.verseId]?.title, !ModuleDatabase.isVerseLabel(title) {
+                note.title = title
+            }
+            // The claim may also have landed during the pane's debounce,
+            // after savePicture wrote the file but before this call began.
+            try copyPicturesAcrossClaim(note.mediaJson, moduleId: note.moduleId, verseId: note.verseId)
+            operations.append(.save(reference: note.verseId, edit: note.libraryEdit))
+        }
+        // Core records even a deletion of a verse that never held a note.
+        for was in changes.removed where !ModuleDatabase.isBlank(was) && stored[was.verseId] != nil {
+            operations.append(.delete(reference: was.verseId))
+        }
+        try await library.applyVerseNoteOperations(operations, moduleID: Self.owner(scope.moduleId))
     }
 
     private func convertSectionsToEntries(_ sections: [NoteSection], in scope: NotesScope) -> [NoteEntry] {
@@ -133,19 +185,70 @@ struct NotesStore {
         var verseRefs: [Int]? = nil
         var lastModified: Int? = nil
         var footnotes: [UserNotesFootnote]? = nil
+
+        // A Markdown heading can yield no body after stripping its title.
+        // An empty batch edit would delete the note already on that verse.
+        var isEmptyEdit: Bool {
+            func blank(_ text: String) -> Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            return blank(title ?? "") && blank(content)
+                && (footnotes ?? []).allSatisfy { blank($0.plainText) }
+        }
     }
 
     @concurrent nonisolated func importNotes(
         _ notes: [Imported], into moduleId: String, named name: String
     ) async throws -> Int {
-        try requireOldStore()
+        let useLibrary = claimed
         try await beforeWrite()
+        var remaining = notes[...]
+        if !useLibrary {
+            do {
+                try await importHere(&remaining, into: moduleId, named: name)
+                return notes.count
+            } catch ModuleDatabase.PersonalWriteError.claimed(.notes) {}
+        }
+        let imports = remaining.filter { !$0.isEmptyEdit }
+        let count = notes.count - remaining.count + imports.count
+        guard !imports.isEmpty else { return count }
+        let owner = Self.owner(moduleId)
+        if !NoteMedia.isKeptByVerse(moduleId), try await library.editableModule(id: owner) == nil {
+            try await library.createEditableModule(kind: .notes, name: name, id: owner)
+        }
+        // Only the single-note API can retain the source's time. Keep the
+        // final occurrence of each verse so a dated row can't reorder a draft.
+        var seen = Set<Int>()
+        let final = imports.reversed().filter { seen.insert($0.verseId).inserted }
+        var operations: [LampLibrary.VerseNoteOperation] = []
+        for note in final.reversed() {
+            let footnotes = (note.footnotes ?? []).map(LampVerseFootnote.init)
+            if let time = note.lastModified {
+                // The dated API replaces the entire row, including nil media.
+                // Only a VerseNoteEdit can carry stored pictures in the write.
+                let media = try await library.verseNotes(reference: note.verseId, moduleID: owner).first?.mediaJSON
+                try await library.saveVerseNote(.init(
+                    id: LampLibrary.noteID(moduleID: owner, reference: note.verseId),
+                    moduleID: owner, reference: note.verseId, title: note.title, content: note.content,
+                    verseReferences: note.verseRefs ?? [], footnotes: footnotes, mediaJSON: media,
+                    lastModified: Date(timeIntervalSince1970: TimeInterval(time))
+                ), preserveLastModified: true)
+            } else {
+                // Markdown has no picture list. Leave existing pictures alone.
+                operations.append(.save(reference: note.verseId, edit: .init(
+                    title: note.title, content: note.content, verseReferences: note.verseRefs ?? [], footnotes: footnotes
+                )))
+            }
+        }
+        try await library.applyVerseNoteOperations(operations, moduleID: owner)
+        return count
+    }
+
+    private func importHere(_ notes: inout ArraySlice<Imported>, into moduleId: String, named name: String) async throws {
         let module = Module(
             id: moduleId, type: .notes, name: name, filePath: "",
             lastSynced: Int(Date().timeIntervalSince1970), isEditable: true
         )
         try await database.insertModule(module, creation: .ifMissing)
-        for note in notes {
+        while let note = notes.first {
             let entry = NoteEntry(
                 id: NoteEntry.panelID(moduleId: moduleId, verseId: note.verseId),
                 moduleId: moduleId, verseId: note.verseId, title: note.title, content: note.content,
@@ -157,55 +260,255 @@ struct NotesStore {
             } else {
                 try database.saveNoteEntry(entry)
             }
+            // A flip includes the already committed prefix.
+            notes.removeFirst()
         }
-        return notes.count
     }
 
     @concurrent nonisolated func reset(moduleId: String) async throws {
-        try requireOldStore()
+        let useLibrary = claimed
         try await beforeWrite()
-        try database.resetPersonalModule(moduleId: moduleId)
+        if !useLibrary {
+            do { return try database.resetPersonalModule(moduleId: moduleId) }
+            catch ModuleDatabase.PersonalWriteError.claimed(.notes) {}
+        }
+        let owner = Self.owner(moduleId)
+        let notes = try await library.verseNotes(moduleID: owner)
+        try await library.applyVerseNoteOperations(notes.map { .delete(reference: $0.reference) }, moduleID: owner)
     }
 
     @concurrent nonisolated func publish(moduleId: String) async throws {
-        try requireOldStore()
         try await beforeWrite()
-        try await manager.exportModule(id: moduleId)
+        if !claimed {
+            do { return try await manager.exportModule(id: moduleId) }
+            catch ModuleDatabase.PersonalWriteError.claimed(.notes) {}
+            catch ModuleSyncError.moduleNotFound where claimed {}
+        }
+        await manager.scheduleLibraryPass()
     }
 
     @concurrent nonisolated func conflicts(
         droppingSettled: Bool
     ) async throws -> (moduleId: String, conflicts: [NoteConflict])? {
-        try requireOldStore()
         if droppingSettled { try await beforeWrite() }
-        let pending = try manager.oldNoteConflicts(droppingSettled: droppingSettled)
+        let pending: (moduleId: String, conflicts: [NoteConflict])?
+        do {
+            pending = claimed
+                ? try await libraryConflicts()
+                : try manager.oldNoteConflicts(droppingSettled: droppingSettled)
+        } catch ModuleDatabase.PersonalWriteError.claimed(.notes) {
+            pending = try await libraryConflicts()
+        }
         await afterRead()
         guard var pending else { return nil }
         for index in pending.conflicts.indices { pending.conflicts[index].loadLocation() }
         return pending
     }
 
+    private func libraryConflicts() async throws -> (moduleId: String, conflicts: [NoteConflict])? {
+        var groups: [LampExactID: [NoteConflict]] = [:]
+        for conflict in try await library.pendingSyncConflicts(kind: .note) {
+            guard case let .note(local, cloud) = try await library.syncConflictCopies(id: conflict.id) else { continue }
+            let entry = NoteEntry(local)
+            groups[LampExactID(entry.moduleId), default: []].append(NoteConflict(
+                id: String(entry.verseId), verseId: entry.verseId, localEntry: entry, cloudEntry: NoteEntry(cloud),
+                libraryID: conflict.id, libraryCopies: .note(thisDevice: local, otherDevice: cloud)
+            ))
+        }
+        guard let first = groups.keys.min(), let list = groups[first] else { return nil }
+        return (first.string, list.sorted { LampExactID($0.id) < LampExactID($1.id) })
+    }
+
     @concurrent nonisolated func resolve(
         _ conflict: NoteConflict, in moduleId: String, keeping choice: ConflictResolution
     ) async throws -> Bool {
-        try requireOldStore()
+        let useLibrary = claimed
         try await beforeWrite()
-        return try manager.resolveOldNoteConflict(conflict, in: moduleId, keeping: choice)
+        if !useLibrary {
+            do { return try manager.resolveOldNoteConflict(conflict, in: moduleId, keeping: choice) }
+            catch ModuleDatabase.PersonalWriteError.claimed(.notes) {}
+        }
+        // A sheet loaded before conversion still holds the old payload.
+        guard LampExactID.same(conflict.localEntry.moduleId, moduleId) else { return false }
+        let owner = Self.owner(moduleId)
+        let key = LampLibrary.noteID(moduleID: owner, reference: conflict.verseId)
+        let id = conflict.libraryID ?? LampSyncConflict.identifier(kind: .note, itemKey: key)
+        let copies = conflict.libraryCopies ?? .note(
+            thisDevice: conflict.localEntry.libraryCopy(id: key, owner: owner),
+            otherDevice: conflict.cloudEntry.libraryCopy(id: key, owner: owner)
+        )
+        let chosen = switch choice {
+        case .keepLocal: conflict.localEntry
+        case .keepCloud: conflict.cloudEntry
+        case .keepBoth: ModuleSyncManager.mergedNote(conflict, id: key, moduleId: moduleId)
+        }
+        guard try await library.resolveNoteConflict(id: id, matching: copies, saving: chosen.libraryEdit) != nil
+        else { return false }
+        // The manager reloads the list even after a stale choice. Only the
+        // last successful choice for this module should request publication.
+        for pending in try await library.pendingSyncConflicts(kind: .note) {
+            if case let .note(local, _) = try await library.syncConflictCopies(id: pending.id),
+               LampExactID.same(local.moduleID, owner) { return false }
+        }
+        return true
     }
 
-    func pictureFolder(moduleId: String, verseId: Int) -> URL {
-        NoteMedia.folder(moduleId: moduleId, verseId: verseId, documents: database.documentsURL)
+    func pictureFolder(moduleId: String, verseId: Int) throws -> URL {
+        guard claimed else {
+            return NoteMedia.folder(moduleId: moduleId, verseId: verseId, documents: database.documentsURL)
+        }
+        let folder = NoteMedia.isKeptByVerse(moduleId)
+            ? LampLibrary.noteMediaFolderURL(rootURL: library.rootURL, reference: verseId)
+            : LampPortableDevotionalMedia.folderURL(
+                rootURL: library.rootURL, scope: .note, ownerID: LampLibrary.noteModuleMediaOwnerID(moduleId)
+            )
+        guard let folder else { throw CocoaError(.fileWriteInvalidFileName) }
+        return folder
     }
 
-    func pictures(_ mediaJson: String?, moduleId: String, verseId: Int) -> [String: URL] {
-        NoteMedia.map(mediaJson, moduleId: moduleId, verseId: verseId, documents: database.documentsURL)
+    func pictures(_ mediaJson: String?, moduleId: String, verseId: Int) -> NotePictureMap {
+        guard claimed else {
+            return .legacy(NoteMedia.map(mediaJson, moduleId: moduleId, verseId: verseId, documents: database.documentsURL))
+        }
+        guard let folder = try? pictureFolder(moduleId: moduleId, verseId: verseId) else { return [:] }
+        var result: [LampExactID: URL] = [:]
+        for ref in DevotionalMediaReference.list(fromJSON: mediaJson)
+        where LampPortableDevotionalMedia.isSafePathComponent(ref.filename) {
+            let url = folder.appendingPathComponent(ref.filename)
+            if FileManager.default.fileExists(atPath: url.path) { result[LampExactID(ref.id)] = url }
+        }
+        return .library(result)
     }
 
     func savePicture(_ image: UIImage, moduleId: String, verseId: Int) throws -> DevotionalMediaReference {
         try DevotionalMediaStorage.notes.saveImage(image, into: pictureFolder(moduleId: moduleId, verseId: verseId))
     }
 
-    func movePictures(moduleId: String, from: Int, to: Int) throws {
-        try NoteMedia.move(moduleId: moduleId, from: from, to: to, documents: database.documentsURL)
+    /// A flip during image encoding can put the new file in Documents
+    /// while the editor already looks in the library. Without its URL the
+    /// editor cannot insert the link or schedule the chapter save.
+    func picturesAfterAdding(
+        _ ref: DevotionalMediaReference, to json: String, moduleId: String, verseId: Int
+    ) throws -> NotePictureMap {
+        let map = pictures(json, moduleId: moduleId, verseId: verseId)
+        guard map[ref.id] == nil, claimed else { return map }
+        try copyPicturesAcrossClaim(json, moduleId: moduleId, verseId: verseId)
+        return pictures(json, moduleId: moduleId, verseId: verseId)
+    }
+
+    func movePictures(moduleId: String, from: Int, to: Int, mediaJson: String? = nil) throws {
+        guard claimed else {
+            return try NoteMedia.move(moduleId: moduleId, from: from, to: to, documents: database.documentsURL)
+        }
+        guard NoteMedia.isKeptByVerse(moduleId), from != to else { return }
+        try copyPicturesAcrossClaim(mediaJson, moduleId: moduleId, verseId: from)
+        let source = try pictureFolder(moduleId: moduleId, verseId: from)
+        let target = try pictureFolder(moduleId: moduleId, verseId: to)
+        let files = FileManager.default
+        let pictures: [URL]
+        do { pictures = try files.contentsOfDirectory(at: source, includingPropertiesForKeys: nil) }
+        catch CocoaError.fileReadNoSuchFile { return }
+        // Stage every file, including formats this phone cannot draw. Core
+        // removes the original folder only after the chapter save commits.
+        try files.createDirectory(at: target, withIntermediateDirectories: true)
+        for file in pictures {
+            let destination = target.appendingPathComponent(file.lastPathComponent)
+            if files.contentsEqual(atPath: file.path, andPath: destination.path) { continue }
+            try files.copyItem(at: file, to: destination)
+        }
+    }
+
+    private func copyPicturesAcrossClaim(_ json: String?, moduleId: String, verseId: Int) throws {
+        guard let json, json != "[]", LampPortableDevotionalMedia.isSafePathComponent(moduleId) else { return }
+        let files = FileManager.default
+        let old = NoteMedia.folder(moduleId: moduleId, verseId: verseId, documents: database.documentsURL)
+        guard files.fileExists(atPath: old.path) else { return }
+        let folder = try pictureFolder(moduleId: moduleId, verseId: verseId)
+        for filename in try LampPortableDevotionalMedia.filenames(in: json) {
+            let target = folder.appendingPathComponent(filename)
+            let source = old.appendingPathComponent(filename)
+            guard !files.fileExists(atPath: target.path), files.fileExists(atPath: source.path) else { continue }
+            try files.createDirectory(at: folder, withIntermediateDirectories: true)
+            try files.copyItem(at: source, to: target)
+        }
+    }
+}
+
+private extension LampVerseFootnote {
+    init(_ note: UserNotesFootnote) {
+        self.init(id: note.id, kind: note.type, content: note.plainText)
+    }
+}
+
+private extension NoteEntry {
+    init(_ note: LampVerseNote) {
+        let module = LampExactID.same(note.moduleID, LampPersonalModule.notes.id)
+            ? LampSyncLocalDeletion.notesCollectionID : note.moduleID
+        self.init(id: note.id, moduleId: module, verseId: note.reference, title: note.title, content: note.content,
+                  verseRefs: note.verseReferences, lastModified: Int(note.lastModified.timeIntervalSince1970),
+                  footnotes: note.footnotes.map { .init(id: $0.id, content: .text($0.content), type: $0.kind) },
+                  mediaJson: note.mediaJSON)
+    }
+
+    var libraryEdit: LampLibrary.VerseNoteEdit {
+        .init(title: title, content: content, verseReferences: verseRefs ?? [],
+              footnotes: (footnotes ?? []).map(LampVerseFootnote.init), mediaJSON: mediaJson)
+    }
+
+    func libraryCopy(id: String, owner: String) -> LampVerseNote {
+        .init(id: id, moduleID: owner, reference: verseId, title: title, content: content,
+              verseReferences: verseRefs ?? [], footnotes: (footnotes ?? []).map(LampVerseFootnote.init),
+              mediaJSON: mediaJson, lastModified: Date(timeIntervalSince1970: TimeInterval(lastModified ?? 0)))
+    }
+}
+
+/// A library merge may keep two picture IDs with different UTF-8 spellings
+/// of the same text. Keep them distinct through lookup and the editor bridge.
+enum NotePictureMap: Equatable, ExpressibleByDictionaryLiteral {
+    case legacy([String: URL])
+    case library([LampExactID: URL])
+
+    init(dictionaryLiteral elements: (String, URL)...) {
+        self = .legacy(Dictionary(uniqueKeysWithValues: elements))
+    }
+
+    subscript(id: String) -> URL? {
+        switch self {
+        case .legacy(let map): map[id]
+        case .library(let map): map[LampExactID(id)]
+        }
+    }
+
+    var isEmpty: Bool {
+        switch self {
+        case .legacy(let map): map.isEmpty
+        case .library(let map): map.isEmpty
+        }
+    }
+
+    var cacheKey: String {
+        switch self {
+        case .legacy(let map):
+            return map.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value.path)" }.joined(separator: ",")
+        case .library:
+            return Data(editorJSON.utf8).base64EncodedString()
+        }
+    }
+
+    var editorJSON: String {
+        switch self {
+        case .legacy(let map):
+            return (try? JSONSerialization.data(withJSONObject: map.mapValues(\.absoluteString), options: [.sortedKeys]))
+                .map { String(decoding: $0, as: UTF8.self) } ?? "{}"
+        case .library(let map):
+            // A single Swift String dictionary would coalesce equivalent keys.
+            let encoder = JSONEncoder()
+            let pairs = map.sorted { $0.key < $1.key }.compactMap { key, url -> String? in
+                guard let id = try? encoder.encode(key.string), let value = try? encoder.encode(url.absoluteString)
+                else { return nil }
+                return String(decoding: id, as: UTF8.self) + ":" + String(decoding: value, as: UTF8.self)
+            }
+            return "{" + pairs.joined(separator: ",") + "}"
+        }
     }
 }

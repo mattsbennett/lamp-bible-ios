@@ -120,10 +120,8 @@ final class TipTapPage: NSObject, WKScriptMessageHandler, WKNavigationDelegate, 
     }
 
     /// Where each of the document's pictures is, by id, for the editor.
-    func useMedia(_ media: [String: URL]) {
-        let map = media.mapValues(\.absoluteString)
-        let json = (try? JSONSerialization.data(withJSONObject: map, options: [.sortedKeys]))
-            .map { String(decoding: $0, as: UTF8.self) } ?? "{}"
+    func useMedia(_ media: NotePictureMap) {
+        let json = media.editorJSON
         run("window.editorAPI.setMediaMap(\(json))")
     }
 
@@ -477,7 +475,7 @@ final class NoteEditorHandle: ObservableObject {
 
     /// Puts a picture where the caret was kept by `saveSelection`, the editor
     /// told where it and the note's others are, and brings the keyboard back.
-    func insertPicture(id: String, at url: URL, media: [String: URL]) {
+    func insertPicture(id: String, at url: URL, media: NotePictureMap) {
         host?.page?.useMedia(media)
         TipTapKeyboard.allowFocus()
         run("restoreSelection(); window.editorAPI.insertImage(\(TipTapPage.literal(id)), '', \(TipTapPage.literal(url.absoluteString)))")
@@ -502,7 +500,7 @@ final class NoteEditorHostView: UIView {
     fileprivate var page: TipTapPage?
     private var key = ""
     private var lastReported = ""
-    private var media: [String: URL] = [:]
+    private var media: NotePictureMap = [:]
     private var caret: CGRect?
     private var editorHasFocus = false
     private static var keyboardFrame: CGRect = .null
@@ -547,7 +545,7 @@ final class NoteEditorHostView: UIView {
     /// text is in it, so the last document on it is never seen here.
     @MainActor
     func attach(
-        key: String, markdown: String, fontSize: CGFloat, media: [String: URL] = [:],
+        key: String, markdown: String, fontSize: CGFloat, media: NotePictureMap = [:],
         focusAt point: CGPoint? = nil, handle: NoteEditorHandle? = nil
     ) {
         let page = TipTapPagePool.shared.take(.note)
@@ -626,7 +624,7 @@ final class NoteEditorHostView: UIView {
     /// The note's pictures changed from outside the editor, as when one
     /// arrives by sync.
     @MainActor
-    func use(media: [String: URL]) {
+    func use(media: NotePictureMap) {
         guard let page, media != self.media else { return }
         self.media = media
         page.useMedia(media)
@@ -775,7 +773,7 @@ struct PooledNoteEditor: UIViewRepresentable {
     let onContent: (String) -> Void
     let onHeight: (CGFloat) -> Void
     let onFootnote: () -> Void
-    var media: [String: URL] = [:]
+    var media: NotePictureMap = [:]
     var onPicture: (() -> Void)? = nil
 
     func makeUIView(context: Context) -> NoteEditorHostView {
@@ -844,7 +842,7 @@ struct NoteSectionEditor: View {
     let onContent: (String) -> Void
     let onFootnote: () -> Void
     /// Where the note's pictures are on this device, by id.
-    var media: [String: URL] = [:]
+    var media: NotePictureMap = [:]
     /// Asks for a picture to put in the note.
     var onPicture: (() -> Void)? = nil
 

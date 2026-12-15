@@ -41,7 +41,7 @@ enum NoteMarkdown {
     /// agent's reply) reads with a writing's, a soft wrap joining.
     static func render(
         _ markdown: String, fontSize: CGFloat, serif: Bool = false, lineSpacing: CGFloat? = nil,
-        media: [String: URL] = [:], linksTapped: Bool = false, options: LampProseOptions = .note
+        media: NotePictureMap = [:], linksTapped: Bool = false, options: LampProseOptions = .note
     ) -> Rendered {
         let out = NSMutableAttributedString()
         var links: [VerseLink] = []
@@ -133,7 +133,7 @@ enum NoteMarkdown {
     }
 
     /// Where a picture's `media/<id>` is on this device.
-    private static func mediaURL(_ path: String, in media: [String: URL]) -> URL? {
+    private static func mediaURL(_ path: String, in media: NotePictureMap) -> URL? {
         guard path.hasPrefix("media/") else { return nil }
         return media[String(path.dropFirst("media/".count))]
     }

@@ -305,7 +305,8 @@ final class PersonalConversionTests: XCTestCase {
             await job(store, kind).run(nil)
             XCTAssertTrue(store.isClaimed(kind))
         }
-        let pending = try await store.phone.library.pendingSyncConflicts()
+        let pending = try await store.phone.library.pendingSyncConflicts(kind: .note)
+            + store.phone.library.pendingSyncConflicts(kind: .devotional)
         XCTAssertEqual(Set(pending.map(\.itemKey)), ["personal-notes:1001001", "evening"])
     }
 
@@ -651,7 +652,8 @@ final class PersonalConversionTests: XCTestCase {
             let folders = try conflictPictures(store, kind: kind, listPhoto: true)
             await job(store, kind).run(nil)
             try await verify(store, kind: kind)
-            let pending = try await store.phone.library.pendingSyncConflicts()
+            let pending = try await store.phone.library.pendingSyncConflicts(kind: .note)
+                + store.phone.library.pendingSyncConflicts(kind: .devotional)
             XCTAssertEqual(pending.count, 1)
             if kind == .notes { XCTAssertFalse(fm.fileExists(atPath: folders.library.appendingPathComponent("photo.png").path)) }
             for name in kind == .notes ? ["remote.png"] : ["remote.png", "photo.png"] {
@@ -849,14 +851,16 @@ final class PersonalConversionTests: XCTestCase {
         let library = store.phone.library
         let ledger = try await library.personalDeletionLedger()
         XCTAssertGreaterThan(try XCTUnwrap(ledger.entry(.note, key)?.presentSince), 4_000_000_000_000)
-        let pending = try await library.pendingSyncConflicts()
+        let pending = try await library.pendingSyncConflicts(kind: .note)
+            + library.pendingSyncConflicts(kind: .devotional)
         XCTAssertEqual(pending.map(\.itemKey), [key])
         let picture = library.rootURL.appendingPathComponent("Media/Notes/1001001/map.png")
         let old = store.documentsURL.appendingPathComponent("NoteMedia/notes/1001001/map.png")
         XCTAssertEqual(try Data(contentsOf: picture), try Data(contentsOf: old))
         await job(store, .highlights).run(nil)
         XCTAssertEqual(store.claimedKinds, [.notes, .highlights])
-        let after = try await library.pendingSyncConflicts()
+        let after = try await library.pendingSyncConflicts(kind: .note)
+            + library.pendingSyncConflicts(kind: .devotional)
         XCTAssertEqual(after.map(\.itemKey), [key])
     }
 
