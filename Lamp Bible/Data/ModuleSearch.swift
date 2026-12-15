@@ -5,6 +5,9 @@
 //  Created by Claude on 2024-12-30.
 //
 
+// Book, commentary, dictionary and quiz searches still silently skip files
+// they cannot open. Only translation searches report these omissions.
+
 import Foundation
 import GRDB
 import LampCore
@@ -69,6 +72,9 @@ struct ModuleSearchPage {
     /// Where Scripture came from, where the search preferred a translation.
     /// `moreIn` stays about that translation's own verses.
     var scripture: SearchScripture? = nil
+    var unsearched: [String] = []
+    /// Also applies when no verses matched, so there is no Scripture heading.
+    var preferredUnsearched = false
 }
 
 /// Where a search took Scripture from: the translation it preferred where
@@ -81,12 +87,22 @@ struct SearchScripture: Equatable {
 
     /// Whether the verses came from another translation, the preferred one
     /// having none.
-    var fellBack: Bool { preferred.map { $0 != choice.translationID } ?? false }
+    var fellBack: Bool { preferred.map { !LampExactID.same($0, choice.translationID) } ?? false }
+
+    static func omission(_ ids: [String], shortName: (String) -> String) -> String? {
+        switch ids.count {
+        case 0: return nil
+        case 1:
+            let name = ids[0] == TranslationSearchPage.library ? ids[0] : shortName(ids[0])
+            return "Couldn’t search \(name)"
+        default: return "\(ids.count) translations couldn’t be searched"
+        }
+    }
 
     /// For a heading: "None in BSB" where the verses came from another
     /// translation, and "also in KJV", or "also in 3 other translations",
     /// as the Mac's page of every kind says it. Nil where there is neither.
-    func note(shortName: (String) -> String, includingAlsoIn: Bool = true) -> String? {
+    func note(shortName: (String) -> String, includingAlsoIn: Bool = true, unsearched: [String] = []) -> String? {
         var parts: [String] = []
         if fellBack, let preferred { parts.append("None in \(shortName(preferred))") }
         if includingAlsoIn {
@@ -96,6 +112,7 @@ struct SearchScripture: Equatable {
             case let count: parts.append("\(parts.isEmpty ? "Also" : "also") in \(count) other translations")
             }
         }
+        if let missed = Self.omission(unsearched, shortName: shortName) { parts.append(missed) }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
@@ -176,9 +193,11 @@ class ModuleSearch {
     static let shared = ModuleSearch()
 
     private let database: ModuleDatabase
+    private let translationDb: TranslationDatabase
 
-    init(database: ModuleDatabase = .shared) {
+    init(database: ModuleDatabase = .shared, translationDb: TranslationDatabase = .shared) {
         self.database = database
+        self.translationDb = translationDb
     }
 
     // MARK: - Available Modules
@@ -197,7 +216,7 @@ class ModuleSearch {
 
         // GRDB translations (bundled + user)
         do {
-            let translations = try TranslationDatabase.shared.getAllTranslations()
+            let translations = try translationDb.getAllTranslations()
             for translation in translations {
                 modules.append(SearchableModule(
                     id: translation.id,
@@ -394,32 +413,66 @@ class ModuleSearch {
     /// kinds that had more than they kept.
     func searchByKind(query: String, filter: ModuleSearchFilter = .default, limit: Int = 50) throws -> ModuleSearchPage {
         let request = Self.request(query: query, filter: filter)
-        // The translations searched, read once.
+        var missed = Set<LampExactID>()
+        func unsearched(_ id: String) { missed.insert(LampExactID(id)) }
         var listed: [String]?
+        var preferred: String?
         let translations = { () throws -> [String] in
             if let listed { return listed }
-            let ids = try self.searchedTranslations(filter: filter, byKey: !request.hasWords)
-            listed = ids
-            return ids
+            do {
+                let inventory = try self.translationDb.translationsForSearch()
+                // A filter may still use a previous spelling. Resolve it
+                // against unavailable files too, before core sees the list.
+                let selected = (request.hasWords ? filter.translationIds : nil) ?? request.moduleIDs
+                let wanted = selected.map { Set($0.map { LampExactID(self.translationDb.held($0)) }) }
+                func includes(_ id: String) -> Bool { wanted?.contains(LampExactID(id)) ?? true }
+                for id in inventory.unsearched where id == TranslationSearchPage.library || includes(id) {
+                    unsearched(id)
+                }
+                if let requested = request.preferredTranslationID {
+                    do {
+                        if let held = try self.translationDb.resolvedID(requested), includes(held) { preferred = held }
+                    } catch {
+                        try Self.checkSearchError(error)
+                        if includes(requested) {
+                            preferred = requested
+                            if !inventory.unsearched.contains(TranslationSearchPage.library) { unsearched(requested) }
+                        }
+                    }
+                }
+                let ids = inventory.modules.filter {
+                    request.hasWords ? filter.translationIds == nil || includes($0.id) : $0.features?.strongs == true
+                }.map(\.id)
+                listed = ids
+                return ids
+            } catch {
+                try Self.checkSearchError(error)
+                unsearched(TranslationSearchPage.library)
+                preferred = request.preferredTranslationID.flatMap { request.includes(moduleID: $0) ? $0 : nil }
+                listed = []
+                return []
+            }
         }
         // One more from each kind than the page holds, so that a kind with
         // more than it keeps says so even when it is the only one to match.
         let perKind = limit + 1
         guard let found = try LampModuleSearch.gather(
             request, perKind: perKind,
-            from: sources(query: query, request: request, filter: filter, translations: translations)
+            from: sources(query: query, request: request, filter: filter, translations: translations, unsearched: unsearched)
         ) else { return ModuleSearchPage(results: [], moreIn: []) }
         var page = try Self.rankedPage(found, limit: limit, perKind: perKind)
         try orderSharedHits(.book, in: &page, from: found)
         try orderSharedHits(.commentary, in: &page, from: found)
-        page.scripture = try found.scripture.map { choice in
-            // The reading translation is said to have none only where
-            // the filter left it among those searched.
-            let searched = try translations().filter(request.includes(moduleID:))
-            return SearchScripture(
-                preferred: request.preferredTranslationID.flatMap { searched.contains($0) ? $0 : nil },
-                choice: choice
-            )
+        page.unsearched = missed.sorted().map(\.string)
+        let searched = preferred.flatMap { id in
+            listed?.contains(where: { LampExactID.same($0, id) }) == true ? id : nil
+        }
+        if let preferred {
+            page.preferredUnsearched = missed.contains(LampExactID(preferred))
+                || (searched == nil && missed.contains(LampExactID(TranslationSearchPage.library)))
+        }
+        page.scripture = found.scripture.map {
+            SearchScripture(preferred: page.preferredUnsearched ? nil : searched, choice: $0)
         }
         return page
     }
@@ -497,7 +550,7 @@ class ModuleSearch {
             // A search by words takes the translations named ahead of the
             // modules chosen, as the phone always has: the request's modules
             // are only what core narrows Scripture by, and the translations
-            // listed are already the named ones (`searchedTranslations`).
+            // listed are already the named ones.
             moduleIDs: hasWords && filter.translationIds != nil
                 ? filter.moduleIds.map { $0.union(filter.translationIds ?? []) }
                 : filter.moduleIds,
@@ -533,7 +586,8 @@ class ModuleSearch {
         query: String,
         request: LampModuleSearchRequest,
         filter: ModuleSearchFilter,
-        translations: @escaping () throws -> [String]
+        translations: @escaping () throws -> [String],
+        unsearched: @escaping (String) -> Void
     ) -> LampModuleSearchSources<ModuleSearchResult> {
         let bundled = BundledModuleDatabase.shared
         let commentaries = self.database.commentaries
@@ -571,13 +625,13 @@ class ModuleSearch {
             },
             translations: translations,
             verses: { ids, limit in
-                var named = filter
+                let selected = try ids ?? translations()
                 if request.hasWords {
-                    if let ids { named.translationIds = Set(ids) }
-                    return try self.searchTranslations(query: query, filter: named, limit: limit)
+                    return try self.searchTranslations(query: query, ids: selected, filter: filter,
+                                                       limit: limit, unsearched: unsearched)
                 }
-                if let ids { named.moduleIds = Set(ids) }
-                return try self.searchTranslationsByStrongs(filter: named, limit: limit)
+                return try self.searchTranslationsByStrongs(ids: selected, filter: filter,
+                                                            limit: limit, unsearched: unsearched)
             },
             dictionaries: { limit in
                 var results = try dictionaries.searchEntries(
@@ -589,7 +643,7 @@ class ModuleSearch {
                 return results
             },
             plans: { limit in try self.searchPlans(query: query, filter: filter, limit: limit) },
-            highlights: { limit in try self.searchHighlights(query: query, filter: filter, limit: limit) }
+            highlights: { limit in try self.searchHighlights(query: query, filter: filter, limit: limit, unsearched: unsearched) }
         )
     }
 
@@ -621,10 +675,10 @@ class ModuleSearch {
     /// The translations a search covers, in the order the phone lists them:
     /// for words, the ones the filter names, if it names any; for a Strong's
     /// key, those tagged with Strong's numbers.
-    private func searchedTranslations(filter: ModuleSearchFilter, byKey: Bool) throws -> [String] {
-        try TranslationDatabase.shared.getAllTranslations()
-            .filter { byKey ? $0.features?.strongs == true : filter.translationIds?.contains($0.id) ?? true }
-            .map(\.id)
+    /// Cancellation and an illegal call on main aren't missing translations.
+    private static func checkSearchError(_ error: Error) throws {
+        try Task.checkCancellation()
+        if error is CancellationError || error as? PhoneLibrary.ReadError == .mainThread { throw error }
     }
 
     /// What core's search needs of the phone's results, ranked as they were
@@ -1070,29 +1124,26 @@ class ModuleSearch {
     /// searchers build their own from the same core grammar. Unpicking a
     /// prepared query to hand it on was what made a two-word verse search
     /// behave as a phrase search while every other kind of result ANDed.
-    private func searchTranslations(query: String, filter: ModuleSearchFilter, limit: Int) throws -> [ModuleSearchResult] {
-        // Search both bundled and user translations via TranslationDatabase
-        let translationDb = TranslationDatabase.shared
+    private func searchTranslations(
+        query: String, ids: [String], filter: ModuleSearchFilter, limit: Int, unsearched: (String) -> Void
+    ) throws -> [ModuleSearchResult] {
         let parsedQuery = LampSearchQuery(query)
-
-        // Determine which translations to search
-        var translationIds: Set<String>? = filter.translationIds
-
-        // If specific module IDs are set but not translation IDs, use those
-        if translationIds == nil, let moduleIds = filter.moduleIds {
-            translationIds = moduleIds
+        // Core may ask for one translation or the entire filtered list.
+        // Isolate even query failures to the translation that failed.
+        var hits: [TranslationSearchResult] = []
+        for id in ids {
+            do {
+                let page = try translationDb.searchAllTranslations(
+                    query: query, translationIds: [id], bookRange: filter.bookRange, limit: limit
+                )
+                page.unsearched.forEach(unsearched)
+                hits += page.results
+            } catch {
+                try Self.checkSearchError(error)
+                unsearched(id)
+            }
         }
-
-        // Perform search
-        let searchResults = try translationDb.searchAllTranslations(
-            query: query,
-            translationIds: translationIds,
-            bookRange: filter.bookRange,
-            limit: limit
-        )
-
-        // Convert to ModuleSearchResult
-        return searchResults.map { result in
+        return TranslationDatabase.share(hits, limit: limit).map { result in
             // Get book name from GRDB (or use number if not found)
             let bookName = BookOsisCache.shared.displayName(for: result.book)
 
@@ -1116,35 +1167,25 @@ class ModuleSearch {
     }
 
     /// Search translations by Strong's number
-    private func searchTranslationsByStrongs(filter: ModuleSearchFilter, limit: Int) throws -> [ModuleSearchResult] {
-        guard let strongsKey = filter.strongsKey else { return [] }
-
-        let translationDb = TranslationDatabase.shared
-
-        // Get all translations and filter to those with Strong's support
-        let allTranslations = try translationDb.getAllTranslations()
-        let strongsTranslations = allTranslations.filter { $0.features?.strongs == true }
-
-        // If specific module IDs are set, filter to those
-        let translationsToSearch: [TranslationModule]
-        if let moduleIds = filter.moduleIds {
-            translationsToSearch = strongsTranslations.filter { moduleIds.contains($0.id) }
-        } else {
-            translationsToSearch = strongsTranslations
-        }
-
-        guard !translationsToSearch.isEmpty else { return [] }
-
+    private func searchTranslationsByStrongs(
+        ids: [String], filter: ModuleSearchFilter, limit: Int, unsearched: (String) -> Void
+    ) throws -> [ModuleSearchResult] {
+        guard let strongsKey = filter.strongsKey, !ids.isEmpty else { return [] }
         var results: [ModuleSearchResult] = []
-        let limitPerTranslation = max(5, limit / translationsToSearch.count)
+        let limitPerTranslation = max(5, limit / ids.count)
 
-        for translation in translationsToSearch {
-            let searchResults = try translationDb.searchVersesByStrongs(
-                translationId: translation.id,
-                strongsNum: strongsKey,
-                bookRange: filter.bookRange,
-                limit: limitPerTranslation
-            )
+        for id in ids {
+            try Task.checkCancellation()
+            let searchResults: [TranslationSearchResult]
+            do {
+                searchResults = try translationDb.searchVersesByStrongs(
+                    translationId: id, strongsNum: strongsKey, bookRange: filter.bookRange, limit: limitPerTranslation
+                )
+            } catch {
+                try Self.checkSearchError(error)
+                unsearched(id)
+                continue
+            }
 
             for result in searchResults {
                 let bookName = BookOsisCache.shared.displayName(for: result.book)
@@ -1280,7 +1321,9 @@ class ModuleSearch {
     // MARK: - Highlight Search
 
     /// Search highlights - either by verse text or by color only
-    private func searchHighlights(query: String, filter: ModuleSearchFilter, limit: Int) throws -> [ModuleSearchResult] {
+    private func searchHighlights(
+        query: String, filter: ModuleSearchFilter, limit: Int, unsearched: (String) -> Void
+    ) throws -> [ModuleSearchResult] {
         // Get highlight sets to search
         let allSets = try database.getAllHighlightSets()
         var setsToSearch: [HighlightSet] = allSets
@@ -1326,7 +1369,13 @@ class ModuleSearch {
             styles: filter.highlightStyles, themes: filter.highlightThemes,
             bookRange: filter.bookRange, limit: limit
         ) { translationId, references in
-            try getVerseTexts(translationId: translationId, refs: Array(references))
+            do {
+                return try translationDb.getVerseTexts(translationId: translationId, refs: references)
+            } catch {
+                try Self.checkSearchError(error)
+                unsearched(translationDb.held(translationId))
+                return [:]
+            }
         }
         return hits.enumerated().map { place, hit in
             let highlight = hit.highlight
@@ -1352,25 +1401,9 @@ class ModuleSearch {
             result.highlightStyle = HighlightStyle(highlight.style)
             result.highlightId = highlight.id
             // Stored as the translation's first ID: as installed.
-            result.translationId = TranslationDatabase.shared.held(highlight.translationID)
+            result.translationId = translationDb.held(highlight.translationID)
             result.holdsPhrase = hit.holdsPhrase
             return result
         }
-    }
-
-    /// Helper to get verse texts from a translation
-    private func getVerseTexts(translationId: String, refs: [Int]) throws -> [Int: String] {
-        guard !refs.isEmpty else { return [:] }
-
-        var result: [Int: String] = [:]
-
-        // Get verses using the translation database
-        for ref in refs {
-            if let verse = try? TranslationDatabase.shared.getVerse(translationId: translationId, ref: ref) {
-                result[ref] = verse.text
-            }
-        }
-
-        return result
     }
 }

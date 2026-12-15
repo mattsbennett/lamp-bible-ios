@@ -9507,7 +9507,7 @@ final class SearchFeatureTests: XCTestCase {
 final class ScriptureFallbackTests: XCTestCase {
     func testTheBibleSearchFallsBackToTheTranslationWithTheMostMatches() throws {
         try XCTSkipUnless(BundledModuleDatabase.shared.available, "No bundled database in this build")
-        let found = BibleSearch.run(query: "LOVINGKINDNESS", strongs: false, translationId: bundledID("BSBs"), bookRange: nil, shown: 10)
+        let found = try BibleSearch.run(query: "LOVINGKINDNESS", strongs: false, translationId: bundledID("BSBs"), bookRange: nil, shown: 10)
         let scripture = try XCTUnwrap(found.scripture)
         XCTAssertEqual(scripture.choice.translationID, bundledID("ASVs"))
         XCTAssertTrue(scripture.fellBack)
@@ -9517,13 +9517,13 @@ final class ScriptureFallbackTests: XCTestCase {
         XCTAssertTrue(found.results.allSatisfy { $0.text.localizedCaseInsensitiveContains("lovingkindness") })
 
         // Its own verses where the translation has the word, and nothing said.
-        let own = BibleSearch.run(query: "LOVINGKINDNESS", strongs: false, translationId: bundledID("KJVs"), bookRange: nil, shown: 100)
+        let own = try BibleSearch.run(query: "LOVINGKINDNESS", strongs: false, translationId: bundledID("KJVs"), bookRange: nil, shown: 100)
         XCTAssertNil(own.scripture)
         XCTAssertGreaterThan(own.total, 0)
         XCTAssertLessThan(own.total, found.total, "KJV's own, not ASV's")
 
         // Where no translation has it, nothing, and none named.
-        let none = BibleSearch.run(query: "QZXWVJ", strongs: false, translationId: bundledID("BSBs"), bookRange: nil, shown: 10)
+        let none = try BibleSearch.run(query: "QZXWVJ", strongs: false, translationId: bundledID("BSBs"), bookRange: nil, shown: 10)
         XCTAssertNil(none.scripture)
         XCTAssertEqual(none.total, 0)
     }
@@ -9531,7 +9531,7 @@ final class ScriptureFallbackTests: XCTestCase {
     func testAKeySearchFallsBackAmongTheTaggedTranslations() throws {
         try XCTSkipUnless(BundledModuleDatabase.shared.available, "No bundled database in this build")
         // The Hebrew Old Testament has no G26: a tagged translation's verses.
-        let found = BibleSearch.run(query: "G26", strongs: true, translationId: "TAHOT", bookRange: nil, shown: 5)
+        let found = try BibleSearch.run(query: "G26", strongs: true, translationId: "TAHOT", bookRange: nil, shown: 5)
         let scripture = try XCTUnwrap(found.scripture)
         XCTAssertTrue([bundledID("BSBs"), bundledID("KJVs"), "TAGNT"].contains(scripture.choice.translationID))
         XCTAssertFalse(scripture.choice.alsoIn.contains(bundledID("ASVs")), "only tagged translations are searched by key")

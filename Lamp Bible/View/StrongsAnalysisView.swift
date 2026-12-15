@@ -1,6 +1,38 @@
+// The Septuagint section still omits failed reads from its counts. Its
+// subjects are bundled. The comparison of installed translations below
+// reports every translation it could not read.
 import SwiftUI
 import LampCore
 import LampModuleKit
+
+/// A failed comparison says nothing about how the missing text tags the word.
+struct TranslationComparison {
+    var unsearched: [String] = []
+
+    var note: String? { SearchScripture.omission(unsearched, shortName: SearchScripture.shortName(of:)) }
+
+    func taggedNowhere(_ analyses: [LampStrongsAnalysis]) -> Bool {
+        unsearched.isEmpty && LampStrongsPresence.absent(from: analyses)
+    }
+
+    func renderingNote(othersTagIt: Bool) -> String {
+        if othersTagIt { return "How each translation renders it is under Compare." }
+        if let note { return note + "." }
+        return "No other installed translation tags this word."
+    }
+
+    mutating func accept(_ result: Result<LampStrongsAnalysis?, Error>, for id: String) -> LampStrongsAnalysis? {
+        switch result {
+        case .success(let found):
+            // A text tagging none of the key's language has nothing to compare.
+            guard let found, found.wordCount > 0 else { return nil }
+            return found
+        case .failure:
+            unsearched.append(id)
+            return nil
+        }
+    }
+}
 
 /// A Strong's key to analyse, for a sheet or a pushed page.
 struct StrongsAnalysisItem: Identifiable, Hashable {
@@ -155,6 +187,7 @@ struct StrongsAnalysisView: View {
     /// What the translation declares was matched to it when its module was
     /// built, said beside what rests on it.
     @State private var tagSources: [LampTranslationSource] = []
+    @State private var comparison = TranslationComparison()
     @State private var isComparing = false
     /// Whether Compare's Hebrew and Greek texts are shown. Folded to begin
     /// with, for each word: a companion followed is a new page, and coming
@@ -247,7 +280,7 @@ struct StrongsAnalysisView: View {
                 // every one has answered.
                 ProgressView("Counting \(key)…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if LampStrongsPresence.absent(from: [analysis].compactMap { $0 } + compared) {
+            } else if comparison.taggedNowhere([analysis].compactMap { $0 } + compared) {
                 // Tagged nowhere: most likely a mistyped number, which a page
                 // of noughts would pass off as a finding.
                 ContentUnavailableView(
@@ -259,9 +292,9 @@ struct StrongsAnalysisView: View {
                 ContentUnavailableView(
                     "Not Tagged Here",
                     systemImage: "chart.bar.xaxis",
-                    description: Text(bookRange == nil
+                    description: Text((bookRange == nil
                         ? "No word in this translation is tagged \(key)."
-                        : "No word in \(SearchBookRange.name(of: bookRange)) is tagged \(key) in this translation.")
+                        : "No word in \(SearchBookRange.name(of: bookRange)) is tagged \(key) in this translation.") + (comparison.note.map { " " + $0 } ?? ""))
                 )
             }
         }
@@ -311,6 +344,7 @@ struct StrongsAnalysisView: View {
         filter = nil
         shownVerseCount = Self.firstVerses
         compared = []
+        comparison = TranslationComparison()
         isComparing = false
         // A pass over the translation's tagged verses, or its index, and a
         // few lexicon lookups: off the main thread.
@@ -365,31 +399,29 @@ struct StrongsAnalysisView: View {
     /// behind the first and shown as it arrives: counts only, without the
     /// verses' text, which nothing here reads.
     private func loadComparison(key: String, range: ClosedRange<Int>?) async {
-        let current = translationId
-        let translations = await Task.detached(priority: .utility) {
-            (try? TranslationDatabase.shared.getAllTranslations()) ?? []
+        let current = analysis?.translationID ?? translationId
+        let inventory = await Task.detached(priority: .utility) {
+            Result { try TranslationDatabase.shared.translationsForSearch() }
         }.value
         guard !Task.isCancelled else { return }
-        translationLanguages = Dictionary(translations.map { ($0.id, $0.language) }) { first, _ in first }
-        let others = translations
-            .filter { $0.features?.strongs == true && $0.id != current }
-            .map(\.id)
-        guard !others.isEmpty else {
+        guard case .success(let list) = inventory else {
+            comparison.unsearched = [TranslationSearchPage.library]
             isComparing = false
             return
         }
-        for other in others {
-            let found = await Task.detached(priority: .utility) {
-                try? TranslationDatabase.shared.analyzeStrongs(
-                    key: key, translationId: other, bookRange: range, includingVerseText: false
-                )
+        comparison.unsearched = list.unsearched.filter { !LampExactID.same($0, current) }
+        translationLanguages = Dictionary(list.modules.map { ($0.id, $0.language) }) { first, _ in first }
+        for module in list.modules where module.features?.strongs == true && !LampExactID.same(module.id, current) {
+            let other = module.id
+            let result = await Task.detached(priority: .utility) {
+                Result {
+                    try TranslationDatabase.shared.analyzeStrongs(
+                        key: key, translationId: other, bookRange: range, includingVerseText: false
+                    )
+                }
             }.value
             guard !Task.isCancelled else { return }
-            // A translation that tags none of the key's language has
-            // nothing to compare.
-            if let found, found.wordCount > 0 {
-                compared.append(found)
-            }
+            if let found = comparison.accept(result, for: other) { compared.append(found) }
         }
         isComparing = false
     }
@@ -443,7 +475,7 @@ struct StrongsAnalysisView: View {
                         .id(Jump.foundWith.anchor)
                 }
                 // Its own anchor, which Translated As already scrolls to.
-                if !compared.isEmpty || isComparing {
+                if !compared.isEmpty || isComparing || !comparison.unsearched.isEmpty {
                     compareSection(analysis)
                 }
                 verses(analysis)
@@ -577,7 +609,7 @@ struct StrongsAnalysisView: View {
             case .forms: showsForms(analysis)
             case .grammar: !analysis.grammar.isEmpty
             case .foundWith: !analysis.companions.isEmpty
-            case .compare: !compared.isEmpty || isComparing
+            case .compare: !compared.isEmpty || isComparing || !comparison.unsearched.isEmpty
             case .septuagint: !septuagint.words.isEmpty || septuagint.own != nil
             }
         }
@@ -932,9 +964,7 @@ struct StrongsAnalysisView: View {
                     && $0.occurrenceCount > 0
             }
         return Section {
-            Text(othersTagIt
-                ? "\(name) is the \(language) text itself, so its words are the forms below. How each translation renders it is under Compare."
-                : "\(name) is the \(language) text itself, so its words are the forms below. No other installed translation tags this word.")
+            Text("\(name) is the \(language) text itself, so its words are the forms below. \(comparison.renderingNote(othersTagIt: othersTagIt))")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
             if othersTagIt {
@@ -1928,6 +1958,9 @@ struct StrongsAnalysisView: View {
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
+            }
+            if let note = comparison.note {
+                Text(note).font(.subheadline).foregroundStyle(.secondary)
             }
             if !split.originalLanguages.isEmpty {
                 DisclosureGroup(isExpanded: $showsOriginalLanguages) {

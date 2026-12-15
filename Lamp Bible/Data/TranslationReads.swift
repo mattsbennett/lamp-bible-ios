@@ -21,6 +21,12 @@ extension ModuleDatabase {
     var translations: TranslationReads { TranslationReads(store: self, claimed: isClaimed(.translation)) }
 }
 
+struct TranslationSearchPage {
+    static let library = "the library"
+    var results: [TranslationSearchResult] = []
+    var unsearched: [String] = []
+}
+
 /// Carry the claim and the published catalog together for one operation.
 /// Before the flip even a fully staged library is invisible.
 struct TranslationReads {
@@ -110,31 +116,65 @@ struct TranslationReads {
         }
     }
 
+    /// Search may join the first enumeration once. Keep its answer for
+    /// resolution, enumeration and the reads that follow.
+    func forSearch() throws -> TranslationReads {
+        try Task.checkCancellation()
+        guard let catalog else { return self }
+        guard !Thread.isMainThread else { throw PhoneLibrary.ReadError.mainThread }
+        guard catalog.unavailable == nil else { return self }
+        catalog.waitForFirstListing()
+        try Task.checkCancellation()
+        return TranslationReads(store: store, claimed: true)
+    }
+
     func searchVerses(
         query: String, translationIds: Set<String>?, bookRange: ClosedRange<Int>?, limit: Int
-    ) throws -> [TranslationSearchResult] {
+    ) throws -> TranslationSearchPage {
+        let reads = try forSearch()
         let query = LampSearchQuery(query)
-        guard claimed else {
-            return try store.read {
+        guard let catalog = reads.catalog else {
+            let results = try store.read {
                 try TranslationVerseSearch.results(in: $0, query: query, translationIds: translationIds,
                                                    bookRange: bookRange, limit: limit)
             }
+            try Task.checkCancellation()
+            return TranslationSearchPage(results: results)
         }
-        let selected = translationIds.map { Set($0.map(LampExactID.init)) }
-        var hits: [TranslationSearchResult] = []
-        for file in try store.phone.installedModules() where file.module.kind == .translation {
-            let id = file.module.id
-            if let selected, !selected.isEmpty, !selected.contains(LampExactID(id)) { continue }
-            // Skip an unavailable file, but propagate a query or decoding failure.
-            let page: Result<[TranslationSearchResult], Error> = try store.phone.readForListing(
-                moduleID: id, kind: .translation
-            ) { db in
-                Result { try TranslationVerseSearch.results(in: db, query: query, translationIds: [id],
-                                                           bookRange: bookRange, limit: limit) }
-            } ifUnavailable: { .success([]) }
-            hits += try page.get()
+        guard let unavailable = catalog.unavailable else {
+            return TranslationSearchPage(unsearched: [TranslationSearchPage.library])
         }
-        return hits
+        // A failed stat leaves no location, but the ID still belongs to the sweep.
+        let ids = translationIds.map { $0.map(LampExactID.init) }
+            ?? Array(Set(catalog.rows.keys).union(unavailable))
+        var page = TranslationSearchPage()
+        for id in ids.sorted() {
+            try Task.checkCancellation()
+            switch catalog.entry(id) {
+            case .absent: continue
+            case .unknown, .unreadable:
+                page.unsearched.append(id.string)
+                continue
+            case .readable: break
+            }
+            // A file may disappear after publication. Catch only opening
+            // the source, so a query or decoding error still escapes.
+            let source: TranslationVerseSource
+            do {
+                source = try reads.verseSource(for: id.string)
+            } catch {
+                try Task.checkCancellation()
+                if error is CancellationError || error as? PhoneLibrary.ReadError == .mainThread { throw error }
+                page.unsearched.append(id.string)
+                continue
+            }
+            page.results += try source.read {
+                try TranslationVerseSearch.results(in: $0, query: query, translationIds: [id.string],
+                                                   bookRange: bookRange, limit: limit)
+            }
+        }
+        try Task.checkCancellation()
+        return page
     }
 
     func getTranslationBook(translationId: String, bookNumber: Int) throws -> TranslationBook? {
