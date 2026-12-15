@@ -19,7 +19,7 @@ import os
 struct LibraryConversion {
     // XCTest launches the app against its shared stores. Only fixtures should convert there.
     static func productionKinds(in environment: [String: String]) -> [ModuleType] {
-        environment["XCTestConfigurationFilePath"] == nil ? [.quiz, .plan, .dictionary, .book, .commentary] : []
+        environment["XCTestConfigurationFilePath"] == nil ? [.quiz, .plan, .dictionary, .book, .commentary, .translation] : []
     }
 
     static let enabledKinds = productionKinds(in: ProcessInfo.processInfo.environment)
@@ -760,12 +760,17 @@ struct LibraryConversion {
                   try LampFileIdentity(regularFileAt: installed.fileURL) == identities[LampExactID(entry.id)]
             else { throw Failure.incomplete }
             try ConversionInventory.checkCounts(in: database, phone: phone, kind: kind, id: entry.id)
+            if kind == .translation, phone.summary(moduleID: entry.id, kind: kind) == nil {
+                logBlocker(.init(publicText: "Library conversion \(kind.rawValue) blocked: summaryUnavailable",
+                                 moduleID: entry.id))
+                throw Failure.blocked
+            }
         }
         progress.moduleID = nil
         try hook(.checked)
         try hook(.beforeFlip)
         try Task.checkCancellation()
-        try flip(kind, staged, source: source, generation: generation)
+        try flip(kind, staged, source: source, generation: generation, progress: progress)
         try hook(.committed)
         await notify(kind)
         for index in staged.indices { staged[index].stagedIn = nil }
@@ -954,8 +959,10 @@ struct LibraryConversion {
                        arguments: [digest, path])
     }
 
-    private func flip(_ kind: ModuleType, _ staged: [Entry], source: String?, generation: UUID) throws {
-        try claim(kind, paths: staged.map(\.path), source: source, generation: generation) { db, records in
+    private func flip(
+        _ kind: ModuleType, _ staged: [Entry], source: String?, generation: UUID, progress: Progress
+    ) throws {
+        try claim(kind, paths: staged.map(\.path), source: source, generation: generation, progress: progress) { db, records in
             guard try ConversionInventory.matches(kind, staged.map { LampExactID($0.id) }, in: db) else { throw Failure.changed }
             for entry in staged {
                 if let source, let records {
@@ -971,10 +978,24 @@ struct LibraryConversion {
 
     private func claim(
         _ kind: ModuleType, paths: [String], source: String?, generation: UUID,
-        recovering: Bool = false, verify: (Database, LampSyncFileRecords?) throws -> Void
+        recovering: Bool = false, progress: Progress? = nil, verify: (Database, LampSyncFileRecords?) throws -> Void
     ) throws {
         try database.writeWithoutTransaction { db in
+            // Count only the time after BEGIN IMMEDIATE succeeds. A rollback
+            // can keep other writes waiting just as long as a commit.
+            var start: ContinuousClock.Instant?
+            var committed = false
+            defer {
+                if let start, let progress {
+                    let parts = start.duration(to: clock()).components
+                    let ms = parts.seconds * 1000 + parts.attoseconds / 1_000_000_000_000_000
+                    let label = committed ? "flip" : "flip rolled back"
+                    progress.queue(.init(publicText: "Library conversion \(kind.rawValue) \(label): modules=\(paths.count) ms=\(ms)"),
+                                   to: logProgress)
+                }
+            }
             try db.inTransaction(.immediate) {
+                if kind == .translation { start = clock() }
                 guard database.generation == generation else { throw Failure.changed }
                 let blockers = try LibraryConversionPreflight.blockers(in: db, source: source)
                 if recovering {
@@ -1003,6 +1024,7 @@ struct LibraryConversion {
                 try Task.checkCancellation()
                 return .commit
             }
+            committed = true
         }
     }
 }

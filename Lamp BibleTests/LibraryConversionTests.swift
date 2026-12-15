@@ -112,19 +112,164 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertTrue(LibraryConversion.live.kinds.isEmpty)
     }
 
-    func testProductionConvertsQuizPlanDictionaryBookAndCommentary() async throws {
+    func testProductionConvertsAllSixReadOnlyKinds() async throws {
         let kinds = LibraryConversion.productionKinds(in: [:])
-        XCTAssertEqual(kinds, [.quiz, .plan, .dictionary, .book, .commentary])
+        XCTAssertEqual(kinds, [.quiz, .plan, .dictionary, .book, .commentary, .translation])
         let (store, server, _) = try await agreed()
         let support = store.documentsURL.appendingPathComponent("Support")
         let job = LibraryConversion(database: store, phone: store.phone, support: support, kinds: kinds,
                                     availableBytes: { _ in .max })
         let before = try answers(job)
         try await migrated(job, server)
-        XCTAssertEqual(store.claimedKinds, [.quiz, .plan, .dictionary, .book, .commentary])
+        XCTAssertEqual(store.claimedKinds, Set(kinds))
         XCTAssertEqual(try store.plans.getPlan(id: "start")?.name, "Beginnings")
         try await quiet(store, server)
         try await verify(job, server: server, expected: before)
+    }
+
+    func testTranslationInterruptions() async throws {
+        for fetch in [true, false] {
+            var stops: [Step] = [.preflight]
+            if !fetch { stops.append(.staged("AUX1")) }
+            stops += [.installed("HEB1"), .staged("HEB1"), .pruned, .checked,
+                      .beforeFlip, .beforeCommit, .committed, .notified]
+            for stop in stops {
+                let store: ModuleDatabase
+                let remote: LibraryServer?
+                let server: LibraryConversion.Server?
+                if fetch {
+                    (store, remote, server) = try await agreed()
+                } else {
+                    store = try UserModulesFixture.settled(in: self)
+                    try store.write { try UserModulesFixture.addTranslation("AUX1", in: $0) }
+                    remote = nil
+                    server = nil
+                }
+                let context = "\(fetch ? "fetch" : "rebuild") \(stop)"
+                var job = conversion(store, kind: .translation)
+                var reached = false
+                job.hook = { step in
+                    if step == stop { reached = true; throw Stop() }
+                }
+                await job.run(server)
+                XCTAssertTrue(reached, context)
+                let committed = stop == .committed || stop == .notified
+                XCTAssertEqual(store.isClaimed(.translation), committed, context)
+
+                let reopened = try ModuleDatabase(at: store.fileURL)
+                try await reopened.phone.load()
+                let reader = TranslationDatabase(userDb: reopened)
+                let ids = (fetch ? ["HEB1"] : ["AUX1", "HEB1"]).map(LampExactID.init)
+                func checkReads(claimed: Bool) throws {
+                    XCTAssertEqual(reopened.isClaimed(.translation), claimed, context)
+                    XCTAssertEqual(try reopened.translations.getAllTranslations().map { LampExactID($0.id) }.sorted(),
+                                   ids, context)
+                    for id in ids {
+                        let hebrew = id == LampExactID("HEB1")
+                        let source = try reader.verseSource(for: id.string)
+                        XCTAssertEqual(source is InstalledTranslationSource, claimed, context)
+                        XCTAssertEqual(source is ModuleDatabase, !claimed, context)
+                        let chapter = try reader.getChapter(translationId: id.string, book: 1, chapter: 1)
+                        XCTAssertEqual(chapter.verses.map(\.ref), [1_001_001], context)
+                        XCTAssertEqual(chapter.verses.map(\.text), [hebrew ? "בראשית ברא אלהים" : "Beginning"], context)
+                        XCTAssertEqual(chapter.headings.map(\.text), [hebrew ? "הבריאה" : "Opening"], context)
+                    }
+                }
+                try checkReads(claimed: committed)
+                await conversion(reopened, kind: .translation).run(server)
+                try checkReads(claimed: true)
+                let files = try reopened.phone.installedModules().filter { $0.module.kind == .translation }
+                XCTAssertEqual(files.map { LampExactID($0.module.id) }.sorted(), ids, context)
+                if let remote { try await quiet(reopened, remote) }
+            }
+        }
+    }
+
+    func testTranslationPassQuietBeforeAndAfterClaim() async throws {
+        for fetch in [true, false] {
+            let (store, server, evidence) = try await agreed()
+            var job = conversion(store, kind: .translation)
+            job.hook = { if $0 == .checked { throw Stop() } }
+            await job.run(fetch ? evidence : nil)
+            // Both copies exist. Only the old store can speak for this translation.
+            XCTAssertFalse(store.isClaimed(.translation))
+            XCTAssertTrue(try store.phone.library.installedDatabaseExists(moduleID: "HEB1"))
+            try await quiet(store, server)
+            await conversion(store, kind: .translation).run(fetch ? evidence : nil)
+            XCTAssertTrue(store.isClaimed(.translation))
+            try await quiet(store, server)
+        }
+    }
+
+    func testTranslationClaimLeavesBundledRowsInBundle() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        let bundle = BundledModuleDatabase.shared
+        let ids = try bundle.getAllTranslations().map { LampExactID($0.id) }.sorted()
+        XCTAssertTrue(ids.contains(LampExactID("BSB")))
+        let reader = TranslationDatabase(userDb: store)
+        await conversion(store, kind: .translation).run(nil)
+        XCTAssertTrue(store.isClaimed(.translation))
+        XCTAssertEqual(try store.phone.installedModules().map { LampExactID($0.module.id) }, [LampExactID("HEB1")])
+        XCTAssertEqual(try store.translations.getAllTranslations().map { LampExactID($0.id) }, [LampExactID("HEB1")])
+        XCTAssertEqual(try reader.getAllTranslations().map { LampExactID($0.id) }.sorted(), (ids + [LampExactID("HEB1")]).sorted())
+        for id in ids {
+            XCTAssertFalse(try store.phone.library.installedDatabaseExists(moduleID: id.string))
+            XCTAssertTrue(try reader.isTranslationBundled(id: id.string))
+            XCTAssertTrue(try reader.verseSource(for: id.string) is BundledModuleDatabase)
+        }
+    }
+
+    func testUnreadableTranslationSummaryBlocksFlip() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        var job = conversion(store, kind: .translation)
+        var lines: [LibraryConversionPreflight.LogLine] = []
+        job.logBlocker = { lines.append($0) }
+        job.hook = { step in
+            guard step == .pruned else { return }
+            // Keep the archive and row counts intact, but make the summary undecodable.
+            let url = try XCTUnwrap(store.phone.library.installedDatabaseURL(moduleID: "HEB1"))
+            let queue = try DatabaseQueue(path: url.path)
+            try queue.write { try $0.execute(sql: "UPDATE verses SET ref = ?", arguments: [Int64(Int32.max) + 1]) }
+        }
+        await job.run(nil)
+        try ConversionInventory.checkCounts(in: store, phone: store.phone, kind: .translation, id: "HEB1")
+        XCTAssertNil(store.phone.summary(moduleID: "HEB1", kind: .translation))
+        XCTAssertEqual(lines, [.init(publicText: "Library conversion translation blocked: summaryUnavailable", moduleID: "HEB1")])
+        XCTAssertFalse(store.isClaimed(.translation))
+        let reader = TranslationDatabase(userDb: store)
+        XCTAssertEqual(try reader.getTranslation(id: "HEB1")?.name, "בראשית")
+        XCTAssertEqual(try reader.getVerse(translationId: "HEB1", ref: 1_001_001)?.text, "בראשית ברא אלהים")
+    }
+
+    func testTranslationPreparationAndFlipLogs() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        let budget = Budget()
+        var job = conversion(store, budget: budget, kind: .translation)
+        var lines: [LibraryConversionPreflight.LogLine] = []
+        job.logProgress = { lines.append($0) }
+        var rollback = true
+        job.hook = { step in
+            switch step {
+            case .preflight: budget.advance(2)
+            case .beforeFlip: budget.advance(1)
+            case .beforeCommit:
+                budget.advance(by: .milliseconds(1234))
+                if rollback { throw Stop() }
+            case .committed: budget.advance(3)
+            default: break
+            }
+        }
+        await job.run(nil)
+        XCTAssertFalse(store.isClaimed(.translation))
+        rollback = false
+        await job.run(nil)
+        XCTAssertTrue(store.isClaimed(.translation))
+        XCTAssertEqual(lines, [
+            .init(publicText: "Library conversion translation prepared: modules=1 staged=0 seconds=2"),
+            .init(publicText: "Library conversion translation flip rolled back: modules=1 ms=1234"),
+            .init(publicText: "Library conversion translation prepared: modules=1 staged=1 seconds=2"),
+            .init(publicText: "Library conversion translation flip: modules=1 ms=1234")
+        ])
     }
 
     func testTranslationRegistryRequiresExactUnbundledOwners() async throws {
