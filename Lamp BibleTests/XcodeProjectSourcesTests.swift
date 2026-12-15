@@ -190,21 +190,31 @@ final class XcodeProjectSourcesTests: XCTestCase {
 
     func testPersonalPassAndErasureBoundaries() throws {
         var erasers: [String] = []
+        var clearers: [String] = []
         for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
             let text = try String(contentsOf: file, encoding: .utf8)
-            guard ["erasePersonalData", "LampSyncLibraryPass", "LampSyncBundleLedgers"].contains(where: text.contains)
+            guard ["erasePersonalData", "clearPendingErasure", "LampSyncLibraryPass", "LampSyncBundleLedgers"]
+                .contains(where: text.contains)
             else { continue }
             let code = try strippingTrivia(text)
             XCTAssertTrue(try capture(#"\bLampSyncLibraryPass\s*(?:\.\s*init\s*)?\("#, in: code).isEmpty, file.path)
             XCTAssertTrue(try capture(#"\bLampSyncBundleLedgers\s*\.\s*apply\s*\("#, in: code).isEmpty, file.path)
+            if file.lastPathComponent == "LibrarySyncPass.swift" {
+                let sides = try capture(#"\bLampSyncLibrarySide\s*\("#, in: code)
+                let snapshots = try capture(#"\bpendingErasure\s*:\s*pendingErasure\b"#, in: code)
+                XCTAssertFalse(sides.isEmpty)
+                XCTAssertEqual(snapshots.count, sides.count)
+            }
             var owner = ""
-            for call in try capture(#"\bfunc\s+(\w+)\s*\(|\berasePersonalData\s*\("#, in: code) {
-                if call[0].hasPrefix("func") { owner = call[1] }
-                else { erasers.append("\(file.lastPathComponent):\(owner)") }
+            for call in try capture(#"\bfunc\s+(\w+)\s*\(|\b(erasePersonalData|clearPendingErasure)\s*\("#, in: code) {
+                if call[0].hasPrefix("func") { owner = "\(file.lastPathComponent):\(call[1])" }
+                else if call[2] == "erasePersonalData" { erasers.append(owner) }
+                else { clearers.append(owner) }
             }
         }
         XCTAssertEqual(erasers.sorted(), ["LibraryConversion.swift:discard", "ModuleDatabase.swift:debugReset",
                                           "ModuleDatabase.swift:wipeAllSyncableData"])
+        XCTAssertEqual(clearers.sorted(), (erasers + ["LibrarySyncPass.swift:saveRecords"]).sorted())
     }
 
     func testVersePreviewViewsDocumentUnreadablePassages() throws {

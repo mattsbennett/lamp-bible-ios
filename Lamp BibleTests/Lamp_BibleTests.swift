@@ -6010,6 +6010,242 @@ final class SettledLibraryPassTests: XCTestCase {
         }
     }
 
+    private func prepareLateAgreement(in store: ModuleDatabase, path: String) async throws {
+        // Plant the agreement after the final transaction's old-store sweep,
+        // so only the post-commit forget can remove it.
+        try await Task.detached {
+            try store.prepareBackendTransition(previousSettings: .default)
+            try store.write { db in
+                try db.execute(sql: """
+                    CREATE TRIGGER late_record AFTER DELETE ON sync_backend_transition
+                    BEGIN
+                        INSERT INTO sync_file_records(source, path, last_revision, updated_at)
+                        VALUES ('\(UserModulesFixture.otherSource)', '\(path)', 'late', 1);
+                    END
+                    """)
+            }
+        }.value
+    }
+
+    func testCompletedWipeForgetsOtherSourceAndClearsErasure() async throws {
+        let (store, _, _) = try await settledHighlights()
+        let path = verbs
+        try await prepareLateAgreement(in: store, path: path)
+        try await store.wipeAllSyncableData { step in
+            guard step == .erasedLibrary else { return }
+            let pending = try await store.phone.library.pendingErasure()
+            XCTAssertEqual(pending.paths, ["Highlights/"])
+        }
+        let sources = try await Task.detached { try store.syncSources(recording: path) }.value
+        XCTAssertEqual(sources, [])
+        let pending = try await store.phone.library.pendingErasure()
+        XCTAssertEqual(pending.paths, [])
+    }
+
+    func testWipeForgetsQueuedModuleMissingFromLatestErase() async throws {
+        let store = try await Task.detached { try UserModulesFixture.personal(in: self).0 }.value
+        let conversion = LibraryConversion(
+            database: store, phone: store.phone,
+            support: store.documentsURL.appendingPathComponent("Support"), kinds: [.notes]
+        )
+        await conversion.run(nil)
+        XCTAssertTrue(store.isClaimed(.notes))
+        // The first erase removes the module itself, so the wipe can only see its path in the queue.
+        let path = "Notes/group.lamp"
+        let earlier = try await store.phone.library.erasePersonalData(kinds: [.notes])
+        XCTAssertTrue(earlier.pathsToForget.contains(path))
+        try await prepareLateAgreement(in: store, path: path)
+        try await store.wipeAllSyncableData()
+        let sources = try await Task.detached { try store.syncSources(recording: path) }.value
+        XCTAssertEqual(sources, [])
+        let pending = try await store.phone.library.pendingErasure()
+        XCTAssertEqual(pending.paths, [])
+    }
+
+    func testCommittedWipeKeepsBackendAndRetriesFailedForgetOnNextPass() async throws {
+        let (store, _, pass) = try await settledHighlights()
+        let path = verbs
+        let manager = ModuleSyncManager.forPass(in: store)
+        var activated = false
+        var rolledBack = false
+        do {
+            try await LampSyncBackendTransition.run(
+                wipeLocalAfterPublish: true, pullAndMerge: {}, publish: {},
+                persistBackend: {
+                    try await self.prepareLateAgreement(in: store, path: path)
+                    try await Task.detached {
+                        try store.write { db in
+                            try db.execute(sql: """
+                                CREATE TRIGGER refuse_forget BEFORE DELETE ON sync_file_records
+                                WHEN OLD.last_revision = 'late'
+                                BEGIN SELECT RAISE(ABORT, 'record forget failed'); END
+                                """)
+                        }
+                    }.value
+                },
+                wipeLocal: {
+                    try await SyncCoordinator.wipePersonalData(in: store, manager: manager, schedule: {})
+                },
+                rollbackBackend: { _ in rolledBack = true },
+                activateBackend: { _ in activated = true }
+            )
+        } catch {
+            XCTFail("Committed wipe threw: \(error)")
+        }
+        XCTAssertTrue(activated)
+        XCTAssertFalse(rolledBack)
+        let pending = try await store.phone.library.pendingErasure()
+        XCTAssertEqual(pending.paths, ["Highlights/"])
+        try await Task.detached {
+            XCTAssertNil(try store.pendingBackendTransition())
+            XCTAssertEqual(try store.syncSources(recording: path), [UserModulesFixture.otherSource])
+            try store.write { try $0.execute(sql: "DROP TRIGGER refuse_forget") }
+        }.value
+        _ = try await synced(pass)
+        let sources = try await Task.detached { try store.syncSources(recording: path) }.value
+        XCTAssertEqual(sources, [UserModulesFixture.source])
+        let retired = try await store.phone.library.pendingErasure()
+        XCTAssertEqual(retired.paths, [])
+    }
+
+    func testPassRetiresInterruptedWipeWithoutTombstones() async throws {
+        let (store, server, pass) = try await settledHighlights()
+        let before = await server.files.mapValues(\.data)
+        do {
+            try await store.wipeAllSyncableData { if $0 == .erasedLibrary { throw Interrupted() } }
+            XCTFail("Expected the wipe to stop after erasing")
+        } catch is Interrupted {}
+        let queued = try await store.phone.library.pendingErasure()
+        XCTAssertEqual(queued.paths, ["Highlights/"])
+        let report = try await synced(pass)
+        let remaining = try await store.phone.library.pendingErasure()
+        XCTAssertEqual(remaining.paths, [])
+        XCTAssertEqual(report.deletionsSent, [])
+        let deletes = await server.deleteAttempts
+        XCTAssertEqual(deletes, [])
+        let after = await server.files.mapValues(\.data)
+        XCTAssertEqual(Set(after.keys), Set(before.keys))
+        for (path, data) in before { XCTAssertEqual(after[path], data, path) }
+    }
+
+    func testDirectEraseForgetsHighlightsAtBothSourcesBeforeRestoringSets() async throws {
+        let (store, server, pass) = try await settledHighlights()
+        let path = verbs
+        // The mark joins the slash in Swift's character view. It belongs to the filename.
+        let stale = "Highlights/\u{301}old.lamp"
+        try await Task.detached {
+            try store.write { db in
+                try SyncFileRecord(source: UserModulesFixture.otherSource, path: path,
+                                   lastRevision: "old", updatedAt: 1).save(db)
+                for source in [UserModulesFixture.source, UserModulesFixture.otherSource] {
+                    try SyncFileRecord(source: source, path: stale, lastRevision: "old", updatedAt: 1).save(db)
+                }
+            }
+            XCTAssertEqual(try store.syncSources(recording: path).count, 2)
+        }.value
+        try await store.phone.library.erasePersonalData(kinds: [.highlights], keepingModules: true)
+        // The current source gets a fresh record when the download is saved.
+        await server.whileFetching(path) {
+            do {
+                let sources = try store.syncSources(recording: path)
+                XCTAssertEqual(sources, [])
+            } catch { XCTFail("Could not read agreements: \(error)") }
+        }
+        let report = try await synced(pass)
+        XCTAssertTrue(report.broughtDown.contains(path))
+        XCTAssertEqual(report.deletionsSent, [])
+        let sets = try await store.phone.library.highlightSets()
+        XCTAssertEqual(Set(sets.compactMap(\.moduleID)), ["empty", "verbs", "personal-highlights-HEB1", "heb1-highlights-2"])
+        let writes = await server.attempts
+        let deletes = await server.deleteAttempts
+        XCTAssertFalse((writes + deletes).contains { $0.utf8.starts(with: "Highlights/".utf8) })
+        try await Task.detached {
+            XCTAssertEqual(try store.syncSources(recording: stale), [])
+            XCTAssertEqual(try store.syncSources(recording: path), [UserModulesFixture.source])
+        }.value
+        try await quiet(pass, server)
+    }
+
+    func testPassRetiresUnclaimedNotesErasureKeepingOldStoreRecords() async throws {
+        let (store, server, pass) = try await settledHighlights()
+        let path = "Notes/notes.lamp"
+        let before = try await Task.detached {
+            try store.write { db in
+                try SyncFileRecord(source: UserModulesFixture.otherSource, path: path,
+                                   lastRevision: "other", updatedAt: 1).save(db)
+            }
+            return try [UserModulesFixture.source, UserModulesFixture.otherSource].map {
+                try XCTUnwrap(store.syncFileRecord(source: $0, path: path))
+            }
+        }.value
+        let erased = try await store.phone.library.erasePersonalData(kinds: [.notes])
+        XCTAssertTrue(erased.pathsToForget.contains(path))
+        let report = try await synced(pass)
+        XCTAssertEqual(report.line, "nothing to do")
+        let fetches = await server.fetches
+        XCTAssertFalse(fetches.contains(path))
+        try await Task.detached {
+            for record in before {
+                XCTAssertEqual(try store.syncFileRecord(source: record.source, path: path), record)
+            }
+        }.value
+        let pending = try await store.phone.library.pendingErasure()
+        XCTAssertEqual(pending.paths, [])
+    }
+
+    func testBundleReadFailureKeepsErasureUntilRecordsSave() async throws {
+        let (store, server, pass) = try await settledHighlights()
+        let erased = try await store.phone.library.erasePersonalData(kinds: [.highlights], keepingModules: true)
+        let path = LampSyncSettingsStore.path
+        let original = await server.file(path)
+        let bundle = try XCTUnwrap(original)
+        await server.restore(path, .init(data: bundle.data, revision: nil))
+        do {
+            _ = try await pass.run()
+            XCTFail("Expected an unversioned bundle")
+        } catch LampSyncSettingsStore.StoreError.unversioned {}
+        let pending = try await store.phone.library.pendingErasure()
+        XCTAssertEqual(pending.paths, erased.pathsToForget)
+
+        await server.restore(path, bundle)
+        try await Task.detached {
+            try store.write { db in
+                try db.execute(sql: """
+                    CREATE TRIGGER refuse_save BEFORE INSERT ON sync_file_records
+                    BEGIN SELECT RAISE(ABORT, 'record save failed'); END
+                    """)
+            }
+        }.value
+        do {
+            _ = try await pass.run()
+            XCTFail("Expected the record save to fail")
+        } catch let error as GRDB.DatabaseError {
+            XCTAssertEqual(error.message, "record save failed")
+        }
+        let retry = try await store.phone.library.pendingErasure()
+        XCTAssertEqual(retry.paths, erased.pathsToForget)
+
+        // A later pass fails inside the engine, but its partial records save.
+        try await Task.detached {
+            try store.write { try $0.execute(sql: "DROP TRIGGER refuse_save") }
+        }.value
+        var interrupted = pass
+        interrupted.makeParticipants = { _, _ in throw Interrupted() }
+        do {
+            _ = try await interrupted.run()
+            XCTFail("Expected the engine to stop")
+        } catch is Interrupted {}
+        let retired = try await store.phone.library.pendingErasure()
+        XCTAssertEqual(retired.paths, [])
+    }
+
+    func testDebugResetClearsPendingErasure() async throws {
+        let (store, _, _) = try await settledHighlights()
+        try await store.debugReset()
+        let pending = try await store.phone.library.pendingErasure()
+        XCTAssertEqual(pending.paths, [])
+    }
+
     func testProviderWipeWaitsForRunningPass() async throws {
         let (store, _, _) = try await settledHighlights()
         try await Task.detached { try store.prepareBackendTransition(previousSettings: .default) }.value

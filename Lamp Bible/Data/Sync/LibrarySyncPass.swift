@@ -233,7 +233,7 @@ struct LibrarySyncPass {
         }
 
         // The library is an actor of its own, so what it reads and writes
-        // runs off the main thread; the pass and its records stay here.
+        // runs off the main thread.
         let library = PhonePassLibrary(
             storage: storage, source: source, deviceName: Self.deviceName, database: database, claims: claims
         )
@@ -262,7 +262,7 @@ struct LibrarySyncPass {
         _ library: PhonePassLibrary, initial: LampSyncLibraryManifest
     ) async throws -> Outcome {
         let claims = library.claims
-        let stored = try database.libraryRecords(source: source)
+        let stored = try await library.recordsForPass()
         let rejected = claims.contains(.highlights) ? rejectedHighlights : [:]
         var records = await library.seeded(stored, comparingWith: initial, rejected: rejected)
         var blocked = PhonePassLibrary.Blocked()
@@ -540,10 +540,16 @@ struct LibrarySyncPass {
     private func saveRecords(
         _ records: LampSyncFileRecords, library: PhonePassLibrary, settled: [String] = []
     ) async throws {
-        guard library.claims.contains(.highlights) else {
-            return try database.saveLibraryRecords(records, source: source)
-        }
         let saved = try await library.saveRecords(records, settled: settled)
+        if library.claims.contains(.highlights) { saveRejectedHighlights(saved) }
+        // A failed pass also saves partial progress. A failed save must
+        // leave the erasure queued for the next pass.
+        if let pending = await library.pendingErasure {
+            try await database.phone.library.clearPendingErasure(pending)
+        }
+    }
+
+    private func saveRejectedHighlights(_ saved: [LampExactID: String]) {
         var all = defaults.dictionary(forKey: Self.rejectedHighlightsKey) ?? [:]
         guard !saved.isEmpty || all[source] != nil else { return }
         if saved.isEmpty {
@@ -967,6 +973,17 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         return described
     }
 
+    private(set) var pendingErasure: LampLibrary.PendingErasure?
+
+    func recordsForPass() async throws -> LampSyncFileRecords {
+        if !claims.isDisjoint(with: PersonalConversionPreflight.kinds) {
+            let pending = try await database.phone.library.pendingErasure()
+            try database.forgetErasedRecords(pending.paths, claims: claims)
+            pendingErasure = pending
+        }
+        return try database.libraryRecords(source: source)
+    }
+
     /// On iCloud Drive a file's revision is the digest of its bytes, which is
     /// what the earlier iCloud sync recorded for each module. Taken as the
     /// revision of a module with no record yet, the first pass compares most
@@ -1025,6 +1042,10 @@ actor PhonePassLibrary: LampSyncPassLibrary {
     // A queued deletion can suppress an install record at save time. Only
     // remember the revision that actually reached this source's records.
     func saveRecords(_ records: LampSyncFileRecords, settled: [String]) throws -> [LampExactID: String] {
+        guard claims.contains(.highlights) else {
+            try database.saveLibraryRecords(records, source: source)
+            return [:]
+        }
         let paths = rejectedThisPass.union(rejectedHighlights.keys)
         let settledHere = paths.intersection(settled.map(LampExactID.init))
         // A later upload may have just settled our own queued deletion.
@@ -1144,6 +1165,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         let names = try await highlightNames(sets, manifest: manifest, into: &gathered)
         let side = LampSyncLibrarySide(
             library: library, workspace: scratch.appendingPathComponent("Personal"),
+            pendingErasure: pendingErasure,
             highlightSetIDsByModule: Dictionary(uniqueKeysWithValues: names.map { ($0.value, $0.key.string) }),
             deviceName: deviceName, readRemote: { [storage] path in try await storage.readFile(path: path) }
         )

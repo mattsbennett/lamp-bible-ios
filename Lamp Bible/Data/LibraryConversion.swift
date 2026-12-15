@@ -1076,6 +1076,11 @@ private extension LibraryConversion {
             try database.read { try ModuleDatabase.requireUnclaimed(kind, in: $0) }
             // Until the claim, this kind's entire ledger derives from the phone.
             try await library.erasePersonalData(kinds: [group], includingLedger: true, keepingModules: false)
+            // The queue may also hold an earlier wipe. Keep the unclaimed
+            // kind's agreements because they still describe the old store.
+            let pending = try await library.pendingErasure()
+            try database.forgetErasedRecords(pending.paths, claims: database.claimedKinds)
+            try await library.clearPendingErasure(pending)
         }
         try Task.checkCancellation()
         guard database.generation == generation else { throw Failure.changed }
