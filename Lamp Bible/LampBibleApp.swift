@@ -6,6 +6,7 @@
 //
 
 import LampCore
+import os
 import SwiftUI
 import UserNotifications
 import UIKit
@@ -403,20 +404,23 @@ private struct ContentBootstrapView: View {
             // the bundle has changed. The steps below read them, and on the
             // main thread they would have done all this with the screen
             // frozen.
+            let start = DispatchTime.now().uptimeNanoseconds
             let personal = Task.detached(priority: .userInitiated) {
                 _ = UserDatabase.shared
                 _ = ModuleDatabase.shared
+                return DispatchTime.now().uptimeNanoseconds - start
             }
             let bundled = Task.detached(priority: .userInitiated) {
                 _ = BundledModuleDatabase.shared
+                return DispatchTime.now().uptimeNanoseconds - start
             }
-            await personal.value
+            let personalNS = await personal.value
             // Sync needs only this device's own: it, and the foreground's or
             // background's work held meanwhile, needn't wait on the bundle.
             _ = SyncCoordinator.shared
             LibraryOpening.open()
 
-            await bundled.value
+            let bundledNS = await bundled.value
             // The reader resolves its stored ID synchronously on first display.
             var pendingListing: Task<Void, Never>?
             if ModuleDatabase.shared.isClaimed(.translation), !(await PhoneLibrary.waitForLaunch()) {
@@ -428,6 +432,10 @@ private struct ContentBootstrapView: View {
             RealmMigrator.migrateIfNeeded()
             WidgetDataService.shared.writeAll()
             withAnimation { isReady = true }
+            let readyMS = (DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+            let waitMS = bundledNS > personalNS ? (bundledNS - personalNS) / 1_000_000 : 0
+            Logger(subsystem: "com.neus.Lamp-Bible", category: "ContentBootstrapView")
+                .notice("LAUNCH personal ms=\(personalNS / 1_000_000, privacy: .public) bundled ms=\(bundledNS / 1_000_000, privacy: .public) waitedOnBundle ms=\(waitMS, privacy: .public) ready ms=\(readyMS, privacy: .public)")
             _ = PhoneLibrary.launchTask
             _ = LibraryConversionPreflight.launchTask
             if !LibraryConversion.enabledKinds.isEmpty { _ = LibraryConversion.launchTask }
