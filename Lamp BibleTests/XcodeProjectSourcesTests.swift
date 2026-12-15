@@ -74,28 +74,70 @@ final class XcodeProjectSourcesTests: XCTestCase {
 
     func testTranslationProductionRequiresCoreProbe() throws {
         let data = repositoryRoot.appendingPathComponent("Lamp Bible/Data")
-        let conversion = try strippingTrivia(String(contentsOf: data.appendingPathComponent("LibraryConversion.swift"), encoding: .utf8))
-        let kinds = try XCTUnwrap(capture(#"static func productionKinds\(.*?\n    \}"#, in: conversion, acrossLines: true).first?[0])
         let phone = try strippingTrivia(String(contentsOf: data.appendingPathComponent("PhoneLibrary.swift"), encoding: .utf8))
         let initializer = try XCTUnwrap(capture(#"init\(rootURL:.*?\n    \}"#, in: phone, acrossLines: true).first?[0])
-        if kinds.contains(".translation") {
-            XCTAssertTrue(initializer.contains("installedDatabaseExists"), "Translation conversion requires the throwing core probe")
-            XCTAssertTrue(try capture(#"probe\s*:[^,]*=\s*nil"#, in: initializer).isEmpty)
+        let compact = initializer.filter { !$0.isWhitespace }
+        let defaultProbe = "probe:@escaping@Sendable(LampLibrary,String)throws->Bool={try$0.installedDatabaseExists(moduleID:$1)}"
+        XCTAssertTrue(compact.contains(defaultProbe))
+        XCTAssertTrue(compact.contains("self.probe={tryprobe(library,$0)}"))
+        XCTAssertTrue(phone.contains("static let shared = PhoneLibrary()"))
+    }
+
+    /// Scan direct members regardless of indentation, modifiers, attributes
+    /// or generic parameters. Keep duplicates so an overload needs its own row.
+    private func translationMembers(in source: String) throws -> [String] {
+        let code = try strippingTrivia(source)
+        let pattern = #"\b(?:class|extension)\s+`?TranslationDatabase`?\b[^{]*\{|[{}]|\b(?:func|var)\s+`?(\w+)"#
+        var members: [String] = []
+        var depth = 0
+        for token in try capture(pattern, in: code) {
+            if token[0].hasSuffix("{") {
+                if depth > 0 || token[0] != "{" { depth += 1 }
+            } else if token[0] == "}" {
+                if depth > 0 { depth -= 1 }
+            } else if depth == 1 {
+                members.append(token[1])
+            }
         }
+        return members
+    }
+
+    func testTranslationMatrixCountsMemberForms() throws {
+        let declarations = """
+            class TranslationDatabase {
+                func generic<T>(_ id: T) {}
+                public final func modified(_ id: String) {}
+                @MainActor func attributed() {}
+                var computed: String {
+                    func local() {}
+                    return "}"
+                }
+            }
+            extension TranslationDatabase { func added() {} }
+            struct Other { var unrelated: Int }
+            """
+        XCTAssertEqual(try translationMembers(in: declarations), ["generic", "modified", "attributed", "computed", "added"])
     }
 
     func testTranslationAccessorMatrixMatchesSource() throws {
-        let data = repositoryRoot.appendingPathComponent("Lamp Bible/Data/BundledModuleDatabase.swift")
-        let code = try strippingTrivia(String(contentsOf: data, encoding: .utf8))
-        let database = try XCTUnwrap(capture(#"class TranslationDatabase \{.*?\n\}"#, in: code, acrossLines: true).first?[0])
-        let methods = try capture(#"\n    func (\w+)\s*\("#, in: database).map { $0[1] }
-            .filter { !["getAllTranslations", "installedTranslationIDs", "forgetCoverage"].contains($0) }
+        var members: [String] = []
+        for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            if text.contains("TranslationDatabase") { members += try translationMembers(in: text) }
+        }
+        // Only these cache fields, helpers and operations without an ID
+        // are outside the matrix. Exempt one declaration per entry.
+        let excluded = [
+            "index", "coverage", "coverageGeneration", "installed", "ownNames",
+            "resolve", "route", "shape", "counts", "cached", "allTranslations", "analyze", "share",
+            "forgetCoverage", "installedTranslationIDs", "installedTranslationIDs", "getAllTranslations"
+        ]
         let tests = repositoryRoot.appendingPathComponent("Lamp BibleTests/TranslationReadsTests.swift")
         let source = try strippingTrivia(String(contentsOf: tests, encoding: .utf8), keepingStrings: true)
         let matrix = try XCTUnwrap(capture(#"func testTranslationAccessorMatrix\(.*?\n    \}"#, in: source, acrossLines: true).first?[0])
         let rows = try capture(#"check\("(\w+)","#, in: matrix).map { $0[1] }
         XCTAssertFalse(rows.isEmpty)
-        XCTAssertEqual(methods.sorted(), rows.sorted())
+        XCTAssertEqual(members.sorted(), (rows + excluded).sorted())
     }
 
     func testTranslationPublicationRechecksSceneAndCoverage() throws {
@@ -168,7 +210,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
             "SearchView.swift": ["database.getAllTranslations"],
             "StrongsAnalysisView.swift": Array(repeating: "database.getAllTranslations", count: 4),
             // The two sides of the facade, and its old-store queries.
-            "StrongsIndex.swift": ["database.getAllTranslations"],
+            "StrongsIndex.swift": ["database.getAllTranslations", "database.getTranslation"],
             "RealmMigrator.swift": ["translations.getAllTranslations"],
             "ReaderView.swift": ["database.getTranslation"],
             "BundledModuleDatabase.swift": ["reads.getTranslation", "reads.getAllTranslations",

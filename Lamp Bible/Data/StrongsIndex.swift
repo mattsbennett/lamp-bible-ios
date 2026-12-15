@@ -244,7 +244,7 @@ final class StrongsIndex: @unchecked Sendable {
 
     /// Indexes, in the background, every translation with Strong's tags that
     /// has no index as it now stands, the reader's first, so a search finds
-    /// it ready, and drops any translation no longer installed.
+    /// it ready, and drops obsolete IDs and translations that lost their tags.
     func prepare(readerTranslationId: String?) {
         buildQueue.async { [self] in
             guard let dbQueue else { return }
@@ -275,7 +275,8 @@ final class StrongsIndex: @unchecked Sendable {
             let indexed = try String.fetchAll(db, sql: "SELECT DISTINCT translation_id FROM strongs_index_translations")
             for id in indexed {
                 do {
-                    guard try database.resolvedID(id) == nil else { continue }
+                    if let module = try database.getTranslation(id: id),
+                       LampExactID.same(module.id, id), module.features?.strongs == true { continue }
                 } catch { continue }
                 try LampStrongsIndex.remove(translationID: id, in: db)
             }

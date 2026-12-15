@@ -466,7 +466,7 @@ final class TranslationReadsTests: XCTestCase {
     }
 
     func testResolverTruthTableWithUnrelatedUnavailableFile() async throws {
-        let store = try UserModulesFixture.empty(in: self, probe: { $0 == "FIRST" })
+        let store = try UserModulesFixture.empty(in: self)
         try claim(store)
         let phone = store.phone
         _ = try await phone.conversionLibrary.install(from: compile(id, in: store).outputURL)
@@ -480,7 +480,7 @@ final class TranslationReadsTests: XCTestCase {
     }
 
     func testResolverTruthTable() async throws {
-        let store = try UserModulesFixture.empty(in: self, probe: { ["KJVs", "ESV", "unlisted", "FIRST"].contains($0) })
+        let store = try UserModulesFixture.empty(in: self)
         try claim(store)
         let phone = store.phone
         let api = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
@@ -499,6 +499,7 @@ final class TranslationReadsTests: XCTestCase {
         try await phone.load {
             XCTAssertNil(phone.installedModuleFiles)
             XCTAssertEqual(api.held("BSBs"), "BSB")
+            XCTAssertEqual(try api.getTranslation(id: "BSBs")?.id, "BSB")
             XCTAssertEqual(api.held("KJVs"), "KJVs")
             XCTAssertThrowsError(try api.getTranslation(id: "KJVs"))
             return files
@@ -515,7 +516,7 @@ final class TranslationReadsTests: XCTestCase {
             }
         }
 
-        let dictionary = try UserModulesFixture.empty(in: self, probe: { $0 == "ESVs" })
+        let dictionary = try UserModulesFixture.empty(in: self)
         try claim(dictionary)
         let json = """
             {"meta":{"schemaVersion":"3.1","id":"ESVs","type":"dictionary","name":"Themes","keyType":"headword","language":"english"},
@@ -531,22 +532,23 @@ final class TranslationReadsTests: XCTestCase {
         XCTAssertNil(try TranslationDatabase(userDb: dictionary).getTranslation(id: "ESVs"))
     }
 
-    func testInterimRenameNeedsFirstListing() async throws {
+    func testOutsideModulesTranslationIsUnavailable() async throws {
         let store = try UserModulesFixture.empty(in: self)
         try claim(store)
+        let phone = store.phone
+        let source = try compile("KJVs", in: store).outputURL
+        _ = try await phone.conversionLibrary.install(from: source)
+        let files = try await phone.library.installedModuleFiles()
+        let outside = LampInstalledModuleFile(module: try XCTUnwrap(files.first).module, fileURL: source)
+        try await phone.load { [outside] }
+        XCTAssertEqual(phone.installedModuleFiles, [])
+        XCTAssertEqual(phone.translationCatalog().unavailable, [LampExactID("KJVs")])
         let api = TranslationDatabase(userDb: store)
-        try await store.phone.load {
-            XCTAssertEqual(api.held("BSBs"), "BSBs")
-            XCTAssertThrowsError(try api.getTranslation(id: "BSBs")) {
-                XCTAssertEqual($0 as? PhoneLibrary.ReadError, .unresolved)
-            }
-            return []
-        }
-        XCTAssertEqual(api.held("BSBs"), "BSB")
-        XCTAssertEqual(try api.getTranslation(id: "BSBs")?.id, "BSB")
+        XCTAssertEqual(try api.resolvedID("KJVs"), "KJVs")
+        XCTAssertThrowsError(try api.getTranslation(id: "KJVs"))
     }
 
-    func testInterimDeniedDatabaseDirectoryKeepsStoredSpelling() async throws {
+    func testDeniedDatabaseDirectoryKeepsStoredSpelling() async throws {
         let store = try UserModulesFixture.empty(in: self)
         try claim(store)
         let phone = store.phone
@@ -580,14 +582,19 @@ final class TranslationReadsTests: XCTestCase {
             do { try await phone.load() } catch {
                 print("Mode \(String(permissions, radix: 8)) enumeration: \(PhoneLibrary.errorCase(error))")
             }
-            if permissions == 0 {
-                XCTAssertNil(phone.installedModuleFiles)
-                XCTAssertThrowsError(try api.resolvedID("KJVs"))
-                XCTAssertEqual(api.held("KJVs"), "KJVs")
-            } else {
-                // Core can omit files it can't stat. Record whether this
-                // filesystem lets enumeration succeed without search access.
-                print("Interim list-only: listing=\(String(describing: phone.installedModuleFiles?.count)) held=\(api.held("KJVs"))")
+            XCTAssertThrowsError(try phone.library.installedDatabaseExists(moduleID: "KJVs")) {
+                XCTAssertEqual(($0 as? LampLibrary.InstalledDatabaseLookupError)?.code, EACCES)
+            }
+            XCTAssertThrowsError(try api.resolvedID("KJVs"))
+            XCTAssertEqual(api.held("KJVs"), "KJVs")
+            XCTAssertEqual(try api.getTranslation(id: "KJV")?.id, "KJV")
+            // Enumeration may fail outright on this filesystem. Also
+            // exercise a successful inventory that skipped the denied file.
+            try await phone.load { [] }
+            XCTAssertThrowsError(try api.resolvedID("KJVs"))
+            XCTAssertEqual(api.held("KJVs"), "KJVs")
+            await MainActor.run {
+                XCTAssertNil(ReaderView.sceneTranslationUpdate(restored: "KJVs", preferred: "BSB", database: api))
             }
         }
         XCTAssertEqual(try Data(contentsOf: url), bytes)
@@ -642,13 +649,15 @@ final class TranslationReadsTests: XCTestCase {
     /// The source guard compares these rows with the façade's declarations,
     /// including both held overloads. Exercise aliases in both directions.
     func testTranslationAccessorMatrix() async throws {
-        let store = try UserModulesFixture.empty(in: self, probe: { $0 == "KJVs" })
+        let store = try UserModulesFixture.empty(in: self)
         try claim(store)
         let phone = store.phone
         for name in ["FIRST", "ESV"] {
             _ = try await phone.conversionLibrary.install(from: compile(name, in: store).outputURL)
         }
         let files = try await phone.library.installedModuleFiles()
+        // Installed after the snapshot, so the probe alone sees it.
+        _ = try await phone.conversionLibrary.install(from: compile("KJVs", in: store).outputURL)
         let missing = try XCTUnwrap(phone.library.installedDatabaseURL(moduleID: "ESV"))
         try FileManager.default.removeItem(at: missing)
         try await phone.load { files }
@@ -739,11 +748,13 @@ final class TranslationReadsTests: XCTestCase {
     }
 
     func testUnknownAndUnreadableAtEveryDecision() async throws {
-        let store = try UserModulesFixture.empty(in: self, probe: { $0 == "KJVs" })
+        let store = try UserModulesFixture.empty(in: self)
         try claim(store)
         let phone = store.phone
         _ = try await phone.conversionLibrary.install(from: compile("ESV", in: store).outputURL)
         let files = try await phone.library.installedModuleFiles()
+        // Installed after the snapshot, so the probe alone sees it.
+        _ = try await phone.conversionLibrary.install(from: compile("KJVs", in: store).outputURL)
         let url = try XCTUnwrap(phone.library.installedDatabaseURL(moduleID: "ESV"))
         try Data("broken".utf8).write(to: url, options: .atomic)
         try await phone.load { files }
@@ -855,6 +866,72 @@ final class TranslationReadsTests: XCTestCase {
         XCTAssertNil(missing)
     }
 
+    func testUnclaimedSceneRewritesAliasOnlyAfterDeletion() async throws {
+        let fixture = try UserModulesFixture.empty(in: self)
+        // Seed the opening snapshot with no books or verses whose deletion
+        // could mask a missing observation of the translation itself.
+        try fixture.saveTranslation(TranslationModule(id: "KJVs", name: "Test", abbreviation: "T", language: "en"))
+        let store = try ModuleDatabase(at: fixture.fileURL)
+        let api = TranslationDatabase(userDb: store)
+        await MainActor.run {
+            XCTAssertNil(ReaderView.sceneTranslationUpdate(restored: "KJVs", preferred: "BSB", database: api))
+        }
+        try store.deleteTranslation(id: "KJVs")
+        await MainActor.run {
+            XCTAssertEqual(ReaderView.sceneTranslationUpdate(restored: "KJVs", preferred: "BSB", database: api), "KJV")
+        }
+    }
+
+    func testClaimedReplacementSkipsLegacyObservationAfterRecoveryAndReset() throws {
+        let fixture = try UserModulesFixture.empty(in: self)
+        let url = fixture.documentsURL.appendingPathComponent("recovery.db")
+        weak var replacement: ModuleDatabase?
+        let store = try ModuleDatabase(at: url) { queue in
+            guard let replacement else {
+                // Give integrity_check a deterministic failure on the original file.
+                try queue.write { db in
+                    try db.execute(sql: """
+                        CREATE TABLE invalid(value INTEGER CHECK(value > 0));
+                        PRAGMA ignore_check_constraints = ON;
+                        INSERT INTO invalid VALUES (0);
+                        PRAGMA ignore_check_constraints = OFF;
+                        """)
+                }
+                return
+            }
+            // Opening a fresh file clears ownership. Claim it during migration,
+            // before recovery or reset decides whether to observe the new queue.
+            try fixture.migrator.migrate(queue)
+            try queue.write { try replacement.recordClaim(.translation, in: $0) }
+        }
+        replacement = store
+        XCTAssertTrue(store.ensureDatabaseHealthy())
+        XCTAssertNotNil(store.setAsideFolder)
+        XCTAssertTrue(store.isClaimed(.translation))
+        XCTAssertNil(store.legacyTranslations.snapshot)
+        try store.forceResetDatabase()
+        XCTAssertTrue(store.isClaimed(.translation))
+        XCTAssertNil(store.legacyTranslations.snapshot)
+    }
+
+    func testBundledSummaryFailuresReportedOnceByCount() throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let modules = ["first", "good", "last"].map {
+            TranslationModule(id: $0, name: $0, abbreviation: $0, language: "en")
+        }
+        try store.write { try UserModulesFixture.addTranslation("good", in: $0) }
+        var reports: [Int] = []
+        func load(_ modules: [TranslationModule]) -> [LampExactID: TranslationSummary] {
+            BundledModuleDatabase.loadSummaries(modules, reportFailures: { reports.append($0) }) { module in
+                try store.read { try TranslationSummary.read(in: $0, moduleID: module.id) }
+            }
+        }
+        XCTAssertEqual(Array(load(modules).keys), [LampExactID("good")])
+        XCTAssertEqual(reports, [2])
+        XCTAssertEqual(load([modules[1]]).count, 1)
+        XCTAssertEqual(reports, [2])
+    }
+
     func testUnclaimedMainReadsFollowCommittedRows() async throws {
         let store = try UserModulesFixture.empty(in: self)
         let api = TranslationDatabase(userDb: store)
@@ -867,6 +944,38 @@ final class TranslationReadsTests: XCTestCase {
         }
         try store.write { try $0.execute(sql: "DELETE FROM translations WHERE id = 'KJVs'") }
         try await MainActor.run { XCTAssertEqual(try api.resolvedID("KJVs"), "KJV") }
+    }
+
+    func testUnclaimedObservationRetriesAndListsBundleWhileWaiting() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let api = TranslationDatabase(userDb: store)
+        let queue = try DatabaseQueue(path: store.fileURL.path)
+        try await queue.write { db in
+            try UserModulesFixture.addTranslation("KJVs", in: db)
+            // Region setup fails even though the registry can still be read.
+            try db.execute(sql: "ALTER TABLE translation_books RENAME TO hidden_books")
+        }
+        let pending = OSAllocatedUnfairLock(initialState: Optional<@Sendable () -> Void>.none)
+        store.legacyTranslations.observe(queue) { retry in pending.withLock { $0 = retry } }
+        try await MainActor.run {
+            XCTAssertNil(store.legacyTranslations.snapshot)
+            XCTAssertNil(ReaderView.sceneTranslationUpdate(restored: "KJVs", preferred: "BSB", database: api))
+            XCTAssertEqual(api.held("KJVs"), "KJVs")
+            XCTAssertThrowsError(try api.getTranslation(id: "KJVs"))
+            XCTAssertTrue(try api.getAllTranslations().contains { $0.id == "BSB" })
+            XCTAssertTrue(api.installedTranslationIDs().contains("BSB"))
+        }
+        try await queue.write { try $0.execute(sql: "ALTER TABLE hidden_books RENAME TO translation_books") }
+        let retry = try XCTUnwrap(pending.withLock { $0 })
+        let recovered = expectation(forNotification: .translationsDidChange, object: store.legacyTranslations)
+        retry()
+        await fulfillment(of: [recovered], timeout: 5)
+        try await MainActor.run {
+            XCTAssertEqual(try api.getTranslation(id: "KJVs")?.name, "Test")
+            XCTAssertTrue(api.installedTranslationIDs().contains("KJVs"))
+        }
+        try await queue.write { try $0.execute(sql: "UPDATE translations SET name = 'Changed' WHERE id = 'KJVs'") }
+        try await MainActor.run { XCTAssertEqual(try api.getTranslation(id: "KJVs")?.name, "Changed") }
     }
 
     func testUnclaimedReadErrorStopsBeforeBundledAlias() async throws {
@@ -899,8 +1008,7 @@ final class TranslationReadsTests: XCTestCase {
     }
 
     func testClaimedReaderKeepsExactIDUntilListingCanResolveIt() async throws {
-        let installed = OSAllocatedUnfairLock(initialState: true)
-        let store = try UserModulesFixture.empty(in: self, probe: { id in id == "KJVs" && installed.withLock { $0 } })
+        let store = try UserModulesFixture.empty(in: self)
         try claim(store)
         let phone = store.phone
         let api = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
@@ -921,7 +1029,6 @@ final class TranslationReadsTests: XCTestCase {
         XCTAssertEqual(try api.resolvedID("KJVs"), "KJVs")
         XCTAssertEqual(try api.getTranslation(id: "KJVs")?.name, "Parallel")
         XCTAssertEqual(api.held(saved), ["KJVs", "BSB"])
-        installed.withLock { $0 = false }
         try await phone.remove(moduleID: "KJVs", kind: .translation)
         await MainActor.run {
             XCTAssertEqual(api.held("KJVs"), "KJV")
@@ -1212,11 +1319,44 @@ final class TranslationReadsTests: XCTestCase {
         #endif
     }
 
-    func testIncompleteListingBuildsAvailableIndexesAndPrunesOnlyAbsentIDs() async throws {
-        let store = try UserModulesFixture.empty(in: self, probe: { $0 == "unlisted" })
+    func testIndexPrunesOldSpellingAndLostStrongsFeature() async throws {
+        let store = try UserModulesFixture.empty(in: self)
         try await install(store)
         try claim(store)
+        try await store.phone.load()
+        let api = TranslationDatabase(userDb: store)
+        XCTAssertEqual(try api.getTranslation(id: "BSBs")?.id, "BSB")
+        XCTAssertEqual(try api.getTranslation(id: id)?.features?.strongs, true)
+        let cache = try DatabaseQueue()
+        try await cache.write { db in
+            try LampStrongsIndex.createTables(in: db)
+            for key in ["BSBs", "BSB", "FIRST", "SECOND"] {
+                try LampStrongsIndex.finish(translationID: key, fingerprint: "cached", in: db)
+            }
+        }
+        let url = try XCTUnwrap(store.phone.library.installedDatabaseURL(moduleID: id))
+        let editor = try DatabaseQueue(path: url.path)
+        try await editor.write { try $0.execute(sql: "UPDATE translation_meta SET features_json = NULL") }
+        try editor.close()
+        try await store.phone.load()
+        let updated = try XCTUnwrap(api.getTranslation(id: id))
+        XCTAssertNil(updated.features?.strongs)
+        _ = try StrongsIndex.translationsToIndex(in: api, readerTranslationId: nil, cache: cache)
+        let kept = try await cache.read { db in
+            try String.fetchAll(db, sql: "SELECT DISTINCT translation_id FROM strongs_index_translations ORDER BY translation_id")
+        }
+        XCTAssertEqual(kept, ["BSB", "SECOND"])
+    }
+
+    func testIncompleteListingBuildsAvailableIndexesAndKeepsUnknownAndUnreadableIDs() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        try await install(store)
+        try claim(store)
+        _ = try await store.phone.conversionLibrary.install(from: compile("ESV", in: store).outputURL)
         let files = try await store.phone.library.installedModuleFiles()
+        _ = try await store.phone.conversionLibrary.install(from: compile("KJVs", in: store).outputURL)
+        let esv = try XCTUnwrap(store.phone.library.installedDatabaseURL(moduleID: "ESV"))
+        try FileManager.default.removeItem(at: esv)
         let url = try XCTUnwrap(store.phone.library.installedDatabaseURL(moduleID: id))
         let saved = store.documentsURL.appendingPathComponent("saved")
         try FileManager.default.moveItem(at: url, to: saved)
@@ -1226,9 +1366,9 @@ final class TranslationReadsTests: XCTestCase {
         let cache = try DatabaseQueue()
         try await cache.write { db in
             try LampStrongsIndex.createTables(in: db)
-            try LampStrongsIndex.finish(translationID: "unlisted", fingerprint: "cached", in: db)
-            try LampStrongsIndex.finish(translationID: "FIRST", fingerprint: "cached", in: db)
-            try LampStrongsIndex.finish(translationID: "gone", fingerprint: "cached", in: db)
+            for key in ["KJVs", "ESVs", "FIRST", "gone"] {
+                try LampStrongsIndex.finish(translationID: key, fingerprint: "cached", in: db)
+            }
         }
         func pending() throws -> [String] {
             try StrongsIndex.translationsToIndex(in: api, readerTranslationId: "SECOND", cache: cache).map(\.id)
@@ -1237,13 +1377,17 @@ final class TranslationReadsTests: XCTestCase {
             try cache.read { try LampStrongsIndex.isCurrent(translationID: key, fingerprint: "cached", in: $0) }
         }
         XCTAssertEqual(try api.resolvedID(id), id)
+        XCTAssertThrowsError(try api.resolvedID("KJVs"))
+        XCTAssertEqual(try api.resolvedID("ESVs"), "ESV")
+        XCTAssertThrowsError(try api.getTranslation(id: "ESVs"))
         let ids = try pending()
         XCTAssertEqual(ids.first, "SECOND")
         XCTAssertTrue(ids.contains("BSB"))
         XCTAssertFalse(ids.contains("FIRST"))
         XCTAssertFalse(try kept("gone"))
         XCTAssertTrue(try kept("FIRST"))
-        XCTAssertTrue(try kept("unlisted"))
+        XCTAssertTrue(try kept("KJVs"))
+        XCTAssertTrue(try kept("ESVs"), "An unreadable alias cannot justify pruning the old spelling")
         try await store.phone.load { files }
         XCTAssertEqual(try api.resolvedID(id), id)
         XCTAssertTrue(try pending().contains(id))

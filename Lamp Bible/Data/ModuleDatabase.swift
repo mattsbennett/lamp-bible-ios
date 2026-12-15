@@ -260,7 +260,11 @@ class ModuleDatabase {
         isAppDatabase = url.standardizedFileURL.path == Self.defaultURL.standardizedFileURL.path
         self.migrate = migrate
         try setupDatabase()
-        if migrate == nil && !isClaimed(.translation) { legacyTranslations.observe(dbQueue) }
+        if migrate == nil { observeLegacyTranslationsIfNeeded() }
+    }
+
+    private func observeLegacyTranslationsIfNeeded() {
+        if !isClaimed(.translation) { legacyTranslations.observe(dbQueue) }
     }
 
     /// Diagnostics use the pass's queries on their own queue. Never create,
@@ -497,7 +501,7 @@ class ModuleDatabase {
                 defer { isRecovering = false }
 
                 try recoverCorruptedDatabase()
-                legacyTranslations.observe(dbQueue)
+                observeLegacyTranslationsIfNeeded()
                 return true
             }
             return true
@@ -542,7 +546,7 @@ class ModuleDatabase {
         try openDatabase()
         try migrateDatabase()
 
-        legacyTranslations.observe(dbQueue)
+        observeLegacyTranslationsIfNeeded()
         lastCorruptionError = nil
         // Its translations went with it: forget what they covered and were
         // called, or a lookup would still find them.

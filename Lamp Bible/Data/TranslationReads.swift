@@ -69,7 +69,7 @@ struct TranslationReads {
             }
         }
         if Thread.isMainThread {
-            guard let legacy else { throw PhoneLibrary.ReadError.unresolved }
+            guard let legacy else { return [] }
             return legacy.modules.values.filter { !$0.isBundled }.sorted { $0.name < $1.name }
         }
         return try store.read { try TranslationRows.getAllTranslations($0, bundledOnly: false) }

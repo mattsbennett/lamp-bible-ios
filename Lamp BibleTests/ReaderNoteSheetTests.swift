@@ -161,6 +161,22 @@ final class ReaderLoadTests: XCTestCase {
         await fulfillment(of: [posted], timeout: 5)
     }
 
+    func testUnavailableReadRepeatsNavigationUntilItLands() {
+        let fetch = ReaderView.VerseFetch.chapter(translationId: "TEST", book: 1, chapter: 2)
+        for navigation in [ReaderView.Navigation.chapterOrRange("history", 1_002_007),
+                           .chapterOrRange("next_chapter", nil), .plan(scrollToEnd: true)] {
+            var state = ReaderView.LoadState()
+            guard case let .read(_, first) = state.begin(fetch, navigation: navigation) else { return XCTFail() }
+            XCTAssertTrue(state.finish(.unavailable, generation: first, translationId: "TEST"))
+            XCTAssertEqual(state.reloadNavigation, navigation)
+            guard case let .read(_, retry) = state.begin(fetch, navigation: state.reloadNavigation) else { return XCTFail() }
+            XCTAssertTrue(state.isNavigating)
+            XCTAssertTrue(state.finish(.passage(.empty, missingBook: nil, translation: nil),
+                                       generation: retry, translationId: "TEST"))
+            XCTAssertEqual(state.reloadNavigation, .refresh)
+        }
+    }
+
     func testNavigationWithoutADestinationLetsThePendingChapterLand() async throws {
         var state = ReaderView.LoadState()
         let fetch = ReaderView.VerseFetch.chapter(translationId: "TEST", book: 1, chapter: 2)
