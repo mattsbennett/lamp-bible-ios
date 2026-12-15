@@ -10,6 +10,7 @@ import SwiftUI
 import WebKit
 import Security
 import CryptoKit
+import os
 import GRDB
 import LampCore
 import LampModuleKit
@@ -5528,6 +5529,34 @@ final class SettledLibraryPassTests: XCTestCase {
         XCTAssertEqual(sets.first { $0.id == "new" }?.moduleID, "new-highlights")
         XCTAssertEqual(Set(sets.compactMap(\.moduleID)).count, 7)
         try await quiet(pass, server)
+    }
+
+    func testTwoLiveHighlightSetsWithOneModuleIDLogPublicWarning() async throws {
+        let (store, _, pass) = try await settledHighlights()
+        let library = store.phone.library
+        let lines = OSAllocatedUnfairLock(initialState: [LibraryConversionPreflight.LogLine]())
+        let side = PhonePassLibrary(storage: pass.storage, source: pass.source, deviceName: "Fixture", database: store,
+                                    logHighlightWarning: { line in lines.withLock { $0.append(line) } })
+        addTeardownBlock { await side.cleanUp() }
+
+        // A set not yet published has no module ID, so it needs discovery but shares nothing.
+        try await library.saveHighlightSet(.init(id: "unpublished", name: "unpublished", translationID: "HEB1"))
+        _ = try await side.gather()
+        XCTAssertEqual(lines.withLock { $0 }, [])
+
+        for (set, module) in [("second", "verbs"), ("first-spelling", "Café"), ("second-spelling", "Cafe\u{301}")] {
+            try await library.saveHighlightSet(.init(id: set, name: set, translationID: "HEB1"))
+            try await library.recordHighlightSetModuleID(module, forSet: set)
+        }
+        _ = try await side.gather()
+        let warning = LibraryConversionPreflight.LogLine(publicText: "Library sync highlights: two sets with one module ID")
+        XCTAssertEqual(lines.withLock { $0 }, [warning])
+
+        // Only the two spellings collide this time.
+        try await library.recordHighlightSetModuleID("Café", forSet: "first-spelling")
+        try await library.recordHighlightSetModuleID("Cafe\u{301}", forSet: "second-spelling")
+        _ = try await side.gather()
+        XCTAssertEqual(lines.withLock { $0 }, [warning])
     }
 
     func testExactHighlightSetIDsPublishSeparately() async throws {

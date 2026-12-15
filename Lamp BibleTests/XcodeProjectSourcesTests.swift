@@ -177,6 +177,17 @@ final class XcodeProjectSourcesTests: XCTestCase {
         ])
     }
 
+    func testProductionKindsSourceAllowsOnlyHighlightsAsPersonal() throws {
+        let file = repositoryRoot.appendingPathComponent("Lamp Bible/Data/LibraryConversion.swift")
+        let code = try strippingTrivia(String(contentsOf: file, encoding: .utf8), keepingStrings: true)
+        let body = try XCTUnwrap(capture(#"\bfunc\s+productionKinds\b[^{]*\{([^}]*)\}"#, in: code).first?[1])
+        XCTAssertEqual(body.filter { !$0.isWhitespace },
+                       #"environment["XCTestConfigurationFilePath"]==nil?[.quiz,.plan,.dictionary,.book,.commentary,.translation,.highlights]:[]"#)
+        // The live job takes exactly this list.
+        let enabled = try XCTUnwrap(capture(#"\bstatic\s+let\s+enabledKinds\s*=\s*([^\n]*)"#, in: code).first?[1])
+        XCTAssertEqual(enabled.trimmingCharacters(in: .whitespaces), "productionKinds(in: ProcessInfo.processInfo.environment)")
+    }
+
     func testPersonalPassAndErasureBoundaries() throws {
         var erasers: [String] = []
         for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {

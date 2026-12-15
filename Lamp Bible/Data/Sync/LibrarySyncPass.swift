@@ -868,6 +868,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
     private let database: ModuleDatabase
     nonisolated let claims: Set<ModuleType>
     private let useArchive: Bool
+    private let logHighlightWarning: @Sendable (LibraryConversionPreflight.LogLine) -> Void
     private let archiveDigests: @Sendable () -> [String: String]
     private var needsRefresh = false
     private var installedTranslations: Set<LampExactID> = []
@@ -880,6 +881,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
 
     init(storage: LibrarySyncPass.Store, source: String, deviceName: String, database: ModuleDatabase,
          claims: Set<ModuleType>? = nil, isAppDatabase: Bool? = nil,
+         logHighlightWarning: @escaping @Sendable (LibraryConversionPreflight.LogLine) -> Void = { $0.write(level: .error) },
          archivedDigests: @escaping @Sendable () -> [String: String] = { PhonePassLibrary.archivedDigests() }) {
         self.storage = storage
         self.source = source
@@ -887,6 +889,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         self.database = database
         self.claims = claims ?? database.claimedKinds
         useArchive = isAppDatabase ?? database.isAppDatabase
+        self.logHighlightWarning = logHighlightWarning
         archiveDigests = archivedDigests
         moduleMedia = ModuleMediaStorage(documentsURL: database.documentsURL)
         documentStore = LibrarySyncPass.documentStore(in: database.documentsURL)
@@ -1069,6 +1072,12 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             }
         }
         guard !unresolved.isEmpty else { return names }
+
+        // A folded filename collision also needs discovery, but only an
+        // identical published ID means two sets share a module.
+        if Set(live.map(LampExactID.init)).count != live.count {
+            logHighlightWarning(.init(publicText: "Library sync highlights: two sets with one module ID"))
+        }
 
         let skipped = unresolved.map { $0.name.isEmpty ? $0.id : $0.name }.sorted().joined(separator: ", ")
         let reason = "Could not identify every highlights file. Skipped sets: \(skipped)."
