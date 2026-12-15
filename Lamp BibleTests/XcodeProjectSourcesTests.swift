@@ -380,10 +380,10 @@ final class XcodeProjectSourcesTests: XCTestCase {
             "TranslationReads.swift": ["TranslationRows.getAllTranslations", "TranslationRows.getTranslationsByLanguage",
                                        "TranslationRows.getTranslationBook", "TranslationRows.getTranslationBooks"],
             "ModuleDatabase.swift": ["TranslationRows.getAllTranslations"],
-            // Inventory, replacement and sharing before the claim.
-            "LibrarySyncPass.swift": ["database.getAllTranslations", "ModuleDatabase.shared.getTranslation"],
-            "ModuleSharing.swift": ["installed.getAllTranslations", "database.getAllTranslations"],
-            "ModuleSyncManager.swift": ["database.getAllTranslations", "BundledModuleDatabase.shared.getAllTranslations",
+            // The pass's unclaimed inventory and the claim-aware readers.
+            "LibrarySyncPass.swift": ["database.getAllTranslations", "database.getTranslation"],
+            "ModuleSharing.swift": ["reads.getTranslation", "reads.getAllTranslations"],
+            "ModuleSyncManager.swift": ["reads.getAllTranslations", "BundledModuleDatabase.shared.getAllTranslations",
                                         "database.getTranslation"]
         ])
     }
@@ -434,12 +434,8 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 }
             }
             // The sync pass gathers the old inventory before a claim.
-            // Import and sharing still check it for replacements.
-            if ["LibrarySyncPass.swift", "ModuleSharing.swift", "ModuleSyncManager.swift"].contains(file.lastPathComponent) {
-                code = code.replacingOccurrences(of: ".getAllTranslations(bundledOnly:", with: "")
-            }
             if file.lastPathComponent == "LibrarySyncPass.swift" {
-                code = code.replacingOccurrences(of: "ModuleDatabase.shared.getTranslation(id: moduleId)", with: "")
+                code = code.replacingOccurrences(of: ".getAllTranslations(bundledOnly:", with: "")
             }
             XCTAssertEqual(try translationBypasses(in: code), [], file.lastPathComponent)
         }

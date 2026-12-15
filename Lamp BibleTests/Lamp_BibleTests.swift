@@ -5137,7 +5137,8 @@ actor LibraryServer {
     }
 }
 
-struct LibraryServerStorage: ModuleStorage, LampSyncRemoteStore {
+struct LibraryServerStorage: LibraryEndpoint {
+    var librarySource: String { UserModulesFixture.source }
     let server: LibraryServer
     var listingDate: Date? = nil
 
@@ -17697,7 +17698,7 @@ final class ModuleSharingTests: XCTestCase {
         func installedPlanFiles() -> [(id: String, filePath: String, fileHash: String?)] {
             [("reading", "recorded.lamp", nil), ("café", "first.lamp", nil), ("cafe\u{301}", "second.lamp", nil)]
         }
-        func getAllTranslations(bundledOnly: Bool?) -> [TranslationModule] { [] }
+        func translationFilePath(id: String) -> String? { nil }
         func getModule(id: String) -> Module? {
             // A module with a matching ID must not determine a quiz's filename.
             id == "questions" ? Module(id: id, type: .book, name: "Other", filePath: "other.lamp") : nil

@@ -25,7 +25,11 @@ class PlanMetaData {
         self.init(id: id, plan: plan, date: date, userSettings: UserDatabase.shared.getSettings())
     }
 
-    init(id: String, plan: Plan, date: Date, userSettings: UserSettings) {
+    init(
+        id: String, plan: Plan, date: Date, userSettings: UserSettings,
+        translations: TranslationDatabase = .shared,
+        readDay: (String, Int) throws -> PlanDay? = ReadingPlanLibrary.planDay
+    ) {
         var readingTimeAcc: Int = 0
         var readingMetaDataInit: [ReadingMetaData] = []
         var allResolved = true
@@ -35,7 +39,7 @@ class PlanMetaData {
         let dayNum = plan.getPlanDay(date: date)
 
         // From the bundled database, or the user's for a plan they added or made.
-        guard let planDay = try? ReadingPlanLibrary.planDay(planId: plan.id, day: dayNum) else {
+        guard let planDay = try? readDay(plan.id, dayNum) else {
             self.description = ""
             self.readingTime = 0
             // A plan can legitimately lack this day; a database that has not
@@ -47,7 +51,7 @@ class PlanMetaData {
         self.description = planDay.getReadingsDescription()
         let readings = planDay.readings
 
-        let translationId = userSettings.readerTranslation
+        let translationId = translations.held(userSettings.readerTranslationId)
 
         for (index, reading) in readings.enumerated() {
             let sv = reading.sv
@@ -59,7 +63,7 @@ class PlanMetaData {
             // A throw here means the translation database could not be read,
             // not that the reading is empty: `.unresolved` keeps the two apart
             // so neither the cards nor `PlanView`'s cache mistake it for zero.
-            let stats = (try? TranslationDatabase.shared.getVerseRangeStats(
+            let stats = (try? translations.getVerseRangeStats(
                 translationId: translationId,
                 startRef: sv,
                 endRef: ev
@@ -161,16 +165,16 @@ class PlansMetaData {
 ///
 /// Building one entry queries the bundled database once per reading, and the
 /// same day gets rebuilt constantly — stepping back and forth through dates, and
-/// the widget payload covering a 30-day window. Everything that can change the
-/// result is part of the key, so entries never need explicit invalidation.
-final class PlanMetaDataCache {
+/// the widget payload covering a 30-day window. A translation can be
+/// replaced under the same ID, even while an entry is being built.
+final class PlanMetaDataCache: @unchecked Sendable {
     static let shared = PlanMetaDataCache()
 
     private struct Key: Hashable {
         let planId: LampExactID
         let dayNum: Int
         let year: Int
-        let translationId: String
+        let translationId: LampExactID
         let wpm: Double
     }
 
@@ -178,20 +182,24 @@ final class PlanMetaDataCache {
     /// Insertion order, for cheap FIFO eviction.
     private var insertionOrder: [Key] = []
     private let lock = NSLock()
+    private var generation = 0
     private let limit = 400
 
-    private init() {}
-
-    func metaData(for plan: Plan, date: Date, userSettings: UserSettings) -> PlanMetaData {
+    func metaData(
+        for plan: Plan, date: Date, userSettings: UserSettings,
+        translations: TranslationDatabase = .shared,
+        readDay: (String, Int) throws -> PlanDay? = ReadingPlanLibrary.planDay
+    ) -> PlanMetaData {
         let key = Key(
             planId: LampExactID(plan.id),
             dayNum: plan.getPlanDay(date: date),
             year: Calendar.iso8601.component(.year, from: date),
-            translationId: userSettings.readerTranslation,
+            translationId: LampExactID(translations.held(userSettings.readerTranslationId)),
             wpm: userSettings.planWpm
         )
 
         lock.lock()
+        let started = generation
         if let cached = entries[key] {
             lock.unlock()
             return cached
@@ -200,7 +208,8 @@ final class PlanMetaDataCache {
 
         // Built outside the lock: this is the expensive part, and building the
         // same entry twice is harmless.
-        let built = PlanMetaData(id: plan.id, plan: plan, date: date, userSettings: userSettings)
+        let built = PlanMetaData(id: plan.id, plan: plan, date: date, userSettings: userSettings,
+                                 translations: translations, readDay: readDay)
 
         // Never memoise a build whose databases could not be read: the key
         // cannot change afterwards, so a cached failure would survive every
@@ -208,7 +217,7 @@ final class PlanMetaDataCache {
         guard built.isFullyResolved else { return built }
 
         lock.lock()
-        if entries[key] == nil {
+        if started == generation, entries[key] == nil {
             entries[key] = built
             insertionOrder.append(key)
             while insertionOrder.count > limit {
@@ -228,10 +237,11 @@ final class PlanMetaDataCache {
     /// naming it, shows no counts until it is rebuilt.
     func invalidate(translationID: String?) {
         lock.lock()
+        generation &+= 1
         entries.removeAll()
         insertionOrder.removeAll()
         lock.unlock()
-        TranslationDatabase.shared.forgetCoverage()
+        if self === Self.shared { TranslationDatabase.shared.forgetCoverage() }
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: .translationsDidChange, object: translationID)
         }

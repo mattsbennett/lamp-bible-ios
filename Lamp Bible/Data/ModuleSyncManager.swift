@@ -116,7 +116,7 @@ class ModuleSyncManager: ObservableObject {
         SyncCoordinator.shared.activeStorage
     }
 
-    private let database: ModuleDatabase
+    let database: ModuleDatabase
     private let moduleMedia: ModuleMediaStorage
 
     /// One pass at a time, archive or library.
@@ -438,18 +438,30 @@ class ModuleSyncManager: ObservableObject {
     }
 
     func translationImportLibrary() throws -> TranslationImportLibrary {
-        let imported = try database.getAllTranslations(bundledOnly: false)
+        let reads = database.translations
+        // A listed translation can be repaired even without a readable summary.
+        let unreadable: [String]
+        if let catalog = reads.catalog {
+            guard let unavailable = catalog.unavailable, BundledModuleDatabase.shared.isReady else {
+                throw PhoneLibrary.ReadError.unresolved
+            }
+            unreadable = unavailable.map(\.string)
+        } else {
+            unreadable = []
+        }
+        let fallbacks = unreadable.map { ($0, $0) }
+        let imported = try reads.getAllTranslations()
         let bundled = try BundledModuleDatabase.shared.getAllTranslations()
         let moduleIDs = try database.registry.allIDs()
         let translations = bundled + imported
         return TranslationImportLibrary(
-            replaceableTranslationIDs: Set(imported.map(\.id)),
+            replaceableTranslationIDs: Set(imported.map(\.id)).union(unreadable),
             otherModuleIDs: Set(bundled.map(\.id) + moduleIDs),
             abbreviationsByTranslationID: Dictionary(
-                translations.map { ($0.id, $0.abbreviation) }, uniquingKeysWith: { first, _ in first }
+                translations.map { ($0.id, $0.abbreviation) } + fallbacks, uniquingKeysWith: { first, _ in first }
             ),
             namesByTranslationID: Dictionary(
-                translations.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first }
+                translations.map { ($0.id, $0.name) } + fallbacks, uniquingKeysWith: { first, _ in first }
             )
         )
     }
@@ -676,6 +688,15 @@ class ModuleSyncManager: ObservableObject {
             let content = try LampPortableModuleInspector.inspect(databaseAt: tempURL)
             let conflict: Bool
             do {
+                if type == .translation, !forSync {
+                    let catalog = database.phone.translationCatalog()
+                    guard catalog.unavailable != nil else { throw PhoneLibrary.ReadError.unresolved }
+                    // A listed but unreadable ID is a replacement. An unlisted
+                    // database must not be overwritten.
+                    if case .unknown = catalog.entry(LampExactID(fileInfo.id)) {
+                        throw PhoneLibrary.ReadError.unresolved
+                    }
+                }
                 conflict = try database.checkForAnotherKind(id: fileInfo.id, than: type, claims: claims)
             } catch {
                 throw ModuleSyncError.importFailed("The library could not be read. Please try again.")
@@ -749,6 +770,9 @@ class ModuleSyncManager: ObservableObject {
             await pass.didInstall(type, id: fileInfo.id)
         } else if claimed {
             await database.phone.refreshAfterChange()
+            if type == .translation {
+                database.phone.planMetadata.invalidate(translationID: fileInfo.id)
+            }
         }
         print("Imported \(type.rawValue) module \(fileInfo.id) from SQLite")
 
@@ -2332,16 +2356,12 @@ class ModuleSyncManager: ObservableObject {
         )
 
         guard database.isAppDatabase else { return carried.report }
-        // A claimed module has a file the next pass will send. Only the
-        // old store needs to publish while the picked copy is still here.
-        if database.isClaimed(document.type) {
-            await scheduleLibraryPass()
-        } else if let endpoint = libraryEndpoint(for: await getStorage()), await LibrarySyncPass.isInUse(at: endpoint) {
-            let published = try Self.libraryCopy(of: snapshot, carried: carried, in: folder)
-            let compressedData = try Data(contentsOf: published, options: .mappedIfSafe)
-            try await publishImportedFile(
-                compressedData, type: document.type, moduleId: document.id, fileName: fileName, to: endpoint
-            )
+        if let endpoint = libraryEndpoint(for: await getStorage()), await LibrarySyncPass.isInUse(at: endpoint) {
+            try await publishImportedFile(type: document.type, moduleId: document.id, fileName: fileName, to: endpoint) {
+                let published = try Self.libraryCopy(of: snapshot, carried: carried, in: folder)
+                return try Data(contentsOf: published, options: .mappedIfSafe)
+            }
+            await LibrarySyncPass.schedule(on: endpoint)
         }
 
         print("[ModuleSyncManager] Imported module from file: \(document.id)")

@@ -747,6 +747,215 @@ final class LibraryConversionTests: XCTestCase {
         try await quiet(store, server)
     }
 
+    private let translationPath = "Translations/HEB1.lamp"
+
+    private func claimedTranslation() async throws -> (ModuleDatabase, LibraryServer, LibraryConversion.Server) {
+        let (store, server, evidence) = try await agreed()
+        await conversion(store, kind: .translation).run(evidence)
+        XCTAssertTrue(store.isClaimed(.translation))
+        return (store, server, evidence)
+    }
+
+    private func replacementTranslation(in store: ModuleDatabase) throws -> URL {
+        let json = """
+            {"meta":{"schemaVersion":"1.0","type":"translation","id":"HEB1","name":"Revised Genesis",
+             "abbreviation":"HEB1","language":"en"},
+             "books":[{"number":1,"id":"Gen","name":"Genesis","testament":"OT","chapters":[
+             {"chapter":1,"verses":[{"v":1,"content":"One word"},{"v":2,"content":"Another"}]}]}]}
+            """
+        return try LampModuleCompiler().compile(
+            data: Data(json.utf8), sourceFilename: "HEB1.json",
+            destinationURL: store.documentsURL.appendingPathComponent("HEB1.lamp")
+        ).outputURL
+    }
+
+    // Count the ID-specific notice separately from catalog membership
+    // announcements. Drain the main queue only after the operation returns.
+    private func translationNotices(during work: () async throws -> Void) async throws -> Int {
+        await MainActor.run {}
+        let count = OSAllocatedUnfairLock(initialState: 0)
+        let token = NotificationCenter.default.addObserver(forName: .translationsDidChange, object: nil, queue: nil) { notice in
+            guard let id = notice.object as? String, LampExactID.same(id, "HEB1") else { return }
+            XCTAssertTrue(Thread.isMainThread)
+            count.withLock { $0 += 1 }
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+        try await work()
+        return await MainActor.run { count.withLock { $0 } }
+    }
+
+    func testClaimedTranslationReplacementRefreshesReaderAndPlan() async throws {
+        let (store, server, evidence) = try await claimedTranslation()
+        let reader = TranslationDatabase(userDb: store)
+        let plan = try XCTUnwrap(store.plans.getPlan(id: "start"))
+        let date = try XCTUnwrap(Calendar.iso8601.date(from: DateComponents(year: 2026, month: 1, day: 1)))
+        var settings = UserSettings()
+        settings.readerTranslationId = "HEB1"
+        settings.planWpm = 1
+        func metadata() -> PlanMetaData {
+            store.phone.planMetadata.metaData(for: plan, date: date, userSettings: settings,
+                                              translations: reader, readDay: store.plans.getPlanDay)
+        }
+        // A build crossing an invalidation must not refill the cache.
+        let interrupted = store.phone.planMetadata.metaData(
+            for: plan, date: date, userSettings: settings, translations: reader
+        ) { id, day in
+            store.phone.planMetadata.invalidate(translationID: "HEB1")
+            return try store.plans.getPlanDay(planId: id, day: day)
+        }
+        let before = metadata()
+        XCTAssertTrue(interrupted.isFullyResolved)
+        XCTAssertFalse(interrupted === before)
+        XCTAssertTrue(before.isFullyResolved)
+        XCTAssertEqual(before.readingTime, 3)
+        XCTAssertTrue(before === metadata())
+        XCTAssertEqual(try reader.getVerseNumbers(translationId: "HEB1", book: 1, chapter: 1), [1])
+        let bytes = try Data(contentsOf: replacementTranslation(in: store))
+        let revision = await server.seed(translationPath, bytes)
+        _ = try await recordReplacement(revision, at: translationPath, in: evidence.storage)
+        let notices = try await translationNotices {
+            let report = try await runPass(store, server)
+            XCTAssertEqual(report.broughtDown, [translationPath])
+            XCTAssertEqual(report.sent, [])
+        }
+        XCTAssertEqual(notices, 1)
+        XCTAssertEqual(try reader.getTranslation(id: "HEB1")?.name, "Revised Genesis")
+        XCTAssertEqual(try reader.getVerseNumbers(translationId: "HEB1", book: 1, chapter: 1), [1, 2])
+        XCTAssertEqual(try reader.getVerse(translationId: "HEB1", ref: 1_001_001)?.text, "One word")
+        XCTAssertEqual(metadata().readingTime, 2)
+        XCTAssertEqual(try store.syncFileRecord(source: source, path: translationPath)?.lastRevision, revision)
+        try await quiet(store, server)
+    }
+
+    func testClaimedTranslationOnlyTombstoneRemovesAndNotifies() async throws {
+        let (store, server, _) = try await claimedTranslation()
+        let reader = TranslationDatabase(userDb: store)
+        let original = await server.file(translationPath)
+        try await server.delete(translationPath, condition: .unconditional)
+        let missing = try await translationNotices {
+            let report = try await runPass(store, server)
+            XCTAssertEqual(report.missing, [translationPath: .notOnServer])
+            XCTAssertEqual(report.deletedHere, [])
+        }
+        XCTAssertEqual(missing, 0)
+        XCTAssertNotNil(try reader.getTranslation(id: "HEB1"))
+        await server.restore(translationPath, try XCTUnwrap(original))
+        try await tombstone(translationPath, on: server)
+        let removed = try await translationNotices {
+            let report = try await runPass(store, server)
+            XCTAssertEqual(report.deletedHere, [translationPath])
+        }
+        XCTAssertEqual(removed, 1)
+        XCTAssertNil(try reader.getTranslation(id: "HEB1"))
+        XCTAssertFalse(try store.phone.library.installedDatabaseExists(moduleID: "HEB1"))
+        XCTAssertNotNil(try store.getTranslation(id: "HEB1"))
+        XCTAssertNil(try store.syncFileRecord(source: source, path: translationPath))
+        try await quiet(store, server)
+    }
+
+    func testClaimedTranslationHandReplacementUploadsOnce() async throws {
+        let (store, server, _) = try await claimedTranslation()
+        let old = try XCTUnwrap(store.getTranslation(id: "HEB1"))
+        let picked = try replacementTranslation(in: store)
+        let bytes = try Data(contentsOf: picked)
+        let manager = ModuleSyncManager.forPass(in: store)
+        let notices = try await translationNotices {
+            try await manager.importModuleFromFile(url: picked, moduleType: .translation)
+        }
+        XCTAssertEqual(notices, 1)
+        XCTAssertEqual(try manager.translationImportLibrary().namesByTranslationID["HEB1"], "Revised Genesis")
+        // Fixtures keep automatic sync off. Exercise the publication step
+        // against just this server, without scheduling a background pass.
+        try await manager.publishImportedFile(type: .translation, moduleId: "HEB1", fileName: "HEB1.lamp",
+                                              to: LibraryServerStorage(server: server)) {
+            XCTFail("A claimed import must leave publication to the pass")
+            return bytes
+        }
+        let before = await server.file(translationPath)
+        XCTAssertNotEqual(before?.data, bytes)
+        let report = try await runPass(store, server)
+        XCTAssertEqual(report.sent, [translationPath])
+        let attempts = await server.attempts.filter { $0 == translationPath }
+        XCTAssertEqual(attempts, [translationPath])
+        let uploaded = await server.file(translationPath)
+        XCTAssertEqual(uploaded?.data, bytes)
+        XCTAssertEqual(try store.getTranslation(id: "HEB1")?.fileHash, old.fileHash)
+        XCTAssertEqual(try store.getTranslation(id: "HEB1")?.name, old.name)
+        let repeated = try await translationNotices { try await quiet(store, server) }
+        XCTAssertEqual(repeated, 0)
+        let removed = try await translationNotices {
+            try await store.phone.remove(moduleID: "HEB1", kind: .translation)
+        }
+        XCTAssertEqual(removed, 1)
+        XCTAssertFalse(try manager.translationImportLibrary().replaceableTranslationIDs.contains("HEB1"))
+    }
+
+    private func makeTranslationUnreadable(in store: ModuleDatabase) async throws {
+        let files = try store.phone.installedModules()
+        let database = try XCTUnwrap(store.phone.library.installedDatabaseURL(moduleID: "HEB1"))
+        try Data("broken database".utf8).write(to: database, options: .atomic)
+        try await store.phone.load { files }
+        guard case .unreadable = store.phone.translationCatalog().entry(LampExactID("HEB1")) else {
+            return XCTFail("Expected a listed translation with an unreadable summary")
+        }
+    }
+
+    func testTranslationImportOffersUnreadableReplacement() async throws {
+        let (store, _, _) = try await claimedTranslation()
+        try await makeTranslationUnreadable(in: store)
+        let review = try ModuleSyncManager.forPass(in: store).translationImportLibrary()
+        XCTAssertTrue(review.replaceableTranslationIDs.contains("HEB1"))
+        XCTAssertEqual(review.namesByTranslationID["HEB1"], "HEB1")
+        XCTAssertEqual(review.abbreviationsByTranslationID["HEB1"], "HEB1")
+    }
+
+    func testHandImportRepairsUnreadableTranslation() async throws {
+        let (store, _, _) = try await claimedTranslation()
+        try await makeTranslationUnreadable(in: store)
+        let file = try replacementTranslation(in: store)
+        try await ModuleSyncManager.forPass(in: store).importModuleFromFile(url: file, moduleType: .translation)
+        XCTAssertEqual(try store.translations.getTranslation(id: "HEB1")?.name, "Revised Genesis")
+    }
+
+    func testTranslationImportRefusesMissingListingAndUnknownID() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let manager = ModuleSyncManager.forPass(in: store)
+        let file = try replacementTranslation(in: store)
+        _ = try await store.phone.library.install(from: file)
+        try store.write { try store.recordClaim(.translation, in: $0) }
+        XCTAssertThrowsError(try manager.translationImportLibrary()) {
+            XCTAssertEqual($0 as? PhoneLibrary.ReadError, .unresolved)
+        }
+        try await store.phone.load()
+        let review = try manager.translationImportLibrary()
+        XCTAssertEqual(review.replaceableTranslationIDs, ["HEB1"])
+        XCTAssertTrue(review.otherModuleIDs.contains("BSB"))
+        XCTAssertEqual(review.namesByTranslationID["HEB1"], "Revised Genesis")
+
+        // Even a published list can omit an existing database. Recheck
+        // that exact ID before letting a hand import write over it.
+        try await store.phone.load { [] }
+        do {
+            try await manager.importModuleFromFile(url: file, moduleType: .translation)
+            XCTFail("Replaced an unlisted translation")
+        } catch ModuleSyncError.importFailed(let message) {
+            XCTAssertTrue(message.contains("could not be read"), message)
+        }
+    }
+
+    func testTranslationSharingUsesTheClaimedFileName() async throws {
+        let (store, server, _) = try await claimedTranslation()
+        var retired = try XCTUnwrap(store.getTranslation(id: "HEB1"))
+        retired.filePath = "old.lamp"
+        try store.saveTranslation(retired)
+        let library = ModuleSharing.Library(store: LibraryServerStorage(server: server),
+                                            recorded: ["Translations/old.lamp", translationPath],
+                                            installed: store.registry, folder: store.documentsURL)
+        XCTAssertEqual(try library.path(moduleID: "HEB1", type: .translation, name: retired.name), translationPath)
+        try await makeTranslationUnreadable(in: store)
+        XCTAssertEqual(try library.path(moduleID: "HEB1", type: .translation, name: retired.name), translationPath)
+    }
+
     func testClaimedHandImportPublishesOnPassAndHandRemovalTombstonesIt() async throws {
         let (store, server, evidence) = try await agreed()
         await conversion(store).run(evidence)

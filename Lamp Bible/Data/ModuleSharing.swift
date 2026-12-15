@@ -154,7 +154,7 @@ enum ModuleSharing {
     }
 
     protocol InstalledFiles {
-        func getAllTranslations(bundledOnly: Bool?) throws -> [TranslationModule]
+        func translationFilePath(id: String) throws -> String?
         func installedPlanFiles() throws -> [(id: String, filePath: String, fileHash: String?)]
         func getModule(id: String) throws -> Module?
     }
@@ -169,8 +169,7 @@ enum ModuleSharing {
             let fileName: String?
             switch type {
             case .translation:
-                fileName = try installed.getAllTranslations(bundledOnly: false)
-                    .first { LampExactID.same($0.id, moduleID) }?.filePath
+                fileName = try installed.translationFilePath(id: moduleID)
             case .plan:
                 fileName = try installed.installedPlanFiles().first { LampExactID.same($0.id, moduleID) }?.filePath
             case .quiz:
@@ -449,8 +448,11 @@ enum ModuleSharing {
 }
 
 extension ModuleRegistry: ModuleSharing.InstalledFiles {
-    func getAllTranslations(bundledOnly: Bool?) throws -> [TranslationModule] {
-        try database.getAllTranslations(bundledOnly: bundledOnly)
+    func translationFilePath(id: String) throws -> String? {
+        let reads = database.translations
+        // Library.path falls back to the claimed filename, <id>.lamp.
+        if reads.claimed { return try? reads.getTranslation(id: id)?.filePath }
+        return try reads.getAllTranslations().first { LampExactID.same($0.id, id) }?.filePath
     }
 
     func installedPlanFiles() throws -> [(id: String, filePath: String, fileHash: String?)] {
