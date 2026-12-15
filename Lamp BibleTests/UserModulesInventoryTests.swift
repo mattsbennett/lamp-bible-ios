@@ -94,7 +94,7 @@ enum UserModulesInventory {
             "personal_sync_ledger": .userData("personal_sync_ledger"),
 
             "sync_file_records": .file(".lamp-sync-file-records.json", dropping: [
-                "updated_at": "Local bookkeeping. Core keeps the digest and both revisions by source and path."
+                "updated_at": "Local bookkeeping. Core keeps the digest, revisions and offers by source and path."
             ]),
             "sync_pending_manifest_changes": .undecided("""
                 .lamp-sync-removed-modules.json records removal times by path. It lacks
@@ -442,8 +442,8 @@ final class UserModulesInventoryTests: XCTestCase {
                 case .file(let name, let dropped):
                     XCTAssertEqual(table, "sync_file_records")
                     XCTAssertEqual(name, LampSyncFileRecords.filename)
-                    // sources[source].files[path] holds uploadedDigest, installedRevision and pendingRevision.
-                    try checkColumns(["source", "path", "uploaded_digest", "last_revision", "pending_revision"],
+                    // sources[source].files[path] holds the digest, both revisions and the offers.
+                    try checkColumns(["source", "path", "uploaded_digest", "last_revision", "pending_revision", "offered"],
                                      except: dropped, in: name)
                 case .undecided, .stays, .dropped:
                     break
