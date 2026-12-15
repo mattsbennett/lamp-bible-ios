@@ -59,8 +59,19 @@ struct PersonalConversionDryRun {
             flattenedFootnotes += result.flattenedFootnotes
             richSummary += result.richSummary
             searchTextChanged += result.searchTextChanged
+            includeDifferences(result)
+        }
+
+        // A pending copy can block the move, but isn't a held writing.
+        mutating func includeDifferences(_ result: Result) {
             differingColumns.formUnion(result.differingColumns)
             for (key, count) in result.differences { add(key, count) }
+        }
+
+        mutating func refuseLosses() {
+            add(.notKept, losses)
+            if richSummary > 0 { differingColumns.insert("summary_json") }
+            if flattenedFootnotes + markdownFootnotes > 0 { differingColumns.insert("footnotes_json") }
         }
 
         func fields(for kind: ModuleType) -> String {
@@ -145,7 +156,7 @@ struct PersonalConversionDryRun {
                         let root = folder.appendingPathComponent(scan.kind.rawValue + "/Library")
                         return try await PersonalConversion(
                             database: database, library: LampLibrary(rootURL: root), dryRun: true, afterStage: afterStage
-                        ).compare(scan, exporter: exporter, folder: folder)
+                        ).compare(scan, exporter: exporter, folder: folder).report
                     }
                     group.addTask {
                         try await sleep(now().duration(to: deadline))
@@ -287,7 +298,7 @@ struct PersonalConversion {
 
     func compare(
         _ scan: Scan.Report, exporter: ModuleSyncManager, folder: URL, snapshot: Snapshot? = nil
-    ) async throws -> Report {
+    ) async throws -> (report: Report, fingerprint: LibraryFingerprint) {
         try Task.checkCancellation()
         let kind = scan.kind
         let backup = folder.appendingPathComponent(kind.rawValue, isDirectory: true)
@@ -405,23 +416,52 @@ struct PersonalConversion {
             }
             // The projection measures these changes even when all the
             // flattened words match. Only a rehearsal can accept them.
-            if !dryRun {
-                export.result.add(.notKept, export.result.losses)
-                if export.result.richSummary > 0 { export.result.differingColumns.insert("summary_json") }
-                if export.result.flattenedFootnotes + export.result.markdownFootnotes > 0 {
-                    export.result.differingColumns.insert("footnotes_json")
-                }
-            }
+            if !dryRun { export.result.refuseLosses() }
             if try database.devotionalCollectionChanges(moduleID: id) != export.changes {
                 export.result.add(.changedDuringRead)
             }
             report.modules.append((id, export.result))
         }
         report.unassigned.add(.ledger, remaining.count)
-        try readOnly(root.appendingPathComponent("UserData.sqlite")) {
-            try Self.checkCoverage($0, kind: kind, exports: exports, result: &report.unassigned)
+        let fingerprint = try readOnly(root.appendingPathComponent("UserData.sqlite")) { db in
+            try Self.checkCoverage(db, kind: kind, exports: exports, result: &report.unassigned)
+            return try LibraryFingerprint(kind, in: db)
         }
-        return report
+        return (report, fingerprint)
+    }
+
+    func libraryFingerprint(_ kind: ModuleType) throws -> LibraryFingerprint {
+        try readOnly(library.rootURL.appendingPathComponent("UserData.sqlite")) { try LibraryFingerprint(kind, in: $0) }
+    }
+
+    // Read in the coverage snapshot and again inside the claim. Tables
+    // without revision triggers only expose changes to count or last rowid.
+    struct LibraryFingerprint: Equatable {
+        private var revisions: [Int64?] = []
+        private var tables: [Bounds] = []
+
+        private struct Bounds: Equatable, FetchableRecord, Decodable {
+            let count: Int64
+            let last: Int64?
+        }
+
+        init(_ kind: ModuleType, in db: Database) throws {
+            func bounds(_ table: String, kinds: [String] = []) throws -> Bounds {
+                let filter = kinds.isEmpty ? "" : " WHERE kind IN (\(kinds.map { _ in "?" }.joined(separator: ",")))"
+                return try Bounds.fetchOne(db, sql: "SELECT COUNT(*) AS count, MAX(rowid) AS last FROM \(table)\(filter)",
+                                           arguments: StatementArguments(kinds))!
+            }
+            if kind == .highlights {
+                tables = try [bounds("highlights"), bounds("highlight_themes"), bounds("highlight_sets")]
+            } else {
+                let conflict: LampSyncConflict.Kind = kind == .notes ? .note : .devotional
+                revisions = try [conflict.rawValue, "editable_module"].map {
+                    try Int64.fetchOne(db, sql: "SELECT revision FROM personal_revisions WHERE kind = ?", arguments: [$0])
+                }
+                tables = try [bounds("sync_conflicts", kinds: [conflict.rawValue])]
+            }
+            tables.append(try bounds("personal_sync_ledger", kinds: Scan.ledgerKinds(kind).map(\.rawValue)))
+        }
     }
 
     private func conflicts(
@@ -772,43 +812,45 @@ private extension PersonalConversion {
                 continue
             }
             let id = LampSyncConflict.identifier(kind: notes ? .note : .devotional, itemKey: key.string)
-            let archive: Data
-            var undated = Set<String>()
-            switch try await library.syncConflictCopies(id: id) {
-            case .note(_, let copy) where notes && LampExactID.same(copy.moduleID, export.owner):
-                archive = try LampPersonalNotesFile.archive([copy], moduleID: export.module.id)
-            case .devotional(_, let copy) where !notes && LampExactID.same(copy.moduleID, export.owner):
-                if copy.created == nil { undated.insert("created") }
-                if copy.lastModified == nil { undated.insert("last_modified") }
-                do {
+            var result = Result()
+            do {
+                let archive: Data
+                var undated = Set<String>()
+                switch try await library.syncConflictCopies(id: id) {
+                case .note(_, let copy) where notes && LampExactID.same(copy.moduleID, export.owner):
+                    archive = try LampPersonalNotesFile.archive([copy], moduleID: export.module.id)
+                case .devotional(_, let copy) where !notes && LampExactID.same(copy.moduleID, export.owner):
+                    if copy.created == nil { undated.insert("created") }
+                    if copy.lastModified == nil { undated.insert("last_modified") }
                     archive = try LampPersonalWritingFile.archive(
                         [copy], moduleID: export.module.id, normalizingMediaIn: library.rootURL
                     )
-                } catch LampWebDAVCompatibilityError.missingDevotionalMedia {
+                default:
                     export.result.add(.conflictCopy)
-                    export.result.add(.refused)
                     continue
                 }
-            default:
+                try await LampSyncScratchFile.with { file in
+                    try archive.write(to: file)
+                    try readOnly(unpack(file)) { db in
+                        guard let copy = try Row.fetchOne(db, sql: "SELECT * FROM \(table)") else {
+                            result.add(.item)
+                            return
+                        }
+                        try Self.compare(row, copy, table: table, role: export.role, renamedAt: nil,
+                                         undated: undated, result: &result)
+                    }
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try Task.checkCancellation()
                 export.result.add(.conflictCopy)
+                export.result.add(.refused)
                 continue
             }
-            var result = Result()
-            try await LampSyncScratchFile.with { file in
-                try archive.write(to: file)
-                try readOnly(unpack(file)) { db in
-                    guard let copy = try Row.fetchOne(db, sql: "SELECT * FROM \(table)") else {
-                        result.add(.item)
-                        return
-                    }
-                    try Self.compare(row, copy, table: table, role: export.role, renamedAt: nil,
-                                     undated: undated, result: &result)
-                }
-            }
-            if !result.differences.isEmpty || (!dryRun && result.losses > 0) {
-                result.add(.conflictCopy)
-            }
-            export.result.include(result)
+            if !dryRun { result.refuseLosses() }
+            if !result.differences.isEmpty { result.add(.conflictCopy) }
+            export.result.includeDifferences(result)
         }
         export.result.add(.conflictCopy, expected.count)
     }
