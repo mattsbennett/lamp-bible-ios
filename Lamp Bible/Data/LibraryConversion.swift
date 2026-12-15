@@ -136,6 +136,7 @@ struct LibraryConversion {
 
     enum Step: Equatable {
         case preflight, installed(String), staged(String), pruned, checked, beforeFlip, beforeCommit, committed, notified
+        case exported, backedUp, joined, personalStaged
         case placingMedia([String]), beforeInstall(String)
     }
 
@@ -181,6 +182,7 @@ struct LibraryConversion {
 
     private struct Note: Codable {
         var entries: [String: [Entry]] = [:]
+        var personal: [String: PersonalStage]?
         var refused: [String: [Refused]]?
 
         mutating func refuse(_ entry: Entry, kind: ModuleType, reason: Refusal) {
@@ -425,6 +427,10 @@ struct LibraryConversion {
             logProgress(.init(publicText: "Library conversion \(kind.rawValue) resting: seconds=\(remaining)"))
         }
         var note = try load()
+        if PersonalConversionPreflight.kinds.contains(kind) {
+            guard remaining == nil else { return }
+            return try await convertPersonal(kind, server: server, note: &note, progress: progress)
+        }
         let refusals = note.refused?[kind.rawValue]?.filter {
             $0.endpoint == key && $0.checkVersion == Refused.currentVersion
         } ?? []
@@ -844,28 +850,36 @@ struct LibraryConversion {
     }
 
     private func flip(_ kind: ModuleType, _ staged: [Entry], source: String?, generation: UUID) throws {
+        try claim(kind, paths: staged.map(\.path), source: source, generation: generation) { db, records in
+            guard try ConversionInventory.matches(kind, staged.map { LampExactID($0.id) }, in: db) else { throw Failure.changed }
+            for entry in staged {
+                if let source, let records {
+                    let record = records.record(entry.path, in: source)
+                    guard (record != nil) == entry.recorded, record?.pendingRevision == nil,
+                          LampExactID.same(record?.installedRevision, entry.revision) else { throw Failure.changed }
+                }
+                guard try ConversionInventory.fingerprint(kind, id: entry.id, in: db) == entry.fingerprint else { throw Failure.changed }
+                try rebase(entry.path, digest: entry.digest, in: db)
+            }
+        }
+    }
+
+    private func claim(
+        _ kind: ModuleType, paths: [String], source: String?, generation: UUID,
+        verify: (Database, LampSyncFileRecords?) throws -> Void
+    ) throws {
         try database.writeWithoutTransaction { db in
             try db.inTransaction(.immediate) {
                 guard database.generation == generation,
-                      try LibraryConversionPreflight.blockers(in: db, source: source).isEmpty,
-                      try ConversionInventory.matches(kind, staged.map { LampExactID($0.id) }, in: db) else { throw Failure.changed }
-                try requireExactRecords(staged.map(\.path), in: db)
-                if let source {
-                    let records = try ModuleDatabase.libraryRecords(source: source, in: db)
+                      try LibraryConversionPreflight.blockers(in: db, source: source).isEmpty else { throw Failure.changed }
+                try requireExactRecords(paths, in: db)
+                let records = try source.map { try ModuleDatabase.libraryRecords(source: $0, in: db) }
+                if let source, let records {
                     guard !LibrarySyncPass.hasUnsentDocuments(source: source, database: database, records: records),
                           !LibrarySyncPass.hasUnsentReviews(source: source, database: database, records: records)
                     else { throw Failure.changed }
-                    for entry in staged {
-                        let record = records.record(entry.path, in: source)
-                        guard (record != nil) == entry.recorded, record?.pendingRevision == nil,
-                              LampExactID.same(record?.installedRevision, entry.revision)
-                        else { throw Failure.changed }
-                    }
                 }
-                for entry in staged {
-                    guard try ConversionInventory.fingerprint(kind, id: entry.id, in: db) == entry.fingerprint else { throw Failure.changed }
-                    try rebase(entry.path, digest: entry.digest, in: db)
-                }
+                try verify(db, records)
                 try database.recordClaim(kind, in: db)
                 try hook(.beforeCommit)
                 // Settings live in the personal database. Check as late as
@@ -876,5 +890,215 @@ struct LibraryConversion {
                 return .commit
             }
         }
+    }
+}
+
+private extension LibraryConversion {
+    private struct PersonalStage: Codable {
+        let owner: LampFileIdentity
+        let destination: LampFileIdentity
+
+        func belongs(to other: Self) -> Bool {
+            owner.place == other.owner.place && destination.place == other.destination.place
+        }
+    }
+
+    private func convertPersonal(
+        _ kind: ModuleType, server: Server?, note: inout Note, progress: Progress
+    ) async throws {
+        let source = server?.source
+        let key = source.map(endpoint)
+        let generation = database.generation
+        let snapshot = try database.read { try PersonalConversion.Snapshot(kind, in: $0) }
+        let inputs = try LibraryConversionPreflight.Inputs(database, source: source)
+        guard let scan = try PersonalConversionPreflight.read(database, inputs: inputs, kind: kind).first
+        else { throw Failure.unsupported }
+        func block(_ reason: String, id: String? = nil) throws -> Never {
+            logBlocker(.init(publicText: "Library conversion \(kind.rawValue) blocked: \(reason)", moduleID: id))
+            throw Failure.blocked
+        }
+        if let reason = scan.blockers.first {
+            let owner = scan.modules.first { $0.counts.keys.contains { $0.rawValue == reason } }
+            try block(reason, id: owner?.id)
+        }
+        // The pass exporter always writes is_editable = 1. Installing
+        // that file would silently make a read-only module editable.
+        if kind != .highlights, let file = scan.modules.first(where: { $0.role == .readOnly }) {
+            try block("readOnly", id: file.id)
+        }
+        let ids = Set(scan.modules.map { LampExactID($0.id) })
+        guard ids.count == scan.modules.count, ids == Set(snapshot.changes.keys) else { throw Failure.changed }
+        let installed = try await library.installedModuleFiles()
+        let folded = Set(ids.map { LampBookMediaFiles.fileSystemKey($0.string) })
+        if let file = installed.first(where: {
+            $0.module.kind == kind || folded.contains(LampBookMediaFiles.fileSystemKey($0.module.id))
+        }) { try block("libraryOnly", id: file.module.id) }
+
+        let paths = try scan.modules.map { try LampSyncFolderLayout.modulePath(kind: .init(kind), moduleID: $0.id) }
+        if let server {
+            for (module, path) in zip(scan.modules, paths) {
+                let entry = server.manifest.entry(at: path)
+                if entry?.isMember == false || (entry != nil && inputs.records?.record(path, in: server.source) == nil) {
+                    try block("unsettled", id: module.id)
+                }
+            }
+        }
+        try hook(.preflight)
+        try Task.checkCancellation()
+        var move = PersonalConversion(database: database, library: library, hook: hook, keepBackup: {
+            try saveBackup($0, kind: kind)
+        })
+        if let server, let records = inputs.records {
+            move.renameTimes = { exported in
+                try await renameTimes(scan, paths: paths, server: server, records: records, exported: exported)
+            }
+        }
+
+        // Opening through core ensures its schema is current. Pin both
+        // stores before writing the note that authorizes a later discard.
+        _ = try await library.editableModules()
+        let userData = library.rootURL.appendingPathComponent("UserData.sqlite")
+        let stage = PersonalStage(owner: try LampFileIdentity(regularFileAt: database.fileURL),
+                                  destination: try LampFileIdentity(regularFileAt: userData))
+        let group: LampPersonalDataKind = kind == .highlights ? .highlights : kind == .notes ? .notes : .writing
+        func discard() async throws {
+            guard note.personal?[kind.rawValue]?.belongs(to: stage) == true,
+                  database.generation == generation,
+                  try LampFileIdentity(regularFileAt: database.fileURL).place == stage.owner.place,
+                  try LampFileIdentity(regularFileAt: userData).place == stage.destination.place else { throw Failure.changed }
+            try database.read { try ModuleDatabase.requireUnclaimed(kind, in: $0) }
+            // Until the claim, this kind's entire ledger derives from the phone.
+            try await library.erasePersonalData(kinds: [group], includingLedger: true, keepingModules: false)
+        }
+        try Task.checkCancellation()
+        guard database.generation == generation else { throw Failure.changed }
+        if note.personal?[kind.rawValue]?.belongs(to: stage) == true {
+            try await discard()
+        } else if try move.hasPersonalRows(kind) {
+            try block("libraryOnly")
+        }
+        if note.personal == nil { note.personal = [:] }
+        note.personal?[kind.rawValue] = stage
+        try save(note)
+
+        let start = clock()
+        do {
+            let report = try await LampSyncScratchFile.with { file in
+                try await move.compare(scan, exporter: .forPass(in: database),
+                                       folder: file.deletingLastPathComponent(), snapshot: snapshot)
+            }
+            try hook(.checked)
+            let total = report.total
+            guard total.differences.isEmpty else {
+                try await discard()
+                let id = report.modules.first { !$0.result.differences.isEmpty }?.id
+                let message = "Library conversion \(kind.rawValue) blocked: \(total.fields(for: kind))"
+                progress.queue(.init(publicText: message, moduleID: id), to: logBlocker)
+                throw Failure.blocked
+            }
+            try hook(.beforeFlip)
+            try Task.checkCancellation()
+            try claim(kind, paths: paths, source: source, generation: generation) { db, records in
+                guard try PersonalConversion.Snapshot(kind, in: db) == snapshot,
+                      try LampFileIdentity(regularFileAt: userData).place == stage.destination.place
+                else { throw Failure.changed }
+                if let source, let records {
+                    for path in paths {
+                        let before = inputs.records?.record(path, in: source)
+                        let current = records.record(path, in: source)
+                        guard current?.pendingRevision == nil, (current == nil) == (before == nil),
+                              LampExactID.same(current?.installedRevision, before?.installedRevision)
+                        else { throw Failure.changed }
+                    }
+                }
+            }
+        } catch {
+            // A kill leaves its marker for the next attempt. Never
+            // discard from a catch that could run after commit.
+            try checkCancellation(error)
+            progress.retryAfter = try database.conversionGate.failed(kind, endpoint: key, from: start, to: clock())
+            throw error
+        }
+        database.conversionGate.staged(kind, endpoint: key)
+        try hook(.committed)
+        await notify(kind)
+        note.personal?[kind.rawValue] = nil
+        try save(note)
+        try hook(.notified)
+    }
+
+    private func saveBackup(_ folder: URL, kind: ModuleType) throws {
+        let fm = FileManager.default
+        let parent = database.documentsURL.appendingPathComponent("Set Aside", isDirectory: true)
+        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+        // UTC timestamps sort in creation order. A repeated failed compare
+        // needs another backup only if an input or the last copy changed.
+        let prefix = "Before moving \(kind.rawValue) "
+        let entries = try fm.contentsOfDirectory(at: parent, includingPropertiesForKeys: [.isDirectoryKey])
+        let newest = entries.filter {
+            $0.lastPathComponent.hasPrefix(prefix) && (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+        }.max { $0.lastPathComponent < $1.lastPathComponent }
+        if let newest, fm.contentsEqual(atPath: folder.path, andPath: newest.path) { return }
+        let format = ISO8601DateFormatter()
+        format.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let stamp = format.string(from: Date()).replacingOccurrences(of: ":", with: "-")
+        let name = prefix + stamp
+        let target = parent.appendingPathComponent(name, isDirectory: true)
+        // Keep private inputs for comparison even if someone opens or
+        // replaces a backup in Files. Never overwrite an earlier attempt.
+        try fm.copyItem(at: folder, to: target)
+    }
+
+    // Only the date of the name can come from a server. A missing date,
+    // failed listing or failed fetch leaves the editable record undated.
+    private func renameTimes(
+        _ scan: PersonalConversionPreflight.Report, paths: [String], server: Server, records: LampSyncFileRecords,
+        exported: PersonalConversion.Records
+    ) async throws -> [LampExactID: Int64] {
+        let candidates = zip(scan.modules, paths).filter { $0.0.role == .editable }
+        guard !candidates.isEmpty else { return [:] }
+        let folder = scan.kind.libraryFolder + "/"
+        let deadline = makeDeadline(from: clock(), after: .seconds(60))
+        let listing: [LampSyncRemoteEntry]
+        do {
+            listing = try await deadline.remote { try await server.storage.list(directory: folder) } ?? []
+        } catch {
+            try checkCancellation(error)
+            return [:]
+        }
+        var times: [LampExactID: Int64] = [:]
+        for (module, path) in candidates {
+            try Task.checkCancellation()
+            guard let local = exported[LampExactID(module.id)],
+                  let revision = records.record(path, in: server.source)?.installedRevision,
+                  let file = listing.first(where: { !$0.isDirectory && LampExactID.same(folder + $0.name, path) }),
+                  LampSyncConditionalWrite.namesSameRevision(file.revision ?? server.manifest.entry(at: path)?.revision, revision)
+            else { continue }
+            do {
+                times[LampExactID(module.id)] = try await LampSyncScratchFile.with { scratch -> Int64? in
+                    let archive = scratch.appendingPathExtension("lamp")
+                    guard let body = try await deadline.remote({ try await server.storage.read(path: path, into: archive) }),
+                          LampSyncConditionalWrite.namesSameRevision(body.revision, revision) else { return nil }
+                    try LampZlib.decompress(fileAt: archive, to: scratch, maximumBytes: LampZlib.largestModule)
+                    let meta = try LampPortableModuleInspector.inspect(databaseAt: scratch)
+                    guard meta.kind == scan.kind, LampExactID.same(meta.id, module.id) else { return nil }
+                    var config = Configuration()
+                    config.readonly = true
+                    let queue = try DatabaseQueue(path: scratch.path, configuration: config)
+                    return try await queue.read { db in
+                        // Match the actual export (including its default version).
+                        // IS distinguishes an absent field from an empty string.
+                        try Int64.fetchOne(db, sql: """
+                            SELECT renamed_at FROM module_meta WHERE id = ? AND typeof(renamed_at) = 'integer'
+                              AND name COLLATE BINARY IS ? AND description COLLATE BINARY IS ?
+                              AND author COLLATE BINARY IS ? AND version COLLATE BINARY IS ?
+                            """, arguments: [module.id, local.name, local.description, local.author, local.version])
+                    }
+                }
+            } catch {
+                try checkCancellation(error)
+            }
+        }
+        return times
     }
 }

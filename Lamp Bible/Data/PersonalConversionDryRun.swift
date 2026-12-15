@@ -12,8 +12,6 @@ import LampModuleKit
 struct PersonalConversionDryRun {
     typealias Scan = PersonalConversionPreflight
     typealias Line = LibraryConversionPreflight.LogLine
-    typealias Ledger = LampPersonalDeletionLedger
-
     let database: ModuleDatabase
     let reports: [Scan.Report]
     var temporaryDirectory = FileManager.default.temporaryDirectory
@@ -93,7 +91,7 @@ struct PersonalConversionDryRun {
         }
     }
 
-    private enum Failure: Error { case missingModule, invalidLedger, invalidMediaPath, missingSet, writableStore }
+    private enum Failure: Error { case writableStore }
 
     // One budget for all three kinds. Cancel immediately, then let any
     // in-flight synchronous core call return before removing its files.
@@ -134,7 +132,10 @@ struct PersonalConversionDryRun {
             do {
                 let report: Report? = try await withThrowingTaskGroup(of: Report?.self) { group in
                     group.addTask(priority: .utility) {
-                        try await compare(scan, exporter: exporter, folder: folder)
+                        let root = folder.appendingPathComponent(scan.kind.rawValue + "/Library")
+                        return try await PersonalConversion(
+                            database: database, library: LampLibrary(rootURL: root), dryRun: true, afterStage: afterStage
+                        ).compare(scan, exporter: exporter, folder: folder)
                     }
                     group.addTask {
                         try await sleep(now().duration(to: deadline))
@@ -160,6 +161,83 @@ struct PersonalConversionDryRun {
         }
         return completed
     }
+}
+
+/// The launch rehearsal and the real move use the same input archives,
+/// first-conversion imports and item comparison. The caller owns the
+/// destination and the lifetime of the private working directory.
+struct PersonalConversion {
+    typealias Scan = PersonalConversionPreflight
+    typealias Ledger = LampPersonalDeletionLedger
+    typealias Report = PersonalConversionDryRun.Report
+    typealias Result = PersonalConversionDryRun.Result
+
+    let database: ModuleDatabase
+    let library: LampLibrary
+    var dryRun = false
+    var afterStage: (ModuleType, URL) async throws -> Void = { _, _ in }
+    var hook: (LibraryConversion.Step) throws -> Void = { _ in }
+    var keepBackup: (URL) throws -> Void = { _ in }
+    typealias Records = [LampExactID: LampSyncEditableModules.ModuleRecord]
+    var renameTimes: (Records) async throws -> [LampExactID: Int64] = { _ in [:] }
+
+    enum Failure: Error { case missingModule, invalidLedger, invalidMediaPath, missingSet, readOnly }
+
+    // Take these before preflight so a change to an owner's role, sets or
+    // conflicts during the scan can't invalidate the checks we just made.
+    // Neither conflicts nor ledger-only writes advance the module counters.
+    struct Snapshot: Equatable {
+        struct Conflict: Equatable {
+            let module: LampExactID
+            let key: LampExactID
+            let payload: Data
+        }
+
+        let changes: [LampExactID: Int64]
+        fileprivate let ledger: [LedgerRow]
+        let conflicts: [Conflict]
+
+        init(_ kind: ModuleType, in db: Database) throws {
+            try ModuleDatabase.requireUnclaimed(kind, in: db)
+            let ids = try Data.fetchAll(db, sql: "SELECT CAST(id AS BLOB) FROM modules WHERE type = ?",
+                                        arguments: [kind.rawValue])
+            var counts = [LampExactID: Int64]()
+            for bytes in ids {
+                let id = String(decoding: bytes, as: UTF8.self)
+                guard !id.utf8.contains(0), id.utf8.elementsEqual(bytes) else { throw Failure.missingModule }
+                counts[LampExactID(id)] = try ModuleDatabase.collectionChanges(moduleID: id, in: db)
+            }
+            changes = counts
+            ledger = try PersonalConversion.ledgerRows(db, kinds: Scan.ledgerKinds(kind))
+            conflicts = try Row.fetchAll(db, sql: """
+                SELECT module_id, entry_key, payload FROM sync_pending_module_conflicts
+                WHERE type = ? ORDER BY module_id, entry_key
+                """, arguments: [kind.rawValue]).map {
+                Conflict(module: LampExactID($0["module_id"]), key: LampExactID($0["entry_key"]), payload: $0["payload"])
+            }
+        }
+    }
+
+    // An absent or unreadable staging note never grants permission to
+    // erase rows, even if only the ledger remains.
+    func hasPersonalRows(_ kind: ModuleType) throws -> Bool {
+        try readOnly(library.rootURL.appendingPathComponent("UserData.sqlite")) { db in
+            let kinds = Scan.ledgerKinds(kind).map(\.rawValue)
+            if try Int.fetchOne(db, sql: """
+                SELECT 1 FROM personal_sync_ledger WHERE kind IN (\(kinds.map { _ in "?" }.joined(separator: ","))) LIMIT 1
+                """, arguments: StatementArguments(kinds)) != nil { return true }
+            if kind == .highlights {
+                return try Int.fetchOne(db, sql: "SELECT 1 FROM highlight_sets LIMIT 1") != nil
+            }
+            let table = kind == .notes ? "personal_notes" : "personal_devotionals"
+            let conflict: LampSyncConflict.Kind = kind == .notes ? .note : .devotional
+            return try Int.fetchOne(db, sql: """
+                SELECT 1 FROM \(table)
+                UNION ALL SELECT 1 FROM editable_modules WHERE kind = ?
+                UNION ALL SELECT 1 FROM sync_conflicts WHERE kind = ? LIMIT 1
+                """, arguments: [kind.rawValue, conflict.rawValue]) != nil
+        }
+    }
 
     private struct Export {
         let module: Module
@@ -169,21 +247,24 @@ struct PersonalConversionDryRun {
         let cloud: URL?
         let conflicts: Int
         let before: URL
+        var renamedAt: Int64?
         var setID: String?
         var pictures: [Picture] = []
         var held: [Key: Held] = [:]
         var result = Result()
     }
 
-    private func compare(_ scan: Scan.Report, exporter: ModuleSyncManager, folder: URL) async throws -> Report {
+    func compare(
+        _ scan: Scan.Report, exporter: ModuleSyncManager, folder: URL, snapshot: Snapshot? = nil
+    ) async throws -> Report {
         try Task.checkCancellation()
         let kind = scan.kind
         let backup = folder.appendingPathComponent(kind.rawValue, isDirectory: true)
         try FileManager.default.createDirectory(at: backup, withIntermediateDirectories: false)
-        let root = backup.appendingPathComponent("Library", isDirectory: true)
-        let library = LampLibrary(rootURL: root)
+        let root = library.rootURL
         var report = Report(kind: kind)
         var exports: [Export] = []
+        var records = Records()
         for (index, owner) in scan.modules.enumerated() {
             try Task.checkCancellation()
             guard let role = owner.role, owner.counts[.invalidPath] == nil,
@@ -193,7 +274,7 @@ struct PersonalConversionDryRun {
                 report.modules.append((owner.id, result))
                 continue
             }
-            let changes = try database.devotionalCollectionChanges(moduleID: owner.id)
+            let changes = try snapshot?.changes[LampExactID(owner.id)] ?? database.devotionalCollectionChanges(moduleID: owner.id)
             guard let module = try database.registry.oldModule(id: owner.id, excluding: []), module.type == kind else {
                 throw Failure.missingModule
             }
@@ -207,15 +288,17 @@ struct PersonalConversionDryRun {
             }
             try Task.checkCancellation()
             try bytes.write(to: file)
-            let (cloud, count) = try conflicts(module, in: backup.appendingPathComponent("\(index)-cloud.lamp"))
-            let before = try unpack(file)
+            let (cloud, count) = try conflicts(module, snapshot: snapshot, in: backup.appendingPathComponent("\(index)-cloud.lamp"))
+            let before = try unpack(file, to: folder.appendingPathComponent("\(kind.rawValue)-\(index).sqlite"))
             try Task.checkCancellation()
             var export = Export(module: module, role: role, changes: changes, file: file, cloud: cloud,
                                 conflicts: count, before: before)
-            try inspect(&export, root: root)
+            try inspect(&export, root: root, records: &records)
             exports.append(export)
         }
 
+        try hook(.exported)
+        let dates = try await renameTimes(records)
         if kind == .devotional {
             // The export can also name a picture just in Markdown. Count
             // what the copy leaves behind, including folders with no owner.
@@ -230,27 +313,39 @@ struct PersonalConversionDryRun {
             }.count
         }
 
-        let rows = try database.read { try Self.ledgerRows($0, kinds: scan.ledger.map(\.kind)) }
+        let rows = try snapshot?.ledger ?? database.read { try Self.ledgerRows($0, kinds: scan.ledger.map(\.kind)) }
         try Task.checkCancellation()
         try await join(rows, into: library, backup: backup)
+        try hook(.joined)
 
         for index in exports.indices {
             try Task.checkCancellation()
             guard exports[index].result.differences[.refused] == nil else { continue }
+            let id = LampExactID(exports[index].module.id)
+            exports[index].renamedAt = LampSyncEditableModules.renameTime(dates[id])
             do {
                 try await stage(exports[index], in: library)
+                try hook(.staged(exports[index].module.id))
             } catch LampLibraryError.unsafeModuleIdentifier, LampLibraryError.reservedModuleIdentifier,
                     LampLibraryError.invalidPersonalContent("Add devotional content before saving.") {
                 exports[index].result.add(.refused)
             }
         }
+        try hook(.personalStaged)
         try await afterStage(kind, root)
         try Task.checkCancellation()
         let staged = try readOnly(root.appendingPathComponent("UserData.sqlite")) {
             try Self.ledgerRows($0, kinds: scan.ledger.map(\.kind))
         }
-        let pending = try await library.pendingSyncConflicts()
-        var conflictKeys = Set(pending.map { Key($0.kind == .note ? .note : .devotional, $0.itemKey) })
+        // pendingSyncConflicts also retires resolved conflicts, including
+        // those of other kinds. Inspect only the keys of this kind here.
+        var conflictKeys = try readOnly(root.appendingPathComponent("UserData.sqlite")) { db -> Set<Key> in
+            guard kind != .highlights else { return [] }
+            let item: LampPersonalItemKind = kind == .notes ? .note : .devotional
+            let keys = try Data.fetchAll(db, sql: "SELECT CAST(id AS BLOB) FROM sync_conflicts WHERE kind = ?",
+                                         arguments: [item.rawValue])
+            return Set(keys.map { Key(item, String(decoding: $0, as: UTF8.self)) })
+        }
         var remaining = try Self.ledgerDifferences(rows, staged, exports: exports)
         for var export in exports {
             try Task.checkCancellation()
@@ -281,13 +376,17 @@ struct PersonalConversionDryRun {
         return report
     }
 
-    private func conflicts(_ module: Module, in file: URL) throws -> (URL?, Int) {
-        let payloads = try database.read { db in
+    private func conflicts(_ module: Module, snapshot: Snapshot?, in file: URL) throws -> (URL?, Int) {
+        let saved = snapshot?.conflicts.filter { $0.module == LampExactID(module.id) }.map(\.payload)
+        let payloads = try saved ?? database.read { db in
             try Data.fetchAll(db, sql: """
                 SELECT payload FROM sync_pending_module_conflicts WHERE type = ? AND module_id = ? ORDER BY entry_key
                 """, arguments: [module.type.rawValue, module.id])
         }
         guard !payloads.isEmpty else { return (nil, 0) }
+        if snapshot != nil {
+            try JSONEncoder().encode(payloads).write(to: file.appendingPathExtension("json"))
+        }
         let decoder = JSONDecoder()
         if module.type == .notes {
             let notes = try payloads.map { try decoder.decode(NoteConflict.self, from: $0).cloudEntry }
@@ -314,12 +413,13 @@ struct PersonalConversionDryRun {
                 from: export.file, setID: set, moduleID: module.id, firstConversion: true
             )
         } else if export.role == .readOnly {
-            // The pass exporter is our only local file. No server fetches.
+            // Only the rehearsal may install a phone export marked editable.
+            guard dryRun else { throw Failure.readOnly }
             try await library.install(from: export.file)
         } else if export.role == .editable {
             _ = try await library.createEditableModule(
                 kind: module.type == .notes ? .notes : .devotional, name: module.name, description: module.description,
-                author: module.author, version: module.version, id: module.id, renamedAt: nil
+                author: module.author, version: module.version, id: module.id, renamedAt: export.renamedAt
             )
             try Task.checkCancellation()
             try await library.importEditableModule(from: export.file, forSync: true, firstConversion: true)
@@ -335,7 +435,7 @@ struct PersonalConversionDryRun {
     }
 }
 
-private extension PersonalConversionDryRun {
+private extension PersonalConversion {
     struct Key: Hashable {
         let kind: LampPersonalItemKind
         let id: LampExactID
@@ -350,7 +450,11 @@ private extension PersonalConversionDryRun {
         let modified: Int?
     }
 
-    struct LedgerRow {
+    struct LedgerRow: Equatable {
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.key == rhs.key && lhs.entry == rhs.entry
+        }
+
         let kind: LampPersonalItemKind
         let id: String
         let entry: Ledger.Entry
@@ -361,7 +465,7 @@ private extension PersonalConversionDryRun {
     static func ledgerRows(_ db: Database, kinds: [LampPersonalItemKind]) throws -> [LedgerRow] {
         let cursor = try Row.fetchCursor(db, sql: """
             SELECT kind, CAST(item_key AS BLOB) AS item_key, present_since, deleted_at FROM personal_sync_ledger
-            WHERE kind IN (\(kinds.map { _ in "?" }.joined(separator: ",")))
+            WHERE kind IN (\(kinds.map { _ in "?" }.joined(separator: ","))) ORDER BY kind, item_key
             """, arguments: StatementArguments(kinds.map(\.rawValue)))
         var rows: [LedgerRow] = []
         while let row = try cursor.next() {
@@ -373,7 +477,7 @@ private extension PersonalConversionDryRun {
         return rows
     }
 
-    func join(_ rows: [LedgerRow], into library: LampLibrary, backup: URL) async throws {
+    private func join(_ rows: [LedgerRow], into library: LampLibrary, backup: URL) async throws {
         // The ledger value uses Swift String keys. Send byte-distinct but
         // canonically equivalent IDs in separate batches so both reach SQLite.
         var batches: [Ledger] = []
@@ -391,6 +495,8 @@ private extension PersonalConversionDryRun {
             try Task.checkCancellation()
             try ledger.encoded().write(to: backup.appendingPathComponent("ledger-\(index).json"))
         }
+        try keepBackup(backup)
+        try hook(.backedUp)
         for ledger in batches {
             try Task.checkCancellation()
             try await library.mergePersonalDeletionLedger(ledger)
@@ -444,7 +550,7 @@ private extension PersonalConversionDryRun {
 
     // Derive keys and picture references from the very file we are about
     // to import, not a later read of the live store.
-    private func inspect(_ export: inout Export, root: URL) throws {
+    private func inspect(_ export: inout Export, root: URL, records: inout Records) throws {
         let module = export.module
         try readOnly(export.before) { db in
             if module.type == .highlights {
@@ -467,6 +573,12 @@ private extension PersonalConversionDryRun {
                     export.held[Key(.highlightTheme, key)] = Held(modified: nil)
                 }
                 return
+            }
+            if export.role == .editable {
+                guard let meta = try Row.fetchOne(db, sql: "SELECT * FROM module_meta WHERE id = ?", arguments: [module.id])
+                else { throw Failure.missingModule }
+                records[LampExactID(module.id)] = .init(name: meta["name"], description: meta["description"],
+                                                        author: meta["author"], version: meta["version"], renamedAt: nil)
             }
             let notes = module.type == .notes
             let table = notes ? "note_entries" : "devotional_entries"
@@ -510,8 +622,8 @@ private extension PersonalConversionDryRun {
         }
     }
 
-    func unpack(_ file: URL) throws -> URL {
-        let url = file.appendingPathExtension("sqlite")
+    func unpack(_ file: URL, to destination: URL? = nil) throws -> URL {
+        let url = destination ?? file.appendingPathExtension("sqlite")
         try LampZlib.decompress(fileAt: file, to: url, maximumBytes: LampZlib.largestModule)
         return url
     }
@@ -534,8 +646,10 @@ extension PersonalConversionDryRun {
         "subscription_id": "No phone writer assigns a subscription.",
         "is_read_only": "Subscription flag. Core writes zero for a personal writing."
     ]
+}
 
-    private enum RowKey: Comparable {
+private extension PersonalConversion {
+    enum RowKey: Comparable {
         case id(LampExactID)
         case theme(LampExactID, Int)
         case highlight(Int, Int, Int, Int, Color)
@@ -549,7 +663,7 @@ extension PersonalConversionDryRun {
 
     private func compareArchive(_ export: inout Export, in library: LampLibrary) async throws {
         let module = export.module
-        let directory = export.file.appendingPathExtension("after")
+        let directory = export.before.appendingPathExtension("after")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         let file = directory.appendingPathComponent(module.id + ".lamp")
         if let id = export.setID {
@@ -608,7 +722,7 @@ extension PersonalConversionDryRun {
                     while a != nil || b != nil {
                         try Task.checkCancellation()
                         if let left = a, let right = b, key(left) == key(right) {
-                            try Self.compare(left, right, table: table, personal: export.role != .readOnly,
+                            try Self.compare(left, right, table: table, role: export.role, renamedAt: export.renamedAt,
                                              result: &export.result)
                             a = try old.next()
                             b = try new.next()
@@ -742,15 +856,23 @@ extension PersonalConversionDryRun {
         return values
     }
 
-    private static func compare(_ old: Row, _ new: Row, table: String, personal: Bool, result: inout Result) throws {
+    private static func compare(
+        _ old: Row, _ new: Row, table: String, role: Scan.Role, renamedAt: Int64?, result: inout Result
+    ) throws {
+        let personal = role != .readOnly
         let writing = personal && table == "devotional_entries"
-        let projected = writing ? try writingValues(old, result: &result) : [:]
-        let columns = Set(old.columnNames).union(new.columnNames)
+        var projected = writing ? try writingValues(old, result: &result) : [:]
+        // The phone export has no date. Require core to export exactly
+        // the date supplied when this editable record was created.
+        if role == .editable, table == "module_meta" {
+            projected["renamed_at"] = renamedAt.databaseValue
+        }
+        let columns = Set(old.columnNames).union(new.columnNames).union(projected.keys)
         for name in columns {
             if table == "highlights", name == "id" { continue }
             let lhs: DatabaseValue = projected[name] ?? (old.hasColumn(name) ? old[name] : .null)
             let rhs: DatabaseValue = new.hasColumn(name) ? new[name] : .null
-            if personal, notKept[name] != nil {
+            if personal, PersonalConversionDryRun.notKept[name] != nil {
                 func populated(_ row: Row) -> Bool {
                     switch name {
                     case "series_id":

@@ -12,6 +12,10 @@ enum PersonalConversionPreflight {
     static let kinds: [ModuleType] = [.highlights, .notes, .devotional]
     typealias Launch = LibraryConversionPreflight
 
+    static func ledgerKinds(_ kind: ModuleType) -> [LampPersonalItemKind] {
+        kind == .highlights ? [.highlightSet, .highlight, .highlightTheme] : [kind == .notes ? .note : .devotional]
+    }
+
     enum Role { case collection, editable, readOnly }
 
     enum Check: String {
@@ -132,7 +136,7 @@ enum PersonalConversionPreflight {
         try read(database, inputs: Launch.Inputs(database, source: source))
     }
 
-    static func read(_ database: ModuleDatabase, inputs: Launch.Inputs) throws -> [Report] {
+    static func read(_ database: ModuleDatabase, inputs: Launch.Inputs, kind requested: ModuleType? = nil) throws -> [Report] {
         let installed = database.phone.installedModuleFiles
         return try database.read { db in
             let rows = try ConversionInventory.registryOwners(in: db)
@@ -146,7 +150,7 @@ enum PersonalConversionPreflight {
             for row in rows { register(row["id"], row["type"]) }
             for file in installed ?? [] { register(file.module.id, file.module.kind.rawValue) }
 
-            return try kinds.map { kind in
+            return try kinds.filter { requested == nil || requested == $0 }.map { kind in
                 var report = Report(kind: kind, common: inputs.common, installedUnknown: installed == nil)
                 var pictures = Pictures(database: database)
                 var seen = Set<LampExactID>()
@@ -208,9 +212,7 @@ enum PersonalConversionPreflight {
                     report.modules.append(module)
                 }
                 if kind != .highlights { report.unreferencedFiles = pictures.unreferenced(kind) }
-                let items: [LampPersonalItemKind] = kind == .highlights
-                    ? [.highlightSet, .highlight, .highlightTheme] : [kind == .notes ? .note : .devotional]
-                for item in items {
+                for item in ledgerKinds(kind) {
                     let row = try Row.fetchOne(db, sql: """
                         SELECT COUNT(*) AS total, COUNT(deleted_at) AS deletions FROM personal_sync_ledger WHERE kind = ?
                         """, arguments: [item.rawValue])
