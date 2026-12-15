@@ -2,6 +2,7 @@ import Foundation
 import GRDB
 import LampCore
 import LampModuleKit
+import os
 
 /// Give the phone its usual table names without changing what core sees
 /// in sqlite_master, or writing to the installed database.
@@ -94,6 +95,11 @@ struct TranslationSummary: Sendable {
             """, arguments: ["\(moduleID).lamp", moduleID]) else {
             throw LampLibraryError.moduleNotFound(moduleID)
         }
+        return try read(in: db, module: module)
+    }
+
+    static func read(in db: Database, module: TranslationModule) throws -> TranslationSummary {
+        let moduleID = module.id
         let books = try db.tableExists("translation_books") || db.viewExists("translation_books")
             ? TranslationBook.fetchAll(db, sql: """
                 SELECT * FROM translation_books WHERE translation_id = ? ORDER BY book_number
@@ -115,5 +121,51 @@ struct TranslationSummary: Sendable {
             tagSources: LampTranslationSource.parsed(module.sourceTextsJson),
             refs: refs
         )
+    }
+}
+
+/// Before the claim the reader still needs the old store's actual rows,
+/// including their sync fields. Publish them on the writer's queue at open
+/// and after translation transactions, so resolving an alias on a frame
+/// never queues a query. Background operations still query the store.
+final class LegacyTranslationCatalog {
+    struct Snapshot {
+        var modules: [LampExactID: TranslationModule] = [:]
+        var summaries: [LampExactID: TranslationSummary] = [:]
+        var unavailable: Set<LampExactID> = []
+    }
+
+    private let current = OSAllocatedUnfairLock(initialState: Snapshot?.none)
+    private var observation: AnyDatabaseCancellable?
+    var snapshot: Snapshot? { current.withLock { $0 } }
+
+    func observe(_ queue: DatabaseQueue) {
+        observation = DatabaseRegionObservation(
+            tracking: TranslationModule.all(), TranslationBook.all(), TranslationVerse.all()
+        ).start(in: queue, onError: { [weak self] _ in
+            self?.current.withLock { $0 = nil }
+        }, onChange: { [weak self] db in
+            self?.publish(db)
+        })
+        do { try queue.read { publish($0) } }
+        catch { current.withLock { $0 = nil } }
+    }
+
+    private func publish(_ db: Database) {
+        guard let ids = try? String.fetchAll(db, sql: "SELECT id FROM translations") else {
+            current.withLock { $0 = nil }
+            return
+        }
+        var next = Snapshot()
+        for id in ids {
+            let key = LampExactID(id)
+            guard let module = try? TranslationRows.getTranslation(db, id: id) else {
+                next.unavailable.insert(key)
+                continue
+            }
+            next.modules[key] = module
+            next.summaries[key] = try? TranslationSummary.read(in: db, module: module)
+        }
+        current.withLock { [next] in $0 = next }
     }
 }

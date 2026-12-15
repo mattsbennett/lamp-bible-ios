@@ -695,7 +695,7 @@ final class TranslationCatalogTests: XCTestCase {
             }
         )
         try await install("LATE", name: "Late", in: phone)
-        let token = NotificationCenter.default.addObserver(forName: .translationsDidChange, object: nil, queue: nil) { _ in
+        let token = NotificationCenter.default.addObserver(forName: .translationsDidChange, object: phone, queue: nil) { _ in
             guard phone.summary(moduleID: "LATE", kind: .translation) != nil else { return }
             XCTAssertTrue(Thread.isMainThread)
             recovered.fulfill()
@@ -715,6 +715,9 @@ final class TranslationCatalogTests: XCTestCase {
         }
         await fulfillment(of: [scheduled], timeout: 5)
         for _ in 0..<50 { XCTAssertTrue(phone.translationCatalog().rows.isEmpty) }
+        // The first listing's announcement is queued on main; deliver it while
+        // LATE is still unreadable, so only the retry's announcement counts.
+        await MainActor.run {}
         clock.withLock { $0 += .seconds(60) }
         fire.finish()
         await fulfillment(of: [recovered], timeout: 5)
@@ -724,21 +727,50 @@ final class TranslationCatalogTests: XCTestCase {
         #endif
     }
 
-    func testOnlyNewTranslationKeysNotifyEvenWithoutWaitingReaders() async throws {
+    func testFirstListingAndChangedTranslationKeysNotifyEvenWithoutWaitingReaders() async throws {
         let phone = PhoneLibrary(rootURL: try scratch())
         await MainActor.run {} // Drain previous publications before observing this fixture.
         let notices = OSAllocatedUnfairLock(initialState: 0)
-        let token = NotificationCenter.default.addObserver(forName: .translationsDidChange, object: nil, queue: nil) { _ in
+        let token = NotificationCenter.default.addObserver(forName: .translationsDidChange, object: phone, queue: nil) { _ in
             notices.withLock { $0 += 1 }
         }
         defer { NotificationCenter.default.removeObserver(token) }
         try await phone.load()
-        await MainActor.run { XCTAssertEqual(notices.withLock { $0 }, 0) }
+        await MainActor.run { XCTAssertEqual(notices.withLock { $0 }, 1) }
         try await install("NEW", name: "New", in: phone)
         try await phone.load()
-        await MainActor.run { XCTAssertEqual(notices.withLock { $0 }, 1) }
+        await MainActor.run { XCTAssertEqual(notices.withLock { $0 }, 2) }
         try await phone.load()
+        await MainActor.run { XCTAssertEqual(notices.withLock { $0 }, 2) }
+    }
+
+    func testUnavailableChangesNotifyOnceAndRetriesStayQuiet() async throws {
+        let clock = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
+        let phone = PhoneLibrary(rootURL: try scratch(), preparations: [.translation: { _, _ in
+            throw CocoaError(.fileReadNoPermission)
+        }], now: { clock.withLock { $0 } })
+        try await install("OLD", name: "Old", in: phone)
+        let files = try await phone.library.installedModuleFiles()
+        await MainActor.run {}
+        let notices = OSAllocatedUnfairLock(initialState: 0)
+        let token = NotificationCenter.default.addObserver(forName: .translationsDidChange, object: phone, queue: nil) { _ in
+            XCTAssertTrue(Thread.isMainThread)
+            notices.withLock { $0 += 1 }
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+        try await phone.load { files }
         await MainActor.run { XCTAssertEqual(notices.withLock { $0 }, 1) }
+        for _ in 0..<50 {
+            clock.withLock { $0 += .seconds(61) }
+            try await phone.load { files }
+        }
+        await MainActor.run { XCTAssertEqual(notices.withLock { $0 }, 1) }
+        try await phone.load { [] }
+        await MainActor.run { XCTAssertEqual(notices.withLock { $0 }, 2) }
+        try await phone.load { files }
+        await MainActor.run { XCTAssertEqual(notices.withLock { $0 }, 3) }
+        try await phone.remove(moduleID: "OLD", kind: .translation)
+        await MainActor.run { XCTAssertEqual(notices.withLock { $0 }, 4) }
     }
 
     func testPublicationReuseAndRetry() async throws {

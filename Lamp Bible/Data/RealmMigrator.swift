@@ -103,12 +103,12 @@ class RealmMigrator {
         print("RealmMigrator: Migration complete!")
     }
 
-    /// Resolve retired translations only with a full inventory. If it is
-    /// unavailable, migrate the other preferences and keep the current reader.
+    /// A failed lookup leaves just the reader preference alone. A listed
+    /// translation keeps its identity even while its text is unavailable.
     static func settingsUpdate(
         from legacy: LegacyRealmData, translations: TranslationDatabase
     ) -> (inout UserSettings) -> Void {
-        let available = try? translations.translationsForIndex()
+        let choice = try? resolveMigratedTranslationId(legacy.readerTranslationId, in: translations)
         return { settings in
             settings.selectedPlanIds = legacy.planIds
             settings.planInAppBible = legacy.planInAppBible
@@ -117,11 +117,7 @@ class RealmMigrator {
             settings.planNotification = legacy.planNotification
             settings.planNotificationHour = legacy.planNotificationHour
             settings.planNotificationMinute = legacy.planNotificationMinute
-            if let available {
-                settings.readerTranslationId = resolveMigratedTranslationId(
-                    legacy.readerTranslationId, availableIds: available.map(\.id)
-                )
-            }
+            if let choice { settings.readerTranslationId = choice }
             settings.readerCrossReferenceSort = legacy.readerCrossReferenceSort
             settings.readerFontSize = legacy.readerFontSize
         }
@@ -131,18 +127,10 @@ class RealmMigrator {
     /// in the replacement library. Prefer BSB when a bundled translation such
     /// as BBE has been retired.
     static func resolveMigratedTranslationId(
-        _ preferredId: String,
-        availableIds: [String]
-    ) -> String {
-        // Either spelling across the rename of the IDs ending in "s": a
-        // legacy "BSBs" is the bundle's BSB once it says so.
-        if let held = LampTranslationID.held(preferredId, among: availableIds) {
-            return held
-        }
-        if let held = LampTranslationID.held(fallbackTranslationId, among: availableIds) {
-            return held
-        }
-        return availableIds.sorted().first ?? fallbackTranslationId
+        _ preferredId: String, in translations: TranslationDatabase
+    ) throws -> String {
+        try translations.resolvedID(preferredId) ?? translations.resolvedID(fallbackTranslationId)
+            ?? translations.getAllTranslations().map(\.id).sorted().first ?? fallbackTranslationId
     }
 
     /// Read a legacy Realm file into plain values.

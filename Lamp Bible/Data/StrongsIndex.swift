@@ -264,22 +264,20 @@ final class StrongsIndex: @unchecked Sendable {
         }
     }
 
-    /// An incomplete catalog still supplies work, including bundled Bibles.
-    /// Only a complete one can establish that a cached translation is gone.
+    /// The display list supplies work. Pruning requires proof for each ID.
     static func translationsToIndex(
         in database: TranslationDatabase, readerTranslationId: String?, cache: DatabaseQueue
     ) throws -> [TranslationModule] {
-        let catalog = try database.indexCatalog()
-        let reader = readerTranslationId.flatMap { LampTranslationID.held($0, among: catalog.modules.map(\.id)) }
-        let tagged = catalog.modules.filter { $0.features?.strongs == true }
-            .sorted { ($0.id == reader ? 0 : 1) < ($1.id == reader ? 0 : 1) }
-        if catalog.complete {
-            let installed = Set(tagged.map { LampExactID($0.id) })
-            try? cache.write { db in
-                let indexed = try String.fetchAll(db, sql: "SELECT DISTINCT translation_id FROM strongs_index_translations")
-                for gone in indexed where !installed.contains(LampExactID(gone)) {
-                    try LampStrongsIndex.remove(translationID: gone, in: db)
-                }
+        let reader = readerTranslationId.map { LampExactID(database.held($0)) }
+        let tagged = try database.getAllTranslations().filter { $0.features?.strongs == true }
+            .sorted { (LampExactID($0.id) == reader ? 0 : 1) < (LampExactID($1.id) == reader ? 0 : 1) }
+        try? cache.write { db in
+            let indexed = try String.fetchAll(db, sql: "SELECT DISTINCT translation_id FROM strongs_index_translations")
+            for id in indexed {
+                do {
+                    guard try database.resolvedID(id) == nil else { continue }
+                } catch { continue }
+                try LampStrongsIndex.remove(translationID: id, in: db)
             }
         }
         return tagged
