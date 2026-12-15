@@ -63,12 +63,36 @@ final class PersonalConversionDryRunTests: XCTestCase {
         XCTAssertEqual(lines.compactMap(\.moduleID).count, 8)
         for line in lines {
             XCTAssertTrue(line.publicText.contains(" conflictCopy=0 "), line.publicText)
+            let identity = line.publicText.hasPrefix("LIBRARY DRYRUN highlights count=") ? #" sets=3 identity=[0-9a-f]{12}"# : ""
             XCTAssertNotNil(line.publicText.range(
-                of: #"^LIBRARY DRYRUN (highlights|notes|devotional)( module)?( [a-zA-Z]+=\d+)+$"#,
+                of: #"^LIBRARY DRYRUN (highlights|notes|devotional)( module)?( [a-zA-Z]+=\d+)+\#(identity)$"#,
                 options: .regularExpression
             ), line.publicText)
             XCTAssertNil(line.path)
         }
+    }
+
+    func testHighlightIdentityUsesSortedExactSetIDs() async throws {
+        func summary(_ second: String, reversed: Bool) async throws -> String {
+            let store = try UserModulesFixture.empty(in: self)
+            var pairs = [("alpha", "first"), ("zulu", second)]
+            if reversed { pairs.reverse() }
+            for (module, set) in pairs {
+                try store.saveModule(Module(id: module, type: .highlights, name: module,
+                                            filePath: "\(module).lamp", isEditable: true))
+                try store.saveHighlightSet(HighlightSet(id: set, moduleId: module, name: module, translationId: "HEB1"))
+            }
+            var lines: [Run.Line] = []
+            await (try diagnostic(store, kind: .highlights)).run { lines.append($0) }
+            return try XCTUnwrap(lines.first { $0.publicText.hasPrefix("LIBRARY DRYRUN highlights count=") }).publicText
+        }
+        // SHA-256 of "alpha\0first\nzulu\0Café" with no trailing newline.
+        let first = try await summary("Café", reversed: false)
+        let same = try await summary("Café", reversed: true)
+        let different = try await summary("Cafe\u{301}", reversed: true)
+        XCTAssertTrue(first.hasSuffix(" sets=2 identity=b73e90fdcfd5"), first)
+        XCTAssertEqual(same.suffix(12), first.suffix(12))
+        XCTAssertNotEqual(different.suffix(12), first.suffix(12))
     }
 
     func testOriginalFixtureReportsRejectedModuleAndUnrepresentedFields() async throws {

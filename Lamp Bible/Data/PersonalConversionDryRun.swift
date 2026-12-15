@@ -91,6 +91,7 @@ struct PersonalConversionDryRun {
     struct Report {
         let kind: ModuleType
         var unreferencedFiles = 0
+        var highlightIdentity: (sets: Int, digest: String)?
         var modules: [(id: String, result: Result)] = []
         // A deletion can outlive its entire module.
         var unassigned = Result()
@@ -105,7 +106,8 @@ struct PersonalConversionDryRun {
             let prefix = "LIBRARY DRYRUN \(kind.rawValue)"
             let pictures = kind == .devotional ? " unreferencedFiles=\(unreferencedFiles)" : ""
             let sum = total
-            emit(Line(publicText: "\(prefix) count=\(modules.count) \(sum.fields(for: kind))\(pictures)\(sum.columns)"))
+            let identity = highlightIdentity.map { " sets=\($0.sets) identity=\($0.digest)" } ?? ""
+            emit(Line(publicText: "\(prefix) count=\(modules.count) \(sum.fields(for: kind))\(pictures)\(identity)\(sum.columns)"))
             for (id, result) in modules {
                 emit(Line(publicText: "\(prefix) module \(result.fields(for: kind))", moduleID: Scan.Launch.field(id)))
             }
@@ -113,6 +115,18 @@ struct PersonalConversionDryRun {
     }
 
     private enum Failure: Error { case writableStore }
+
+    // Include even sets whose module preflight refused. Sort the UTF-8
+    // bytes in SQLite so canonically equivalent IDs stay distinct.
+    private func highlightIdentity() throws -> (sets: Int, digest: String) {
+        try database.read { db in
+            let pairs = try Data.fetchAll(db, sql: """
+                SELECT CAST(module_id || char(0) || id AS BLOB) AS pair FROM highlight_sets ORDER BY pair
+                """)
+            let bytes = Data(pairs.joined(separator: [0x0a]))
+            return (pairs.count, String(LibrarySyncPass.digest(bytes).prefix(12)))
+        }
+    }
 
     // One budget for all three kinds. Cancel immediately, then let any
     // in-flight synchronous core call return before removing its files.
@@ -154,9 +168,11 @@ struct PersonalConversionDryRun {
                 let report: Report? = try await withThrowingTaskGroup(of: Report?.self) { group in
                     group.addTask(priority: .utility) {
                         let root = folder.appendingPathComponent(scan.kind.rawValue + "/Library")
-                        return try await PersonalConversion(
+                        var report = try await PersonalConversion(
                             database: database, library: LampLibrary(rootURL: root), dryRun: true, afterStage: afterStage
                         ).compare(scan, exporter: exporter, folder: folder).report
+                        if scan.kind == .highlights { report.highlightIdentity = try highlightIdentity() }
+                        return report
                     }
                     group.addTask {
                         try await sleep(now().duration(to: deadline))

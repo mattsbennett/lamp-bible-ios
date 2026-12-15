@@ -78,6 +78,60 @@ final class PersonalConversionTests: XCTestCase {
         }
     }
 
+    func testRecoveryRequiresAnEmptyOldStoreAndRechecksInsideClaim() async throws {
+        for obstruction in ["ledger", "record", "queue", "race", "none"] {
+            let store = try UserModulesFixture.empty(in: self)
+            let library = store.phone.library
+            try await library.saveHighlightSet(.init(id: "only", name: "Only copy", translationID: "HEB1"))
+            var conversion = job(store, .highlights)
+            func leaveLedger() throws {
+                var ledger = LampPersonalDeletionLedger()
+                ledger.recordDeletion(.highlightTheme, "only", at: 1)
+                try store.mergePersonalDeletionLedger(ledger)
+            }
+            switch obstruction {
+            case "ledger": try leaveLedger()
+            case "race": conversion.hook = { if $0 == .beforeFlip { try leaveLedger() } }
+            case "record":
+                try store.write { db in
+                    try db.execute(sql: """
+                        INSERT INTO sync_file_records(source,path,updated_at) VALUES ('other','Highlights/only.lamp',1)
+                        """)
+                }
+            case "queue": try store.recordSyncLocalDeletion(source: "other", path: "Highlights/only.lamp")
+            default: break
+            }
+            do {
+                try await conversion.recoverPersonalClaims(source: nil)
+                XCTAssertNotEqual(obstruction, "race")
+            } catch LibraryConversion.Failure.changed {
+                XCTAssertEqual(obstruction, "race")
+            }
+            XCTAssertEqual(store.isClaimed(.highlights), obstruction == "none", obstruction)
+        }
+    }
+
+    func testLaunchRecoveryRespectsEnabledKindsAndStaging() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        var interrupted = job(store, .highlights)
+        interrupted.hook = { if $0 == .personalStaged { throw Killed() } }
+        await interrupted.run(nil)
+        XCTAssertTrue(fm.fileExists(atPath: interrupted.noteURL.path))
+        try await store.phone.library.saveHighlightSet(.init(id: "only", name: "Only copy", translationID: "HEB1"))
+        var launch = job(store, .highlights)
+        launch.isSyncOff = { false }
+        let manager = ModuleSyncManager.forPass(in: store)
+        await launch.runAtLaunch(manager: manager, schedule: {})
+        XCTAssertFalse(store.isClaimed(.highlights))
+        try fm.removeItem(at: launch.noteURL)
+        launch.kinds = []
+        await launch.runAtLaunch(manager: manager, schedule: {})
+        XCTAssertFalse(store.isClaimed(.highlights))
+        launch.kinds = [.highlights]
+        await launch.runAtLaunch(manager: manager, schedule: {})
+        XCTAssertTrue(store.isClaimed(.highlights))
+    }
+
     func testInterruptionAndRelaunchAtEveryBoundary() async throws {
         for kind in PersonalConversionPreflight.kinds {
             let first = kind == .highlights ? "empty" : kind == .notes ? "group" : "journal"

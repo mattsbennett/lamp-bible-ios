@@ -8,6 +8,14 @@ struct HighlightStore {
     let database: ModuleDatabase
     var afterRead: @Sendable () async -> Void = {}
 
+    func sync(moduleID: String, using manager: ModuleSyncManager) async throws {
+        if database.isClaimed(.highlights) {
+            await manager.scheduleLibraryPass()
+        } else {
+            try await manager.exportModule(id: moduleID)
+        }
+    }
+
     struct Passage {
         var sets: [HighlightSet] = []
         var marks: [LampExactID: [Int: [HighlightEntry]]] = [:]

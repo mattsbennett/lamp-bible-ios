@@ -4593,6 +4593,25 @@ final class CanonicalSyncPathTests: XCTestCase {
 final class CanonicalModuleIDTests: XCTestCase {
     private let ids = ["Cafe\u{301}", "Café"]
 
+    func testWritingMergeIntoEmptyStoreKeepsBothExactIDs() async throws {
+        let store = try temporaryModuleDatabaseForUnicodeTests()
+        let module = WritingCollection.id
+        let entries = ids.map {
+            DevotionalEntry(id: $0, moduleId: module, title: "Morning", content: "Read Genesis.", lastModified: 1)
+        }
+        let archive = try ModuleSyncManager.writingsArchive(entries, moduleID: module, name: "Writing")
+        try await ModuleSyncManager(database: store).importRemoteModuleSnapshot(
+            fileInfo: ModuleFileInfo(id: module, type: .devotional, filePath: "\(module).lamp",
+                                     fileHash: nil, modificationDate: nil),
+            type: .devotional, snapshot: LampSyncRemoteFile(data: archive, revision: nil),
+            storage: LibraryServerStorage(server: LibraryServer())
+        )
+        let saved = try store.read { db in
+            try DevotionalEntry.filter(Column("module_id") == module).order(Column("id")).fetchAll(db)
+        }
+        XCTAssertEqual(saved.map { LampExactID($0.id) }, ids.map(LampExactID.init))
+    }
+
     func testHighlightDeletionsQueueBothExactModules() throws {
         let database = try temporaryModuleDatabaseForUnicodeTests()
         for (index, id) in ids.enumerated() {
@@ -5095,6 +5114,17 @@ actor LibraryServer {
         whileListing[directory] = action
     }
 
+    private var failDiscovery = false
+    func failNextHighlightDiscovery() { failDiscovery = true }
+
+    func remoteListing(_ directory: String) throws -> [LampSyncRemoteEntry] {
+        if failDiscovery, directory == LampSyncContentKind.highlights.rawValue {
+            failDiscovery = false
+            throw URLError(.timedOut)
+        }
+        return list(directory)
+    }
+
     func list(_ directory: String) -> [LampSyncRemoteEntry] {
         listings.append(directory)
         whileListing.removeValue(forKey: directory.trimmingCharacters(in: CharacterSet(charactersIn: "/")))?()
@@ -5121,7 +5151,7 @@ struct LibraryServerStorage: ModuleStorage, LampSyncRemoteStore {
     var listingDate: Date? = nil
 
     func isAvailable() async -> Bool { true }
-    func list(directory: String) async throws -> [LampSyncRemoteEntry]? { await server.list(directory) }
+    func list(directory: String) async throws -> [LampSyncRemoteEntry]? { try await server.remoteListing(directory) }
     func read(path: String) async throws -> LampSyncRemoteFile? { await server.fetch(path) }
     func revision(path: String) async throws -> String? {
         try await server.answerRevision(path)
@@ -5227,6 +5257,769 @@ extension UserModulesFixture {
 
 @MainActor
 final class SettledLibraryPassTests: XCTestCase {
+    private func claimedHighlights() async throws -> (ModuleDatabase, LibraryServer, LibrarySyncPass) {
+        let (store, server, pass) = try await UserModulesFixture.agreedPersonal(in: self)
+        let bundle = await server.file(LampSyncSettingsStore.path)
+        let manifest = try LampSyncSettingsBundle.decode(XCTUnwrap(bundle).data).manifest
+        let conversion = LibraryConversion(
+            database: store, phone: store.phone,
+            support: store.documentsURL.appendingPathComponent("Support"), kinds: [.highlights]
+        )
+        await conversion.synced(source: UserModulesFixture.source, storage: LibraryServerStorage(server: server),
+                                manifest: manifest)
+        XCTAssertTrue(store.isClaimed(.highlights))
+        await server.resetLog()
+        return (store, server, pass)
+    }
+
+    func testAgreedClaimedHighlightsSettleOnce() async throws {
+        let (_, server, pass) = try await claimedHighlights()
+        for round in 0..<3 {
+            await server.resetLog()
+            let outcome: LibrarySyncPass.Outcome
+            do { outcome = try await pass.run() }
+            catch { return XCTFail("Pass failed: \(String(reflecting: error))") }
+            guard case .synced(_, let report) = outcome else { return XCTFail("Expected a synced pass") }
+            let writes = await server.attempts
+            let fetches = await server.fetches.filter { $0 != LampSyncSettingsStore.path }
+            let deletes = await server.deleteAttempts
+            XCTAssertEqual(fetches, [])
+            XCTAssertEqual(deletes, [])
+            XCTAssertEqual(report.missing, [:])
+            let pending = await pass.hasPersonalWork()
+            XCTAssertFalse(pending)
+            if round > 0 {
+                XCTAssertEqual(writes, [])
+                XCTAssertEqual(report.line, "nothing to do")
+            }
+        }
+    }
+
+    private let verbs = "Highlights/verbs.lamp"
+
+    private func synced(_ pass: LibrarySyncPass) async throws -> LibrarySyncPass.Report {
+        guard case .synced(_, let report) = try await pass.run() else {
+            throw LibrarySyncError.incomplete(["Expected a synced pass"])
+        }
+        return report
+    }
+
+    private func settledHighlights() async throws -> (ModuleDatabase, LibraryServer, LibrarySyncPass) {
+        let (store, server, pass) = try await claimedHighlights()
+        _ = try await synced(pass)
+        await server.resetLog()
+        return (store, server, pass)
+    }
+
+    private func quiet(_ pass: LibrarySyncPass, _ server: LibraryServer,
+                       file: StaticString = #filePath, line: UInt = #line) async throws {
+        await server.resetLog()
+        let report = try await synced(pass)
+        let fetches = await server.fetches.filter { $0.hasPrefix("Highlights/") }
+        let writes = await server.attempts.filter { $0.hasPrefix("Highlights/") }
+        let deletes = await server.deleteAttempts.filter { $0.hasPrefix("Highlights/") }
+        XCTAssertEqual(fetches + writes + deletes, [], file: file, line: line)
+        XCTAssertEqual(report.line, "nothing to do", file: file, line: line)
+    }
+
+    func testClaimedLedgerReceivesByOwnerIncludingCommit() async throws {
+        let (store, server, pass) = try await settledHighlights()
+        let old = try await Task.detached { try store.personalDeletionLedger() }.value
+        var ledger = LampPersonalDeletionLedger()
+        for kind in LampPersonalItemKind.allCases { ledger.recordDeletion(kind, "received", at: 42) }
+        let theme = try await Task.detached { try store.getHighlightThemes(setId: "verbs").first }.value
+        ledger.recordDeletion(.highlightTheme, ModuleDatabase.ledgerKey(try XCTUnwrap(theme)), at: 4_000_000_000_000)
+        let incoming = try ledger.encoded()
+        let opened = try await LampSyncSettingsStore.update(in: pass.storage) { $0.personalDeletions = incoming }
+        var moved = opened.bundle
+        ledger.recordDeletion(.highlight, "late", at: 43)
+        moved.personalDeletions = try ledger.encoded()
+        await server.writeBundleDuringThePass(try moved.encoded())
+        _ = try await synced(pass)
+        let frozen = try await Task.detached { try store.personalDeletionLedger() }.value
+        let library = try await store.phone.library.personalDeletionLedger()
+        for item in [LampPersonalItemKind.highlightSet, .highlight, .highlightTheme] {
+            XCTAssertEqual(frozen.entries(of: item), old.entries(of: item))
+            XCTAssertEqual(library.entry(item, "received")?.deletedAt, 42)
+        }
+        for item in [LampPersonalItemKind.note, .devotional] {
+            XCTAssertEqual(frozen.entry(item, "received")?.deletedAt, 42)
+            XCTAssertNil(library.entry(item, "received"))
+        }
+        XCTAssertEqual(library.entry(.highlight, "late")?.deletedAt, 43)
+        let themes = try await store.phone.library.highlightThemes(setID: "verbs")
+        XCTAssertEqual(themes.count, 1)
+    }
+
+    func testClaimedLedgerReceivesDeletionOnlyInCommittedVersion() async throws {
+        let (store, _, _) = try await settledHighlights()
+        let root = store.documentsURL.appendingPathComponent("cloud")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let current = root.appendingPathComponent(LampSyncSettingsStore.path)
+        let conflict = store.documentsURL.appendingPathComponent("conflict.lampsync")
+        var bundle = LampSyncSettingsBundle()
+        try bundle.encoded().write(to: current)
+        var ledger = LampPersonalDeletionLedger()
+        ledger.recordDeletion(.highlight, "commit-only", at: 44)
+        bundle.personalDeletions = try ledger.encoded()
+        try bundle.encoded().write(to: conflict)
+        let cloud = LampSyncDirectoryStore(root: root, conflictVersions: .init(
+            unresolved: { file in
+                file.lastPathComponent == LampSyncSettingsStore.path && FileManager.default.fileExists(atPath: conflict.path)
+                    ? [conflict] : []
+            },
+            resolve: { _, urls in
+                if !urls.isEmpty { try? FileManager.default.removeItem(at: conflict) }
+            }
+        ))
+        let suite = "commit-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var pass = LibrarySyncPass(storage: ICloudLibraryStorage(store: cloud), source: suite,
+                                   database: store, defaults: defaults)
+        pass.makeParticipants = { opened, versions in
+            XCTAssertNil(opened?.personalDeletions)
+            XCTAssertEqual(versions.count, 1)
+            return []
+        }
+        _ = try await synced(pass)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: conflict.path))
+        let received = try await store.phone.library.personalDeletionLedger()
+        XCTAssertEqual(received.entry(.highlight, "commit-only")?.deletedAt, 44)
+    }
+
+    func testClaimedLedgerContributesOnlyFromCurrentOwners() async throws {
+        let (store, server, pass) = try await settledHighlights()
+        try await Task.detached {
+            try store.write { db in
+                try db.execute(sql: """
+                    INSERT INTO personal_sync_ledger(kind,item_key,deleted_at)
+                    VALUES ('highlight','frozen',10), ('note','real-note',11)
+                    """)
+            }
+        }.value
+        var entries = LampPersonalDeletionLedger()
+        entries.recordDeletion(.note, "staged", at: 12)
+        entries.recordDeletion(.highlight, "real-mark", at: 13)
+        try await store.phone.library.mergePersonalDeletionLedger(entries)
+        _ = try await synced(pass)
+        let remote = await server.file(LampSyncSettingsStore.path)
+        let bundle = try LampSyncSettingsBundle.decode(XCTUnwrap(remote).data)
+        let ledger = try XCTUnwrap(LampSyncBundleLedgers.personalDeletions(in: bundle))
+        XCTAssertNil(ledger.entry(.highlight, "frozen"))
+        XCTAssertNil(ledger.entry(.note, "staged"))
+        XCTAssertEqual(ledger.entry(.note, "real-note")?.deletedAt, 11)
+        XCTAssertEqual(ledger.entry(.highlight, "real-mark")?.deletedAt, 13)
+    }
+
+    func testClaimedHighlightsStillCanonicalizeArrivingNoteKeys() async throws {
+        let (store, _, pass) = try await settledHighlights()
+        let key = "notes:43003016"
+        var entries = LampPersonalDeletionLedger()
+        entries.recordDeletion(.note, key, at: 100)
+        entries.recordDeletion(.highlightSet, key, at: 101)
+        let encoded = try entries.encoded()
+        _ = try await LampSyncSettingsStore.update(in: pass.storage) { $0.personalDeletions = encoded }
+        _ = try await synced(pass)
+        let ledger = try await Task.detached { try store.personalDeletionLedger() }.value
+        XCTAssertNil(ledger.entry(.note, key))
+        XCTAssertEqual(ledger.entry(.note, "personal-notes:43003016")?.deletedAt, 100)
+        let library = try await store.phone.library.personalDeletionLedger()
+        XCTAssertEqual(library.entry(.highlightSet, key)?.deletedAt, 101)
+    }
+
+    func testClaimedEditAndNewSetsPublishOnceUnderDistinctNames() async throws {
+        let (store, server, pass) = try await settledHighlights()
+        let library = store.phone.library
+        try await library.saveVerseHighlight(translationID: "HEB1", reference: 1_001_003, startOffset: 0,
+                                             endOffset: 3, setID: "verbs")
+        for (id, name) in [("free", "chosen"), ("new", nil), ("second", "verbs")] {
+            try await library.saveHighlightSet(.init(id: id, name: id, translationID: "HEB1"))
+            if let name { try await library.recordHighlightSetModuleID(name, forSet: id) }
+        }
+        let pending = await pass.hasPersonalWork()
+        XCTAssertTrue(pending)
+        let report = try await synced(pass)
+        XCTAssertEqual(report.sent, [verbs, "Highlights/chosen.lamp", "Highlights/new-highlights.lamp",
+                                     "Highlights/second-highlights.lamp"].sorted())
+        let sets = try await library.highlightSets()
+        XCTAssertEqual(sets.first { $0.id == "verbs" }?.moduleID, "verbs")
+        XCTAssertEqual(sets.first { $0.id == "second" }?.moduleID, "second-highlights")
+        XCTAssertEqual(sets.first { $0.id == "new" }?.moduleID, "new-highlights")
+        XCTAssertEqual(Set(sets.compactMap(\.moduleID)).count, 7)
+        try await quiet(pass, server)
+    }
+
+    func testExactHighlightSetIDsPublishSeparately() async throws {
+        let (store, server, pass) = try await settledHighlights()
+        let pairs = [("Caf\u{e9}", "first"), ("Cafe\u{301}", "second")]
+        for (set, module) in pairs {
+            try await store.phone.library.saveHighlightSet(.init(id: set, name: module, translationID: "HEB1"))
+            try await store.phone.library.recordHighlightSetModuleID(module, forSet: set)
+        }
+        let report = try await synced(pass)
+        XCTAssertEqual(report.sent, ["Highlights/first.lamp", "Highlights/second.lamp"])
+        for (set, module) in pairs {
+            let file = await server.file("Highlights/\(module).lamp")
+            let id = try LampWebDAVPersonalArchiveAdapter.highlightSetID(in: XCTUnwrap(file).data)
+            XCTAssertEqual(LampExactID(try XCTUnwrap(id)), LampExactID(set))
+        }
+    }
+
+    func testUnrelatedInstallFailureStillAcknowledgesClaimedWork() async throws {
+        let (_, server, pass) = try await claimedHighlights()
+        let path = "Notes/group.lamp"
+        await server.seed(path, Data("broken notes".utf8))
+        do {
+            _ = try await synced(pass)
+            XCTFail("Expected notes to fail")
+        } catch LibrarySyncError.incomplete(let failures) {
+            XCTAssertTrue(failures.contains { $0.contains(path) }, "\(failures)")
+        }
+        let pending = await pass.hasLocalWork()
+        XCTAssertFalse(pending)
+    }
+
+    func testThrowingClaimedInstallKeepsWorkPending() async throws {
+        let (_, server, pass) = try await claimedHighlights()
+        let path = "Highlights/broken.lamp"
+        await server.seed(path, Data("broken highlights".utf8))
+        do {
+            _ = try await synced(pass)
+            XCTFail("Expected highlights to fail")
+        } catch LibrarySyncError.incomplete(let failures) {
+            XCTAssertTrue(failures.contains { $0.contains(path) }, "\(failures)")
+        }
+        let pending = await pass.hasLocalWork()
+        XCTAssertTrue(pending)
+    }
+
+    func testLiveSetUnderAnotherModuleIsRefusedWithoutRetry() async throws {
+        let (store, server, pass) = try await claimedHighlights()
+        let path = try await putHighlights(server, setID: "verbs", id: "other", ref: 1_001_006)
+        do {
+            _ = try await synced(pass)
+            XCTFail("Accepted a second path for the same set")
+        } catch LibrarySyncError.incomplete(let failures) {
+            XCTAssertTrue(failures.contains { $0.contains(path) && $0.contains("already published as verbs") }, "\(failures)")
+        }
+        let pending = await pass.hasLocalWork()
+        XCTAssertFalse(pending)
+        let record = try await Task.detached { try store.syncFileRecord(source: UserModulesFixture.source, path: path) }.value
+        XCTAssertNil(record)
+    }
+
+    func testClaimedGatherFailureRefusesHighlightsAndSendsNotes() async throws {
+        let (store, server, pass) = try await claimedHighlights()
+        try await store.phone.library.saveHighlightSet(.init(id: "needs-name", name: "Local", translationID: "HEB1"))
+        _ = try await putHighlights(server, setID: "remote", id: "remote", ref: 1_001_004)
+        await server.failNextHighlightDiscovery()
+        try await Task.detached {
+            _ = try store.saveNoteEntry(NoteEntry(id: "group:1001002", moduleId: "group", verseId: 1_001_002, content: "Edit"))
+        }.value
+        do {
+            _ = try await synced(pass)
+            XCTFail("A throwing discovery was accepted")
+        } catch LibrarySyncError.incomplete(let failures) {
+            XCTAssertTrue(failures.contains { $0.localizedCaseInsensitiveContains("highlights") }, "\(failures)")
+        }
+        let writes = await server.writes
+        let deletes = await server.deleteAttempts
+        XCTAssertTrue(writes.contains("Notes/group.lamp"))
+        let attempts = await server.attempts
+        let reads = await server.fetches
+        XCTAssertFalse((attempts + deletes + reads).contains { $0.hasPrefix("Highlights/") })
+        let pending = await pass.hasLocalWork()
+        XCTAssertTrue(pending)
+        let sets = try await store.phone.library.highlightSets()
+        XCTAssertNil(sets.first { $0.id == "needs-name" }?.moduleID)
+    }
+
+    func testIncompleteDiscoverySkipsBothKnownAndUnknownNames() async throws {
+        let (store, server, pass) = try await settledHighlights()
+        let library = store.phone.library
+        for id in ["known", "fresh", "duplicate"] {
+            try await library.saveHighlightSet(.init(id: id, name: id, translationID: "HEB1"))
+        }
+        try await library.recordHighlightSetModuleID("verbs", forSet: "duplicate")
+        let known = try await putHighlights(server, setID: "known", id: "elsewhere", ref: 1_001_003)
+        await server.seed("Highlights/unreadable.lamp", Data("bad".utf8))
+        try await library.saveVerseHighlight(translationID: "OTHER", reference: 1_001_004, startOffset: 0,
+                                             endOffset: 3, setID: "blank")
+        do {
+            _ = try await synced(pass)
+            XCTFail("Expected a report of skipped sets")
+        } catch LibrarySyncError.incomplete(let failures) {
+            let reason = try XCTUnwrap(failures.first { $0.contains("Skipped sets") })
+            for name in ["known", "fresh", "duplicate", "Verbs"] {
+                XCTAssertTrue(reason.contains(name), reason)
+            }
+        }
+        let sets = try await library.highlightSets()
+        for id in ["known", "fresh", "duplicate", "verbs"] {
+            let set = try XCTUnwrap(sets.first { $0.id == id })
+            XCTAssertEqual(set.moduleID, ["duplicate", "verbs"].contains(id) ? "verbs" : nil)
+        }
+        let reads = await server.fetches.filter { $0 == known }
+        XCTAssertEqual(reads, [known], "Discovery only, no install")
+        let writes = await server.writes.filter { $0.hasPrefix("Highlights/") }
+        XCTAssertEqual(writes, ["Highlights/empty.lamp"])
+        let pending = await pass.hasLocalWork()
+        XCTAssertFalse(pending)
+    }
+
+    func testLateArrivalCannotNameASkippedSet() async throws {
+        let (store, server, _) = try await settledHighlights()
+        let library = store.phone.library
+        try await library.saveHighlightSet(.init(id: "late", name: "Late", translationID: "HEB1"))
+        await server.seed("Highlights/unreadable.lamp", Data("bad".utf8))
+        let side = PhonePassLibrary(storage: LibraryServerStorage(server: server), source: UserModulesFixture.source,
+                                    deviceName: "Fixture", database: store)
+        let gathered = try await side.gather()
+        XCTAssertTrue(gathered.refused.values.contains { $0.contains("Late") })
+        let path = try await putHighlights(server, setID: "late", id: "arrived", ref: 1_001_003)
+        let remote = await server.file(path)
+        let url = store.documentsURL.appendingPathComponent("arrived.lamp")
+        try XCTUnwrap(remote?.data).write(to: url)
+        do {
+            _ = try await side.install(path, from: url)
+            XCTFail("A download assigned the name")
+        } catch LibrarySyncError.incomplete {}
+        do {
+            _ = try await side.reconcile([path: url])
+            XCTFail("A merge assigned the name")
+        } catch LibrarySyncError.incomplete {}
+        let sets = try await library.highlightSets()
+        XCTAssertNil(try XCTUnwrap(sets.first { $0.id == "late" }).moduleID)
+        await side.cleanUp()
+    }
+
+    private func putHighlights(_ server: LibraryServer, setID: String, id: String, ref: Int,
+                               written: Int64 = ModuleDatabase.nowMilliseconds()) async throws -> String {
+        let path = "Highlights/\(id).lamp"
+        let data = try await Task.detached {
+            try ModuleSyncManager.highlightsArchive(
+                HighlightSet(id: setID, moduleId: id, name: "Elsewhere", translationId: "HEB1",
+                             created: 1_730_000_000, lastModified: 1_730_000_001),
+                moduleID: id, highlights: [HighlightEntry(setId: setID, ref: ref, sc: 0, ec: 5)], themes: []
+            )
+        }.value
+        let previous = await server.file(path)?.revision
+        let revision = await server.seed(path, data)
+        _ = try await LampSyncSettingsStore.update(in: LibraryServerStorage(server: server)) { bundle in
+            bundle.manifest = try bundle.manifest.recordingWrite(
+                path, revision: revision, replacing: previous, at: written
+            )
+        }
+        await server.resetLog()
+        return path
+    }
+
+    func testClaimedInstallAgreesOwnExportAndBothChangedRepublishesUnion() async throws {
+        let (store, server, pass) = try await settledHighlights()
+        let library = store.phone.library
+        let path = try await putHighlights(server, setID: "verbs", id: "verbs", ref: 1_001_003)
+        let first = try await synced(pass)
+        XCTAssertEqual(first.broughtDown, [path])
+        XCTAssertEqual(first.sent, [])
+        let gets = await server.fetches.filter { $0 == path }
+        XCTAssertEqual(gets, [path])
+        let incoming = try await library.verseHighlights(translationID: "HEB1", reference: 1_001_003)
+        XCTAssertEqual(incoming.map(\.setID), ["verbs"])
+        try await quiet(pass, server)
+
+        try await library.saveVerseHighlight(translationID: "HEB1", reference: 1_001_004, startOffset: 0,
+                                             endOffset: 4, setID: "verbs")
+        _ = try await putHighlights(server, setID: "verbs", id: "verbs", ref: 1_001_005)
+        let report = try await synced(pass)
+        XCTAssertEqual(report.sent, [path])
+        let remote = await server.file(path)
+        let data = try XCTUnwrap(remote?.data)
+        let other = try UserModulesFixture.empty(in: self)
+        let url = other.documentsURL.appendingPathComponent("verbs.lamp")
+        try data.write(to: url)
+        _ = try await other.phone.library.importPersonalStudyData(from: url, forSync: true)
+        for ref in [1_001_003, 1_001_004, 1_001_005] {
+            let published = try await other.phone.library.verseHighlights(translationID: "HEB1", reference: ref)
+            XCTAssertEqual(published.map(\.setID), ["verbs"])
+        }
+        try await quiet(pass, server)
+    }
+
+    func testClaimedDeletionHereAndOnServerLeaveFrozenRows() async throws {
+        let (store, server, pass) = try await settledHighlights()
+        let path = verbs
+        let revision = await server.file(path)?.revision
+        _ = try await LampSyncSettingsStore.update(in: pass.storage) { bundle in
+            bundle.manifest = try bundle.manifest.removing(path, at: 4_000_000_000_000, revision: revision)
+        }
+        let report = try await synced(pass)
+        XCTAssertEqual(report.deletedHere, [path])
+        let sets = try await store.phone.library.highlightSets()
+        XCTAssertFalse(sets.contains { $0.id == "verbs" })
+        let frozen = try await Task.detached { try store.getAllHighlights(setId: "verbs") }.value
+        XCTAssertEqual(frozen.count, 2)
+        try await store.phone.library.deleteHighlightSet(id: "blank")
+        await Task.detached {
+            ModuleSyncManager.recordModuleRemoval(type: .highlights, moduleId: "empty",
+                                                  source: UserModulesFixture.source, database: store)
+        }.value
+        let next = try await synced(pass)
+        XCTAssertEqual(next.deletionsSent, ["Highlights/empty.lamp"])
+        try await quiet(pass, server)
+    }
+
+    func testClaimedDeletionAfterEditKeepsTheSet() async throws {
+        let (store, server, _) = try await settledHighlights()
+        let side = PhonePassLibrary(storage: LibraryServerStorage(server: server), source: UserModulesFixture.source,
+                                    deviceName: "Fixture", database: store)
+        _ = try await side.gather()
+        XCTAssertFalse(side.reconcilesIndependently(verbs))
+        try await store.phone.library.saveVerseHighlight(translationID: "HEB1", reference: 1_001_002,
+                                                         startOffset: 1, endOffset: 4, setID: "verbs")
+        try await side.deleteLocally(verbs)
+        let kept = await side.keptThoughDeletedElsewhere
+        XCTAssertEqual(kept, [verbs])
+        let marks = try await store.phone.library.verseHighlights(translationID: "HEB1", reference: 1_001_002)
+        XCTAssertEqual(marks.map(\.setID), ["verbs"])
+        await side.cleanUp()
+    }
+
+    func testClaimedDeadMemberFetchedOnceThenTombstoned() async throws {
+        let (store, server, pass) = try await settledHighlights()
+        let path = try await putHighlights(server, setID: "dead", id: "gone", ref: 1_001_006)
+        var entries = LampPersonalDeletionLedger()
+        entries.recordDeletion(.highlightSet, "dead", at: 2_147_483_648_002)
+        try await store.phone.library.mergePersonalDeletionLedger(entries)
+        let first = try await synced(pass)
+        XCTAssertEqual(first.broughtDown, [path])
+        let pending = try await Task.detached { try store.pendingManifestChanges(source: UserModulesFixture.source) }.value
+        XCTAssertEqual(pending.first { $0.path == path }?.at, 2_147_483_648_002)
+        let second = try await synced(pass)
+        XCTAssertEqual(second.deletionsSent, [path])
+        let gets = await server.fetches.filter { $0 == path }
+        XCTAssertEqual(gets, [path])
+        try await quiet(pass, server)
+    }
+
+    func testRejectedSetUploadedAfterDeletionIsFetchedOncePerRevision() async throws {
+        let (store, server, pass) = try await settledHighlights()
+        // The archive was edited at 1_730_000_001 seconds, then deleted
+        // here before the other device uploaded those old edits.
+        let deleted: Int64 = 1_730_000_002_000
+        var ledger = LampPersonalDeletionLedger()
+        ledger.recordDeletion(.highlightSet, "dead", at: deleted)
+        try await store.phone.library.mergePersonalDeletionLedger(ledger)
+        // The first upload also settles a deletion queued while offline.
+        // The second revision meets only the ledger.
+        try await Task.detached {
+            try store.recordSyncLocalDeletion(source: UserModulesFixture.source, path: "Highlights/gone.lamp",
+                                              milliseconds: deleted)
+        }.value
+        for ref in [1_001_006, 1_001_007] {
+            let path = try await putHighlights(server, setID: "dead", id: "gone", ref: ref, written: deleted + 1)
+            let before = await server.file(path)
+            let uploaded = try XCTUnwrap(before)
+            let first = try await synced(pass)
+            XCTAssertEqual(first.broughtDown, [path])
+            let fetches = await server.fetches.filter { $0.hasPrefix("Highlights/") }
+            XCTAssertEqual(fetches, [path])
+            let sets = try await store.phone.library.highlightSets()
+            XCTAssertFalse(sets.contains { $0.id == "dead" || $0.moduleID == "gone" })
+            try await Task.detached {
+                let source = UserModulesFixture.source
+                XCTAssertTrue(try store.pendingManifestChanges(source: source).isEmpty)
+                XCTAssertEqual(try store.syncFileRecord(source: source, path: path)?.lastRevision, uploaded.revision)
+            }.value
+            try await quiet(pass, server)
+            try await quiet(pass, server)
+            let after = await server.file(path)
+            XCTAssertEqual(after?.revision, uploaded.revision)
+            XCTAssertEqual(after?.data, uploaded.data)
+        }
+    }
+
+    func testRejectedRevisionsExpireWithTheirRecordOrLiveSetAndOnWipe() async throws {
+        let (store, server, _) = try await settledHighlights()
+        let suite = "rejections-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let source = UserModulesFixture.source
+        let key = LibrarySyncPass.rejectedHighlightsKey
+        let pass = LibrarySyncPass(storage: LibraryServerStorage(server: server), source: source,
+                                   database: store, defaults: defaults)
+        let path = try await putHighlights(server, setID: "dead", id: "gone", ref: 1_001_006, written: 1_730_000_003_000)
+        var ledger = LampPersonalDeletionLedger()
+        ledger.recordDeletion(.highlightSet, "dead", at: 1_730_000_002_000)
+        try await store.phone.library.mergePersonalDeletionLedger(ledger)
+        _ = try await synced(pass)
+        let live = await server.file(verbs)
+        let uploaded = await server.file(path)
+        let revision = try XCTUnwrap(uploaded?.revision)
+        let other = [path: "other"]
+        defaults.set([source: [verbs: try XCTUnwrap(live?.revision), path: "obsolete", "Highlights/lost.lamp": "old"],
+                      UserModulesFixture.otherSource: other], forKey: key)
+        await server.resetLog()
+        let retry = try await synced(pass)
+        XCTAssertEqual(retry.broughtDown, [path], "An obsolete rejection must not hold the recorded file")
+        let saved = defaults.dictionary(forKey: key) as? [String: [String: String]]
+        XCTAssertEqual(saved?[source], [path: revision])
+        XCTAssertEqual(saved?[UserModulesFixture.otherSource], other)
+        // An interrupted pass saved the rejection but didn't yet clear
+        // the superseded deletion. Settling it must preserve the record.
+        try await Task.detached {
+            try store.write { db in
+                try SyncPendingManifestChange(source: source, path: path, change: .delete,
+                                              at: 1_730_000_002_000).save(db)
+            }
+        }.value
+        try await quiet(pass, server)
+        try await quiet(pass, server)
+        try await Task.detached { try store.prepareBackendTransition(previousSettings: .default) }.value
+        try await store.wipeAllSyncableData(defaults: defaults)
+        XCTAssertNil(defaults.object(forKey: key))
+    }
+
+    private struct Interrupted: Error {}
+
+    func testProviderWipeAndBothInterruptionsNeverDeleteServerHighlights() async throws {
+        for claimed in [false, true] {
+            for stop: ModuleDatabase.WipeStep? in [.forgotRecords, .erasedLibrary, nil] {
+                let (store, server, pass) = try await claimed ? settledHighlights() : UserModulesFixture.agreedPersonal(in: self)
+                let before = await server.files.filter { LibrarySyncPass.moduleType(of: $0.key) != nil }.mapValues(\.data)
+                XCTAssertEqual(before.keys.filter { $0.hasPrefix("Highlights/") }.count, 4)
+                try await Task.detached {
+                    try store.prepareBackendTransition(previousSettings: .default)
+                    try store.write { db in
+                        try db.execute(sql: """
+                            INSERT INTO sync_file_records(source,path,last_revision,updated_at)
+                            VALUES (?, 'Highlights/verbs.lamp','old',1), (?, 'Books/kept.lamp','old',1)
+                            """, arguments: [UserModulesFixture.otherSource, UserModulesFixture.otherSource])
+                    }
+                }.value
+                do {
+                    try await store.wipeAllSyncableData { step in
+                        if step == stop { throw Interrupted() }
+                        if step == .erasedLibrary, stop == nil {
+                            // An agreement made while erasing must be forgotten too.
+                            try store.write { db in
+                                try db.execute(sql: """
+                                    INSERT OR REPLACE INTO sync_file_records(source,path,last_revision,updated_at)
+                                    VALUES (?, 'Highlights/verbs.lamp','late',1)
+                                    """, arguments: [UserModulesFixture.source])
+                            }
+                        }
+                    }
+                    XCTAssertNil(stop)
+                } catch is Interrupted { XCTAssertNotNil(stop) }
+                try await Task.detached {
+                    XCTAssertEqual(try store.pendingBackendTransition() != nil, stop != nil)
+                    if stop != nil { try store.clearPendingBackendTransition() }
+                    for source in [UserModulesFixture.source, UserModulesFixture.otherSource] {
+                        let files = try store.syncFileRecords(source: source)
+                        XCTAssertFalse(files.contains { record in
+                            LibrarySyncPass.moduleType(of: record.path).map(PersonalConversionPreflight.kinds.contains) == true
+                        })
+                    }
+                    XCTAssertNotNil(try store.syncFileRecord(source: UserModulesFixture.otherSource, path: "Books/kept.lamp"))
+                    XCTAssertEqual(try store.getHighlightSet(id: "verbs") != nil, claimed || stop != nil)
+                }.value
+                if claimed {
+                    let sets = try await store.phone.library.highlightSets()
+                    XCTAssertEqual(sets.count, stop == .forgotRecords ? 4 : 0)
+                }
+                for _ in 0..<2 {
+                    let report = try await synced(pass)
+                    XCTAssertEqual(report.deletionsSent, [])
+                    let after = await server.files.filter { LibrarySyncPass.moduleType(of: $0.key) != nil }.mapValues(\.data)
+                    XCTAssertEqual(Set(after.keys), Set(before.keys))
+                    for (path, data) in before { XCTAssertEqual(after[path], data, path) }
+                    let deletes = await server.deleteAttempts
+                    XCTAssertEqual(deletes, [])
+                }
+                if claimed {
+                    let sets = try await store.phone.library.highlightSets()
+                    XCTAssertEqual(Set(sets.compactMap(\.moduleID)), ["empty", "verbs", "personal-highlights-HEB1", "heb1-highlights-2"])
+                    let marks = try await store.phone.library.verseHighlights(translationID: "HEB1", reference: UserModulesFixture.verse)
+                    XCTAssertEqual(marks.count, 6)
+                } else {
+                    let count = try await Task.detached { try store.getAllHighlights(setId: "verbs").count }.value
+                    XCTAssertEqual(count, 2)
+                }
+            }
+        }
+    }
+
+    func testDirectLibraryEraseWithRecordsNeverPublishesEmptyHighlights() async throws {
+        let (store, server, pass) = try await settledHighlights()
+        try await store.phone.library.erasePersonalData(kinds: [.highlights], includingLedger: false, keepingModules: true)
+        for _ in 0..<2 {
+            let report = try await synced(pass)
+            XCTAssertEqual(report.deletionsSent, [])
+            let writes = await server.attempts
+            let deletes = await server.deleteAttempts
+            XCTAssertFalse((writes + deletes).contains { $0.hasPrefix("Highlights/") })
+        }
+    }
+
+    func testProviderWipeWaitsForRunningPass() async throws {
+        let (store, _, _) = try await settledHighlights()
+        try await Task.detached { try store.prepareBackendTransition(previousSettings: .default) }.value
+        let manager = ModuleSyncManager.forPass(in: store)
+        LibrarySyncPass.takeGate(manager)
+        var ended = false
+        let release = Task { @MainActor in
+            ended = true
+            LibrarySyncPass.releaseGate(manager, schedule: {})
+        }
+        try await SyncCoordinator.wipePersonalData(in: store, manager: manager, schedule: {}) { _ in
+            XCTAssertTrue(ended)
+            XCTAssertTrue(manager.isSyncing)
+        }
+        await release.value
+        XCTAssertFalse(manager.isSyncing)
+        let marker = try await Task.detached { try store.pendingBackendTransition() }.value
+        XCTAssertNil(marker)
+    }
+
+    func testWipeKeepsPassGateThroughEraseAndRechecksClaims() async throws {
+        let (store, _, _) = try await settledHighlights()
+        let manager = ModuleSyncManager.forPass(in: store)
+        var queued = false
+        try await Task.detached { try store.prepareBackendTransition(previousSettings: .default) }.value
+        do {
+            try await SyncCoordinator.wipePersonalData(in: store, manager: manager, schedule: { queued = true }) { step in
+                guard step == .erasedLibrary else { return }
+                do {
+                    try await LibrarySyncPass.withPassGate(manager, schedule: {}) { XCTFail("Pass entered during wipe") }
+                } catch SyncError.alreadyRunning {}
+                try await Task.detached { try store.write { try store.recordClaim(.notes, in: $0) } }.value
+            }
+            XCTFail("Wipe accepted a different owner")
+        } catch LibraryConversion.ClaimChange.userData {}
+        XCTAssertTrue(queued)
+        let marker = try await Task.detached { try store.pendingBackendTransition() }.value
+        XCTAssertNotNil(marker)
+    }
+
+    func testUnreadableStagingNoteDefersRecoveryWithoutFailingPass() async throws {
+        let (store, _, pass) = try await settledHighlights()
+        try await Task.detached { try store.forceResetDatabase() }.value
+        let support = store.documentsURL.appendingPathComponent("Support")
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        var conversion = LibraryConversion(database: store, phone: store.phone, support: support, kinds: [.highlights])
+        let broken = Data("{".utf8)
+        try broken.write(to: conversion.noteURL)
+        var deferred = [String]()
+        conversion.logDeferred = { deferred.append($0.publicText) }
+        guard case .synced = try await pass.runIfMigrated(conversion: conversion) else {
+            return XCTFail("Expected a synced pass")
+        }
+        XCTAssertFalse(store.isClaimed(.highlights))
+        XCTAssertEqual(deferred, ["Personal recovery deferred: unreadable staging note"])
+        XCTAssertEqual(try Data(contentsOf: conversion.noteURL), broken)
+    }
+
+    func testRecoveryBeforePassAndDebugReset() async throws {
+        let (store, server, pass) = try await settledHighlights()
+        try await Task.detached {
+            try store.forceResetDatabase()
+            try store.markPendingModulePublication(moduleId: "notes", type: .notes)
+        }.value
+        let conversion = LibraryConversion(database: store, phone: store.phone,
+                                           support: store.documentsURL.appendingPathComponent("Support"), kinds: [.highlights])
+        _ = try await pass.runIfMigrated(conversion: conversion)
+        XCTAssertTrue(store.isClaimed(.highlights))
+        let old = try await Task.detached { try store.getHighlightSet(id: "verbs") }.value
+        XCTAssertNil(old)
+        let sets = try await store.phone.library.highlightSets()
+        XCTAssertEqual(sets.count, 4)
+        let deletes = await server.deleteAttempts
+        XCTAssertEqual(deletes, [])
+        var ledger = LampPersonalDeletionLedger()
+        for kind in LampPersonalItemKind.allCases { ledger.recordDeletion(kind, "reset", at: 1) }
+        try await store.phone.library.mergePersonalDeletionLedger(ledger)
+        try await store.debugReset()
+        XCTAssertTrue(store.claimedKinds.isEmpty)
+        let erased = try await store.phone.library.highlightSets()
+        let history = try await store.phone.library.personalDeletionLedger()
+        XCTAssertTrue(erased.isEmpty)
+        XCTAssertTrue(history.isEmpty)
+    }
+
+    func testBundleRetryDoesNotAcknowledgePostGatherEdit() async throws {
+        let (store, server, settled) = try await settledHighlights()
+        var pass = settled
+        var preparations = 0
+        pass.makeParticipants = { bundle, _ in
+            preparations += 1
+            return [ExpectingParticipant(expected: bundle?.macSettings)]
+        }
+        let bundle = await server.file(LampSyncSettingsStore.path)
+        var changed = try LampSyncSettingsBundle.decode(XCTUnwrap(bundle).data)
+        changed.macSettings = Data("another device".utf8)
+        await server.writeBundleDuringThePass(try changed.encoded())
+        let file = store.phone.library.rootURL.appendingPathComponent("UserData.sqlite")
+        await server.whileListing("Highlights") {
+            do {
+                let queue = try DatabaseQueue(path: file.path)
+                try queue.write { db in
+                    try db.execute(sql: """
+                        UPDATE highlight_sets SET name = 'After gather' WHERE id = 'verbs';
+                        UPDATE personal_sync_ledger SET present_since = 4000000000000 WHERE kind = 'highlightSet' AND item_key = 'verbs';
+                        """)
+                }
+                try queue.close()
+            } catch { XCTFail("\(error)") }
+        }
+        _ = try await synced(pass)
+        XCTAssertEqual(preparations, 2)
+        let dirty = await pass.hasPersonalWork()
+        XCTAssertTrue(dirty)
+        let report = try await synced(pass)
+        XCTAssertEqual(report.sent, [verbs])
+        let settledAgain = await pass.hasPersonalWork()
+        XCTAssertFalse(settledAgain)
+    }
+
+    func testDiscoveryMatchesSetIDsByBytes() async throws {
+        let (store, server, _) = try await settledHighlights()
+        let local = "Cafe\u{301}"
+        try await store.phone.library.saveHighlightSet(.init(id: local, name: "Here", translationID: "HEB1"))
+        let path = try await putHighlights(server, setID: "Café", id: "other", ref: 1_001_003)
+        let side = PhonePassLibrary(storage: LibraryServerStorage(server: server), source: UserModulesFixture.source,
+                                    deviceName: "Fixture", database: store)
+        let gathered = try await side.gather()
+        XCTAssertFalse(gathered.local.contains { $0.path == path })
+        let sets = try await store.phone.library.highlightSets()
+        let assigned = try XCTUnwrap(sets.first { LampExactID.same($0.id, local) }?.moduleID)
+        XCTAssertNotEqual(assigned, "other")
+        await side.cleanUp()
+    }
+
+    func testFailedHighlightsStillProtectInstalledModuleIDs() async throws {
+        let (store, server, pass) = try await UserModulesFixture.agreed(in: self)
+        let conversion = LibraryConversion(database: store, phone: store.phone,
+                                           support: store.documentsURL.appendingPathComponent("Support"), kinds: [.quiz])
+        _ = try await pass.runIfMigrated(conversion: conversion)
+        XCTAssertTrue(store.isClaimed(.quiz))
+        try await Task.detached { try store.write { try store.recordClaim(.highlights, in: $0) } }.value
+        try await store.phone.library.saveHighlightSet(.init(id: "local", name: "Here", translationID: "HEB1"))
+        await server.failNextHighlightDiscovery()
+        let side = PhonePassLibrary(storage: pass.storage, source: pass.source, deviceName: "Fixture", database: store)
+        let path = "Notes/review.lamp"
+        var bundle = LampSyncSettingsBundle()
+        bundle.manifest = try bundle.manifest.recordingWrite(path, revision: "r", replacing: nil, at: 1)
+        await side.open(bundle)
+        let gathered = try await side.gather()
+        let blocked = await side.blocked
+        XCTAssertNotNil(blocked.listingFailure)
+        XCTAssertTrue(blocked.kinds.contains(.module(.highlights)))
+        XCTAssertNotNil(gathered.refused[ModuleType.highlights.libraryFolder])
+        XCTAssertTrue(gathered.heldWithoutAFile.contains(path))
+        await side.cleanUp()
+    }
+
     func testAgreedPersonalPassIsQuiet() async throws {
         let (store, server, pass) = try await UserModulesFixture.agreedPersonal(in: self)
         let reports = try await Task.detached {

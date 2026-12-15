@@ -46,10 +46,15 @@ struct LibraryConversion {
 
     @MainActor func runAtLaunch(manager: ModuleSyncManager, schedule: () -> Void) async {
         let off = await Task.detached { isSyncOff() }.value
-        guard off, !manager.isSyncing else { return }
+        guard !manager.isSyncing, off || kinds.contains(where: PersonalConversionPreflight.kinds.contains) else { return }
         LibrarySyncPass.takeGate(manager)
         defer { LibrarySyncPass.releaseGate(manager, schedule: schedule) }
-        await run(nil)
+        do { guard try await recoverPersonalClaims(source: nil) else { return } }
+        catch {
+            logDeferred(.init(publicText: "Personal recovery deferred: \(PhoneLibrary.errorCase(error))"))
+            return
+        }
+        if off { await run(nil) }
     }
 
     /// The pass gate serializes conversions. A hand import or removal can
@@ -229,12 +234,15 @@ struct LibraryConversion {
     private var library: LampLibrary { phone.conversionLibrary }
     var noteURL: URL { support.appendingPathComponent(".lamp-conversion-staging.json") }
 
-    private func load() throws -> Note {
+    private func load(recovering: Bool = false) throws -> Note {
         do {
             let data = try readNote(noteURL)
             return try JSONDecoder().decode(Note.self, from: data)
         } catch CocoaError.fileReadNoSuchFile {
             return Note()
+        } catch where recovering {
+            try Task.checkCancellation()
+            throw UnreadableStagingNote()
         } catch is DecodingError {
             // Claims live in usermodules.db.
             Logger().error("Library conversion ignored an unreadable staging note")
@@ -249,6 +257,79 @@ struct LibraryConversion {
 
     private func endpoint(_ source: String) -> String {
         LibrarySyncPass.digest(Data(source.utf8))
+    }
+
+    private struct UnreadableStagingNote: Error {}
+
+    // A damaged note may belong to these stores. Neither recovery nor the
+    // conversion after the pass may replace it, even on the transaction recheck.
+    @discardableResult
+    @concurrent func recoverPersonalClaims(source: String?) async throws -> Bool {
+        do {
+            try await recoverUnstagedKinds(source: source)
+            return true
+        } catch is UnreadableStagingNote {
+            logDeferred(.init(publicText: "Personal recovery deferred: unreadable staging note"))
+            return false
+        }
+    }
+
+    // A replacement usermodules.db has lost the claims as well as its rows.
+    // Recover before a pass can import a second copy into the old store.
+    private func recoverUnstagedKinds(source: String?) async throws {
+        for kind in kinds where PersonalConversionPreflight.kinds.contains(kind) && !database.isClaimed(kind) {
+            try Task.checkCancellation()
+            let generation = database.generation
+            guard try database.read({ try Self.empty(kind, in: $0) }) else { continue }
+            let library = phone.library
+            _ = try await library.editableModules()
+            let move = PersonalConversion(database: database, library: library)
+            guard try move.hasPersonalRows(kind) else { continue }
+            let file = library.rootURL.appendingPathComponent("UserData.sqlite")
+            func stores() throws -> PersonalStage {
+                try PersonalStage(owner: LampFileIdentity(regularFileAt: database.fileURL),
+                                  destination: LampFileIdentity(regularFileAt: file))
+            }
+            let pair = try stores()
+            guard try load(recovering: true).personal?[kind.rawValue]?.belongs(to: pair) != true else { continue }
+            try hook(.beforeFlip)
+            try claim(kind, paths: [], source: source, generation: generation, recovering: true) { db, _ in
+                guard try Self.empty(kind, in: db), try stores().belongs(to: pair),
+                      try move.hasPersonalRows(kind),
+                      try load(recovering: true).personal?[kind.rawValue]?.belongs(to: pair) != true
+                else { throw Failure.changed }
+            }
+            await notify(kind)
+        }
+    }
+
+    private static func empty(_ kind: ModuleType, in db: Database) throws -> Bool {
+        let tables: [String]
+        switch kind {
+        case .highlights: tables = ["highlight_sets", "highlights", "highlight_themes"]
+        case .notes: tables = ["note_entries"]
+        case .devotional: tables = ["devotional_entries", "devotional_media"]
+        default: return false
+        }
+        for table in tables where try Int.fetchOne(db, sql: "SELECT 1 FROM \(table) LIMIT 1") != nil { return false }
+        for table in ["modules", "sync_pending_module_conflicts", "sync_pending_module_publications"] {
+            if try Int.fetchOne(db, sql: "SELECT 1 FROM \(table) WHERE type = ? LIMIT 1",
+                                arguments: [kind.rawValue]) != nil { return false }
+        }
+        for item in PersonalConversionPreflight.ledgerKinds(kind) {
+            if try Int.fetchOne(db, sql: "SELECT 1 FROM personal_sync_ledger WHERE kind = ? LIMIT 1",
+                                arguments: [item.rawValue]) != nil { return false }
+        }
+        let paths = try String.fetchCursor(db, sql: "SELECT path FROM sync_file_records UNION ALL SELECT path FROM sync_pending_manifest_changes")
+        while let path = try paths.next() {
+            if LibrarySyncPass.moduleType(of: path) == kind { return false }
+            switch (kind, LampSyncFolderLayout.kind(of: path)) {
+            case (.notes, .noteMedia), (.devotional, .devotionalMedia), (.devotional, .writingDocument),
+                 (.devotional, .writingReview): return false
+            default: break
+            }
+        }
+        return true
     }
 
     @concurrent func synced(source: String, storage: any LampSyncRemoteStore, manifest: LampSyncLibraryManifest) async {
@@ -890,28 +971,35 @@ struct LibraryConversion {
 
     private func claim(
         _ kind: ModuleType, paths: [String], source: String?, generation: UUID,
-        verify: (Database, LampSyncFileRecords?) throws -> Void
+        recovering: Bool = false, verify: (Database, LampSyncFileRecords?) throws -> Void
     ) throws {
         try database.writeWithoutTransaction { db in
             try db.inTransaction(.immediate) {
                 guard database.generation == generation else { throw Failure.changed }
-                guard try LibraryConversionPreflight.blockers(in: db, source: source).isEmpty else {
-                    throw ClaimChange.settlement
+                let blockers = try LibraryConversionPreflight.blockers(in: db, source: source)
+                if recovering {
+                    // Only this kind must be empty. Other kinds can have work
+                    // that only the pass about to start can settle.
+                    guard !blockers.contains(.backendTransition) else { throw ClaimChange.settlement }
+                    try verify(db, nil)
+                } else {
+                    guard blockers.isEmpty else { throw ClaimChange.settlement }
+                    try requireExactRecords(paths, in: db)
+                    let records = try source.map { try ModuleDatabase.libraryRecords(source: $0, in: db) }
+                    if let source, let records {
+                        guard !LibrarySyncPass.hasUnsentDocuments(source: source, database: database, records: records),
+                              !LibrarySyncPass.hasUnsentReviews(source: source, database: database, records: records)
+                        else { throw Failure.changed }
+                    }
+                    try verify(db, records)
                 }
-                try requireExactRecords(paths, in: db)
-                let records = try source.map { try ModuleDatabase.libraryRecords(source: $0, in: db) }
-                if let source, let records {
-                    guard !LibrarySyncPass.hasUnsentDocuments(source: source, database: database, records: records),
-                          !LibrarySyncPass.hasUnsentReviews(source: source, database: database, records: records)
-                    else { throw Failure.changed }
-                }
-                try verify(db, records)
                 try database.recordClaim(kind, in: db)
                 try hook(.beforeCommit)
                 // Settings live in the personal database. Check as late as
                 // possible so a change during the fingerprint reads rolls back
                 // the provisional claim and every digest with it.
-                guard source != nil || isSyncOff() else { throw ClaimChange.sync }
+                // Recovery only restores ownership. It publishes no files or digests.
+                guard recovering || source != nil || isSyncOff() else { throw ClaimChange.sync }
                 try Task.checkCancellation()
                 return .commit
             }

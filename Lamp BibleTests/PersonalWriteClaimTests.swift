@@ -165,7 +165,25 @@ final class PersonalWriteClaimTests: XCTestCase {
             refused(kind, try store.replacePendingModuleConflicts(moduleId: id, type: kind, conflicts: ["new"], key: { $0 }))
             refused(kind, try store.markPendingModulePublication(moduleId: id, type: kind))
             refused(kind, try store.clearPendingModulePublication(moduleId: id))
-            refused(kind, try store.wipeAllSyncableData())
+
+            // Use a separate connection pair: wiping the other kinds commits.
+            let (wipe, _) = try UserModulesFixture.personal(in: self)
+            try wipe.write { db in
+                try db.execute(sql: "INSERT INTO library_claims (kind, claimed_at) VALUES (?, 1)",
+                               arguments: [kind.rawValue])
+            }
+            let tables: [ModuleType: String] = [.notes: "note_entries", .devotional: "devotional_entries",
+                                                .highlights: "highlight_sets"]
+            func counts() throws -> [ModuleType: Int] {
+                try wipe.read { db in
+                    try tables.mapValues { try Int.fetchOne(db, sql: "SELECT count(*) FROM \($0)") ?? 0 }
+                }
+            }
+            let before = try counts()
+            try await wipe.wipeAllSyncableData()
+            let after = try counts()
+            XCTAssertEqual(after[kind], before[kind])
+            XCTAssertTrue(after.allSatisfy { $0.key == kind || $0.value == 0 })
         }
     }
 
@@ -192,7 +210,7 @@ final class PersonalWriteClaimTests: XCTestCase {
             refused(kind, try store.write { try ModuleDatabase.recordPersonalPresence($0, item, key) })
             refused(kind, try store.write { try ModuleDatabase.recordPersonalDeletion($0, item, key) })
             refused(kind, try store.mergePersonalDeletionLedger(ledger))
-            refused(kind, try store.applyPersonalDeletionLedger())
+            XCTAssertEqual(try store.applyPersonalDeletionLedger(), [])
         }
     }
 
