@@ -18,7 +18,9 @@ import LampModuleKit
 /// This database is shipped with the app and cannot be modified by users.
 /// Supports both uncompressed (.db) and zlib-compressed (.db.zlib) bundles.
 /// Reading summaries once at open costs time linear in bundled verses.
-/// Device measurement (ms per 100k refs): pending.
+/// There is no summary cache: on a phone this read is well inside the launch.
+/// Add one if `BUNDLED SUMMARIES` logs 100 ms or more, or the launch waits
+/// on it for 50 ms or more.
 class BundledModuleDatabase {
     static let shared = BundledModuleDatabase()
 

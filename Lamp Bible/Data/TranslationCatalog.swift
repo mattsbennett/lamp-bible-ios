@@ -132,7 +132,9 @@ struct TranslationSummary: Sendable {
 /// Until the translation claim, each open and each commit touching
 /// translations, books or verses re-reads every user translation's refs
 /// on the writer queue. This keeps the snapshot in step with the rows.
-/// Device measurement (N = 7 user translations): pending.
+/// `LEGACY TRANSLATIONS … at=open` logs the cost; over 250 ms needs another
+/// design. Its clock starts after `SearchIndexMaintenance.start()` has
+/// opened `ModuleDatabase.shared`, so the store's own open isn't counted.
 final class LegacyTranslationCatalog {
     private static let logger = Logger(subsystem: "com.neus.Lamp-Bible", category: "LegacyTranslationCatalog")
 
