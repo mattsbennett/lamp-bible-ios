@@ -144,6 +144,10 @@ struct LibraryConversion {
         case blocked, changed, identity, incomplete, counts, expired, unsupported, laterStart, waitingForRevision, missingOnRead
     }
 
+    enum ClaimChange: String, Error {
+        case settlement, modules, ledger, conflicts, userData, record, sync
+    }
+
     struct Server {
         let source: String
         let storage: any LampSyncRemoteStore
@@ -216,6 +220,8 @@ struct LibraryConversion {
     var logDeferred: (LibraryConversionPreflight.LogLine) -> Void = { $0.write(level: .error) }
     var fingerprint: (ModuleType, String, Database) throws -> String = ConversionInventory.fingerprint
     var onRebuildCheck: @Sendable () -> Void = {}
+    var afterPersonalSnapshot: () throws -> Void = {}
+    var copyBackup: (URL, URL) throws -> Void = { try FileManager.default.copyItem(at: $0, to: $1) }
     var hook: (Step) throws -> Void = { _ in }
     var clock: @Sendable () -> ContinuousClock.Instant = { .now }
     var sleepUntil: @Sendable (ContinuousClock.Instant) async throws -> Void = { try await Task.sleep(until: $0) }
@@ -298,6 +304,8 @@ struct LibraryConversion {
                 try await convert(kind, server: server, budget: &budget, progress: progress)
             } catch Failure.blocked {
                 // Already logged.
+            } catch let change as ClaimChange {
+                logDeferred(.init(publicText: "Library conversion \(kind.rawValue) deferred: changed \(change.rawValue)\(progress.suffix)"))
             } catch let refusal as Refusal {
                 logBlocker(.init(publicText: "Library conversion \(kind.rawValue) blocked: \(refusal.rawValue)\(progress.suffix)",
                                  moduleID: progress.moduleID))
@@ -426,11 +434,27 @@ struct LibraryConversion {
         if let remaining {
             logProgress(.init(publicText: "Library conversion \(kind.rawValue) resting: seconds=\(remaining)"))
         }
-        var note = try load()
         if PersonalConversionPreflight.kinds.contains(kind) {
             guard remaining == nil else { return }
-            return try await convertPersonal(kind, server: server, note: &note, progress: progress)
+            var note: Note
+            do {
+                note = try load()
+                try await convertPersonal(kind, server: server, note: &note, progress: progress)
+            } catch {
+                // Even a refusal before export can repeat a full scan every pass.
+                try checkCancellation(error)
+                progress.retryAfter = try database.conversionGate.failed(kind, endpoint: key, from: preparing, to: clock())
+                throw error
+            }
+            database.conversionGate.staged(kind, endpoint: key)
+            try hook(.committed)
+            await notify(kind)
+            note.personal?[kind.rawValue] = nil
+            try save(note)
+            try hook(.notified)
+            return
         }
+        var note = try load()
         let refusals = note.refused?[kind.rawValue]?.filter {
             $0.endpoint == key && $0.checkVersion == Refused.currentVersion
         } ?? []
@@ -870,8 +894,10 @@ struct LibraryConversion {
     ) throws {
         try database.writeWithoutTransaction { db in
             try db.inTransaction(.immediate) {
-                guard database.generation == generation,
-                      try LibraryConversionPreflight.blockers(in: db, source: source).isEmpty else { throw Failure.changed }
+                guard database.generation == generation else { throw Failure.changed }
+                guard try LibraryConversionPreflight.blockers(in: db, source: source).isEmpty else {
+                    throw ClaimChange.settlement
+                }
                 try requireExactRecords(paths, in: db)
                 let records = try source.map { try ModuleDatabase.libraryRecords(source: $0, in: db) }
                 if let source, let records {
@@ -885,7 +911,7 @@ struct LibraryConversion {
                 // Settings live in the personal database. Check as late as
                 // possible so a change during the fingerprint reads rolls back
                 // the provisional claim and every digest with it.
-                guard source != nil || isSyncOff() else { throw Failure.changed }
+                guard source != nil || isSyncOff() else { throw ClaimChange.sync }
                 try Task.checkCancellation()
                 return .commit
             }
@@ -907,9 +933,34 @@ private extension LibraryConversion {
         _ kind: ModuleType, server: Server?, note: inout Note, progress: Progress
     ) async throws {
         let source = server?.source
-        let key = source.map(endpoint)
         let generation = database.generation
+        // Opening through core ensures its schema is current. Pin both
+        // stores before writing the note that authorizes a later discard.
+        _ = try await library.editableModules()
+        let userData = library.rootURL.appendingPathComponent("UserData.sqlite")
+        let stage = PersonalStage(owner: try LampFileIdentity(regularFileAt: database.fileURL),
+                                  destination: try LampFileIdentity(regularFileAt: userData))
+        let group: LampPersonalDataKind = kind == .highlights ? .highlights : kind == .notes ? .notes : .writing
+        func requireSameStores() throws {
+            guard database.generation == generation,
+                  try LampFileIdentity(regularFileAt: database.fileURL).place == stage.owner.place,
+                  try LampFileIdentity(regularFileAt: userData).place == stage.destination.place else { throw Failure.changed }
+        }
+        func discard() async throws {
+            guard note.personal?[kind.rawValue]?.belongs(to: stage) == true else { throw Failure.changed }
+            try requireSameStores()
+            try database.read { try ModuleDatabase.requireUnclaimed(kind, in: $0) }
+            // Until the claim, this kind's entire ledger derives from the phone.
+            try await library.erasePersonalData(kinds: [group], includingLedger: true, keepingModules: false)
+        }
+        try Task.checkCancellation()
+        guard database.generation == generation else { throw Failure.changed }
+        if note.personal?[kind.rawValue]?.belongs(to: stage) == true {
+            try await discard()
+        }
+
         let snapshot = try database.read { try PersonalConversion.Snapshot(kind, in: $0) }
+        try afterPersonalSnapshot()
         let inputs = try LibraryConversionPreflight.Inputs(database, source: source)
         guard let scan = try PersonalConversionPreflight.read(database, inputs: inputs, kind: kind).first
         else { throw Failure.unsupported }
@@ -954,83 +1005,49 @@ private extension LibraryConversion {
             }
         }
 
-        // Opening through core ensures its schema is current. Pin both
-        // stores before writing the note that authorizes a later discard.
-        _ = try await library.editableModules()
-        let userData = library.rootURL.appendingPathComponent("UserData.sqlite")
-        let stage = PersonalStage(owner: try LampFileIdentity(regularFileAt: database.fileURL),
-                                  destination: try LampFileIdentity(regularFileAt: userData))
-        let group: LampPersonalDataKind = kind == .highlights ? .highlights : kind == .notes ? .notes : .writing
-        func discard() async throws {
-            guard note.personal?[kind.rawValue]?.belongs(to: stage) == true,
-                  database.generation == generation,
-                  try LampFileIdentity(regularFileAt: database.fileURL).place == stage.owner.place,
-                  try LampFileIdentity(regularFileAt: userData).place == stage.destination.place else { throw Failure.changed }
-            try database.read { try ModuleDatabase.requireUnclaimed(kind, in: $0) }
-            // Until the claim, this kind's entire ledger derives from the phone.
-            try await library.erasePersonalData(kinds: [group], includingLedger: true, keepingModules: false)
-        }
-        try Task.checkCancellation()
-        guard database.generation == generation else { throw Failure.changed }
-        if note.personal?[kind.rawValue]?.belongs(to: stage) == true {
-            try await discard()
-        } else if try move.hasPersonalRows(kind) {
-            try block("libraryOnly")
-        }
+        try requireSameStores()
+        if try move.hasPersonalRows(kind) { try block("libraryOnly") }
         if note.personal == nil { note.personal = [:] }
         note.personal?[kind.rawValue] = stage
         try save(note)
 
-        let start = clock()
-        do {
-            let report = try await LampSyncScratchFile.with { file in
-                try await move.compare(scan, exporter: .forPass(in: database),
-                                       folder: file.deletingLastPathComponent(), snapshot: snapshot)
+        let report = try await LampSyncScratchFile.with { file in
+            try await move.compare(scan, exporter: .forPass(in: database),
+                                   folder: file.deletingLastPathComponent(), snapshot: snapshot)
+        }
+        try hook(.checked)
+        let total = report.total
+        guard total.differences.isEmpty else {
+            try await discard()
+            let failure = report.modules.first { $0.result.firstPictureMismatch != nil }
+                ?? report.modules.first { !$0.result.differences.isEmpty }
+            let message = "Library conversion \(kind.rawValue) blocked: \(total.fields(for: kind))"
+            progress.queue(.init(publicText: message, moduleID: failure?.id, path: failure?.result.firstPictureMismatch),
+                           to: logBlocker)
+            throw Failure.blocked
+        }
+        try hook(.beforeFlip)
+        try Task.checkCancellation()
+        try claim(kind, paths: paths, source: source, generation: generation) { db, records in
+            try PersonalConversion.Snapshot(kind, in: db).verifyUnchanged(from: snapshot)
+            guard try LampFileIdentity(regularFileAt: userData).place == stage.destination.place else {
+                throw ClaimChange.userData
             }
-            try hook(.checked)
-            let total = report.total
-            guard total.differences.isEmpty else {
-                try await discard()
-                let id = report.modules.first { !$0.result.differences.isEmpty }?.id
-                let message = "Library conversion \(kind.rawValue) blocked: \(total.fields(for: kind))"
-                progress.queue(.init(publicText: message, moduleID: id), to: logBlocker)
-                throw Failure.blocked
-            }
-            try hook(.beforeFlip)
-            try Task.checkCancellation()
-            try claim(kind, paths: paths, source: source, generation: generation) { db, records in
-                guard try PersonalConversion.Snapshot(kind, in: db) == snapshot,
-                      try LampFileIdentity(regularFileAt: userData).place == stage.destination.place
-                else { throw Failure.changed }
-                if let source, let records {
-                    for path in paths {
-                        let before = inputs.records?.record(path, in: source)
-                        let current = records.record(path, in: source)
-                        guard current?.pendingRevision == nil, (current == nil) == (before == nil),
-                              LampExactID.same(current?.installedRevision, before?.installedRevision)
-                        else { throw Failure.changed }
-                    }
+            if let source, let records {
+                for path in paths {
+                    let before = inputs.records?.record(path, in: source)
+                    let current = records.record(path, in: source)
+                    guard current?.pendingRevision == nil, (current == nil) == (before == nil),
+                          LampExactID.same(current?.installedRevision, before?.installedRevision)
+                    else { throw ClaimChange.record }
                 }
             }
-        } catch {
-            // A kill leaves its marker for the next attempt. Never
-            // discard from a catch that could run after commit.
-            try checkCancellation(error)
-            progress.retryAfter = try database.conversionGate.failed(kind, endpoint: key, from: start, to: clock())
-            throw error
         }
-        database.conversionGate.staged(kind, endpoint: key)
-        try hook(.committed)
-        await notify(kind)
-        note.personal?[kind.rawValue] = nil
-        try save(note)
-        try hook(.notified)
     }
 
     private func saveBackup(_ folder: URL, kind: ModuleType) throws {
         let fm = FileManager.default
-        let parent = database.documentsURL.appendingPathComponent("Set Aside", isDirectory: true)
-        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+        let parent = try database.setAsideParent()
         // UTC timestamps sort in creation order. A repeated failed compare
         // needs another backup only if an input or the last copy changed.
         let prefix = "Before moving \(kind.rawValue) "
@@ -1046,7 +1063,14 @@ private extension LibraryConversion {
         let target = parent.appendingPathComponent(name, isDirectory: true)
         // Keep private inputs for comparison even if someone opens or
         // replaces a backup in Files. Never overwrite an earlier attempt.
-        try fm.copyItem(at: folder, to: target)
+        let temporary = parent.appendingPathComponent(".\(UUID().uuidString)", isDirectory: true)
+        do {
+            try copyBackup(folder, temporary)
+            try fm.moveItem(at: temporary, to: target)
+        } catch {
+            try? fm.removeItem(at: temporary)
+            throw error
+        }
     }
 
     // Only the date of the name can come from a server. A missing date,

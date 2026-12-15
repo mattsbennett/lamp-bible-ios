@@ -435,7 +435,7 @@ class ModuleDatabase {
         try migrateDatabase()
     }
 
-    private func makeSetAsideFolder() throws -> URL {
+    func setAsideParent() throws -> URL {
         let manager = FileManager.default
         let documents = fileURL.deletingLastPathComponent()
         var parent = documents.appendingPathComponent("Set Aside")
@@ -446,6 +446,12 @@ class ModuleDatabase {
             number += 1
         }
         try manager.createDirectory(at: parent, withIntermediateDirectories: true)
+        return parent
+    }
+
+    private func makeSetAsideFolder() throws -> URL {
+        let manager = FileManager.default
+        let parent = try setAsideParent()
         let date = DateFormatter()
         date.locale = Locale(identifier: "en_US_POSIX")
         date.timeZone = TimeZone(secondsFromGMT: 0)

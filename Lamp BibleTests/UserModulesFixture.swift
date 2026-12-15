@@ -52,7 +52,7 @@ enum UserModulesFixture {
         try store.write { db in
             try db.execute(sql: """
                 DELETE FROM sync_pending_module_conflicts;
-                UPDATE devotional_entries SET related_ids = NULL, series_id = series_name;
+                UPDATE devotional_entries SET related_ids = NULL, series_id = series_name, footnotes_json = NULL;
                 """)
         }
         try store.saveModule(Module(id: "journal", type: .devotional, name: "Journal",
