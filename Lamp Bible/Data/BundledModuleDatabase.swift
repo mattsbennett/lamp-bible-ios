@@ -1386,9 +1386,9 @@ class TranslationDatabase {
         held(id, reads: userDb.translations)
     }
 
-    private func held(_ id: String, reads: TranslationReads) -> String {
+    private func held(_ id: String, reads: @autoclosure () -> TranslationReads) -> String {
         guard LampTranslationID.equivalents(of: id).count > 1 else { return id }
-        return LampTranslationID.held(id, among: installedTranslationIDs(reads)) ?? id
+        return LampTranslationID.held(id, among: installedTranslationIDs(reads())) ?? id
     }
 
     /// A stored list of IDs, each resolved, those not installed left out,
@@ -1422,11 +1422,16 @@ class TranslationDatabase {
         try allTranslations(userDb.translations)
     }
 
-    /// A partial catalog is useful for display but cannot prove an index
-    /// belongs to a removed translation.
+    /// Callers that act on an absence (including migration) need a strict list.
     func translationsForIndex() throws -> [TranslationModule]? {
         let reads = userDb.translations
         return reads.complete ? try allTranslations(reads) : nil
+    }
+
+    /// Decide whether to prune from the same snapshot as the build list.
+    func indexCatalog() throws -> (modules: [TranslationModule], complete: Bool) {
+        let reads = userDb.translations
+        return (try allTranslations(reads), reads.complete)
     }
 
     private func allTranslations(_ reads: TranslationReads) throws -> [TranslationModule] {
@@ -1460,7 +1465,7 @@ class TranslationDatabase {
 
     /// Check if a translation is bundled
     func isTranslationBundled(id: String) throws -> Bool {
-        let id = held(id, reads: userDb.translations)
+        let id = held(id)
         return try bundledDb.isTranslationBundled(id: id)
     }
 

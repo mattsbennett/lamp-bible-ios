@@ -45,10 +45,10 @@ final class XcodeProjectSourcesTests: XCTestCase {
         try checkParityCalls("TranslationReads")
     }
 
-    func testClaimedCatalogIsReadyBeforeIndexAndReader() throws {
+    func testClaimedCatalogWaitIsBoundedBeforeIndexAndReader() throws {
         let file = repositoryRoot.appendingPathComponent("Lamp Bible/LampBibleApp.swift")
         let source = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
-        let wait = try XCTUnwrap(source.range(of: #"if\s+ModuleDatabase\.shared\.isClaimed\(\.translation\)\s*\{\s*await PhoneLibrary\.launchTask\.value\s*\}"#,
+        let wait = try XCTUnwrap(source.range(of: #"if\s+ModuleDatabase\.shared\.isClaimed\(\.translation\)\s*\{\s*await PhoneLibrary\.waitForLaunch\(\)\s*\}"#,
                                               options: .regularExpression))
         for step in ["StrongsIndex.shared.prepare(", "isReady = true"] {
             XCTAssertLessThan(wait.upperBound, try XCTUnwrap(source.range(of: step)).lowerBound, step)
@@ -79,6 +79,57 @@ final class XcodeProjectSourcesTests: XCTestCase {
         XCTAssertEqual(try capture(#"\blet reads = textReads\(\)"#, in: unified).count, 14)
         XCTAssertTrue(unified.contains("assertionFailure("))
         XCTAssertFalse(unified.contains("userDb.get"))
+        XCTAssertEqual(try capture(#"\buserDb\s*\.\s*read\s*[(\{]"#, in: unified).count, 2)
+    }
+
+    /// Pin local aliases by file and count. A name like "database" alone
+    /// says nothing about whether a call goes through the claim.
+    func testTranslationRegistryReceivers() throws {
+        var calls: [String: [String]] = [:]
+        for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
+            let source = try String(contentsOf: file, encoding: .utf8)
+            guard source.contains("getTranslation") || source.contains("getAllTranslations") else { continue }
+            let found = try registryReceivers(in: strippingTrivia(source))
+            if !found.isEmpty { calls[file.lastPathComponent] = found }
+        }
+        XCTAssertEqual(calls, [
+            // TranslationDatabase parameters and local bindings.
+            "LampBibleApp.swift": ["database.getTranslation"],
+            "ReaderPlaces.swift": ["database.getTranslation", "database.getTranslation"],
+            "CommentaryLanding.swift": ["database.getTranslation"],
+            "ModuleSearch.swift": ["translationDb.getAllTranslations"],
+            "SearchView.swift": ["database.getAllTranslations"],
+            "StrongsAnalysisView.swift": Array(repeating: "database.getAllTranslations", count: 4),
+            // The two sides of the facade, and its old-store queries.
+            "BundledModuleDatabase.swift": ["bundledDb.getAllTranslations", "reads.getAllTranslations",
+                                            "bundledDb.getTranslation", "reads.getTranslation"],
+            "TranslationReads.swift": ["TranslationRows.getAllTranslations"],
+            "ModuleDatabase.swift": ["TranslationRows.getAllTranslations"],
+            // Inventory, replacement and sharing before the claim.
+            "LibrarySyncPass.swift": ["database.getAllTranslations", "ModuleDatabase.shared.getTranslation"],
+            "ModuleSharing.swift": ["installed.getAllTranslations", "database.getAllTranslations"],
+            "ModuleSyncManager.swift": ["database.getAllTranslations", "BundledModuleDatabase.shared.getAllTranslations",
+                                        "database.getTranslation"]
+        ])
+    }
+
+    private func registryReceivers(in code: String) throws -> [String] {
+        let pattern = #"(\b\w+(?:\s*\.\s*\w+)*)?\s*\.\s*(getTranslation(?=\s*\(\s*id\s*:)|getAllTranslations(?=\s*\())"#
+        return try capture(pattern, in: code).compactMap { match in
+            let receiver = match[1].filter { !$0.isWhitespace }
+            if receiver == "TranslationDatabase.shared" || receiver.hasSuffix(".translations") { return nil }
+            return receiver + "." + match[2]
+        }
+    }
+
+    func testTranslationRegistryGuardFlagsAliases() throws {
+        XCTAssertEqual(try registryReceivers(in: """
+            try database.getTranslation(id: id)
+            try userDb
+                .getAllTranslations()
+            try TranslationDatabase.shared.getTranslation(id: id)
+            try store.translations.getAllTranslations()
+            """), ["database.getTranslation", "userDb.getAllTranslations"])
     }
 
     func testTranslationReadsStayBehindClaim() throws {

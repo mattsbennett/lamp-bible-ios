@@ -6,10 +6,14 @@ import LampModuleKit
 extension Row {
     /// Row subscripts trap on a missing or malformed required value.
     func translationValue<T: DatabaseValueConvertible>(_ type: T.Type = T.self, column: String) throws -> T {
-        guard let raw = self[column] as DatabaseValue?, let value = T.fromDatabaseValue(raw) else {
+        guard let value = optionalTranslationValue(type, column: column) else {
             throw CocoaError(.fileReadCorruptFile)
         }
         return value
+    }
+
+    func optionalTranslationValue<T: DatabaseValueConvertible>(_ type: T.Type = T.self, column: String) -> T? {
+        (self[column] as DatabaseValue?).flatMap(T.fromDatabaseValue)
     }
 }
 
@@ -248,19 +252,6 @@ private extension TranslationSummary {
     var titles: Set<Int> { Set(refs.lazy.filter { $0 % 1000 == 0 }.map(Int.init)) }
 }
 
-/// The same requests run against the old store and the phone's table
-/// names on installed connections. Decode malformed rows as read errors.
-private extension QueryInterfaceRequest where RowDecoder: FetchableRecord & Decodable {
-    func decoded(_ db: Database) throws -> [RowDecoder] {
-        let decoder = FetchableRecordDecoder()
-        return try Row.fetchAll(db, self).map { try decoder.decode(RowDecoder.self, from: $0) }
-    }
-
-    func decodedOne(_ db: Database) throws -> RowDecoder? {
-        try Row.fetchOne(db, self).map { try FetchableRecordDecoder().decode(RowDecoder.self, from: $0) }
-    }
-}
-
 enum TranslationRows {
     static func coverage(_ db: Database, id: String) throws -> [Int: Int] {
         var counts: [Int: Int] = [:]
@@ -290,7 +281,7 @@ enum TranslationRows {
     }
 
     static func getTranslation(_ db: Database, id: String) throws -> TranslationModule? {
-        try TranslationModule.filter(Column("id") == id).decodedOne(db)
+        try TranslationModule.filter(Column("id") == id).fetchOne(db)
     }
 
     static func getAllTranslations(_ db: Database, bundledOnly: Bool? = nil) throws -> [TranslationModule] {
@@ -298,11 +289,11 @@ enum TranslationRows {
             return try TranslationModule
                 .filter(Column("is_bundled") == (bundledOnly ? 1 : 0))
                 .order(Column("name"))
-                .decoded(db)
+                .fetchAll(db)
         } else {
             return try TranslationModule
                 .order(Column("name"))
-                .decoded(db)
+                .fetchAll(db)
         }
     }
 
@@ -310,35 +301,35 @@ enum TranslationRows {
         try TranslationModule
             .filter(Column("language") == language)
             .order(Column("name"))
-            .decoded(db)
+            .fetchAll(db)
     }
 
     static func getTranslationBook(_ db: Database, translationId: String, bookNumber: Int) throws -> TranslationBook? {
         try TranslationBook
             .filter(Column("translation_id") == translationId)
             .filter(Column("book_number") == bookNumber)
-            .decodedOne(db)
+            .fetchOne(db)
     }
 
     static func getTranslationBooks(_ db: Database, translationId: String) throws -> [TranslationBook] {
         try TranslationBook
             .filter(Column("translation_id") == translationId)
             .order(Column("book_number"))
-            .decoded(db)
+            .fetchAll(db)
     }
 
     static func getVerse(_ db: Database, translationId: String, ref: Int) throws -> TranslationVerse? {
         try TranslationVerse
             .filter(Column("translation_id") == translationId)
             .filter(Column("ref") == ref)
-            .decodedOne(db)
+            .fetchOne(db)
     }
 
     static func getVerses(_ db: Database, translationIds: [String], ref: Int) throws -> [String: TranslationVerse] {
         let verses = try TranslationVerse
             .filter(translationIds.contains(Column("translation_id")))
             .filter(Column("ref") == ref)
-            .decoded(db)
+            .fetchAll(db)
         return Dictionary(verses.map { ($0.translationId, $0) }, uniquingKeysWith: { first, _ in first })
     }
 
@@ -348,7 +339,7 @@ enum TranslationRows {
             .filter(Column("book") == book)
             .filter(Column("chapter") == chapter)
             .order(Column("verse"), Column("id"))
-            .decoded(db)
+            .fetchAll(db)
 
         let headings = try getHeadingsForChapter(db, translationId: translationId, book: book, chapter: chapter)
         return ChapterContent(verses: verses, headings: headings)
@@ -360,7 +351,7 @@ enum TranslationRows {
             .filter(Column("ref") >= startRef)
             .filter(Column("ref") <= endRef)
             .order(Column("ref"))
-            .decoded(db)
+            .fetchAll(db)
     }
 
     static func getChapterCount(_ db: Database, translationId: String, book: Int) throws -> Int {
@@ -425,7 +416,7 @@ enum TranslationRows {
             .filter(Column("book") == book)
             .filter(Column("chapter") == chapter)
             .order(Column("before_verse"), Column("id"))
-            .decoded(db)
+            .fetchAll(db)
     }
 }
 

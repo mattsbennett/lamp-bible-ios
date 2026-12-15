@@ -86,7 +86,7 @@ struct TranslationSummary: Sendable {
     static func read(in db: Database, moduleID: String) throws -> TranslationSummary {
         // Shared files may carry the exporting device's sync fields, or
         // omit them. Only the content columns belong to the translation.
-        guard let metadata = try Row.fetchOne(db, sql: """
+        guard let module = try TranslationModule.fetchOne(db, sql: """
             SELECT id, name, abbreviation, description, language, language_name, text_direction,
                    translation_philosophy, year, publisher, copyright, copyright_year, license,
                    source_texts_json, features_json, versification, ? AS file_path, 0 AS is_bundled
@@ -94,14 +94,10 @@ struct TranslationSummary: Sendable {
             """, arguments: ["\(moduleID).lamp", moduleID]) else {
             throw LampLibraryError.moduleNotFound(moduleID)
         }
-        // The models' init(row:) subscripts trap on unexpected NULLs.
-        // Decode through Codable so a malformed file fails just this summary.
-        let decoder = FetchableRecordDecoder()
-        let module = try decoder.decode(TranslationModule.self, from: metadata)
         let books = try db.tableExists("translation_books") || db.viewExists("translation_books")
-            ? Row.fetchAll(db, sql: """
+            ? TranslationBook.fetchAll(db, sql: """
                 SELECT * FROM translation_books WHERE translation_id = ? ORDER BY book_number
-                """, arguments: [moduleID]).map { try decoder.decode(TranslationBook.self, from: $0) } : []
+                """, arguments: [moduleID]) : []
         let hasVerses = try db.tableExists("translation_verses") || db.viewExists("translation_verses")
         var counts: [Int: Int] = [:]
         for book in books { counts[book.bookNumber] = book.chapterCount }

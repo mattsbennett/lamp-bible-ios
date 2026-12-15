@@ -14,6 +14,8 @@ final class PhoneLibrary: Sendable {
     let conversionLibrary: LampLibrary
     private let capacity: Int
     private let isMainThread: @Sendable () -> Bool
+    private let now: @Sendable () -> ContinuousClock.Instant
+    private static let summaryBackoff = Duration.seconds(60)
     typealias Preparation = @Sendable (Database, String) throws -> Void
     private let preparations: [LampModuleKind: Preparation]
 
@@ -21,6 +23,7 @@ final class PhoneLibrary: Sendable {
          preparations: [LampModuleKind: Preparation] = [
              .translation: { try TranslationViews.install(in: $0, moduleID: $1) }
          ],
+         now: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
          isMainThread: @escaping @Sendable () -> Bool = { Thread.isMainThread }) {
         precondition(capacity > 0)
         let library = LampLibrary(rootURL: rootURL, bundledModulesArchiveURL: nil)
@@ -28,6 +31,7 @@ final class PhoneLibrary: Sendable {
         conversionLibrary = LampLibrary(rootURL: library.rootURL, bundledModulesArchiveURL: nil)
         self.capacity = capacity
         self.preparations = preparations
+        self.now = now
         self.isMainThread = isMainThread
     }
 
@@ -36,6 +40,7 @@ final class PhoneLibrary: Sendable {
         let archive: URL
         let database: URL
         let listedIdentity: LampFileIdentity
+        var retrySummaryAfter: ContinuousClock.Instant?
         let opening = OSAllocatedUnfairLock()
 
         init(file: LampInstalledModuleFile, library: LampLibrary) throws {
@@ -66,6 +71,7 @@ final class PhoneLibrary: Sendable {
         var files: [LampInstalledModuleFile] = []
         var translations: [LampExactID: TranslationSummary] = [:]
         var unavailable: Set<LampExactID> = []
+        var nextRetry: ContinuousClock.Instant?
         var locations: [LampExactID: Location] = [:]
         // Least recently used first.
         let readers = OSAllocatedUnfairLock(initialState: [Reader]())
@@ -82,17 +88,25 @@ final class PhoneLibrary: Sendable {
                 }
                 do {
                     let id = LampExactID(file.module.id)
-                    let location = try Location(file: file, library: library)
+                    var location = try Location(file: file, library: library)
                     if location.kind == .translation {
-                        if let old = previous?.locations[id], old.listedIdentity == location.listedIdentity,
-                           let summary = previous?.translations[id] {
-                            translations[id] = summary
-                        } else {
+                        // Reuse successes and unexpired failures only for the
+                        // same file. A replacement gets a fresh attempt at once.
+                        if let old = previous?.locations[id], old.listedIdentity == location.listedIdentity {
+                            translations[id] = previous?.translations[id]
+                            if let retry = old.retrySummaryAfter, retry > phone.now() {
+                                location.retrySummaryAfter = retry
+                            }
+                        }
+                        if translations[id] == nil, location.retrySummaryAfter == nil {
                             catalogTime += ContinuousClock().measure {
                                 translations[id] = phone.loadSummary(for: id, at: location)
                             }
-                            if translations[id] == nil { unavailable.insert(id) }
+                            if translations[id] == nil {
+                                location.retrySummaryAfter = phone.now() + summaryBackoff
+                            }
                         }
+                        if location.retrySummaryAfter != nil { unavailable.insert(id) }
                     }
                     self.files.append(file)
                     locations[id] = location
@@ -104,6 +118,8 @@ final class PhoneLibrary: Sendable {
                     PhoneLibrary.logger.error("Skipped installed module: \(reason, privacy: .public)")
                 }
             }
+            // Keep the redraw path constant time, even when a stat failed.
+            nextRetry = unavailable.map { locations[$0]?.retrySummaryAfter ?? (phone.now() + summaryBackoff) }.min()
             if catalogTime > .zero {
                 let count = translations.count
                 let ms = catalogTime.components.seconds * 1000 + catalogTime.components.attoseconds / 1_000_000_000_000_000
@@ -156,7 +172,7 @@ final class PhoneLibrary: Sendable {
         state.withLock { current in
             if current.listing?.unavailable.isEmpty != true {
                 current.awaitingTranslations = true
-                if current.pending == 0 {
+                if current.pending == 0, (current.listing?.nextRetry.map { $0 <= now() } ?? true) {
                     _ = startLoad(&current) { [library] in try await library.installedModuleFiles() }
                 }
             }
@@ -187,6 +203,33 @@ final class PhoneLibrary: Sendable {
         } catch {
             logger.error("PhoneLibrary launch failed: \(errorCase(error), privacy: .public)")
         }
+    }
+
+    /// Let the listing finish and publish even if the splash stops waiting.
+    /// A task group would still have to join the stalled task.value waiter.
+    @discardableResult
+    static func waitForLaunch(
+        _ listing: Task<Void, Never> = launchTask,
+        sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+    ) async -> Bool {
+        let start = ContinuousClock.now
+        let (results, signal) = AsyncStream<Bool>.makeStream()
+        Task {
+            await listing.value
+            signal.yield(true)
+        }
+        let timer = Task {
+            try await sleep(.seconds(1))
+            signal.yield(false)
+        }
+        var iterator = results.makeAsyncIterator()
+        let finished = await iterator.next() ?? false
+        timer.cancel()
+        signal.finish()
+        let elapsed = start.duration(to: .now).components
+        let ms = elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000
+        logger.log("TRANSLATION CATALOG launch wait ms=\(ms, privacy: .public) finished=\(finished, privacy: .public)")
+        return finished
     }
 
     // Never interpolate an error description, associated value or file URL.
@@ -300,6 +343,9 @@ final class PhoneLibrary: Sendable {
                     current.failure = nil
                 case .failure(let error) where current.listing == nil:
                     current.failure = error
+                case .failure where generation > current.published:
+                    // Failed enumeration leaves the old snapshot in service.
+                    current.listing?.nextRetry = now() + Self.summaryBackoff
                 default: break
                 }
                 if current.listing != nil || current.pending == 0 {
@@ -339,7 +385,16 @@ final class PhoneLibrary: Sendable {
     }
     #endif
 
-    enum ReadError: Error { case mainThread, unresolved }
+    enum ReadError: LocalizedError {
+        case mainThread, unresolved
+
+        var errorDescription: String? {
+            switch self {
+            case .mainThread: "Lamp couldn’t open the library here. Please try again."
+            case .unresolved: "Lamp can’t read this translation yet. Please try again in a moment."
+            }
+        }
+    }
 
     /// A list or search can still show the other files. Direct lookups
     /// and conversion checks must keep reporting read failures.
