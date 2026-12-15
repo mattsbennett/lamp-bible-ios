@@ -112,15 +112,23 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertTrue(LibraryConversion.live.kinds.isEmpty)
     }
 
-    func testProductionConvertsAllSixReadOnlyKinds() async throws {
+    func testProductionKindsAllowOnlyHighlightsAlongsideReadOnlyKinds() {
+        XCTAssertEqual(LibraryConversion.productionKinds(in: [:]),
+                       [.quiz, .plan, .dictionary, .book, .commentary, .translation, .highlights])
+    }
+
+    func testProductionConvertsReadOnlyKindsAndHighlightsAfterSettlement() async throws {
         let kinds = LibraryConversion.productionKinds(in: [:])
-        XCTAssertEqual(kinds, [.quiz, .plan, .dictionary, .book, .commentary, .translation])
         let (store, server, _) = try await agreed()
         let support = store.documentsURL.appendingPathComponent("Support")
         let job = LibraryConversion(database: store, phone: store.phone, support: support, kinds: kinds,
                                     availableBytes: { _ in .max })
         let before = try answers(job)
+        XCTAssertFalse(store.isClaimed(.highlights))
         try await migrated(job, server)
+        XCTAssertTrue(store.isClaimed(.highlights))
+        let sets = try await store.phone.library.highlightSets()
+        XCTAssertEqual(sets.compactMap(\.moduleID).sorted(), ["heb1-highlights-2", "personal-highlights-HEB1", "verbs"])
         XCTAssertEqual(store.claimedKinds, Set(kinds))
         XCTAssertEqual(try store.plans.getPlan(id: "start")?.name, "Beginnings")
         try await quiet(store, server)
@@ -269,6 +277,57 @@ final class LibraryConversionTests: XCTestCase {
             .init(publicText: "Library conversion translation flip rolled back: modules=1 ms=1234"),
             .init(publicText: "Library conversion translation prepared: modules=1 staged=1 seconds=2"),
             .init(publicText: "Library conversion translation flip: modules=1 ms=1234")
+        ])
+    }
+
+    func testHighlightsPreparationAndFlipLogs() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        let budget = Budget()
+        var job = conversion(store, budget: budget, kind: .highlights)
+        var lines: [LibraryConversionPreflight.LogLine] = []
+        job.logProgress = { lines.append($0) }
+        var rollback = true
+        job.hook = { step in
+            switch step {
+            case .checked: budget.advance(2)
+            case .beforeFlip: budget.advance(1)
+            case .beforeCommit:
+                budget.advance(by: .milliseconds(1234))
+                if rollback { throw Stop() }
+            case .committed: budget.advance(3)
+            default: break
+            }
+        }
+        await job.run(nil)
+        XCTAssertFalse(store.isClaimed(.highlights))
+        budget.advance(43)
+        rollback = false
+        await job.run(nil)
+        XCTAssertTrue(store.isClaimed(.highlights))
+        XCTAssertEqual(lines, [
+            .init(publicText: "Library conversion highlights prepared: modules=3 staged=3 seconds=2 retryAfter=43"),
+            .init(publicText: "Library conversion highlights flip rolled back: modules=3 ms=1234 retryAfter=43"),
+            .init(publicText: "Library conversion highlights prepared: modules=3 staged=3 seconds=2"),
+            .init(publicText: "Library conversion highlights flip: modules=3 ms=1234")
+        ])
+    }
+
+    func testInterruptedHighlightsPreparationLogsTimeWithoutStagedCount() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        let budget = Budget()
+        var job = conversion(store, budget: budget, kind: .highlights)
+        var lines: [LibraryConversionPreflight.LogLine] = []
+        job.logProgress = { lines.append($0) }
+        job.hook = { step in
+            if case .staged = step {
+                budget.advance(2)
+                throw Stop()
+            }
+        }
+        await job.run(nil)
+        XCTAssertFalse(store.isClaimed(.highlights))
+        XCTAssertEqual(lines, [
+            .init(publicText: "Library conversion highlights prepared: modules=3 seconds=2 retryAfter=20")
         ])
     }
 

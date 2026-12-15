@@ -19,7 +19,8 @@ import os
 struct LibraryConversion {
     // XCTest launches the app against its shared stores. Only fixtures should convert there.
     static func productionKinds(in environment: [String: String]) -> [ModuleType] {
-        environment["XCTestConfigurationFilePath"] == nil ? [.quiz, .plan, .dictionary, .book, .commentary, .translation] : []
+        environment["XCTestConfigurationFilePath"] == nil
+            ? [.quiz, .plan, .dictionary, .book, .commentary, .translation, .highlights] : []
     }
 
     static let enabledKinds = productionKinds(in: ProcessInfo.processInfo.environment)
@@ -503,6 +504,15 @@ struct LibraryConversion {
         }
     }
 
+    private func prepared(
+        _ kind: ModuleType, since start: ContinuousClock.Instant, modules: Int, staged: Int?, progress: Progress
+    ) {
+        let seconds = start.duration(to: clock()).components.seconds
+        let counts = "modules=\(modules)" + (staged.map { " staged=\($0)" } ?? "")
+        progress.queue(.init(publicText: "Library conversion \(kind.rawValue) prepared: \(counts) seconds=\(seconds)"),
+                       to: logProgress)
+    }
+
     private func convert(
         _ kind: ModuleType, server: Server?, budget: inout Budget, progress: Progress
     ) async throws {
@@ -520,7 +530,7 @@ struct LibraryConversion {
             var note: Note
             do {
                 note = try load()
-                try await convertPersonal(kind, server: server, note: &note, progress: progress)
+                try await convertPersonal(kind, server: server, note: &note, progress: progress, preparing: preparing)
             } catch {
                 // Even a refusal before export can repeat a full scan every pass.
                 try checkCancellation(error)
@@ -542,13 +552,11 @@ struct LibraryConversion {
         if remaining != nil && refusals.isEmpty { return }
 
         var finishedPreparation = false
-        func prepared() {
-            let seconds = preparing.duration(to: clock()).components.seconds
-            let counts = "modules=\(progress.total)" + (finishedPreparation ? " staged=\(progress.staged)" : "")
-            progress.queue(.init(publicText: "Library conversion \(kind.rawValue) prepared: \(counts) seconds=\(seconds)"),
-                           to: logProgress)
+        defer {
+            if !finishedPreparation {
+                prepared(kind, since: preparing, modules: progress.total, staged: nil, progress: progress)
+            }
         }
-        defer { if !finishedPreparation { prepared() } }
 
         try ModuleRebuild.clearTemporaryFiles()
         let generation = database.generation
@@ -701,7 +709,7 @@ struct LibraryConversion {
             progress.moduleID = nil
         }
         finishedPreparation = true
-        prepared()
+        prepared(kind, since: preparing, modules: progress.total, staged: progress.staged, progress: progress)
 
         for index in pending {
             var entry = staged[index]
@@ -995,7 +1003,7 @@ struct LibraryConversion {
                 }
             }
             try db.inTransaction(.immediate) {
-                if kind == .translation { start = clock() }
+                if kind == .translation || kind == .highlights { start = clock() }
                 guard database.generation == generation else { throw Failure.changed }
                 let blockers = try LibraryConversionPreflight.blockers(in: db, source: source)
                 if recovering {
@@ -1040,8 +1048,14 @@ private extension LibraryConversion {
     }
 
     private func convertPersonal(
-        _ kind: ModuleType, server: Server?, note: inout Note, progress: Progress
+        _ kind: ModuleType, server: Server?, note: inout Note, progress: Progress, preparing: ContinuousClock.Instant
     ) async throws {
+        var finishedPreparation = false
+        defer {
+            if kind == .highlights, !finishedPreparation {
+                prepared(kind, since: preparing, modules: progress.total, staged: nil, progress: progress)
+            }
+        }
         let source = server?.source
         let generation = database.generation
         // Opening through core ensures its schema is current. Pin both
@@ -1074,6 +1088,7 @@ private extension LibraryConversion {
         let inputs = try LibraryConversionPreflight.Inputs(database, source: source)
         guard let scan = try PersonalConversionPreflight.read(database, inputs: inputs, kind: kind).first
         else { throw Failure.unsupported }
+        progress.total = scan.modules.count
         func block(_ reason: String, id: String? = nil) throws -> Never {
             logBlocker(.init(publicText: "Library conversion \(kind.rawValue) blocked: \(reason)", moduleID: id))
             throw Failure.blocked
@@ -1136,9 +1151,13 @@ private extension LibraryConversion {
                            to: logBlocker)
             throw Failure.blocked
         }
+        finishedPreparation = true
+        if kind == .highlights {
+            prepared(kind, since: preparing, modules: paths.count, staged: paths.count, progress: progress)
+        }
         try hook(.beforeFlip)
         try Task.checkCancellation()
-        try claim(kind, paths: paths, source: source, generation: generation) { db, records in
+        try claim(kind, paths: paths, source: source, generation: generation, progress: progress) { db, records in
             try PersonalConversion.Snapshot(kind, in: db).verifyUnchanged(from: snapshot)
             guard try LampFileIdentity(regularFileAt: userData).place == stage.destination.place else {
                 throw ClaimChange.userData
