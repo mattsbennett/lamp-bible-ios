@@ -325,7 +325,7 @@ class SyncCoordinator: ObservableObject {
                     try await Self.wipePersonalData(in: .shared, manager: .shared, schedule: {
                         Task { await ModuleSyncManager.shared.scheduleLibraryPass() }
                     })
-                    try ModuleSyncManager.shared.reloadPendingModuleConflicts()
+                    try await ModuleSyncManager.shared.reloadPendingModuleConflicts()
                 },
                 rollbackBackend: { selection in
                     try self.userDatabase.saveSyncSettings(selection.previous)

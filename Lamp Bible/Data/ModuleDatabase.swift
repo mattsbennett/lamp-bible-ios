@@ -2759,7 +2759,7 @@ class ModuleDatabase {
             guard let first = rows.first else { return nil }
             let moduleId: String = first["module_id"]
             let conflicts = try rows
-                .filter { (row: Row) in (row["module_id"] as String) == moduleId }
+                .filter { (row: Row) in LampExactID.same(row["module_id"] as String, moduleId) }
                 .map { (row: Row) in
                     try JSONDecoder().decode(T.self, from: row["payload"] as Data)
                 }
@@ -3093,9 +3093,9 @@ class ModuleDatabase {
                 // The row the panel names, or failing that the newest. The same
                 // note again under a second id, from before notes kept theirs,
                 // is removed, but not deleted, so not recorded.
-                let current = rows.first { $0.id == note.id }
+                let current = rows.first { LampExactID.same($0.id, note.id) }
                     ?? rows.max { ($0.lastModified ?? 0) < ($1.lastModified ?? 0) }!
-                for duplicate in rows where duplicate.id != current.id { _ = try duplicate.delete(db) }
+                for duplicate in rows where !LampExactID.same(duplicate.id, current.id) { _ = try duplicate.delete(db) }
                 note.id = current.id
                 if note.mediaJson == nil { note.mediaJson = current.mediaJson }
                 // The panel names a note by its verses; a title another app

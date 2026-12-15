@@ -257,8 +257,8 @@ struct DevotionalPickerView: View {
         .sheet(isPresented: $showingConflicts, onDismiss: loadDevotionals) {
             DevotionalConflictView()
         }
-        .onChange(of: moduleSyncManager.pendingDevotionalConflicts.count) { oldCount, newCount in
-            if oldCount == 0 && newCount > 0 {
+        .onChange(of: moduleSyncManager.devotionalConflictState) { previous, current in
+            if current.shouldPresent(after: previous) {
                 showingConflicts = true
             }
         }

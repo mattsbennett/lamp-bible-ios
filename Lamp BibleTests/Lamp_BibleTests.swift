@@ -101,6 +101,7 @@ final class Lamp_BibleTests: XCTestCase {
     }
 
     func testNotesMarkdownRetainsFootnoteDefinitions() throws {
+        let database = try UserModulesFixture.empty(in: self)
         let markdown = """
         ---
         book: John
@@ -117,7 +118,7 @@ final class Lamp_BibleTests: XCTestCase {
 
         [^one]: An explanatory footnote.
         """
-        let notes = try NotesImportExportManager.shared.parseMarkdownToNotes(
+        let notes = try NotesImportExportManager(database: database).parseMarkdownToNotes(
             content: markdown, filename: "John.md"
         )
         XCTAssertEqual(notes.chapter(1)?.verses?.first?.footnotes?.first?.plainText,
@@ -125,6 +126,7 @@ final class Lamp_BibleTests: XCTestCase {
     }
 
     func testNotesMarkdownRoundTripKeepsIntroductionsRangesAndRepeatedFootnotes() throws {
+        let database = try UserModulesFixture.empty(in: self)
         let source = """
         ---
         bookNumber: 43
@@ -139,7 +141,7 @@ final class Lamp_BibleTests: XCTestCase {
         ---
         [^intro]: A chapter footnote.
         """
-        let manager = NotesImportExportManager.shared
+        let manager = NotesImportExportManager(database: database)
         let book = try manager.parseMarkdownToNotes(content: source, filename: "untitled.md")
         let chapter = try XCTUnwrap(book.chapter(1))
         XCTAssertEqual(book.bookNumber, 43)
@@ -158,18 +160,14 @@ final class Lamp_BibleTests: XCTestCase {
     }
 
     func testInvalidNotesMarkdownCannotOverwriteAnEarlierValidNote() async throws {
-        let database = ModuleDatabase.shared
+        let database = try UserModulesFixture.empty(in: self)
         let moduleID = "invalid-markdown-\(UUID().uuidString)"
-        defer {
-            try? database.deleteAllEntriesForModule(moduleId: moduleID)
-            try? database.deleteModule(id: moduleID)
-        }
         try database.saveModule(Module(id: moduleID, type: .notes,
             name: "Notes fixture", filePath: "fixture.lamp", isEditable: true))
         let original = NoteEntry(moduleId: moduleID, verseId: 43_001_001, content: "Keep this note.")
         try database.saveImportedNoteEntry(original)
         do {
-            _ = try await NotesImportExportManager.shared.importNotesFromMarkdownString("""
+            _ = try await NotesImportExportManager(database: database).importNotesFromMarkdownString("""
             ## John 1:1
             Replacement.
             ### 1:1000
@@ -188,11 +186,8 @@ final class Lamp_BibleTests: XCTestCase {
     }
 
     func testMultiBookNotesMarkdownAcceptsCrossChapterRanges() async throws {
+        let database = try UserModulesFixture.empty(in: self)
         let moduleID = "markdown-ranges-\(UUID().uuidString)"
-        defer {
-            try? ModuleDatabase.shared.deleteAllEntriesForModule(moduleId: moduleID)
-            try? ModuleDatabase.shared.deleteModule(id: moduleID)
-        }
         let markdown = """
         # My Notes
 
@@ -208,10 +203,10 @@ final class Lamp_BibleTests: XCTestCase {
 
         [^one]: An explanatory footnote.
         """
-        let importedCount = try await NotesImportExportManager.shared
+        let importedCount = try await NotesImportExportManager(database: database)
             .importNotesFromMarkdownString(markdown, moduleId: moduleID)
         XCTAssertEqual(importedCount, 1)
-        let note = try XCTUnwrap(try ModuleDatabase.shared.getNotesForVerse(
+        let note = try XCTUnwrap(try database.getNotesForVerse(
             moduleId: moduleID, verseId: 43_001_001
         ).first)
         XCTAssertEqual(note.verseRefs, [43_002_003])
@@ -219,13 +214,9 @@ final class Lamp_BibleTests: XCTestCase {
     }
 
     func testNotesMarkdownImportsReferenceHeadingsAcrossBooksWithoutATitle() async throws {
-        let database = ModuleDatabase.shared
+        let database = try UserModulesFixture.empty(in: self)
         let moduleID = "reference-headings-\(UUID().uuidString)"
-        defer {
-            try? database.deleteAllEntriesForModule(moduleId: moduleID)
-            try? database.deleteModule(id: moduleID)
-        }
-        let count = try await NotesImportExportManager.shared.importNotesFromMarkdownString("""
+        let count = try await NotesImportExportManager(database: database).importNotesFromMarkdownString("""
         ## John 1:1
         A note on John.
         ## Genesis 1:1
@@ -4289,7 +4280,7 @@ final class ModuleDatabaseWriteTests: XCTestCase {
         let scope = NotesScope(moduleId: "notes", book: 43, chapter: 3)
         func reopenAndSave() async throws {
             XCTAssertNil(try store.registry.getModule(id: "notes"))
-            let loaded = await NotesLoad.read(scope, manager: manager, database: store)
+            let loaded = await NotesLoad.read(scope, store: NotesStore(database: store, manager: manager))
             XCTAssertTrue(try loaded.get().isEmpty)
             XCTAssertEqual(try store.registry.getModule(id: "notes")?.type, .notes)
             let note = NoteEntry(moduleId: "notes", verseId: scope.verseId(16), content: "Saved")
@@ -4410,7 +4401,7 @@ final class ModuleDatabaseWriteTests: XCTestCase {
         var load = NotesLoad()
         load.apply(.success([.verse(16, content: "Already saved")]), for: asked)
         try store.saveModule(Module(id: "notes", type: .book, name: "Taken", filePath: "notes.lamp"))
-        let result = await NotesLoad.read(asked, manager: manager, database: store)
+        let result = await NotesLoad.read(asked, store: NotesStore(database: store, manager: manager))
         XCTAssertThrowsError(try result.get()) { error in
             guard case ModuleSyncError.importFailed = error else { return XCTFail("Unexpected error \(error)") }
         }
@@ -4418,7 +4409,7 @@ final class ModuleDatabaseWriteTests: XCTestCase {
         XCTAssertEqual(load.savedSections.map(\.content), ["Already saved"])
         XCTAssertNil(load.scope)
         try store.deleteModule(id: "notes")
-        let retry = await NotesLoad.read(asked, manager: manager, database: store)
+        let retry = await NotesLoad.read(asked, store: NotesStore(database: store, manager: manager))
         load.apply(retry, for: asked)
         XCTAssertEqual(load.scope, asked)
         XCTAssertTrue(load.savedSections.isEmpty)
@@ -6186,7 +6177,9 @@ final class SettledLibraryPassTests: XCTestCase {
 
 @MainActor
 final class LibrarySyncPassTests: XCTestCase {
-    private let database = ModuleDatabase.shared
+    private var usesPictureFixture = false
+    private var pictureDatabase: ModuleDatabase?
+    private var database: ModuleDatabase { pictureDatabase ?? ModuleDatabase.shared }
     private var server: LibraryServer!
     private var storage: LibraryServerStorage!
     private var moduleId: String!
@@ -6202,7 +6195,7 @@ final class LibrarySyncPassTests: XCTestCase {
     }
 
     override func tearDown() async throws {
-        try? DevotionalMediaStorage.notes.deleteAllMedia(moduleId: moduleId)
+        if usesPictureFixture { return }
         try? database.deleteAllEntriesForModule(moduleId: moduleId)
         try? database.deleteModule(id: moduleId)
         try? database.clearPendingModulePublication(moduleId: moduleId)
@@ -6214,7 +6207,13 @@ final class LibrarySyncPassTests: XCTestCase {
     }
 
     private func pass() -> LibrarySyncPass {
-        var pass = LibrarySyncPass(storage: storage, source: source)
+        var pass: LibrarySyncPass
+        if let pictureDatabase {
+            pass = LibrarySyncPass(storage: storage, source: source, database: pictureDatabase,
+                                   defaults: UserDefaults(suiteName: moduleId)!)
+        } else {
+            pass = LibrarySyncPass(storage: storage, source: source)
+        }
         pass.patience = .immediate
         return pass
     }
@@ -11563,7 +11562,7 @@ extension LibrarySyncPassTests {
         try change(&note)
         try database.write { db in try note.update(db) }
         let module = try XCTUnwrap(database.registry.getModule(id: moduleId))
-        let theirs = try ModuleSyncManager.shared.exportNoteModuleToSQLite(module)
+        let theirs = try ModuleSyncManager(database: database).exportNoteModuleToSQLite(module)
         try database.write { db in try original.update(db) }
         try await publishElsewhere(notesPath, theirs)
     }
@@ -11578,8 +11577,16 @@ extension LibrarySyncPassTests {
         }
     }
 
-    func testAPictureAttachedElsewhereArrivesWithItsNote() async throws {
+    private func preparePictureModule() throws {
+        usesPictureFixture = true
+        pictureDatabase = try UserModulesFixture.empty(in: self)
+        let domain = moduleId!
+        addTeardownBlock { UserDefaults(suiteName: domain)?.removePersistentDomain(forName: domain) }
         try saveNotesModule(notes: ["a"])
+    }
+
+    func testAPictureAttachedElsewhereArrivesWithItsNote() async throws {
+        try preparePictureModule()
         _ = try await pass().run()
 
         let bytes = Data("a picture".utf8)
@@ -11594,7 +11601,7 @@ extension LibrarySyncPassTests {
 
         let note = try XCTUnwrap(database.getNoteEntry(id: "a"))
         XCTAssertEqual(note.media.map(\.id), ["pic"], "the note names its picture")
-        let file = try XCTUnwrap(NoteMedia.url(for: picture, moduleId: moduleId, verseId: 43_001_001))
+        let file = try XCTUnwrap(NoteMedia.url(for: picture, moduleId: moduleId, verseId: 43_001_001, documents: database.documentsURL))
         XCTAssertEqual(try Data(contentsOf: file), bytes, "and the picture is here")
     }
 
@@ -11603,7 +11610,7 @@ extension LibrarySyncPassTests {
     /// choosing it must not write its text with an empty list of what its
     /// `media/` links name.
     func testANoteSetAsideAsAConflictKeepsTheOtherCopysPictures() async throws {
-        try saveNotesModule(notes: ["a"])
+        try preparePictureModule()
         _ = try await pass().run()
         defer {
             try? database.write { db in
@@ -11636,7 +11643,7 @@ extension LibrarySyncPassTests {
 
     /// A file from a device that can't hold pictures says nothing about them.
     func testANotesFileWrittenBeforePicturesLeavesThemHere() async throws {
-        try saveNotesModule(notes: ["a"])
+        try preparePictureModule()
         var note = try XCTUnwrap(database.getNoteEntry(id: "a"))
         note.mediaJson = try NoteMedia.appending(picture, to: nil)
         try database.saveImportedNoteEntry(note)
@@ -11656,7 +11663,7 @@ extension LibrarySyncPassTests {
 
     /// One that can hold them is believed, including when it says there are none.
     func testAPictureRemovedElsewhereIsRemovedHere() async throws {
-        try saveNotesModule(notes: ["a"])
+        try preparePictureModule()
         var note = try XCTUnwrap(database.getNoteEntry(id: "a"))
         note.mediaJson = try NoteMedia.appending(picture, to: nil)
         try database.saveImportedNoteEntry(note)
@@ -11675,9 +11682,9 @@ extension LibrarySyncPassTests {
     /// A picture's file, as attaching it here leaves it.
     private func attachHere(_ ref: DevotionalMediaReference, verseId: Int) throws {
         try FileManager.default.createDirectory(
-            at: NoteMedia.folder(moduleId: moduleId, verseId: verseId), withIntermediateDirectories: true
+            at: NoteMedia.folder(moduleId: moduleId, verseId: verseId, documents: database.documentsURL), withIntermediateDirectories: true
         )
-        try Data("a picture".utf8).write(to: NoteMedia.expectedURL(for: ref, moduleId: moduleId, verseId: verseId))
+        try Data("a picture".utf8).write(to: NoteMedia.expectedURL(for: ref, moduleId: moduleId, verseId: verseId, documents: database.documentsURL))
     }
 
     /// The notes file as a Lamp from before notes carried pictures wrote it.
@@ -12708,23 +12715,17 @@ final class CommentaryMediaTests: XCTestCase {
 }
 
 final class NoteMediaTests: XCTestCase {
-    private let database = ModuleDatabase.shared
+    private var database: ModuleDatabase!
     private var moduleId: String!
 
     private let picture = DevotionalMediaReference(id: "pic", type: .image, filename: "pic.jpg", mimeType: "image/jpeg")
 
     override func setUp() async throws {
+        database = try UserModulesFixture.empty(in: self)
         moduleId = "note-media-\(UUID().uuidString)"
         try database.saveModule(Module(
             id: moduleId, type: .notes, name: "My Notes", filePath: "\(moduleId!).lamp", isEditable: true
         ))
-    }
-
-    override func tearDown() async throws {
-        try? DevotionalMediaStorage.notes.deleteAllMedia(moduleId: moduleId)
-        try? database.deleteAllEntriesForModule(moduleId: moduleId)
-        try? database.deleteModule(id: moduleId)
-        try? database.write { db in try db.execute(sql: "DELETE FROM personal_sync_ledger") }
     }
 
     /// Text saved without a word about pictures, as an import of Markdown
@@ -12787,7 +12788,7 @@ final class NoteMediaTests: XCTestCase {
             id: "a", moduleId: moduleId, verseId: 43_001_001, content: "Note", mediaJson: json
         ))
         XCTAssertEqual(
-            try ModuleSyncManager.shared.noteMediaItems(moduleId: moduleId).map(\.remotePath).sorted(),
+            try ModuleSyncManager(database: database).noteMediaItems(moduleId: moduleId).map(\.remotePath).sorted(),
             ["NoteMedia/\(moduleId!)/film.mov", "NoteMedia/\(moduleId!)/pic.jpg"]
         )
 
@@ -12806,7 +12807,7 @@ final class NoteMediaTests: XCTestCase {
                 """, arguments: [writings, json])
         }
         XCTAssertEqual(
-            try ModuleSyncManager.shared.devotionalMediaItems(moduleId: writings, forExport: true).map(\.remotePath).sorted(),
+            try ModuleSyncManager(database: database).devotionalMediaItems(moduleId: writings, forExport: true).map(\.remotePath).sorted(),
             ["WritingMedia/\(writings)/w/film.mov", "WritingMedia/\(writings)/w/pic.jpg"]
         )
     }
@@ -12839,16 +12840,13 @@ final class NoteMediaTests: XCTestCase {
         // verses no other test writes.
         let notes = LampSyncLocalDeletion.notesCollectionID
         let (from, to) = (66_022_019, 66_022_021)
-        defer {
-            for verse in [from, to] { try? FileManager.default.removeItem(at: NoteMedia.folder(moduleId: notes, verseId: verse)) }
-        }
-        try FileManager.default.createDirectory(at: NoteMedia.folder(moduleId: notes, verseId: from), withIntermediateDirectories: true)
-        try Data("a picture".utf8).write(to: NoteMedia.expectedURL(for: picture, moduleId: notes, verseId: from))
+        try FileManager.default.createDirectory(at: NoteMedia.folder(moduleId: notes, verseId: from, documents: database.documentsURL), withIntermediateDirectories: true)
+        try Data("a picture".utf8).write(to: NoteMedia.expectedURL(for: picture, moduleId: notes, verseId: from, documents: database.documentsURL))
 
-        try NoteMedia.move(moduleId: notes, from: from, to: to)
+        try NoteMedia.move(moduleId: notes, from: from, to: to, documents: database.documentsURL)
 
-        XCTAssertNil(NoteMedia.url(for: picture, moduleId: notes, verseId: from))
-        XCTAssertNotNil(NoteMedia.url(for: picture, moduleId: notes, verseId: to))
+        XCTAssertNil(NoteMedia.url(for: picture, moduleId: notes, verseId: from, documents: database.documentsURL))
+        XCTAssertNotNil(NoteMedia.url(for: picture, moduleId: notes, verseId: to, documents: database.documentsURL))
     }
 
     /// The reader's own notes keep a picture by its note's verse; a notes
@@ -12865,8 +12863,8 @@ final class NoteMediaTests: XCTestCase {
             "NoteMedia/lazarus-notes/pic.jpg"
         )
         XCTAssertEqual(
-            NoteMedia.expectedURL(for: picture, moduleId: "lazarus-notes", verseId: 43_011_035),
-            NoteMedia.expectedURL(for: picture, moduleId: "lazarus-notes", verseId: 43_011_044),
+            NoteMedia.expectedURL(for: picture, moduleId: "lazarus-notes", verseId: 43_011_035, documents: database.documentsURL),
+            NoteMedia.expectedURL(for: picture, moduleId: "lazarus-notes", verseId: 43_011_044, documents: database.documentsURL),
             "a module's picture is the same file for every note"
         )
     }
@@ -18262,23 +18260,17 @@ final class PanelWritingMenuTests: XCTestCase {
 /// in the deletion ledger as itself. A note dated ten minutes ahead of the
 /// clock stands in for one synced from a device whose clock is fast.
 final class NoteSaveStampTests: XCTestCase {
-    private let database = ModuleDatabase.shared
+    private var database: ModuleDatabase!
     private let ahead = Int(Date().timeIntervalSince1970) + 600
     private let verse = 43_011_035
     private var moduleID = ""
 
     override func setUpWithError() throws {
+        database = try UserModulesFixture.empty(in: self)
         moduleID = "note-stamp-\(UUID().uuidString)"
         try database.saveModule(Module(
             id: moduleID, type: .notes, name: "My Notes", filePath: "\(moduleID).lamp", isEditable: true
         ))
-        let moduleID = moduleID
-        addTeardownBlock {
-            try? ModuleDatabase.shared.write { db in
-                try db.execute(sql: "DELETE FROM note_entries WHERE module_id = ?", arguments: [moduleID])
-            }
-            try? ModuleDatabase.shared.deleteModule(id: moduleID)
-        }
     }
 
     private func note(_ text: String, id: String? = nil, modified: Int? = nil) -> NoteEntry {
@@ -18345,7 +18337,7 @@ final class NoteSaveStampTests: XCTestCase {
 
         Mine.
         """
-        _ = try await NotesImportExportManager.shared.importNotesFromMarkdownString(markdown, moduleId: moduleID)
+        _ = try await NotesImportExportManager(database: database).importNotesFromMarkdownString(markdown, moduleId: moduleID)
         let saved = try XCTUnwrap(stored(NoteEntry.panelID(moduleId: moduleID, verseId: verse)))
         XCTAssertTrue(saved.content.contains("Mine."))
         XCTAssertEqual(saved.lastModified, ahead + 1)
@@ -18360,12 +18352,6 @@ final class NoteSaveStampTests: XCTestCase {
         try database.saveModule(Module(
             id: otherModule, type: .notes, name: "Personal Notes", filePath: "\(otherModule).lamp", isEditable: true
         ))
-        addTeardownBlock {
-            try? ModuleDatabase.shared.write { db in
-                try db.execute(sql: "DELETE FROM note_entries WHERE module_id = ?", arguments: [otherModule])
-            }
-            try? ModuleDatabase.shared.deleteModule(id: otherModule)
-        }
         var theirs = note("In another module.", id: id, modified: 1_700_000_000)
         theirs.moduleId = otherModule
         try carriedIn(theirs)
@@ -18394,7 +18380,7 @@ final class NoteSaveStampTests: XCTestCase {
                 id: String(verse), verseId: verse,
                 localEntry: note("Written here.", modified: ahead), cloudEntry: note("Written there.", modified: ahead)
             )
-            try ModuleSyncManager.shared.saveNoteChoice(aheadConflict, resolution: resolution, moduleId: moduleID)
+            try ModuleSyncManager(database: database).saveNoteChoice(aheadConflict, resolution: resolution, moduleId: moduleID)
             XCTAssertEqual(try stored(id)?.lastModified, ahead + 1, "after both copies: \(resolution)")
         }
         for (index, resolution) in [ConflictResolution.keepLocal, .keepCloud, .keepBoth].enumerated() {
@@ -18412,7 +18398,7 @@ final class NoteSaveStampTests: XCTestCase {
                 localEntry: here, cloudEntry: note("Written there.", modified: 1_700_000_000)
             )
             let before = Int(Date().timeIntervalSince1970)
-            try ModuleSyncManager.shared.saveNoteChoice(conflict, resolution: resolution, moduleId: moduleID)
+            try ModuleSyncManager(database: database).saveNoteChoice(conflict, resolution: resolution, moduleId: moduleID)
             let after = Int(Date().timeIntervalSince1970)
 
             let second = try XCTUnwrap(stored(id)?.lastModified, "\(resolution)")
@@ -19161,5 +19147,11 @@ final class LibraryConversionPreflightTests: XCTestCase {
         _ = launch(store.fileURL, with: webdav)
         XCTAssertEqual(try files.map { try Data(contentsOf: $0) }, before)
         XCTAssertEqual(try times(), modified)
+    }
+}
+
+private extension NotesImportExportManager {
+    init(database: ModuleDatabase) {
+        self.init(store: NotesStore(database: database, manager: ModuleSyncManager(database: database)))
     }
 }

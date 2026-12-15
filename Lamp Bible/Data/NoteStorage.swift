@@ -25,12 +25,12 @@ enum NoteMedia {
     /// Whether a module's notes keep their pictures by verse: only the
     /// reader's own collection does, whatever a module says of editing.
     static func isKeptByVerse(_ moduleId: String) -> Bool {
-        moduleId == LampSyncLocalDeletion.notesCollectionID
+        LampExactID.same(moduleId, LampSyncLocalDeletion.notesCollectionID)
     }
 
     /// Where a note's pictures are kept on this device.
-    static func folder(moduleId: String, verseId: Int) -> URL {
-        let module = DevotionalMediaStorage.notes.mediaDirectory(moduleId: moduleId)
+    static func folder(moduleId: String, verseId: Int, documents: URL) -> URL {
+        let module = documents.appendingPathComponent(LampMediaScope.note.remoteDirectory).appendingPathComponent(moduleId)
         return isKeptByVerse(moduleId) ? module.appendingPathComponent(owner(verseId)) : module
     }
 
@@ -45,25 +45,25 @@ enum NoteMedia {
         try remotePath(filename: ref.filename, moduleId: moduleId, verseId: verseId)
     }
 
-    static func expectedURL(filename: String, moduleId: String, verseId: Int) -> URL {
-        folder(moduleId: moduleId, verseId: verseId).appendingPathComponent(filename)
+    static func expectedURL(filename: String, moduleId: String, verseId: Int, documents: URL) -> URL {
+        folder(moduleId: moduleId, verseId: verseId, documents: documents).appendingPathComponent(filename)
     }
 
-    static func expectedURL(for ref: DevotionalMediaReference, moduleId: String, verseId: Int) -> URL {
-        expectedURL(filename: ref.filename, moduleId: moduleId, verseId: verseId)
+    static func expectedURL(for ref: DevotionalMediaReference, moduleId: String, verseId: Int, documents: URL) -> URL {
+        expectedURL(filename: ref.filename, moduleId: moduleId, verseId: verseId, documents: documents)
     }
 
-    static func url(for ref: DevotionalMediaReference, moduleId: String, verseId: Int) -> URL? {
-        let url = expectedURL(for: ref, moduleId: moduleId, verseId: verseId)
+    static func url(for ref: DevotionalMediaReference, moduleId: String, verseId: Int, documents: URL) -> URL? {
+        let url = expectedURL(for: ref, moduleId: moduleId, verseId: verseId, documents: documents)
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
     /// Where each of a note's pictures is, by id, for the editor and the
     /// note as drawn. A picture not on this device yet is left out.
-    static func map(_ mediaJson: String?, moduleId: String, verseId: Int) -> [String: URL] {
+    static func map(_ mediaJson: String?, moduleId: String, verseId: Int, documents: URL) -> [String: URL] {
         var map: [String: URL] = [:]
         for ref in DevotionalMediaReference.list(fromJSON: mediaJson) {
-            if let url = url(for: ref, moduleId: moduleId, verseId: verseId) { map[ref.id] = url }
+            if let url = url(for: ref, moduleId: moduleId, verseId: verseId, documents: documents) { map[ref.id] = url }
         }
         return map
     }
@@ -80,10 +80,10 @@ enum NoteMedia {
 
     /// A note moved to another verse takes its pictures with it, where the
     /// folder is named for the verse.
-    static func move(moduleId: String, from oldVerseId: Int, to newVerseId: Int) throws {
+    static func move(moduleId: String, from oldVerseId: Int, to newVerseId: Int, documents: URL) throws {
         guard isKeptByVerse(moduleId), oldVerseId != newVerseId else { return }
-        let source = folder(moduleId: moduleId, verseId: oldVerseId)
-        let destination = folder(moduleId: moduleId, verseId: newVerseId)
+        let source = folder(moduleId: moduleId, verseId: oldVerseId, documents: documents)
+        let destination = folder(moduleId: moduleId, verseId: newVerseId, documents: documents)
         let manager = FileManager.default
         guard let files = try? manager.contentsOfDirectory(at: source, includingPropertiesForKeys: nil) else { return }
         try manager.createDirectory(at: destination, withIntermediateDirectories: true)
@@ -187,18 +187,23 @@ struct NoteConflict: Codable, Identifiable {
     let localEntry: NoteEntry
     let cloudEntry: NoteEntry
 
-    /// Human-readable location (e.g., "Genesis 1:5")
-    var locationDescription: String {
+    enum CodingKeys: String, CodingKey {
+        case id, verseId, localEntry, cloudEntry
+    }
+
+    // Filled when loading the list, never when rendering or decoding a payload.
+    var locationDescription = ""
+
+    mutating func loadLocation() {
         let book = verseId / 1000000
         let chapter = (verseId % 1000000) / 1000
         let verse = verseId % 1000
 
         let bookName = (try? BundledModuleDatabase.shared.getBook(id: book))?.name ?? "Book \(book)"
 
-        if verse == 0 {
-            return "\(bookName) \(chapter) - Introduction"
-        }
-        return "\(bookName) \(chapter):\(verse)"
+        locationDescription = verse == 0
+            ? "\(bookName) \(chapter) - Introduction"
+            : "\(bookName) \(chapter):\(verse)"
     }
 
     /// Local modification date

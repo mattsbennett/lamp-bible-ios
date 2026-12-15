@@ -15,15 +15,12 @@ struct MarkdownConverter {
     // MARK: - Notes Export
 
     /// Export all notes from a module to a single markdown string
-    static func exportNotesToMarkdown(moduleId: String) throws -> String {
-        let database = ModuleDatabase.shared
-        let entries = try database.read { db in
-            try NoteEntry.filter(Column("module_id") == moduleId)
-                .order(Column("book"), Column("chapter"), Column("verse"))
-                .fetchAll(db)
-        }
+    @concurrent nonisolated static func exportNotesToMarkdown(
+        moduleId: String, store: NotesStore
+    ) async throws -> String {
+        let entries = try await store.all(moduleId: moduleId)
 
-        guard let module = try database.registry.getModule(id: moduleId) else {
+        guard let module = try store.database.registry.getModule(id: moduleId) else {
             throw MarkdownError.moduleNotFound
         }
 
@@ -85,63 +82,6 @@ struct MarkdownConverter {
         return markdown
     }
 
-    /// Export notes to individual markdown files per book (returns dict of bookName -> markdown)
-    static func exportNotesToMarkdownByBook(moduleId: String) throws -> [String: String] {
-        let database = ModuleDatabase.shared
-        let entries = try database.read { db in
-            try NoteEntry.filter(Column("module_id") == moduleId)
-                .order(Column("book"), Column("chapter"), Column("verse"))
-                .fetchAll(db)
-        }
-
-        var results: [String: String] = [:]
-
-        // Group by book
-        let entriesByBook = Dictionary(grouping: entries) { $0.book }
-
-        for (bookId, bookEntries) in entriesByBook {
-            guard let bookName = lookupBookName(bookId) else { continue }
-
-            var markdown = "# \(bookName) Notes\n\n---\n\n"
-            var allFootnotes: [(uniqueId: String, content: String)] = []
-            var currentChapter: Int = 0
-
-            for entry in bookEntries.sorted(by: { ($0.chapter, $0.verse) < ($1.chapter, $1.verse) }) {
-                // Chapter header
-                if entry.chapter != currentChapter {
-                    currentChapter = entry.chapter
-                    markdown += "## Chapter \(currentChapter)\n\n"
-                }
-
-                // Entry
-                let endReference = entry.verseRefs?.filter { $0 >= entry.verseId }.max()
-                let heading = LampPersonalMarkdownWriter.noteHeading(
-                    reference: entry.verseId, endReference: endReference
-                )
-                markdown += "### \(heading)\n\n"
-
-                // Replace local footnote markers with unique IDs
-                let content = replaceFootnoteMarkers(
-                    text: entry.content,
-                    prefix: "\(currentChapter):\(entry.verse)",
-                    footnotes: entry.footnotes,
-                    allFootnotes: &allFootnotes
-                )
-                markdown += content + "\n\n"
-            }
-
-            // Add footnotes at end of book
-            if !allFootnotes.isEmpty {
-                markdown += "\n---\n\n"
-                markdown += formatFootnotesAtEnd(allFootnotes)
-            }
-
-            results[bookName] = markdown
-        }
-
-        return results
-    }
-
     /// Replace local footnote markers [^1] with unique IDs [^chapter:verse-1]
     private static func replaceFootnoteMarkers(
         text: String,
@@ -170,8 +110,8 @@ struct MarkdownConverter {
 
     /// Import notes from markdown into a module
     /// Delegates to NotesImportExportManager for full footnote support
-    static func importNotesFromMarkdown(_ markdown: String, moduleId: String) async throws -> Int {
-        return try await NotesImportExportManager.shared.importNotesFromMarkdownString(markdown, moduleId: moduleId)
+    static func importNotesFromMarkdown(_ markdown: String, moduleId: String, store: NotesStore) async throws -> Int {
+        return try await NotesImportExportManager(store: store).importNotesFromMarkdownString(markdown, moduleId: moduleId)
     }
 
     // MARK: - Devotionals Export

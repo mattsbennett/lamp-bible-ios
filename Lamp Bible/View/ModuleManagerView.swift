@@ -1571,8 +1571,14 @@ struct ModuleManagerView: View {
     private func resetModule(_ module: Module) async {
         do {
             // Every entry goes, each as its own deletion; the module stays.
-            try database.resetPersonalModule(moduleId: module.id)
-            try await syncManager.exportModule(id: module.id)
+            if module.type == .devotional {
+                try database.resetPersonalModule(moduleId: module.id)
+                try await syncManager.exportModule(id: module.id)
+            } else if module.type == .notes {
+                let store = NotesStore(database: database, manager: syncManager)
+                try await store.reset(moduleId: module.id)
+                try await store.publish(moduleId: module.id)
+            }
 
             await loadModules()
             alertMessage = "Module reset successfully"
@@ -1630,20 +1636,22 @@ struct ModuleManagerView: View {
             let count: Int
             switch type {
             case .notes:
-                count = try await MarkdownConverter.importNotesFromMarkdown(pendingMarkdownContent, moduleId: moduleId)
+                let store = NotesStore(database: database, manager: syncManager)
+                count = try await MarkdownConverter.importNotesFromMarkdown(
+                    pendingMarkdownContent, moduleId: moduleId, store: store
+                )
+                try await store.publish(moduleId: moduleId)
             case .devotional:
                 let content = pendingMarkdownContent
                 count = try await Task.detached {
                     try MarkdownConverter.importDevotionalsFromMarkdown(content, moduleId: moduleId)
                 }.value
+                try await syncManager.exportModule(id: moduleId)
             default:
                 alertMessage = "Markdown import not supported for this module type"
                 showingAlert = true
                 return
             }
-
-            // Sync the module to iCloud
-            try await syncManager.exportModule(id: moduleId)
 
             await loadModules()
             alertMessage = "Imported \(count) entries"
@@ -1662,7 +1670,9 @@ struct ModuleManagerView: View {
             let markdown: String
             switch module.type {
             case .notes:
-                markdown = try await Task.detached { try MarkdownConverter.exportNotesToMarkdown(moduleId: module.id) }.value
+                markdown = try await MarkdownConverter.exportNotesToMarkdown(
+                    moduleId: module.id, store: NotesStore(database: database, manager: syncManager)
+                )
             case .devotional:
                 markdown = try await Task.detached { try MarkdownConverter.exportDevotionalsToMarkdown(moduleId: module.id) }.value
             default:

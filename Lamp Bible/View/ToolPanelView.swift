@@ -1330,20 +1330,6 @@ struct CommentaryItemOccurrence: Hashable {
 
 // MARK: - Notes Cell Data
 
-/// Gap info for verse gaps in notes
-/// Whose notes are in memory: what a save writes to, and what an edit
-/// arriving late is checked against.
-struct NotesScope: Equatable {
-    let moduleId: String
-    let book: Int
-    let chapter: Int
-
-    /// A verse of the chapter as a note names it; 0 is the chapter's own note.
-    func verseId(_ verse: Int) -> Int {
-        book * 1_000_000 + chapter * 1000 + verse
-    }
-}
-
 /// Only a successful read supplies a base for edits. A failed load keeps
 /// the last saved notes but leaves no chapter open for editing.
 struct NotesLoad {
@@ -1351,15 +1337,10 @@ struct NotesLoad {
     var savedSections: [NoteSection] = []
 
     @concurrent static func read(
-        _ scope: NotesScope, manager: ModuleSyncManager, database: ModuleDatabase
+        _ scope: NotesScope, store: NotesStore
     ) async -> Result<[NoteSection], Error> {
         do {
-            try await manager.ensureDefaultNotesModule()
-            try Task.checkCancellation()
-            let entries = try database.getNotesForChapter(
-                moduleId: scope.moduleId, book: scope.book, chapter: scope.chapter
-            )
-            return .success(sections(entries))
+            return .success(try await store.chapter(scope, creatingMyNotes: true))
         } catch {
             return .failure(error)
         }
@@ -1387,6 +1368,151 @@ struct NotesLoad {
             }
             return .verse(entry.verse, content: entry.content, footnotes: entry.footnotes, mediaJson: entry.mediaJson)
         }
+    }
+}
+
+/// One pane's drafts and their last successful base. Enqueue on main in
+/// the turn that asked for the save. Only the debounce belongs to the asker.
+@MainActor @Observable
+final class NotesPane {
+    var sections: [NoteSection] = []
+    var load = NotesLoad()
+    private(set) var generation = 0
+    private(set) var isLoading = true
+    private var tail: Task<Void, Never>?
+    private var revision = 0
+    var isSaving: Bool { tail != nil }
+    private(set) var saveTask: Task<Void, Never>?
+    private(set) var hasUnsavedNotes = false
+
+    func scheduleSave(store: NotesStore, didSave: @escaping @MainActor () -> Void = {}) {
+        // A sheet can still call back after a failed load leaves no chapter to save.
+        guard load.scope != nil else { return }
+        saveTask?.cancel()
+        hasUnsavedNotes = true
+        // The editor can hand back its last keystrokes as the pane closes.
+        // The load must see that save before it replaces the draft.
+        if isLoading {
+            flushNotes(store: store, didSave: didSave)
+            return
+        }
+        saveTask = Task {
+            do { try await Task.sleep(for: .seconds(1)) }
+            catch { return }
+            guard !Task.isCancelled else { return }
+            saveTask = nil
+            flushNotes(store: store, didSave: didSave)
+        }
+    }
+
+    func flushNotes(store: NotesStore, didSave: @escaping @MainActor () -> Void = {}) {
+        guard hasUnsavedNotes, let scope = load.scope else { return }
+        saveTask?.cancel()
+        saveTask = nil
+        hasUnsavedNotes = false
+        save(in: scope, store: store, didSave: didSave)
+    }
+
+    @discardableResult
+    func save(
+        in scope: NotesScope, store: NotesStore,
+        lateEdit: (id: String, content: String)? = nil,
+        didSave: @escaping @MainActor () -> Void = {}
+    ) -> Task<Void, Never> {
+        revision &+= 1
+        let ticket = revision
+        let previous = tail
+        let task = Task {
+            await previous?.value
+            defer { if ticket == revision { tail = nil } }
+            do {
+                let base: [NoteSection]
+                let draft: [NoteSection]
+                if let lateEdit {
+                    // The editor handed back its last keystrokes after leaving
+                    // the section. Apply them over all earlier saves.
+                    base = try await store.chapter(scope, creatingMyNotes: false)
+                    guard let changed = Self.edit(lateEdit, in: base) else { return }
+                    draft = changed
+                } else {
+                    guard scope == load.scope else { return }
+                    base = load.savedSections
+                    draft = sections
+                    // This draft also covers a failed write ahead of us.
+                    hasUnsavedNotes = false
+                }
+                try await store.saveChapter(draft, base: base, in: scope)
+                if scope == load.scope { load.savedSections = draft }
+            } catch {
+                if lateEdit == nil, scope == load.scope { hasUnsavedNotes = true }
+                print("[Notes] Failed to save notes: \(error)")
+                return
+            }
+            do {
+                try await store.publish(moduleId: scope.moduleId)
+                didSave()
+            } catch {
+                print("[Notes] Failed to publish notes: \(error)")
+            }
+        }
+        tail = task
+        return task
+    }
+
+    private static func edit(
+        _ edit: (id: String, content: String), in base: [NoteSection]
+    ) -> [NoteSection]? {
+        var stored = base
+        if let index = stored.firstIndex(where: { $0.id == edit.id }) {
+            guard stored[index].content != edit.content else { return nil }
+            stored[index].content = edit.content
+        } else if let section = NoteSection(id: edit.id, content: edit.content) {
+            stored.append(section)
+            stored.sort { ($0.verseStart ?? 0) < ($1.verseStart ?? 0) }
+        } else {
+            return nil
+        }
+        return stored
+    }
+
+    func waitForSaves() async {
+        while let tail { await tail.value }
+    }
+
+    /// A later load supersedes this one. A save joining during the read
+    /// makes it stale, so wait again before replacing the draft and base.
+    func loadNote(
+        _ asked: NotesScope, store: NotesStore, didSave: @escaping @MainActor () -> Void = {}
+    ) async -> Bool {
+        generation &+= 1
+        let request = generation
+        isLoading = true
+        flushNotes(store: store, didSave: didSave)
+        var retried = false
+        while request == generation {
+            await waitForSaves()
+            guard request == generation else { return false }
+            // A write already in flight can fail after the switch was asked
+            // for. Retry once, then keep the draft for the next explicit retry.
+            if hasUnsavedNotes {
+                guard !retried else {
+                    isLoading = false
+                    return false
+                }
+                retried = true
+                flushNotes(store: store, didSave: didSave)
+                continue
+            }
+            let before = revision
+            let result = await NotesLoad.read(asked, store: store)
+            guard request == generation, before == revision else { continue }
+            isLoading = false
+            load.apply(result, for: asked)
+            guard load.scope != nil else { return false }
+            sections = load.savedSections.isEmpty ? [.general(content: "")] : load.savedSections
+            return true
+        }
+        return false
     }
 }
 
@@ -1760,15 +1886,16 @@ struct ToolPanelView: View {
     @State private var scrollPosition: Int? = nil
     /// Last verse we reported to prevent duplicate callbacks
     @State private var lastReportedVerse: Int = 0
-    @State private var sections: [NoteSection] = []
-    @State private var noteLoad = NotesLoad()
-    @State private var isLoading: Bool = true
-    @State private var saveState: SaveState = .idle
+    @State private var notesPane = NotesPane()
+    private var sections: [NoteSection] {
+        get { notesPane.sections }
+        nonmutating set { notesPane.sections = newValue }
+    }
+    private var isLoading: Bool { notesPane.isLoading }
     @State private var showingAddVerseSheet: Bool = false
     @State private var newVerseStart: Int = 1
     @State private var newVerseEnd: Int? = nil
     @State private var overlappingSection: NoteSection? = nil
-    @State private var saveTask: Task<Void, Never>?
 
     // Editing state
     @State private var editingSection: NoteSection? = nil
@@ -1799,8 +1926,10 @@ struct ToolPanelView: View {
     // The note editor: the section open in it, and whose notes are in memory
     @StateObject private var noteEditor = NoteEditorHandle()
     @State private var editingNoteSectionId: String? = nil
-    private var loadedNotes: NotesScope? { noteLoad.scope }
-    @State private var hasUnsavedNotes = false
+    private var loadedNotes: NotesScope? { notesPane.load.scope }
+    private var requestedNotes: NotesScope {
+        NotesScope(moduleId: notesModuleId, book: book, chapter: chapter)
+    }
 
     // Edit state
     @ObservedObject private var noteEditorFocus = NoteEditorFocus.shared
@@ -1847,6 +1976,7 @@ struct ToolPanelView: View {
 
     // Module storage
     private let moduleDatabase = ModuleDatabase.shared
+    private let notesStore = NotesStore.shared
     @ObservedObject private var moduleSyncManager = ModuleSyncManager.shared
     @AppStorage("selectedNotesModuleId") private var notesModuleId: String = "notes"
     @State private var notesModules: [(id: String, name: String)] = []
@@ -1932,7 +2062,7 @@ struct ToolPanelView: View {
         if panelMode == .commentary {
             return selectedCommentarySeries.isEmpty ? "Commentary" : selectedCommentarySeries
         } else if panelMode == .notes {
-            return notesModules.first(where: { $0.id == notesModuleId })?.name ?? "Notes"
+            return notesModules.first(where: { LampExactID.same($0.id, notesModuleId) })?.name ?? "Notes"
         } else if panelMode == .devotionals {
             return devotionalsModules.first(where: { $0.id == devotionalsModuleId })
                 .map { DevotionalPickerView.displayName(ofModuleNamed: $0.name) } ?? "Writing"
@@ -1944,8 +2074,6 @@ struct ToolPanelView: View {
     /// verse pickers: counted off the main actor when the chapter or
     /// translation changes, not with each render of the pickers.
     @State private var maxVerseInChapter: Int = 1
-    /// Which `loadNote` is the latest; see there.
-    @State private var noteLoadGeneration = 0
     /// Notes a sync pass brought while the pane was busy with them, shown
     /// once it's free.
     @State private var syncedNotesWaiting = false
@@ -2111,7 +2239,7 @@ struct ToolPanelView: View {
                                 notesModuleId = module.id
                                 panelMode = .notes
                             } label: {
-                                if panelMode == .notes && notesModuleId == module.id {
+                                if panelMode == .notes && LampExactID.same(notesModuleId, module.id) {
                                     Label(module.name, systemImage: "checkmark")
                                 } else {
                                     Text(module.name)
@@ -2338,12 +2466,11 @@ struct ToolPanelView: View {
             // Notes edited a moment ago are saved as the app leaves the
             // foreground, not after the pause: one closed from the switcher
             // while suspended never comes back to make the save.
-            guard phase == .background, hasUnsavedNotes, let scope = loadedNotes else { return }
-            saveTask?.cancel()
-            hasUnsavedNotes = false
-            let sections = sections
-            let base = noteLoad.savedSections
-            UIApplication.shared.finishing("SaveNotes") { await save(sections, base: base, in: scope) }
+            guard phase == .background, notesPane.hasUnsavedNotes || notesPane.isSaving else { return }
+            notesPane.flushNotes(store: notesStore, didSave: notesDidSave)
+            UIApplication.shared.finishing("SaveNotes") {
+                await notesPane.waitForSaves()
+            }
         }
         .task {
             // Periodically check sync status while panel is visible
@@ -2394,9 +2521,8 @@ struct ToolPanelView: View {
                 await loadNote()
             }
         }
-        .onChange(of: moduleSyncManager.pendingConflicts.count) { oldCount, newCount in
-            // Auto-show conflict sheet when new conflicts are detected
-            if oldCount == 0 && newCount > 0 && panelMode == .notes {
+        .onChange(of: moduleSyncManager.noteConflictState) { previous, current in
+            if current.shouldPresent(after: previous) && panelMode == .notes {
                 showingConflictSheet = true
             }
         }
@@ -2527,7 +2653,7 @@ struct ToolPanelView: View {
                 .frame(width: 22, height: 22)
                 .contentShape(Circle())
         }
-        .disabled(isLoading || loadedNotes == nil)
+        .disabled(isLoading || loadedNotes != requestedNotes)
         .accessibilityLabel("Add a note")
         .buttonBorderShape(.circle)
         .modifier(ConditionalGlassButtonStyle())
@@ -2663,7 +2789,7 @@ struct ToolPanelView: View {
             Spacer()
             ProgressView()
             Spacer()
-        } else if loadedNotes == nil {
+        } else if loadedNotes != requestedNotes {
             VStack {
                 Text("Couldn’t load notes.")
                 Button("Retry") {
@@ -3329,7 +3455,7 @@ struct ToolPanelView: View {
 
             // If no modules exist yet, the default will be created on first use
             // If current selection is not in list, select first available
-            if !notesModules.isEmpty && !notesModules.contains(where: { $0.id == notesModuleId }) {
+            if !notesModules.isEmpty && !notesModules.contains(where: { LampExactID.same($0.id, notesModuleId) }) {
                 notesModuleId = notesModules.first?.id ?? "notes"
             }
         } catch {
@@ -3611,37 +3737,12 @@ struct ToolPanelView: View {
     }
 
     private func loadNote() async {
-        // A load the panel starts later (another chapter, another module)
-        // supersedes this one. Counted in state, which every copy of the view
-        // shares: `book` and `chapter` are this copy's own and can't tell.
-        noteLoadGeneration &+= 1
-        let generation = noteLoadGeneration
-        // Notes edited a moment ago are saved to the chapter they belong to
-        // before another chapter's take their place.
-        if hasUnsavedNotes, let scope = loadedNotes {
-            saveTask?.cancel()
-            hasUnsavedNotes = false
-            await save(sections, base: noteLoad.savedSections, in: scope)
-        }
-        // The save can take seconds; a load begun meanwhile owns the panel.
-        guard generation == noteLoadGeneration else { return }
         editingNoteSectionId = nil
-
-        isLoading = true
-        saveState = .idle
-
-        let asked = NotesScope(moduleId: notesModuleId, book: book, chapter: chapter)
-        let result = await NotesLoad.read(asked, manager: moduleSyncManager, database: moduleDatabase)
-        guard generation == noteLoadGeneration else { return }
-        isLoading = false
-        noteLoad.apply(result, for: asked)
-        guard loadedNotes != nil else { return }
+        let asked = requestedNotes
+        guard await notesPane.loadNote(asked, store: notesStore, didSave: notesDidSave) else { return }
         forgetPooledNotes(in: asked)
         syncedSectionDrift = 0
-        sections = noteLoad.savedSections.isEmpty ? [.general(content: "")] : noteLoad.savedSections
         openRequestedNote()
-
-        // Check sync status
         await checkSyncStatus()
     }
 
@@ -3665,19 +3766,15 @@ struct ToolPanelView: View {
         }
         guard let scope = loadedNotes else { return }
         syncedNotesWaiting = false
-        let generation = noteLoadGeneration
+        let generation = notesPane.generation
         // The notes as they stand now: a save or deletion made while the
         // read runs leaves them otherwise, and the read is older than it.
-        let before = (noteFingerprint(sections), noteFingerprint(noteLoad.savedSections))
-        guard let entries = try? await Task.detached(priority: .utility, operation: {
-            try ModuleDatabase.shared.getNotesForChapter(
-                moduleId: scope.moduleId, book: scope.book, chapter: scope.chapter
-            )
-        }).value else { return }
+        let before = (noteFingerprint(sections), noteFingerprint(notesPane.load.savedSections))
+        guard let fresh = try? await notesStore.chapter(scope, creatingMyNotes: false) else { return }
         // Another chapter or a load since owns the pane; an edit or a sheet
         // opened meanwhile takes the notes once it's done.
-        guard generation == noteLoadGeneration, loadedNotes == scope else { return }
-        guard before == (noteFingerprint(sections), noteFingerprint(noteLoad.savedSections)) else {
+        guard generation == notesPane.generation, loadedNotes == scope else { return }
+        guard before == (noteFingerprint(sections), noteFingerprint(notesPane.load.savedSections)) else {
             // Changed here meanwhile; read again once the pane is free.
             syncedNotesWaiting = true
             if !notesAreBusy { Task { await takeInSyncedNotes() } }
@@ -3687,8 +3784,7 @@ struct ToolPanelView: View {
             syncedNotesWaiting = true
             return
         }
-        let fresh = NotesLoad.sections(entries)
-        guard noteFingerprint(fresh) != noteFingerprint(noteLoad.savedSections) else {
+        guard noteFingerprint(fresh) != noteFingerprint(notesPane.load.savedSections) else {
             // The same notes: a picture of theirs may have come in on its
             // own since, so the rows are drawn again to find it.
             notesMediaRevision &+= 1
@@ -3698,7 +3794,7 @@ struct ToolPanelView: View {
         forgetPooledNotes(in: scope)
         syncedSectionDrift += shown.count - sections.count
         sections = shown
-        noteLoad.savedSections = fresh
+        notesPane.load.savedSections = fresh
     }
 
     /// Something in the pane holds the notes as they are: one being typed,
@@ -3709,7 +3805,7 @@ struct ToolPanelView: View {
         // left behind when the sheet is swiped away.
         // A load in flight may have read before the pass: what it brought is
         // read again once the load lands.
-        isLoading || hasUnsavedNotes || editingNoteSectionId != nil || editingSection != nil
+        isLoading || notesPane.hasUnsavedNotes || notesPane.isSaving || editingNoteSectionId != nil || editingSection != nil
             || noteToDelete != nil
             || showingFootnoteEditor || showingAddVerseSheet || showingNotePicturePicker
             || showingConflictSheet
@@ -3720,7 +3816,7 @@ struct ToolPanelView: View {
     /// leaves them, a chapter with none showing one empty general note.
     private var hasEditsNotYetStored: Bool {
         noteFingerprint(sections.filter(holdsSomething))
-            != noteFingerprint(noteLoad.savedSections.filter(holdsSomething))
+            != noteFingerprint(notesPane.load.savedSections.filter(holdsSomething))
     }
 
     /// A note with anything in it. An empty one, as the chapter's blank
@@ -3746,52 +3842,6 @@ struct ToolPanelView: View {
         }
     }
 
-    /// Convert NoteSection array back to NoteEntry records for storage
-    private func convertSectionsToEntries(_ sections: [NoteSection], in scope: NotesScope) -> [NoteEntry] {
-        var entries: [NoteEntry] = []
-
-        for section in sections {
-            let verse: Int
-            let endVerse: Int?
-            let content = section.content
-
-            if section.isGeneral {
-                verse = 0
-                endVerse = nil
-            } else if let start = section.verseStart {
-                verse = start
-                if let end = section.verseEnd, end != start {
-                    endVerse = end
-                } else {
-                    endVerse = nil
-                }
-            } else {
-                verse = 0
-                endVerse = nil
-            }
-
-            let verseId = scope.book * 1000000 + scope.chapter * 1000 + verse
-
-            // Generate stable ID based on module + verse
-            let entryId = NoteEntry.panelID(moduleId: scope.moduleId, verseId: verseId)
-
-            let entry = NoteEntry(
-                id: entryId,
-                moduleId: scope.moduleId,
-                verseId: verseId,
-                title: section.displayTitle.isEmpty ? nil : section.displayTitle,
-                content: content,
-                verseRefs: endVerse.map { [$0] },
-                lastModified: Int(Date().timeIntervalSince1970),
-                footnotes: section.footnotes,
-                mediaJson: section.mediaJson
-            )
-            entries.append(entry)
-        }
-
-        return entries
-    }
-
     private func checkSyncStatus() async {
         let fileName = "\(notesModuleId).lamp"
         if let storage = SyncCoordinator.shared.activeStorage {
@@ -3802,61 +3852,11 @@ struct ToolPanelView: View {
     }
 
     private func scheduleSave() {
-        saveTask?.cancel()
-        saveState = .idle
-        hasUnsavedNotes = true
-
-        saveTask = Task {
-            // Debounce: wait 1 second before saving
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
-
-            guard !Task.isCancelled else { return }
-
-            await saveNote()
-        }
+        notesPane.scheduleSave(store: notesStore, didSave: notesDidSave)
     }
 
-    /// Saves the notes in memory to the chapter they were loaded from. A save
-    /// is only ever scheduled by an edit, so one still pending when the panel
-    /// turns read-only, or the chapter changes, is still made.
-    private func saveNote() async {
-        guard let scope = loadedNotes else { return }
-        hasUnsavedNotes = false
-        await save(sections, base: noteLoad.savedSections, in: scope)
-    }
-
-    /// Saves what changed between `base`, the chapter as last loaded or
-    /// saved, and `sections`.
-    private func save(_ sections: [NoteSection], base: [NoteSection], in scope: NotesScope) async {
-        saveState = .saving
-
-        do {
-            // Only what the person changed: a note left as it was keeps its
-            // id and time, and only one taken out is recorded as deleted.
-            try moduleDatabase.saveChapterNotes(
-                convertSectionsToEntries(sections, in: scope),
-                base: convertSectionsToEntries(base, in: scope),
-                moduleId: scope.moduleId, book: scope.book, chapter: scope.chapter
-            )
-            if scope == loadedNotes { noteLoad.savedSections = sections }
-
-            // Export to cloud storage
-            try await moduleSyncManager.exportModule(id: scope.moduleId)
-
-            saveState = .saved
-
-            // Check sync status after save
-            await checkSyncStatus()
-
-            // Clear "Saved" indicator after 2 seconds
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            if case .saved = saveState {
-                saveState = .idle
-            }
-        } catch {
-            saveState = .error("Save failed")
-            print("Failed to save notes: \(error)")
-        }
+    private func notesDidSave() {
+        Task { await checkSyncStatus() }
     }
 
     /// The notes list: the chapter's highlights first, at their own place
@@ -3973,7 +3973,7 @@ struct ToolPanelView: View {
                 showPassage(ofSectionAt: sectionIndex)
             },
             media: scope.map {
-                NoteMedia.map(data.section.mediaJson, moduleId: $0.moduleId, verseId: $0.verseId(data.section.verseStart ?? 0))
+                notesStore.pictures(data.section.mediaJson, moduleId: $0.moduleId, verseId: $0.verseId(data.section.verseStart ?? 0))
             } ?? [:],
             onAddPicture: { sectionIndex in
                 guard sectionIndex < sections.count else { return }
@@ -3991,11 +3991,9 @@ struct ToolPanelView: View {
               let index = sections.firstIndex(where: { $0.id == id }) else { return }
         let verseId = scope.verseId(sections[index].verseStart ?? 0)
         do {
-            let ref = try DevotionalMediaStorage.notes.saveImage(
-                image, into: NoteMedia.folder(moduleId: scope.moduleId, verseId: verseId)
-            )
+            let ref = try notesStore.savePicture(image, moduleId: scope.moduleId, verseId: verseId)
             sections[index].mediaJson = try NoteMedia.appending(ref, to: sections[index].mediaJson)
-            let media = NoteMedia.map(sections[index].mediaJson, moduleId: scope.moduleId, verseId: verseId)
+            let media = notesStore.pictures(sections[index].mediaJson, moduleId: scope.moduleId, verseId: verseId)
             guard let url = media[ref.id] else { return }
             pictureInserted = true
             noteEditor.insertPicture(id: ref.id, at: url, media: media)
@@ -4042,7 +4040,7 @@ struct ToolPanelView: View {
     /// opened before, it would be cleared by the load.
     private func openRequestedNote() {
         guard let verse = requestAddNoteForVerse, !isLoading,
-              loadedNotes == NotesScope(moduleId: notesModuleId, book: book, chapter: chapter) else { return }
+              loadedNotes == requestedNotes else { return }
         requestAddNoteForVerse = nil
         openNote(forVerse: verse)
     }
@@ -4108,30 +4106,7 @@ struct ToolPanelView: View {
             sections[index].content = content
             scheduleSave()
         } else {
-            Task { await saveSection(sectionId, content: content, in: scope) }
-        }
-    }
-
-    private func saveSection(_ sectionId: String, content: String, in scope: NotesScope) async {
-        do {
-            let entries = try moduleDatabase.getNotesForChapter(
-                moduleId: scope.moduleId, book: scope.book, chapter: scope.chapter
-            )
-            let base = NotesLoad.sections(entries)
-            var stored = base
-            if let index = stored.firstIndex(where: { $0.id == sectionId }) {
-                guard stored[index].content != content else { return }
-                stored[index].content = content
-            } else if let section = NoteSection(id: sectionId, content: content) {
-                // A section never saved before, being new and empty.
-                stored.append(section)
-                stored.sort { ($0.verseStart ?? 0) < ($1.verseStart ?? 0) }
-            } else {
-                return
-            }
-            await save(stored, base: base, in: scope)
-        } catch {
-            print("[Notes] Failed to save a late edit: \(error)")
+            notesPane.save(in: scope, store: notesStore, lateEdit: (sectionId, content), didSave: notesDidSave)
         }
     }
 
@@ -4504,9 +4479,9 @@ struct ToolPanelView: View {
 
         // Its pictures are filed under the verse it starts at.
         if let scope = loadedNotes, let oldStart = sections[index].verseStart, oldStart != start,
-           !NoteMedia.map(mediaJson, moduleId: scope.moduleId, verseId: scope.verseId(oldStart)).isEmpty {
+           !notesStore.pictures(mediaJson, moduleId: scope.moduleId, verseId: scope.verseId(oldStart)).isEmpty {
             do {
-                try NoteMedia.move(
+                try notesStore.movePictures(
                     moduleId: scope.moduleId, from: scope.verseId(oldStart), to: scope.verseId(start)
                 )
             } catch {

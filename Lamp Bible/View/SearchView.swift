@@ -3428,6 +3428,12 @@ struct NoteEntrySheet: View {
 
     private let scrollCoordinateSpaceName = "noteScroll"
 
+    private struct Hit: Equatable {
+        let module: LampExactID
+        let row: LampExactID
+        let verse: Int?
+    }
+
     /// Read once, off the main actor, rather than on every render: the
     /// sheet renders again each time the match offset or scroll view lands.
     @State private var entry: NoteEntry?
@@ -3451,7 +3457,7 @@ struct NoteEntrySheet: View {
 
     var body: some View {
         NavigationStack {
-            Group {
+            ZStack {
                 if !hasLoaded {
                     ProgressView()
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -3529,21 +3535,23 @@ struct NoteEntrySheet: View {
                     ContentUnavailableView("Entry Not Found", systemImage: "doc.questionmark")
                 }
             }
-            .task(id: entryId) {
+            .task(id: Hit(module: LampExactID(moduleId), row: LampExactID(entryId), verse: verseId)) {
+                hasLoaded = false
+                entry = nil
+                module = nil
+                guard let verseId else {
+                    hasLoaded = true
+                    return
+                }
                 let (entryId, moduleId) = (entryId, moduleId)
                 let (loadedEntry, loadedModule) = await Task.detached(priority: .userInitiated) {
-                    (
-                        try? ModuleDatabase.shared.read { db in
-                            try NoteEntry.filter(Column("id") == entryId).fetchOne(db)
-                        },
-                        try? ModuleDatabase.shared.read { db in
-                            try Module.filter(Column("id") == moduleId).fetchOne(db)
-                        }
-                    )
+                    let store = NotesStore.shared
+                    let note = try? await store.note(moduleId: moduleId, verseId: verseId, named: entryId)
+                    return (note, try? store.database.registry.getModule(id: moduleId))
                 }.value
                 guard !Task.isCancelled else { return }
-                entry = loadedEntry ?? nil
-                module = loadedModule ?? nil
+                entry = loadedEntry
+                module = loadedModule
                 hasLoaded = true
             }
             .navigationTitle(module?.name ?? "Note")
