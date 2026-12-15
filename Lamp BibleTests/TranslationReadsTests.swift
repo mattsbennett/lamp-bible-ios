@@ -309,6 +309,39 @@ final class TranslationReadsTests: XCTestCase {
     func testSharedWithoutIDsMatchesLanding() async throws { try await checkMinimal(.shared) }
     func testCompactWithoutIDsMatchesLanding() async throws { try await checkMinimal(.compact) }
 
+    func testNullableTranslationRowsKeepDefaultsAndTextOnlyFields() throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let file = store.documentsURL.appendingPathComponent("legacy.sqlite")
+        try MinimalLayout.shared.write(to: file)
+        try DatabaseQueue(path: file.path).inDatabase { db in
+            try db.execute(sql: """
+                UPDATE translations SET versification = NULL, text_direction = NULL;
+                ALTER TABLE translation_verses ADD COLUMN cross_references_json;
+                UPDATE translation_verses SET paragraph = NULL WHERE verse = 1;
+                UPDATE translation_verses SET cross_references_json = CAST('[]' AS BLOB) WHERE verse = 3;
+                ALTER TABLE translation_headings ADD COLUMN kind;
+                UPDATE translation_headings SET kind = 42;
+                """)
+            try TranslationViews.install(in: db, moduleID: id)
+            func check(_ module: TranslationModule?) {
+                XCTAssertEqual(module?.versification, "standard")
+                XCTAssertEqual(module?.textDirection, "ltr")
+            }
+            XCTAssertNoThrow(check(try TranslationRows.getAllTranslations(db, bundledOnly: false).first))
+            XCTAssertNoThrow(check(try TranslationRows.getTranslation(db, id: id)))
+            XCTAssertNoThrow(check(try TranslationSummary.read(in: db, moduleID: id).module))
+            XCTAssertEqual(try TranslationRows.getVerse(db, translationId: id, ref: ref)?.paragraph, false)
+            XCTAssertNil(try XCTUnwrap(TranslationRows.getVerse(db, translationId: id, ref: ref + 2)).crossReferencesJson)
+            XCTAssertNil(try XCTUnwrap(TranslationRows.getHeadingsForChapter(db, translationId: id, book: 1, chapter: 1).first).rawKind)
+            XCTAssertEqual(try TranslationRows.getChapter(db, translationId: id, book: 1, chapter: 1).verses.map(\.paragraph),
+                           [false, false])
+
+            try db.execute(sql: "UPDATE main.translations SET name = NULL")
+            XCTAssertThrowsError(try TranslationRows.getAllTranslations(db))
+            XCTAssertThrowsError(try TranslationSummary.read(in: db, moduleID: id))
+        }
+    }
+
     func testCoreReadersChooseLayoutBehindShadowingViews() throws {
         for layout in [MinimalLayout.compact, .shared] {
             let store = try UserModulesFixture.empty(in: self)
@@ -430,6 +463,38 @@ final class TranslationReadsTests: XCTestCase {
         let new = try api.verseSource(for: id)
         XCTAssertNotEqual(try StrongsIndex.stamp(of: id, in: new), stamp)
         XCTAssertEqual(try api.strongsReferences(translationId: id, key: "H123"), [ref])
+    }
+
+    func testStalledLaunchStopsHoldingSplashAndStillPublishes() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        try claim(store)
+        let phone = store.phone
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        let entered = expectation(description: "Listing started")
+        let listing = Task {
+            do {
+                try await phone.load {
+                    entered.fulfill()
+                    for await _ in gate {}
+                    return []
+                }
+            } catch { XCTFail("Listing failed: \(error)") }
+        }
+        await fulfillment(of: [entered], timeout: 5)
+        let resumed = expectation(description: "Splash released while listing is stalled")
+        let wait = Task {
+            let finished = await PhoneLibrary.waitForLaunch(listing) { delay in
+                XCTAssertEqual(delay, .seconds(1))
+            }
+            XCTAssertFalse(finished)
+            XCTAssertFalse(store.translations.complete)
+            resumed.fulfill()
+        }
+        await fulfillment(of: [resumed], timeout: 5)
+        release.finish()
+        await listing.value
+        await wait.value
+        XCTAssertTrue(store.translations.complete)
     }
 
     func testUnknownCatalogJoinsLaunchAndPublishes() async throws {
@@ -564,6 +629,7 @@ final class TranslationReadsTests: XCTestCase {
                 XCTFail("Created a set from an unavailable translation")
             } catch {
                 XCTAssertEqual(error as? PhoneLibrary.ReadError, .unresolved)
+                XCTAssertEqual(error.localizedDescription, "Lamp can’t read this translation yet. Please try again in a moment.")
             }
             XCTAssertTrue(try store.getHighlightSets(forTranslation: "FIRST").isEmpty)
             return files
@@ -578,6 +644,10 @@ final class TranslationReadsTests: XCTestCase {
         try await install(store)
         try claim(store)
         let api = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
+        XCTAssertEqual(api.held(id), id)
+        #if DEBUG
+        XCTAssertEqual(store.phone.loadCount, 0)
+        #endif
         let pending = await MainActor.run { store.translations }
         XCTAssertFalse(pending.complete)
         XCTAssertTrue(pending.catalog.isEmpty)
@@ -592,7 +662,40 @@ final class TranslationReadsTests: XCTestCase {
         #endif
     }
 
-    func testIncompleteListingCannotPruneTheIndex() async throws {
+    func testUnavailableTranslationDoesNotReloadOnEveryMetadataRead() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        try await install(store)
+        try claim(store)
+        let phone = store.phone
+        let files = try await phone.library.installedModuleFiles()
+        let url = try XCTUnwrap(phone.library.installedDatabaseURL(moduleID: id))
+        let intact = try Data(contentsOf: url)
+        let legacy = store.documentsURL.appendingPathComponent("invalid.sqlite")
+        try MinimalLayout.shared.write(to: legacy)
+        let writer = try DatabaseQueue(path: legacy.path)
+        try await writer.write { try $0.execute(sql: "UPDATE translation_verses SET ref = NULL") }
+        try writer.close()
+        try Data(contentsOf: legacy).write(to: url, options: .atomic)
+        try await phone.load { files }
+        let api = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
+        for _ in 0..<50 {
+            XCTAssertThrowsError(try api.getTranslation(id: id))
+            XCTAssertEqual(try api.getTranslation(id: "SECOND")?.id, "SECOND")
+            XCTAssertFalse(store.translations.complete)
+        }
+        #if DEBUG
+        XCTAssertEqual(phone.loadCount, 1)
+        #endif
+        try intact.write(to: url, options: .atomic)
+        await phone.refreshAfterChange()
+        XCTAssertEqual(try api.getTranslation(id: id)?.id, id)
+        XCTAssertTrue(store.translations.complete)
+        #if DEBUG
+        XCTAssertEqual(phone.loadCount, 2)
+        #endif
+    }
+
+    func testIncompleteListingBuildsAvailableIndexesButCannotPrune() async throws {
         let store = try UserModulesFixture.empty(in: self)
         try await install(store)
         try claim(store)
@@ -603,11 +706,27 @@ final class TranslationReadsTests: XCTestCase {
         try await store.phone.load { files }
         try FileManager.default.moveItem(at: saved, to: url)
         let api = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
-        try await store.phone.load {
-            XCTAssertNil(try api.translationsForIndex())
-            return files
+        let cache = try DatabaseQueue()
+        try await cache.write { db in
+            try LampStrongsIndex.createTables(in: db)
+            try LampStrongsIndex.finish(translationID: "gone", fingerprint: "cached", in: db)
         }
+        func pending() throws -> [String] {
+            try StrongsIndex.translationsToIndex(in: api, readerTranslationId: "SECOND", cache: cache).map(\.id)
+        }
+        func kept() throws -> Bool {
+            try cache.read { try LampStrongsIndex.isCurrent(translationID: "gone", fingerprint: "cached", in: $0) }
+        }
+        XCTAssertNil(try api.translationsForIndex())
+        let ids = try pending()
+        XCTAssertEqual(ids.first, "SECOND")
+        XCTAssertTrue(ids.contains("BSB"))
+        XCTAssertFalse(ids.contains("FIRST"))
+        XCTAssertTrue(try kept())
+        try await store.phone.load { files }
         XCTAssertTrue(try XCTUnwrap(api.translationsForIndex()).contains { $0.id == id })
+        XCTAssertTrue(try pending().contains(id))
+        XCTAssertFalse(try kept())
     }
 
     func testSearchSkipsAnUnavailableFile() async throws {

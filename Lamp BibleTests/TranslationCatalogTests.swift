@@ -672,6 +672,7 @@ final class TranslationCatalogTests: XCTestCase {
     func testPublicationReuseAndRetry() async throws {
         let main = OSAllocatedUnfairLock(initialState: true)
         let opens = OSAllocatedUnfairLock(initialState: 0)
+        let clock = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
         let phone = PhoneLibrary(
             rootURL: try scratch().appendingPathComponent("Library"),
             preparations: [.translation: { db, id in
@@ -681,6 +682,7 @@ final class TranslationCatalogTests: XCTestCase {
                 if attempt == 1 { throw CocoaError(.fileReadNoPermission) }
                 try TranslationViews.install(in: db, moduleID: id)
             }],
+            now: { clock.withLock { $0 } },
             isMainThread: { main.withLock { $0 } }
         )
         func name(_ id: String) -> String? { phone.summary(moduleID: id, kind: .translation)?.module.name }
@@ -690,6 +692,12 @@ final class TranslationCatalogTests: XCTestCase {
         try await phone.load()
         XCTAssertEqual(phone.installedModuleFiles?.count, 1)
         XCTAssertNil(name("ONE"))
+        // An unrelated refresh must neither retry this file nor extend its wait.
+        clock.withLock { $0 += .seconds(59) }
+        try await phone.load()
+        XCTAssertEqual(opens.withLock { $0 }, 1)
+        XCTAssertNil(name("ONE"))
+        clock.withLock { $0 += .seconds(1) }
         try await phone.load()
         XCTAssertEqual(name("ONE"), "First")
         XCTAssertNil(phone.summary(moduleID: "ONE", kind: .book))

@@ -2679,28 +2679,28 @@ struct TranslationModule: Codable, FetchableRecord, PersistableRecord, Identifia
     }
 
     init(row: Row) throws {
-        id = row["id"]
-        name = row["name"]
-        abbreviation = row["abbreviation"]
-        translationDescription = row["description"]
-        language = row["language"]
-        languageName = row["language_name"]
-        textDirection = row["text_direction"] ?? "ltr"
-        translationPhilosophy = row["translation_philosophy"]
-        year = row["year"]
-        publisher = row["publisher"]
-        copyright = row["copyright"]
-        copyrightYear = row["copyright_year"]
-        license = row["license"]
-        sourceTextsJson = row["source_texts_json"]
-        featuresJson = row["features_json"]
-        versification = row["versification"] ?? "standard"
-        filePath = row["file_path"]
-        fileHash = row["file_hash"]
-        lastSynced = row["last_synced"]
-        isBundled = row["is_bundled"] == 1
-        createdAt = row["created_at"]
-        updatedAt = row["updated_at"]
+        id = try row.translationValue(column: "id")
+        name = try row.translationValue(column: "name")
+        abbreviation = try row.translationValue(column: "abbreviation")
+        translationDescription = row.optionalTranslationValue(column: "description")
+        language = try row.translationValue(column: "language")
+        languageName = row.optionalTranslationValue(column: "language_name")
+        textDirection = row.optionalTranslationValue(column: "text_direction") ?? "ltr"
+        translationPhilosophy = row.optionalTranslationValue(column: "translation_philosophy")
+        year = row.optionalTranslationValue(column: "year")
+        publisher = row.optionalTranslationValue(column: "publisher")
+        copyright = row.optionalTranslationValue(column: "copyright")
+        copyrightYear = row.optionalTranslationValue(column: "copyright_year")
+        license = row.optionalTranslationValue(column: "license")
+        sourceTextsJson = row.optionalTranslationValue(column: "source_texts_json")
+        featuresJson = row.optionalTranslationValue(column: "features_json")
+        versification = row.optionalTranslationValue(column: "versification") ?? "standard"
+        filePath = row.optionalTranslationValue(column: "file_path")
+        fileHash = row.optionalTranslationValue(column: "file_hash")
+        lastSynced = row.optionalTranslationValue(column: "last_synced")
+        isBundled = try row.translationValue(Int.self, column: "is_bundled") == 1
+        createdAt = row.optionalTranslationValue(column: "created_at")
+        updatedAt = row.optionalTranslationValue(column: "updated_at")
     }
 }
 
@@ -2744,13 +2744,13 @@ struct TranslationBook: Codable, FetchableRecord, PersistableRecord, Identifiabl
     }
 
     init(row: Row) throws {
-        id = row["id"]
-        translationId = row["translation_id"]
-        bookNumber = row["book_number"]
-        bookId = row["book_id"]
-        name = row["name"]
-        testament = row["testament"]
-        chapterCount = row["chapter_count"]
+        id = try row.translationValue(column: "id")
+        translationId = try row.translationValue(column: "translation_id")
+        bookNumber = try row.translationValue(column: "book_number")
+        bookId = try row.translationValue(column: "book_id")
+        name = try row.translationValue(column: "name")
+        testament = try row.translationValue(column: "testament")
+        chapterCount = try row.translationValue(column: "chapter_count")
     }
 }
 
@@ -2976,18 +2976,18 @@ struct TranslationVerse: Codable, FetchableRecord, PersistableRecord, Identifiab
     }
 
     init(row: Row) throws {
-        id = row["id"]
-        translationId = row["translation_id"]
-        ref = row["ref"]
-        book = row["book"]
-        chapter = row["chapter"]
-        verse = row["verse"]
-        text = row["text"]
-        annotationsJson = row["annotations_json"]
-        footnotesJson = row["footnotes_json"]
-        footnoteRefsJson = row["footnote_refs_json"]
-        paragraph = row["paragraph"] == 1
-        poetryJson = row["poetry_json"]
+        id = row.optionalTranslationValue(column: "id")
+        translationId = try row.translationValue(column: "translation_id")
+        ref = try row.translationValue(column: "ref")
+        book = try row.translationValue(column: "book")
+        chapter = try row.translationValue(column: "chapter")
+        verse = try row.translationValue(column: "verse")
+        text = try row.translationValue(column: "text")
+        annotationsJson = row.optionalTranslationValue(column: "annotations_json")
+        footnotesJson = row.optionalTranslationValue(column: "footnotes_json")
+        footnoteRefsJson = row.optionalTranslationValue(column: "footnote_refs_json")
+        paragraph = row.optionalTranslationValue(Int.self, column: "paragraph") == 1
+        poetryJson = row.optionalTranslationValue(column: "poetry_json")
         crossReferencesJson = Self.storedCrossReferences(row)
     }
 
@@ -3053,13 +3053,13 @@ struct TranslationHeading: Codable, FetchableRecord, PersistableRecord, Identifi
     }
 
     init(row: Row) throws {
-        id = row["id"]
-        translationId = row["translation_id"]
-        book = row["book"]
-        chapter = row["chapter"]
-        beforeVerse = row["before_verse"]
-        level = row["level"]
-        text = row["text"]
+        id = row.optionalTranslationValue(column: "id")
+        translationId = try row.translationValue(column: "translation_id")
+        book = try row.translationValue(column: "book")
+        chapter = try row.translationValue(column: "chapter")
+        beforeVerse = try row.translationValue(column: "before_verse")
+        level = try row.translationValue(column: "level")
+        text = try row.translationValue(column: "text")
         rawKind = Self.storedKind(row)
     }
 

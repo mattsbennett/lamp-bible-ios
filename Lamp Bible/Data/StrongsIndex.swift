@@ -250,18 +250,9 @@ final class StrongsIndex: @unchecked Sendable {
             guard let dbQueue else { return }
             // As installed, across the rename of the IDs ending in "s"; read
             // here, so the installed IDs are known before the main thread asks.
-            let readerTranslationId = readerTranslationId.map(TranslationDatabase.shared.held)
-            guard let modules = try? TranslationDatabase.shared.translationsForIndex() else { return }
-            let tagged = modules
-                .filter { $0.features?.strongs == true }
-                .sorted { ($0.id == readerTranslationId ? 0 : 1) < ($1.id == readerTranslationId ? 0 : 1) }
-            let installed = Set(tagged.map { LampExactID($0.id) })
-            try? dbQueue.write { db in
-                let indexed = try String.fetchAll(db, sql: "SELECT DISTINCT translation_id FROM strongs_index_translations")
-                for gone in indexed where !installed.contains(LampExactID(gone)) {
-                    try LampStrongsIndex.remove(translationID: gone, in: db)
-                }
-            }
+            guard let tagged = try? Self.translationsToIndex(
+                in: .shared, readerTranslationId: readerTranslationId, cache: dbQueue
+            ) else { return }
             for translation in tagged {
                 guard let source = try? TranslationDatabase.shared.verseSource(for: translation.id),
                       let digest = try? fingerprint(of: translation.id, source: source),
@@ -271,6 +262,27 @@ final class StrongsIndex: @unchecked Sendable {
                 build(translation.id, from: source)
             }
         }
+    }
+
+    /// An incomplete catalog still supplies work, including bundled Bibles.
+    /// Only a complete one can establish that a cached translation is gone.
+    static func translationsToIndex(
+        in database: TranslationDatabase, readerTranslationId: String?, cache: DatabaseQueue
+    ) throws -> [TranslationModule] {
+        let catalog = try database.indexCatalog()
+        let reader = readerTranslationId.flatMap { LampTranslationID.held($0, among: catalog.modules.map(\.id)) }
+        let tagged = catalog.modules.filter { $0.features?.strongs == true }
+            .sorted { ($0.id == reader ? 0 : 1) < ($1.id == reader ? 0 : 1) }
+        if catalog.complete {
+            let installed = Set(tagged.map { LampExactID($0.id) })
+            try? cache.write { db in
+                let indexed = try String.fetchAll(db, sql: "SELECT DISTINCT translation_id FROM strongs_index_translations")
+                for gone in indexed where !installed.contains(LampExactID(gone)) {
+                    try LampStrongsIndex.remove(translationID: gone, in: db)
+                }
+            }
+        }
+        return tagged
     }
 
     /// Queues the translation's index to be built, unless it already is.
