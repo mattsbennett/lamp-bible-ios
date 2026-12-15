@@ -39,6 +39,93 @@ final class XcodeProjectSourcesTests: XCTestCase {
         return try String(contentsOf: file, encoding: .utf8)
     }
 
+    private func notesBypasses(_ code: String) throws -> [String] {
+        let patterns = [
+            #"\.\s*(?:saveNoteEntry|saveImportedNoteEntry|deleteNoteEntry|getNoteEntry|saveChapterNotes|getNotesForChapter|getNotesForVerse|getAllNotesForBook|getBookNumbersWithNotes)\s*\("#,
+            #"\bNoteEntry\s*\.\s*(?:(?:fetch\w*|filter|all|order|select|deleteOne|deleteAll|exists)\b|panelID\s*\()"#,
+            #"(?i:\b(?:FROM|JOIN|INTO|UPDATE)\s+["\x60\[]?note_entries\b|note_fts)"#,
+            #"\bNoteMedia\s*\.\s*(?:folder|expectedURL|url|map|move)\s*\("#,
+            #"\bDevotionalMediaStorage\s*\.\s*notes\b"#,
+            #"\bfirstPendingModuleConflicts\s*\(\s*type\s*:\s*\.\s*notes\b"#,
+            #"\bNoteConflict\s*\.\s*self\b"#,
+            #"\b(?:oldNoteConflicts|resolveOldNoteConflict|resetPersonalModule)\s*\("#,
+            #"\bcanonicalNoteKey\b"#,
+        ]
+        return try capture(patterns.joined(separator: "|"), in: code).map { $0[0] }
+    }
+
+    func testNotesStayBehindTheStore() throws {
+        let allowed = Set([
+            "ModuleDatabase", "ModuleModels", "ModuleSearch", "LibraryConversion", "PersonalConversionDryRun",
+            "Sync/PersonalConversionPreflight", "Sync/LibraryConversionPreflight", "Sync/LibrarySyncPass",
+            "Sync/SyncableEntry", "Sync/SyncTypes",
+        ].map { "Lamp Bible/Data/\($0).swift" })
+        for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
+            let path = String(file.path.dropFirst(repositoryRoot.path.count + 1))
+            if allowed.contains(path) { continue }
+            var code = try strippingTrivia(String(contentsOf: file, encoding: .utf8), keepingStrings: true)
+            switch path {
+            case "Lamp Bible/Data/NotesStore.swift":
+                for name in ["LampLibrary", "phone.library", "LampSync"] {
+                    XCTAssertFalse(code.contains(name), name)
+                }
+                continue
+            case "Lamp Bible/Data/ModuleSyncManager.swift":
+                let names = [
+                    "importNoteModuleFromSQLite", "saveNoteChoice", "dropSettledPendingConflicts",
+                    "exportNoteModuleToSQLite", "noteMediaItems", "downloadNoteMedia", "exportModule",
+                    "ensureDefaultNotesModule", "oldNoteConflicts", "resolveOldNoteConflict",
+                ].joined(separator: "|")
+                code = code.replacingOccurrences(
+                    of: #"(?ms)^    [^\n]*?\bfunc (?:\#(names))\s*\(.*?^    \}"#,
+                    with: "", options: .regularExpression
+                )
+            case "Lamp Bible/View/ModuleManagerView.swift":
+                let writing = #"if\s+module\.type\s*==\s*\.devotional\s*\{\s*try\s+database\.resetPersonalModule\s*\("#
+                XCTAssertEqual(try capture(writing, in: code).count, 1)
+                code = code.replacingOccurrences(of: writing, with: "", options: .regularExpression)
+            default: break
+            }
+            XCTAssertEqual(try notesBypasses(code), [], path)
+        }
+    }
+
+    func testConflictScreensStayBehindTheStore() throws {
+        let file = repositoryRoot.appendingPathComponent("Lamp Bible/Data/ModuleSyncManager.swift")
+        let code = try strippingTrivia(String(contentsOf: file, encoding: .utf8), keepingStrings: true)
+        let start = try XCTUnwrap(code.range(of: "class ModuleSyncManager:")).lowerBound
+        for name in ["init", "resolveConflict", "resolveAllConflicts", "reloadPendingModuleConflicts"] {
+            let declaration = name == "init" ? name : "func\\s+\(name)"
+            let pattern = #"(?ms)^    (?:[@\w]+ +)*\#(declaration)\s*\(.*?^    \}"#
+            let bodies = try capture(pattern, in: String(code[start...]))
+            XCTAssertEqual(bodies.count, 1, name)
+            for body in bodies {
+                // The initializer also has the source parameter for the
+                // Documents URL and the read-only and app flags.
+                let access = #"\bdatabase\s*\.|\bsource\s*\.\s*\w+\s*\("#
+                XCTAssertTrue(try capture(access, in: body[0]).isEmpty, name)
+            }
+        }
+        let view = try strippingTrivia(viewSource("NoteConflictView"), keepingStrings: true)
+        XCTAssertFalse(view.contains("BundledModuleDatabase"))
+    }
+
+    func testNotesGuardCatchesBypasses() throws {
+        for sample in [
+            "ModuleDatabase.shared\n.getNotesForChapter(", "db.saveNoteEntry(", "db.saveImportedNoteEntry(",
+            "db.deleteNoteEntry(", "db.getNoteEntry(", "db.saveChapterNotes(", "db.getNotesForVerse(",
+            "db.getAllNotesForBook(", "db.getBookNumbersWithNotes(", "NoteEntry\n.fetchAll", "NoteEntry.filter",
+            "NoteEntry.all", "NoteEntry.order", "NoteEntry.select", "NoteEntry.deleteOne", "NoteEntry.deleteAll",
+            "NoteEntry.exists", "NoteEntry.panelID(", "\"from\nnote_entries\"", "JOIN note_entries",
+            "INTO note_entries", "UPDATE note_entries", "note_fts", "NoteMedia.folder(", "NoteMedia.expectedURL(",
+            "NoteMedia.url(", "NoteMedia.map(", "NoteMedia.move(", "DevotionalMediaStorage.notes",
+            "firstPendingModuleConflicts(type:\n.notes", "NoteConflict.self", "manager.oldNoteConflicts(",
+            "manager.resolveOldNoteConflict(", "canonicalNoteKey", "database.resetPersonalModule(",
+        ] {
+            XCTAssertFalse(try notesBypasses(sample).isEmpty, sample)
+        }
+    }
+
     func testPersonalPassAndErasureBoundaries() throws {
         var erasers: [String] = []
         for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
@@ -1416,6 +1503,8 @@ final class XcodeProjectSourcesTests: XCTestCase {
     func testTheProjectAndTheWorkingTreeBothParse() throws {
         let compiled = try compiledFiles(in: try projectFile())
         XCTAssertGreaterThan(try XCTUnwrap(compiled["Lamp Bible"]).count, 50)
+        XCTAssertTrue(try XCTUnwrap(compiled["Lamp Bible"]).contains("NotesStore.swift"))
+        XCTAssertTrue(try XCTUnwrap(compiled["Lamp BibleTests"]).contains("NotesStoreTests.swift"))
         XCTAssertGreaterThan(try swiftFileNames(under: "Lamp Bible").count, 50)
         XCTAssertEqual(Set(compiled.keys), [
             "Lamp Bible", "Lamp BibleTests", "Lamp BibleUITests", "LampBibleWidgetExtension",

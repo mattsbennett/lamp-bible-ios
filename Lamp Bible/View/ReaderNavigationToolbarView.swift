@@ -373,7 +373,7 @@ struct ReaderNavigationToolbarView: View {
                         notesModuleId = module.id
                         toolPanelMode = .notes
                     } label: {
-                        if toolPanelMode == .notes && notesModuleId == module.id {
+                        if toolPanelMode == .notes && LampExactID.same(notesModuleId, module.id) {
                             Label(module.name, systemImage: "checkmark")
                         } else {
                             Text(module.name)

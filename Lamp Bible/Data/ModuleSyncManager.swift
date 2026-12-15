@@ -136,41 +136,80 @@ class ModuleSyncManager: ObservableObject {
     /// Module ID for pending devotional conflicts
     @Published var devotionalConflictModuleId: String? = nil
 
-    private let now: @Sendable () -> Date
+    // SwiftUI can observe the restored lists and the end of the initial
+    // load in one update. Only a previously empty list can open a sheet.
+    enum ConflictState {
+        case loading, empty, pending
 
-    init(database: ModuleDatabase, now: @escaping @Sendable () -> Date = { Date() }) {
-        self.now = now
-        self.database = database
-        moduleMedia = ModuleMediaStorage(documentsURL: database.documentsURL)
-        // The launch diagnostic only needs the exporters. It reads conflicts
-        // itself, without restoring UI state or printing a decoding error.
-        if database.readOnly { return }
-        do {
-            // Before anyone is shown them: a stored conflict whose two sides
-            // say the same thing has nothing to choose.
-            if database.isAppDatabase { try dropSettledPendingConflicts() }
-            if let notes = try database.firstPendingModuleConflicts(type: .notes, as: NoteConflict.self) {
-                pendingConflicts = notes.conflicts
-                conflictModuleId = notes.moduleId
-            }
-            if let devotionals = try database.firstPendingModuleConflicts(type: .devotional, as: DevotionalConflict.self) {
-                pendingDevotionalConflicts = devotionals.conflicts
-                devotionalConflictModuleId = devotionals.moduleId
-            }
-        } catch {
-            print("[Sync] Failed to restore pending module conflicts: \(error)")
+        func shouldPresent(after previous: Self) -> Bool {
+            previous == .empty && self == .pending
         }
     }
 
-    func reloadPendingModuleConflicts() throws {
-        try dropSettledPendingConflicts()
-        let notes = try database.firstPendingModuleConflicts(type: .notes, as: NoteConflict.self)
+    @Published private var restoredConflicts = false
+    var noteConflictState: ConflictState {
+        restoredConflicts ? (pendingConflicts.isEmpty ? .empty : .pending) : .loading
+    }
+    var devotionalConflictState: ConflictState {
+        restoredConflicts ? (pendingDevotionalConflicts.isEmpty ? .empty : .pending) : .loading
+    }
+
+    private let now: @Sendable () -> Date
+
+    private var notesStore: NotesStore { NotesStore(database: database, manager: self) }
+    private(set) var initialConflictLoad: Task<Void, Never>?
+    @MainActor private(set) var conflictTask: Task<Void, Error>?
+    @MainActor private var resolving: [LampExactID: Set<LampExactID>] = [:]
+
+    init(database source: ModuleDatabase, now: @escaping @Sendable () -> Date = { Date() }) {
+        self.now = now
+        database = source
+        moduleMedia = ModuleMediaStorage(documentsURL: source.documentsURL)
+        // The read-only launch diagnostic needs only the exporters.
+        guard !source.readOnly else { return }
+        initialConflictLoad = Task.detached { [weak self] in
+            do {
+                try await self?.loadConflicts()
+            } catch {
+                print("[Sync] Failed to restore pending module conflicts: \(error)")
+                await MainActor.run { [weak self] in self?.restoredConflicts = true }
+            }
+        }
+    }
+
+    // Serialize reads with choices, including the very first read. Otherwise
+    // an older list can land after a newer one and undo a resolution on screen.
+    @MainActor @discardableResult
+    private func enqueueConflictWork(
+        _ work: @escaping @MainActor () async throws -> Void
+    ) -> Task<Void, Error> {
+        let previous = conflictTask
+        let task = Task {
+            if let previous { _ = await previous.result }
+            else { await initialConflictLoad?.value }
+            try await work()
+        }
+        conflictTask = task
+        return task
+    }
+
+    @concurrent nonisolated func reloadPendingModuleConflicts() async throws {
+        try await enqueueConflictWork { try await self.loadConflicts() }.value
+    }
+
+    var dropsSettledConflicts: Bool { database.isAppDatabase }
+
+    @concurrent nonisolated private func loadConflicts() async throws {
+        let notes = try await notesStore.conflicts(droppingSettled: dropsSettledConflicts)
         let devotionals = try database.firstPendingModuleConflicts(type: .devotional, as: DevotionalConflict.self)
-        DispatchQueue.main.async {
-            self.pendingConflicts = notes?.conflicts ?? []
+        await MainActor.run {
             self.conflictModuleId = notes?.moduleId
-            self.pendingDevotionalConflicts = devotionals?.conflicts ?? []
+            // Resolve All has already taken the remaining choices off screen.
+            let hidden = notes.flatMap { resolving[LampExactID($0.moduleId)] }
+            self.pendingConflicts = notes?.conflicts.filter { hidden?.contains(LampExactID($0.id)) != true } ?? []
             self.devotionalConflictModuleId = devotionals?.moduleId
+            self.pendingDevotionalConflicts = devotionals?.conflicts ?? []
+            if !restoredConflicts { restoredConflicts = true }
         }
     }
 
@@ -1594,7 +1633,7 @@ class ModuleSyncManager: ObservableObject {
             )
             return result
         }
-        try reloadPendingModuleConflicts()
+        try await reloadPendingModuleConflicts()
 
         print(
             "[NoteSync] SQLite merge: \(mergeResult.cloudMergeCount) remote, "
@@ -1636,7 +1675,7 @@ class ModuleSyncManager: ObservableObject {
             )
             return result
         }
-        try reloadPendingModuleConflicts()
+        try await reloadPendingModuleConflicts()
 
         print(
             "[DevotionalSync] SQLite merge: \(mergeResult.cloudMergeCount) remote, "
@@ -2001,31 +2040,56 @@ class ModuleSyncManager: ObservableObject {
         }
     }
 
-    /// Resolve a conflict with user's choice
+    func oldNoteConflicts(droppingSettled: Bool) throws -> (moduleId: String, conflicts: [NoteConflict])? {
+        if droppingSettled && dropsSettledConflicts { try dropSettledPendingConflicts() }
+        return try database.firstPendingModuleConflicts(type: .notes, as: NoteConflict.self)
+    }
+
+    /// True only when this choice settled the last conflict in its module.
+    func resolveOldNoteConflict(
+        _ conflict: NoteConflict, in moduleId: String, keeping choice: ConflictResolution
+    ) throws -> Bool {
+        guard try database.pendingModuleConflictExists(
+            moduleId: moduleId, type: .notes, key: conflict.id
+        ) else { return false }
+        try saveNoteChoice(conflict, resolution: choice, moduleId: moduleId)
+        return try !database.removePendingModuleConflict(moduleId: moduleId, type: .notes, key: conflict.id)
+    }
+
+    @MainActor
     func resolveConflict(_ conflict: NoteConflict, resolution: ConflictResolution) {
-        guard let moduleId = conflictModuleId else { return }
+        guard let moduleId = conflictModuleId,
+              let index = pendingConflicts.firstIndex(where: { LampExactID.same($0.id, conflict.id) })
+        else { return }
+        let module = LampExactID(moduleId), key = LampExactID(conflict.id)
+        resolving[module, default: []].insert(key)
+        pendingConflicts.remove(at: index)
 
-        do {
-            guard try database.pendingModuleConflictExists(
-                moduleId: moduleId, type: .notes, key: conflict.id
-            ) else { return }
-            try saveNoteChoice(conflict, resolution: resolution, moduleId: moduleId)
-
-            let hasMore = try database.removePendingModuleConflict(
-                moduleId: moduleId,
-                type: .notes,
-                key: conflict.id
-            )
-            try reloadPendingModuleConflicts()
-
-            if !hasMore {
-                Task {
-                    do { try await exportModule(id: moduleId) }
-                    catch { print("[NoteSync] Failed to export resolved conflict: \(error)") }
-                }
+        enqueueConflictWork { [self] in
+            var last: Bool?
+            do {
+                last = try await notesStore.resolve(conflict, in: moduleId, keeping: resolution)
+            } catch {
+                print("[NoteSync] Failed to resolve conflict: \(error)")
             }
-        } catch {
-            print("[NoteSync] Failed to resolve conflict: \(error)")
+            resolving[module]?.remove(key)
+            if resolving[module]?.isEmpty == true { resolving[module] = nil }
+            do {
+                try await loadConflicts()
+            } catch {
+                // A refusal can also prevent the reload (e.g. a claim).
+                if last == nil, LampExactID.same(conflictModuleId, moduleId) {
+                    // Resolve All removes every row at index zero. Restore
+                    // in the same binary key order as the pending list.
+                    let place = pendingConflicts.firstIndex { key < LampExactID($0.id) }
+                    pendingConflicts.insert(conflict, at: place ?? pendingConflicts.endIndex)
+                }
+                print("[NoteSync] Failed to reload conflicts: \(error)")
+            }
+            if last == true {
+                do { try await notesStore.publish(moduleId: moduleId) }
+                catch { print("[NoteSync] Failed to export resolved conflict: \(error)") }
+            }
         }
     }
 
@@ -2092,6 +2156,7 @@ class ModuleSyncManager: ObservableObject {
     }
 
     /// Resolve all conflicts with the same choice
+    @MainActor
     func resolveAllConflicts(resolution: ConflictResolution) {
         let conflicts = pendingConflicts
         for conflict in conflicts {
@@ -2116,7 +2181,10 @@ class ModuleSyncManager: ObservableObject {
                 type: .devotional,
                 key: conflict.id
             )
-            try reloadPendingModuleConflicts()
+            Task {
+                do { try await reloadPendingModuleConflicts() }
+                catch { print("[Sync] Failed to reload conflicts: \(error)") }
+            }
 
             if !hasMore {
                 Task {
