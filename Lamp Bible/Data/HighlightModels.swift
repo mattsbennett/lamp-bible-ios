@@ -9,6 +9,7 @@ import Foundation
 import SwiftUI
 import GRDB
 import LampCore
+import LampModuleKit
 
 // MARK: - Highlight Style
 
@@ -79,8 +80,8 @@ struct HighlightMarkChoices {
     var colors: [HighlightColor] = []
 
     /// Reads the themes and colours: database reads, so off the main thread.
-    static func load() -> HighlightMarkChoices {
-        let themes = (try? ModuleDatabase.shared.getAllHighlightThemes()) ?? []
+    static func load(_ source: HighlightStore.SearchSource) -> HighlightMarkChoices {
+        let themes = source.themes
         var names: [LampHighlightMark: [String]] = [:]
         for theme in themes {
             let mark = LampHighlightMark(color: theme.color, style: theme.highlightStyle.core)
@@ -88,7 +89,7 @@ struct HighlightMarkChoices {
         }
         let palette = HighlightColorManager.shared.getColors().map(\.hex)
         let others = Set(themes.map { LampHighlightSearch.normalizedColor($0.color) })
-            .union(((try? ModuleDatabase.shared.getUniqueHighlightColors()) ?? []).map { LampHighlightSearch.normalizedColor($0) })
+            .union(source.colors.map { LampHighlightSearch.normalizedColor($0) })
             .subtracting(palette)
         return HighlightMarkChoices(
             themes: names.map { Theme(mark: $0.key, name: $0.value.joined(separator: " / ")) }
@@ -181,7 +182,8 @@ struct HighlightSet: Codable, FetchableRecord, PersistableRecord, Identifiable {
     static let databaseTableName = "highlight_sets"
 
     var id: String
-    var moduleId: String        // Reference to module table
+    var exactID: LampExactID { LampExactID(id) }
+    var moduleId: String        // Empty until the pass assigns a publication name
     var name: String
     var description: String?
     var translationId: String   // The translation this set belongs to

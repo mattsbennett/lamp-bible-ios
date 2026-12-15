@@ -16,6 +16,9 @@ struct PersonalConversionDryRun {
     let reports: [Scan.Report]
     var temporaryDirectory = FileManager.default.temporaryDirectory
     var afterStage: (ModuleType, URL) async throws -> Void = { _, _ in }
+    var timingRead: (LampLibrary, String, [(book: Int, chapter: Int)]) async throws -> Void = {
+        _ = try await $0.highlightPassage(translationID: $1, chapters: $2)
+    }
     var now: () -> ContinuousClock.Instant = { .now }
     var sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
 
@@ -91,6 +94,7 @@ struct PersonalConversionDryRun {
     struct Report {
         let kind: ModuleType
         var unreferencedFiles = 0
+        var passageMedianMS: Double?
         var highlightIdentity: (sets: Int, digest: String)?
         var modules: [(id: String, result: Result)] = []
         // A deletion can outlive its entire module.
@@ -106,8 +110,9 @@ struct PersonalConversionDryRun {
             let prefix = "LIBRARY DRYRUN \(kind.rawValue)"
             let pictures = kind == .devotional ? " unreferencedFiles=\(unreferencedFiles)" : ""
             let sum = total
+            let passage = passageMedianMS.map { " k10aMedianMs=\(String(format: "%.2f", $0))" } ?? ""
             let identity = highlightIdentity.map { " sets=\($0.sets) identity=\($0.digest)" } ?? ""
-            emit(Line(publicText: "\(prefix) count=\(modules.count) \(sum.fields(for: kind))\(pictures)\(identity)\(sum.columns)"))
+            emit(Line(publicText: "\(prefix) count=\(modules.count) \(sum.fields(for: kind))\(pictures)\(passage)\(identity)\(sum.columns)"))
             for (id, result) in modules {
                 emit(Line(publicText: "\(prefix) module \(result.fields(for: kind))", moduleID: Scan.Launch.field(id)))
             }
@@ -126,6 +131,28 @@ struct PersonalConversionDryRun {
             let bytes = Data(pairs.joined(separator: [0x0a]))
             return (pairs.count, String(LibrarySyncPass.digest(bytes).prefix(12)))
         }
+    }
+
+    /// Measure the same chapter five times in the scratch library. Prefer
+    /// one with actual marks, even if the first set happens to be empty.
+    private func passageMedian(in library: LampLibrary) async throws -> Double {
+        let sample = try database.read { db -> (String, Int)? in
+            guard let row = try Row.fetchOne(db, sql: """
+                SELECT s.translation_id, h.ref FROM highlights h JOIN highlight_sets s ON s.id = h.set_id
+                ORDER BY h.id LIMIT 1
+                """) else { return nil }
+            return (row["translation_id"], row["ref"])
+        }
+        let (translation, ref) = sample ?? ("", 1001001)
+        let chapters = [(book: ref / 1_000_000, chapter: ref / 1000 % 1000)]
+        var times = [UInt64]()
+        for _ in 0..<5 {
+            try Task.checkCancellation()
+            let start = DispatchTime.now().uptimeNanoseconds
+            try await timingRead(library, translation, chapters)
+            times.append(DispatchTime.now().uptimeNanoseconds - start)
+        }
+        return Double(times.sorted()[2]) / 1_000_000
     }
 
     // One budget for all three kinds. Cancel immediately, then let any
@@ -168,10 +195,14 @@ struct PersonalConversionDryRun {
                 let report: Report? = try await withThrowingTaskGroup(of: Report?.self) { group in
                     group.addTask(priority: .utility) {
                         let root = folder.appendingPathComponent(scan.kind.rawValue + "/Library")
+                        let scratch = LampLibrary(rootURL: root)
                         var report = try await PersonalConversion(
-                            database: database, library: LampLibrary(rootURL: root), dryRun: true, afterStage: afterStage
+                            database: database, library: scratch, dryRun: true, afterStage: afterStage
                         ).compare(scan, exporter: exporter, folder: folder).report
-                        if scan.kind == .highlights { report.highlightIdentity = try highlightIdentity() }
+                        if scan.kind == .highlights {
+                            report.highlightIdentity = try highlightIdentity()
+                            report.passageMedianMS = try? await passageMedian(in: scratch)
+                        }
                         return report
                     }
                     group.addTask {

@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import LampModuleKit
 
 /// Sheet view for selecting and managing highlight sets
 struct HighlightSetPickerView: View {
@@ -26,11 +27,11 @@ struct HighlightSetPickerView: View {
                         .foregroundColor(.secondary)
                         .listRowBackground(Color.clear)
                 } else {
-                    ForEach(highlightManager.availableSets) { set in
+                    ForEach(highlightManager.availableSets, id: \.exactID) { set in
                         HighlightSetRow(
                             set: set,
                             countsGeneration: countsGeneration,
-                            isSelected: highlightManager.activeSetId == set.id,
+                            isSelected: LampExactID.same(highlightManager.activeSetId, set.id),
                             onSelect: {
                                 highlightManager.selectSet(set.id)
                                 dismiss()
@@ -164,23 +165,22 @@ struct HighlightSetRow: View {
     @State private var themeCount: Int?
 
     private struct CountsKey: Equatable {
-        let setId: String
+        let setId: LampExactID
         let lastModified: Int
         let generation: Int
     }
 
     private var countsKey: CountsKey {
-        CountsKey(setId: set.id, lastModified: set.lastModified, generation: countsGeneration)
+        CountsKey(setId: set.exactID, lastModified: set.lastModified, generation: countsGeneration)
     }
 
     private func loadCounts() async {
         let setId = set.id
-        let (highlights, themes) = await Task.detached(priority: .userInitiated) {
-            (
-                try? ModuleDatabase.shared.getHighlightCount(setId: setId),
-                try? ModuleDatabase.shared.getHighlightThemes(setId: setId).count
-            )
-        }.value
+        await HighlightManager.shared.writeTail?.value
+        guard !Task.isCancelled else { return }
+        let store = HighlightStore(database: .shared)
+        let highlights = try? await store.count(setID: setId)
+        let themes = try? await store.themes(setID: setId).count
         guard !Task.isCancelled else { return }
         highlightCount = highlights
         themeCount = themes

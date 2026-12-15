@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import LampModuleKit
 import UniformTypeIdentifiers
 
 // MARK: - Highlight Color Button
@@ -1078,11 +1079,11 @@ struct HighlightPanel: View {
                 if manager.availableSets.count > 1 {
                     Divider()
                     Picker(selection: Binding(
-                        get: { model.target.setId ?? "" },
-                        set: { model.useSet($0) }
+                        get: { LampExactID(model.target.setId ?? "") },
+                        set: { model.useSet($0.string) }
                     )) {
-                        ForEach(manager.availableSets, id: \.id) { set in
-                            Text(set.name).tag(set.id)
+                        ForEach(manager.availableSets, id: \.exactID) { set in
+                            Text(set.name).tag(set.exactID)
                         }
                     } label: {
                         Label("Highlight Set", systemImage: "folder")

@@ -689,11 +689,11 @@ struct ReaderNavigationToolbarView: View {
             // Highlight set chooser
             if !HighlightManager.shared.availableSets.isEmpty {
                 Menu {
-                    ForEach(HighlightManager.shared.availableSets, id: \.id) { set in
+                    ForEach(HighlightManager.shared.availableSets, id: \.exactID) { set in
                         Button {
                             HighlightManager.shared.selectSet(set.id)
                         } label: {
-                            if HighlightManager.shared.activeSetId == set.id {
+                            if LampExactID.same(HighlightManager.shared.activeSetId, set.id) {
                                 Label(set.name, systemImage: "checkmark")
                             } else {
                                 Text(set.name)
@@ -705,7 +705,7 @@ struct ReaderNavigationToolbarView: View {
                         Image(systemName: "folder")
                             .font(.system(size: 17))
                             .frame(width: 24)
-                        Text(HighlightManager.shared.availableSets.first { $0.id == HighlightManager.shared.activeSetId }?.name ?? "Select Set")
+                        Text(HighlightManager.shared.availableSets.first { LampExactID.same($0.id, HighlightManager.shared.activeSetId) }?.name ?? "Select Set")
                             .lineLimit(1)
                         Spacer(minLength: 4)
                         Image(systemName: "chevron.up.chevron.down")

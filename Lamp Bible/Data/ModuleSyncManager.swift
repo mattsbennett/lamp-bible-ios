@@ -348,7 +348,12 @@ class ModuleSyncManager: ObservableObject {
 
     /// The name of the module already installed under the document's ID, if any.
     @concurrent nonisolated func existingModuleName(of document: ModuleDocument) async -> String? {
-        existingModuleName(id: document.id)
+        do {
+            if let name = try await HighlightStore(database: database).existingName(moduleID: document.id) {
+                return name
+            }
+        } catch { return document.id }
+        return existingModuleName(id: document.id)
     }
 
     /// Takes the document in: a book's JSON compiled, a `.lamp` from the
@@ -645,6 +650,26 @@ class ModuleSyncManager: ObservableObject {
 
         let claims = pass?.claims ?? database.claimedKinds
         let claimed = claims.contains(type)
+        if claimed, type == .highlights {
+            // A hand pick already passed readDocument's identity and kind checks.
+            // Older files name only a set. Give core the picked filename for
+            // its fallback, never the temporary snapshot's name.
+            guard !forSync, let snapshot = try archive() else {
+                throw ModuleSyncError.importFailed("Expected a personal highlights archive.")
+            }
+            try LampPortableModuleInspector.validateOwnership(
+                databaseURL: tempURL, expectedID: fileInfo.id, kind: type, verifyIntegrity: !integrityChecked
+            )
+            var source = snapshot
+            if !integrityChecked {
+                let folder = workFolder.appendingPathComponent(UUID().uuidString, isDirectory: true)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+                source = folder.appendingPathComponent(fileInfo.id + ".lamp")
+                try FileManager.default.copyItem(at: snapshot, to: source)
+            }
+            try await HighlightStore(database: database).importFile(source, unpacked: tempURL, moduleID: fileInfo.id)
+            return CarriedMediaImport()
+        }
         if claimed {
             // Core names the installation by its content. A filename fallback
             // could put it under another ID, or leave it out of the inventory.

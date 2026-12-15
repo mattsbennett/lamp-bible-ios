@@ -1556,9 +1556,13 @@ struct ChapterHighlightRow: Identifiable, Equatable {
 
     /// The rows for a chapter's highlights, in verse order: reads their
     /// verses and their sets' themes, so off the main thread.
-    nonisolated static func load(_ highlights: [HighlightEntry], translationId: String?) -> [ChapterHighlightRow] {
+    nonisolated static func load(_ highlights: [HighlightEntry], translationId: String?) async -> [ChapterHighlightRow] {
         let sorted = highlights.sorted { ($0.ref, $0.sc) < ($1.ref, $1.sc) }
-        var themes: [String: [HighlightTheme]] = [:]
+        var themes: [LampExactID: [HighlightTheme]] = [:]
+        let store = HighlightStore(database: .shared)
+        for id in Set(highlights.map({ LampExactID($0.setId) })) {
+            themes[id] = (try? await store.themes(setID: id.string)) ?? []
+        }
         var texts: [Int: [Character]] = [:]
         return sorted.compactMap { highlight in
             guard let id = highlight.id else { return nil }
@@ -1567,9 +1571,6 @@ struct ChapterHighlightRow: Identifiable, Equatable {
                 // As the reader shows it, which the offsets count into
                 let shown = stripStrongsAnnotations(text)
                 texts[highlight.ref] = Array(shown)
-            }
-            if themes[highlight.setId] == nil {
-                themes[highlight.setId] = (try? ModuleDatabase.shared.getHighlightThemes(setId: highlight.setId)) ?? []
             }
             let text = texts[highlight.ref] ?? []
             let start = min(max(highlight.sc, 0), text.count)
@@ -1583,7 +1584,7 @@ struct ChapterHighlightRow: Identifiable, Equatable {
                 color: highlight.highlightColor,
                 style: highlight.highlightStyle,
                 words: words,
-                theme: themes[highlight.setId]?.first {
+                theme: themes[LampExactID(highlight.setId)]?.first {
                     $0.highlightColor == highlight.highlightColor && $0.highlightStyle == highlight.highlightStyle
                 }?.name
             )
@@ -3921,8 +3922,11 @@ struct ToolPanelView: View {
             .filter { $0.key >= chapterStart && $0.key < chapterStart + 1000 }
             .values.flatMap { $0 }
         let translationId = highlightManager.currentTranslationId
+        // The revision changes as soon as a theme draws, before its save.
+        await highlightManager.writeTail?.value
+        guard !Task.isCancelled else { return }
         let rows = await Task.detached(priority: .userInitiated) {
-            ChapterHighlightRow.load(highlights, translationId: translationId)
+            await ChapterHighlightRow.load(highlights, translationId: translationId)
         }.value
         guard !Task.isCancelled else { return }
         chapterHighlights = rows

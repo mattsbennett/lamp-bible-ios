@@ -63,13 +63,25 @@ final class PersonalConversionDryRunTests: XCTestCase {
         XCTAssertEqual(lines.compactMap(\.moduleID).count, 8)
         for line in lines {
             XCTAssertTrue(line.publicText.contains(" conflictCopy=0 "), line.publicText)
-            let identity = line.publicText.hasPrefix("LIBRARY DRYRUN highlights count=") ? #" sets=3 identity=[0-9a-f]{12}"# : ""
+            let identity = line.publicText.hasPrefix("LIBRARY DRYRUN highlights count=") ? #" k10aMedianMs=\d+\.\d{2} sets=3 identity=[0-9a-f]{12}"# : ""
             XCTAssertNotNil(line.publicText.range(
                 of: #"^LIBRARY DRYRUN (highlights|notes|devotional)( module)?( [a-zA-Z]+=\d+)+\#(identity)$"#,
                 options: .regularExpression
             ), line.publicText)
             XCTAssertNil(line.path)
         }
+    }
+
+    func testFailedTimingKeepsHighlightCountsAndIdentity() async throws {
+        var run = try diagnostic(settled(), kind: .highlights)
+        run.timingRead = { _, _, _ in throw CocoaError(.fileReadUnknown) }
+        var lines: [Run.Line] = []
+        let reports = await run.run { lines.append($0) }
+        XCTAssertEqual(reports.first?.total.items, 6)
+        let summary = try XCTUnwrap(lines.first?.publicText)
+        XCTAssertTrue(summary.hasPrefix("LIBRARY DRYRUN highlights count=3 "), summary)
+        XCTAssertTrue(summary.contains(" sets=3 identity="), summary)
+        XCTAssertFalse(summary.contains("k10aMedianMs"), summary)
     }
 
     func testHighlightIdentityUsesSortedExactSetIDs() async throws {
