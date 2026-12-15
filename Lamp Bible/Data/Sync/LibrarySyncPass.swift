@@ -1200,6 +1200,12 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         }
     }
 
+    func keptOverInstall(_ path: String) async throws -> LampSyncKeptExport? {
+        guard claims.contains(.highlights), LampSyncFolderLayout.kind(of: path) == .module(.highlights),
+              let highlightSide else { return nil }
+        return try await claimedWork { try await highlightSide.keptOverInstall(path) }
+    }
+
     private func installHighlights(_ path: String, from url: URL) async throws -> String? {
         guard let highlightSide, let id = LampSyncFolderLayout.remoteModuleID(of: path) else {
             throw LibrarySyncError.incomplete([path])

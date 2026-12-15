@@ -18,9 +18,11 @@ import XCTest
 ///   so all that is added here is saying which file and which target.
 final class XcodeProjectSourcesTests: XCTestCase {
     private var repositoryRoot: URL {
+        // Resolve /tmp to /private/tmp, as the enumerator names files.
         URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
+            .resolvingSymlinksInPath()
     }
 
     /// The directories each hand-maintained target owns, and what it compiles
@@ -61,7 +63,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
             "Sync/SyncableEntry", "Sync/SyncTypes",
         ].map { "Lamp Bible/Data/\($0).swift" })
         for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
-            let path = String(file.path.dropFirst(repositoryRoot.path.count + 1))
+            let path = String(file.resolvingSymlinksInPath().path.dropFirst(repositoryRoot.path.count + 1))
             if allowed.contains(path) { continue }
             var code = try strippingTrivia(String(contentsOf: file, encoding: .utf8), keepingStrings: true)
             switch path {
@@ -146,7 +148,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
         let pattern = #"\bfunc\s+(\w+)\s*\(|\.\s*(\#(calls))\s*\("#
         var sites: [String: Int] = [:]
         for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
-            let path = String(file.path.dropFirst(repositoryRoot.path.count + 1))
+            let path = String(file.resolvingSymlinksInPath().path.dropFirst(repositoryRoot.path.count + 1))
             if allowed.contains(path) { continue }
             let source = try String(contentsOf: file, encoding: .utf8)
             guard source.contains("Highlight") || source.contains("highlight") else { continue }

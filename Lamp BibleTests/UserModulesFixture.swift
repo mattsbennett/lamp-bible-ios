@@ -549,7 +549,11 @@ enum UserModulesFixture {
         records.sources[source, default: .init()].files = [
             extra: .init(),
             "Quizzes/review.lamp": .init(uploadedDigest: digest, installedRevision: "q1"),
-            "Notes/notes.lamp": .init(uploadedDigest: digest, pendingRevision: "n1"),
+            "Notes/notes.lamp": {
+                var record = LampSyncFileRecords.Record(uploadedDigest: digest, pendingRevision: "n1")
+                record.offered = ["row": "mark"]
+                return record
+            }(),
             "Writing/writing.lamp": .init(uploadedDigest: digest, installedRevision: "w1", pendingRevision: "w2"),
             "Books/removed.lamp": .init(installedRevision: "b1")
         ]

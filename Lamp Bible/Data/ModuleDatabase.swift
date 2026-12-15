@@ -2075,6 +2075,9 @@ class ModuleDatabase {
                 )
                 """)
         }
+        migrator.registerMigration("v50_sync_file_offers") { db in
+            try db.execute(sql: "ALTER TABLE sync_file_records ADD COLUMN offered BLOB")
+        }
         return migrator
     }
 
@@ -4240,9 +4243,11 @@ struct SyncFileRecord: Codable, Equatable, FetchableRecord, PersistableRecord {
     var updatedAt: Int64
     /// A revision this device wrote that no settings bundle has named yet.
     var pendingRevision: String? = nil
+    /// Sorted JSON of the last mark offered per row. NULL means no offers recorded.
+    var offered: Data? = nil
 
     enum CodingKeys: String, CodingKey {
-        case source, path
+        case source, path, offered
         case lastRevision = "last_revision"
         case uploadedDigest = "uploaded_digest"
         case updatedAt = "updated_at"
@@ -4298,9 +4303,10 @@ extension ModuleDatabase {
     ) throws {
         let now = Self.nowMilliseconds(time)
         try write { db in
+            let previous = try SyncFileRecord.fetchOne(db, key: ["source": source, "path": path])
             try SyncFileRecord(
                 source: source, path: path, lastRevision: revision,
-                uploadedDigest: digest, updatedAt: now
+                uploadedDigest: digest, updatedAt: now, offered: previous?.offered
             ).save(db)
             try SyncPendingManifestChange(
                 source: source, path: path, change: .write,
@@ -4427,6 +4433,8 @@ extension ModuleDatabase {
 
     // MARK: Core's records
 
+    private static let reportedUnreadableOffers = OSAllocatedUnfairLock(initialState: Set<LampExactID>())
+
     /// This endpoint's records as core's pass engine keeps them.
     func libraryRecords(source: String) throws -> LampSyncFileRecords {
         try read { try Self.libraryRecords(source: source, in: $0) }
@@ -4440,15 +4448,33 @@ extension ModuleDatabase {
         // digest and revisions always come from the same file.
         let rows = try SyncFileRecord.filter(Column("source") == source)
             .order(Column("updated_at").desc, Column("path")).fetchAll(db)
+        let decoder = JSONDecoder()
         for row in rows where files[row.path] == nil {
-            files[row.path] = LampSyncFileRecords.Record(
+            var record = LampSyncFileRecords.Record(
                 uploadedDigest: row.uploadedDigest,
                 installedRevision: row.lastRevision,
                 pendingRevision: row.pendingRevision
             )
+            if let data = row.offered {
+                do {
+                    record.offered = try decoder.decode([String: String].self, from: data)
+                } catch {
+                    // A missing mark can repeat an offer, but needn't stop the pass.
+                    if reportedUnreadableOffers.withLock({ $0.insert(LampExactID(row.path)).inserted }) {
+                        Logger().error("Ignoring unreadable sync offers for \(row.path, privacy: .public)")
+                    }
+                }
+            }
+            files[row.path] = record
         }
         records.sources[source, default: LampSyncFileRecords.Source()].files = files
         return records
+    }
+
+    static func makeOfferEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return encoder
     }
 
     /// What a pass left in `records` for this endpoint, replacing what was
@@ -4482,16 +4508,22 @@ extension ModuleDatabase {
             for row in kept where files[row.path] == nil || deleted.contains(LampExactID(row.path)) {
                 _ = try row.delete(db)
             }
+            // Compare stable bytes so dictionary order doesn't trigger a write,
+            // but a change of Unicode spelling in a key or mark does.
+            let encoder = Self.makeOfferEncoder()
             for (path, record) in files where !deleted.contains(LampExactID(path)) {
                 let previous = before[LampExactID(path)]
                 var row = previous ?? SyncFileRecord(source: source, path: path, updatedAt: now)
+                let offered = try record.offered.map { try encoder.encode($0) }
                 let changed = row.lastRevision != record.installedRevision
                     || row.uploadedDigest != record.uploadedDigest
                     || row.pendingRevision != record.pendingRevision
+                    || row.offered != offered
                 guard changed || previous == nil else { continue }
                 row.lastRevision = record.installedRevision
                 row.uploadedDigest = record.uploadedDigest
                 row.pendingRevision = record.pendingRevision
+                row.offered = offered
                 row.updatedAt = now
                 try row.save(db)
             }

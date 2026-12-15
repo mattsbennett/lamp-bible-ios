@@ -4686,22 +4686,82 @@ final class CanonicalModuleIDTests: XCTestCase {
 }
 
 final class LibraryRecordMappingTests: XCTestCase {
-    func testEveryCoreRecordFieldSurvivesDatabaseRoundTrip() throws {
+    func testUnreadableOffersLeaveTheRestOfTheRecordIntact() async throws {
+        let database = try UserModulesFixture.empty(in: self)
+        let source = "folder:/test"
+        let path = "Notes/notes.lamp"
+        try database.write { db in
+            try SyncFileRecord(
+                source: source, path: path, lastRevision: "installed", uploadedDigest: "digest",
+                updatedAt: 42, pendingRevision: "pending", offered: Data("broken".utf8)
+            ).save(db)
+        }
+
+        let records = try database.libraryRecords(source: source)
+        let record = try XCTUnwrap(records.record(path, in: source))
+        XCTAssertNil(record.offered)
+        XCTAssertEqual(record, .init(uploadedDigest: "digest", installedRevision: "installed", pendingRevision: "pending"))
+    }
+
+    func testRecordSyncUploadKeepsOffers() async throws {
+        let database = try UserModulesFixture.empty(in: self)
+        let source = "folder:/test"
+        let path = "Notes/notes.lamp"
+        var records = LampSyncFileRecords()
+        var record = LampSyncFileRecords.Record(installedRevision: "old")
+        record.offered = ["row": "mark"]
+        records.sources[source, default: .init()].files[path] = record
+        try database.saveLibraryRecords(records, source: source)
+
+        try database.recordSyncUpload(source: source, path: path, digest: "digest", revision: "new", replacing: "old")
+        let loaded = try database.libraryRecords(source: source)
+        let uploaded = try XCTUnwrap(loaded.record(path, in: source))
+        XCTAssertEqual(uploaded.installedRevision, "new")
+        XCTAssertEqual(uploaded.uploadedDigest, "digest")
+        XCTAssertEqual(uploaded.offered, record.offered)
+    }
+
+    func testMigrationKeepsExistingRecordsWithoutOffers() async throws {
+        let fixture = try UserModulesFixture.empty(in: self)
+        let url = fixture.documentsURL.appendingPathComponent("old.db")
+        let queue = try DatabaseQueue(path: url.path)
+        try fixture.migrator.migrate(queue, upTo: "v49_library_claims")
+        try await queue.write { db in
+            XCTAssertFalse(try db.columns(in: "sync_file_records").contains { $0.name == "offered" })
+            try db.execute(sql: """
+                INSERT INTO sync_file_records(source,path,last_revision,uploaded_digest,updated_at,pending_revision)
+                VALUES ('folder:/test','Highlights/verbs.lamp','installed','digest',42,'pending')
+                """)
+        }
+        try queue.close()
+
+        let database = try ModuleDatabase(at: url)
+        let records = try database.libraryRecords(source: "folder:/test")
+        let record = try XCTUnwrap(records.record("Highlights/verbs.lamp", in: "folder:/test"))
+        XCTAssertNil(record.offered)
+        XCTAssertEqual(record, .init(uploadedDigest: "digest", installedRevision: "installed", pendingRevision: "pending"))
+        XCTAssertTrue(try database.read { try $0.columns(in: "sync_file_records").contains { $0.name == "offered" } })
+    }
+
+    func testEveryCoreRecordFieldSurvivesDatabaseRoundTrip() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
         let database = try ModuleDatabase(at: folder.appendingPathComponent("usermodules.db"))
         let source = "folder:/test"
         let path = "Notes/notes.lamp"
-        let record = LampSyncFileRecords.Record(
+        var record = LampSyncFileRecords.Record(
             uploadedDigest: "digest", installedRevision: "installed", pendingRevision: "pending"
         )
+        record.offered = ["row": "mark", "other": "earlier"]
 
         // Only Source.files goes through this mapping. The phone keeps each
         // highlight set's module ID in highlight_sets.module_id.
-        func saveAndLoad(_ value: LampSyncFileRecords.Record, _ change: String) throws -> LampSyncFileRecords.Record {
+        func saveAndLoad(
+            _ value: LampSyncFileRecords.Record, _ change: String, at second: TimeInterval = 1
+        ) throws -> LampSyncFileRecords.Record {
             var records = LampSyncFileRecords()
             records.sources[source, default: .init()].files[path] = value
-            try database.saveLibraryRecords(records, source: source)
+            try database.saveLibraryRecords(records, source: source, at: Date(timeIntervalSince1970: second))
             let loaded = try database.libraryRecords(source: source)
             return try XCTUnwrap(loaded.record(path, in: source), "Missing record after \(change)")
         }
@@ -4711,11 +4771,7 @@ final class LibraryRecordMappingTests: XCTestCase {
             return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: NSObject])
         }
 
-        let allowedOmissions: [String: String] = [ // Codable key to reason
-            // The phone never calls keptOverInstall yet, so it has no offers
-            // to keep. Stage 5 commit 8 stores them before notes turn on.
-            "offered": "the phone makes no offers until keptOverInstall is wired",
-        ]
+        let allowedOmissions: [String: String] = [:] // Codable key to reason
         let expected = try fields(record)
         let restored = try saveAndLoad(record, "initial save")
         let actual = try fields(restored)
@@ -4740,6 +4796,20 @@ final class LibraryRecordMappingTests: XCTestCase {
             XCTAssertEqual(restored, record)
         }
 
+        // Unsorted output can match the expected bytes by chance.
+        XCTAssertTrue(ModuleDatabase.makeOfferEncoder().outputFormatting.contains(.sortedKeys))
+        let blob = try database.read { db in
+            try Data.fetchOne(db, sql: "SELECT offered FROM sync_file_records WHERE source = ? AND path = ?",
+                              arguments: [source, path])
+        }
+        XCTAssertEqual(blob, Data(#"{"other":"earlier","row":"mark"}"#.utf8))
+
+        // An unchanged map must not make this row the newest spelling of its path.
+        var reordered = record
+        reordered.offered = ["other": "earlier", "row": "mark"]
+        _ = try saveAndLoad(reordered, "same offers", at: 2)
+        XCTAssertEqual(try database.syncFileRecord(source: source, path: path)?.updatedAt, 1_000)
+
         func checkUpdate(_ key: String, to value: NSObject?, _ change: String) throws {
             var input = expected
             input[key] = value // Removing the key decodes an optional as nil.
@@ -4755,10 +4825,24 @@ final class LibraryRecordMappingTests: XCTestCase {
         // An existing row is saved only if the comparison notices a change.
         // Restore the baseline so the previous clear can't trigger the next write.
         for key in keys {
-            let original = try XCTUnwrap(expected[key] as? String, "Supply an alternate value for Record.\(key)")
-            try checkUpdate(key, to: "\(original)-new" as NSString, "set")
+            if key == "offered" {
+                try checkUpdate(key, to: ["row": "new"] as NSDictionary, "set")
+                try checkUpdate(key, to: NSDictionary(), "empty")
+            } else {
+                let original = try XCTUnwrap(expected[key] as? String, "Supply an alternate value for Record.\(key)")
+                try checkUpdate(key, to: "\(original)-new" as NSString, "set")
+            }
             try checkUpdate(key, to: defaults[key], "clear")
             try checkUpdate(key, to: expected[key], "restore")
+        }
+
+        // Swift dictionary equality misses a change of Unicode spelling alone.
+        for (key, mark) in [("é", "é"), ("e\u{301}", "é"), ("e\u{301}", "e\u{301}")] {
+            record.offered = [key: mark]
+            let result = try saveAndLoad(record, "offer spelling")
+            let entry = try XCTUnwrap(result.offered?.first)
+            XCTAssertEqual(LampExactID(entry.key), LampExactID(key))
+            XCTAssertEqual(LampExactID(entry.value), LampExactID(mark))
         }
     }
 }
@@ -5611,22 +5695,22 @@ final class SettledLibraryPassTests: XCTestCase {
         return path
     }
 
-    func testClaimedInstallSendsKeptMarksNextPassAndBothChangedRepublishesUnion() async throws {
+    func testClaimedInstallSendsKeptMarksSamePassAndBothChangedRepublishesUnion() async throws {
         let (store, server, pass) = try await settledHighlights()
         let library = store.phone.library
         let path = try await putHighlights(server, setID: "verbs", id: "verbs", ref: 1_001_003)
+        let arrival = await server.file(path)
+        let revision = try XCTUnwrap(arrival?.revision)
         let first = try await synced(pass)
         XCTAssertEqual(first.broughtDown, [path])
-        XCTAssertEqual(first.sent, [])
+        XCTAssertEqual(first.sent, [path])
+        let condition = await server.writeConditions[path]
+        XCTAssertEqual(condition, .ifRevision(revision))
         let gets = await server.fetches.filter { $0 == path }
         XCTAssertEqual(gets, [path])
         let incoming = try await library.verseHighlights(translationID: "HEB1", reference: 1_001_003)
         XCTAssertEqual(incoming.map(\.setID), ["verbs"])
-        // The download omitted local marks. Core leaves its digest pending
-        // and the phone publishes the merged set on the next gather.
-        let kept = try await synced(pass)
-        XCTAssertEqual(kept.broughtDown, [])
-        XCTAssertEqual(kept.sent, [path])
+        try await checkPublishedVerbs(server, references: [1_001_003])
         try await quiet(pass, server)
 
         try await library.saveVerseHighlight(translationID: "HEB1", reference: 1_001_004, startOffset: 0,
@@ -5634,16 +5718,50 @@ final class SettledLibraryPassTests: XCTestCase {
         _ = try await putHighlights(server, setID: "verbs", id: "verbs", ref: 1_001_005)
         let report = try await synced(pass)
         XCTAssertEqual(report.sent, [path])
-        let remote = await server.file(path)
+        try await checkPublishedVerbs(server, references: [1_001_003, 1_001_004, 1_001_005])
+        try await quiet(pass, server)
+    }
+
+    private func checkPublishedVerbs(_ server: LibraryServer, references: [Int]) async throws {
+        let remote = await server.file(verbs)
         let data = try XCTUnwrap(remote?.data)
-        let other = try UserModulesFixture.empty(in: self)
+        let other = try await Task.detached { try UserModulesFixture.empty(in: self) }.value
         let url = other.documentsURL.appendingPathComponent("verbs.lamp")
         try data.write(to: url)
         _ = try await other.phone.library.importPersonalStudyData(from: url, forSync: true)
-        for ref in [1_001_003, 1_001_004, 1_001_005] {
+        let kept = try await other.phone.library.verseHighlights(translationID: "HEB1", reference: UserModulesFixture.verse)
+        XCTAssertEqual(kept.map(\.setID), ["verbs", "verbs"])
+        for ref in references {
             let published = try await other.phone.library.verseHighlights(translationID: "HEB1", reference: ref)
             XCTAssertEqual(published.map(\.setID), ["verbs"])
         }
+    }
+
+    func testClaimedInstallDoesNotOfferUnchangedMarksAgainWhenPeerOmitsThem() async throws {
+        let (store, server, pass) = try await settledHighlights()
+        let path = try await putHighlights(server, setID: "verbs", id: "verbs", ref: 1_001_003)
+        let first = try await synced(pass)
+        XCTAssertEqual(first.sent, [path])
+        let source = UserModulesFixture.source
+        let before = try await Task.detached { try store.libraryRecords(source: source) }.value
+        let offered = before.record(path, in: source)?.offered
+        XCTAssertFalse(offered?.isEmpty ?? true)
+
+        // The peer writes its original set again over our union, with a fresh revision.
+        _ = try await putHighlights(server, setID: "verbs", id: "verbs", ref: 1_001_003)
+        let rewrite = await server.file(path)
+        let revision = try XCTUnwrap(rewrite?.revision)
+        XCTAssertNotEqual(revision, before.record(path, in: source)?.effectiveRevision)
+        let second = try await synced(pass)
+        XCTAssertEqual(second.broughtDown, [path])
+        XCTAssertEqual(second.sent, [])
+        let attempts = await server.attempts.filter { $0 == path }
+        XCTAssertEqual(attempts, [])
+        let after = try await Task.detached { try store.libraryRecords(source: source) }.value
+        XCTAssertEqual(after.record(path, in: source)?.installedRevision, revision)
+        XCTAssertEqual(after.record(path, in: source)?.offered, offered)
+        let marks = try await store.phone.library.verseHighlights(translationID: "HEB1", reference: UserModulesFixture.verse)
+        XCTAssertEqual(marks.filter { $0.setID == "verbs" }.count, 2)
         try await quiet(pass, server)
     }
 
