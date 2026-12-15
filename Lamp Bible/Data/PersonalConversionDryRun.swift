@@ -34,6 +34,7 @@ struct PersonalConversionDryRun {
         var richFootnotes = 0
         var richSummary = 0
         var searchTextChanged = 0
+        var firstPictureMismatch: String?
         var differingColumns = Set<String>()
         var differences: [Difference: Int] = [:]
 
@@ -186,7 +187,7 @@ struct PersonalConversion {
     // Take these before preflight so a change to an owner's role, sets or
     // conflicts during the scan can't invalidate the checks we just made.
     // Neither conflicts nor ledger-only writes advance the module counters.
-    struct Snapshot: Equatable {
+    struct Snapshot {
         struct Conflict: Equatable {
             let module: LampExactID
             let key: LampExactID
@@ -196,6 +197,12 @@ struct PersonalConversion {
         let changes: [LampExactID: Int64]
         fileprivate let ledger: [LedgerRow]
         let conflicts: [Conflict]
+
+        func verifyUnchanged(from other: Self) throws {
+            guard changes == other.changes else { throw LibraryConversion.ClaimChange.modules }
+            guard ledger == other.ledger else { throw LibraryConversion.ClaimChange.ledger }
+            guard conflicts == other.conflicts else { throw LibraryConversion.ClaimChange.conflicts }
+        }
 
         init(_ kind: ModuleType, in db: Database) throws {
             try ModuleDatabase.requireUnclaimed(kind, in: db)
@@ -294,6 +301,12 @@ struct PersonalConversion {
             var export = Export(module: module, role: role, changes: changes, file: file, cloud: cloud,
                                 conflicts: count, before: before)
             try inspect(&export, root: root, records: &records)
+            // The other copy may be the only one that names a picture.
+            // It contributes no held items or change dates.
+            if let cloud {
+                let copy = try unpack(cloud, to: before.appendingPathExtension("cloud"))
+                try readOnly(copy) { try inspectEntries($0, export: &export, root: root, conflict: true) }
+            }
             exports.append(export)
         }
 
@@ -356,7 +369,14 @@ struct PersonalConversion {
                 export.result.add(.conflicts, abs(export.conflicts - actual))
                 for picture in export.pictures {
                     try Task.checkCancellation()
-                    if try !picture.matches() { export.result.add(.picture) }
+                    if try !picture.matches() {
+                        export.result.add(.picture)
+                        if export.result.firstPictureMismatch == nil {
+                            export.result.firstPictureMismatch = LampPath.relativePath(
+                                of: picture.source, under: database.documentsURL
+                            ) ?? picture.source.lastPathComponent
+                        }
+                    }
                 }
                 do {
                     try await compareArchive(&export, in: library)
@@ -365,6 +385,12 @@ struct PersonalConversion {
                     // Count the refusal without losing the other modules.
                     export.result.add(.refused)
                 }
+            }
+            // The projection measures these changes even when all the
+            // flattened words match. Only a rehearsal can accept them.
+            if !dryRun {
+                let result = export.result
+                export.result.add(.notKept, result.richFootnotes + result.richSummary + result.markdownFootnotes)
             }
             if try database.devotionalCollectionChanges(moduleID: id) != export.changes {
                 export.result.add(.changedDuringRead)
@@ -580,44 +606,52 @@ private extension PersonalConversion {
                 records[LampExactID(module.id)] = .init(name: meta["name"], description: meta["description"],
                                                         author: meta["author"], version: meta["version"], renamedAt: nil)
             }
-            let notes = module.type == .notes
-            let table = notes ? "note_entries" : "devotional_entries"
-            let cursor = try Row.fetchCursor(db, sql: "SELECT * FROM \(table)")
-            while let row = try cursor.next() {
-                try Task.checkCancellation()
+            try inspectEntries(db, export: &export, root: root, conflict: false)
+        }
+    }
+
+    private func inspectEntries(_ db: Database, export: inout Export, root: URL, conflict: Bool) throws {
+        let module = export.module
+        let notes = module.type == .notes
+        let table = notes ? "note_entries" : "devotional_entries"
+        let cursor = try Row.fetchCursor(db, sql: "SELECT * FROM \(table)")
+        while let row = try cursor.next() {
+            try Task.checkCancellation()
+            let verse: Int = notes ? row["verse_id"] : 0
+            let id: String = notes ? NoteEntry.panelID(moduleId: module.id, verseId: verse) : row["id"]
+            if !conflict {
                 export.result.items += 1
-                let verse: Int = notes ? row["verse_id"] : 0
-                let id: String = notes ? NoteEntry.panelID(moduleId: module.id, verseId: verse) : row["id"]
                 if export.role != .readOnly {
                     export.held[Key(notes ? .note : .devotional, id)] = Held(modified: row["last_modified"])
                 }
-                var names = try LampPortableDevotionalMedia.filenames(in: row["media_json"])
-                let owner: String
-                if notes {
-                    owner = NoteMedia.isKeptByVerse(module.id) ? NoteMedia.owner(verse)
-                        : LampLibrary.noteModuleMediaOwnerID(module.id)
-                } else {
-                    owner = id
-                    let content: String = row["content_json"]
-                    let markdown = LampPortableDevotionalMedia.plainMarkdown(from: content) ?? content
-                    // Core adds Markdown pictures absent from media_json, which can give a false no-go.
-                    do {
-                        let linked = try LampPortableDevotionalMedia.references(in: markdown, devotionalID: id)
-                        names += linked.map(\.filename)
-                    } catch is LampPortableDevotionalMedia.ReferenceError {
-                        // Finish counting the module's rows and listed pictures, but don't stage it.
-                        if export.result.differences[.refused] == nil { export.result.add(.refused) }
-                    }
-                }
-                for name in Set(names.map(LampExactID.init)).map(\.string) {
-                    let path = notes ? try NoteMedia.remotePath(filename: name, moduleId: module.id, verseId: verse)
-                        : try LampPortableDevotionalMedia.iOSRemotePath(moduleID: module.id, devotionalID: id, filename: name)
-                    guard let folder = LampPortableDevotionalMedia.folderURL(
-                        rootURL: root, scope: notes ? .note : .devotional, ownerID: owner
-                    ) else { throw Failure.invalidMediaPath }
-                    export.pictures.append(Picture(source: database.documentsURL.appendingPathComponent(path),
-                                                   destination: folder.appendingPathComponent(name)))
-                }
+            }
+            var names = try LampPortableDevotionalMedia.filenames(in: row["media_json"])
+            let owner: String
+            if notes {
+                owner = NoteMedia.isKeptByVerse(module.id) ? NoteMedia.owner(verse)
+                    : LampLibrary.noteModuleMediaOwnerID(module.id)
+            } else {
+                owner = id
+            }
+            let content: String = notes ? row["content"] : row["content_json"]
+            let markdown = notes ? content : LampPortableDevotionalMedia.plainMarkdown(from: content) ?? content
+            // A lamp-media link names a file directly. A media/id link
+            // resolves through the metadata already read above.
+            do {
+                let linked = try LampPortableDevotionalMedia.references(in: markdown, devotionalID: owner)
+                names += linked.map(\.filename)
+            } catch is LampPortableDevotionalMedia.ReferenceError {
+                // Count the remaining rows and listed pictures, but don't stage the module.
+                if export.result.differences[.refused] == nil { export.result.add(.refused) }
+            }
+            for name in Set(names.map(LampExactID.init)).map(\.string) {
+                let path = notes ? try NoteMedia.remotePath(filename: name, moduleId: module.id, verseId: verse)
+                    : try LampPortableDevotionalMedia.iOSRemotePath(moduleID: module.id, devotionalID: id, filename: name)
+                guard let folder = LampPortableDevotionalMedia.folderURL(
+                    rootURL: root, scope: notes ? .note : .devotional, ownerID: owner
+                ) else { throw Failure.invalidMediaPath }
+                export.pictures.append(Picture(source: database.documentsURL.appendingPathComponent(path),
+                                               destination: folder.appendingPathComponent(name)))
             }
         }
     }
