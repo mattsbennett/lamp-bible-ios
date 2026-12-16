@@ -1114,7 +1114,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
 
         let skipped = unresolved.map { $0.name.isEmpty ? $0.id : $0.name }.sorted().joined(separator: ", ")
         let reason = "Could not identify every highlights file. Skipped sets: \(skipped)."
-        let found: [String: String]
+        let found: [LampExactID: String]
         let listed: [LampSyncRemoteEntry]
         do {
             found = try await LampSyncHighlightModules.discover(in: storage)
@@ -1132,7 +1132,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             guard let id = LampSyncFolderLayout.remoteModuleID(of: path) else { return true }
             return !identified.contains(LampExactID(id))
         }
-        let discovered = Dictionary(uniqueKeysWithValues: found.map { (LampExactID($0.key), $0.value) })
+        let discovered = found
         if !unread.isEmpty {
             skippedHighlightSets = Set(unresolved.map { LampExactID($0.id) })
             blocked.listingFailure = reason
@@ -2509,16 +2509,8 @@ extension PhonePassLibrary {
             if let side = personalSide {
                 let library = database.phone.library
                 let before = try await library.personalDeletionLedger()
+                // Core clears a deleted note's conflict rows in the same write.
                 try await side.applyPersonalDeletionLedger(part(ledger, claimed: true))
-                // Until core K23 clears conflicts in the deletion itself, sweep
-                // before a new note on the same verse can inherit the old pair.
-                if claims.contains(.notes) {
-                    do {
-                        _ = try await library.sweepStaleSyncConflicts(kind: .note)
-                    } catch {
-                        libraryPassLogger.warning("Could not sweep stale note conflicts after applying deletions: \(error.localizedDescription, privacy: .private)")
-                    }
-                }
                 let after = try await library.personalDeletionLedger()
                 for item in LampPersonalItemKind.allCases where before.entries(of: item) != after.entries(of: item) {
                     changedModuleTypes.insert(ModuleDatabase.owner(of: item))

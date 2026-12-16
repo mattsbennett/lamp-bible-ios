@@ -5625,25 +5625,6 @@ final class SettledLibraryPassTests: XCTestCase {
         XCTAssertTrue(conflicts.isEmpty)
     }
 
-    func testFailedNoteConflictSweepDoesNotFailLedgerPass() async throws {
-        let (store, _, pass) = try await settledNotes()
-        let id = try await setAsideNote(in: store)
-        let library = store.phone.library
-        try await Task.detached {
-            let url = library.rootURL.appendingPathComponent("UserData.sqlite")
-            let queue = try DatabaseQueue(path: url.path)
-            try await queue.write { db in
-                try db.execute(sql: """
-                    CREATE TRIGGER fail_sweep BEFORE DELETE ON sync_conflicts
-                    BEGIN SELECT RAISE(ABORT, 'sweep failed'); END
-                    """)
-            }
-        }.value
-        try await deleteOnServer(id, pass: pass)
-        let deleted = try await library.verseNotes(reference: 1_001_003)
-        XCTAssertTrue(deleted.isEmpty)
-    }
-
     #if DEBUG
     func testChangeDuringNotesGatherKeepsStampPending() async throws {
         let (_, _, pass) = try await claimedNotes()
