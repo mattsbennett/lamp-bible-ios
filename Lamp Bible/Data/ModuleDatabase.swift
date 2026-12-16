@@ -27,13 +27,21 @@ struct ModuleRegistry {
     private func notesModules(in claims: Set<ModuleType>) -> [Module]? {
         guard claims.contains(.notes) else { return [] }
         guard let editable = database.phone.editableNotes else { return nil }
+        let installed = (try? database.claimedModules(in: [.notes])) ?? []
         let id = LampSyncLocalDeletion.notesCollectionID
+        let owners = Set(([id] + editable.map(\.id)).map(LampBookMediaFiles.fileSystemKey))
+        let archives = installed.compactMap { file -> Module? in
+            let module = file.module
+            guard !owners.contains(LampBookMediaFiles.fileSystemKey(module.id)) else { return nil }
+            return Module(id: module.id, type: .notes, name: module.name,
+                          filePath: "\(module.id).lamp", isEditable: false)
+        }
         return [Module(id: id, type: .notes, name: "My Notes", description: "Personal Bible study notes",
                        filePath: "\(id).lamp", isEditable: true)] + editable.map {
             Module(id: $0.id, type: .notes, name: $0.name, description: $0.description,
                    author: $0.author, version: $0.version, filePath: "\($0.id).lamp", isEditable: true,
                    createdAt: Int($0.created), updatedAt: $0.renamedAt.map { Int($0 / 1_000) })
-        }
+        } + archives
     }
 
     func getModule(id: String) throws -> Module? {

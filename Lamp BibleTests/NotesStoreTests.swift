@@ -104,6 +104,123 @@ final class NotesStoreTests: XCTestCase {
         return NotesStore(database: database, manager: manager)
     }
 
+    private let installedScope = NotesScope(moduleId: "class", book: 1, chapter: 1)
+
+    @concurrent private func installedNotes() async throws -> NotesStore {
+        let store = try await claimedNotes()
+        let url = store.database.documentsURL.appendingPathComponent("class.lamp")
+        try UserModulesFixture.readOnlyNotes().write(to: url)
+        _ = try await store.database.phone.library.install(from: url)
+        try await store.database.phone.refreshEditableNotes()
+        try await store.database.phone.load()
+        return store
+    }
+
+    @MainActor func testInstalledNotesMarkdownExport() async throws {
+        let store = try await installedNotes()
+        let markdown = try await MarkdownConverter.exportNotesToMarkdown(moduleId: "class", store: store)
+        XCTAssertTrue(markdown.contains("Opening words."))
+    }
+
+    @MainActor func testInstalledNoteLinkResolves() async throws {
+        let store = try await installedNotes()
+        let verse = installedScope.verseId(1)
+        let id = NoteEntry.panelID(moduleId: "class", verseId: verse)
+        let note = try await store.note(moduleId: "class", verseId: verse, named: id)
+        XCTAssertEqual(note?.id, id)
+        XCTAssertEqual(note?.content, "Opening words.")
+    }
+
+    @MainActor func testEmptyInstalledChapterHasNoDraft() async throws {
+        let store = try await installedNotes()
+        let pane = NotesPane()
+        let empty = NotesScope(moduleId: "class", book: 1, chapter: 2)
+        let loaded = await pane.loadNote(empty, store: store)
+        XCTAssertTrue(loaded)
+        XCTAssertTrue(pane.load.isReadOnly)
+        XCTAssertTrue(pane.sections.isEmpty)
+    }
+
+    @MainActor func testSyncedNotesChangeAccessWithIdenticalContent() {
+        let pane = NotesPane()
+        let sections = [NoteSection.verse(1, content: "Same")]
+        pane.sections = sections
+        pane.load.apply(.success(.init(sections: sections, isReadOnly: false)), for: installedScope)
+        for readOnly in [true, false] {
+            let chapter = NotesStore.Chapter(sections: sections, isReadOnly: readOnly)
+            XCTAssertTrue(pane.takeInSyncedNotes(chapter, for: installedScope, beforeReplacing: {}))
+            XCTAssertEqual(pane.load.isReadOnly, readOnly)
+        }
+    }
+
+    @MainActor func testEditableNotesRemainVisibleWithoutArchiveCache() async throws {
+        let store = try await claimedNotes()
+        let editable = try await store.database.phone.library.createEditableModule(kind: .notes, name: "Study")
+        try await store.database.phone.refreshEditableNotes()
+        XCTAssertNil(store.database.phone.installedModuleFiles)
+        let modules = try store.database.registry.getAllModules(type: .notes)
+        XCTAssertEqual(modules.map(\.id), ["notes", editable.id])
+    }
+
+    @concurrent func testInstalledNotesRefuseChapterSaves() async throws {
+        let store = try await installedNotes()
+        let phone = store.database.phone
+        let flag = try phone.read(moduleID: "class", kind: .notes) {
+            try Int.fetchOne($0, sql: "SELECT is_editable FROM module_meta")
+        }
+        XCTAssertEqual(flag, 0)
+        do {
+            try await store.saveChapter([.verse(1, content: "Replacement")], base: [], in: installedScope)
+            XCTFail("Saved into an installed notes module")
+        } catch ModuleSyncError.moduleNotEditable(let id) {
+            XCTAssertTrue(LampExactID.same(id, "class"))
+        }
+        let editable = try await phone.library.editableModule(id: "class")
+        let personal = try await phone.library.verseNotes(moduleID: "class")
+        XCTAssertNil(editable)
+        XCTAssertTrue(personal.isEmpty)
+        let files = try await phone.library.installedModuleFiles()
+        XCTAssertEqual(files.map { LampExactID($0.module.id) }, [LampExactID("class")])
+    }
+
+    @MainActor func testPaneReadsInstalledNotes() async throws {
+        let store = try await installedNotes()
+        let pane = NotesPane()
+        let loaded = await pane.loadNote(installedScope, store: store)
+        XCTAssertTrue(loaded)
+        XCTAssertEqual(pane.sections.map(\.content), ["Opening words."])
+        XCTAssertEqual(pane.load.scope, installedScope)
+        XCTAssertTrue(pane.load.isReadOnly)
+        pane.scheduleSave(store: store)
+        XCTAssertFalse(pane.hasUnsavedNotes)
+        let personal = await pane.loadNote(scope, store: store)
+        XCTAssertTrue(personal)
+        XCTAssertFalse(pane.load.isReadOnly)
+    }
+
+    @concurrent func testUnclaimedReadOnlyFileStillImportsAndEditsOldRows() async throws {
+        let store = try fixture([])
+        let database = store.database
+        let url = database.documentsURL.appendingPathComponent("class.lamp")
+        let bytes = try UserModulesFixture.readOnlyNotes()
+        try bytes.write(to: url)
+        try await store.manager.importModuleFromFile(url: url, moduleType: .notes)
+        XCTAssertFalse(database.isClaimed(.notes))
+        XCTAssertNil(database.phone.editableNotes)
+        let files = try await database.phone.library.installedModuleFiles()
+        XCTAssertTrue(files.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: url), bytes)
+        XCTAssertEqual(try database.registry.getModule(id: "class")?.isEditable, false)
+        let chapter = try await store.readChapter(installedScope, creatingMyNotes: false)
+        XCTAssertFalse(chapter.isReadOnly)
+        XCTAssertEqual(chapter.sections.map(\.content), ["Opening words."])
+        try await store.saveChapter([.verse(1, content: "Old store")], base: chapter.sections, in: installedScope)
+        let rows = try database.getNotesForChapter(moduleId: "class", book: 1, chapter: 1)
+        XCTAssertEqual(rows.map(\.content), ["Old store"])
+        let personal = try await database.phone.library.verseNotes()
+        XCTAssertTrue(personal.isEmpty)
+    }
+
     private func setAside(
         _ store: NotesStore, module: String = "notes", verse: Int = 1,
         bodylessCloud: (title: String, footnote: String)? = nil

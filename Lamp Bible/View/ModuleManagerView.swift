@@ -743,10 +743,13 @@ struct ModuleManagerView: View {
                     }
                 }
             }) {
+                let claimedNotes = database.isClaimed(.notes)
                 ImportModuleSheet(
                     modules: library.modules
-                        .filter { !$0.isBundled && ($0.type == .notes || $0.type == .devotional) }
+                        .filter { !$0.isBundled && ($0.type == .devotional ||
+                            ($0.type == .notes && (!claimedNotes || $0.isEditable))) }
                         .compactMap { $0.userModule },
+                    claimedNotes: claimedNotes,
                     onRequestLampImport: {
                         pendingLampImport = true
                         showingImportSheet = false
@@ -3272,6 +3275,7 @@ struct CreateModuleView: View {
 
 struct ImportModuleSheet: View {
     let modules: [Module]
+    let claimedNotes: Bool
     var onRequestLampImport: (() -> Void)?
     var onRequestBibleImport: (() -> Void)?
     var onImportMarkdown: ((String, ModuleType, String) -> Void)?
@@ -3285,7 +3289,7 @@ struct ImportModuleSheet: View {
     @State private var pendingMarkdownContent: String = ""
 
     private var notesModules: [Module] {
-        modules.filter { $0.type == .notes }
+        modules.filter { $0.type == .notes && (!claimedNotes || $0.isEditable) }
     }
 
     private var devotionalModules: [Module] {

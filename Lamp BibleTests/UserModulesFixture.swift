@@ -44,6 +44,22 @@ enum UserModulesFixture {
         return store
     }
 
+    private static func archived(
+        _ kind: LampModuleKind, id: String, schema: String, populate: (Database) throws -> Void
+    ) throws -> Data {
+        try LampPersonalFile.archive(kind: kind, moduleID: id, schema: LampPersonalFile.metaSchema + schema) { db in
+            try db.execute(sql: "INSERT INTO module_meta (id, name, is_editable) VALUES (?, ?, 0)", arguments: [id, id])
+            try populate(db)
+        }
+    }
+
+    static func readOnlyNotes(id: String = "class", mediaJSON: String? = nil) throws -> Data {
+        try archived(.notes, id: id, schema: LampPersonalNotesFile.schema) { db in
+            try NoteEntry(id: NoteEntry.panelID(moduleId: id, verseId: verse), moduleId: id,
+                          verseId: verse, content: "Opening words.", lastModified: second, mediaJson: mediaJSON).insert(db)
+        }
+    }
+
     /// A convertible collection, editable module and read-only file for
     /// each of notes and writing. Keep the two pictures and deletion history.
     /// The first pass brings the read-only files down from the server.
@@ -68,16 +84,7 @@ enum UserModulesFixture {
                                     filePath: "empty.lamp", isEditable: true))
         try store.saveHighlightSet(HighlightSet(id: "blank", moduleId: "empty", name: "Empty", translationId: "OTHER"))
 
-        func archived(_ kind: LampModuleKind, id: String, schema: String, populate: (Database) throws -> Void) throws -> Data {
-            try LampPersonalFile.archive(kind: kind, moduleID: id, schema: LampPersonalFile.metaSchema + schema) { db in
-                try db.execute(sql: "INSERT INTO module_meta (id, name, is_editable) VALUES (?, ?, 0)", arguments: [id, id])
-                try populate(db)
-            }
-        }
-        let notes = try archived(.notes, id: "class", schema: LampPersonalNotesFile.schema) { db in
-            try NoteEntry(id: NoteEntry.panelID(moduleId: "class", verseId: verse), moduleId: "class",
-                          verseId: verse, content: "Opening words.", lastModified: second).insert(db)
-        }
+        let notes = try readOnlyNotes()
         let writing = try archived(.devotional, id: "daily", schema: LampPersonalWritingFile.schema) { db in
             try DevotionalEntry(id: "morning", moduleId: "daily", title: "Morning",
                                 content: "Read Genesis.", lastModified: second).insert(db)
