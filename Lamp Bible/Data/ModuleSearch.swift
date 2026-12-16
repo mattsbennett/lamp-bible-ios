@@ -12,6 +12,7 @@ import Foundation
 import GRDB
 import LampCore
 import LampModuleKit
+import os
 
 // MARK: - Search Result
 
@@ -406,13 +407,82 @@ class ModuleSearch {
         try searchByKind(query: query, filter: filter, limit: limit).results
     }
 
-    /// The search's `limit` results shared among the kinds that matched, as
-    /// core gathers and shares the Mac's (`LampModuleSearch.gather`): each
-    /// kind's best, so a common word's verses can't take every place, and the
-    /// kinds that had more than they kept.
-    func searchByKind(query: String, filter: ModuleSearchFilter = .default, limit: Int = 50,
-                      highlights: HighlightStore.SearchSource? = nil) throws -> ModuleSearchPage {
+    // Synchronous callers can only search kinds that need no actor preparation.
+    func searchByKind(query: String, filter: ModuleSearchFilter = .default, limit: Int = 50) throws -> ModuleSearchPage {
         let request = Self.request(query: query, filter: filter)
+        guard !needsLibraryNotes(request) else { throw PhoneLibrary.ReadError.notesNotLoaded }
+        return try gather(query: query, request: request, filter: filter, limit: limit, highlights: nil, notes: nil)
+    }
+
+    private func needsLibraryNotes(_ request: LampModuleSearchRequest) -> Bool {
+        request.hasWords && request.wants(.notes) && database.isClaimed(.notes)
+    }
+
+    private static let logger = Logger(subsystem: "com.neus.Lamp-Bible", category: "ModuleSearch")
+    private struct SkippedNotes: Error { let index: Int }
+
+    /// Share the page among the kinds that matched. Prepare the library
+    /// before core calls its synchronous database and snippet readers.
+    @concurrent func searchByKind(
+        query: String, filter: ModuleSearchFilter = .default, limit: Int = 50,
+        highlights: HighlightStore.SearchSource? = nil,
+        openNotes: @escaping @Sendable (URL) throws -> DatabaseQueue? = { try LampLibrary.openSearchDatabase(at: $0) }
+    ) async throws -> ModuleSearchPage {
+        let request = Self.request(query: query, filter: filter)
+        guard needsLibraryNotes(request) else {
+            return try gather(query: query, request: request, filter: filter, limit: limit, highlights: highlights, notes: nil)
+        }
+        // The picker names My Notes by its sync collection ID.
+        let selected = filter.moduleIds.map { ids in
+            Set(ids.map { NoteMedia.isKeptByVerse($0) ? LampPersonalModule.notes.id : $0 })
+        }
+        let files: [(url: URL, modules: [LampSearchedModule])]
+        do {
+            files = try await database.phone.library.searchDatabases(of: .notes, including: selected)
+        } catch {
+            try Self.checkSearchError(error)
+            Self.logger.warning("Skipped notes search: \(PhoneLibrary.errorCase(error), privacy: .public)")
+            // An empty list skips notes. Nil would search the frozen legacy store.
+            return try gather(query: query, request: request, filter: filter, limit: limit,
+                              highlights: highlights, notes: [])
+        }
+        // Core groups modules by file. Keep each reader through snippets and any retries.
+        var readers = [Int: DatabaseQueue]()
+        defer { for queue in readers.values { try? queue.close() } }
+        var skipped = Set<Int>()
+        // Core requires a value from every read, including its second pass
+        // for snippets. Re-rank without a failed file so no stale hit survives.
+        while true {
+            try Task.checkCancellation()
+            let notes = files.enumerated().compactMap { index, file -> LampModuleSearchDatabase? in
+                guard !skipped.contains(index) else { return nil }
+                return LampModuleSearchDatabase(id: "notes:\(index)", modules: file.modules) { body in
+                    do {
+                        guard let queue = try readers[index] ?? openNotes(file.url) else {
+                            throw SkippedNotes(index: index)
+                        }
+                        readers[index] = queue
+                        try queue.read(body)
+                    } catch {
+                        try Self.checkSearchError(error)
+                        throw SkippedNotes(index: index)
+                    }
+                }
+            }
+            do {
+                return try gather(query: query, request: request, filter: filter, limit: limit,
+                                  highlights: highlights, notes: notes)
+            } catch let failed as SkippedNotes {
+                skipped.insert(failed.index)
+                let id = files[failed.index].modules.first?.id ?? ""
+                Self.logger.warning("Skipped notes search file for \(id, privacy: .private)")
+            }
+        }
+    }
+
+    private func gather(query: String, request: LampModuleSearchRequest, filter: ModuleSearchFilter,
+                        limit: Int, highlights: HighlightStore.SearchSource?,
+                        notes: [LampModuleSearchDatabase]?) throws -> ModuleSearchPage {
         // A failed highlight read belongs in the warning, but only a
         // failed Scripture search can suppress the preferred result and history.
         var missedHighlights = Set<LampExactID>()
@@ -461,8 +531,9 @@ class ModuleSearch {
         let perKind = limit + 1
         guard let found = try LampModuleSearch.gather(
             request, perKind: perKind,
-            from: sources(query: query, request: request, filter: filter, highlights: highlights, translations: translations,
-                          unsearched: unsearched, missedHighlight: { missedHighlights.insert(LampExactID($0)) })
+            from: sources(query: query, request: request, filter: filter, notes: notes, highlights: highlights,
+                          translations: translations, unsearched: unsearched,
+                          missedHighlight: { missedHighlights.insert(LampExactID($0)) })
         ) else { return ModuleSearchPage(results: [], moreIn: []) }
         var page = try Self.rankedPage(found, limit: limit, perKind: perKind)
         try orderSharedHits(.book, in: &page, from: found)
@@ -590,6 +661,7 @@ class ModuleSearch {
         query: String,
         request: LampModuleSearchRequest,
         filter: ModuleSearchFilter,
+        notes: [LampModuleSearchDatabase]?,
         highlights: HighlightStore.SearchSource?,
         translations: @escaping () throws -> [String],
         unsearched: @escaping (String) -> Void,
@@ -609,6 +681,7 @@ class ModuleSearch {
         return LampModuleSearchSources(
             shape: Self.resultShape,
             databases: { kind in
+                if kind == .notes, let notes { return notes }
                 if kind == .dictionary { return try dictionaries.searchDatabases(filter: filter) }
                 // The user's, then the bundled one where it holds the kind.
                 var databases: [LampModuleSearchDatabase]
@@ -1092,22 +1165,6 @@ class ModuleSearch {
                 tags: tags?.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) },
                 holdsPhrase: hit.holdsPhrase
             )
-        }
-    }
-
-    /// The phone's notes searched by core, as the Mac searches its own.
-    static func noteResults(
-        in db: Database,
-        query: LampSearchQuery,
-        filter: ModuleSearchFilter,
-        limit: Int,
-        snippets: Bool = true
-    ) throws -> [ModuleSearchResult] {
-        let modules = try searchedModules(of: .notes, in: db, filter: filter)
-        return try LampModuleSearch.notes(in: db, modules: modules, query: query, limit: limit, snippets: snippets).map { hit in
-            var result = noteResult(hit)
-            result.unsnipped = snippets ? nil : (hit, false)
-            return result
         }
     }
 

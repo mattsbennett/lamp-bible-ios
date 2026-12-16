@@ -259,7 +259,7 @@ final class CommentaryFrontMatterPagesTests: XCTestCase {
         var filter = ModuleSearchFilter()
         filter.types = [.commentary]
         filter.moduleIds = [id]
-        let page = try ModuleSearch.shared.searchByKind(query: "\(id) belief", filter: filter, limit: 10)
+        let page = try await ModuleSearch.shared.searchByKind(query: "\(id) belief", filter: filter, limit: 10)
         let hit = try XCTUnwrap(page.results.first { $0.title == "Themes" }, "\(page.results.map(\.title))")
         XCTAssertEqual(hit.frontMatterPlace, Self.place(id, "themes"))
         XCTAssertNil(hit.verseId)

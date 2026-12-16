@@ -2057,9 +2057,11 @@ struct SearchView: View {
         let submitted = currentHistoryEntry
         let read = Task.detached(priority: .userInitiated) {
             let source = filterToSearch.types.contains(.highlights) ? await Self.highlightSource(includeMarks: true) : nil
-            return Result {
-                try moduleSearch.searchByKind(query: searchQuery, filter: filterToSearch, limit: limit, highlights: source)
-            }
+            do {
+                return Result<ModuleSearchPage, Error>.success(try await moduleSearch.searchByKind(
+                    query: searchQuery, filter: filterToSearch, limit: limit, highlights: source
+                ))
+            } catch { return .failure(error) }
         }
         let outcome = await withTaskCancellationHandler { await read.value } onCancel: { read.cancel() }
         guard !Task.isCancelled else { return }

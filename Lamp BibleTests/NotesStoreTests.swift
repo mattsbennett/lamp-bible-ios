@@ -221,6 +221,142 @@ final class NotesStoreTests: XCTestCase {
         XCTAssertTrue(personal.isEmpty)
     }
 
+    @concurrent private func searchableNotes() async throws -> NotesStore {
+        let store = try await claimedNotes()
+        let library = store.database.phone.library
+        _ = try await library.createEditableModule(kind: .notes, name: "Study", id: "study")
+        for (id, ref) in [(LampPersonalModule.notes.id, 43_003_016), ("study", 43_003_017)] {
+            _ = try await library.saveVerseNote(.init(
+                id: LampLibrary.noteID(moduleID: id, reference: ref), moduleID: id,
+                reference: ref, content: "Zuntz in \(id)"
+            ))
+        }
+        let file = store.database.documentsURL.appendingPathComponent("published.lamp")
+        _ = try LampModuleCompiler().compile(data: Data(#"""
+            {
+              "meta": {"schemaVersion":"1.1","id":"published","type":"notes","name":"Published","isEditable":false},
+              "book":"John","bookNumber":43,
+              "chapters":[{"chapter":3,"verses":[{"sv":43003018,"commentary":"Zuntz in published"}]}]
+            }
+            """#.utf8), sourceFilename: "published.json", destinationURL: file)
+        _ = try await library.install(from: file)
+        return store
+    }
+
+    @concurrent func testClaimedNotesSearchOpensEachModuleAndVerse() async throws {
+        let store = try await searchableNotes()
+        let search = ModuleSearch(database: store.database)
+        let page = try await search.searchByKind(query: "zuntz", filter: .init(types: [.notes]))
+        let hits = page.results.sorted { ($0.verseId ?? 0) < ($1.verseId ?? 0) }
+        XCTAssertEqual(hits.map { LampExactID($0.moduleId) }, [LampPersonalModule.notes.id, "study", "published"].map(LampExactID.init))
+        XCTAssertEqual(hits.map(\.verseId), [43_003_016, 43_003_017, 43_003_018])
+        for hit in hits {
+            XCTAssertEqual(hit.moduleType, .notes)
+            XCTAssertTrue(hit.snippet.contains("<mark>Zuntz</mark>"))
+            let opened = try await store.note(moduleId: hit.moduleId, verseId: XCTUnwrap(hit.verseId), named: hit.id)
+            XCTAssertEqual(opened?.content, "Zuntz in \(hit.moduleId)")
+            XCTAssertEqual(opened.map { LampExactID($0.id) }, LampExactID(hit.id))
+        }
+    }
+
+    @concurrent func testClaimedMyNotesReadsAcceptSearchOwner() async throws {
+        let store = try await searchableNotes()
+        let owner = LampPersonalModule.notes.id
+        let scope = NotesScope(moduleId: owner, book: 43, chapter: 3)
+        let chapter = try await store.readChapter(scope, creatingMyNotes: false)
+        XCTAssertFalse(chapter.isReadOnly)
+        XCTAssertEqual(chapter.sections.map(\.content), ["Zuntz in \(owner)"])
+        let rows = try await store.all(moduleId: owner)
+        XCTAssertEqual(rows.map(\.verseId), [43_003_016])
+        XCTAssertEqual(try store.pictureFolder(moduleId: owner, verseId: 43_003_016),
+                       try store.pictureFolder(moduleId: "notes", verseId: 43_003_016))
+    }
+
+    @concurrent func testNotesListingFailureKeepsScriptureAndCommentary() async throws {
+        let store = try await claimedNotes()
+        let library = store.database.phone.library
+        // Block creation of the personal search index in this scratch library.
+        try Data().write(to: library.rootURL.appendingPathComponent("Indexes"))
+        let search = ModuleSearch(database: store.database, translationDb: TranslationDatabase(userDb: store.database))
+        var filter = ModuleSearchFilter(types: [.translation, .commentary, .notes])
+        filter.moduleIds = ["BSB", "tske", "notes"]
+        let page = try await search.searchByKind(query: "earth", filter: filter)
+        XCTAssertTrue(page.results.contains { $0.moduleType == .translation && $0.moduleId == "BSB" })
+        XCTAssertTrue(page.results.contains { $0.moduleType == .commentary })
+        XCTAssertFalse(page.results.contains { $0.moduleType == .notes })
+    }
+
+    @concurrent func testEditableDevotionalDoesNotShadowInstalledNotesHit() async throws {
+        let store = try await searchableNotes()
+        let library = store.database.phone.library
+        // Creation normally reserves installed IDs. Reproduce a collision in existing data.
+        let queue = try DatabaseQueue(path: library.rootURL.appendingPathComponent("UserData.sqlite").path)
+        try await queue.write { db in
+            try db.execute(sql: """
+                INSERT INTO editable_modules (id, kind, name, created) VALUES ('published', ?, 'Journal', 0)
+                """, arguments: [ModuleType.devotional.rawValue])
+        }
+        let search = ModuleSearch(database: store.database)
+        let filter = ModuleSearchFilter(types: [.notes], moduleIds: ["published"])
+        let page = try await search.searchByKind(query: "zuntz", filter: filter)
+        let hit = try XCTUnwrap(page.results.first)
+        let opened = try await store.note(moduleId: hit.moduleId, verseId: XCTUnwrap(hit.verseId), named: hit.id)
+        XCTAssertEqual(opened?.content, "Zuntz in published")
+    }
+
+    @concurrent func testClaimedNotesSearchSkipsThrowingFile() async throws {
+        let store = try await searchableNotes()
+        let search = ModuleSearch(database: store.database)
+        let url = try XCTUnwrap(store.database.phone.library.installedDatabaseURL(moduleID: "published"))
+        let page = try await search.searchByKind(query: "zuntz", filter: .init(types: [.notes])) { file in
+            guard file == url else { return try LampLibrary.openSearchDatabase(at: file) }
+            // Opening succeeds. Core's SELECT fails on the missing columns.
+            let broken = try DatabaseQueue()
+            try broken.write { try $0.execute(sql: "CREATE TABLE note_entries(id TEXT)") }
+            return broken
+        }
+        XCTAssertEqual(page.results.compactMap(\.verseId).sorted(), [43_003_016, 43_003_017])
+    }
+
+    @concurrent func testClaimedNotesSearchKeepsOpenFileForSnippets() async throws {
+        let store = try await searchableNotes()
+        let search = ModuleSearch(database: store.database)
+        let url = try XCTUnwrap(store.database.phone.library.installedDatabaseURL(moduleID: "published"))
+        let opens = OSAllocatedUnfairLock(initialState: 0)
+        let page = try await search.searchByKind(query: "zuntz", filter: .init(types: [.notes])) { file in
+            if file == url, opens.withLock({ $0 += 1; return $0 }) > 1 { return nil }
+            return try LampLibrary.openSearchDatabase(at: file)
+        }
+        XCTAssertEqual(opens.withLock { $0 }, 1)
+        let published = try XCTUnwrap(page.results.first { $0.moduleId == "published" })
+        XCTAssertTrue(published.snippet.contains("<mark>Zuntz</mark>"))
+    }
+
+    @concurrent func testClaimedNotesSearchFiltersModules() async throws {
+        let store = try await searchableNotes()
+        let search = ModuleSearch(database: store.database)
+        for (ids, verses): (Set<String>, [Int]) in [([], []), (["study"], [43_003_017]), (["notes"], [43_003_016])] {
+            let filter = ModuleSearchFilter(types: [.notes], moduleIds: ids)
+            let page = try await search.searchByKind(query: "zuntz", filter: filter)
+            XCTAssertEqual(page.results.compactMap(\.verseId), verses)
+        }
+    }
+
+    @concurrent func testClaimedNotesSearchOpensFreshConnections() async throws {
+        let store = try await searchableNotes()
+        let search = ModuleSearch(database: store.database)
+        let opens = OSAllocatedUnfairLock(initialState: [URL: Int]())
+        for expected in 1...2 {
+            let page = try await search.searchByKind(query: "zuntz", filter: .init(types: [.notes])) { file in
+                opens.withLock { $0[file, default: 0] += 1 }
+                return try LampLibrary.openSearchDatabase(at: file)
+            }
+            XCTAssertEqual(page.results.count, 3)
+            // My Notes and Study share one index. Published has its own file.
+            XCTAssertEqual(opens.withLock { Array($0.values) }, [expected, expected])
+        }
+    }
+
     private func setAside(
         _ store: NotesStore, module: String = "notes", verse: Int = 1,
         bodylessCloud: (title: String, footnote: String)? = nil

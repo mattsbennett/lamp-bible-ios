@@ -111,7 +111,7 @@ final class QuizReadsTests: XCTestCase {
         XCTAssertEqual(try store.quizzes.getQuizModulesForPlan(planId: "start").map(\.id), ["review"])
 
         let filter = ModuleSearchFilter(types: [.quiz, .plan], moduleIds: ["practice", "review", "start"])
-        let page = try ModuleSearch(database: store).searchByKind(query: "God", filter: filter)
+        let page = try await ModuleSearch(database: store).searchByKind(query: "God", filter: filter)
         XCTAssertEqual(page.results.filter { $0.moduleType == .quiz }.map(\.moduleId), ["review", "review"])
         XCTAssertEqual(page.results.filter { $0.moduleType == .plan }.map(\.moduleId), ["start"])
     }
