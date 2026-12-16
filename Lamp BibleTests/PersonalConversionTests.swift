@@ -954,20 +954,432 @@ final class PersonalConversionTests: XCTestCase {
         }
     }
 
-    func testReadOnlyModuleBlocksWholeKindBeforeStaging() async throws {
-        let (store, _, _) = try await UserModulesFixture.agreedPersonal(in: self)
-        for (kind, id) in [(ModuleType.notes, "class"), (.devotional, "daily")] {
-            var conversion = job(store, kind)
+    private let classPath = "Notes/class.lamp"
+
+    private func agreedNotes() async throws -> (ModuleDatabase, LibraryServer, LibraryConversion.Server) {
+        let (store, server, _) = try await UserModulesFixture.agreedPersonal(in: self)
+        let bundle = await server.file(LampSyncSettingsStore.path)
+        let manifest = try LampSyncSettingsBundle.decode(XCTUnwrap(bundle).data).manifest
+        return (store, server, .init(source: UserModulesFixture.source, storage: LibraryServerStorage(server: server),
+                                     manifest: manifest))
+    }
+
+    private func changingNotes(_ original: Data, sql: String) async throws -> Data {
+        try await LampSyncScratchFile.with { file in
+            try LampZlib.decompress(original, to: file)
+            let queue = try DatabaseQueue(path: file.path)
+            try await queue.write { try $0.execute(sql: sql) }
+            try queue.close()
+            return try LampZlib.compress(Data(contentsOf: file))
+        }
+    }
+
+    func testReadOnlyNotesFetchAgreedBytesWithoutUploading() async throws {
+        let (store, server, remote) = try await agreedNotes()
+        let original = await server.file(classPath)
+        let bytes = try XCTUnwrap(original).data
+        var records = try store.libraryRecords(source: remote.source)
+        records.sources[remote.source]?.files[classPath]?.uploadedDigest = nil
+        try store.saveLibraryRecords(records, source: remote.source)
+        let before = try XCTUnwrap(store.libraryRecords(source: remote.source).record(classPath, in: remote.source))
+        XCTAssertNil(before.uploadedDigest)
+        var conversion = job(store, .notes)
+        conversion.logBlocker = { XCTFail($0.publicText) }
+        conversion.logDeferred = { XCTFail($0.publicText) }
+        await conversion.run(remote)
+        let fetches = await server.fetches
+        let uploads = await server.attempts
+        XCTAssertEqual(fetches.first, classPath)
+        XCTAssertEqual(uploads, [])
+        try await verify(store, kind: .notes)
+        let file = try XCTUnwrap(store.phone.installedModules().first { LampExactID.same($0.module.id, "class") })
+        XCTAssertEqual(try Data(contentsOf: file.fileURL), bytes)
+        let flag = try store.phone.read(moduleID: "class", kind: .notes) {
+            try Int.fetchOne($0, sql: "SELECT is_editable FROM module_meta")
+        }
+        XCTAssertEqual(flag, 0)
+        let record = try XCTUnwrap(store.libraryRecords(source: remote.source).record(classPath, in: remote.source))
+        XCTAssertEqual(record.installedRevision, original?.revision)
+        XCTAssertEqual(record.uploadedDigest, LampSyncContentRevision.digest(for: bytes))
+    }
+
+    func testRetryClearsReadOnlyNotesIntentBeforeInstall() async throws {
+        let (store, server, remote) = try await agreedNotes()
+        var conversion = job(store, .notes)
+        conversion.hook = { if $0 == .beforeInstall("class") { throw Killed() } }
+        await conversion.run(remote)
+        XCTAssertFalse(store.isClaimed(.notes))
+        try await assertEmpty(store, .notes)
+        let data = try Data(contentsOf: conversion.noteURL)
+        let note = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let personal = try XCTUnwrap(note["personal"] as? [String: [String: Any]])
+        let installs = try XCTUnwrap(personal["notes"]?["installs"] as? [[String: Any]])
+        let file = await server.file(classPath)
+        XCTAssertEqual(installs.count, 1)
+        XCTAssertEqual(installs.first?["id"] as? String, "class")
+        XCTAssertEqual(installs.first?["digest"] as? String, LampSyncContentRevision.digest(for: try XCTUnwrap(file).data))
+        XCTAssertNil(installs.first?["identity"])
+
+        let reopened = try ModuleDatabase(at: store.fileURL)
+        await job(reopened, .notes).run(remote)
+        try await verify(reopened, kind: .notes)
+        let reads = await server.fetches
+        XCTAssertEqual(reads.filter { $0 == classPath }.count, 2)
+    }
+
+    func testFailedIdentitySaveDiscardsReadOnlyNotesImmediately() async throws {
+        let (store, _, remote) = try await agreedNotes()
+        var conversion = job(store, .notes)
+        let note = conversion.noteURL
+        let intent = note.appendingPathExtension("saved")
+        conversion.hook = { step in
+            guard step == .beforeRecordingIdentity("class") else { return }
+            // A directory at the note path makes the atomic identity write fail.
+            try self.fm.moveItem(at: note, to: intent)
+            try self.fm.createDirectory(at: note, withIntermediateDirectories: false)
+        }
+        var deferred: [String?] = []
+        conversion.logDeferred = { deferred.append($0.moduleID) }
+        await conversion.run(remote)
+        XCTAssertEqual(deferred, ["class"])
+        XCTAssertFalse(store.isClaimed(.notes))
+        try await assertEmpty(store, .notes)
+
+        try fm.removeItem(at: note)
+        try fm.moveItem(at: intent, to: note)
+        let reopened = try ModuleDatabase(at: store.fileURL)
+        await job(reopened, .notes).run(remote)
+        try await verify(reopened, kind: .notes)
+    }
+
+    func testRetryDiscardsInterruptedReadOnlyNotesInstall() async throws {
+        try await retryInstall(stoppingAt: .installed("class"))
+    }
+
+    func testRetryDiscardsReadOnlyNotesBeforeIdentitySave() async throws {
+        try await retryInstall(stoppingAt: .beforeRecordingIdentity("class"))
+    }
+
+    func testRetryRecognizesStaleReadOnlyNotesIdentity() async throws {
+        try await retryInstall(stoppingAt: .installed("class"), replace: true)
+    }
+
+    private func retryInstall(stoppingAt stop: Step, replace: Bool = false) async throws {
+        let (store, server, remote) = try await agreedNotes()
+        var conversion = job(store, .notes)
+        var interrupted = false
+        conversion.hook = {
+            if $0 == stop { interrupted = true; throw Killed() }
+        }
+        await conversion.run(remote)
+        XCTAssertTrue(interrupted)
+        XCTAssertFalse(store.isClaimed(.notes))
+        let files = try await store.phone.library.installedModuleFiles()
+        let old = try XCTUnwrap(files.first { $0.module.id == "class" })
+        if replace {
+            try Data(contentsOf: old.fileURL).write(to: old.fileURL, options: .atomic)
+            try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 0)], ofItemAtPath: old.fileURL.path)
+        }
+        let reopened = try ModuleDatabase(at: store.fileURL)
+        var retry = job(reopened, .notes)
+        var blockers: [String] = []
+        retry.logBlocker = { blockers.append($0.publicText) }
+        retry.hook = { step in
+            if step == .preflight { XCTAssertFalse(self.fm.fileExists(atPath: old.fileURL.path)) }
+        }
+        await retry.run(remote)
+        XCTAssertEqual(blockers, [])
+        try await verify(reopened, kind: .notes)
+        let fetches = await server.fetches
+        XCTAssertEqual(fetches.filter { $0 == classPath }.count, 2)
+    }
+
+    func testRetryPreservesNotesWithDifferentBytesOrDate() async throws {
+        for sameBytes in [false, true] {
+            let (store, _, remote) = try await agreedNotes()
+            var conversion = job(store, .notes)
+            conversion.hook = { if $0 == .installed("class") { throw Killed() } }
+            await conversion.run(remote)
+            let files = try await store.phone.library.installedModuleFiles()
+            let archive = try XCTUnwrap(files.first { $0.module.id == "class" }).fileURL
+            if !sameBytes {
+                let other = try await changingNotes(Data(contentsOf: archive), sql: "UPDATE note_entries SET title = 'Other'")
+                try other.write(to: archive, options: .atomic)
+            }
+            let date = Date(timeIntervalSince1970: sameBytes ? 42 : 0)
+            try fm.setAttributes([.modificationDate: date], ofItemAtPath: archive.path)
+            let identity = try LampFileIdentity(regularFileAt: archive)
+            let reopened = try ModuleDatabase(at: store.fileURL)
+            var retry = job(reopened, .notes)
+            var blocked: [LibraryConversionPreflight.LogLine] = []
+            retry.logBlocker = { blocked.append($0) }
+            await retry.run(remote)
+            XCTAssertEqual(blocked, [.init(publicText: "Library conversion notes blocked: libraryOnly", moduleID: "class")],
+                           "same bytes: \(sameBytes)")
+            XCTAssertEqual(try LampFileIdentity(regularFileAt: archive), identity)
+            XCTAssertFalse(reopened.isClaimed(.notes))
+        }
+    }
+
+    func testRetryLogsAChangedArchiveWithoutNamingItPublicly() async throws {
+        let (store, _, remote) = try await agreedNotes()
+        var conversion = job(store, .notes)
+        conversion.hook = { if $0 == .beforeRecordingIdentity("class") { throw Killed() } }
+        await conversion.run(remote)
+        let files = try await store.phone.library.installedModuleFiles()
+        let archive = try XCTUnwrap(files.first { $0.module.id == "class" }).fileURL
+        let reopened = try ModuleDatabase(at: store.fileURL)
+        var retry = job(reopened, .notes)
+        var lines: [LibraryConversionPreflight.LogLine] = []
+        retry.logDeferred = { lines.append($0) }
+        // A local choice lands after the digest check, before core takes its lock.
+        retry.fileDigest = { url in
+            let digest = try LampSyncContentRevision.digest(forFileAt: url)
+            try self.fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 42)], ofItemAtPath: archive.path)
+            return digest
+        }
+        await retry.run(remote)
+        XCTAssertEqual(lines, [.init(publicText: "Library conversion notes discard skipped: archive changed or missing",
+                                     moduleID: "class")])
+        XCTAssertEqual(try LampFileIdentity(regularFileAt: archive).modifiedSeconds, 42)
+        XCTAssertFalse(reopened.isClaimed(.notes))
+    }
+
+    func testReadOnlyNotesRefuseCarriedMediaBeforeInstall() async throws {
+        try await checkRefusal("invalidMedia") { bytes in
+            try await self.changingNotes(bytes, sql: """
+                CREATE TABLE module_media (path TEXT, size INTEGER, sha256 TEXT, bytes BLOB)
+                """)
+        }
+    }
+
+    func testReadOnlyNotesRetryDecompressionFailureAtSameRevision() async throws {
+        let (store, server, remote) = try await agreedNotes()
+        let file = await server.file(classPath)
+        let original = try XCTUnwrap(file)
+        await server.restore(classPath, .init(data: Data("not zlib".utf8), revision: original.revision))
+        var conversion = job(store, .notes)
+        let time = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
+        conversion.clock = { time.withLock { now in
+            defer { now += .seconds(1) }
+            return now
+        } }
+        var deferred: [String?] = []
+        conversion.logDeferred = { deferred.append($0.moduleID) }
+        conversion.logBlocker = { XCTFail($0.publicText) }
+        await conversion.run(remote)
+        XCTAssertEqual(deferred, ["class"])
+        XCTAssertFalse(store.isClaimed(.notes))
+        try await assertEmpty(store, .notes)
+
+        await server.restore(classPath, original)
+        await conversion.run(remote)
+        let resting = await server.fetches
+        XCTAssertEqual(resting, [classPath])
+        time.withLock { $0 += .seconds(3600) }
+        await conversion.run(remote)
+        let reads = await server.fetches
+        XCTAssertEqual(reads.filter { $0 == classPath }.count, 2)
+        XCTAssertTrue(store.isClaimed(.notes))
+    }
+
+    func testReadOnlyNotesRememberBadArchivesPerRevision() async throws {
+        try await checkRefusal("invalidDatabase") { _ in try LampZlib.compress(Data(repeating: 0xff, count: 4096)) }
+        try await checkRefusal("identity") { bytes in
+            try await self.changingNotes(bytes, sql: "DROP TABLE IF EXISTS module_format; DROP TABLE module_meta")
+        }
+        try await checkRefusal("ownership") { bytes in
+            try await self.changingNotes(bytes, sql: "UPDATE note_entries SET module_id = 'other'")
+        }
+    }
+
+    private func checkRefusal(_ reason: String, damage: (Data) async throws -> Data) async throws {
+        let (store, server, remote) = try await agreedNotes()
+        let file = await server.file(classPath)
+        let original = try XCTUnwrap(file)
+        let bad = try await damage(original.data)
+        await server.restore(classPath, .init(data: bad, revision: original.revision))
+        var conversion = job(store, .notes)
+        let now = ContinuousClock.now
+        conversion.clock = { now }
+        conversion.hook = { if $0 == .beforeInstall("class") { XCTFail("Tried installing \(reason)") } }
+        conversion.logDeferred = { XCTFail($0.publicText) }
+        var blocked: [LibraryConversionPreflight.LogLine] = []
+        conversion.logBlocker = { blocked.append($0) }
+        await conversion.run(remote)
+        await conversion.run(remote)
+        let line = LibraryConversionPreflight.LogLine(publicText: "Library conversion notes blocked: \(reason)", moduleID: "class")
+        XCTAssertEqual(blocked, [line, line])
+        let reads = await server.fetches
+        XCTAssertEqual(reads, [classPath], reason)
+        XCTAssertFalse(store.isClaimed(.notes))
+        try await assertEmpty(store, .notes)
+
+        let revision = await server.seed(classPath, original.data)
+        var records = try store.libraryRecords(source: remote.source)
+        records.sources[remote.source]?.files[classPath]?.installedRevision = revision
+        try store.saveLibraryRecords(records, source: remote.source)
+        conversion.hook = { _ in }
+        await conversion.run(remote)
+        XCTAssertTrue(store.isClaimed(.notes), reason)
+    }
+
+    func testReadOnlyNotesEditedOnPhoneBlockAndNameModule() async throws {
+        let (store, _, remote) = try await agreedNotes()
+        // Change only the text. Counts, revision and even the timestamp still match.
+        try store.write { try $0.execute(sql: "UPDATE note_entries SET content = 'My edit' WHERE module_id = 'class'") }
+        var conversion = job(store, .notes)
+        var blocked: [LibraryConversionPreflight.LogLine] = []
+        conversion.logBlocker = { blocked.append($0) }
+        await conversion.run(remote)
+        XCTAssertEqual(blocked, [.init(publicText: "Library conversion notes blocked: readOnlyRowsDiffer", moduleID: "class")])
+        XCTAssertFalse(store.isClaimed(.notes))
+        XCTAssertEqual(try store.getNoteEntry(id: "class:1001001")?.content, "My edit")
+        try await assertEmpty(store, .notes)
+    }
+
+    func testReadOnlyNotesCompareEveryRowAndStoredSpelling() async throws {
+        let edits = [
+            ("added", """
+                INSERT INTO note_entries(id, module_id, verse_id, book, chapter, verse, content)
+                VALUES ('class:1001002', 'class', 1001002, 1, 1, 2, 'New note')
+                """),
+            ("deleted", "DELETE FROM note_entries WHERE module_id = 'class'"),
+            ("title", "UPDATE note_entries SET title = 'New title' WHERE module_id = 'class'"),
+            ("verse_refs_json", "UPDATE note_entries SET verse_refs_json = '[1001002]' WHERE module_id = 'class'"),
+            ("last_modified", "UPDATE note_entries SET last_modified = 123456 WHERE module_id = 'class'"),
+            ("id", "UPDATE note_entries SET id = 'Cafe\u{301}' WHERE module_id = 'class'")
+        ]
+        for (field, sql) in edits {
+            let (store, server, remote) = try await agreedNotes()
+            if field == "id" {
+                let file = await server.file(classPath)
+                let original = try XCTUnwrap(file)
+                let data = try await changingNotes(original.data, sql: "UPDATE note_entries SET id = 'Café'")
+                await server.restore(classPath, .init(data: data, revision: original.revision))
+            }
+            try store.write { try $0.execute(sql: sql) }
+            var conversion = job(store, .notes)
+            var blocked: [LibraryConversionPreflight.LogLine] = []
+            conversion.logBlocker = { blocked.append($0) }
+            conversion.hook = { if $0 == .beforeInstall("class") { XCTFail("Installed despite \(field)") } }
+            await conversion.run(remote)
+            XCTAssertEqual(blocked, [.init(publicText: "Library conversion notes blocked: readOnlyRowsDiffer",
+                                           moduleID: "class")], field)
+            XCTAssertFalse(store.isClaimed(.notes), field)
+            try await assertEmpty(store, .notes)
+        }
+    }
+
+    func testReadOnlyNotesConflictsBlockBeforeStaging() async throws {
+        let (store, server, remote) = try await agreedNotes()
+        let local = try XCTUnwrap(store.getNoteEntry(id: "class:1001001"))
+        var cloud = local
+        cloud.content = "Other reading."
+        try store.replacePendingModuleConflicts(
+            moduleId: "class", type: .notes,
+            conflicts: [NoteConflict(id: "1001001", verseId: local.verseId, localEntry: local, cloudEntry: cloud)],
+            key: { $0.id }
+        )
+        var conversion = job(store, .notes)
+        var blocked: [LibraryConversionPreflight.LogLine] = []
+        conversion.logBlocker = { blocked.append($0) }
+        conversion.hook = { XCTFail("Unexpected step \($0)") }
+        await conversion.run(remote)
+        XCTAssertEqual(blocked, [.init(publicText: "Library conversion notes blocked: conflicts", moduleID: "class")])
+        XCTAssertFalse(store.isClaimed(.notes))
+        let reads = await server.fetches
+        XCTAssertTrue(reads.isEmpty)
+        try await assertEmpty(store, .notes)
+
+        // Even a caller bypassing preflight may not set aside a read-only conflict.
+        var scan = try XCTUnwrap(PersonalConversionPreflight.read(store, source: remote.source).first { $0.kind == .notes })
+        scan.modules.removeAll { $0.role != .readOnly }
+        let original = await server.file(classPath)
+        let bytes = try XCTUnwrap(original).data
+        try await LampSyncScratchFile.with { file in
+            try bytes.write(to: file)
+            var move = PersonalConversion(database: store, library: store.phone.library)
+            move.fetchedNotes[LampExactID("class")] = .init(
+                archive: file, identity: try LampFileIdentity(regularFileAt: file),
+                digest: LampSyncContentRevision.digest(for: bytes)
+            )
+            do {
+                _ = try await move.compare(scan, exporter: .forPass(in: store), folder: file.deletingLastPathComponent())
+                XCTFail("Staged a read-only conflict")
+            } catch PersonalConversion.Failure.readOnly {}
+        }
+        let pending = try await store.phone.library.pendingSyncConflicts(kind: .note)
+        XCTAssertTrue(pending.isEmpty)
+    }
+
+    func testReadOnlyNotesMissingOnReadNameModuleAndConversion() async throws {
+        let (store, server, remote) = try await agreedNotes()
+        let path = classPath
+        let vanished = LibraryConversionTests.SlowStore(server: server, delay: .read) {
+            try await server.delete(path, condition: .unconditional)
+        }
+        var conversion = job(store, .notes)
+        var blocked: [LibraryConversionPreflight.LogLine] = []
+        var progress: [String] = []
+        conversion.logBlocker = { blocked.append($0) }
+        conversion.logProgress = { progress.append($0.publicText) }
+        await conversion.synced(source: remote.source, storage: vanished, manifest: remote.manifest)
+        XCTAssertEqual(blocked, [.init(publicText: "Library conversion notes blocked: readOnlyNoServerCopy", moduleID: "class")])
+        XCTAssertEqual(progress, ["Library conversion notes readOnlyNoServerCopy=1"])
+        let reads = await server.fetches
+        XCTAssertEqual(reads, [path])
+        XCTAssertFalse(store.isClaimed(.notes))
+        try await assertEmpty(store, .notes)
+    }
+
+    func testReadOnlyNotesWaitForListedRevisionBeforeReading() async throws {
+        let (store, server, remote) = try await agreedNotes()
+        await server.seed(classPath, Data("new revision".utf8))
+        var conversion = job(store, .notes)
+        var blocked: [LibraryConversionPreflight.LogLine] = []
+        conversion.logBlocker = { blocked.append($0) }
+        conversion.hook = { XCTFail("Unexpected step \($0)") }
+        await conversion.run(remote)
+        XCTAssertEqual(blocked, [.init(publicText: "Library conversion notes blocked: waitingForRevision", moduleID: "class")])
+        let reads = await server.fetches
+        XCTAssertTrue(reads.isEmpty)
+        XCTAssertFalse(store.isClaimed(.notes))
+        XCTAssertFalse(fm.fileExists(atPath: conversion.noteURL.path))
+        try await assertEmpty(store, .notes)
+    }
+
+    func testReadOnlyNotesWithoutServerCopyOrSyncBlockBeforeStaging() async throws {
+        for off in [false, true] {
+            let (store, server, remote) = try await agreedNotes()
+            if !off { try await server.delete(classPath, condition: .unconditional) }
+            var conversion = job(store, .notes)
             var blocked: [LibraryConversionPreflight.LogLine] = []
             conversion.logBlocker = { blocked.append($0) }
             conversion.hook = { XCTFail("Unexpected step \($0)") }
-            await conversion.run(nil)
-            XCTAssertEqual(blocked, [.init(publicText: "Library conversion \(kind.rawValue) blocked: readOnly", moduleID: id)])
-            XCTAssertFalse(store.isClaimed(kind))
+            await conversion.run(off ? nil : remote)
+            XCTAssertEqual(blocked, [.init(publicText: "Library conversion notes blocked: readOnlyNoServerCopy",
+                                          moduleID: "class")], "sync off: \(off)")
+            XCTAssertFalse(store.isClaimed(.notes))
+            XCTAssertEqual(try store.getNoteEntry(id: "class:1001001")?.content, "Opening words.")
             XCTAssertFalse(fm.fileExists(atPath: conversion.noteURL.path))
             XCTAssertFalse(fm.fileExists(atPath: store.documentsURL.appendingPathComponent("Set Aside").path))
-            try await assertEmpty(store, kind)
+            try await assertEmpty(store, .notes)
         }
+    }
+
+    func testReadOnlyWritingBlocksWholeKindBeforeStaging() async throws {
+        let (store, _, _) = try await UserModulesFixture.agreedPersonal(in: self)
+        var conversion = job(store, .devotional)
+        var blocked: [LibraryConversionPreflight.LogLine] = []
+        conversion.logBlocker = { blocked.append($0) }
+        conversion.hook = { XCTFail("Unexpected step \($0)") }
+        await conversion.run(nil)
+        XCTAssertEqual(blocked, [.init(publicText: "Library conversion devotional blocked: readOnly", moduleID: "daily")])
+        XCTAssertFalse(store.isClaimed(.devotional))
+        XCTAssertFalse(fm.fileExists(atPath: conversion.noteURL.path))
+        XCTAssertFalse(fm.fileExists(atPath: store.documentsURL.appendingPathComponent("Set Aside").path))
+        try await assertEmpty(store, .devotional)
     }
 
     func testRealStageRefusesReadOnlyInstallEvenWithoutPreflightBlock() async throws {

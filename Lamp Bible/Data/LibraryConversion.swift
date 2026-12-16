@@ -143,7 +143,7 @@ struct LibraryConversion {
     enum Step: Equatable {
         case preflight, installed(String), staged(String), pruned, checked, beforeFlip, beforeCommit, committed, notified
         case exported, backedUp, joined, personalStaged
-        case placingMedia([String]), beforeInstall(String)
+        case placingMedia([String]), beforeInstall(String), beforeRecordingIdentity(String)
     }
 
     enum Failure: Error {
@@ -188,6 +188,11 @@ struct LibraryConversion {
         static let currentVersion = 1
         let checkVersion: Int?
         let reason: String
+
+        func matches(_ id: String, path: String, record: LampSyncFileRecords.Record?) -> Bool {
+            LampExactID.same(self.path, path) && LampExactID.same(self.id, id) &&
+            recorded == (record != nil) && LampExactID.same(revision, record?.installedRevision)
+        }
     }
 
     private struct Note: Codable {
@@ -195,12 +200,14 @@ struct LibraryConversion {
         var personal: [String: PersonalStage]?
         var refused: [String: [Refused]]?
 
-        mutating func refuse(_ entry: Entry, kind: ModuleType, reason: Refusal) {
+        mutating func refuse(
+            _ reason: Refusal, kind: ModuleType, id: String, path: String, endpoint: String?, recorded: Bool, revision: String?
+        ) {
             if refused == nil { refused = [:] }
-            refused?[kind.rawValue]?.removeAll { $0.endpoint == entry.endpoint && LampExactID.same($0.id, entry.id) }
+            refused?[kind.rawValue]?.removeAll { $0.endpoint == endpoint && LampExactID.same($0.id, id) }
             refused?[kind.rawValue, default: []].append(Refused(
-                id: entry.id, path: entry.path, endpoint: entry.endpoint, recorded: entry.recorded,
-                revision: entry.revision, checkVersion: Refused.currentVersion, reason: reason.rawValue
+                id: id, path: path, endpoint: endpoint, recorded: recorded,
+                revision: revision, checkVersion: Refused.currentVersion, reason: reason.rawValue
             ))
         }
 
@@ -449,20 +456,20 @@ struct LibraryConversion {
     }
 
     private func listing(
-        _ report: LibraryConversionPreflight.Report, server: Server, endpoint: String, progress: Progress
+        _ kind: ModuleType, paths: [String?], server: Server, endpoint: String, progress: Progress
     ) async throws -> [LampExactID: LampSyncRemoteEntry] {
         // Core groups by Swift String. Reject any other spelling in a
         // requested group, even if the exact file is also listed.
         var expected: [String: LampExactID] = [:]
-        for module in report.modules {
+        for expectedPath in paths {
             try Task.checkCancellation()
-            guard let path = module.path,
+            guard let path = expectedPath,
                   expected.updateValue(LampExactID(path), forKey: path) == nil,
                   server.manifest.entry(at: path).map({ LampExactID.same($0.path, path) }) != false
             else { throw Failure.changed }
         }
         guard !expected.isEmpty else { return [:] }
-        let folder = report.kind.libraryFolder + "/"
+        let folder = kind.libraryFolder + "/"
         let start = clock()
         do {
             let items = try await makeDeadline(from: start, after: .seconds(60)).remote { [storage = server.storage] in
@@ -472,22 +479,22 @@ struct LibraryConversion {
             for item in items where !item.isDirectory {
                 try Task.checkCancellation()
                 let path = folder + item.name
-                guard LampSyncFolderLayout.kind(of: path) == .module(.init(report.kind)),
+                guard LampSyncFolderLayout.kind(of: path) == .module(.init(kind)),
                       let key = expected[path] else { continue }
                 guard key == LampExactID(path) else { throw Failure.changed }
                 files[key] = item
             }
-            database.conversionGate.listed(report.kind, endpoint: endpoint)
+            database.conversionGate.listed(kind, endpoint: endpoint)
             return files
         } catch {
             try checkCancellation(error)
             let now = clock()
             progress.retryAfter = try database.conversionGate.failed(
-                report.kind, endpoint: endpoint, from: start, to: now, listing: true
+                kind, endpoint: endpoint, from: start, to: now, listing: true
             )
             guard case Failure.expired = error else { throw error }
             let seconds = start.duration(to: now).components.seconds
-            logBlocker(.init(publicText: "Library conversion \(report.kind.rawValue) blocked: listTimedOut seconds=\(seconds)\(progress.suffix)"))
+            logBlocker(.init(publicText: "Library conversion \(kind.rawValue) blocked: listTimedOut seconds=\(seconds)\(progress.suffix)"))
             throw Failure.blocked
         }
     }
@@ -541,6 +548,7 @@ struct LibraryConversion {
             try hook(.committed)
             await notify(kind)
             note.personal?[kind.rawValue] = nil
+            note.refused?[kind.rawValue] = nil
             try save(note)
             try hook(.notified)
             return
@@ -566,8 +574,7 @@ struct LibraryConversion {
         progress.total = report.count
         func checkRefusal(_ id: String, path: String, record: LampSyncFileRecords.Record?) throws {
             if let refused = refusals.first(where: {
-                LampExactID.same($0.path, path) && LampExactID.same($0.id, id) &&
-                $0.recorded == (record != nil) && LampExactID.same($0.revision, record?.installedRevision)
+                $0.matches(id, path: path, record: record)
             }), let reason = Refusal(rawValue: refused.reason) {
                 progress.moduleID = id
                 throw reason
@@ -612,7 +619,8 @@ struct LibraryConversion {
         // Only a locally eligible kind needs a fresh listing.
         var listing: [LampExactID: LampSyncRemoteEntry] = [:]
         if let server, let key {
-            listing = try await self.listing(report, server: server, endpoint: key, progress: progress)
+            listing = try await self.listing(kind, paths: report.modules.map(\.path), server: server,
+                                             endpoint: key, progress: progress)
             report.checkServer(.init(manifest: server.manifest, listedPaths: Set(listing.keys)))
             try requireClear(report)
         }
@@ -717,7 +725,8 @@ struct LibraryConversion {
             try budget.start(at: start)
             progress.moduleID = entry.id
             try await attempt(entry, kind: kind, server: server, start: start, progress: progress, refuse: { reason in
-                note.refuse(entry, kind: kind, reason: reason)
+                note.refuse(reason, kind: kind, id: entry.id, path: entry.path, endpoint: entry.endpoint,
+                            recorded: entry.recorded, revision: entry.revision)
                 try save(note)
             }) {
                 try hook(.installed(entry.id))
@@ -853,21 +862,47 @@ struct LibraryConversion {
         }
     }
 
+    private func download(_ path: String, revision: String?, from server: Server, to archive: URL) async throws {
+        let backstop = makeDeadline(from: clock(), after: .seconds(300))
+        let body = try await backstop.remote { [storage = server.storage] in
+            try await storage.read(path: path, into: archive)
+        }
+        guard let body else { throw Failure.missingOnRead }
+        guard let revision, LampSyncConditionalWrite.namesSameRevision(body.revision, revision) else {
+            throw Failure.waitingForRevision
+        }
+    }
+
+    // Only a failure in the downloaded schema is a verdict on its revision.
+    // Local database and filesystem failures must remain retryable.
+    private func inspectionFailure(_ error: Error, stagingMedia: Bool = false) -> Error {
+        switch error {
+        case LampPortableModuleInspector.InspectionError.foreignRows:
+            return Refusal.ownership
+        case LampPortableModuleInspector.InspectionError.missingIdentity,
+             LampPortableModuleInspector.InspectionError.wrongKind, Failure.identity:
+            return Refusal.identity
+        case LampLibraryError.invalidModuleMedia:
+            return Refusal.invalidMedia
+        case is LampPortableModuleInspector.InspectionError, is DecodingError:
+            return Refusal.invalidDatabase
+        case let failure as GRDB.DatabaseError where !stagingMedia:
+            switch failure.resultCode {
+            case .SQLITE_NOTADB, .SQLITE_CORRUPT, .SQLITE_ERROR, .SQLITE_MISMATCH:
+                return Refusal.invalidDatabase
+            default: return error
+            }
+        default: return error
+        }
+    }
+
     private func fetch(
         _ entry: Entry, kind: ModuleType, server: Server, accepted: inout Bool, progress: Progress
     ) async throws {
         try await LampSyncScratchFile.with { scratch in
             let folder = scratch.deletingLastPathComponent()
             let archive = scratch.appendingPathExtension("lamp")
-            let backstop = makeDeadline(from: clock(), after: .seconds(300))
-            let body = try await backstop.remote { [storage = server.storage] in
-                try await storage.read(path: entry.path, into: archive)
-            }
-            guard let body else { throw Failure.missingOnRead }
-            guard let revision = entry.revision,
-                  LampSyncConditionalWrite.namesSameRevision(body.revision, revision) else {
-                throw Failure.waitingForRevision
-            }
+            try await download(entry.path, revision: entry.revision, from: server, to: archive)
             accepted = true
             // Canonical read-only .lamp files cannot use a filename fallback.
             // Inspect on disk so media preparation can use the same unpack.
@@ -895,23 +930,8 @@ struct LibraryConversion {
                         try requireFreeSpace(bytes, folder)
                     }
                 )
-            } catch LampPortableModuleInspector.InspectionError.foreignRows {
-                throw Refusal.ownership
-            } catch LampPortableModuleInspector.InspectionError.missingIdentity,
-                    LampPortableModuleInspector.InspectionError.wrongKind, Failure.identity {
-                throw Refusal.identity
-            } catch LampLibraryError.invalidModuleMedia {
-                throw Refusal.invalidMedia
-            } catch is LampPortableModuleInspector.InspectionError, is DecodingError {
-                throw Refusal.invalidDatabase
-            } catch let error as GRDB.DatabaseError where !stagingMedia {
-                // Only queries against the downloaded schema can make a
-                // missing table or column a verdict on this revision.
-                switch error.resultCode {
-                case .SQLITE_NOTADB, .SQLITE_CORRUPT, .SQLITE_ERROR, .SQLITE_MISMATCH:
-                    throw Refusal.invalidDatabase
-                default: throw error
-                }
+            } catch {
+                throw inspectionFailure(error, stagingMedia: stagingMedia)
             }
             guard let stripped = prepared.strippedDatabaseURL else {
                 try FileManager.default.removeItem(at: scratch)
@@ -1041,9 +1061,72 @@ private extension LibraryConversion {
     private struct PersonalStage: Codable {
         let owner: LampFileIdentity
         let destination: LampFileIdentity
+        struct Install: Codable {
+            let id: String
+            // Older notes recorded only the identity after installation.
+            let digest: String?
+            var identity: LampFileIdentity?
+        }
+        // Older staging notes predate read-only installs.
+        var installs: [Install]? = []
 
         func belongs(to other: Self) -> Bool {
             owner.place == other.owner.place && destination.place == other.destination.place
+        }
+    }
+
+    // A read-only notes file must survive adoption as an installed archive.
+    // The pass writer cannot reproduce it, even when every note matches.
+    private func fetchReadOnlyNote(
+        id: String, path: String, revision: String, server: Server, move: PersonalConversion,
+        recordIntent: (String) throws -> Void
+    ) async throws -> PersonalConversion.FetchedNotesModule? {
+        try await LampSyncScratchFile.with { scratch in
+            let archive = scratch.appendingPathExtension("lamp")
+            try await download(path, revision: revision, from: server, to: archive)
+            let digest = try fileDigest(archive)
+            try LampZlib.decompress(fileAt: archive, to: scratch, maximumBytes: LampZlib.largestModule)
+            try Task.checkCancellation()
+            do {
+                let content = try LampPortableModuleInspector.inspect(databaseAt: scratch, requireImportSchema: true)
+                guard content.kind == .notes, LampExactID.same(content.id, id) else { throw Refusal.identity }
+                try LampPortableModuleInspector.validateOwnership(
+                    databaseURL: scratch, expectedID: id, kind: .notes, verifyIntegrity: false
+                )
+                try move.readOnly(scratch) { db in
+                    // Core strips carried media on install. We need the exact server bytes.
+                    guard try !db.tableExists(LampModuleMedia.tableName) else { throw Refusal.invalidMedia }
+                    let flag = try Int64.fetchOne(db, sql: "SELECT is_editable FROM module_meta WHERE id = ?", arguments: [id])
+                    guard LampSyncEditableModules.moduleFileReadOnly(isEditable: flag) else { throw Refusal.identity }
+                }
+            } catch {
+                throw inspectionFailure(error)
+            }
+            let matches = try move.readOnly(scratch) { db in
+                try PersonalConversionPreflight.matchesReadOnlyNotes(database, id: id, server: db)
+            }
+            guard matches else { return nil }
+            try FileManager.default.removeItem(at: scratch)
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 0)],
+                                                  ofItemAtPath: archive.path)
+            try recordIntent(digest)
+            try hook(.beforeInstall(id))
+            try Task.checkCancellation()
+            try await library.installReporting(from: archive, dating: .keepSourceDate)
+            try hook(.beforeRecordingIdentity(id))
+            guard let installed = file(id, .notes, in: try await library.installedModuleFiles()) else {
+                throw Failure.incomplete
+            }
+            return .init(archive: installed.fileURL, identity: try LampFileIdentity(regularFileAt: installed.fileURL),
+                         digest: digest)
+        }
+    }
+
+    private func discardNotesArchive(_ id: String, identity: LampFileIdentity) async throws {
+        let discarded = try await library.discardInstalledCopy(moduleID: id, ifUnchangedSince: identity)
+        if !discarded {
+            logDeferred(.init(publicText: "Library conversion notes discard skipped: archive changed or missing",
+                              moduleID: id))
         }
     }
 
@@ -1062,8 +1145,8 @@ private extension LibraryConversion {
         // stores before writing the note that authorizes a later discard.
         _ = try await library.editableModules()
         let userData = library.rootURL.appendingPathComponent("UserData.sqlite")
-        let stage = PersonalStage(owner: try LampFileIdentity(regularFileAt: database.fileURL),
-                                  destination: try LampFileIdentity(regularFileAt: userData))
+        var stage = PersonalStage(owner: try LampFileIdentity(regularFileAt: database.fileURL),
+                                 destination: try LampFileIdentity(regularFileAt: userData))
         let group: LampPersonalDataKind = kind == .highlights ? .highlights : kind == .notes ? .notes : .writing
         func requireSameStores() throws {
             guard database.generation == generation,
@@ -1071,9 +1154,26 @@ private extension LibraryConversion {
                   try LampFileIdentity(regularFileAt: userData).place == stage.destination.place else { throw Failure.changed }
         }
         func discard() async throws {
-            guard note.personal?[kind.rawValue]?.belongs(to: stage) == true else { throw Failure.changed }
+            guard let prior = note.personal?[kind.rawValue], prior.belongs(to: stage) else { throw Failure.changed }
             try requireSameStores()
             try database.read { try ModuleDatabase.requireUnclaimed(kind, in: $0) }
+            if kind == .notes, let installs = prior.installs, !installs.isEmpty {
+                let files = try await library.installedModuleFiles()
+                for install in installs {
+                    try Task.checkCancellation()
+                    guard let archive = file(install.id, .notes, in: files)?.fileURL else { continue }
+                    let current = try LampFileIdentity(regularFileAt: archive)
+                    if current != install.identity {
+                        // A kill can leave just the intent. A later local choice
+                        // can have the same bytes, but not the download date.
+                        guard current.modifiedSeconds == 0, current.modifiedNanoseconds == 0,
+                              let digest = install.digest, try fileDigest(archive) == digest else { continue }
+                    }
+                    try Task.checkCancellation()
+                    try await discardNotesArchive(install.id, identity: current)
+                }
+                try await phone.load()
+            }
             // Until the claim, this kind's entire ledger derives from the phone.
             try await library.erasePersonalData(kinds: [group], includingLedger: true, keepingModules: false)
             // The queue may also hold an earlier wipe. Keep the unclaimed
@@ -1091,7 +1191,7 @@ private extension LibraryConversion {
         let snapshot = try database.read { try PersonalConversion.Snapshot(kind, in: $0) }
         try afterPersonalSnapshot()
         let inputs = try LibraryConversionPreflight.Inputs(database, source: source)
-        guard let scan = try PersonalConversionPreflight.read(database, inputs: inputs, kind: kind).first
+        guard var scan = try PersonalConversionPreflight.read(database, inputs: inputs, kind: kind).first
         else { throw Failure.unsupported }
         progress.total = scan.modules.count
         func block(_ reason: String, id: String? = nil) throws -> Never {
@@ -1099,12 +1199,12 @@ private extension LibraryConversion {
             throw Failure.blocked
         }
         if let reason = scan.blockers.first {
-            let owner = scan.modules.first { $0.counts.keys.contains { $0.rawValue == reason } }
+            let owner = scan.modules.first { module in
+                module.counts.keys.contains { $0.rawValue == reason && $0.blocks(kind, role: module.role) }
+            }
             try block(reason, id: owner?.id)
         }
-        // The pass exporter always writes is_editable = 1. Installing
-        // that file would silently make a read-only module editable.
-        if kind != .highlights, let file = scan.modules.first(where: { $0.role == .readOnly }) {
+        if kind == .devotional, let file = scan.modules.first(where: { $0.role == .readOnly }) {
             try block("readOnly", id: file.id)
         }
         let ids = Set(scan.modules.map { LampExactID($0.id) })
@@ -1116,7 +1216,46 @@ private extension LibraryConversion {
         }) { try block("libraryOnly", id: file.module.id) }
 
         let paths = try scan.modules.map { try LampSyncFolderLayout.modulePath(kind: .init(kind), moduleID: $0.id) }
+        let readOnly = scan.modules.indices.filter { kind == .notes && scan.modules[$0].role == .readOnly }
+        func reject(_ check: PersonalConversionPreflight.Check, at index: Int) throws -> Never {
+            // A launch scan has no remote bytes. Report the evidence learned during the pass.
+            scan.modules[index].add(check)
+            logProgress(.init(publicText: "Library conversion notes \(check.rawValue)=\(scan.count(check))"))
+            try block(check.rawValue, id: scan.modules[index].id)
+        }
         if let server {
+            if !readOnly.isEmpty {
+                try database.read { try requireExactRecords(paths, in: $0) }
+                let key = endpoint(server.source)
+                if let refusals = note.refused?[kind.rawValue] {
+                    for index in readOnly {
+                        try Task.checkCancellation()
+                        let id = scan.modules[index].id
+                        let path = paths[index]
+                        let record = inputs.records?.record(path, in: server.source)
+                        if let refusal = refusals.first(where: {
+                            $0.endpoint == key && $0.checkVersion == Refused.currentVersion &&
+                            $0.matches(id, path: path, record: record)
+                        }), let reason = Refusal(rawValue: refusal.reason) {
+                            try block(reason.rawValue, id: id)
+                        }
+                    }
+                }
+                let files = try await listing(kind, paths: readOnly.map { paths[$0] }, server: server,
+                                              endpoint: key, progress: progress)
+                for index in readOnly {
+                    let path = paths[index]
+                    let member = server.manifest.entry(at: path)
+                    guard member?.isMember != false, let remote = files[LampExactID(path)] else {
+                        try reject(.readOnlyNoServerCopy, at: index)
+                    }
+                    let recorded = inputs.records?.record(path, in: server.source)?.installedRevision
+                    if let listed = remote.revision ?? member?.revision,
+                       !LampSyncConditionalWrite.namesSameRevision(listed, recorded) {
+                        try block("waitingForRevision", id: scan.modules[index].id)
+                    }
+                }
+            }
             for (module, path) in zip(scan.modules, paths) {
                 let entry = server.manifest.entry(at: path)
                 if entry?.isMember == false || (entry != nil && inputs.records?.record(path, in: server.source) == nil) {
@@ -1129,17 +1268,57 @@ private extension LibraryConversion {
         var move = PersonalConversion(database: database, library: library, hook: hook, keepBackup: {
             try saveBackup($0, kind: kind)
         })
-        if let server, let records = inputs.records {
-            move.renameTimes = { exported in
-                try await renameTimes(scan, paths: paths, server: server, records: records, exported: exported)
-            }
-        }
-
         try requireSameStores()
         if try move.hasPersonalRows(kind) { try block("libraryOnly") }
         if note.personal == nil { note.personal = [:] }
         note.personal?[kind.rawValue] = stage
         try save(note)
+
+        if let server, let records = inputs.records {
+            for (offset, index) in readOnly.enumerated() {
+                try Task.checkCancellation()
+                let id = scan.modules[index].id
+                let path = paths[index]
+                progress.moduleID = id
+                guard let revision = records.record(path, in: server.source)?.installedRevision else {
+                    try reject(.readOnlyNoServerCopy, at: index)
+                }
+                let fetched: PersonalConversion.FetchedNotesModule
+                do {
+                    let copy = try await fetchReadOnlyNote(id: id, path: path, revision: revision,
+                                                           server: server, move: move) { digest in
+                        stage.installs?.append(.init(id: id, digest: digest, identity: nil))
+                        note.personal?[kind.rawValue] = stage
+                        try save(note)
+                    }
+                    guard let copy else {
+                        try reject(.readOnlyRowsDiffer, at: index)
+                    }
+                    fetched = copy
+                } catch Failure.missingOnRead {
+                    try reject(.readOnlyNoServerCopy, at: index)
+                } catch let reason as Refusal {
+                    try Task.checkCancellation()
+                    note.refuse(reason, kind: kind, id: id, path: path, endpoint: endpoint(server.source),
+                                recorded: true, revision: revision)
+                    try save(note)
+                    try block(reason.rawValue, id: id)
+                }
+                stage.installs?[offset].identity = fetched.identity
+                note.personal?[kind.rawValue] = stage
+                do { try save(note) }
+                catch {
+                    try await discardNotesArchive(id, identity: fetched.identity)
+                    throw error
+                }
+                move.fetchedNotes[LampExactID(id)] = fetched
+                try hook(.installed(id))
+                progress.moduleID = nil
+            }
+            move.renameTimes = { [scan] exported in
+                try await renameTimes(scan, paths: paths, server: server, records: records, exported: exported)
+            }
+        }
 
         let (report, fingerprint) = try await LampSyncScratchFile.with { file in
             try await move.compare(scan, exporter: .forPass(in: database),
@@ -1160,6 +1339,7 @@ private extension LibraryConversion {
         if kind == .highlights {
             prepared(kind, since: preparing, modules: paths.count, staged: paths.count, progress: progress)
         }
+        if !readOnly.isEmpty { try await phone.load() }
         try hook(.beforeFlip)
         try Task.checkCancellation()
         try claim(kind, paths: paths, source: source, generation: generation, progress: progress) { db, records in
@@ -1177,6 +1357,13 @@ private extension LibraryConversion {
                 }
             }
             guard try move.libraryFingerprint(kind) == fingerprint else { throw ClaimChange.library }
+            for index in readOnly {
+                guard let fetched = move.fetchedNotes[LampExactID(scan.modules[index].id)],
+                      try LampFileIdentity(regularFileAt: fetched.archive) == fetched.identity else {
+                    throw ClaimChange.library
+                }
+                try rebase(paths[index], digest: fetched.digest, in: db)
+            }
         }
     }
 

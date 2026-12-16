@@ -30,6 +30,7 @@ struct PersonalConversionDryRun {
     struct Result {
         var items = 0
         var bytesChanged = 0
+        var readOnlySkipped = 0
         // Count writings once per transformation, even if several fields trim.
         var trimmed = 0
         var unwrapped = 0
@@ -56,6 +57,7 @@ struct PersonalConversionDryRun {
         mutating func include(_ result: Result) {
             items += result.items
             bytesChanged += result.bytesChanged
+            readOnlySkipped += result.readOnlySkipped
             trimmed += result.trimmed
             unwrapped += result.unwrapped
             markdownFootnotes += result.markdownFootnotes
@@ -79,6 +81,7 @@ struct PersonalConversionDryRun {
 
         func fields(for kind: ModuleType) -> String {
             var line = "items=\(items) bytesChanged=\(bytesChanged)"
+            if kind == .notes { line += " readOnlySkipped=\(readOnlySkipped)" }
             if kind == .devotional {
                 line += " trimmed=\(trimmed) unwrapped=\(unwrapped) markdownFootnotes=\(markdownFootnotes)"
                 line += " flattenedFootnotes=\(flattenedFootnotes) richSummary=\(richSummary) searchTextChanged=\(searchTextChanged)"
@@ -249,6 +252,13 @@ struct PersonalConversion {
     typealias Records = [LampExactID: LampSyncEditableModules.ModuleRecord]
     var renameTimes: (Records) async throws -> [LampExactID: Int64] = { _ in [:] }
 
+    struct FetchedNotesModule {
+        let archive: URL
+        let identity: LampFileIdentity
+        let digest: String
+    }
+    var fetchedNotes: [LampExactID: FetchedNotesModule] = [:]
+
     enum Failure: Error { case missingModule, invalidLedger, invalidMediaPath, missingSet, readOnly }
 
     // Take these before preflight so a change to an owner's role, sets or
@@ -294,6 +304,13 @@ struct PersonalConversion {
                 Conflict(module: LampExactID($0["module_id"]), key: LampExactID($0["entry_key"]), payload: $0["payload"])
             }
         }
+    }
+
+    func readOnly<T>(_ file: URL, _ body: (Database) throws -> T) throws -> T {
+        var config = Configuration()
+        config.readonly = true
+        let queue = try DatabaseQueue(path: file.path, configuration: config)
+        return try queue.read(body)
     }
 
     // An absent or unreadable staging note never grants permission to
@@ -357,6 +374,11 @@ struct PersonalConversion {
         let pending = try snapshot?.conflicts ?? database.read { try Snapshot.conflictRows(kind, in: $0) }
         for (index, owner) in scan.modules.enumerated() {
             try Task.checkCancellation()
+            // A rehearsal has no server. Its export would mark the file editable.
+            if dryRun, kind == .notes, owner.role == .readOnly {
+                report.modules.append((owner.id, Result(items: owner.items, readOnlySkipped: 1)))
+                continue
+            }
             guard let role = owner.role, owner.counts[.invalidPath] == nil,
                   owner.counts[.multipleSets] == nil, owner.counts[.noSet] == nil else {
                 var result = Result(items: owner.items)
@@ -553,8 +575,11 @@ struct PersonalConversion {
             _ = try await library.importHighlightSetForSync(
                 from: export.file, setID: set, moduleID: module.id, firstConversion: true
             )
+        } else if module.type == .notes, export.role == .readOnly {
+            // The phone export is for backup and picture discovery only.
+            guard export.cloud == nil, fetchedNotes[LampExactID(module.id)] != nil else { throw Failure.readOnly }
+            return
         } else if export.role == .readOnly {
-            // Only the rehearsal may install a phone export marked editable.
             guard dryRun else { throw Failure.readOnly }
             try await library.install(from: export.file)
         } else if export.role == .editable {
@@ -781,13 +806,6 @@ private extension PersonalConversion {
         try LampZlib.decompress(fileAt: file, to: url, maximumBytes: LampZlib.largestModule)
         return url
     }
-
-    func readOnly<T>(_ file: URL, _ body: (Database) throws -> T) throws -> T {
-        var config = Configuration()
-        config.readonly = true
-        let queue = try DatabaseQueue(path: file.path, configuration: config)
-        return try queue.read(body)
-    }
 }
 
 extension PersonalConversionDryRun {
@@ -916,6 +934,14 @@ private extension PersonalConversion {
 
     private func compareArchive(_ export: inout Export, in library: LampLibrary) async throws {
         let module = export.module
+        if module.type == .notes, export.role == .readOnly {
+            guard let fetched = fetchedNotes[LampExactID(module.id)],
+                  try LampSyncContentRevision.digest(forFileAt: fetched.archive) == fetched.digest else {
+                export.result.add(.refused)
+                return
+            }
+            return
+        }
         let directory = export.before.appendingPathExtension("after")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         let file = directory.appendingPathComponent(module.id + ".lamp")
