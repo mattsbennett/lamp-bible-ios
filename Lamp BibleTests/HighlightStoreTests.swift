@@ -768,7 +768,7 @@ final class HighlightStoreTests: XCTestCase {
             filter.types = [.highlights]
             filter.moduleIds = ["a"]
             filter.listsHighlights = true
-            return try search.searchByKind(query: "", filter: filter).results.first?.highlight
+            return try await search.searchByKind(query: "", filter: filter).results.first?.highlight
         }.value
         let removed = try await manager.removeSearchHit(XCTUnwrap(hit), setId: "a")
         XCTAssertTrue(removed)
@@ -837,9 +837,9 @@ final class HighlightStoreTests: XCTestCase {
             filter.types = [.highlights]
             filter.moduleIds = ["verbs"]
             filter.listsHighlights = true
-            let failed = try search.searchByKind(query: "", filter: filter, highlights: .init(failed: true))
+            let failed = try await search.searchByKind(query: "", filter: filter, highlights: .init(failed: true))
             XCTAssertEqual(failed.unsearched, [TranslationSearchPage.library])
-            return try search.searchByKind(query: "", filter: filter, highlights: source)
+            return try await search.searchByKind(query: "", filter: filter, highlights: source)
         }.value
         XCTAssertEqual(page.results.compactMap { $0.highlight?.sc }, [12])
         let hit = try XCTUnwrap(page.results.first?.highlight)

@@ -97,6 +97,11 @@ struct NotesStore {
         NoteMedia.isKeptByVerse(moduleId) ? LampPersonalModule.notes.id : moduleId
     }
 
+    // Search returns the library owner ID. The picker uses the collection ID.
+    private static func isMyNotes(_ moduleId: String) -> Bool {
+        LampExactID.same(owner(moduleId), LampPersonalModule.notes.id)
+    }
+
     // All three library reads put the newest copy first within each verse.
     private static func newest(_ notes: [LampVerseNote]) -> [NoteEntry] {
         var seen = Set<Int>()
@@ -110,7 +115,7 @@ struct NotesStore {
     }
 
     private func canEditInLibrary(_ id: String) async throws -> Bool {
-        if NoteMedia.isKeptByVerse(id) { return true }
+        if Self.isMyNotes(id) { return true }
         return try await library.editableModule(id: id)?.kind == .notes
     }
 
@@ -175,45 +180,44 @@ struct NotesStore {
         }
         let sections = NotesLoad.sections(entries)
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
-        let source = useLibrary ? "LampLibrary" : "ModuleDatabase"
-        print("[NotesStore] \(source) chapter read \(String(format: "%.2f", ms)) ms")
+        let store = useLibrary ? "library" : "legacy"
+        Logger(subsystem: "com.neus.Lamp-Bible", category: "NotesStore")
+            .notice("NOTES READ store=\(store, privacy: .public) ms=\(ms, format: .fixed(precision: 2), privacy: .public)")
         await afterRead()
         return Chapter(sections: sections, isReadOnly: readOnly)
     }
 
     @concurrent nonisolated func note(moduleId: String, verseId: Int, named id: String?) async throws -> NoteEntry? {
-        if claimed {
-            guard try await canEditInLibrary(moduleId) else {
-                try requireInstalledNotes(moduleId)
-                let rows = try await library.moduleVerseNotes(moduleID: moduleId, reference: verseId)
-                await afterRead()
-                if let id, let row = rows.first(where: { LampExactID.same($0.id, id) }) { return NoteEntry(row) }
-                return rows.first.map(NoteEntry.init)
-            }
+        if !claimed {
+            let rows = try database.getNotesForVerse(moduleId: moduleId, verseId: verseId)
+            await afterRead()
+            if let id, let row = rows.first(where: { LampExactID.same($0.id, id) }) { return row }
+            return rows.max { ($0.lastModified ?? 0) < ($1.lastModified ?? 0) }
+        }
+        if try await canEditInLibrary(moduleId) {
             let rows = try await library.verseNotes(reference: verseId, moduleID: Self.owner(moduleId))
             await afterRead()
             return rows.first.map(NoteEntry.init)
         }
-        let rows = try database.getNotesForVerse(moduleId: moduleId, verseId: verseId)
+        try requireInstalledNotes(moduleId)
+        let rows = try await library.moduleVerseNotes(moduleID: moduleId, reference: verseId)
         await afterRead()
-        if let id, let row = rows.first(where: { LampExactID.same($0.id, id) }) { return row }
-        return rows.max { ($0.lastModified ?? 0) < ($1.lastModified ?? 0) }
+        if let id, let row = rows.first(where: { LampExactID.same($0.id, id) }) { return NoteEntry(row) }
+        return rows.first.map(NoteEntry.init)
     }
 
     @concurrent nonisolated func all(moduleId: String) async throws -> [NoteEntry] {
         let rows: [NoteEntry]
-        if claimed {
-            if try await canEditInLibrary(moduleId) {
-                rows = try await Self.newest(library.verseNotes(moduleID: Self.owner(moduleId)))
-            } else {
-                rows = try await installedNotes(moduleId)
-            }
-        } else {
+        if !claimed {
             rows = try database.read { db in
                 try NoteEntry.filter(Column("module_id") == moduleId)
                     .order(Column("book"), Column("chapter"), Column("verse"))
                     .fetchAll(db)
             }
+        } else if try await canEditInLibrary(moduleId) {
+            rows = try await Self.newest(library.verseNotes(moduleID: Self.owner(moduleId)))
+        } else {
+            rows = try await installedNotes(moduleId)
         }
         await afterRead()
         return rows
@@ -344,7 +348,7 @@ struct NotesStore {
         let count = notes.count - remaining.count + imports.count
         guard !imports.isEmpty else { return count }
         let owner = Self.owner(moduleId)
-        if !NoteMedia.isKeptByVerse(moduleId), try await library.editableModule(id: owner) == nil {
+        if !LampExactID.same(owner, LampPersonalModule.notes.id), try await library.editableModule(id: owner) == nil {
             try await database.creatingNotesModule {
                 try await library.createEditableModule(kind: .notes, name: name, id: owner)
             }
@@ -495,7 +499,7 @@ struct NotesStore {
         guard claimed else {
             return NoteMedia.folder(moduleId: moduleId, verseId: verseId, documents: database.documentsURL)
         }
-        let folder = NoteMedia.isKeptByVerse(moduleId)
+        let folder = Self.isMyNotes(moduleId)
             ? LampLibrary.noteMediaFolderURL(rootURL: library.rootURL, reference: verseId)
             : LampPortableDevotionalMedia.folderURL(
                 rootURL: library.rootURL, scope: .note, ownerID: LampLibrary.noteModuleMediaOwnerID(moduleId)
@@ -538,7 +542,7 @@ struct NotesStore {
         guard claimed else {
             return try NoteMedia.move(moduleId: moduleId, from: from, to: to, documents: database.documentsURL)
         }
-        guard NoteMedia.isKeptByVerse(moduleId), from != to else { return }
+        guard Self.isMyNotes(moduleId), from != to else { return }
         try copyPicturesAcrossClaim(mediaJson, moduleId: moduleId, verseId: from)
         let source = try pictureFolder(moduleId: moduleId, verseId: from)
         let target = try pictureFolder(moduleId: moduleId, verseId: to)

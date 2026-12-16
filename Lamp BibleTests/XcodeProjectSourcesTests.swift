@@ -89,6 +89,144 @@ final class XcodeProjectSourcesTests: XCTestCase {
         }
     }
 
+    // Count references within individual members, including indirect table
+    // names and GRDB requests. A new read in an exempt file still needs review.
+    func testLegacyNoteReadsStayBehindOwnership() throws {
+        let sites = [
+            #"(?i:\bnote_entries\b|\bnote_fts\b)"#,
+            #"\bNoteEntry\s*\.\s*(?:fetch\w*|filter|all|order|select|exists|databaseTableName)\b"#,
+            #"\b(?:getNoteEntry|getNotesForChapter|getNotesForVerse|getAllNotesForBook|getBookNumbersWithNotes)\s*\("#,
+        ].joined(separator: "|")
+        for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            let code = try foldingSQLLiterals(strippingTrivia(text, keepingStrings: true))
+            let path = String(file.resolvingSymlinksInPath().path.dropFirst(repositoryRoot.path.count + 1))
+            var remaining = try capture(sites, in: code).count
+            func allow(_ name: String, _ count: Int = 1, requiring check: String? = nil) throws {
+                let members = try capture(#"(?ms)^    [^\n]*?\b(?:func|var) \#(name)\b.*?^    \}"#, in: code)
+                let member = members.map { $0[0] }.joined(separator: "\n")
+                XCTAssertEqual(try capture(sites, in: member).count, count, name)
+                if let check {
+                    XCTAssertTrue(member.filter { !$0.isWhitespace }.contains(check.filter { !$0.isWhitespace }), name)
+                }
+                remaining -= count
+            }
+            switch path {
+            case "Lamp Bible/Data/NotesStore.swift":
+                // The installed archive has its own note_entries table.
+                // PhoneLibrary checks the exact module ID and kind before reading.
+                try allow("installedNotes", requiring: """
+                    try database.phone.read(moduleID: moduleId, kind: .notes) { db in
+                        try Row.fetchAll(db, sql:
+                    """)
+                try allow("readChapter", requiring: """
+                    let useLibrary = claimed
+                    let entries: [NoteEntry]
+                    let readOnly: Bool
+                    if !useLibrary {
+                        entries = try database.getNotesForChapter(
+                    """)
+                try allow("note", requiring: """
+                    if !claimed {
+                        let rows = try database.getNotesForVerse(
+                    """)
+                try allow("all", requiring: """
+                    if !claimed {
+                        rows = try database.read { db in
+                            try NoteEntry.filter(
+                    """)
+            case "Lamp Bible/Data/ModuleDatabase.swift":
+                // Schema, index maintenance and legacy collection migrations.
+                try allow("migrator", 35)
+                try allow("nameCollectionNotesAsTheMacDoes", 5)
+                try allow("nameRemainingCollectionNotesAsTheMacDoes", 4)
+                try allow("settleCollectionNoteNames", 6)
+                try allow("carryPresenceToCollectionNames", 2)
+                remaining -= try capture(#"content: "note_entries"|name: "note_fts""#, in: code).count
+                // Transactional ownership probe and guarded personal writes.
+                try allow("requireUnclaimedModule")
+                try allow("carryMedia")
+                remaining -= try capture(#"static let noteSecondStatement = "SELECT last_modified FROM note_entries WHERE id = \?""#, in: code).count
+                try allow("resetPersonalModule", 2)
+                try allow("deleteNoteEntry")
+                try allow("saveChapterNotes")
+                try allow("deleteAllEntriesForModule")
+                try allow("wipeAllSyncableData")
+                try allow("applyPersonalDeletionLedger", requiring: "where !claims.contains(Self.owner(of: kind))")
+                // Legacy accessors. Calls to them are checked separately above.
+                for name in ["getNoteEntry", "getNotesForChapter", "getNotesForVerse", "getAllNotesForBook", "getBookNumbersWithNotes"] {
+                    try allow(name, 2) // Declaration and query.
+                }
+            case "Lamp Bible/Data/ModuleModels.swift":
+                // File format detection and GRDB mapping only.
+                try allow("detected")
+                remaining -= try capture(#"static let databaseTableName = "note_entries""#, in: code).count
+            case "Lamp Bible/Data/ModuleSyncManager.swift":
+                // Archive input, reconciliation, export and media for old modules.
+                try allow("importNoteModuleFromSQLite", 3)
+                try allow("saveNoteChoice")
+                try allow("exportNoteModuleToSQLite")
+                try allow("noteMediaItems")
+            case "Lamp Bible/Data/Sync/LibrarySyncPass.swift":
+                // Timestamp of a module from the pass's unclaimed inventory.
+                try allow("savedAt")
+            // Conversion compares the old rows and archives before the flip.
+            case "Lamp Bible/Data/LibraryConversion.swift":
+                try allow("empty")
+            case "Lamp Bible/Data/PersonalConversionDryRun.swift":
+                try allow("inspectEntries")
+                try allow("compareCopies")
+                try allow("compareArchive")
+            case "Lamp Bible/Data/Sync/PersonalConversionPreflight.swift":
+                try allow("matchesReadOnlyNotes", 2)
+                try allow("notes", 2)
+                try allow("conflicts")
+            default: break
+            }
+            XCTAssertEqual(remaining, 0, path)
+        }
+    }
+
+    func testLibraryOperationsSpecifyKinds() throws {
+        for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            guard text.contains("makeInstalledModulesEditable") || text.contains("pendingSyncConflicts") else { continue }
+            let code = try strippingTrivia(text)
+            for name in ["makeInstalledModulesEditable", "pendingSyncConflicts"] {
+                XCTAssertTrue(try capture(#"\b\#(name)\s*\(\s*\)"#, in: code).isEmpty, "\(file.path) \(name)")
+            }
+        }
+    }
+
+    func testRegistryFiltersLegacyRowsByClaim() throws {
+        var registry = ""
+        for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            guard text.contains("ModuleRegistry") else { continue }
+            let code = try strippingTrivia(text, keepingStrings: true)
+            for block in try capture(#"(?ms)^(?:struct|extension)\s+ModuleRegistry\b.*?^\}"#, in: code) {
+                registry += block[0] + "\n"
+            }
+        }
+        func includes(_ fragment: String) -> Bool {
+            registry.filter { !$0.isWhitespace }.contains(fragment.filter { !$0.isWhitespace })
+        }
+        // Other kinds with their own registries don't use the modules table.
+        XCTAssertTrue(includes("claims.intersection([.notes, .devotional, .highlights]).union([.dictionary, .book, .commentary])"))
+        XCTAssertEqual(try capture(#"(?m)let claims = database\.claimedKinds[ \t]*$"#, in: registry).count, 4)
+        XCTAssertTrue(includes("Self.oldModule(id: id, excluding: claims, in: $0)"))
+        XCTAssertEqual(try capture(#"\boldModules?\s*\("#, in: registry).count, 7)
+        XCTAssertEqual(try capture(#"oldModules?\(.*?excluding: excluded\(claims\)\)"#, in: registry).count, 3)
+        XCTAssertTrue(try capture(#"(?i:\b(?:FROM|JOIN)\s+modules\b)"#, in: registry).isEmpty)
+        XCTAssertTrue(includes("""
+            if excluded(claims).contains(type) { return [] }
+            return try database.read { try Module.filter(Column("type") == type.rawValue)
+            """))
+        // Both ID lookups and the list query exclude old rows in SQL.
+        XCTAssertEqual(try capture(#"!claims\.map\(\\\.rawValue\)\.contains\(Column\("type"\)\)"#, in: registry).count, 3)
+        XCTAssertEqual(try capture(#"\bModule\s*\.\s*\w+"#, in: registry).map { $0[0] }, Array(repeating: "Module.filter", count: 4))
+    }
+
     func testConflictScreensStayBehindTheStore() throws {
         let file = repositoryRoot.appendingPathComponent("Lamp Bible/Data/ModuleSyncManager.swift")
         let code = try strippingTrivia(String(contentsOf: file, encoding: .utf8), keepingStrings: true)

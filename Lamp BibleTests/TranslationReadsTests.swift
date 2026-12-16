@@ -1510,7 +1510,7 @@ final class TranslationReadsTests: XCTestCase {
         filter.types = [.translation]
         filter.moduleIds = ["EMPTY", "SECOND"]
         filter.preferredTranslationId = "EMPTY"
-        let page = try ModuleSearch(database: store, translationDb: api).searchByKind(query: "earthprobe", filter: filter)
+        let page = try await ModuleSearch(database: store, translationDb: api).searchByKind(query: "earthprobe", filter: filter)
         XCTAssertEqual(page.results.map(\.moduleId), ["SECOND", "SECOND"])
         XCTAssertEqual(page.unsearched, ["EMPTY"])
         XCTAssertNil(page.scripture?.preferred)
@@ -1656,7 +1656,7 @@ final class TranslationReadsTests: XCTestCase {
         filter.types = [.translation, .commentary]
         filter.moduleIds = [id, "BSB", "SECOND", "tske"]
         filter.preferredTranslationId = id
-        let page = try search.searchByKind(query: "earth", filter: filter)
+        let page = try await search.searchByKind(query: "earth", filter: filter)
         XCTAssertTrue(page.results.contains { $0.moduleType == .commentary })
         XCTAssertEqual(try XCTUnwrap(page.scripture).choice.translationID, "BSB")
         XCTAssertNil(page.scripture?.preferred)
@@ -1667,7 +1667,7 @@ final class TranslationReadsTests: XCTestCase {
         filter.strongsKey = "H9999"
         filter.preferredTranslationId = nil
         filter.moduleIds = [id, "SECOND"]
-        let byKey = try search.searchByKind(query: "", filter: filter)
+        let byKey = try await search.searchByKind(query: "", filter: filter)
         XCTAssertEqual(byKey.results.map(\.moduleId), ["SECOND"])
         XCTAssertEqual(byKey.unsearched, [id])
 
@@ -1675,9 +1675,11 @@ final class TranslationReadsTests: XCTestCase {
         let files = try XCTUnwrap(store.phone.installedModuleFiles)
         try FileManager.default.removeItem(at: XCTUnwrap(store.phone.library.installedDatabaseURL(moduleID: id)))
         try await store.phone.load { files }
-        XCTAssertEqual(try search.searchByKind(query: "", filter: filter).unsearched, [id])
+        let missing = try await search.searchByKind(query: "", filter: filter)
+        XCTAssertEqual(missing.unsearched, [id])
         filter.moduleIds = ["SECOND"]
-        XCTAssertEqual(try search.searchByKind(query: "", filter: filter).unsearched, [])
+        let filtered = try await search.searchByKind(query: "", filter: filter)
+        XCTAssertEqual(filtered.unsearched, [])
     }
 
     func testSearchByKindReportsUnknownPreferredAndFilteredAlias() async throws {
@@ -1695,7 +1697,7 @@ final class TranslationReadsTests: XCTestCase {
         for (requested, missed) in [("ESVs", "ESV"), ("KJVs", "KJVs")] {
             filter.moduleIds = [requested, "BSB"]
             filter.preferredTranslationId = requested
-            let page = try search.searchByKind(query: "earth", filter: filter, limit: 2)
+            let page = try await search.searchByKind(query: "earth", filter: filter, limit: 2)
             XCTAssertEqual(page.unsearched, [missed])
             XCTAssertTrue(page.preferredUnsearched)
             XCTAssertNil(page.scripture?.preferred)
@@ -1737,7 +1739,7 @@ final class TranslationReadsTests: XCTestCase {
         filter.types = [.translation, .highlights]
         filter.moduleIds = ["SECOND", "EMPTY", set]
         filter.preferredTranslationId = "SECOND"
-        let page = try ModuleSearch(database: store, translationDb: api).searchByKind(query: "earthprobe", filter: filter)
+        let page = try await ModuleSearch(database: store, translationDb: api).searchByKind(query: "earthprobe", filter: filter)
         XCTAssertEqual(page.unsearched, ["SECOND"])
         XCTAssertEqual(page.scripture?.preferred, "SECOND")
         XCTAssertFalse(page.preferredUnsearched)
@@ -1755,7 +1757,7 @@ final class TranslationReadsTests: XCTestCase {
         var filter = ModuleSearchFilter()
         filter.types = [.highlights]
         filter.listsHighlights = true
-        let page = try ModuleSearch(database: store, translationDb: api).searchByKind(query: "", filter: filter)
+        let page = try await ModuleSearch(database: store, translationDb: api).searchByKind(query: "", filter: filter)
         XCTAssertEqual(page.unsearched, [id])
         XCTAssertEqual(page.results.compactMap(\.translationId), ["SECOND"])
     }
