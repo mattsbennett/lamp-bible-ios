@@ -190,17 +190,22 @@ final class XcodeProjectSourcesTests: XCTestCase {
         var clearers: [String] = []
         for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
             let text = try String(contentsOf: file, encoding: .utf8)
-            guard ["erasePersonalData", "clearPendingErasure", "LampSyncLibraryPass", "LampSyncBundleLedgers"]
+            guard file.lastPathComponent == "LibrarySyncPass.swift"
+                || ["erasePersonalData", "clearPendingErasure", "LampSyncLibraryPass", "LampSyncBundleLedgers"]
                 .contains(where: text.contains)
             else { continue }
             let code = try strippingTrivia(text)
             XCTAssertTrue(try capture(#"\bLampSyncLibraryPass\s*(?:\.\s*init\s*)?\("#, in: code).isEmpty, file.path)
             XCTAssertTrue(try capture(#"\bLampSyncBundleLedgers\s*\.\s*apply\s*\("#, in: code).isEmpty, file.path)
             if file.lastPathComponent == "LibrarySyncPass.swift" {
-                let sides = try capture(#"\bLampSyncLibrarySide\s*\("#, in: code)
+                let sides = try capture(#"\bLampSyncLibrarySide\s*(?:\.\s*init\s*)?\("#, in: code)
                 let snapshots = try capture(#"\bpendingErasure\s*:\s*pendingErasure\b"#, in: code)
-                XCTAssertFalse(sides.isEmpty)
+                XCTAssertEqual(sides.count, 1)
                 XCTAssertEqual(snapshots.count, sides.count)
+                XCTAssertFalse(code.contains("highlightSetIDsByModule"))
+                XCTAssertTrue(try capture(#"\blibrary\s*\.\s*applyPersonalDeletionLedger\s*\(\s*\)"#, in: code).isEmpty)
+                XCTAssertTrue(try capture(#"\blibrary\s*\.\s*mergePersonalDeletionLedger\s*\("#, in: code).isEmpty)
+                XCTAssertEqual(try capture(#"\bside\s*\.\s*applyPersonalDeletionLedger\s*\("#, in: code).count, 1)
             }
             var owner = ""
             for call in try capture(#"\bfunc\s+(\w+)\s*\(|\b(erasePersonalData|clearPendingErasure)\s*\("#, in: code) {

@@ -130,7 +130,26 @@ struct NotesStore {
         for was in changes.removed where !ModuleDatabase.isBlank(was) && stored[was.verseId] != nil {
             operations.append(.delete(reference: was.verseId))
         }
-        try await library.applyVerseNoteOperations(operations, moduleID: Self.owner(scope.moduleId))
+        try await applyVerseNoteOperations(operations, moduleID: Self.owner(scope.moduleId))
+    }
+
+    private func applyVerseNoteOperations(
+        _ operations: [LampLibrary.VerseNoteOperation], moduleID: String
+    ) async throws {
+        try await library.applyVerseNoteOperations(operations, moduleID: moduleID)
+        let deletes = operations.contains { operation in
+            switch operation {
+            case .delete: true
+            case .save(_, let edit): edit.isEmptyEdit
+            }
+        }
+        if deletes { await sweepAfterDeletion() }
+    }
+
+    // Verse IDs are reused. Drop stale pairs before another note can inherit them.
+    @concurrent nonisolated private func sweepAfterDeletion() async {
+        do { _ = try await library.sweepStaleSyncConflicts(kind: .note) }
+        catch { print("[NotesStore] Failed to sweep conflicts after deletion: \(error)") }
     }
 
     private func convertSectionsToEntries(_ sections: [NoteSection], in scope: NotesScope) -> [NoteEntry] {
@@ -186,12 +205,9 @@ struct NotesStore {
         var lastModified: Int? = nil
         var footnotes: [UserNotesFootnote]? = nil
 
-        // A Markdown heading can yield no body after stripping its title.
-        // An empty batch edit would delete the note already on that verse.
-        var isEmptyEdit: Bool {
-            func blank(_ text: String) -> Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            return blank(title ?? "") && blank(content)
-                && (footnotes ?? []).allSatisfy { blank($0.plainText) }
+        var libraryEdit: LampLibrary.VerseNoteEdit {
+            .init(title: title, content: content, verseReferences: verseRefs ?? [],
+                  footnotes: (footnotes ?? []).map(LampVerseFootnote.init))
         }
     }
 
@@ -207,7 +223,9 @@ struct NotesStore {
                 return notes.count
             } catch ModuleDatabase.PersonalWriteError.claimed(.notes) {}
         }
-        let imports = remaining.filter { !$0.isEmptyEdit }
+        // A Markdown heading can yield no body after stripping its title.
+        // An empty batch edit would delete the note already on that verse.
+        let imports = remaining.filter { !$0.libraryEdit.isEmptyEdit }
         let count = notes.count - remaining.count + imports.count
         guard !imports.isEmpty else { return count }
         let owner = Self.owner(moduleId)
@@ -220,7 +238,6 @@ struct NotesStore {
         let final = imports.reversed().filter { seen.insert($0.verseId).inserted }
         var operations: [LampLibrary.VerseNoteOperation] = []
         for note in final.reversed() {
-            let footnotes = (note.footnotes ?? []).map(LampVerseFootnote.init)
             if let time = note.lastModified {
                 // The dated API replaces the entire row, including nil media.
                 // Only a VerseNoteEdit can carry stored pictures in the write.
@@ -228,17 +245,16 @@ struct NotesStore {
                 try await library.saveVerseNote(.init(
                     id: LampLibrary.noteID(moduleID: owner, reference: note.verseId),
                     moduleID: owner, reference: note.verseId, title: note.title, content: note.content,
-                    verseReferences: note.verseRefs ?? [], footnotes: footnotes, mediaJSON: media,
+                    verseReferences: note.verseRefs ?? [], footnotes: (note.footnotes ?? []).map(LampVerseFootnote.init),
+                    mediaJSON: media,
                     lastModified: Date(timeIntervalSince1970: TimeInterval(time))
                 ), preserveLastModified: true)
             } else {
                 // Markdown has no picture list. Leave existing pictures alone.
-                operations.append(.save(reference: note.verseId, edit: .init(
-                    title: note.title, content: note.content, verseReferences: note.verseRefs ?? [], footnotes: footnotes
-                )))
+                operations.append(.save(reference: note.verseId, edit: note.libraryEdit))
             }
         }
-        try await library.applyVerseNoteOperations(operations, moduleID: owner)
+        try await applyVerseNoteOperations(operations, moduleID: owner)
         return count
     }
 
@@ -274,7 +290,7 @@ struct NotesStore {
         }
         let owner = Self.owner(moduleId)
         let notes = try await library.verseNotes(moduleID: owner)
-        try await library.applyVerseNoteOperations(notes.map { .delete(reference: $0.reference) }, moduleID: owner)
+        try await applyVerseNoteOperations(notes.map { .delete(reference: $0.reference) }, moduleID: owner)
     }
 
     @concurrent nonisolated func publish(moduleId: String) async throws {
@@ -307,7 +323,7 @@ struct NotesStore {
 
     private func libraryConflicts() async throws -> (moduleId: String, conflicts: [NoteConflict])? {
         var groups: [LampExactID: [NoteConflict]] = [:]
-        for conflict in try await library.pendingSyncConflicts(kind: .note) {
+        for conflict in try await library.sweepStaleSyncConflicts(kind: .note) {
             guard case let .note(local, cloud) = try await library.syncConflictCopies(id: conflict.id) else { continue }
             let entry = NoteEntry(local)
             groups[LampExactID(entry.moduleId), default: []].append(NoteConflict(
@@ -342,8 +358,14 @@ struct NotesStore {
         case .keepCloud: conflict.cloudEntry
         case .keepBoth: ModuleSyncManager.mergedNote(conflict, id: key, moduleId: moduleId)
         }
-        guard try await library.resolveNoteConflict(id: id, matching: copies, saving: chosen.libraryEdit) != nil
-        else { return false }
+        let edit = chosen.libraryEdit
+        if edit.isEmptyEdit {
+            guard try await library.resolveNoteConflictByDeleting(id: id, matching: copies) else { return false }
+            await sweepAfterDeletion()
+        } else {
+            guard try await library.resolveNoteConflict(id: id, matching: copies, saving: edit) != nil
+            else { return false }
+        }
         // The manager reloads the list even after a stale choice. Only the
         // last successful choice for this module should request publication.
         for pending in try await library.pendingSyncConflicts(kind: .note) {
@@ -431,6 +453,15 @@ struct NotesStore {
             try files.createDirectory(at: folder, withIntermediateDirectories: true)
             try files.copyItem(at: source, to: target)
         }
+    }
+}
+
+private extension LampLibrary.VerseNoteEdit {
+    // Match core's blank-save rule until the library exposes it.
+    var isEmptyEdit: Bool {
+        func blank(_ text: String) -> Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        return blank(title ?? "") && blank(content)
+            && (footnotes ?? []).allSatisfy { blank($0.content) }
     }
 }
 
