@@ -451,13 +451,16 @@ struct LibrarySyncPass {
             LampSyncFolderLayout.kind(of: $0.path) == .writingDocument && heldNow[$0.path] == nil
         })
         var report = Report(outcome, blocked: blocked.paths, preferred: await library.preferredPaths)
+        let deferredMerges = await library.deferredMerges
+        report.broughtDown.removeAll(where: deferredMerges.contains)
+        report.changedDuringPass = Array(Set(report.changedDuringPass).union(deferredMerges)).sorted()
         if database.isAppDatabase {
             Self.markPassSettled()
 
             if await olderDeviceIsWriting() {
                 SyncCoordinator.shared.olderDeviceSyncing = true
             }
-            if let unsupplied = try? unsuppliedAttachments(manifest: written.bundle.manifest) {
+            if let unsupplied = try? await library.unsuppliedAttachments(manifest: written.bundle.manifest) {
                 SyncCoordinator.shared.unsuppliedAttachments = unsupplied
             }
             // By the module each path is held as here: a read-only module's file
@@ -768,31 +771,6 @@ struct LibrarySyncPass {
     nonisolated static func digest(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
-
-    /// Attachments the writings and notes name that neither this device nor
-    /// the server holds, by library path. They still go up with them: every
-    /// writing shares one file, as every note does, so holding it back would
-    /// stop them all, and the reference mends itself, since an attachment
-    /// never changes at its path and goes up there the day it is back. One
-    /// missing here but a member of the library is on the server, and leaves
-    /// nothing to fix. The Mac reports by the same rule, from the same
-    /// manifest.
-    func unsuppliedAttachments(manifest: LampSyncLibraryManifest) throws -> [String] {
-        let modules = ModuleSyncManager.forPass(in: database)
-        return try database.registry.oldModules(excluding: [.dictionary, .book, .commentary])
-            .filter { [.devotional, .notes].contains($0.type) && $0.isEditable }
-            .flatMap {
-                try $0.type == .notes
-                    ? modules.noteMediaItems(moduleId: $0.id)
-                    : modules.devotionalMediaItems(moduleId: $0.id, forExport: true)
-            }
-            .filter {
-                !FileManager.default.fileExists(atPath: $0.localURL.path)
-                    && manifest.entry(at: $0.remotePath)?.isMember != true
-            }
-            .map(\.remotePath)
-            .sorted()
-    }
 }
 
 // MARK: - What the phone holds
@@ -858,6 +836,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             if let path { paths.insert(path) }
             kinds.insert(.module(.init(type)))
             switch type {
+            case .notes: kinds.insert(.noteMedia)
             case .book: kinds.insert(.bookMedia)
             case .commentary: kinds.insert(.commentaryMedia)
             case .dictionary: kinds.insert(.dictionaryMedia)
@@ -988,6 +967,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
     private(set) var pendingErasure: LampLibrary.PendingErasure?
 
     private let learned = LampSyncLibrarySide.Learned()
+    var deferredMerges: Set<String> { learned.deferredMerges }
     private var personalSide: LampSyncLibrarySide?
 
     private func requirePersonalSide() throws {
@@ -1250,6 +1230,77 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         gathered.local += described.files
     }
 
+    private var noteGaps: [String] = []
+
+    /// Attachments the writings and notes name that neither this device nor
+    /// the server holds, by library path. They still go up with them: every
+    /// writing shares one file, as every note does, so holding it back would
+    /// stop them all, and the reference mends itself, since an attachment
+    /// never changes at its path and goes up there the day it is back. One
+    /// missing here but a member of the library is on the server, and leaves
+    /// nothing to fix. The Mac reports by the same rule, from the same
+    /// manifest.
+    func unsuppliedAttachments(manifest: LampSyncLibraryManifest) throws -> [String] {
+        var excluded: Set<ModuleType> = [.dictionary, .book, .commentary]
+        if claims.contains(.notes) { excluded.insert(.notes) }
+        let old = try database.registry.oldModules(excluding: excluded)
+            .filter { [.devotional, .notes].contains($0.type) && $0.isEditable }
+            .flatMap {
+                try $0.type == .notes
+                    ? modules.noteMediaItems(moduleId: $0.id)
+                    : modules.devotionalMediaItems(moduleId: $0.id, forExport: true)
+            }
+            .filter {
+                !FileManager.default.fileExists(atPath: $0.localURL.path)
+                    && manifest.entry(at: $0.remotePath)?.isMember != true
+            }
+            .map(\.remotePath)
+        return (old + noteGaps.filter { manifest.entry(at: $0)?.isMember != true }).sorted()
+    }
+
+    #if DEBUG
+    @TaskLocal static var changeDuringNotesGather = false
+    #endif
+
+    private func gatherNotes(
+        _ manifest: LampSyncLibraryManifest, into gathered: inout LampSyncBundlePass.Gathered
+    ) async throws {
+        guard let side = personalSide else { throw LibrarySyncError.incomplete(["Notes"]) }
+        let library = database.phone.library
+        #if DEBUG
+        if Self.changeDuringNotesGather { throw LampSyncBundlePass.ChangedDuringPass() }
+        #endif
+        let id = LampSyncLibrarySide.remoteNotesModuleID
+        let path = try LampSyncFolderLayout.modulePath(kind: .notes, moduleID: id)
+        let collections = try await side.editableCollections(
+            kinds: [.notes], installed: [], manifest: manifest
+        ) { _ in nil }
+        // Only My Notes. Editable modules have their own save and removal rules.
+        let notes = collections.candidates.filter { LampExactID.same($0.path, path) }
+        let saved = try await LampSyncSavedAt.lastSaved(.note, in: library.personalDeletionLedger())
+        let members = Set(manifest.members.map(\.path))
+        let pictures = try await LampSyncLocalFiles.noteMedia(
+            for: library.personalNotesWithMedia(), remoteModuleID: id,
+            inLibraryAt: library.rootURL, members: members
+        )
+        let withheld = try await side.withheldPictures(memberPaths: members, queuedRemovals: gathered.deletedLocally)
+        let described = LampSyncLocalFiles.describe(notes)
+        let media = LampSyncLocalFiles.describe(
+            pictures.candidates, digests: Self.digestCache(forLibraryAt: database.documentsURL)
+        )
+        noteGaps = LampSyncLocalFiles.unresolved(
+            pictures.missing, candidates: pictures.candidates, manifest: manifest
+        ).map(\.path)
+        gathered.savedAt[path] = saved
+        gathered.refused.merge(collections.refused.filter { LampExactID.same($0.key, path) }) { _, reason in reason }
+        gathered.heldWithoutAFile.formUnion(collections.heldWithoutAFile.filter { LampExactID.same($0, path) })
+        gathered.withheld.formUnion(collections.withheld.filter { LampExactID.same($0, path) })
+        gathered.withheld.formUnion(withheld.filter { LampSyncFolderLayout.kind(of: $0) == .noteMedia })
+        for refusal in described.unreadable + media.unreadable { gathered.refused[refusal.path] = refusal.reason }
+        heldModules[path] = (.notes, id)
+        gathered.local += described.files + media.files
+    }
+
     private(set) var personalWorkFailed = false
 
     // Core reports a thrown install as a failed path and leaves it unrecorded.
@@ -1260,7 +1311,9 @@ actor PhonePassLibrary: LampSyncPassLibrary {
 
     private func claimedWork<T>(_ work: () async throws -> T) async throws -> T {
         do { return try await work() }
-        catch let refusal as HighlightRefusal {
+        catch let change as LampSyncBundlePass.ChangedDuringPass {
+            throw change
+        } catch let refusal as HighlightRefusal {
             throw LibrarySyncError.incomplete([refusal.reason])
         } catch {
             personalWorkFailed = true
@@ -1278,8 +1331,13 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         }
     }
 
+    private nonisolated func claimsNotes(_ kind: LampSyncFileKind?) -> Bool {
+        claims.contains(.notes) && (kind == .module(.notes) || kind == .noteMedia)
+    }
+
     func keptOverInstall(_ path: String) async throws -> LampSyncKeptExport? {
-        guard claims.contains(.highlights), LampSyncFolderLayout.kind(of: path) == .module(.highlights),
+        let kind = LampSyncFolderLayout.kind(of: path)
+        guard claimsNotes(kind) || (claims.contains(.highlights) && kind == .module(.highlights)),
               let personalSide else { return nil }
         return try await claimedWork { try await personalSide.keptOverInstall(path) }
     }
@@ -1402,6 +1460,25 @@ actor PhonePassLibrary: LampSyncPassLibrary {
                 blocked.block(.highlights)
                 blocked.listingFailure = reason
                 gathered.refused[ModuleType.highlights.libraryFolder] = reason
+            }
+        }
+        carriedDeletions = try database.pendingManifestChanges(source: source).filter { $0.change == .delete }
+        gathered.deletedLocally = Dictionary(
+            carriedDeletions.map { ($0.path, $0.at) }, uniquingKeysWith: { max($0, $1) }
+        )
+
+        noteGaps = []
+        if claims.contains(.notes), !blocked.kinds.contains(.module(.notes)) {
+            do {
+                try await claimedWork { try await gatherNotes(manifest, into: &gathered) }
+            } catch {
+                try Task.checkCancellation()
+                // Even a change during gather leaves no notes snapshot to send.
+                personalWorkFailed = true
+                let reason = "Could not gather notes (\(PhoneLibrary.errorCase(error)))."
+                blocked.block(.notes)
+                blocked.listingFailure = reason
+                gathered.refused[ModuleType.notes.libraryFolder] = reason
             }
         }
         preferredCopies = [:]
@@ -1531,11 +1608,6 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         try gatherPictures(
             .dictionaryMedia, held: dictionaries, ids: dictionaryIDs,
             folders: moduleMedia.dictionaryFolders(for:among:)
-        )
-
-        carriedDeletions = try database.pendingManifestChanges(source: source).filter { $0.change == .delete }
-        gathered.deletedLocally = Dictionary(
-            carriedDeletions.map { ($0.path, $0.at) }, uniquingKeysWith: { max($0, $1) }
         )
 
         // Each writing's review marks. A deleted writing's go with it
@@ -1794,6 +1866,13 @@ actor PhonePassLibrary: LampSyncPassLibrary {
 
     func install(_ path: String, from url: URL) async throws -> String? {
         let kind = LampSyncFolderLayout.kind(of: path)
+        if claimsNotes(kind) {
+            changedModuleTypes.insert(.notes)
+            return try await claimedWork {
+                guard let personalSide else { throw LibrarySyncError.incomplete([path]) }
+                return try await personalSide.install(path, from: url)
+            }
+        }
         switch kind {
         case .devotionalMedia, .noteMedia, .bookMedia, .commentaryMedia, .dictionaryMedia:
             switch kind {
@@ -1885,9 +1964,10 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         }
     }
 
-    // A claimed archive is live, unlike a pass's scratch export. Core
-    // rechecks it before replacing it and reconciles it independently.
+    // Keep a failed My Notes merge from blocking highlights and writings.
+    // Core also rechecks live archives before replacing them.
     nonisolated func reconcilesIndependently(_ path: String) -> Bool {
+        if claimsNotes(LampSyncFolderLayout.kind(of: path)) { return true }
         guard let type = LibrarySyncPass.moduleType(of: path) else { return false }
         return type != .highlights && claims.contains(type)
     }
@@ -1931,10 +2011,12 @@ actor PhonePassLibrary: LampSyncPassLibrary {
                 continue
             }
             if let type = LibrarySyncPass.moduleType(of: path) { changedModuleTypes.insert(type) }
-            if claims.contains(.highlights), LampSyncFolderLayout.kind(of: path) == .module(.highlights) {
+            let kind = LampSyncFolderLayout.kind(of: path)
+            if claimsNotes(kind) || (claims.contains(.highlights) && kind == .module(.highlights)) {
                 republish[path] = try await claimedWork {
                     guard let personalSide else { throw LibrarySyncError.incomplete([path]) }
-                    try checkHighlightArrival(path, from: url)
+                    if kind == .module(.highlights) { try checkHighlightArrival(path, from: url) }
+                    if kind == .noteMedia { changedModuleTypes.insert(.notes) }
                     return try await personalSide.reconcile([path: url])[path]
                 }
                 continue
@@ -2269,9 +2351,9 @@ actor PhonePassLibrary: LampSyncPassLibrary {
     /// A book's pictures are gathered by core's rules instead.
     private func localMedia() -> [String: URL] {
         let documents = database.documentsURL
-        var media: [String: URL] = [:]
-        for directory in [LampSyncFolderLayout.devotionalMediaDirectory, LampSyncFolderLayout.noteMediaDirectory] {
-            media.merge(LibrarySyncPass.mediaFiles(in: documents, directory: directory)) { kept, _ in kept }
+        var media = LibrarySyncPass.mediaFiles(in: documents, directory: LampSyncFolderLayout.devotionalMediaDirectory)
+        if !claims.contains(.notes) {
+            media.merge(LibrarySyncPass.mediaFiles(in: documents, directory: LampSyncFolderLayout.noteMediaDirectory)) { kept, _ in kept }
         }
         return media
     }
@@ -2428,6 +2510,15 @@ extension PhonePassLibrary {
                 let library = database.phone.library
                 let before = try await library.personalDeletionLedger()
                 try await side.applyPersonalDeletionLedger(part(ledger, claimed: true))
+                // Until core K23 clears conflicts in the deletion itself, sweep
+                // before a new note on the same verse can inherit the old pair.
+                if claims.contains(.notes) {
+                    do {
+                        _ = try await library.sweepStaleSyncConflicts(kind: .note)
+                    } catch {
+                        libraryPassLogger.warning("Could not sweep stale note conflicts after applying deletions: \(error.localizedDescription, privacy: .private)")
+                    }
+                }
                 let after = try await library.personalDeletionLedger()
                 for item in LampPersonalItemKind.allCases where before.entries(of: item) != after.entries(of: item) {
                     changedModuleTypes.insert(ModuleDatabase.owner(of: item))

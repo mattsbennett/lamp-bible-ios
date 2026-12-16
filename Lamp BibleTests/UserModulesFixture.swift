@@ -47,9 +47,9 @@ enum UserModulesFixture {
     /// A convertible collection, editable module and read-only file for
     /// each of notes and writing. Keep the two pictures and deletion history.
     /// The first pass brings the read-only files down from the server.
-    static func personal(in test: XCTestCase) throws -> (ModuleDatabase, [(String, Data)]) {
+    static func personal(in test: XCTestCase, myNotesOnly: Bool = false) throws -> (ModuleDatabase, [(String, Data)]) {
         let store = try empty(in: test)
-        try notes(in: store, extraNotes: "group")
+        try notes(in: store, extraNotes: myNotesOnly ? nil : "group")
         try writings(in: store)
         try highlights(in: store)
         try store.write { db in
@@ -82,7 +82,7 @@ enum UserModulesFixture {
             try DevotionalEntry(id: "morning", moduleId: "daily", title: "Morning",
                                 content: "Read Genesis.", lastModified: second).insert(db)
         }
-        return (store, [("Notes/class.lamp", notes), ("Writing/daily.lamp", writing)])
+        return (store, (myNotesOnly ? [] : [("Notes/class.lamp", notes)]) + [("Writing/daily.lamp", writing)])
     }
 
     static func make(
@@ -374,7 +374,7 @@ enum UserModulesFixture {
         )
     }
 
-    private static func notes(in store: ModuleDatabase, extraNotes: String = extraNotes) throws {
+    private static func notes(in store: ModuleDatabase, extraNotes: String? = extraNotes) throws {
         let notes = LampSyncLocalDeletion.notesCollectionID
         try store.saveModule(Module(
             id: notes, type: .notes, name: "My Notes", filePath: "\(notes).lamp",
@@ -411,6 +411,7 @@ enum UserModulesFixture {
             verseId: verse + 2, content: "Pictures removed.", mediaJson: "[]"
         ))
 
+        guard let extraNotes else { return }
         // The one pending re-import, as v25 left notes and writing modules.
         try store.saveModule(Module(
             id: extraNotes, type: .notes, name: "\u{301}Study\u{200D} group\u{600}",

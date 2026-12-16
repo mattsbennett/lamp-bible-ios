@@ -5078,6 +5078,18 @@ actor LibraryServer {
         return visible(path)
     }
 
+    // A referenced picture read by the library inside an install, distinct
+    // from downloads made by the engine itself.
+    private var fileReads: [LampExactID: @Sendable () async throws -> Void] = [:]
+    func onFileRead(_ path: String, _ action: @escaping @Sendable () async throws -> Void) {
+        fileReads[LampExactID(path)] = action
+    }
+
+    func readFile(_ path: String) async throws -> LampSyncRemoteFile? {
+        try await fileReads.removeValue(forKey: LampExactID(path))?()
+        return fetch(path)
+    }
+
     /// What the person does on the device while `path` downloads, once.
     private var whileFetching: [String: @Sendable () -> Void] = [:]
     func whileFetching(_ path: String, _ action: @escaping @Sendable () -> Void) {
@@ -5253,7 +5265,7 @@ struct LibraryServerStorage: LibraryEndpoint {
         try await readModuleSnapshot(type: type, fileName: fileName).data
     }
     func readFile(path: String) async throws -> Data {
-        guard let file = await server.fetch(path) else { throw ModuleStorageError.fileNotFound(path) }
+        guard let file = try await server.readFile(path) else { throw ModuleStorageError.fileNotFound(path) }
         return file.data
     }
     func listFiles(path: String) async throws -> [StoredFileListing] {
@@ -5300,12 +5312,12 @@ extension UserModulesFixture {
         ])
     }
 
-    @MainActor static func agreedPersonal(in test: XCTestCase) async throws -> (
+    @MainActor static func agreedPersonal(in test: XCTestCase, myNotesOnly: Bool = false) async throws -> (
         store: ModuleDatabase, server: LibraryServer, pass: LibrarySyncPass
     ) {
-        let (store, files) = try await Task.detached { try personal(in: test) }.value
-        return try await agree(store, with: files, in: test, sent: [
-            "Notes/notes.lamp", "Notes/group.lamp", "Writing/writing.lamp", "Writing/journal.lamp",
+        let (store, files) = try await Task.detached { try personal(in: test, myNotesOnly: myNotesOnly) }.value
+        return try await agree(store, with: files, in: test, sent: (myNotesOnly ? [] : ["Notes/group.lamp"]) + [
+            "Notes/notes.lamp", "Writing/writing.lamp", "Writing/journal.lamp",
             "Highlights/personal-highlights-HEB1.lamp", "Highlights/verbs.lamp", "Highlights/heb1-highlights-2.lamp",
             "Highlights/empty.lamp", "NoteMedia/notes/1001001/map.png", "WritingMedia/writing/Café/map.png"
         ])
@@ -5339,22 +5351,39 @@ extension UserModulesFixture {
 @MainActor
 final class SettledLibraryPassTests: XCTestCase {
     private func claimedHighlights() async throws -> (ModuleDatabase, LibraryServer, LibrarySyncPass) {
-        let (store, server, pass) = try await UserModulesFixture.agreedPersonal(in: self)
+        try await claimedPersonal(kinds: [.highlights])
+    }
+
+    private func claimedNotes() async throws -> (ModuleDatabase, LibraryServer, LibrarySyncPass) {
+        try await claimedPersonal(kinds: [.highlights, .notes])
+    }
+
+    private func claimedPersonal(kinds: [ModuleType]) async throws -> (ModuleDatabase, LibraryServer, LibrarySyncPass) {
+        let (store, server, pass) = try await UserModulesFixture.agreedPersonal(in: self, myNotesOnly: kinds.contains(.notes))
         let bundle = await server.file(LampSyncSettingsStore.path)
         let manifest = try LampSyncSettingsBundle.decode(XCTUnwrap(bundle).data).manifest
         let conversion = LibraryConversion(
             database: store, phone: store.phone,
-            support: store.documentsURL.appendingPathComponent("Support"), kinds: [.highlights]
+            support: store.documentsURL.appendingPathComponent("Support"), kinds: kinds
         )
         await conversion.synced(source: UserModulesFixture.source, storage: LibraryServerStorage(server: server),
                                 manifest: manifest)
-        XCTAssertTrue(store.isClaimed(.highlights))
+        XCTAssertTrue(Set(kinds).isSubset(of: store.claimedKinds))
         await server.resetLog()
         return (store, server, pass)
     }
 
     func testAgreedClaimedHighlightsSettleOnce() async throws {
         let (_, server, pass) = try await claimedHighlights()
+        try await checkThreePasses(server, pass)
+    }
+
+    func testAgreedClaimedNotesSettleOnce() async throws {
+        let (_, server, pass) = try await claimedNotes()
+        try await checkThreePasses(server, pass)
+    }
+
+    private func checkThreePasses(_ server: LibraryServer, _ pass: LibrarySyncPass) async throws {
         for round in 0..<3 {
             await server.resetLog()
             let outcome: LibrarySyncPass.Outcome
@@ -5374,6 +5403,358 @@ final class SettledLibraryPassTests: XCTestCase {
                 XCTAssertEqual(report.line, "nothing to do")
             }
         }
+    }
+
+    private let myNotes = "Notes/notes.lamp"
+    private let notePicture = "NoteMedia/notes/1001004/map.png"
+
+    private func settledNotes() async throws -> (ModuleDatabase, LibraryServer, LibrarySyncPass) {
+        let (store, server, pass) = try await claimedNotes()
+        _ = try await synced(pass)
+        await server.resetLog()
+        return (store, server, pass)
+    }
+
+    private func note(_ verse: Int, _ text: String, picture: Bool = false) -> LampVerseNote {
+        let owner = LampPersonalModule.notes.id
+        return LampVerseNote(
+            id: LampLibrary.noteID(moduleID: owner, reference: verse), moduleID: owner,
+            reference: verse, content: text,
+            mediaJSON: picture ? #"[{"id":"map","type":"image","filename":"map.png","mimeType":"image/png"}]"# : nil,
+            lastModified: Date(timeIntervalSince1970: 1_730_000_010)
+        )
+    }
+
+    @concurrent private func noteArchive(_ rows: [LampVerseNote]) async throws -> Data {
+        // A peer labels its collection differently. The digest of these
+        // bytes must never stand for the phone's own export after a merge.
+        try LampPersonalNotesFile.archive(rows, moduleID: LampSyncLocalDeletion.notesCollectionID, name: "Elsewhere")
+    }
+
+    private func put(_ data: Data, at path: String, on server: LibraryServer) async throws {
+        let previous = await server.file(path)?.revision
+        let revision = await server.seed(path, data)
+        _ = try await LampSyncSettingsStore.update(in: LibraryServerStorage(server: server)) { bundle in
+            bundle.manifest = try bundle.manifest.recordingWrite(
+                path, revision: revision, replacing: previous, at: ModuleDatabase.nowMilliseconds()
+            )
+        }
+        await server.resetLog()
+    }
+
+    func testClaimedNotePublishesOnceAndRecordsOwnExportAfterArrival() async throws {
+        let (store, server, pass) = try await settledNotes()
+        let library = store.phone.library
+        _ = try await library.setPersonalVerseNote(reference: 1_001_005, content: "Here")
+        let local = try await synced(pass)
+        XCTAssertEqual(local.sent, [myNotes])
+        try await quiet(pass, server)
+
+        let rows = try await library.verseNotes()
+        let arrival = note(1_001_006, "There")
+        try await put(noteArchive(rows + [arrival]), at: myNotes, on: server)
+        let received = try await synced(pass)
+        XCTAssertEqual(received.broughtDown, [myNotes])
+        XCTAssertEqual(received.sent, [])
+        let merged = try await library.verseNotes(reference: arrival.reference)
+        XCTAssertEqual(merged.map(\.content), ["There"])
+        try await quiet(pass, server)
+    }
+
+    func testClaimedNotesOfferKeptRowsInSamePass() async throws {
+        let (store, server, pass) = try await settledNotes()
+        try await put(noteArchive([note(1_001_006, "There")]), at: myNotes, on: server)
+        let revision = await server.file(myNotes)?.revision
+        let report = try await synced(pass)
+        XCTAssertEqual(report.broughtDown, [myNotes])
+        XCTAssertEqual(report.sent, [myNotes])
+        let condition = await server.writeConditions[myNotes]
+        XCTAssertEqual(condition, .ifRevision(try XCTUnwrap(revision)))
+        let source = pass.source
+        let records = try await Task.detached { try store.libraryRecords(source: source) }.value
+        XCTAssertFalse(records.record(myNotes, in: source)?.offered?.isEmpty ?? true)
+        let published = await server.file(myNotes)?.data
+        let expected = try await store.phone.library.personalArchive(.notes, moduleID: LampSyncLocalDeletion.notesCollectionID)
+        XCTAssertEqual(published, expected)
+        try await quiet(pass, server)
+    }
+
+    private func deleteOnServer(_ id: String, pass: LibrarySyncPass) async throws {
+        var ledger = LampPersonalDeletionLedger()
+        ledger.recordDeletion(.note, id, at: 4_000_000_000_000)
+        let incoming = try ledger.encoded()
+        _ = try await LampSyncSettingsStore.update(in: pass.storage) { $0.personalDeletions = incoming }
+        _ = try await synced(pass)
+    }
+
+    func testClaimedNoteLedgerDeletesOnlyLibraryRow() async throws {
+        let (store, _, pass) = try await settledNotes()
+        @concurrent func frozen() async throws -> Data {
+            let rows = try store.getAllNotesForBook(moduleId: LampSyncLocalDeletion.notesCollectionID, book: 1)
+            XCTAssertEqual(rows.count, 2)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            return try encoder.encode(rows)
+        }
+        let before = try await frozen()
+        let library = store.phone.library
+        let rows = try await library.verseNotes()
+        let victim = try XCTUnwrap(rows.first)
+        try await deleteOnServer(victim.id, pass: pass)
+        let after = try await library.verseNotes()
+        XCTAssertEqual(after, Array(rows.dropFirst()))
+        let unchanged = try await frozen()
+        XCTAssertEqual(unchanged, before)
+    }
+
+    func testClaimedNotePicturesTravelOnlyThroughLibrary() async throws {
+        let (store, server, pass) = try await settledNotes()
+        let library = store.phone.library
+        let folder = library.rootURL.appendingPathComponent("Media/Notes/1001004")
+        let frozen = store.documentsURL.appendingPathComponent("NoteMedia/notes/1001004")
+        for url in [folder, frozen] {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        }
+        try Data([1]).write(to: frozen.appendingPathComponent("old.png"))
+        try Data([2]).write(to: folder.appendingPathComponent("map.png"))
+        _ = try await library.saveVerseNote(note(1_001_004, "![Map](media/map)", picture: true))
+        let upload = try await synced(pass)
+        XCTAssertEqual(upload.sent, [notePicture, myNotes].sorted())
+        let bytes = await server.file(notePicture)?.data
+        XCTAssertEqual(bytes, Data([2]))
+        let incoming = "NoteMedia/notes/1001004/other.png"
+        try await put(Data([3]), at: incoming, on: server)
+        let download = try await synced(pass)
+        XCTAssertEqual(download.broughtDown, [incoming])
+        XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("other.png")), Data([3]))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: frozen.path), ["old.png"])
+        try await quiet(pass, server)
+    }
+
+    func testThrowingNotesMergeStillPublishesMergedHighlights() async throws {
+        let (store, server, pass) = try await settledNotes()
+        let library = store.phone.library
+        try await library.saveVerseHighlight(translationID: "HEB1", reference: 1_001_004,
+                                             startOffset: 0, endOffset: 4, setID: "verbs")
+        _ = try await putHighlights(server, setID: "verbs", id: "verbs", ref: 1_001_005)
+        _ = try await library.setPersonalVerseNote(reference: 1_001_005, content: "Here")
+        try await put(Data("Invalid notes archive".utf8), at: myNotes, on: server)
+        do {
+            _ = try await synced(pass)
+            XCTFail("Accepted a corrupt notes archive")
+        } catch LibrarySyncError.incomplete(let failures) {
+            XCTAssertTrue(failures.contains { $0.contains(myNotes) }, "\(failures)")
+        }
+        let writes = await server.writes
+        XCTAssertTrue(writes.contains(verbs))
+        try await checkPublishedVerbs(server, references: [1_001_004, 1_001_005])
+    }
+
+    func testThrowingNotesGatherRefusesNotesAndPicturesButSendsHighlights() async throws {
+        let (store, server, pass) = try await settledNotes()
+        let library = store.phone.library
+        try await library.saveVerseHighlight(translationID: "HEB1", reference: 1_001_006, startOffset: 0,
+                                             endOffset: 3, setID: "verbs")
+        // An unspellable path makes the notes export throw before it can
+        // return any candidates. Only the scratch library has this row.
+        try await Task.detached {
+            let url = library.rootURL.appendingPathComponent("UserData.sqlite")
+            let queue = try DatabaseQueue(path: url.path)
+            try await queue.write { db in
+                try db.execute(sql: """
+                    INSERT INTO editable_modules (id, kind, name, created) VALUES ('bad/path', ?, 'Bad', 0)
+                    """, arguments: [ModuleType.notes.rawValue])
+            }
+        }.value
+        try await put(Data([3]), at: notePicture, on: server)
+        try await put(noteArchive([note(1_001_006, "There")]), at: myNotes, on: server)
+        do {
+            _ = try await synced(pass)
+            XCTFail("Accepted a failed notes export")
+        } catch LibrarySyncError.incomplete(let failures) {
+            XCTAssertTrue(failures.contains { $0.contains("Could not gather notes") }, "\(failures)")
+        }
+        let writes = await server.writes
+        XCTAssertTrue(writes.contains(verbs))
+        let requests = await server.fetches + server.attempts + server.deleteAttempts
+        XCTAssertFalse(requests.contains { $0.hasPrefix("Notes/") || $0.hasPrefix("NoteMedia/") }, "\(requests)")
+        let pending = await pass.hasPersonalWork()
+        XCTAssertTrue(pending)
+    }
+
+    private func setAsideNote(in store: ModuleDatabase) async throws -> String {
+        let library = store.phone.library
+        let other = note(1_001_003, "Other copy")
+        let file = store.documentsURL.appendingPathComponent("notes.lamp")
+        try await noteArchive([other]).write(to: file)
+        let result = try await library.setAsideSyncConflicts(from: file)
+        XCTAssertEqual(result.setAside.map(LampExactID.init), [LampExactID(other.id)])
+        return other.id
+    }
+
+    func testClaimedNoteConflictDoesNotHoldOtherEdits() async throws {
+        let (store, server, pass) = try await settledNotes()
+        _ = try await setAsideNote(in: store)
+        let library = store.phone.library
+        _ = try await library.setPersonalVerseNote(reference: 1_001_005, content: "Another note")
+        let report = try await synced(pass)
+        XCTAssertEqual(report.sent, [myNotes])
+        let conflicts = try await library.pendingSyncConflicts(kind: .note)
+        XCTAssertEqual(conflicts.count, 1)
+        try await quiet(pass, server)
+    }
+
+    func testClaimedLedgerSweepsNoteConflictBeforeVerseReuse() async throws {
+        let (store, _, pass) = try await settledNotes()
+        let id = try await setAsideNote(in: store)
+        // No intervening sheet or manager load may sweep on receive's behalf.
+        let side = PhonePassLibrary(storage: pass.storage, source: pass.source, deviceName: "Fixture", database: store)
+        addTeardownBlock { await side.cleanUp() }
+        _ = try await side.recordsForPass()
+        var ledger = LampPersonalDeletionLedger()
+        ledger.recordDeletion(.note, id, at: 4_000_000_000_000)
+        var bundle = LampSyncSettingsBundle()
+        bundle.personalDeletions = try ledger.encoded()
+        try await side.receive(bundle)
+        let library = store.phone.library
+        let deleted = try await library.verseNotes(reference: 1_001_003)
+        XCTAssertTrue(deleted.isEmpty)
+        let replacement = try await library.setPersonalVerseNote(reference: 1_001_003, content: "New note")
+        XCTAssertTrue(LampExactID.same(try XCTUnwrap(replacement).id, id))
+        let conflicts = try await library.pendingSyncConflicts(kind: .note)
+        XCTAssertTrue(conflicts.isEmpty)
+    }
+
+    func testFailedNoteConflictSweepDoesNotFailLedgerPass() async throws {
+        let (store, _, pass) = try await settledNotes()
+        let id = try await setAsideNote(in: store)
+        let library = store.phone.library
+        try await Task.detached {
+            let url = library.rootURL.appendingPathComponent("UserData.sqlite")
+            let queue = try DatabaseQueue(path: url.path)
+            try await queue.write { db in
+                try db.execute(sql: """
+                    CREATE TRIGGER fail_sweep BEFORE DELETE ON sync_conflicts
+                    BEGIN SELECT RAISE(ABORT, 'sweep failed'); END
+                    """)
+            }
+        }.value
+        try await deleteOnServer(id, pass: pass)
+        let deleted = try await library.verseNotes(reference: 1_001_003)
+        XCTAssertTrue(deleted.isEmpty)
+    }
+
+    #if DEBUG
+    func testChangeDuringNotesGatherKeepsStampPending() async throws {
+        let (_, _, pass) = try await claimedNotes()
+        do {
+            _ = try await PhonePassLibrary.$changeDuringNotesGather.withValue(true) {
+                try await synced(pass)
+            }
+            XCTFail("Expected a refused notes gather")
+        } catch LibrarySyncError.incomplete(let failures) {
+            XCTAssertTrue(failures.contains { $0.contains("Could not gather notes") }, "\(failures)")
+        }
+        let pending = await pass.hasPersonalWork()
+        XCTAssertTrue(pending)
+    }
+    #endif
+
+    func testClaimedNotesChangedDuringPassDoesNotKeepStampPending() async throws {
+        let (store, server, pass) = try await claimedNotes()
+        // Inject the signal inside side.install, while it fetches a
+        // referenced picture. The engine reports a failed download here.
+        let before = await pass.hasPersonalWork()
+        XCTAssertTrue(before)
+        let rows = try await store.phone.library.verseNotes()
+        try await put(noteArchive(rows + [note(1_001_004, "Map", picture: true)]), at: myNotes, on: server)
+        await server.onFileRead(notePicture) { throw LampSyncBundlePass.ChangedDuringPass() }
+        do {
+            _ = try await synced(pass)
+            XCTFail("Expected the picture read to throw")
+        } catch LibrarySyncError.incomplete(let failures) {
+            let message = LampSyncBundlePass.ChangedDuringPass().localizedDescription
+            XCTAssertTrue(failures.contains { $0.contains(message) }, "\(failures)")
+        }
+        let pending = await pass.hasPersonalWork()
+        XCTAssertFalse(pending)
+    }
+
+    func testClaimedNotesDeferMergeWhenEditedDuringPictureDownload() async throws {
+        let (store, server, pass) = try await settledNotes()
+        let library = store.phone.library
+        _ = try await library.setPersonalVerseNote(reference: 1_001_005, content: "Here")
+        try await put(noteArchive([note(1_001_004, "Map", picture: true)]), at: myNotes, on: server)
+        await server.seed(notePicture, Data([3]))
+        await server.onFileRead(notePicture) {
+            _ = try await library.setPersonalVerseNote(reference: 1_001_006, content: "During merge")
+        }
+        let report = try await synced(pass)
+        XCTAssertFalse(report.broughtDown.contains(myNotes))
+        XCTAssertEqual(report.changedDuringPass, [myNotes])
+        XCTAssertFalse(report.sent.contains(myNotes))
+        let rows = try await library.verseNotes()
+        XCTAssertEqual(rows.map(\.reference), [1_001_001, 1_001_003, 1_001_004, 1_001_005, 1_001_006])
+        let retry = try await synced(pass)
+        XCTAssertTrue(retry.sent.contains(myNotes), retry.line)
+        let published = await server.file(myNotes)?.data
+        let expected = try await library.personalArchive(.notes, moduleID: LampSyncLocalDeletion.notesCollectionID)
+        XCTAssertEqual(published, expected)
+        let merged = try await library.verseNotes()
+        XCTAssertEqual(merged, rows)
+        try await quiet(pass, server)
+    }
+
+    func testClaimedNotesIgnoreMissingPictureInFrozenStore() async throws {
+        let (store, _, pass) = try await settledNotes()
+        let path = "NoteMedia/notes/1001001/map.png"
+        try FileManager.default.removeItem(at: store.documentsURL.appendingPathComponent(path))
+        let side = PhonePassLibrary(storage: pass.storage, source: pass.source, deviceName: "Fixture", database: store)
+        addTeardownBlock { await side.cleanUp() }
+        _ = try await side.recordsForPass()
+        _ = try await side.gather()
+        let gaps = try await side.unsuppliedAttachments(manifest: .init())
+        XCTAssertFalse(gaps.contains(path), "\(gaps)")
+    }
+
+    private func emptyClaimedNotes() async throws -> ModuleDatabase {
+        let store = try await Task.detached { try UserModulesFixture.empty(in: self) }.value
+        let conversion = LibraryConversion(
+            database: store, phone: store.phone,
+            support: store.documentsURL.appendingPathComponent("Support"), kinds: [.notes]
+        )
+        await conversion.run(nil)
+        XCTAssertTrue(store.isClaimed(.notes))
+        return store
+    }
+
+    func testClaimedGatherDatesOnlyMyNotesAndReportsItsMissingPicture() async throws {
+        let store = try await emptyClaimedNotes()
+        let library = store.phone.library
+        _ = try await library.createEditableModule(kind: .notes, name: "Other", id: "other")
+        _ = try await library.saveVerseNote(note(1_001_004, "Map", picture: true))
+        let expected = try await LampSyncSavedAt.lastSaved(.note, in: library.personalDeletionLedger())
+        let side = PhonePassLibrary(storage: LibraryServerStorage(server: LibraryServer()),
+                                    source: UserModulesFixture.source, deviceName: "Fixture", database: store)
+        addTeardownBlock { await side.cleanUp() }
+        _ = try await side.recordsForPass()
+        let orphan = try LampSyncFolderLayout.noteModuleMediaPath(moduleID: "absent", filename: "map.png")
+        var bundle = LampSyncSettingsBundle()
+        bundle.manifest = try bundle.manifest.recordingWrite(orphan, revision: "r", replacing: nil, at: 1)
+        await side.open(bundle)
+        let gathered = try await side.gather()
+        XCTAssertTrue(gathered.withheld.contains(orphan))
+        XCTAssertEqual(gathered.local.filter { $0.kind == .module(.notes) }.map(\.path), [myNotes])
+        XCTAssertEqual(gathered.savedAt[myNotes], try XCTUnwrap(expected))
+        XCTAssertNil(gathered.savedAt["Notes/other.lamp"])
+        XCTAssertTrue(side.reconcilesIndependently(myNotes))
+        XCTAssertTrue(side.reconcilesIndependently("Notes/other.lamp"))
+        XCTAssertTrue(side.reconcilesIndependently(notePicture))
+        let gaps = try await side.unsuppliedAttachments(manifest: bundle.manifest)
+        XCTAssertEqual(gaps, [notePicture])
+        let supplied = try bundle.manifest.recordingWrite(notePicture, revision: "p", replacing: nil, at: 2)
+        let resolved = try await side.unsuppliedAttachments(manifest: supplied)
+        XCTAssertEqual(resolved, [])
     }
 
     private let verbs = "Highlights/verbs.lamp"
@@ -5396,10 +5777,10 @@ final class SettledLibraryPassTests: XCTestCase {
                        file: StaticString = #filePath, line: UInt = #line) async throws {
         await server.resetLog()
         let report = try await synced(pass)
-        let fetches = await server.fetches.filter { $0.hasPrefix("Highlights/") }
-        let writes = await server.attempts.filter { $0.hasPrefix("Highlights/") }
-        let deletes = await server.deleteAttempts.filter { $0.hasPrefix("Highlights/") }
-        XCTAssertEqual(fetches + writes + deletes, [], file: file, line: line)
+        let requests = await server.fetches + server.attempts + server.deleteAttempts
+        XCTAssertEqual(requests.filter {
+            $0.hasPrefix("Highlights/") || $0.hasPrefix("Notes/") || $0.hasPrefix("NoteMedia/")
+        }, [], file: file, line: line)
         XCTAssertEqual(report.line, "nothing to do", file: file, line: line)
     }
 
