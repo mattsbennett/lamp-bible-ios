@@ -18,6 +18,8 @@ import LampModuleKit
 import os
 import UIKit
 
+private let libraryPassLogger = Logger(subsystem: "com.neus.Lamp-Bible", category: "LibrarySyncPass")
+
 /// Part of the settings bundle that something on this device keeps.
 ///
 /// `change` runs inside the bundle's read-merge-write, once per attempt and
@@ -420,6 +422,9 @@ struct LibrarySyncPass {
             discardUnconfirmedSeeds(failed: true)
             try? await saveRecords(records, library: library)
             throw error
+        }
+        for message in outcome.unobservedArchiveMessages {
+            libraryPassLogger.warning("Library sync deferred a deletion: \(message, privacy: .private)")
         }
         settleDocumentRecords(await library.deletedWhileTakenIn)
         let kept = await library.keptThoughDeletedElsewhere
@@ -910,6 +915,9 @@ actor PhonePassLibrary: LampSyncPassLibrary {
     }
 
     func cleanUp() {
+        for item in learned.skippedItems {
+            libraryPassLogger.warning("Library sync skipped a \(item.kind.rawValue, privacy: .public): \(item.title, privacy: .private) in \(item.path, privacy: .private)")
+        }
         try? FileManager.default.removeItem(at: scratch)
     }
 
@@ -968,18 +976,43 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         }
         var described = LampSyncLocalFiles.describe(
             candidates, digests: Self.digestCache(forLibraryAt: database.documentsURL)
-        )
+        ) { file, identity in
+            if manifest != nil, case .module = file.kind {
+                personalSide?.noteInstalledArchive(file, identity: identity)
+            }
+        }
         described.unreadable += installed.unplaceable
         return described
     }
 
     private(set) var pendingErasure: LampLibrary.PendingErasure?
 
+    private let learned = LampSyncLibrarySide.Learned()
+    private var personalSide: LampSyncLibrarySide?
+
+    private func requirePersonalSide() throws {
+        guard personalClaims.isEmpty || personalSide != nil else {
+            throw LibrarySyncError.incomplete(["Missing personal records for this pass"])
+        }
+    }
+
+    // The first receive, retries, gather and committed bundle all use the
+    // erase snapshot taken with the pass records.
     func recordsForPass() async throws -> LampSyncFileRecords {
-        if !claims.isDisjoint(with: PersonalConversionPreflight.kinds) {
-            let pending = try await database.phone.library.pendingErasure()
-            try database.forgetErasedRecords(pending.paths, claims: claims)
-            pendingErasure = pending
+        if !personalClaims.isEmpty, personalSide == nil {
+            let library = database.phone.library
+            let snapshot = try await library.pendingErasure()
+            if personalSide == nil {
+                pendingErasure = snapshot
+                personalSide = LampSyncLibrarySide(
+                    library: library, workspace: scratch.appendingPathComponent("Personal"),
+                    learned: learned, pendingErasure: pendingErasure,
+                    deviceName: deviceName, readRemote: { [storage] path in try await storage.readFile(path: path) }
+                )
+            }
+        }
+        if let pendingErasure {
+            try database.forgetErasedRecords(pendingErasure.paths, claims: claims)
         }
         return try database.libraryRecords(source: source)
     }
@@ -1033,7 +1066,6 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         return records
     }
 
-    private var highlightSide: LampSyncLibrarySide?
     private var highlightDigests: [LampExactID: (set: LampHighlightSet, digest: String)] = [:]
     private var skippedHighlightSets = Set<LampExactID>()
     private var rejectedHighlights: [LampExactID: String] = [:]
@@ -1157,25 +1189,21 @@ actor PhonePassLibrary: LampSyncPassLibrary {
     private func gatherHighlights(
         _ manifest: LampSyncLibraryManifest, into gathered: inout LampSyncBundlePass.Gathered
     ) async throws {
-        highlightSide = nil
-        highlightDigests = [:]
+        guard let side = personalSide else { throw LibrarySyncError.incomplete(["Highlights"]) }
+        // A failed retry must not authorize deletions with an earlier gather.
+        highlightDigests.removeAll()
+        var digests: [LampExactID: (set: LampHighlightSet, digest: String)] = [:]
         skippedHighlightSets = []
         let library = database.phone.library
         let sets = try await library.highlightSets()
         let names = try await highlightNames(sets, manifest: manifest, into: &gathered)
-        let side = LampSyncLibrarySide(
-            library: library, workspace: scratch.appendingPathComponent("Personal"),
-            pendingErasure: pendingErasure,
-            highlightSetIDsByModule: Dictionary(uniqueKeysWithValues: names.map { ($0.value, $0.key.string) }),
-            deviceName: deviceName, readRemote: { [storage] path in try await storage.readFile(path: path) }
-        )
         let ledger = try await library.personalDeletionLedger()
         // Read before export. An edit between the two then protects the set from deletion.
         for set in sets {
             guard let id = names[LampExactID(set.id)] else { continue }
             let path = try LampSyncFolderLayout.modulePath(kind: .highlights, moduleID: id)
             rejectedHighlights[LampExactID(path)] = nil
-            highlightDigests[LampExactID(path)] = (set, try await documentDigest(set, moduleID: id))
+            digests[LampExactID(path)] = (set, try await documentDigest(set, moduleID: id))
             // Core takes String keys. Pass one set at a time so canonical
             // equivalents never share a lookup.
             gathered.savedAt[path] = LampSyncSavedAt.paths(
@@ -1184,11 +1212,34 @@ actor PhonePassLibrary: LampSyncPassLibrary {
                 highlightSetsPresentSince: { ledger.entry(.highlightSet, $0)?.presentSince }, decks: []
             )[path]
         }
-        let collections = try await side.editableCollections { names[LampExactID($0)] }
-        let described = LampSyncLocalFiles.describe(collections.candidates.filter { $0.kind == .module(.highlights) })
-        for (path, reason) in collections.refused where LampSyncFolderLayout.kind(of: path) == .module(.highlights) {
-            gathered.refused[path] = reason
+        // Core inverts a String-keyed map. Detect collisions among the IDs
+        // it actually reads, including a set created since discovery. Both
+        // exports are valid, but neither can safely authorize a deletion.
+        var spellings = [LampExactID: Int]()
+        let collections = try await side.editableCollections(
+            kinds: [.highlights], installed: [], manifest: manifest
+        ) { id in
+            spellings[LampExactID(id.precomposedStringWithCanonicalMapping), default: 0] += 1
+            return names[LampExactID(id)]
         }
+        highlightDigests = digests.filter {
+            spellings[LampExactID($0.value.set.id.precomposedStringWithCanonicalMapping)] == 1
+        }
+        gathered.savedAt.merge(collections.savedAt) { _, saved in saved }
+        gathered.refused.merge(collections.refused) { _, reason in reason }
+        gathered.withheld.formUnion(collections.withheld)
+        if !collections.skipped.isEmpty, gathered.refused[ModuleType.highlights.libraryFolder] == nil {
+            let skipped = collections.skipped.sorted().joined(separator: ", ")
+            let reason = "Could not identify every highlights file. Skipped sets: \(skipped)."
+            blocked.listingFailure = reason
+            gathered.refused[ModuleType.highlights.libraryFolder] = reason
+        }
+        // A missing export alone cannot stand for a held set on the phone.
+        // Only a rejection matching this source's recorded revision can.
+        gathered.heldWithoutAFile.formUnion(collections.heldWithoutAFile.filter {
+            rejectedHighlights[LampExactID($0)] != nil
+        })
+        let described = LampSyncLocalFiles.describe(collections.keptInstalled + collections.candidates)
         for refusal in described.unreadable { gathered.refused[refusal.path] = refusal.reason }
         for file in described.files {
             guard let id = LampSyncFolderLayout.remoteModuleID(of: file.path) else {
@@ -1197,10 +1248,6 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             heldModules[file.path] = (.highlights, id)
         }
         gathered.local += described.files
-        for member in manifest.members where member.kind == .module(.highlights) && rejectedHighlights[LampExactID(member.path)] != nil {
-            gathered.heldWithoutAFile.insert(member.path)
-        }
-        highlightSide = side
     }
 
     private(set) var personalWorkFailed = false
@@ -1233,16 +1280,16 @@ actor PhonePassLibrary: LampSyncPassLibrary {
 
     func keptOverInstall(_ path: String) async throws -> LampSyncKeptExport? {
         guard claims.contains(.highlights), LampSyncFolderLayout.kind(of: path) == .module(.highlights),
-              let highlightSide else { return nil }
-        return try await claimedWork { try await highlightSide.keptOverInstall(path) }
+              let personalSide else { return nil }
+        return try await claimedWork { try await personalSide.keptOverInstall(path) }
     }
 
     private func installHighlights(_ path: String, from url: URL) async throws -> String? {
-        guard let highlightSide, let id = LampSyncFolderLayout.remoteModuleID(of: path) else {
+        guard let personalSide, let id = LampSyncFolderLayout.remoteModuleID(of: path) else {
             throw LibrarySyncError.incomplete([path])
         }
         try checkHighlightArrival(path, from: url)
-        let digest = try await highlightSide.install(path, from: url)
+        let digest = try await personalSide.install(path, from: url)
         let library = database.phone.library
         rejectedHighlights[LampExactID(path)] = nil
         let sets = try await library.highlightSets()
@@ -1271,6 +1318,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
     /// Everything this device holds, read after the other devices'
     /// deletions were applied.
     func gather() async throws -> LampSyncBundlePass.Gathered {
+        try requirePersonalSide()
         #if DEBUG
         // The whole point of the actor: gathering reads and digests every
         // file and exports every collection, and on main it stutters
@@ -1885,9 +1933,9 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             if let type = LibrarySyncPass.moduleType(of: path) { changedModuleTypes.insert(type) }
             if claims.contains(.highlights), LampSyncFolderLayout.kind(of: path) == .module(.highlights) {
                 republish[path] = try await claimedWork {
-                    guard let highlightSide else { throw LibrarySyncError.incomplete([path]) }
+                    guard let personalSide else { throw LibrarySyncError.incomplete([path]) }
                     try checkHighlightArrival(path, from: url)
-                    return try await highlightSide.reconcile([path: url])[path]
+                    return try await personalSide.reconcile([path: url])[path]
                 }
                 continue
             }
@@ -1921,7 +1969,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             guard let held = heldModules[path] else { return }
             if held.type == .highlights, claims.contains(.highlights) {
                 try await claimedWork {
-                    guard let highlightSide, let gathered = highlightDigests[LampExactID(path)],
+                    guard let personalSide, let gathered = highlightDigests[LampExactID(path)],
                           let current = try await database.phone.library.highlightSets().first(where: {
                               LampExactID.same($0.id, gathered.set.id) && $0.moduleID.map { LampExactID.same($0, held.id) } == true
                           }),
@@ -1929,7 +1977,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
                         keptThoughDeletedElsewhere.insert(path)
                         return
                     }
-                    try await highlightSide.deleteLocally(path)
+                    try await personalSide.deleteLocally(path)
                     changedModuleTypes.insert(.highlights)
                 }
                 return
@@ -2371,15 +2419,15 @@ extension PhonePassLibrary {
     // Both the bundle opened before gather and the one actually committed
     // can carry deletions. A concurrent writer can add them between the two.
     func receive(_ bundle: LampSyncSettingsBundle) async throws {
+        try requirePersonalSide()
         if let ledger = LampSyncBundleLedgers.personalDeletions(in: bundle) {
             try database.mergePersonalDeletionLedger(part(ledger, claimed: false))
             let removed = try database.applyPersonalDeletionLedger()
             changedModuleTypes.formUnion(Self.moduleTypes(of: removed, in: database, claims: claims))
-            if !personalClaims.isEmpty {
+            if let side = personalSide {
                 let library = database.phone.library
                 let before = try await library.personalDeletionLedger()
-                try await library.mergePersonalDeletionLedger(part(ledger, claimed: true))
-                try await library.applyPersonalDeletionLedger()
+                try await side.applyPersonalDeletionLedger(part(ledger, claimed: true))
                 let after = try await library.personalDeletionLedger()
                 for item in LampPersonalItemKind.allCases where before.entries(of: item) != after.entries(of: item) {
                     changedModuleTypes.insert(ModuleDatabase.owner(of: item))

@@ -104,7 +104,10 @@ final class NotesStoreTests: XCTestCase {
         return NotesStore(database: database, manager: manager)
     }
 
-    private func setAside(_ store: NotesStore, module: String = "notes", verse: Int = 1) async throws {
+    private func setAside(
+        _ store: NotesStore, module: String = "notes", verse: Int = 1,
+        bodylessCloud: (title: String, footnote: String)? = nil
+    ) async throws {
         let library = store.database.phone.library
         let owner = NoteMedia.isKeptByVerse(module) ? LampPersonalModule.notes.id : module
         let ref = scope.verseId(verse)
@@ -117,7 +120,17 @@ final class NotesStoreTests: XCTestCase {
         }
         try await library.saveVerseNote(copy("local", time: 4_000_000_000, end: 2), preserveLastModified: true)
         let file = store.database.documentsURL.appendingPathComponent("\(module).lamp")
-        try LampPersonalNotesFile.archive([copy("cloud", time: 4_000_000_010, end: 3)], moduleID: module).write(to: file)
+        let cloud: LampVerseNote
+        if let bodylessCloud {
+            cloud = LampVerseNote(
+                id: id, moduleID: owner, reference: ref, title: bodylessCloud.title, content: "\n",
+                footnotes: [.init(id: "one", kind: "f", content: bodylessCloud.footnote)],
+                lastModified: Date(timeIntervalSince1970: 4_000_000_010)
+            )
+        } else {
+            cloud = copy("cloud", time: 4_000_000_010, end: 3)
+        }
+        try LampPersonalNotesFile.archive([cloud], moduleID: module).write(to: file)
         let result = try await library.setAsideSyncConflicts(from: file)
         XCTAssertEqual(result.setAside, [id])
     }
@@ -434,6 +447,96 @@ final class NotesStoreTests: XCTestCase {
         let rows = try await library.verseNotes()
         XCTAssertEqual(rows.first?.title, "From Mac")
         XCTAssertEqual(rows.first?.content, "second")
+    }
+
+    private func storedNoteConflicts(_ store: NotesStore) async throws -> [String] {
+        let url = store.database.phone.library.rootURL.appendingPathComponent("UserData.sqlite")
+        let queue = try DatabaseQueue(path: url.path)
+        return try await queue.read { try String.fetchAll($0, sql: "SELECT id FROM sync_conflicts WHERE kind = 'note'") }
+    }
+
+    func testDeletedNoteConflictDoesNotReturnWhenIDIsReused() async throws {
+        let store = try await claimedNotes()
+        try await setAside(store)
+        let library = store.database.phone.library
+        let id = "personal-notes:1001001"
+        let base = try await store.chapter(scope, creatingMyNotes: false)
+        try await store.saveChapter([], base: base, in: scope)
+        let deleted = try await library.verseNotes()
+        XCTAssertTrue(deleted.isEmpty)
+        let replacement = try await library.setPersonalVerseNote(reference: scope.verseId(1), content: "new")
+        XCTAssertEqual(replacement?.id, id)
+        let reloaded = try await store.conflicts(droppingSettled: false)
+        XCTAssertNil(reloaded)
+    }
+
+    func testClaimedSheetDropsSettledPair() async throws {
+        let store = try await claimedNotes()
+        try await setAside(store)
+        let library = store.database.phone.library
+        guard case let .note(_, cloud) = try await library.syncConflictCopies(id: "note:personal-notes:1001001")
+        else { return XCTFail("Missing note pair") }
+        try await library.saveVerseNote(cloud)
+        let list = try await store.conflicts(droppingSettled: true)
+        XCTAssertNil(list)
+        let stored = try await storedNoteConflicts(store)
+        XCTAssertEqual(stored, [])
+    }
+
+    func testKeepingTitleOnlyOrFootnoteOnlyCopySavesTheNote() async throws {
+        for (title, footnote) in [("Only title", " "), (" ", "Only footnote")] {
+            let store = try await claimedNotes()
+            try await setAside(store, bodylessCloud: (title, footnote))
+            let list = try await store.conflicts(droppingSettled: false)
+            let shown = try XCTUnwrap(list?.conflicts.first)
+            let last = try await store.resolve(shown, in: "notes", keeping: .keepCloud)
+            XCTAssertTrue(last)
+            let rows = try await store.database.phone.library.verseNotes()
+            if title != " " {
+                XCTAssertEqual(rows.first?.title, title)
+            } else {
+                XCTAssertEqual(rows.first?.footnotes.first?.content, footnote)
+            }
+        }
+    }
+
+    func testKeepingBlankCopyDeletesAfterBothCopiesAndClearsConflict() async throws {
+        let store = try await claimedNotes()
+        try await setAside(store, bodylessCloud: (" ", " "))
+        let list = try await store.conflicts(droppingSettled: false)
+        let shown = try XCTUnwrap(list?.conflicts.first)
+        let last = try await store.resolve(shown, in: "notes", keeping: .keepCloud)
+        XCTAssertTrue(last)
+        let library = store.database.phone.library
+        let rows = try await library.verseNotes()
+        XCTAssertTrue(rows.isEmpty)
+        let ledger = try await library.personalDeletionLedger()
+        let deletion = try XCTUnwrap(ledger.entry(.note, shown.localEntry.id)?.deletedAt)
+        XCTAssertGreaterThanOrEqual(deletion, 4_000_000_011_000)
+        let stored = try await storedNoteConflicts(store)
+        XCTAssertEqual(stored, [])
+    }
+
+    func testStaleBlankChoiceReturnsFalse() async throws {
+        let store = try await claimedNotes()
+        try await setAside(store, bodylessCloud: (" ", " "))
+        let list = try await store.conflicts(droppingSettled: false)
+        let shown = try XCTUnwrap(list?.conflicts.first)
+        let library = store.database.phone.library
+        try await library.setPersonalVerseNote(reference: shown.verseId, content: "edited")
+        let accepted = try await store.resolve(shown, in: "notes", keeping: .keepCloud)
+        XCTAssertFalse(accepted)
+        let rows = try await library.verseNotes()
+        XCTAssertEqual(rows.map(\.content), ["edited"])
+        let reloaded = try await store.conflicts(droppingSettled: false)
+        let current = try XCTUnwrap(reloaded?.conflicts.first)
+        XCTAssertEqual(current.localEntry.content, "edited")
+
+        try await library.deleteVerseNote(id: current.localEntry.id)
+        let gone = try await store.resolve(current, in: "notes", keeping: .keepCloud)
+        XCTAssertFalse(gone)
+        let stored = try await storedNoteConflicts(store)
+        XCTAssertEqual(stored, [])
     }
 
     func testLibraryChoicesMatchOldChoicesAndResolveOnlyOnce() async throws {
