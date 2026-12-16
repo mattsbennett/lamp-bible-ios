@@ -1330,6 +1330,25 @@ struct CommentaryItemOccurrence: Hashable {
 
 // MARK: - Notes Cell Data
 
+/// A claimed launch can precede the first listing. Only a loaded picker
+/// may replace a saved selection, using the selection at display time.
+struct NotesModulePicker {
+    let rows: [(id: String, name: String)]
+
+    @concurrent static func load(from database: ModuleDatabase) async throws -> Self? {
+        do {
+            let modules = try database.registry.getAllModules(type: .notes)
+            return Self(rows: modules.map { ($0.id, $0.name) })
+        } catch PhoneLibrary.ReadError.notesNotLoaded {
+            return nil
+        }
+    }
+
+    func fallback(for selection: String) -> String? {
+        rows.contains { LampExactID.same($0.id, selection) } ? nil : rows.first?.id
+    }
+}
+
 /// Only a successful read supplies a base for edits. A failed load keeps
 /// the last saved notes but leaves no chapter open for editing.
 struct NotesLoad {
@@ -3449,16 +3468,16 @@ struct ToolPanelView: View {
         do {
             notesPickerGeneration &+= 1
             let generation = notesPickerGeneration
-            let database = moduleDatabase
-            let modules = try await Task.detached { try database.registry.getAllModules(type: .notes) }.value
+            let picker = try await NotesModulePicker.load(from: moduleDatabase)
             guard generation == notesPickerGeneration else { return }
-            notesModules = modules.map { ($0.id, $0.name) }
-
-            // If no modules exist yet, the default will be created on first use
-            // If current selection is not in list, select first available
-            if !notesModules.isEmpty && !notesModules.contains(where: { LampExactID.same($0.id, notesModuleId) }) {
-                notesModuleId = notesModules.first?.id ?? "notes"
+            guard let picker else {
+                // A failed launch listing may have no sync pass to retry it.
+                // The first successful refresh posts .notes and reloads us.
+                await moduleDatabase.refreshNotesList()
+                return
             }
+            notesModules = picker.rows
+            if let fallback = picker.fallback(for: notesModuleId) { notesModuleId = fallback }
         } catch {
             print("Failed to load notes modules: \(error)")
         }

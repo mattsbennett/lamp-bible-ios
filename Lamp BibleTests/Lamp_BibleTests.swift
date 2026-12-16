@@ -5442,6 +5442,530 @@ final class SettledLibraryPassTests: XCTestCase {
         await server.resetLog()
     }
 
+    private let studyPath = "Notes/study.lamp"
+
+    private func studyFixture() async throws -> (ModuleDatabase, LibraryServer, LibrarySyncPass) {
+        let (store, server, pass) = try await settledNotes()
+        try await store.phone.library.createEditableModule(kind: .notes, name: "Study", id: "study", renamedAt: 1_000)
+        return (store, server, pass)
+    }
+
+    private func removeStudyElsewhere(
+        _ server: LibraryServer, _ pass: LibrarySyncPass, at time: Int64 = 4_000_000_000_000
+    ) async throws {
+        let path = studyPath
+        let revision = await server.file(path)?.revision
+        _ = try await LampSyncSettingsStore.update(in: pass.storage) { bundle in
+            bundle.manifest = try bundle.manifest.removing(path, at: time, revision: revision)
+        }
+        await server.resetLog()
+    }
+
+    @concurrent private func studyAgreement(_ store: ModuleDatabase, clear: Bool = false) async throws -> String? {
+        let db = try DatabaseQueue(path: store.phone.library.rootURL.appendingPathComponent("UserData.sqlite").path)
+        if clear {
+            try await db.write { try $0.execute(sql: "DELETE FROM agreed_module_exports WHERE module_id = 'study'") }
+        }
+        return try await db.read {
+            try String.fetchOne($0, sql: "SELECT digest FROM agreed_module_exports WHERE module_id = 'study'")
+        }
+    }
+
+    @concurrent private func studyRecord(_ store: ModuleDatabase) async throws -> SyncFileRecord? {
+        try store.syncFileRecord(source: UserModulesFixture.source, path: "Notes/study.lamp")
+    }
+
+    func testCreatedNotesModulePublishesOnce() async throws {
+        let (store, server, pass) = try await settledNotes()
+        let id = try await store.createNotesModule(Module(id: "draft", type: .notes, name: "Study",
+                                                          filePath: "draft.json", isEditable: true))
+        XCTAssertEqual(id, "study")
+        let sent = try await synced(pass)
+        XCTAssertEqual(sent.sent, [studyPath])
+        try await quiet(pass, server)
+    }
+
+    func testClaimedLaunchKeepsSavedPickerSelectionUntilFirstListing() async throws {
+        let store = try await emptyClaimedNotes()
+        try await store.phone.library.createEditableModule(kind: .notes, name: "Study")
+        // A read-only reopen loads the actual claim without racing an automatic refresh.
+        let launch = try await Task.detached {
+            try store.saveModule(Module(id: "journal", type: .devotional, name: "Journal",
+                                        filePath: "journal.json", isEditable: true))
+            return try ModuleDatabase(readOnlyAt: store.fileURL)
+        }.value
+        XCTAssertTrue(launch.isClaimed(.notes))
+        var saved = "study"
+        func reload() async throws {
+            let picker = try await NotesModulePicker.load(from: launch)
+            if let fallback = picker?.fallback(for: saved) { saved = fallback }
+        }
+        try await reload()
+        XCTAssertEqual(saved, "study")
+        XCTAssertNil(launch.phone.editableNotes)
+        try await Task.detached {
+            let registry = launch.registry
+            XCTAssertEqual(try registry.getModule(id: "journal")?.name, "Journal")
+            XCTAssertTrue(try registry.contains(id: "journal"))
+            XCTAssertEqual(try registry.getAllModules(omittingUnloadedNotes: true).map(\.id), ["journal"])
+            XCTAssertThrowsError(try registry.getModule(id: "study"))
+            XCTAssertThrowsError(try registry.getAllModules(type: .notes))
+            XCTAssertThrowsError(try registry.getAllModules())
+            XCTAssertThrowsError(try registry.allIDs())
+            XCTAssertThrowsError(try registry.contains(id: "study"))
+            do {
+                let id = try await registry.availableID(base: "study")
+                XCTFail("Offered \(id) before the notes list loaded")
+            } catch PhoneLibrary.ReadError.notesNotLoaded {}
+        }.value
+        await launch.refreshNotesList()
+        try await reload()
+        XCTAssertEqual(saved, "study")
+        let available = try await launch.registry.availableID(base: "study")
+        XCTAssertEqual(available, "study-2")
+        saved = "gone"
+        try await reload()
+        XCTAssertEqual(saved, LampSyncLocalDeletion.notesCollectionID)
+    }
+
+    func testRecreatingNotesModuleCancelsItsPhoneRemovalBeforePass() async throws {
+        let (store, server, pass) = try await studyFixture()
+        _ = try await synced(pass)
+        let target = ModuleDeletion(type: .notes, moduleID: "study", name: "Study")
+        try await target.perform(in: store) {
+            await Task.detached {
+                ModuleSyncManager.recordModuleRemoval(type: .notes, moduleId: "study",
+                                                     source: UserModulesFixture.source, database: store)
+            }.value
+        }
+        let source = UserModulesFixture.source
+        let queued = try await Task.detached { try store.pendingManifestChanges(source: source) }.value
+        XCTAssertEqual(queued.map(\.path), [studyPath])
+        let draft = Module(id: "draft", type: .notes, name: "Study", filePath: "draft.json", isEditable: true)
+        let id = try await store.createNotesModule(draft)
+        XCTAssertEqual(id, "study")
+        let pending = try await Task.detached { try store.pendingManifestChanges(source: source) }.value
+        XCTAssertTrue(pending.isEmpty)
+        let report = try await synced(pass)
+        XCTAssertEqual(report.deletionsSent, [])
+        let bundle = await server.file(LampSyncSettingsStore.path)
+        let manifest = try LampSyncSettingsBundle.decode(XCTUnwrap(bundle).data).manifest
+        XCTAssertTrue(manifest.entry(at: studyPath)?.isMember == true)
+        try await quiet(pass, server)
+    }
+
+    func testHeldNotesModuleAndPictureNeedNoFetch() async throws {
+        let (store, server, pass) = try await studyFixture()
+        let library = store.phone.library
+        let folder = library.rootURL.appendingPathComponent("Media/Notes/\(LampLibrary.noteModuleMediaOwnerID("study"))")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data([7]).write(to: folder.appendingPathComponent("map.png"))
+        try await library.setPersonalVerseNote(reference: 1_001_012, moduleID: "study", content: "![Map](media/map)",
+            mediaJSON: #"[{"id":"map","type":"image","filename":"map.png","mimeType":"image/png"}]"#)
+        let picture = try LampSyncFolderLayout.noteModuleMediaPath(moduleID: "study", filename: "map.png")
+        let first = try await synced(pass)
+        XCTAssertEqual(first.sent, [picture, studyPath].sorted())
+        let bytes = await server.file(picture)?.data
+        XCTAssertEqual(bytes, Data([7]))
+        try await quiet(pass, server)
+    }
+
+    func testMediaFailureRefusesTheEditableNotesModule() async throws {
+        let (store, _, pass) = try await studyFixture()
+        try await store.phone.library.setPersonalVerseNote(reference: 1_001_012, moduleID: "study",
+            content: "Map", mediaJSON: #"[{"id":"map","type":"image","filename":"../map.png"}]"#)
+        let side = PhonePassLibrary(storage: pass.storage, source: pass.source, deviceName: "Fixture", database: store)
+        addTeardownBlock { await side.cleanUp() }
+        _ = try await side.recordsForPass()
+        let gathered = try await side.gather()
+        XCTAssertTrue(gathered.local.contains { $0.path == studyPath })
+        XCTAssertNotNil(gathered.refused[studyPath])
+        XCTAssertNil(gathered.refused[myNotes])
+    }
+
+    func testFailedModuleExportStillGathersItsPicture() async throws {
+        let (store, _, pass) = try await studyFixture()
+        let library = store.phone.library
+        let folder = library.rootURL.appendingPathComponent("Media/Notes/\(LampLibrary.noteModuleMediaOwnerID("study"))")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data([7]).write(to: folder.appendingPathComponent("map.png"))
+        try await library.setPersonalVerseNote(reference: 1_001_012, moduleID: "study", content: "![Map](media/map)",
+            mediaJSON: #"[{"id":"map","type":"image","filename":"map.png","mimeType":"image/png"}]"#)
+        let side = PhonePassLibrary(storage: pass.storage, source: pass.source, deviceName: "Fixture", database: store)
+        addTeardownBlock { await side.cleanUp() }
+        _ = try await side.recordsForPass()
+        let first = try await side.gather()
+        // Block just this archive's next atomic write in the pass workspace.
+        let archive = try XCTUnwrap(first.local.first { $0.path == studyPath }?.url)
+        try FileManager.default.removeItem(at: archive)
+        try FileManager.default.createDirectory(at: archive, withIntermediateDirectories: false)
+        let gathered = try await side.gather()
+        XCTAssertNotNil(gathered.refused[studyPath])
+        XCTAssertFalse(gathered.local.contains { $0.path == studyPath })
+        let picture = try LampSyncFolderLayout.noteModuleMediaPath(moduleID: "study", filename: "map.png")
+        XCTAssertTrue(gathered.local.contains { $0.path == picture })
+    }
+
+    func testEarlierRemoteNotesModuleRenameLoses() async throws {
+        let (store, server, pass) = try await studyFixture()
+        _ = try await synced(pass)
+        let peer = LampLibrary(rootURL: store.documentsURL.appendingPathComponent("Peer"))
+        try await peer.createEditableModule(kind: .notes, name: "Earlier", id: "study", renamedAt: 500)
+        try await put(peer.editableModuleArchive(id: "study"), at: studyPath, on: server)
+        let arrival = try await synced(pass)
+        XCTAssertEqual(arrival.sent, [studyPath])
+        let module = try await store.phone.library.editableModule(id: "study")
+        XCTAssertEqual(module?.name, "Study")
+        XCTAssertEqual(module?.renamedAt, 1_000)
+        let sent = await server.file(studyPath)?.data
+        let held = try await store.phone.library.editableModuleArchive(id: "study")
+        XCTAssertEqual(sent, held)
+        try await quiet(pass, server)
+    }
+
+    func testLaterNotesModuleRenameArrivesAndRefreshesRegistry() async throws {
+        let (store, server, pass) = try await studyFixture()
+        _ = try await synced(pass)
+        let peer = LampLibrary(rootURL: store.documentsURL.appendingPathComponent("Peer"))
+        try await peer.createEditableModule(kind: .notes, name: "Later", description: "Elsewhere",
+                                            id: "study", renamedAt: 4_000_000_000_000)
+        try await put(peer.editableModuleArchive(id: "study"), at: studyPath, on: server)
+        let arrival = try await synced(pass)
+        XCTAssertEqual(arrival.broughtDown, [studyPath])
+        let module = try await Task.detached { try store.registry.getModule(id: "study") }.value
+        XCTAssertEqual(module?.name, "Later")
+        XCTAssertEqual(module?.description, "Elsewhere")
+        let agreed = try await studyAgreement(store)
+        let record = try await studyRecord(store)
+        XCTAssertEqual(agreed, try XCTUnwrap(record?.uploadedDigest))
+        try await quiet(pass, server)
+    }
+
+    func testOnlyExplicitDeletionRemovesUnchangedNotesModule() async throws {
+        let (store, server, pass) = try await studyFixture()
+        try await store.phone.library.setPersonalVerseNote(reference: 1_001_012, moduleID: "study", content: "Sent")
+        _ = try await synced(pass)
+        // A matching upload still proves agreement without the item list.
+        _ = try await studyAgreement(store, clear: true)
+        let original = await server.file(studyPath)
+        try await server.delete(studyPath, condition: .ifRevision(try XCTUnwrap(original?.revision)))
+        let missing = try await synced(pass)
+        XCTAssertNotNil(missing.missing[studyPath])
+        let stillHere = try await store.phone.library.editableModule(id: "study")
+        XCTAssertNotNil(stillHere)
+        await server.restore(studyPath, try XCTUnwrap(original))
+        try await removeStudyElsewhere(server, pass)
+        let removed = try await synced(pass)
+        XCTAssertEqual(removed.deletedHere, [studyPath])
+        let gone = try await store.phone.library.editableModule(id: "study")
+        XCTAssertNil(gone)
+        let rescues = try await store.phone.library.pendingRescueNotices()
+        XCTAssertTrue(rescues.isEmpty)
+        XCTAssertEqual(store.phone.editableNotes, [])
+    }
+
+    func testNotesModuleEditedDuringPassDefersDeletion() async throws {
+        let (store, server, pass) = try await studyFixture()
+        _ = try await synced(pass)
+        try await removeStudyElsewhere(server, pass)
+        let side = PhonePassLibrary(storage: pass.storage, source: pass.source, deviceName: "Fixture", database: store)
+        addTeardownBlock { await side.cleanUp() }
+        let records = try await side.recordsForPass()
+        let seeded = await side.seeded(records)
+        XCTAssertNotNil(seeded.record(studyPath, in: pass.source)?.uploadedDigest)
+        let files = try await side.gather()
+        XCTAssertTrue(files.local.contains { LampExactID.same($0.path, studyPath) })
+        try await store.phone.library.setPersonalVerseNote(reference: 1_001_012, moduleID: "study", content: "During")
+        do {
+            try await side.deleteLocally(studyPath, agreedDigest: nil, moduleExportAgreed: true)
+            XCTFail("An edit made after the gather must defer deletion")
+        } catch is LampSyncBundlePass.ChangedDuringPass {}
+        let rows = try await store.phone.library.verseNotes(moduleID: "study")
+        XCTAssertEqual(rows.map(\.content), ["During"])
+    }
+
+    func testNotesModuleEditedAfterRemoteDeletionGoesBackUp() async throws {
+        let (store, server, pass) = try await studyFixture()
+        _ = try await synced(pass)
+        try await removeStudyElsewhere(server, pass, at: 2_050_000_000_000)
+        let verse = 1_001_012
+        try await store.phone.library.saveVerseNote(LampVerseNote(
+            id: LampLibrary.noteID(moduleID: "study", reference: verse), moduleID: "study",
+            reference: verse, content: "After", lastModified: Date(timeIntervalSince1970: 2_100_000_000)
+        ), preserveLastModified: true)
+        let report = try await synced(pass)
+        XCTAssertEqual(report.sent, [studyPath])
+        XCTAssertEqual(report.deletedHere, [])
+        let rows = try await store.phone.library.verseNotes(moduleID: "study")
+        XCTAssertEqual(rows.map(\.content), ["After"])
+        try await quiet(pass, server)
+    }
+
+    func testDeletingEditableNotesQueuesOnePhoneTombstoneThenSettles() async throws {
+        let (store, server, pass) = try await studyFixture()
+        _ = try await synced(pass)
+        let revision = await server.file(studyPath)?.revision
+        let target = ModuleDeletion(type: .notes, moduleID: "study", name: "Study")
+        try await target.perform(in: store) {
+            await Task.detached {
+                ModuleSyncManager.recordModuleRemoval(type: target.type, moduleId: target.moduleID,
+                                                     source: UserModulesFixture.source, database: store)
+            }.value
+        }
+        XCTAssertEqual(store.phone.editableNotes, [])
+        let queued = try await Task.detached { try store.pendingManifestChanges(source: UserModulesFixture.source) }.value
+        XCTAssertEqual(queued.filter { $0.change == .delete }.map(\.path), [studyPath])
+        XCTAssertEqual(queued.first?.revision, revision)
+        let report = try await synced(pass)
+        XCTAssertEqual(report.deletionsSent, [studyPath])
+        let pending = try await Task.detached { try store.pendingManifestChanges(source: UserModulesFixture.source) }.value
+        XCTAssertTrue(pending.isEmpty)
+        try await quiet(pass, server)
+    }
+
+    func testNotesModuleAgreementUsesRecordedDigestForUploadAndAlreadyInStep() async throws {
+        let (store, server, pass) = try await studyFixture()
+        _ = try await synced(pass)
+        let record = try await studyRecord(store)
+        let digest = try XCTUnwrap(record?.uploadedDigest)
+        let agreed = try await studyAgreement(store)
+        XCTAssertEqual(agreed, digest)
+        // Both copies changed to identical bytes. The comparison records
+        // them as already in step, without an install or an upload.
+        try await store.phone.library.setPersonalVerseNote(reference: 1_001_012, moduleID: "study", content: "Same")
+        let same = try await store.phone.library.editableModuleArchive(id: "study")
+        try await put(same, at: studyPath, on: server)
+        let compared = try await synced(pass)
+        XCTAssertEqual(compared.broughtDown + compared.sent, [])
+        let repaired = try await studyAgreement(store)
+        XCTAssertEqual(repaired, LampSyncContentRevision.digest(for: same))
+        XCTAssertNotEqual(repaired, digest)
+    }
+
+    func testNotesModuleRepeatedOfferIsNotAnAgreement() async throws {
+        let (store, server, pass) = try await studyFixture()
+        let library = store.phone.library
+        let empty = try await library.editableModuleArchive(id: "study")
+        try await library.setPersonalVerseNote(reference: 1_001_012, moduleID: "study", content: "Only here")
+        _ = try await synced(pass)
+        try await put(empty, at: studyPath, on: server)
+        let offer = try await synced(pass)
+        XCTAssertEqual(offer.sent, [studyPath])
+        _ = try await studyAgreement(store, clear: true)
+        try await put(empty, at: studyPath, on: server)
+        let repeated = try await synced(pass)
+        XCTAssertEqual(repeated.broughtDown, [studyPath])
+        XCTAssertEqual(repeated.sent, [])
+        let agreed = try await studyAgreement(store)
+        XCTAssertNil(agreed)
+    }
+
+    func testRemoteDeletionRescuesOnlyUnsentNotes() async throws {
+        let (store, server, pass) = try await studyFixture()
+        let library = store.phone.library
+        try await library.setPersonalVerseNote(reference: 1_001_011, moduleID: "study", content: "Already sent")
+        _ = try await synced(pass)
+        try await library.setPersonalVerseNote(reference: 1_001_012, moduleID: "study", content: "Offline")
+        try await removeStudyElsewhere(server, pass)
+        let report = try await synced(pass)
+        XCTAssertEqual(report.deletedHere, [studyPath])
+        let notices = try await library.pendingRescueNotices()
+        XCTAssertEqual(notices.flatMap(\.noteReferences), [1_001_012])
+        let saved = try await library.verseNotes(reference: 1_001_012)
+        XCTAssertEqual(saved.map(\.content), ["Offline"])
+    }
+
+    func testCanonicalTwinAtAnotherSourceDoesNotAgreeToNotesExport() async throws {
+        let (store, _, pass) = try await settledNotes()
+        let library = store.phone.library
+        let id = "caf\u{e9}"
+        let path = try LampSyncFolderLayout.modulePath(kind: .notes, moduleID: id)
+        let twin = try LampSyncFolderLayout.modulePath(kind: .notes, moduleID: "cafe\u{301}")
+        XCTAssertEqual(path, twin)
+        XCTAssertFalse(LampExactID.same(path, twin))
+        try await library.createEditableModule(kind: .notes, name: "Coffee", id: id)
+        try await library.setPersonalVerseNote(reference: 1_001_012, moduleID: id, content: "Offline")
+        let digest = try await LampSyncContentRevision.digest(for: library.editableModuleArchive(id: id))
+        try await Task.detached {
+            var other = LampSyncFileRecords()
+            other.recordInstall(twin, in: UserModulesFixture.otherSource, revision: "peer", digest: digest)
+            try store.saveLibraryRecords(other, source: UserModulesFixture.otherSource)
+        }.value
+        let side = PhonePassLibrary(storage: pass.storage, source: pass.source, deviceName: "Fixture", database: store)
+        addTeardownBlock { await side.cleanUp() }
+        let records = try await side.recordsForPass()
+        _ = await side.seeded(records)
+        let gathered = try await side.gather()
+        XCTAssertEqual(gathered.local.first { LampExactID.same($0.path, path) }?.digest, digest)
+        try await side.deleteLocally(path, agreedDigest: nil, moduleExportAgreed: false)
+        let notices = try await library.pendingRescueNotices()
+        XCTAssertEqual(notices.flatMap(\.noteReferences), [1_001_012])
+    }
+
+    func testNotesExportAgreedAtAnotherSourceNeedsNoRescue() async throws {
+        let (store, server, pass) = try await studyFixture()
+        let library = store.phone.library
+        _ = try await synced(pass)
+        try await library.setPersonalVerseNote(reference: 1_001_012, moduleID: "study", content: "Sent elsewhere")
+        let digest = try await LampSyncContentRevision.digest(for: library.editableModuleArchive(id: "study"))
+        let path = studyPath
+        try await Task.detached {
+            var other = LampSyncFileRecords()
+            other.recordInstall(path, in: UserModulesFixture.otherSource, revision: "peer", digest: digest)
+            try store.saveLibraryRecords(other, source: UserModulesFixture.otherSource)
+        }.value
+        try await removeStudyElsewhere(server, pass)
+        let report = try await synced(pass)
+        XCTAssertEqual(report.deletedHere, [studyPath])
+        let notices = try await library.pendingRescueNotices()
+        XCTAssertTrue(notices.isEmpty)
+    }
+
+    func testClaimedRegistrySuppliesPickersAndManagerAtFlipAndAfterEdits() async throws {
+        let (store, server, _) = try await UserModulesFixture.agreedPersonal(in: self)
+        let bundle = await server.file(LampSyncSettingsStore.path)
+        let manifest = try LampSyncSettingsBundle.decode(XCTUnwrap(bundle).data).manifest
+        let conversion = LibraryConversion(database: store, phone: store.phone,
+            support: store.documentsURL.appendingPathComponent("Support"), kinds: [.notes])
+        await conversion.synced(source: UserModulesFixture.source, storage: LibraryServerStorage(server: server),
+                                manifest: manifest)
+        XCTAssertTrue(store.isClaimed(.notes))
+        try await Task.detached {
+            let registry = store.registry
+            let personal = LampSyncLocalDeletion.notesCollectionID
+            let picker = try registry.getAllModules(type: .notes)
+            XCTAssertEqual(picker.map(\.id), [personal, "group"])
+            XCTAssertEqual(try registry.getModule(id: personal)?.name, "My Notes")
+            XCTAssertEqual(try registry.getAllModules().filter { $0.type == .notes }.map(\.id), picker.map(\.id))
+            XCTAssertTrue(try registry.contains(id: personal))
+            let next = try await registry.availableID(base: "group")
+            XCTAssertEqual(next, "group-2")
+            let id = "caf\u{e9}"
+            let twin = "cafe\u{301}"
+            var module = Module(id: id, type: .notes, name: "First", description: "Details",
+                                author: "Reader", version: "2", filePath: "\(id).json", isEditable: true)
+            // An imported ID need not be the slug of the name.
+            try await store.phone.library.createEditableModule(kind: .notes, name: module.name,
+                description: module.description, author: module.author, version: module.version, id: id)
+            await store.refreshNotesList()
+            XCTAssertEqual(try registry.getModule(id: id)?.name, "First")
+            XCTAssertNil(try registry.getModule(id: twin))
+            XCTAssertTrue(try registry.contains(id: id))
+            XCTAssertFalse(try registry.contains(id: twin))
+            let ids = try registry.allIDs().map(LampExactID.init)
+            XCTAssertTrue(ids.contains(LampExactID(id)))
+            XCTAssertTrue(ids.contains(LampExactID(personal)))
+            XCTAssertFalse(ids.contains(LampExactID(twin)))
+            module.name = "Second"
+            module.description = nil
+            try await store.updateNotesModule(module)
+            let updated = try XCTUnwrap(registry.getModule(id: id))
+            XCTAssertEqual(updated.name, "Second")
+            XCTAssertEqual(updated.version, "2")
+            XCTAssertEqual(updated.author, "Reader")
+            XCTAssertNil(updated.description)
+        }.value
+    }
+
+    @concurrent func testUnclaimedNotesRegistryStillUsesOnlyOldRows() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let id = "legacy"
+        try store.saveModule(Module(id: id, type: .notes, name: "Original", filePath: "old.json", isEditable: false))
+        try await store.phone.library.createEditableModule(kind: .notes, name: "Staged", id: "future")
+        let registry = store.registry
+        XCTAssertFalse(store.isClaimed(.notes))
+        XCTAssertEqual(try registry.getModule(id: id)?.filePath, "old.json")
+        XCTAssertEqual(try registry.getAllModules(type: .notes).map(\.name), ["Original"])
+        XCTAssertEqual(try registry.getAllModules().filter { $0.type == .notes }.map(\.id), [id])
+        XCTAssertEqual(try registry.allIDs(), [id])
+        XCTAssertTrue(try registry.contains(id: id))
+        XCTAssertFalse(try registry.contains(id: LampSyncLocalDeletion.notesCollectionID))
+        XCTAssertNil(try registry.getModule(id: "future"))
+        let available = try await registry.availableID(base: "future")
+        XCTAssertEqual(available, "future")
+    }
+
+    func testFailingToNoteAgreementDoesNotFailSettledPass() async throws {
+        let (store, _, pass) = try await studyFixture()
+        try await Task.detached {
+            let file = store.phone.library.rootURL.appendingPathComponent("UserData.sqlite")
+            let db = try DatabaseQueue(path: file.path)
+            try await db.write {
+                try $0.execute(sql: """
+                    CREATE TRIGGER reject_agreement BEFORE INSERT ON agreed_module_exports
+                    BEGIN SELECT RAISE(ABORT, 'cannot record agreement'); END
+                    """)
+            }
+        }.value
+        let report = try await synced(pass)
+        XCTAssertEqual(report.sent, [studyPath])
+        let record = try await studyRecord(store)
+        XCTAssertNotNil(record?.uploadedDigest)
+        let agreement = try await studyAgreement(store)
+        XCTAssertNil(agreement)
+    }
+
+    func testBundleFailureSkipsUnchangedNotesRecord() async throws {
+        let (store, server, pass) = try await studyFixture()
+        _ = try await synced(pass)
+        let before = try await studyRecord(store)
+        XCTAssertNotNil(before?.uploadedDigest)
+        _ = try await studyAgreement(store, clear: true)
+        try await failBundleAfterAnotherUpload(store, server, pass)
+        let after = try await studyRecord(store)
+        XCTAssertEqual(after?.lastRevision, before?.lastRevision)
+        XCTAssertEqual(after?.uploadedDigest, before?.uploadedDigest)
+        let agreement = try await studyAgreement(store)
+        XCTAssertNil(agreement)
+    }
+
+    func testBundleFailureSkipsNotesInstalledWithoutAgreement() async throws {
+        let (store, server, pass) = try await studyFixture()
+        let library = store.phone.library
+        let empty = try await library.editableModuleArchive(id: "study")
+        try await library.setPersonalVerseNote(reference: 1_001_012, moduleID: "study", content: "Only here")
+        _ = try await synced(pass)
+        try await put(empty, at: studyPath, on: server)
+        _ = try await synced(pass)
+        _ = try await studyAgreement(store, clear: true)
+        let before = try await studyRecord(store)
+        try await put(empty, at: studyPath, on: server)
+        let repeated = await server.file(studyPath)?.revision
+        try await failBundleAfterAnotherUpload(store, server, pass)
+        let after = try await studyRecord(store)
+        XCTAssertNotEqual(after?.lastRevision, before?.lastRevision)
+        XCTAssertEqual(after?.lastRevision, repeated)
+        XCTAssertEqual(after?.uploadedDigest, try XCTUnwrap(before?.uploadedDigest))
+        let agreement = try await studyAgreement(store)
+        XCTAssertNil(agreement)
+    }
+
+    private func failBundleAfterAnotherUpload(
+        _ store: ModuleDatabase, _ server: LibraryServer, _ pass: LibrarySyncPass
+    ) async throws {
+        try await store.phone.library.createEditableModule(kind: .notes, name: "Other")
+        await server.replaceBeforeNextWrite(LampSyncSettingsStore.path, with: Data("broken bundle".utf8))
+        do {
+            _ = try await pass.run()
+            XCTFail("Expected the bundle update to fail")
+        } catch {}
+        let uploaded = await server.file("Notes/other.lamp")
+        XCTAssertNotNil(uploaded)
+    }
+
+    func testNotesAgreementSurvivesBundleFailureAfterUpload() async throws {
+        let (store, server, pass) = try await studyFixture()
+        await server.replaceBeforeNextWrite(LampSyncSettingsStore.path, with: Data("broken bundle".utf8))
+        do {
+            _ = try await pass.run()
+            XCTFail("The bundle update must fail after uploading the module")
+        } catch {}
+        let record = try await studyRecord(store)
+        let digest = try XCTUnwrap(record?.uploadedDigest)
+        let agreed = try await studyAgreement(store)
+        XCTAssertEqual(agreed, digest)
+    }
+
     func testClaimedNotePublishesOnceAndRecordsOwnExportAfterArrival() async throws {
         let (store, server, pass) = try await settledNotes()
         let library = store.phone.library
@@ -5709,10 +6233,10 @@ final class SettledLibraryPassTests: XCTestCase {
         return store
     }
 
-    func testClaimedGatherDatesOnlyMyNotesAndReportsItsMissingPicture() async throws {
+    func testClaimedGatherDatesMyNotesAndEditableModulesAndReportsMissingPicture() async throws {
         let store = try await emptyClaimedNotes()
         let library = store.phone.library
-        _ = try await library.createEditableModule(kind: .notes, name: "Other", id: "other")
+        let other = try await library.createEditableModule(kind: .notes, name: "Other", id: "other")
         _ = try await library.saveVerseNote(note(1_001_004, "Map", picture: true))
         let expected = try await LampSyncSavedAt.lastSaved(.note, in: library.personalDeletionLedger())
         let side = PhonePassLibrary(storage: LibraryServerStorage(server: LibraryServer()),
@@ -5725,9 +6249,10 @@ final class SettledLibraryPassTests: XCTestCase {
         await side.open(bundle)
         let gathered = try await side.gather()
         XCTAssertTrue(gathered.withheld.contains(orphan))
-        XCTAssertEqual(gathered.local.filter { $0.kind == .module(.notes) }.map(\.path), [myNotes])
+        XCTAssertEqual(gathered.local.filter { $0.kind == .module(.notes) }.map(\.path).sorted(),
+                       [myNotes, "Notes/other.lamp"])
         XCTAssertEqual(gathered.savedAt[myNotes], try XCTUnwrap(expected))
-        XCTAssertNil(gathered.savedAt["Notes/other.lamp"])
+        XCTAssertEqual(gathered.savedAt["Notes/other.lamp"], try XCTUnwrap(other.renamedAt))
         XCTAssertTrue(side.reconcilesIndependently(myNotes))
         XCTAssertTrue(side.reconcilesIndependently("Notes/other.lamp"))
         XCTAssertTrue(side.reconcilesIndependently(notePicture))

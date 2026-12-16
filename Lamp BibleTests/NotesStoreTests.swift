@@ -185,6 +185,21 @@ final class NotesStoreTests: XCTestCase {
         XCTAssertEqual(try version(), before)
     }
 
+    @concurrent func testImportRecreatesOnlyTheExactRemovedNotesID() async throws {
+        let store = try await claimedNotes()
+        let source = UserModulesFixture.source
+        let id = "caf\u{e9}"
+        let twin = "Notes/cafe\u{301}.lamp"
+        try store.database.recordSyncLocalDeletion(source: source, path: "Notes/\(id).lamp")
+        try store.database.recordSyncLocalDeletion(source: source, path: twin)
+        _ = try await store.importNotes([.init(verseId: scope.verseId(1), content: "Here")],
+                                        into: id, named: "Imported")
+        let pending = try store.database.pendingManifestChanges(source: source)
+        XCTAssertEqual(pending.map { LampExactID($0.path) }, [LampExactID(twin)])
+        let rows = try await store.database.phone.library.verseNotes(moduleID: id)
+        XCTAssertEqual(rows.map(\.content), ["Here"])
+    }
+
     func testClaimedChapterDatesOnlyEditsAndLedgersOneRemoval() async throws {
         let store = try await claimedNotes()
         let library = store.database.phone.library

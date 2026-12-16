@@ -192,8 +192,9 @@ struct SplitReaderView: View {
         }
         .task(id: toolRevision) { await loadToolModules() }
         .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { notification in
-            if LibraryModulesChange.types(in: notification).contains(.commentary) {
-                commentarySeries = []
+            let changed = LibraryModulesChange.types(in: notification)
+            if changed.contains(.commentary) { commentarySeries = [] }
+            if changed.contains(.commentary) || (changed.contains(.notes) && ModuleDatabase.shared.isClaimed(.notes)) {
                 toolRevision &+= 1
             }
         }
@@ -206,6 +207,9 @@ struct SplitReaderView: View {
         let revision = toolRevision
         let loaded = await Task.detached(priority: .userInitiated) {
             let user = ModuleDatabase.shared
+            if user.isClaimed(.notes), user.phone.editableNotes == nil {
+                await user.refreshNotesList()
+            }
             let notes = (try? user.registry.getAllModules(type: .notes)) ?? []
             var series = await ToolPanelView.commentarySeriesList(bundled: .shared, user: user)
             if series.failed && !Task.isCancelled {

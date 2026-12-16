@@ -248,7 +248,14 @@ struct LibrarySyncPass {
         // Flush any installs left by a pass that threw before core finished
         // the batch, then notify open lists once, however the pass ended.
         await library.finishInstalling()
-        let changed = await library.takeChangedModuleTypes()
+        var changed = await library.takeChangedModuleTypes()
+        if claims.contains(.notes) {
+            do {
+                if try await database.phone.refreshEditableNotes() { changed.insert(.notes) }
+            } catch {
+                libraryPassLogger.warning("Could not refresh editable notes after sync: \(PhoneLibrary.errorCase(error), privacy: .public)")
+            }
+        }
         if database.isAppDatabase, !changed.isEmpty {
             NotificationCenter.default.post(
                 name: .libraryModulesDidChange, object: nil,
@@ -341,12 +348,16 @@ struct LibrarySyncPass {
         var participants: [any SettingsBundleParticipant] = []
         var prepared: Set<String> = []
 
+        var installedWithoutAgreement = Set<LampExactID>()
         let engine = LampSyncBundlePass(store: engineStore, library: library, source: source)
         let outcome: LampSyncBundlePass.Outcome
         do {
             outcome = try await engine.run(
                 gathering: {
                     var gathered = try await library.gather()
+                    if claims.contains(.notes) {
+                        gathered.installedWithoutAgreement = { installedWithoutAgreement.insert(LampExactID($0)) }
+                    }
                     blocked = await library.blocked
                     // A writing's documents change in place, and no folder
                     // listing reaches them: the manifest names each, and
@@ -420,7 +431,8 @@ struct LibrarySyncPass {
             settleDocumentRecords(await library.deletedWhileTakenIn)
             restoreKeptRecords(await library.keptThoughDeletedElsewhere)
             discardUnconfirmedSeeds(failed: true)
-            try? await saveRecords(records, library: library)
+            try? await saveRecords(records, library: library, beforeFailure: recordsAtStart,
+                                   excluding: installedWithoutAgreement)
             throw error
         }
         for message in outcome.unobservedArchiveMessages {
@@ -430,7 +442,9 @@ struct LibrarySyncPass {
         let kept = await library.keptThoughDeletedElsewhere
         restoreKeptRecords(kept)
         discardUnconfirmedSeeds(failed: !outcome.failures.isEmpty)
-        try await saveRecords(records, library: library, settled: outcome.settled)
+        try await saveRecords(records, library: library, settled: outcome.settled,
+                              agreed: outcome.uploaded + outcome.installed + outcome.alreadyInStep,
+                              excluding: installedWithoutAgreement)
 
         guard let written = outcome.written else { throw LampSyncSettingsStore.StoreError.tooManyAttempts }
         if LampSyncBundleLedgers.personalDeletions(in: written.bundle) != nil {
@@ -546,9 +560,14 @@ struct LibrarySyncPass {
     }
 
     private func saveRecords(
-        _ records: LampSyncFileRecords, library: PhonePassLibrary, settled: [String] = []
+        _ records: LampSyncFileRecords, library: PhonePassLibrary, settled: [String] = [],
+        agreed: [String] = [], beforeFailure: LampSyncFileRecords? = nil, excluding: Set<LampExactID>
     ) async throws {
         let saved = try await library.saveRecords(records, settled: settled)
+        if library.claims.contains(.notes) {
+            await library.saveNoteAgreements(records, agreed: agreed, beforeFailure: beforeFailure,
+                                             excluding: excluding)
+        }
         if library.claims.contains(.highlights) { saveRejectedHighlights(saved) }
         // A failed pass also saves partial progress. A failed save must
         // leave the erasure queued for the next pass.
@@ -994,8 +1013,25 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         if let pendingErasure {
             try database.forgetErasedRecords(pendingErasure.paths, claims: claims)
         }
-        return try database.libraryRecords(source: source)
+        guard claims.contains(.notes) else { return try database.libraryRecords(source: source) }
+        // The engine sees this endpoint's records. Keep the other
+        // endpoints' digests separately: a String-keyed dictionary would
+        // let a canonically equivalent path suppress a rescue.
+        return try database.read { db in
+            otherNoteDigests = [:]
+            let rows = try Row.fetchCursor(db, sql: """
+                SELECT path, uploaded_digest FROM sync_file_records
+                WHERE source != ? AND uploaded_digest IS NOT NULL AND path GLOB ?
+                """, arguments: [source, ModuleType.notes.libraryFolder + "/*"])
+            while let row = try rows.next() {
+                otherNoteDigests[LampExactID(row["path"]), default: []].insert(row["uploaded_digest"])
+            }
+            return try ModuleDatabase.libraryRecords(source: source, in: db)
+        }
     }
+
+    private var otherNoteDigests: [LampExactID: Set<String>] = [:]
+    private var agreedElsewhere = Set<LampExactID>()
 
     /// On iCloud Drive a file's revision is the digest of its bytes, which is
     /// what the earlier iCloud sync recorded for each module. Taken as the
@@ -1077,6 +1113,37 @@ actor PhonePassLibrary: LampSyncPassLibrary {
                 saved[path] = revision
             }
             return saved
+        }
+    }
+
+    // A queued local deletion can suppress a record inside the save.
+    // Check the exact row that survived, never a fresh export of live edits.
+    func saveNoteAgreements(
+        _ records: LampSyncFileRecords, agreed: [String], beforeFailure: LampSyncFileRecords?,
+        excluding: Set<LampExactID>
+    ) async {
+        guard let personalSide else { return }
+        let paths: [String]
+        if let beforeFailure {
+            paths = records.sources[source]?.files.compactMap { path, record in
+                beforeFailure.record(path, in: source) == record ? nil : path
+            } ?? []
+        } else {
+            paths = agreed
+        }
+        for path in paths where !excluding.contains(LampExactID(path)) {
+            guard LampSyncFolderLayout.kind(of: path) == .module(.notes),
+                  case .module = LampSyncLocalDeletion.target(of: path),
+                  let digest = records.record(path, in: source)?.uploadedDigest else { continue }
+            do {
+                guard try database.syncFileRecord(source: source, path: path)?.uploadedDigest == digest else { continue }
+            } catch {
+                libraryPassLogger.warning("Could not check the saved notes record: \(PhoneLibrary.errorCase(error), privacy: .public)")
+                continue
+            }
+            if (try? await personalSide.noteAgreed(path: path, digest: digest)) == nil {
+                libraryPassLogger.warning("Could not record the notes agreement for \(path, privacy: .private)")
+            }
         }
     }
 
@@ -1270,21 +1337,39 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         #if DEBUG
         if Self.changeDuringNotesGather { throw LampSyncBundlePass.ChangedDuringPass() }
         #endif
-        let id = LampSyncLibrarySide.remoteNotesModuleID
+        let id = LampSyncLocalDeletion.notesCollectionID
         let path = try LampSyncFolderLayout.modulePath(kind: .notes, moduleID: id)
         let collections = try await side.editableCollections(
             kinds: [.notes], installed: [], manifest: manifest
         ) { _ in nil }
-        // Only My Notes. Editable modules have their own save and removal rules.
-        let notes = collections.candidates.filter { LampExactID.same($0.path, path) }
         let saved = try await LampSyncSavedAt.lastSaved(.note, in: library.personalDeletionLedger())
         let members = Set(manifest.members.map(\.path))
-        let pictures = try await LampSyncLocalFiles.noteMedia(
+        var pictures = try await LampSyncLocalFiles.noteMedia(
             for: library.personalNotesWithMedia(), remoteModuleID: id,
             inLibraryAt: library.rootURL, members: members
         )
+        var refused = collections.refused
+        // With no installed inputs, every editable state in this gather
+        // produced either a candidate or a refusal. Both own pictures.
+        for modulePath in collections.candidates.map(\.path) + collections.refused.keys {
+            guard case .module(let moduleID) = LampSyncLocalDeletion.target(of: modulePath) else { continue }
+            try Task.checkCancellation()
+            heldModules[modulePath] = (.notes, moduleID)
+            do {
+                let media = try await library.editableModuleMedia(id: moduleID, members: members)
+                pictures.candidates += media.candidates
+                pictures.missing += media.missing
+            } catch {
+                try Task.checkCancellation()
+                refused[modulePath] = error.localizedDescription
+            }
+        }
         let withheld = try await side.withheldPictures(memberPaths: members, queuedRemovals: gathered.deletedLocally)
-        let described = LampSyncLocalFiles.describe(notes)
+        let described = LampSyncLocalFiles.describe(collections.candidates)
+        agreedElsewhere = Set(described.files.compactMap { file in
+            let key = LampExactID(file.path)
+            return otherNoteDigests[key]?.contains(file.digest) == true ? key : nil
+        })
         let media = LampSyncLocalFiles.describe(
             pictures.candidates, digests: Self.digestCache(forLibraryAt: database.documentsURL)
         )
@@ -1292,9 +1377,10 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             pictures.missing, candidates: pictures.candidates, manifest: manifest
         ).map(\.path)
         gathered.savedAt[path] = saved
-        gathered.refused.merge(collections.refused.filter { LampExactID.same($0.key, path) }) { _, reason in reason }
-        gathered.heldWithoutAFile.formUnion(collections.heldWithoutAFile.filter { LampExactID.same($0, path) })
-        gathered.withheld.formUnion(collections.withheld.filter { LampExactID.same($0, path) })
+        gathered.savedAt.merge(collections.savedAt) { _, saved in saved }
+        gathered.refused.merge(refused) { _, reason in reason }
+        gathered.heldWithoutAFile.formUnion(collections.heldWithoutAFile)
+        gathered.withheld.formUnion(collections.withheld)
         gathered.withheld.formUnion(withheld.filter { LampSyncFolderLayout.kind(of: $0) == .noteMedia })
         for refusal in described.unreadable + media.unreadable { gathered.refused[refusal.path] = refusal.reason }
         heldModules[path] = (.notes, id)
@@ -1810,9 +1896,25 @@ actor PhonePassLibrary: LampSyncPassLibrary {
     /// edited here since this device last agreed with the server: then it's
     /// kept under a copy's name, and goes up as a document of its own.
     func deleteLocally(_ path: String, agreedDigest: String?) async throws {
-        guard LampSyncFolderLayout.kind(of: path) == .writingDocument else {
-            return try await deleteLocally(path)
+        try await deleteLocally(path, agreedDigest: agreedDigest, moduleExportAgreed: false)
+    }
+
+    func deleteLocally(_ path: String, agreedDigest: String?, moduleExportAgreed: Bool) async throws {
+        let kind = LampSyncFolderLayout.kind(of: path)
+        if claims.contains(.notes), kind == .module(.notes) {
+            guard case .module = LampSyncLocalDeletion.target(of: path) else {
+                throw LibrarySyncError.collectionKept(path)
+            }
+            return try await claimedWork {
+                guard let personalSide else { throw LibrarySyncError.incomplete([path]) }
+                let key = LampExactID(path)
+                let agreedHere = moduleExportAgreed && recordedPaths.contains(key)
+                try await personalSide.deleteLocally(path, agreedDigest: agreedDigest,
+                                                     moduleExportAgreed: agreedHere || agreedElsewhere.contains(key))
+                changedModuleTypes.insert(.notes)
+            }
         }
+        guard kind == .writingDocument else { return try await deleteOtherLocalFile(path) }
         // Removed, and its marks moved or swept, as one under the lock a
         // save from the Files sheet writes and carries under.
         try LibrarySyncPass.documentChanges.withLock {
@@ -2037,6 +2139,13 @@ actor PhonePassLibrary: LampSyncPassLibrary {
 
     /// Deleted on another device after this copy was saved.
     func deleteLocally(_ path: String) async throws {
+        if claims.contains(.notes), LampSyncFolderLayout.kind(of: path) == .module(.notes) {
+            return try await deleteLocally(path, agreedDigest: nil, moduleExportAgreed: false)
+        }
+        try await deleteOtherLocalFile(path)
+    }
+
+    private func deleteOtherLocalFile(_ path: String) async throws {
         switch LampSyncFolderLayout.kind(of: path) {
         case .devotionalMedia, .noteMedia, .bookMedia:
             if let url = localURL(forMedia: path) { try? FileManager.default.removeItem(at: url) }

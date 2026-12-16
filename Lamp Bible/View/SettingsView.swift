@@ -24,7 +24,7 @@ struct SettingsView: View {
     /// section. It fetches every row of both, so it runs off the main actor.
     static func libraryModuleCount() async -> Int {
         await Task.detached(priority: .userInitiated) {
-            let modules = (try? ModuleDatabase.shared.registry.getAllModules().count) ?? 0
+            let modules = (try? ModuleDatabase.shared.registry.getAllModules(omittingUnloadedNotes: true).count) ?? 0
             let translations = (try? TranslationDatabase.shared.getAllTranslations().count) ?? 0
             return modules + translations
         }.value
