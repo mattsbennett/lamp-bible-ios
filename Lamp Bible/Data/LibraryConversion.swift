@@ -802,6 +802,10 @@ struct LibraryConversion {
     }
 
     private func notify(_ kind: ModuleType) async {
+        if kind == .notes {
+            await database.refreshNotesList()
+            return
+        }
         guard database.isAppDatabase else { return }
         await MainActor.run {
             NotificationCenter.default.post(name: .libraryModulesDidChange, object: nil,

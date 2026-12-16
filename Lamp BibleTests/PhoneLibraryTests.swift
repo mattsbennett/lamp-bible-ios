@@ -59,6 +59,28 @@ final class PhoneLibraryTests: XCTestCase {
         }
     }
 
+    func testOnlySuccessfulNotesRefreshSupersedesAnOlderLoad() async throws {
+        let phone = try makeLibrary()
+        let first = try await phone.refreshEditableNotes {
+            do {
+                try await phone.refreshEditableNotes { throw CocoaError(.fileReadUnknown) }
+                XCTFail("Expected the newer listing to fail")
+            } catch CocoaError.fileReadUnknown {}
+            XCTAssertNil(phone.editableNotes)
+            return []
+        }
+        XCTAssertTrue(first)
+        XCTAssertEqual(phone.editableNotes, [])
+        let module = try await phone.library.createEditableModule(kind: .notes, name: "Study")
+        let stale = try await phone.refreshEditableNotes {
+            let unchanged = try await phone.refreshEditableNotes { [] }
+            XCTAssertFalse(unchanged)
+            return [module]
+        }
+        XCTAssertFalse(stale)
+        XCTAssertEqual(phone.editableNotes, [])
+    }
+
     func testLoadMissingRoot() async throws {
         let phone = try makeLibrary()
         XCTAssertNil(phone.installedModuleFiles)

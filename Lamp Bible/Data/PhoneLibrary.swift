@@ -6,7 +6,7 @@ import LampCore
 import LampModuleKit
 import os
 
-/// Installed files only. Bundled modules stay in BundledModuleDatabase.
+/// Installed files and editable notes. Bundled modules stay in BundledModuleDatabase.
 final class PhoneLibrary: Sendable {
     static let shared = PhoneLibrary()
     private static let logger = Logger(subsystem: "com.neus.Lamp-Bible", category: "PhoneLibrary")
@@ -163,6 +163,9 @@ final class PhoneLibrary: Sendable {
         var started = 0
         var published = 0
         var listing: Listing?
+        var notesGeneration = 0
+        var notesPublished = 0
+        var notes: [LampEditableModule]?
         // Readers keep the memo belonging to their snapshot. A late probe
         // can never put its result into the next generation.
         var absence = OSAllocatedUnfairLock(initialState: [LampExactID: Bool]())
@@ -175,6 +178,34 @@ final class PhoneLibrary: Sendable {
         var failure: Error?
     }
     private let state = OSAllocatedUnfairLock(initialState: State())
+
+    // Read only under the notes claim. A late pass must not publish a
+    // listing from before a hand edit over the listing that followed it.
+    var editableNotes: [LampEditableModule]? { state.withLock { $0.notes } }
+
+    @discardableResult
+    @concurrent func refreshEditableNotes() async throws -> Bool {
+        try await refreshEditableNotes { try await library.editableModules(kind: .notes) }
+    }
+
+    @discardableResult
+    @concurrent func refreshEditableNotes(load: @Sendable () async throws -> [LampEditableModule]) async throws -> Bool {
+        let generation = state.withLock {
+            $0.notesGeneration += 1
+            return $0.notesGeneration
+        }
+        let modules = try await load()
+        return state.withLock {
+            // Only a successful newer load supersedes this one, even if
+            // that load found no changes. The first empty list is a change.
+            guard generation > $0.notesPublished else { return false }
+            $0.notesPublished = generation
+            let previous = $0.notes
+            $0.notes = modules
+            return previous != modules
+                || previous?.elementsEqual(modules, by: { LampExactID.same($0.id, $1.id) }) != true
+        }
+    }
 
     /// Nil until the first successful load or after a failed refresh
     /// following an install. Sync should use installedModules().
@@ -487,12 +518,13 @@ final class PhoneLibrary: Sendable {
     #endif
 
     enum ReadError: LocalizedError {
-        case mainThread, unresolved
+        case mainThread, unresolved, notesNotLoaded
 
         var errorDescription: String? {
             switch self {
             case .mainThread: "Lamp couldn’t open the library here. Please try again."
             case .unresolved: "Lamp can’t read this translation yet. Please try again in a moment."
+            case .notesNotLoaded: "Lamp hasn’t loaded your notes modules yet. Please try again in a moment."
             }
         }
     }

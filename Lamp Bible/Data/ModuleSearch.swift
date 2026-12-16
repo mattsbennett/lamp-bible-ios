@@ -259,7 +259,7 @@ class ModuleSearch {
         }
 
         do {
-            let userModules = try database.registry.getAllModules()
+            let userModules = try database.registry.getAllModules(omittingUnloadedNotes: true)
 
             // Get series info for commentary modules
             let books = try? CommentaryReadRetry.once("search commentary series") {

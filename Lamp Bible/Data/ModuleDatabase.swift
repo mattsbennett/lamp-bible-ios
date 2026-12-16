@@ -20,9 +20,29 @@ struct ModuleRegistry {
         claims.intersection([.notes, .devotional, .highlights]).union([.dictionary, .book, .commentary])
     }
 
+    // My Notes has no editable_modules row. Its entries can be edited,
+    // but the collection itself has no metadata to rename.
+    // An unclaimed library contributes nothing. A claimed one with no
+    // snapshot can't prove absence, but other owners can still answer.
+    private func notesModules(in claims: Set<ModuleType>) -> [Module]? {
+        guard claims.contains(.notes) else { return [] }
+        guard let editable = database.phone.editableNotes else { return nil }
+        let id = LampSyncLocalDeletion.notesCollectionID
+        return [Module(id: id, type: .notes, name: "My Notes", description: "Personal Bible study notes",
+                       filePath: "\(id).lamp", isEditable: true)] + editable.map {
+            Module(id: $0.id, type: .notes, name: $0.name, description: $0.description,
+                   author: $0.author, version: $0.version, filePath: "\($0.id).lamp", isEditable: true,
+                   createdAt: Int($0.created), updatedAt: $0.renamedAt.map { Int($0 / 1_000) })
+        }
+    }
+
     func getModule(id: String) throws -> Module? {
         guard !id.utf8.contains(0) else { return nil }
         let claims = database.claimedKinds
+        let notes = notesModules(in: claims)
+        if let note = notes?.first(where: { LampExactID.same($0.id, id) }) {
+            return note
+        }
         if let other = try oldModule(id: id, excluding: excluded(claims)) { return other }
         let books = BookReads(store: database, claimed: claims.contains(.book))
         let dictionaries = DictionaryReads(store: database, claimed: claims.contains(.dictionary))
@@ -32,7 +52,9 @@ struct ModuleRegistry {
         if !commentaries.claimed, let commentary = try commentaries.getModule(id: id) { return commentary }
         if let dictionary = try dictionaries.getModule(id: id) { return dictionary }
         if commentaries.claimed, let commentary = try commentaries.getModule(id: id) { return commentary }
-        return books.claimed ? try books.getModule(id: id) : nil
+        if books.claimed, let book = try books.getModule(id: id) { return book }
+        guard notes != nil else { throw PhoneLibrary.ReadError.notesNotLoaded }
+        return nil
     }
 
     func oldModule(id: String, excluding claims: Set<ModuleType>) throws -> Module? {
@@ -44,18 +66,27 @@ struct ModuleRegistry {
         try Module.filter(Column("id") == id && !claims.map(\.rawValue).contains(Column("type"))).fetchOne(db)
     }
 
-    func getAllModules(type: ModuleType? = nil) throws -> [Module] {
+    func getAllModules(type: ModuleType? = nil, omittingUnloadedNotes: Bool = false) throws -> [Module] {
         if type == .commentary { return try database.commentaries.getAllModules() }
         if type == .book { return try database.books.getAllModules() }
         if type == .dictionary { return try database.dictionaries.getAllModules() }
         let claims = database.claimedKinds
         if let type {
+            if type == .notes, claims.contains(.notes) {
+                guard let notes = notesModules(in: claims) else { throw PhoneLibrary.ReadError.notesNotLoaded }
+                return notes
+            }
             if excluded(claims).contains(type) { return [] }
             return try database.read { try Module.filter(Column("type") == type.rawValue).fetchAll($0) }
         }
         let books = database.books
         let dictionaries = database.dictionaries
         var modules = try oldModules(excluding: excluded(claims))
+        if let notes = notesModules(in: claims) {
+            modules += notes
+        } else if !omittingUnloadedNotes {
+            throw PhoneLibrary.ReadError.notesNotLoaded
+        }
         do {
             modules += try books.getAllModules()
         } catch {
@@ -86,23 +117,33 @@ struct ModuleRegistry {
     func allIDs() throws -> [String] {
         let dictionaries = database.dictionaries
         let books = database.books
-        let others = try oldModules(excluding: excluded(database.claimedKinds)).map(\.id)
+        let claims = database.claimedKinds
+        var others = try oldModules(excluding: excluded(claims)).map(\.id)
+        guard let notes = notesModules(in: claims) else { throw PhoneLibrary.ReadError.notesNotLoaded }
+        others += notes.map(\.id)
         return try others + dictionaries.dictionaryIDs() + books.bookIDs() + database.commentaries.commentaryIDs()
     }
 
     func contains(id: String) throws -> Bool {
         guard !id.utf8.contains(0) else { return false }
         let claims = database.claimedKinds
+        let notes = notesModules(in: claims)
+        if notes?.contains(where: { LampExactID.same($0.id, id) }) == true { return true }
         if try database.claimedModules(in: claims).contains(where: {
             LampExactID.same($0.module.id, id)
         }) { return true }
-        return try database.read { db in
+        let held = try database.read { db in
             try Module.filter(Column("id") == id && !claims.map(\.rawValue).contains(Column("type"))).fetchCount(db) > 0
         }
+        guard held || notes != nil else { throw PhoneLibrary.ReadError.notesNotLoaded }
+        return held
     }
 
     @concurrent func availableID(base: String) async throws -> String {
         try Task.checkCancellation()
+        if database.isClaimed(.notes), database.phone.editableNotes == nil {
+            throw PhoneLibrary.ReadError.notesNotLoaded
+        }
         var id = base
         var counter = 1
         while try contains(id: id) {
@@ -363,6 +404,9 @@ class ModuleDatabase {
         }
         let claims = Set(kinds.compactMap(ModuleType.init(rawValue:)))
         ownership.withLock { $0.claims = claims }
+        if claims.contains(.notes), !readOnly {
+            Task { await refreshNotesList() }
+        }
     }
 
     private func openDatabase() throws {

@@ -3,6 +3,65 @@ import GRDB
 import LampCore
 import LampModuleKit
 import UIKit
+import os
+
+extension ModuleDatabase {
+    @concurrent func refreshNotesList() async {
+        guard isClaimed(.notes) else { return }
+        do {
+            guard try await phone.refreshEditableNotes() else { return }
+        } catch {
+            Logger(subsystem: "com.neus.Lamp-Bible", category: "NotesStore")
+                .error("Could not list editable notes: \(PhoneLibrary.errorCase(error), privacy: .public)")
+            return
+        }
+        guard isAppDatabase else { return }
+        await MainActor.run {
+            NotificationCenter.default.post(name: .libraryModulesDidChange, object: nil,
+                userInfo: [LibraryModulesChange.typesKey: Set([ModuleType.notes])])
+        }
+    }
+
+    @discardableResult
+    @concurrent func createNotesModule(_ module: Module) async throws -> String {
+        guard module.type == .notes, isClaimed(.notes) else { throw ModuleSyncError.moduleNotEditable(module.id) }
+        return try await creatingNotesModule {
+            try await phone.library.createEditableModule(
+                kind: .notes, name: module.name, description: module.description,
+                author: module.author, version: module.version
+            )
+        }
+    }
+
+    // The ID may only be known after creation. Take the queue snapshot
+    // first so a subsequent deletion stays queued at its own timestamp.
+    @discardableResult
+    @concurrent fileprivate func creatingNotesModule(
+        _ create: () async throws -> LampEditableModule
+    ) async throws -> String {
+        let pending = try read {
+            try SyncPendingManifestChange.fetchAll($0, sql: """
+                SELECT * FROM sync_pending_manifest_changes WHERE change = 'delete' AND path GLOB ?
+                """, arguments: [ModuleType.notes.libraryFolder + "/*"])
+        }
+        let created = try await create()
+        let path = try LampSyncFolderLayout.modulePath(kind: .notes, moduleID: created.id)
+        try clearPendingManifestChanges(pending.filter { LampExactID.same($0.path, path) })
+        await refreshNotesList()
+        return created.id
+    }
+
+    @concurrent func updateNotesModule(_ module: Module) async throws {
+        guard module.type == .notes, isClaimed(.notes),
+              try await phone.library.editableModule(id: module.id)?.kind == .notes else {
+            throw ModuleSyncError.moduleNotEditable(module.id)
+        }
+        try await phone.library.updateEditableModule(
+            id: module.id, name: module.name, description: module.description, author: module.author
+        )
+        await refreshNotesList()
+    }
+}
 
 /// Whose notes are in memory: what a save writes to, and what an edit
 /// arriving late is checked against.
@@ -218,7 +277,9 @@ struct NotesStore {
         guard !imports.isEmpty else { return count }
         let owner = Self.owner(moduleId)
         if !NoteMedia.isKeptByVerse(moduleId), try await library.editableModule(id: owner) == nil {
-            try await library.createEditableModule(kind: .notes, name: name, id: owner)
+            try await database.creatingNotesModule {
+                try await library.createEditableModule(kind: .notes, name: name, id: owner)
+            }
         }
         // Only the single-note API can retain the source's time. Keep the
         // final occurrence of each verse so a dated row can't reorder a draft.

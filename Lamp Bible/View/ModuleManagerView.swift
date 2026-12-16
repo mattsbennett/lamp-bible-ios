@@ -208,7 +208,7 @@ struct DisplayModule: Identifiable {
     /// every writing syncs in. It resets rather than deletes, so each entry
     /// goes as its own deletion and no device takes the whole collection.
     var isDefaultCollection: Bool {
-        (type == .notes && id == LampSyncLocalDeletion.notesCollectionID)
+        (type == .notes && LampExactID.same(id, LampSyncLocalDeletion.notesCollectionID))
             || (type == .devotional && id == LampSyncLocalDeletion.writingCollectionID)
     }
 
@@ -515,6 +515,19 @@ struct ModuleDeletion: Sendable {
                 return
             }
             try await store.deleteModule(id: moduleID)
+        case .notes where database.isClaimed(.notes):
+            let phone = database.phone
+            if let editable = try await phone.library.editableModule(id: moduleID) {
+                guard editable.kind == .notes else { throw ModuleSyncError.moduleNotEditable(moduleID) }
+                try await phone.library.deleteEditableModule(id: moduleID)
+            } else {
+                try await phone.remove(moduleID: moduleID, kind: .notes)
+            }
+            // Core queues only its own removal file. Carry the deletion
+            // through the same endpoint and phone queue as an installed file.
+            await removedID(moduleID)
+            await database.refreshNotesList()
+            return
         case .commentary, .dictionary, .book, .notes, .devotional, .quiz:
             if database.isClaimed(type) {
                 try await database.phone.remove(moduleID: moduleID, kind: type)
@@ -1190,7 +1203,8 @@ struct ModuleManagerView: View {
         ModuleRow(
             module: displayModule,
             missing: displayModule.isBundled ? nil : missing(displayModule.type, ModuleInfo.moduleID(of: displayModule)),
-            onEdit: (displayModule.isEditable && !displayModule.isBundled) ? {
+            onEdit: (displayModule.isEditable && !displayModule.isBundled
+                && !(displayModule.type == .notes && displayModule.isDefaultCollection && database.isClaimed(.notes))) ? {
                 if let userModule = displayModule.userModule {
                     moduleToEdit = MetadataEdit(module: userModule)
                 }
@@ -1354,7 +1368,10 @@ struct ModuleManagerView: View {
         var userDictionariesBySeries: [String: [DisplayModule]] = [:]
 
         do {
-            let userModules = try database.registry.getAllModules()
+            if database.isClaimed(.notes), database.phone.editableNotes == nil {
+                await database.refreshNotesList()
+            }
+            let userModules = try database.registry.getAllModules(omittingUnloadedNotes: true)
             for module in userModules {
                 // Skip commentary modules - they're shown grouped by series
                 if module.type == .commentary {
@@ -1618,6 +1635,9 @@ struct ModuleManagerView: View {
                 let store = HighlightStore(database: database)
                 try await store.rename(module, librarySetID: librarySetID)
                 try await store.sync(moduleID: module.id, using: syncManager)
+            } else if module.type == .notes, database.isClaimed(.notes) {
+                try await database.updateNotesModule(module)
+                await syncManager.scheduleLibraryPass()
             } else {
                 try database.saveModule(module)
                 try await syncManager.exportModule(id: module.id)
@@ -1634,10 +1654,13 @@ struct ModuleManagerView: View {
 
     private func createModule(_ module: Module) async {
         do {
-            try await database.insertModule(module)
-
-            // Export to iCloud
-            try await syncManager.exportModule(id: module.id)
+            if module.type == .notes, database.isClaimed(.notes) {
+                try await database.createNotesModule(module)
+                await syncManager.scheduleLibraryPass()
+            } else {
+                try await database.insertModule(module)
+                try await syncManager.exportModule(id: module.id)
+            }
 
             await loadModules()
             alertMessage = "Created module: \(module.name)"
@@ -2601,7 +2624,7 @@ struct MarkdownImportModuleSelectorView: View {
 
     private func performImport() async {
         if createNewModule {
-            // Create new module first with lowercase-hyphenated ID
+            // The old store uses the slug. Core chooses a free ID for library notes.
             let trimmedName = newModuleName.trimmingCharacters(in: .whitespaces)
             let moduleId = trimmedName
                 .lowercased()
@@ -2617,8 +2640,13 @@ struct MarkdownImportModuleSelectorView: View {
                 isEditable: true
             )
             do {
-                try await database.insertModule(module)
-                onImport?(module.id, newModuleType)
+                if module.type == .notes, database.isClaimed(.notes) {
+                    let createdID = try await database.createNotesModule(module)
+                    onImport?(createdID, newModuleType)
+                } else {
+                    try await database.insertModule(module)
+                    onImport?(module.id, newModuleType)
+                }
             } catch {
                 print("Failed to create module: \(error)")
             }
