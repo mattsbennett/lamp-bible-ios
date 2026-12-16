@@ -23,7 +23,7 @@ final class PersonalConversionPreflightTests: XCTestCase {
                 .init(kind: .highlightTheme, rows: 6, deletions: 0)
             ]),
             .init(kind: .notes, installedUnknown: true, modules: [
-                .init(id: "class", role: .readOnly, items: 1, counts: [.noRecord: 1]),
+                .init(id: "class", role: .readOnly, items: 1, counts: [.noRecord: 1, .readOnlyNoServerCopy: 1]),
                 .init(id: "notes", role: .collection, items: 2, counts: [.noRecord: 1]),
                 .init(id: UserModulesFixture.extraNotes, role: .editable, items: 1, counts: [.invalidID: 1, .noRecord: 1])
             ], ledger: [.init(kind: .note, rows: 4, deletions: 2)]),
@@ -44,12 +44,14 @@ final class PersonalConversionPreflightTests: XCTestCase {
     }
 
     private func check(_ store: ModuleDatabase, _ blocker: String, _ kind: ModuleType? = nil,
-                       source: String? = nil, file: StaticString = #filePath, line: UInt = #line) throws {
+                       source: String? = nil, additional: [String] = [], file: StaticString = #filePath, line: UInt = #line) throws {
         let reports = try Scan.read(store, source: source)
         XCTAssertEqual(reports.map(\.kind), [.highlights, .notes, .devotional], file: file, line: line)
         for report in reports {
-            XCTAssertEqual(report.blockers, kind == nil || kind == report.kind ? [blocker] : [],
-                           report.kind.rawValue, file: file, line: line)
+            var expected = kind == nil || kind == report.kind ? [blocker] + additional : []
+            // The fixture also holds class.lamp without an agreed server revision.
+            if report.kind == .notes { expected.append("readOnlyNoServerCopy") }
+            XCTAssertEqual(report.blockers.sorted(), expected.sorted(), report.kind.rawValue, file: file, line: line)
         }
     }
 
@@ -109,9 +111,9 @@ final class PersonalConversionPreflightTests: XCTestCase {
         try store.saveLibraryRecords(records, source: source)
 
         let reports = try Scan.read(store, inputs: inputs)
-        XCTAssertEqual(reports.flatMap(\.blockers), [])
+        XCTAssertEqual(reports.flatMap(\.blockers), ["readOnlyNoServerCopy"])
         let fresh = try XCTUnwrap(Scan.read(store, source: source).first { $0.kind == .notes })
-        XCTAssertEqual(fresh.blockers, ["pendingPublication", "hasStoredWork", "pendingRevision"])
+        XCTAssertEqual(fresh.blockers, ["pendingPublication", "hasStoredWork", "pendingRevision", "readOnlyNoServerCopy"])
     }
 
     func testInvalidID() throws {
@@ -191,7 +193,7 @@ final class PersonalConversionPreflightTests: XCTestCase {
         }
         let notes = try XCTUnwrap(Scan.read(store, source: nil).first { $0.kind == .notes })
         XCTAssertEqual(notes.count(.duplicateVerses), 1)
-        XCTAssertEqual(notes.blockers, [])
+        XCTAssertEqual(notes.blockers, ["readOnlyNoServerCopy"])
     }
 
     func testReadOnlyPaths() throws {
@@ -242,7 +244,7 @@ final class PersonalConversionPreflightTests: XCTestCase {
         }
         let report = try XCTUnwrap(Scan.read(store, source: nil).first { $0.kind == .notes })
         XCTAssertEqual(report.count(.deletedNotes), 1)
-        XCTAssertEqual(report.blockers, [])
+        XCTAssertEqual(report.blockers, ["readOnlyNoServerCopy"])
         try store.write { db in
             try db.execute(sql: "UPDATE personal_sync_ledger SET present_since = 10051 WHERE item_key = 'class:1001001'")
         }
@@ -293,23 +295,25 @@ final class PersonalConversionPreflightTests: XCTestCase {
         try check(store, "invalidMedia", .devotional)
         try store.write { try $0.execute(sql: "UPDATE modules SET is_editable = 0 WHERE id = 'writing'") }
         let reports = try Scan.read(store, source: nil)
-        XCTAssertEqual(reports.flatMap(\.blockers), [])
+        XCTAssertEqual(reports.flatMap(\.blockers), ["readOnlyNoServerCopy"])
         XCTAssertEqual(reports.map { $0.count(.invalidMedia) }, [0, 1, 2])
         XCTAssertEqual(reports.map { $0.count(.missingPictures) }, [0, 0, 0])
         XCTAssertEqual(reports.flatMap(\.modules).first { $0.id == "writing" }?.role, .readOnly)
     }
 
-    private func orphanConflict(_ kind: ModuleType, _ module: String, _ key: String) throws {
+    private func orphanConflict(_ kind: ModuleType, _ module: String, _ key: String, additional: [String] = []) throws {
         let store = try clean()
         try store.write { db in
             try db.execute(sql: """
                 INSERT INTO sync_pending_module_conflicts (module_id, type, entry_key, payload) VALUES (?, ?, ?, X'00')
                 """, arguments: [module, kind.rawValue, key])
         }
-        try check(store, "orphanConflicts", kind)
+        try check(store, "orphanConflicts", kind, additional: additional)
     }
 
-    func testOrphanNoteConflict() throws { try orphanConflict(.notes, "class", "1001003") }
+    func testOrphanNoteConflict() throws {
+        try orphanConflict(.notes, "class", "1001003", additional: ["conflicts"])
+    }
     func testOrphanWritingConflict() throws { try orphanConflict(.devotional, "daily", "Café") }
     func testMissingConflictOwner() throws { try orphanConflict(.notes, "gone", "1001001") }
 
@@ -355,7 +359,7 @@ final class PersonalConversionPreflightTests: XCTestCase {
                                          to: store.documentsURL.appendingPathComponent("NoteMedia/unused.png"))
         try Data().write(to: store.documentsURL.appendingPathComponent("WritingMedia/unused.png"))
         let reports = try Scan.read(store, source: nil)
-        XCTAssertEqual(reports.flatMap(\.blockers), [])
+        XCTAssertEqual(reports.flatMap(\.blockers), ["readOnlyNoServerCopy"])
         let notes = try XCTUnwrap(reports.first { $0.kind == .notes })
         XCTAssertEqual(notes.count(.flattenedFootnotes), 2)
         for field in [Scan.Check.renamedNotes, .renamedLedger,

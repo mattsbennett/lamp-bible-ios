@@ -25,6 +25,7 @@ enum PersonalConversionPreflight {
         case duplicateVerses, differingPairs, invalidReferences, renamedNotes, renamedLedger, flattenedFootnotes
         case oldCollection, relatedIDs, differentSeriesID, subscriptions, readOnlyRows
         case changeTags, missingPictures, unreferencedFiles, conflicts, orphanConflicts
+        case readOnlyNoServerCopy, readOnlyRowsDiffer
 
         static func fields(_ kind: ModuleType) -> [Check] {
             var fields: [Check] = [.invalidID, .invalidPath, .idCollision, .foldedID, .pendingRevision, .noRecord]
@@ -37,16 +38,18 @@ enum PersonalConversionPreflight {
                 : [.oldCollection, .relatedIDs, .differentSeriesID, .subscriptions, .readOnlyRows]
             fields += [.changeTags, .invalidMedia, .missingPictures]
             if kind == .devotional { fields.append(.readOnlyMissingPictures) }
+            if kind == .notes { fields += [.readOnlyNoServerCopy, .readOnlyRowsDiffer] }
             return fields + [.unreferencedFiles, .conflicts, .orphanConflicts]
         }
 
         func blocks(_ kind: ModuleType, role: Role?) -> Bool {
             switch self {
             case .invalidID, .idCollision, .foldedID: kind != .highlights
-            case .invalidPath, .pathMismatch, .pendingRevision, .orphanSets,
+            case .invalidPath, .pathMismatch, .pendingRevision, .orphanSets, .readOnlyNoServerCopy, .readOnlyRowsDiffer,
                  .noSet, .multipleSets, .differingPairs, .invalidReferences, .oldCollection, .orphanConflicts:
                 true
             case .missingPictures, .invalidMedia: kind == .devotional && (role == .collection || role == .editable)
+            case .conflicts: kind == .notes && role == .readOnly
             default: false
             }
         }
@@ -181,12 +184,13 @@ enum PersonalConversionPreflight {
                     if kind != .highlights, !editable, let path, !LampExactID.same(path, expected) {
                         module.add(.pathMismatch)
                     }
-                    if let source = inputs.source, let path {
-                        if let record = inputs.records?.record(path, in: source) {
-                            if record.pendingRevision != nil { module.add(.pendingRevision) }
-                        } else {
-                            module.add(.noRecord)
-                        }
+                    let record = inputs.source.flatMap { source in
+                        path.flatMap { inputs.records?.record($0, in: source) }
+                    }
+                    if record?.pendingRevision != nil { module.add(.pendingRevision) }
+                    if inputs.source != nil, path != nil, record == nil { module.add(.noRecord) }
+                    if kind == .notes, module.role == .readOnly, record?.effectiveRevision == nil {
+                        module.add(.readOnlyNoServerCopy)
                     }
                     if kind == .highlights {
                         try highlights(db, &module)
@@ -241,6 +245,29 @@ enum PersonalConversionPreflight {
             module.add(.highlights, set["marks"])
             module.add(.themes, set["themes"])
             module.items += set["marks"] as Int
+        }
+    }
+
+    // Compare the stored rows before the phone writer can normalize lists or
+    // rebuild references. Import recomputes search_text from content and footnotes.
+    static func matchesReadOnlyNotes(_ database: ModuleDatabase, id: String, server: Database) throws -> Bool {
+        try database.read { db in
+            let local = try Row.fetchCursor(db, sql: """
+                SELECT * FROM note_entries WHERE module_id = ? ORDER BY id COLLATE BINARY
+                """, arguments: [id])
+            let remote = try Row.fetchCursor(server, sql: "SELECT * FROM note_entries ORDER BY id COLLATE BINARY")
+            while let row = try local.next() {
+                try Task.checkCancellation()
+                guard let copy = try remote.next() else { return false }
+                for name in row.columnNames where name != "search_text" {
+                    let left: DatabaseValue = row[name]
+                    let right: DatabaseValue = copy.hasColumn(name) ? copy[name] : .null
+                    if case .string(let a) = left.storage, case .string(let b) = right.storage {
+                        guard LampExactID.same(a, b) else { return false }
+                    } else if left != right { return false }
+                }
+            }
+            return try remote.next() == nil
         }
     }
 

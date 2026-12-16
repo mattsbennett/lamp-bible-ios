@@ -2600,7 +2600,7 @@ final class LibraryConversionTests: XCTestCase {
         return job
     }
 
-    private struct SlowStore: LampSyncRemoteStore {
+    struct SlowStore: LampSyncRemoteStore {
         enum Call { case list, read }
         let server: LibraryServer
         let delay: Call

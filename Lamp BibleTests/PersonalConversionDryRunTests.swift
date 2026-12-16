@@ -72,6 +72,19 @@ final class PersonalConversionDryRunTests: XCTestCase {
         }
     }
 
+    func testDryRunCountsReadOnlyNotesWithoutInstallingThePhoneExport() async throws {
+        var run = try diagnostic(settled(), kind: .notes)
+        run.afterStage = { _, root in
+            let files = try await LampLibrary(rootURL: root).installedModuleFiles()
+            XCTAssertTrue(files.isEmpty, "Installed \(files.map(\.module.id))")
+        }
+        var lines: [Run.Line] = []
+        let reports = await run.run { lines.append($0) }
+        XCTAssertEqual(reports.first?.total.differences, [:])
+        XCTAssertTrue(lines.first?.publicText.contains("readOnlySkipped=1") == true)
+        XCTAssertEqual(lines.filter { $0.moduleID == "class" && $0.publicText.contains("readOnlySkipped=1") }.count, 1)
+    }
+
     func testFailedTimingKeepsHighlightCountsAndIdentity() async throws {
         var run = try diagnostic(settled(), kind: .highlights)
         run.timingRead = { _, _, _ in throw CocoaError(.fileReadUnknown) }
