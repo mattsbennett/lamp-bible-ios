@@ -185,6 +185,10 @@ struct LibrarySyncPass {
     /// before for a while after.
     var patience: LampSyncConditionalWrite.Patience = .standard
 
+    var logUnobservedArchive: (String) -> Void = { message in
+        libraryPassLogger.warning("Library sync deferred a deletion: \(message, privacy: .private)")
+    }
+
     /// A participant prepared against one bundle met a newer one at the
     /// write: prepare again against what is there now.
     struct BundleMoved: Error {}
@@ -436,7 +440,7 @@ struct LibrarySyncPass {
             throw error
         }
         for message in outcome.unobservedArchiveMessages {
-            libraryPassLogger.warning("Library sync deferred a deletion: \(message, privacy: .private)")
+            logUnobservedArchive(message)
         }
         settleDocumentRecords(await library.deletedWhileTakenIn)
         let kept = await library.keptThoughDeletedElsewhere
@@ -883,6 +887,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
     private var installedTranslations: Set<LampExactID> = []
     private var batchInstalls: [LampExactID: ModuleType] = [:]
     private var preferredCopies: [String: URL] = [:]
+    private var preferredNoteCopies: [LampExactID: URL] = [:]
     private lazy var modules = ModuleSyncManager.forPass(in: database)
     private let moduleMedia: ModuleMediaStorage
     private let documentStore: LampWritingDocumentStore
@@ -939,9 +944,13 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         return changedModuleTypes
     }
 
-    var preferredPaths: Set<String> { Set(preferredCopies.keys) }
+    var preferredPaths: Set<String> {
+        Set(preferredCopies.keys).union(preferredNoteCopies.keys.map(\.string))
+    }
 
-    private func claimedFiles(checking manifest: LampSyncLibraryManifest? = nil) -> LampSyncLocalFiles.Described {
+    private func claimedFiles(checking manifest: LampSyncLibraryManifest? = nil) -> (
+        described: LampSyncLocalFiles.Described, notes: [LampSyncLocalFiles.Candidate]
+    ) {
         let files: [LampInstalledModuleFile]
         do {
             files = try database.claimedModules(in: claims.subtracting([.highlights]))
@@ -953,24 +962,23 @@ actor PhonePassLibrary: LampSyncPassLibrary {
                 blocked.listingFailure = "Could not list installed modules (\(PhoneLibrary.errorCase(error)))."
                 for type in claims where type != .highlights { blocked.block(type) }
             }
-            return LampSyncLocalFiles.describe([])
+            return (LampSyncLocalFiles.describe([]), [])
         }
         let installed = LampSyncLocalFiles.installedModules(files, here: deviceName)
-        // Check the whole inventory before reading any file. An unreadable
-        // archive still owns its path and can block the kind.
+        // At gather the personal side must first decide which notes archives
+        // still own their paths. A seed only compares bytes.
+        var notes: [LampSyncLocalFiles.Candidate] = []
+        let candidates: [LampSyncLocalFiles.Candidate]
         if let manifest {
-            for file in installed.candidates {
-                guard let info = Self.moduleFileInfo(for: file.path) else { continue }
-                heldModules[file.path] = (info.type, info.id)
-                guard !recordedPaths.contains(LampExactID(file.path)),
-                      let entry = manifest.entry(at: file.path), !entry.isMember,
-                      let deleted = entry.deletedAt else { continue }
-                let saved = LampFileModification.date(of: file.url).map(LampSyncSavedAt.milliseconds)
-                if (saved ?? .min) <= deleted { blocked.block(info.type, at: file.path) }
+            var others = installed.candidates
+            if claims.contains(.notes) {
+                notes = others.filter { $0.kind == .module(.notes) }
+                others.removeAll { $0.kind == .module(.notes) }
             }
-        }
-        let candidates = installed.candidates.filter {
-            manifest == nil ? !recordedPaths.contains(LampExactID($0.path)) : !blocked.contains($0.path)
+            checkInstalled(others, against: manifest)
+            candidates = others.filter { !blocked.contains($0.path) }
+        } else {
+            candidates = installed.candidates.filter { !recordedPaths.contains(LampExactID($0.path)) }
         }
         var described = LampSyncLocalFiles.describe(
             candidates, digests: Self.digestCache(forLibraryAt: database.documentsURL)
@@ -980,7 +988,21 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             }
         }
         described.unreadable += installed.unplaceable
-        return described
+        return (described, notes)
+    }
+
+    // Check before digesting. An unreadable archive still owns its path
+    // and can block the kind.
+    private func checkInstalled(_ files: [LampSyncLocalFiles.Candidate], against manifest: LampSyncLibraryManifest) {
+        for file in files {
+            guard let info = Self.moduleFileInfo(for: file.path) else { continue }
+            heldModules[file.path] = (info.type, info.id)
+            guard !recordedPaths.contains(LampExactID(file.path)),
+                  let entry = manifest.entry(at: file.path), !entry.isMember,
+                  let deleted = entry.deletedAt else { continue }
+            let saved = LampFileModification.date(of: file.url).map(LampSyncSavedAt.milliseconds)
+            if (saved ?? .min) <= deleted { blocked.block(info.type, at: file.path) }
+        }
     }
 
     private(set) var pendingErasure: LampLibrary.PendingErasure?
@@ -1065,7 +1087,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
                 seeds.append((remotePath(type: type, fileName: fileName), revision))
             }
         }
-        for file in claimedFiles().files where records.record(file.path, in: source) == nil {
+        for file in claimedFiles().described.files where records.record(file.path, in: source) == nil {
             let revision = LampSyncDirectoryStore.revision(forDigest: file.digest)
             // A seed says "unchanged". Where it cannot match the member
             // already read, let core compare both copies instead. A later
@@ -1327,10 +1349,14 @@ actor PhonePassLibrary: LampSyncPassLibrary {
 
     #if DEBUG
     @TaskLocal static var changeDuringNotesGather = false
+    @TaskLocal static var skipNoteArchiveObservation = false
     #endif
 
+    private var editableNotePaths = Set<LampExactID>()
+
     private func gatherNotes(
-        _ manifest: LampSyncLibraryManifest, into gathered: inout LampSyncBundlePass.Gathered
+        _ manifest: LampSyncLibraryManifest, installed: [LampSyncLocalFiles.Candidate],
+        into gathered: inout LampSyncBundlePass.Gathered
     ) async throws {
         guard let side = personalSide else { throw LibrarySyncError.incomplete(["Notes"]) }
         let library = database.phone.library
@@ -1340,18 +1366,64 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         let id = LampSyncLocalDeletion.notesCollectionID
         let path = try LampSyncFolderLayout.modulePath(kind: .notes, moduleID: id)
         let collections = try await side.editableCollections(
-            kinds: [.notes], installed: [], manifest: manifest
+            kinds: [.notes], installed: installed, manifest: manifest
         ) { _ in nil }
+        checkInstalled(collections.keptInstalled, against: manifest)
+        guard !blocked.kinds.contains(.module(.notes)) else { return }
+
+        let removed = Set(carriedDeletions.map { LampExactID($0.path) })
+        let archives = LampSyncLocalFiles.describe(
+            collections.keptInstalled, digests: Self.digestCache(forLibraryAt: database.documentsURL)
+        ) { file, identity in
+            #if DEBUG
+            if Self.skipNoteArchiveObservation { return }
+            #endif
+            let key = LampExactID(file.path)
+            let removedHere = removed.contains(key)
+            // Core looks up a String key. Only an exact, pre-seed record
+            // can speak for these bytes, never a canonical twin.
+            let records = recordedPaths.contains(key) ? seededRecords : LampSyncFileRecords()
+            let choice = side.noteInstalledArchive(
+                file, identity: identity, records: records, source: source, removedHere: removedHere
+            )
+            // The engine's records cover this endpoint only. A copy agreed
+            // elsewhere is also undated unless it replaced a local removal.
+            guard let choice, removedHere || otherNoteDigests[key]?.contains(file.digest) != true else { return }
+            gathered.savedAt[file.path] = choice
+            if let entry = manifest.entry(at: file.path), entry.isMember,
+               let written = entry.presentSince, choice > written {
+                preferredNoteCopies[key] = file.url
+            }
+        }
         let saved = try await LampSyncSavedAt.lastSaved(.note, in: library.personalDeletionLedger())
         let members = Set(manifest.members.map(\.path))
         var pictures = try await LampSyncLocalFiles.noteMedia(
             for: library.personalNotesWithMedia(), remoteModuleID: id,
             inLibraryAt: library.rootURL, members: members
         )
+        if !collections.keptInstalled.isEmpty {
+            let held = Set(collections.keptInstalled.compactMap {
+                LampSyncFolderLayout.remoteModuleID(of: $0.path).map(LampExactID.init)
+            })
+            let media = try await LampSyncLocalFiles.noteModuleMedia(
+                for: library.noteModuleMediaFilenames().filter { held.contains(LampExactID($0.moduleID)) },
+                inLibraryAt: library.rootURL
+            )
+            pictures.candidates += media.candidates
+            pictures.missing += media.missing
+        }
         var refused = collections.refused
-        // With no installed inputs, every editable state in this gather
-        // produced either a candidate or a refusal. Both own pictures.
-        for modulePath in collections.candidates.map(\.path) + collections.refused.keys {
+        // A failed export still owns its pictures. A refused archive whose
+        // folded ID belongs to a different module does not.
+        var editablePaths = collections.candidates.map(\.path)
+        for modulePath in collections.refused.keys {
+            if case .module(let id) = LampSyncLocalDeletion.target(of: modulePath),
+               try await library.editableModule(id: id)?.kind == .notes {
+                editablePaths.append(modulePath)
+            }
+        }
+        editableNotePaths = Set(editablePaths.map(LampExactID.init))
+        for modulePath in editablePaths {
             guard case .module(let moduleID) = LampSyncLocalDeletion.target(of: modulePath) else { continue }
             try Task.checkCancellation()
             heldModules[modulePath] = (.notes, moduleID)
@@ -1382,9 +1454,11 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         gathered.heldWithoutAFile.formUnion(collections.heldWithoutAFile)
         gathered.withheld.formUnion(collections.withheld)
         gathered.withheld.formUnion(withheld.filter { LampSyncFolderLayout.kind(of: $0) == .noteMedia })
-        for refusal in described.unreadable + media.unreadable { gathered.refused[refusal.path] = refusal.reason }
+        for refusal in archives.unreadable + described.unreadable + media.unreadable {
+            gathered.refused[refusal.path] = refusal.reason
+        }
         heldModules[path] = (.notes, id)
-        gathered.local += described.files + media.files
+        gathered.local += archives.files + described.files + media.files
     }
 
     private(set) var personalWorkFailed = false
@@ -1532,7 +1606,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         }
 
         blocked = Blocked()
-        let claimed = claimedFiles(checking: manifest)
+        let (claimed, installedNotes) = claimedFiles(checking: manifest)
         if let failure = blocked.listingFailure {
             for type in claims where type != .highlights { gathered.refused[type.libraryFolder] = failure }
         }
@@ -1553,10 +1627,13 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             carriedDeletions.map { ($0.path, $0.at) }, uniquingKeysWith: { max($0, $1) }
         )
 
+        preferredNoteCopies = [:]
         noteGaps = []
         if claims.contains(.notes), !blocked.kinds.contains(.module(.notes)) {
             do {
-                try await claimedWork { try await gatherNotes(manifest, into: &gathered) }
+                try await claimedWork {
+                    try await gatherNotes(manifest, installed: installedNotes, into: &gathered)
+                }
             } catch {
                 try Task.checkCancellation()
                 // Even a change during gather leaves no notes snapshot to send.
@@ -1909,6 +1986,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
                 guard let personalSide else { throw LibrarySyncError.incomplete([path]) }
                 let key = LampExactID(path)
                 let agreedHere = moduleExportAgreed && recordedPaths.contains(key)
+                if !editableNotePaths.contains(key) { needsRefresh = true }
                 try await personalSide.deleteLocally(path, agreedDigest: agreedDigest,
                                                      moduleExportAgreed: agreedHere || agreedElsewhere.contains(key))
                 changedModuleTypes.insert(.notes)
@@ -1966,12 +2044,24 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         return true
     }
 
+    // The personal side installs archives directly in core, bypassing
+    // PhoneLibrary. Neither a collection merge nor a picture changes its list.
+    // Mark the list before the call since it can throw after changing the file.
+    private func prepareNoteArchiveRefresh(_ path: String) {
+        if LampSyncFolderLayout.kind(of: path) == .module(.notes),
+           case .module = LampSyncLocalDeletion.target(of: path),
+           !editableNotePaths.contains(LampExactID(path)) {
+            needsRefresh = true
+        }
+    }
+
     func install(_ path: String, from url: URL) async throws -> String? {
         let kind = LampSyncFolderLayout.kind(of: path)
         if claimsNotes(kind) {
             changedModuleTypes.insert(.notes)
             return try await claimedWork {
                 guard let personalSide else { throw LibrarySyncError.incomplete([path]) }
+                prepareNoteArchiveRefresh(path)
                 return try await personalSide.install(path, from: url)
             }
         }
@@ -2108,7 +2198,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             }
             // Core rechecked the live file after fetching. Return the
             // chosen copy for a write conditional on the remote revision.
-            if let local = preferredCopies[path] {
+            if let local = preferredNoteCopies[LampExactID(path)] ?? preferredCopies[path] {
                 republish[path] = local
                 continue
             }
@@ -2119,6 +2209,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
                     guard let personalSide else { throw LibrarySyncError.incomplete([path]) }
                     if kind == .module(.highlights) { try checkHighlightArrival(path, from: url) }
                     if kind == .noteMedia { changedModuleTypes.insert(.notes) }
+                    if claims.contains(.notes) { prepareNoteArchiveRefresh(path) }
                     return try await personalSide.reconcile([path: url])[path]
                 }
                 continue

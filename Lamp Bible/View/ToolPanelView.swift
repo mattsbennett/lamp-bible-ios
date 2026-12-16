@@ -1353,26 +1353,33 @@ struct NotesModulePicker {
 /// the last saved notes but leaves no chapter open for editing.
 struct NotesLoad {
     private(set) var scope: NotesScope?
+    private(set) var isReadOnly = false
     var savedSections: [NoteSection] = []
+
+    var displaySections: [NoteSection] {
+        savedSections.isEmpty && !isReadOnly ? [.general(content: "")] : savedSections
+    }
 
     @concurrent static func read(
         _ scope: NotesScope, store: NotesStore
-    ) async -> Result<[NoteSection], Error> {
+    ) async -> Result<NotesStore.Chapter, Error> {
         do {
-            return .success(try await store.chapter(scope, creatingMyNotes: true))
+            return .success(try await store.readChapter(scope, creatingMyNotes: true))
         } catch {
             return .failure(error)
         }
     }
 
-    mutating func apply(_ result: Result<[NoteSection], Error>, for asked: NotesScope) {
+    mutating func apply(_ result: Result<NotesStore.Chapter, Error>, for asked: NotesScope) {
         switch result {
         case .success(let fresh):
-            savedSections = fresh
+            savedSections = fresh.sections
+            isReadOnly = fresh.isReadOnly
             scope = asked
         case .failure(let error):
             print("[Notes] Failed to load notes: \(error)")
             scope = nil
+            isReadOnly = false
         }
     }
 
@@ -1390,6 +1397,14 @@ struct NotesLoad {
     }
 }
 
+/// What a chapter's notes say, to tell whether a synced copy differs.
+private func noteFingerprint(_ sections: [NoteSection]) -> [String] {
+    sections.map { section in
+        [section.id, section.content, section.mediaJson ?? "", String(describing: section.footnotes)]
+            .joined(separator: "\u{1F}")
+    }
+}
+
 /// One pane's drafts and their last successful base. Enqueue on main in
 /// the turn that asked for the save. Only the debounce belongs to the asker.
 @MainActor @Observable
@@ -1404,9 +1419,20 @@ final class NotesPane {
     private(set) var saveTask: Task<Void, Never>?
     private(set) var hasUnsavedNotes = false
 
+    func takeInSyncedNotes(
+        _ chapter: NotesStore.Chapter, for scope: NotesScope, beforeReplacing: () -> Void
+    ) -> Bool {
+        guard chapter.isReadOnly != load.isReadOnly ||
+                noteFingerprint(chapter.sections) != noteFingerprint(load.savedSections) else { return false }
+        beforeReplacing()
+        load.apply(.success(chapter), for: scope)
+        sections = load.displaySections
+        return true
+    }
+
     func scheduleSave(store: NotesStore, didSave: @escaping @MainActor () -> Void = {}) {
         // A sheet can still call back after a failed load leaves no chapter to save.
-        guard load.scope != nil else { return }
+        guard load.scope != nil, !load.isReadOnly else { return }
         saveTask?.cancel()
         hasUnsavedNotes = true
         // The editor can hand back its last keystrokes as the pane closes.
@@ -1528,7 +1554,7 @@ final class NotesPane {
             isLoading = false
             load.apply(result, for: asked)
             guard load.scope != nil else { return false }
-            sections = load.savedSections.isEmpty ? [.general(content: "")] : load.savedSections
+            sections = load.displaySections
             return true
         }
         return false
@@ -1726,7 +1752,7 @@ struct NoteSectionCell: View {
                     media: media,
                     onPicture: onAddPicture.map { add in { add(data.sectionIndex) } }
                 )
-            } else if data.section.content.isEmpty {
+            } else if data.section.content.isEmpty && onOpenEditor != nil {
                 Text(data.section.isGeneral ? "Add a note on this chapter…" : "Add a note…")
                     .font(.system(size: CGFloat(fontSize)))
                     .foregroundStyle(.tertiary)
@@ -1735,7 +1761,7 @@ struct NoteSectionCell: View {
                     .contentShape(Rectangle())
                     .onTapGesture(coordinateSpace: .local) { point in onOpenEditor?(point) }
                     .accessibilityAddTraits(.isButton)
-            } else {
+            } else if !data.section.content.isEmpty {
                 // A tap on a verse it names opens the verse; anywhere else, the
                 // note opens in the editor with the caret where the tap was.
                 InteractiveNoteContentView(
@@ -1743,14 +1769,14 @@ struct NoteSectionCell: View {
                     fontSize: fontSize,
                     translationId: translationId,
                     onNavigateToVerse: onNavigateToVerseId,
-                    onPlainTap: { point in
-                        onOpenEditor?(CGPoint(x: point.x + Self.textInset.leading, y: point.y + Self.textInset.top))
+                    onPlainTap: onOpenEditor.map { open in
+                        { point in open(CGPoint(x: point.x + Self.textInset.leading, y: point.y + Self.textInset.top)) }
                     },
                     media: media
                 )
                 .frame(maxWidth: .infinity, alignment: .topLeading)
                 .padding(Self.textInset)
-                .accessibilityHint("Double-tap to edit this note")
+                .accessibilityHint(onOpenEditor == nil ? "" : "Double-tap to edit this note")
             }
 
             footnotes
@@ -1781,7 +1807,7 @@ struct NoteSectionCell: View {
             }
             Spacer(minLength: 0)
             // An empty chapter note has nothing to change or delete.
-            if !data.section.isGeneral || !data.section.content.isEmpty || data.section.hasFootnotes {
+            if onOpenEditor != nil, !data.section.isGeneral || !data.section.content.isEmpty || data.section.hasFootnotes {
                 Menu {
                     if !data.section.isGeneral {
                         Button {
@@ -1907,6 +1933,7 @@ struct ToolPanelView: View {
     /// Last verse we reported to prevent duplicate callbacks
     @State private var lastReportedVerse: Int = 0
     @State private var notesPane = NotesPane()
+    @State private var addNoteBlocked = false
     private var sections: [NoteSection] {
         get { notesPane.sections }
         nonmutating set { notesPane.sections = newValue }
@@ -2673,7 +2700,7 @@ struct ToolPanelView: View {
                 .frame(width: 22, height: 22)
                 .contentShape(Circle())
         }
-        .disabled(isLoading || loadedNotes != requestedNotes)
+        .disabled(isLoading || loadedNotes != requestedNotes || notesPane.load.isReadOnly)
         .accessibilityLabel("Add a note")
         .buttonBorderShape(.circle)
         .modifier(ConditionalGlassButtonStyle())
@@ -2819,8 +2846,19 @@ struct ToolPanelView: View {
             .centeredInVisibleSpace()
         } else {
             let items = notesListItems
+            let readOnly = notesPane.load.isReadOnly
 
             VStack(spacing: 0) {
+                if readOnly {
+                    Text(addNoteBlocked ? "Can’t add a note. This module is read-only." : "Read-only")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 6)
+                        .padding(.top, hideHeader ? sharedHeaderHeight : 0)
+                }
+
                 // Conflict banner (above the list)
                 if !moduleSyncManager.pendingConflicts.isEmpty {
                     Button {
@@ -2850,7 +2888,11 @@ struct ToolPanelView: View {
                 // Main content. Read here so a picture arriving on its own
                 // draws the rows again.
                 let _ = notesMediaRevision
-                if sections.isEmpty {
+                if readOnly && items.isEmpty {
+                    Text("No notes in this chapter.")
+                        .foregroundStyle(.secondary)
+                        .centeredInVisibleSpace()
+                } else if !readOnly && sections.isEmpty {
                     ProgressView().centeredInVisibleSpace()
                 } else {
                     // UIKit-based notes list for performance and scroll sync
@@ -2859,7 +2901,7 @@ struct ToolPanelView: View {
                         cellContent: { item in notesListCell(item) },
                         listId: "notes_\(book)_\(chapter)_\(toolTextKey)_\(sections.count - syncedSectionDrift)",
                         additionalTopOffset: 0,
-                        topInset: hideHeader ? sharedHeaderHeight : headerBarHeight,
+                        topInset: readOnly ? 0 : (hideHeader ? sharedHeaderHeight : headerBarHeight),
                         // Notes are written here: scrolling them keeps the
                         // headers, as scrolling the passage does not.
                         onToolbarCollapseChange: nil,
@@ -3758,6 +3800,7 @@ struct ToolPanelView: View {
 
     private func loadNote() async {
         editingNoteSectionId = nil
+        addNoteBlocked = false
         let asked = requestedNotes
         guard await notesPane.loadNote(asked, store: notesStore, didSave: notesDidSave) else { return }
         forgetPooledNotes(in: asked)
@@ -3790,7 +3833,7 @@ struct ToolPanelView: View {
         // The notes as they stand now: a save or deletion made while the
         // read runs leaves them otherwise, and the read is older than it.
         let before = (noteFingerprint(sections), noteFingerprint(notesPane.load.savedSections))
-        guard let fresh = try? await notesStore.chapter(scope, creatingMyNotes: false) else { return }
+        guard let chapter = try? await notesStore.readChapter(scope, creatingMyNotes: false) else { return }
         // Another chapter or a load since owns the pane; an edit or a sheet
         // opened meanwhile takes the notes once it's done.
         guard generation == notesPane.generation, loadedNotes == scope else { return }
@@ -3804,17 +3847,14 @@ struct ToolPanelView: View {
             syncedNotesWaiting = true
             return
         }
-        guard noteFingerprint(fresh) != noteFingerprint(notesPane.load.savedSections) else {
-            // The same notes: a picture of theirs may have come in on its
-            // own since, so the rows are drawn again to find it.
+        let previousCount = sections.count
+        if notesPane.takeInSyncedNotes(chapter, for: scope, beforeReplacing: { forgetPooledNotes(in: scope) }) {
+            if !chapter.isReadOnly { addNoteBlocked = false }
+            syncedSectionDrift += sections.count - previousCount
+        } else {
+            // The same notes may have received a picture on its own.
             notesMediaRevision &+= 1
-            return
         }
-        let shown = fresh.isEmpty ? [NoteSection.general(content: "")] : fresh
-        forgetPooledNotes(in: scope)
-        syncedSectionDrift += shown.count - sections.count
-        sections = shown
-        notesPane.load.savedSections = fresh
     }
 
     /// Something in the pane holds the notes as they are: one being typed,
@@ -3852,14 +3892,6 @@ struct ToolPanelView: View {
     private func forgetPooledNotes(in scope: NotesScope) {
         let prefix = "\(scope.moduleId)|\(scope.book)|\(scope.chapter)|"
         TipTapPagePool.shared.forgetDocuments { $0.hasPrefix(prefix) }
-    }
-
-    /// What a chapter's notes say, to tell whether a synced copy differs.
-    private func noteFingerprint(_ sections: [NoteSection]) -> [String] {
-        sections.map { section in
-            [section.id, section.content, section.mediaJson ?? "", String(describing: section.footnotes)]
-                .joined(separator: "\u{1F}")
-        }
     }
 
     private func checkSyncStatus() async {
@@ -3954,15 +3986,16 @@ struct ToolPanelView: View {
     private func noteSectionCell(_ data: NoteSectionData) -> NoteSectionCell {
         let scope = loadedNotes
         let sectionId = data.section.id
+        let readOnly = notesPane.load.isReadOnly
         return NoteSectionCell(
             data: data,
             fontSize: toolFontSize,
             translationId: userSettings.readerTranslation,
             editorKey: editorKey(for: sectionId),
-            isEditorOpen: editingNoteSectionId == sectionId,
+            isEditorOpen: !readOnly && editingNoteSectionId == sectionId,
             noteEditor: noteEditor,
             passageReference: passageReference(for: data.section),
-            onOpenEditor: { point in
+            onOpenEditor: readOnly ? nil : { point in
                 noteEditor.focusOnOpen = point
                 editingNoteSectionId = sectionId
             },
@@ -3986,7 +4019,7 @@ struct ToolPanelView: View {
             onShowFootnotePicker: { sectionIndex, cursorPosition in
                 showFootnotePicker(forSectionAt: sectionIndex, cursorPosition: cursorPosition)
             },
-            onEditFootnote: { sectionIndex, footnote in
+            onEditFootnote: readOnly ? nil : { sectionIndex, footnote in
                 editFootnote(footnote, inSectionAt: sectionIndex)
             },
             onDelete: { sectionIndex in
@@ -4066,6 +4099,8 @@ struct ToolPanelView: View {
         guard let verse = requestAddNoteForVerse, !isLoading,
               loadedNotes == requestedNotes else { return }
         requestAddNoteForVerse = nil
+        addNoteBlocked = notesPane.load.isReadOnly
+        guard !addNoteBlocked else { return }
         openNote(forVerse: verse)
     }
 

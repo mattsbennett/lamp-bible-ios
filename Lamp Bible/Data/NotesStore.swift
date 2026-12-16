@@ -109,7 +109,48 @@ struct NotesStore {
         ))
     }
 
+    private func canEditInLibrary(_ id: String) async throws -> Bool {
+        if NoteMedia.isKeptByVerse(id) { return true }
+        return try await library.editableModule(id: id)?.kind == .notes
+    }
+
+    private func requireInstalledNotes(_ moduleId: String) throws {
+        // The installed database is named by a folded key. Verify its
+        // exact owner before opening a saved picker selection.
+        guard try database.phone.installedModules().contains(where: {
+            $0.module.kind == .notes && LampExactID.same($0.module.id, moduleId)
+        }) else { throw ModuleSyncError.moduleNotFound(moduleId) }
+    }
+
+    // Core reads installed notes by verse or chapter. Visit only chapters
+    // present in this archive, in the order Markdown groups them.
+    private func installedNotes(_ moduleId: String) async throws -> [NoteEntry] {
+        let chapters = try database.phone.read(moduleID: moduleId, kind: .notes) { db in
+            try Row.fetchAll(db, sql: """
+                SELECT DISTINCT book, chapter FROM note_entries ORDER BY book, chapter
+                """).map { ($0["book"] as Int, $0["chapter"] as Int) }
+        }
+        var entries: [NoteEntry] = []
+        for (book, chapter) in chapters {
+            try Task.checkCancellation()
+            let notes = try await library.moduleVerseNotes(
+                moduleID: moduleId, bookNumber: book, chapterNumber: chapter
+            )
+            entries.append(contentsOf: notes.map(NoteEntry.init))
+        }
+        return entries
+    }
+
+    struct Chapter {
+        let sections: [NoteSection]
+        let isReadOnly: Bool
+    }
+
     @concurrent nonisolated func chapter(_ scope: NotesScope, creatingMyNotes: Bool) async throws -> [NoteSection] {
+        try await readChapter(scope, creatingMyNotes: creatingMyNotes).sections
+    }
+
+    @concurrent nonisolated func readChapter(_ scope: NotesScope, creatingMyNotes: Bool) async throws -> Chapter {
         if creatingMyNotes && !claimed {
             do { try await manager.ensureDefaultNotesModule() }
             catch ModuleDatabase.PersonalWriteError.claimed(.notes) {}
@@ -117,19 +158,38 @@ struct NotesStore {
         try Task.checkCancellation()
         let start = DispatchTime.now().uptimeNanoseconds
         let useLibrary = claimed
-        let entries = useLibrary
-            ? try await libraryChapter(scope)
-            : try database.getNotesForChapter(moduleId: scope.moduleId, book: scope.book, chapter: scope.chapter)
+        let entries: [NoteEntry]
+        let readOnly: Bool
+        if !useLibrary {
+            entries = try database.getNotesForChapter(moduleId: scope.moduleId, book: scope.book, chapter: scope.chapter)
+            readOnly = false
+        } else if try await canEditInLibrary(scope.moduleId) {
+            entries = try await libraryChapter(scope)
+            readOnly = false
+        } else {
+            try requireInstalledNotes(scope.moduleId)
+            entries = try await library.moduleVerseNotes(
+                moduleID: scope.moduleId, bookNumber: scope.book, chapterNumber: scope.chapter
+            ).map(NoteEntry.init)
+            readOnly = true
+        }
         let sections = NotesLoad.sections(entries)
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
         let source = useLibrary ? "LampLibrary" : "ModuleDatabase"
         print("[NotesStore] \(source) chapter read \(String(format: "%.2f", ms)) ms")
         await afterRead()
-        return sections
+        return Chapter(sections: sections, isReadOnly: readOnly)
     }
 
     @concurrent nonisolated func note(moduleId: String, verseId: Int, named id: String?) async throws -> NoteEntry? {
         if claimed {
+            guard try await canEditInLibrary(moduleId) else {
+                try requireInstalledNotes(moduleId)
+                let rows = try await library.moduleVerseNotes(moduleID: moduleId, reference: verseId)
+                await afterRead()
+                if let id, let row = rows.first(where: { LampExactID.same($0.id, id) }) { return NoteEntry(row) }
+                return rows.first.map(NoteEntry.init)
+            }
             let rows = try await library.verseNotes(reference: verseId, moduleID: Self.owner(moduleId))
             await afterRead()
             return rows.first.map(NoteEntry.init)
@@ -143,7 +203,11 @@ struct NotesStore {
     @concurrent nonisolated func all(moduleId: String) async throws -> [NoteEntry] {
         let rows: [NoteEntry]
         if claimed {
-            rows = try await Self.newest(library.verseNotes(moduleID: Self.owner(moduleId)))
+            if try await canEditInLibrary(moduleId) {
+                rows = try await Self.newest(library.verseNotes(moduleID: Self.owner(moduleId)))
+            } else {
+                rows = try await installedNotes(moduleId)
+            }
         } else {
             rows = try database.read { db in
                 try NoteEntry.filter(Column("module_id") == moduleId)
@@ -170,6 +234,10 @@ struct NotesStore {
             } catch ModuleDatabase.PersonalWriteError.claimed(.notes) {}
         }
 
+        // A late editor save can outlive the editable module it opened.
+        guard try await canEditInLibrary(scope.moduleId) else {
+            throw ModuleSyncError.moduleNotEditable(scope.moduleId)
+        }
         let changes = ModuleDatabase.chapterChanges(entries, base: original, exactFootnoteIDs: true)
         // Use the live chapter to carry titles and skip notes already deleted.
         // Comparing the draft to it instead of its base would overwrite sync arrivals.
