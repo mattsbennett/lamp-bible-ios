@@ -136,20 +136,8 @@ struct NotesStore {
     private func applyVerseNoteOperations(
         _ operations: [LampLibrary.VerseNoteOperation], moduleID: String
     ) async throws {
+        // Core clears a deleted note's conflict rows in the same write.
         try await library.applyVerseNoteOperations(operations, moduleID: moduleID)
-        let deletes = operations.contains { operation in
-            switch operation {
-            case .delete: true
-            case .save(_, let edit): edit.isEmptyEdit
-            }
-        }
-        if deletes { await sweepAfterDeletion() }
-    }
-
-    // Verse IDs are reused. Drop stale pairs before another note can inherit them.
-    @concurrent nonisolated private func sweepAfterDeletion() async {
-        do { _ = try await library.sweepStaleSyncConflicts(kind: .note) }
-        catch { print("[NotesStore] Failed to sweep conflicts after deletion: \(error)") }
     }
 
     private func convertSectionsToEntries(_ sections: [NoteSection], in scope: NotesScope) -> [NoteEntry] {
@@ -225,7 +213,7 @@ struct NotesStore {
         }
         // A Markdown heading can yield no body after stripping its title.
         // An empty batch edit would delete the note already on that verse.
-        let imports = remaining.filter { !$0.libraryEdit.isEmptyEdit }
+        let imports = remaining.filter { !$0.libraryEdit.isEmpty }
         let count = notes.count - remaining.count + imports.count
         guard !imports.isEmpty else { return count }
         let owner = Self.owner(moduleId)
@@ -359,9 +347,8 @@ struct NotesStore {
         case .keepBoth: ModuleSyncManager.mergedNote(conflict, id: key, moduleId: moduleId)
         }
         let edit = chosen.libraryEdit
-        if edit.isEmptyEdit {
+        if edit.isEmpty {
             guard try await library.resolveNoteConflictByDeleting(id: id, matching: copies) else { return false }
-            await sweepAfterDeletion()
         } else {
             guard try await library.resolveNoteConflict(id: id, matching: copies, saving: edit) != nil
             else { return false }
@@ -453,15 +440,6 @@ struct NotesStore {
             try files.createDirectory(at: folder, withIntermediateDirectories: true)
             try files.copyItem(at: source, to: target)
         }
-    }
-}
-
-private extension LampLibrary.VerseNoteEdit {
-    // Match core's blank-save rule until the library exposes it.
-    var isEmptyEdit: Bool {
-        func blank(_ text: String) -> Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        return blank(title ?? "") && blank(content)
-            && (footnotes ?? []).allSatisfy { blank($0.content) }
     }
 }
 
