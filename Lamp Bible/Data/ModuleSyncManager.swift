@@ -2399,7 +2399,7 @@ class ModuleSyncManager: ObservableObject {
 
     /// Marks an edited module for the library pass to publish, and asks for
     /// a pass. A library that has not moved yet keeps the mark until it has.
-    func exportModule(id: String) async throws {
+    @concurrent func exportModule(id: String) async throws {
         guard let module = try database.registry.getModule(id: id) else {
             throw ModuleSyncError.moduleNotFound(id)
         }

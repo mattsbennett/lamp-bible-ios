@@ -4,6 +4,7 @@ import LampCore
 import LampModuleKit
 import SQLite3
 import XCTest
+import os
 @testable import Lamp_Bible
 
 /// These suites exercise claims on fixtures only. Check disk as well as
@@ -23,12 +24,15 @@ func assertSharedLibraryIsEmpty(file: StaticString = #filePath, line: UInt = #li
 }
 
 final class PhoneLibraryTests: XCTestCase {
-    private func makeLibrary(isMainThread: @escaping @Sendable () -> Bool = { Thread.isMainThread }) throws -> PhoneLibrary {
+    private func makeLibrary(loadNotes: PhoneLibrary.NotesLoad? = nil,
+                             onNotesWait: @escaping @Sendable () -> Void = {},
+                             isMainThread: @escaping @Sendable () -> Bool = { Thread.isMainThread }) throws -> PhoneLibrary {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         addTeardownBlock { assertSharedLibraryIsEmpty() }
         addTeardownBlock { try FileManager.default.removeItem(at: folder) }
-        return PhoneLibrary(rootURL: folder.appendingPathComponent("Library"), capacity: 2, isMainThread: isMainThread)
+        return PhoneLibrary(rootURL: folder.appendingPathComponent("Library"), capacity: 2,
+                            loadNotes: loadNotes, onNotesWait: onNotesWait, isMainThread: isMainThread)
     }
 
     private func install(_ id: String, title: String? = nil, in phone: PhoneLibrary) async throws {
@@ -57,6 +61,146 @@ final class PhoneLibraryTests: XCTestCase {
             XCTAssertEqual(sqlite3_db_readonly(db.sqliteConnection, "main"), 1)
             return try String.fetchOne(db, sql: "SELECT name FROM plans WHERE id = ?", arguments: [id])
         }
+    }
+
+    private func registryStore(_ claims: Set<ModuleType>, phone: PhoneLibrary? = nil) throws -> ModuleDatabase {
+        let phone = try phone ?? makeLibrary()
+        let url = phone.library.rootURL.deletingLastPathComponent().appendingPathComponent("modules.db")
+        let store = try ModuleDatabase(at: url, phone: phone)
+        try store.write { db in
+            for kind in claims { try store.recordClaim(kind, in: db) }
+        }
+        XCTAssertNil(phone.editableNotes)
+        return store
+    }
+
+    @concurrent func testWritingBeforeFirstNotesListing() async throws {
+        let store = try registryStore([.notes])
+        try await store.phone.library.createEditableModule(kind: .notes, name: "Study")
+        let draft = CreateModuleView.Draft(type: .devotional, name: "Study", description: "")
+        let module = try await draft.checkedModule(database: store) { draft }
+        XCTAssertEqual(module.id, "study-2")
+        try await store.insertModule(module)
+        XCTAssertEqual(try store.registry.getModule(id: "study-2")?.type, .devotional)
+    }
+
+    @concurrent func testHighlightSetBeforeFirstNotesListing() async throws {
+        let store = try registryStore([.notes, .highlights])
+        try await store.phone.library.createEditableModule(kind: .notes, name: "Demo Highlights")
+        let set = try await HighlightStore(database: store).makeSet(
+            name: "Marks", description: nil, translationId: "DEMO"
+        )
+        XCTAssertEqual(set.moduleId, "demo-highlights-2")
+    }
+
+    @concurrent func testTranslationImportBeforeFirstNotesListing() async throws {
+        let store = try registryStore([.notes])
+        try await store.phone.library.createEditableModule(kind: .notes, name: "Study")
+        let inventory = try ModuleSyncManager(database: store).translationImportLibrary()
+        XCTAssertTrue(inventory.otherModuleIDs.contains("study"))
+    }
+
+    @concurrent func testClaimedNotesDraftLeavesIDToCore() async throws {
+        let store = try registryStore([.notes])
+        try await store.phone.library.createEditableModule(kind: .notes, name: "Study")
+        let draft = CreateModuleView.Draft(type: .notes, name: "Study", description: "")
+        let module = try await draft.checkedModule(database: store) { draft }
+        XCTAssertNil(store.phone.editableNotes)
+        let created = try await store.createNotesModule(module)
+        XCTAssertNotEqual(created, "study")
+        XCTAssertEqual(try store.registry.getModule(id: created)?.name, "Study")
+    }
+
+    @concurrent func testColdRegistryRefusesSynchronousMainThreadLookups() async throws {
+        let store = try registryStore([.notes])
+        try await MainActor.run {
+            let registry = store.registry
+            let check: (Error) -> Void = {
+                XCTAssertEqual($0 as? PhoneLibrary.ReadError, .notesNotLoaded)
+            }
+            XCTAssertThrowsError(try registry.getModule(id: "study")) { check($0) }
+            XCTAssertThrowsError(try registry.contains(id: "study")) { check($0) }
+            XCTAssertThrowsError(try registry.allIDs()) { check($0) }
+            XCTAssertNil(store.phone.editableNotes)
+        }
+    }
+
+    @concurrent func testLoadedRegistryRejectsMainThreadLookupsBeforeReading() async throws {
+        let store = try registryStore([.notes])
+        try await store.phone.refreshEditableNotes()
+        _ = try store.phone.installedModules()
+        let statements = OSAllocatedUnfairLock(initialState: 0)
+        try store.writeWithoutTransaction { db in
+            db.trace { _ in statements.withLock { $0 += 1 } }
+        }
+        defer { try? store.writeWithoutTransaction { $0.trace() } }
+        let registry = store.registry
+        XCTAssertFalse(try registry.contains(id: "missing"))
+        XCTAssertGreaterThan(statements.withLock { $0 }, 0)
+        statements.withLock { $0 = 0 }
+        try await MainActor.run {
+            let check: (Error) -> Void = {
+                XCTAssertEqual($0 as? PhoneLibrary.ReadError, .mainThread)
+            }
+            XCTAssertThrowsError(try registry.getModule(id: LampSyncLocalDeletion.notesCollectionID)) { check($0) }
+            XCTAssertThrowsError(try registry.contains(id: "missing")) { check($0) }
+            XCTAssertThrowsError(try registry.allIDs()) { check($0) }
+        }
+        XCTAssertEqual(statements.withLock { $0 }, 0)
+    }
+
+    @concurrent func testConcurrentContainsSharesFirstNotesLoad() async throws {
+        let count = 8
+        let waiting = DispatchGroup()
+        for _ in 0..<count { waiting.enter() }
+        let loads = OSAllocatedUnfairLock(initialState: 0)
+        let phone = try makeLibrary(loadNotes: {
+            loads.withLock { $0 += 1 }
+            // Keep the snapshot cold until every caller has chosen its refresh.
+            XCTAssertEqual(waiting.wait(timeout: .now() + 5), .success)
+            return []
+        }, onNotesWait: { waiting.leave() })
+        let store = try registryStore([.notes], phone: phone)
+        _ = try phone.installedModules()
+        let finished = expectation(description: "All lookups returned")
+        finished.expectedFulfillmentCount = count
+        for _ in 0..<count {
+            // These synchronous waits must not exhaust the cooperative pool.
+            Thread.detachNewThread {
+                defer { finished.fulfill() }
+                do {
+                    let found = try store.registry.contains(id: LampSyncLocalDeletion.notesCollectionID)
+                    XCTAssertTrue(found)
+                } catch {
+                    XCTFail("Lookup failed: \(error)")
+                }
+            }
+        }
+        await fulfillment(of: [finished], timeout: 10)
+        XCTAssertEqual(loads.withLock { $0 }, 1)
+    }
+
+    @concurrent func testFailedFirstNotesListingRejectsLookup() async throws {
+        let store = try registryStore([.notes])
+        let file = store.phone.library.rootURL.appendingPathComponent("UserData.sqlite")
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
+        XCTAssertThrowsError(try store.registry.allIDs()) {
+            XCTAssertEqual($0 as? PhoneLibrary.ReadError, .notesNotLoaded)
+        }
+        XCTAssertNil(store.phone.editableNotes)
+        try FileManager.default.removeItem(at: file)
+        XCTAssertTrue(try store.registry.allIDs().contains(LampSyncLocalDeletion.notesCollectionID))
+    }
+
+    @concurrent func testUnclaimedRegistryIgnoresLibraryNotes() async throws {
+        let store = try registryStore([])
+        try await store.phone.library.createEditableModule(kind: .notes, name: "Study")
+        let id = try await store.registry.availableID(base: "study")
+        XCTAssertEqual(id, "study")
+        XCTAssertFalse(try store.registry.contains(id: id))
+        XCTAssertNil(try store.registry.getModule(id: id))
+        XCTAssertFalse(try store.registry.allIDs().contains(id))
+        XCTAssertNil(store.phone.editableNotes)
     }
 
     func testOnlySuccessfulNotesRefreshSupersedesAnOlderLoad() async throws {

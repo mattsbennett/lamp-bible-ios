@@ -44,9 +44,27 @@ struct ModuleRegistry {
         } + archives
     }
 
+    private func checkLookupThread(in claims: Set<ModuleType>) throws {
+        if claims.contains(.notes), Thread.isMainThread {
+            throw database.phone.editableNotes == nil
+                ? PhoneLibrary.ReadError.notesNotLoaded : PhoneLibrary.ReadError.mainThread
+        }
+    }
+
+    private func notesForLookup(in claims: Set<ModuleType>) throws -> [Module] {
+        if claims.contains(.notes) {
+            try database.phone.loadEditableNotesIfNeeded { [database] in
+                database.notifyNotesListChanged()
+            }
+        }
+        guard let notes = notesModules(in: claims) else { throw PhoneLibrary.ReadError.notesNotLoaded }
+        return notes
+    }
+
     func getModule(id: String) throws -> Module? {
         guard !id.utf8.contains(0) else { return nil }
         let claims = database.claimedKinds
+        try checkLookupThread(in: claims)
         let notes = notesModules(in: claims)
         if let note = notes?.first(where: { LampExactID.same($0.id, id) }) {
             return note
@@ -61,8 +79,8 @@ struct ModuleRegistry {
         if let dictionary = try dictionaries.getModule(id: id) { return dictionary }
         if commentaries.claimed, let commentary = try commentaries.getModule(id: id) { return commentary }
         if books.claimed, let book = try books.getModule(id: id) { return book }
-        guard notes != nil else { throw PhoneLibrary.ReadError.notesNotLoaded }
-        return nil
+        guard notes == nil else { return nil }
+        return try notesForLookup(in: claims).first { LampExactID.same($0.id, id) }
     }
 
     func oldModule(id: String, excluding claims: Set<ModuleType>) throws -> Module? {
@@ -126,8 +144,9 @@ struct ModuleRegistry {
         let dictionaries = database.dictionaries
         let books = database.books
         let claims = database.claimedKinds
+        try checkLookupThread(in: claims)
+        let notes = try notesForLookup(in: claims)
         var others = try oldModules(excluding: excluded(claims)).map(\.id)
-        guard let notes = notesModules(in: claims) else { throw PhoneLibrary.ReadError.notesNotLoaded }
         others += notes.map(\.id)
         return try others + dictionaries.dictionaryIDs() + books.bookIDs() + database.commentaries.commentaryIDs()
     }
@@ -135,23 +154,19 @@ struct ModuleRegistry {
     func contains(id: String) throws -> Bool {
         guard !id.utf8.contains(0) else { return false }
         let claims = database.claimedKinds
-        let notes = notesModules(in: claims)
-        if notes?.contains(where: { LampExactID.same($0.id, id) }) == true { return true }
+        try checkLookupThread(in: claims)
+        let notes = try notesForLookup(in: claims)
+        if notes.contains(where: { LampExactID.same($0.id, id) }) { return true }
         if try database.claimedModules(in: claims).contains(where: {
             LampExactID.same($0.module.id, id)
         }) { return true }
-        let held = try database.read { db in
+        return try database.read { db in
             try Module.filter(Column("id") == id && !claims.map(\.rawValue).contains(Column("type"))).fetchCount(db) > 0
         }
-        guard held || notes != nil else { throw PhoneLibrary.ReadError.notesNotLoaded }
-        return held
     }
 
     @concurrent func availableID(base: String) async throws -> String {
         try Task.checkCancellation()
-        if database.isClaimed(.notes), database.phone.editableNotes == nil {
-            throw PhoneLibrary.ReadError.notesNotLoaded
-        }
         var id = base
         var counter = 1
         while try contains(id: id) {

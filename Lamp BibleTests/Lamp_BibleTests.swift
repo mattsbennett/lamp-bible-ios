@@ -5700,17 +5700,12 @@ final class SettledLibraryPassTests: XCTestCase {
         try await Task.detached {
             let registry = launch.registry
             XCTAssertEqual(try registry.getModule(id: "journal")?.name, "Journal")
-            XCTAssertTrue(try registry.contains(id: "journal"))
             XCTAssertEqual(try registry.getAllModules(omittingUnloadedNotes: true).map(\.id), ["journal"])
-            XCTAssertThrowsError(try registry.getModule(id: "study"))
             XCTAssertThrowsError(try registry.getAllModules(type: .notes))
             XCTAssertThrowsError(try registry.getAllModules())
-            XCTAssertThrowsError(try registry.allIDs())
-            XCTAssertThrowsError(try registry.contains(id: "study"))
-            do {
-                let id = try await registry.availableID(base: "study")
-                XCTFail("Offered \(id) before the notes list loaded")
-            } catch PhoneLibrary.ReadError.notesNotLoaded {}
+            XCTAssertNil(launch.phone.editableNotes)
+            XCTAssertEqual(try registry.getModule(id: "study")?.name, "Study")
+            XCTAssertTrue(try registry.contains(id: "journal"))
         }.value
         await launch.refreshNotesList()
         try await reload()

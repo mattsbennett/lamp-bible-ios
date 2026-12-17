@@ -3224,7 +3224,10 @@ struct CreateModuleView: View {
             let base = name.lowercased()
                 .replacingOccurrences(of: " ", with: "-")
                 .replacingOccurrences(of: "[^a-z0-9-]", with: "", options: .regularExpression)
-            let id = try await database.registry.availableID(base: base)
+            // Core chooses the ID under its own lock. Only metadata from
+            // this draft is passed to createEditableModule.
+            let id = type == .notes && database.isClaimed(.notes)
+                ? base : try await database.registry.availableID(base: base)
             try Task.checkCancellation()
             let latest = current()
             guard latest.type == type, LampExactID.same(latest.name, name),
