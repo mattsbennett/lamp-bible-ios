@@ -15,11 +15,13 @@ extension ModuleDatabase {
                 .error("Could not list editable notes: \(PhoneLibrary.errorCase(error), privacy: .public)")
             return
         }
+        await notifyNotesListChanged()
+    }
+
+    @MainActor func notifyNotesListChanged() {
         guard isAppDatabase else { return }
-        await MainActor.run {
-            NotificationCenter.default.post(name: .libraryModulesDidChange, object: nil,
-                userInfo: [LibraryModulesChange.typesKey: Set([ModuleType.notes])])
-        }
+        NotificationCenter.default.post(name: .libraryModulesDidChange, object: nil,
+            userInfo: [LibraryModulesChange.typesKey: Set([ModuleType.notes])])
     }
 
     @discardableResult

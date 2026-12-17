@@ -3160,7 +3160,7 @@ extension ModuleSyncManager {
     /// the only time this device could send it. Importing is a choice to use
     /// this copy, so it replaces whatever the server has at the path, written
     /// under the revision there now. The upload is recorded for the manifest.
-    func publishImportedFile(
+    @concurrent func publishImportedFile(
         type: ModuleType, moduleId: String, fileName: String,
         to storage: any LibraryEndpoint, contents: () throws -> Data
     ) async throws {

@@ -17,6 +17,9 @@ final class PhoneLibrary: Sendable {
     let conversionLibrary: LampLibrary
     private let probe: @Sendable (String) throws -> Bool
     private let capacity: Int
+    typealias NotesLoad = @Sendable () async throws -> [LampEditableModule]
+    private let loadNotes: NotesLoad
+    private let onNotesWait: @Sendable () -> Void
     private let isMainThread: @Sendable () -> Bool
     private let now: @Sendable () -> ContinuousClock.Instant
     private let sleepUntil: @Sendable (ContinuousClock.Instant) async throws -> Void
@@ -35,6 +38,8 @@ final class PhoneLibrary: Sendable {
          sleepUntil: @escaping @Sendable (ContinuousClock.Instant) async throws -> Void = {
              try await Task.sleep(until: $0, clock: .continuous)
          },
+         loadNotes: NotesLoad? = nil,
+         onNotesWait: @escaping @Sendable () -> Void = {},
          isMainThread: @escaping @Sendable () -> Bool = { Thread.isMainThread }) {
         precondition(capacity > 0)
         let library = LampLibrary(rootURL: rootURL, bundledModulesArchiveURL: nil)
@@ -46,6 +51,8 @@ final class PhoneLibrary: Sendable {
         self.preparations = preparations
         self.now = now
         self.sleepUntil = sleepUntil
+        self.loadNotes = loadNotes ?? { try await library.editableModules(kind: .notes) }
+        self.onNotesWait = onNotesWait
         self.isMainThread = isMainThread
     }
 
@@ -163,6 +170,7 @@ final class PhoneLibrary: Sendable {
         var started = 0
         var published = 0
         var listing: Listing?
+        var firstNotesLoad: DispatchGroup?
         var notesGeneration = 0
         var notesPublished = 0
         var notes: [LampEditableModule]?
@@ -183,9 +191,41 @@ final class PhoneLibrary: Sendable {
     // listing from before a hand edit over the listing that followed it.
     var editableNotes: [LampEditableModule]? { state.withLock { $0.notes } }
 
+    // Synchronous registry readers share one attempt. As for installed
+    // files, run it outside the cooperative pool the readers may occupy.
+    func loadEditableNotesIfNeeded(onChange: @escaping @MainActor @Sendable () -> Void) throws {
+        guard editableNotes == nil else { return }
+        guard !isMainThread() else { throw ReadError.notesNotLoaded }
+        let wait = state.withLock { current -> DispatchGroup? in
+            guard current.notes == nil else { return nil }
+            if let pending = current.firstNotesLoad { return pending }
+            let pending = DispatchGroup()
+            pending.enter()
+            current.firstNotesLoad = pending
+            Task.detached(executorPreference: Loader.shared, priority: .userInitiated) { [self] in
+                let changed: Bool
+                do {
+                    changed = try await refreshEditableNotes()
+                } catch {
+                    Self.logger.error("Could not list editable notes: \(Self.errorCase(error), privacy: .public)")
+                    changed = false
+                }
+                state.withLock { $0.firstNotesLoad = nil }
+                pending.leave()
+                if changed { await onChange() }
+            }
+            return pending
+        }
+        if let wait {
+            onNotesWait()
+            wait.wait()
+        }
+        guard editableNotes != nil else { throw ReadError.notesNotLoaded }
+    }
+
     @discardableResult
     @concurrent func refreshEditableNotes() async throws -> Bool {
-        try await refreshEditableNotes { try await library.editableModules(kind: .notes) }
+        try await refreshEditableNotes(load: loadNotes)
     }
 
     @discardableResult
