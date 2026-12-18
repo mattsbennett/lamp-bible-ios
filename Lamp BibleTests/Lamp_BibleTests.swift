@@ -5291,12 +5291,14 @@ struct LibraryServerStorage: LibraryEndpoint {
 }
 
 extension UserModulesFixture {
+    enum AgreedNotes { case all, myNotesOnly, withReadOnlyClass }
+
     /// The old store has no files to send for installed modules. Give the
     /// server their original bytes, then let a real pass adopt them and
     /// publish the editable collections. With no app archive digest shortcut,
     /// this reinstalls every compiled module through the real importer. Use
     /// settled() or make() for tests of the rows copied by hand.
-    @MainActor static func agreed(in test: XCTestCase, editableBook: Bool = true) async throws -> (
+    @concurrent static func agreed(in test: XCTestCase, editableBook: Bool = true, notes: AgreedNotes = .all) async throws -> (
         store: ModuleDatabase, server: LibraryServer, pass: LibrarySyncPass
     ) {
         var files: [(String, Data)] = []
@@ -5304,8 +5306,15 @@ extension UserModulesFixture {
             let path = try LampSyncFolderLayout.modulePath(kind: .init(result.kind), moduleID: result.moduleID)
             files.append((path, try Data(contentsOf: result.outputURL)))
         }
-        return try await agree(store, with: files, in: test, sent: [
-            "Notes/notes.lamp", "Notes/\(extraNotes).lamp", "Writing/writing.lamp",
+        if notes != .all {
+            // Remove the invalid ID and let the pass install the server's read-only copy if supplied.
+            if notes == .withReadOnlyClass { files.append(("Notes/class.lamp", try readOnlyNotes())) }
+            try store.write { db in
+                try db.execute(sql: "DELETE FROM modules WHERE id IN (?, 'class')", arguments: [extraNotes])
+            }
+        }
+        return try await agree(store, with: files, in: test, sent: (notes == .all ? ["Notes/\(extraNotes).lamp"] : []) + [
+            "Notes/notes.lamp", "Writing/writing.lamp",
             "Highlights/personal-highlights-HEB1.lamp", "Highlights/verbs.lamp", "Highlights/heb1-highlights-2.lamp",
             "NoteMedia/notes/1001001/map.png", "WritingMedia/writing/Café/map.png", "CommentaryMedia/beginnings/map.png",
             "CommentaryMedia/origins/map.png", "BookMedia/guide/map.png"
@@ -7131,6 +7140,38 @@ final class SettledLibraryPassTests: XCTestCase {
         let result = try await library.setAsideSyncConflicts(from: file)
         XCTAssertEqual(result.setAside.map(LampExactID.init), [LampExactID(other.id)])
         return other.id
+    }
+
+    func testClaimedPassShowsNewNoteConflict() async throws {
+        let (store, server, original) = try await settledNotes()
+        var pass = original
+        let manager = ModuleSyncManager(database: store)
+        await manager.initialConflictLoad?.value
+        pass.noticeManager = manager
+        XCTAssertTrue(manager.pendingConflicts.isEmpty)
+        let saved = try await store.phone.library.setPersonalVerseNote(reference: 1_001_003, content: "Local edit")
+        let local = try XCTUnwrap(saved)
+        let other = LampVerseNote(id: local.id, moduleID: local.moduleID, reference: local.reference,
+                                  content: "Other copy", lastModified: local.lastModified)
+        try await put(noteArchive([other]), at: myNotes, on: server)
+        _ = try await synced(pass)
+        let pending = try await store.phone.library.pendingSyncConflicts(kind: .note)
+        XCTAssertEqual(pending.count, 1)
+        XCTAssertEqual(manager.pendingConflicts.map(\.cloudEntry.content), ["Other copy"])
+    }
+
+    func testClaimedPassRemovesDeletedNoteConflict() async throws {
+        let (store, _, original) = try await settledNotes()
+        let id = try await setAsideNote(in: store)
+        var pass = original
+        let manager = ModuleSyncManager(database: store)
+        await manager.initialConflictLoad?.value
+        pass.noticeManager = manager
+        XCTAssertEqual(manager.pendingConflicts.count, 1)
+        try await deleteOnServer(id, pass: pass)
+        let pending = try await store.phone.library.pendingSyncConflicts(kind: .note)
+        XCTAssertTrue(pending.isEmpty)
+        XCTAssertTrue(manager.pendingConflicts.isEmpty)
     }
 
     func testClaimedNoteConflictDoesNotHoldOtherEdits() async throws {

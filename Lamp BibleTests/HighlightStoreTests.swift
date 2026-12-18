@@ -706,7 +706,7 @@ final class HighlightStoreTests: XCTestCase {
         XCTAssertNil(try registry.getModule(id: "verbs"))
         XCTAssertFalse(try registry.getAllModules().contains { $0.type == .highlights })
         XCTAssertTrue(try registry.getAllModules(type: .highlights).isEmpty)
-        XCTAssertFalse(try registry.allIDs().contains("verbs"))
+        XCTAssertTrue(try registry.allIDs().contains("verbs"))
         let rows = try await store.listing()
         let row = try XCTUnwrap(rows.first { $0.set.id == "blank" })
         XCTAssertEqual(rows.first { $0.set.id == "verbs" }?.count, 2)

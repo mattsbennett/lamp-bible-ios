@@ -146,7 +146,8 @@ struct ModuleRegistry {
         let claims = database.claimedKinds
         try checkLookupThread(in: claims)
         let notes = try notesForLookup(in: claims)
-        var others = try oldModules(excluding: excluded(claims)).map(\.id)
+        // Frozen registrations still occupy the primary key used by insertModule.
+        var others = try oldModules(excluding: excluded(claims).subtracting(claims)).map(\.id)
         others += notes.map(\.id)
         return try others + dictionaries.dictionaryIDs() + books.bookIDs() + database.commentaries.commentaryIDs()
     }
@@ -161,7 +162,7 @@ struct ModuleRegistry {
             LampExactID.same($0.module.id, id)
         }) { return true }
         return try database.read { db in
-            try Module.filter(Column("id") == id && !claims.map(\.rawValue).contains(Column("type"))).fetchCount(db) > 0
+            try Module.exists(db, key: id)
         }
     }
 
@@ -4814,10 +4815,13 @@ extension ModuleDatabase {
             func check(_ kind: ModuleType) throws {
                 if checked.insert(kind).inserted { try Self.requireUnclaimed(kind, in: db) }
             }
+            // An orphan used to publish as notes. Once notes have moved,
+            // leave it untouched until its owner can be identified.
+            let registered = claims.contains(.notes) ? " WHERE module_id IN (SELECT id FROM modules)" : ""
             var touched = Set<LampExactID>()
             for (table, kind) in [("note_entries", LampPersonalItemKind.note),
                                   ("devotional_entries", .devotional)] where !claims.contains(Self.owner(of: kind)) {
-                for row in try Row.fetchAll(db, sql: "SELECT id, module_id, last_modified FROM \(table)") {
+                for row in try Row.fetchAll(db, sql: "SELECT id, module_id, last_modified FROM \(table)\(registered)") {
                     let id: String = row["id"]
                     guard ledger.isDeleted(kind, id, itemModified: row["last_modified"]) else { continue }
                     try check(Self.owner(of: kind))
@@ -4826,7 +4830,7 @@ extension ModuleDatabase {
                 }
             }
             if !claims.contains(.highlights) {
-                for row in try Row.fetchAll(db, sql: "SELECT id, module_id, last_modified FROM highlight_sets") {
+                for row in try Row.fetchAll(db, sql: "SELECT id, module_id, last_modified FROM highlight_sets\(registered)") {
                     let id: String = row["id"]
                     guard ledger.isDeleted(.highlightSet, id, itemModified: row["last_modified"]) else { continue }
                     try check(.highlights)
@@ -4836,16 +4840,18 @@ extension ModuleDatabase {
                     touched.insert(LampExactID(row["module_id"]))
                 }
                 let setModules = Dictionary(uniqueKeysWithValues: try Row.fetchAll(
-                    db, sql: "SELECT id, module_id FROM highlight_sets"
+                    db, sql: "SELECT id, module_id FROM highlight_sets\(registered)"
                 ).map { (LampExactID($0["id"]), LampExactID($0["module_id"])) })
                 for entry in try HighlightEntry.fetchAll(db)
                 where ledger.isDeleted(.highlight, Self.ledgerKey(entry), itemModified: nil) {
+                    if claims.contains(.notes), setModules[LampExactID(entry.setId)] == nil { continue }
                     try check(.highlights)
                     _ = try entry.delete(db)
                     if let module = setModules[LampExactID(entry.setId)] { touched.insert(module) }
                 }
                 for theme in try HighlightTheme.fetchAll(db)
                 where ledger.isDeleted(.highlightTheme, Self.ledgerKey(theme), itemModified: nil) {
+                    if claims.contains(.notes), setModules[LampExactID(theme.setId)] == nil { continue }
                     try check(.highlights)
                     _ = try theme.delete(db)
                     if let module = setModules[LampExactID(theme.setId)] { touched.insert(module) }

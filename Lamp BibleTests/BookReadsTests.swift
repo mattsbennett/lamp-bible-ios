@@ -372,7 +372,8 @@ final class BookReadsTests: XCTestCase {
         let id = try await reopened.registry.availableID(base: "guide")
         XCTAssertEqual(id, "guide-2")
         try await reopened.phone.remove(moduleID: "guide", kind: .book)
-        XCTAssertFalse(try reopened.registry.contains(id: "guide"))
+        XCTAssertNil(try reopened.registry.getModule(id: "guide"))
+        XCTAssertTrue(try reopened.registry.contains(id: "guide"))
         do {
             try await reopened.insertModule(Module(id: "guide", type: .notes, name: "New", filePath: "guide.lamp"))
             XCTFail("Overwrote the retained book registration")

@@ -476,7 +476,8 @@ final class CommentaryReadsTests: XCTestCase {
         let id = try await reopened.registry.availableID(base: "origins")
         XCTAssertEqual(id, "origins-2")
         try await reopened.phone.remove(moduleID: "origins", kind: .commentary)
-        XCTAssertFalse(try reopened.registry.contains(id: "origins"))
+        XCTAssertNil(try reopened.registry.getModule(id: "origins"))
+        XCTAssertTrue(try reopened.registry.contains(id: "origins"))
         do {
             try await reopened.insertModule(Module(id: "origins", type: .notes, name: "New", filePath: "origins.lamp"))
             XCTFail("Overwrote the retained series registration")
