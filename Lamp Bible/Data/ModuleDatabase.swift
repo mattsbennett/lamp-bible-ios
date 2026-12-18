@@ -213,6 +213,31 @@ class ModuleDatabase {
     let phone: PhoneLibrary
     let legacyTranslations = LegacyTranslationCatalog()
 
+    // A pre-claim editor has no source and predates every local deletion.
+    // A fresh install of the same ID starts with the current deletion count.
+    struct NotesDeletions {
+        var completed = 0
+        var pending = 0
+    }
+
+    func notesDeletions(_ id: String) -> NotesDeletions {
+        ownership.withLock { $0.notesDeletions[LampExactID(id)] ?? NotesDeletions() }
+    }
+
+    func beginNotesDeletion(_ id: String) {
+        ownership.withLock { $0.notesDeletions[LampExactID(id), default: NotesDeletions()].pending += 1 }
+    }
+
+    func finishNotesDeletion(_ id: String, succeeded: Bool) {
+        let key = LampExactID(id)
+        ownership.withLock { state in
+            guard var deletions = state.notesDeletions[key] else { return }
+            deletions.pending -= 1
+            if succeeded { deletions.completed += 1 }
+            state.notesDeletions[key] = deletions.pending == 0 && deletions.completed == 0 ? nil : deletions
+        }
+    }
+
     private static func phoneLibrary(for url: URL) -> PhoneLibrary {
         if url.standardizedFileURL.path == defaultURL.standardizedFileURL.path { return .shared }
         return PhoneLibrary(rootURL: url.deletingLastPathComponent().appendingPathComponent("Support/Library"))
@@ -226,10 +251,17 @@ class ModuleDatabase {
     private struct Ownership {
         var generation = UUID()
         var claims: Set<ModuleType> = []
+        var notesDeletions: [LampExactID: NotesDeletions] = [:]
     }
     private let ownership = OSAllocatedUnfairLock(initialState: Ownership())
 
     var claimedKinds: Set<ModuleType> { ownership.withLock { $0.claims } }
+
+    @MainActor func notifyNotesListChanged() {
+        guard isAppDatabase else { return }
+        NotificationCenter.default.post(name: .libraryModulesDidChange, object: nil,
+            userInfo: [LibraryModulesChange.typesKey: Set([ModuleType.notes])])
+    }
 
     func isClaimed(_ kind: ModuleType) -> Bool {
         ownership.withLock { $0.claims.contains(kind) }
@@ -444,7 +476,8 @@ class ModuleDatabase {
         config.defaultTransactionKind = .immediate
 
         // A late commit from the old queue cannot claim the new file.
-        ownership.withLock { $0 = Ownership() }
+        // Open editors remember local deletions across a change of file.
+        ownership.withLock { $0 = Ownership(notesDeletions: $0.notesDeletions) }
         dbQueue = try DatabaseQueue(path: fileURL.path, configuration: config)
         try dbQueue.writeWithoutTransaction { db in
             try db.execute(sql: "PRAGMA journal_mode = WAL")

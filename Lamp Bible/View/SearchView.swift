@@ -3444,7 +3444,8 @@ struct NoteEntrySheet: View {
     /// Read once, off the main actor, rather than on every render: the
     /// sheet renders again each time the match offset or scroll view lands.
     @State private var entry: NoteEntry?
-    @State private var module: Module?
+    @State private var moduleTitle = "Note"
+    @State private var claimed = false
     @State private var hasLoaded = false
 
     private var verseReference: String? {
@@ -3460,6 +3461,24 @@ struct NoteEntrySheet: View {
     private var hasSearchTerms: Bool {
         guard let query = searchQuery, !query.isEmpty else { return false }
         return true
+    }
+
+    static func scrollTarget(for offset: CGFloat, in scrollView: UIScrollView, claimed: Bool) -> CGFloat? {
+        let context: CGFloat = 120
+        // A first-line match needs no scroll. Moving to zero from the
+        // negative resting offset would put the reference under the bar.
+        if claimed, offset <= context { return nil }
+        let visibleTop = scrollView.contentOffset.y + context
+        let visibleBottom = scrollView.contentOffset.y + scrollView.bounds.height
+        guard offset < visibleTop || offset > visibleBottom - 50 else { return nil }
+
+        let maxScrollY = max(0, scrollView.contentSize.height - scrollView.bounds.height)
+        return min(max(0, offset - context), maxScrollY)
+    }
+
+    private func scrollToMatch(_ offset: CGFloat, in scrollView: UIScrollView) {
+        guard let targetY = Self.scrollTarget(for: offset, in: scrollView, claimed: claimed) else { return }
+        scrollView.setContentOffset(CGPoint(x: 0, y: targetY), animated: true)
     }
 
     var body: some View {
@@ -3510,15 +3529,7 @@ struct NoteEntrySheet: View {
                             hasScrolledToMatch = true
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                                 if let offset = preciseMatchOffset, let scrollView = scrollViewRef {
-                                    let visibleTop = scrollView.contentOffset.y + 120
-                                    let visibleBottom = scrollView.contentOffset.y + scrollView.bounds.height
-                                    let isAlreadyVisible = offset >= visibleTop && offset <= visibleBottom - 50
-
-                                    if !isAlreadyVisible {
-                                        let maxScrollY = max(0, scrollView.contentSize.height - scrollView.bounds.height)
-                                        let targetY = min(max(0, offset - 120), maxScrollY)
-                                        scrollView.setContentOffset(CGPoint(x: 0, y: targetY), animated: true)
-                                    }
+                                    scrollToMatch(offset, in: scrollView)
                                 }
                             }
                         }
@@ -3526,15 +3537,7 @@ struct NoteEntrySheet: View {
                     .onChange(of: preciseMatchOffset) { _, newOffset in
                         if hasScrolledToMatch, let offset = newOffset, let scrollView = scrollViewRef {
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                                let visibleTop = scrollView.contentOffset.y + 120
-                                let visibleBottom = scrollView.contentOffset.y + scrollView.bounds.height
-                                let isAlreadyVisible = offset >= visibleTop && offset <= visibleBottom - 50
-
-                                if !isAlreadyVisible {
-                                    let maxScrollY = max(0, scrollView.contentSize.height - scrollView.bounds.height)
-                                    let targetY = min(max(0, offset - 120), maxScrollY)
-                                    scrollView.setContentOffset(CGPoint(x: 0, y: targetY), animated: true)
-                                }
+                                scrollToMatch(offset, in: scrollView)
                             }
                         }
                     }
@@ -3545,23 +3548,24 @@ struct NoteEntrySheet: View {
             .task(id: Hit(module: LampExactID(moduleId), row: LampExactID(entryId), verse: verseId)) {
                 hasLoaded = false
                 entry = nil
-                module = nil
+                moduleTitle = "Note"
                 guard let verseId else {
                     hasLoaded = true
                     return
                 }
                 let (entryId, moduleId) = (entryId, moduleId)
-                let (loadedEntry, loadedModule) = await Task.detached(priority: .userInitiated) {
+                let (loadedEntry, loadedTitle, isClaimed) = await Task.detached(priority: .userInitiated) {
                     let store = NotesStore.shared
                     let note = try? await store.note(moduleId: moduleId, verseId: verseId, named: entryId)
-                    return (note, try? store.database.registry.getModule(id: moduleId))
+                    return (note, store.searchTitle(moduleId: moduleId), store.claimed)
                 }.value
                 guard !Task.isCancelled else { return }
                 entry = loadedEntry
-                module = loadedModule
+                moduleTitle = loadedTitle
+                claimed = isClaimed
                 hasLoaded = true
             }
-            .navigationTitle(module?.name ?? "Note")
+            .navigationTitle(moduleTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

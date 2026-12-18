@@ -1035,7 +1035,7 @@ struct LibraryConversion {
                 }
             }
             try db.inTransaction(.immediate) {
-                if kind == .translation || kind == .highlights { start = clock() }
+                if kind == .translation || kind == .highlights || kind == .notes { start = clock() }
                 guard database.generation == generation else { throw Failure.changed }
                 let blockers = try LibraryConversionPreflight.blockers(in: db, source: source)
                 if recovering {
@@ -1147,7 +1147,7 @@ private extension LibraryConversion {
     ) async throws {
         var finishedPreparation = false
         defer {
-            if kind == .highlights, !finishedPreparation {
+            if kind == .highlights || kind == .notes, !finishedPreparation {
                 prepared(kind, since: preparing, modules: progress.total, staged: nil, progress: progress)
             }
         }
@@ -1348,7 +1348,7 @@ private extension LibraryConversion {
             throw Failure.blocked
         }
         finishedPreparation = true
-        if kind == .highlights {
+        if kind == .highlights || kind == .notes {
             prepared(kind, since: preparing, modules: paths.count, staged: paths.count, progress: progress)
         }
         if !readOnly.isEmpty { try await phone.load() }

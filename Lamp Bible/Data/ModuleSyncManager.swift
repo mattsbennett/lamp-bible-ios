@@ -124,6 +124,36 @@ class ModuleSyncManager: ObservableObject {
     private let notesCreation = DefaultCollectionCreation()
     private let devotionalCreation = DefaultCollectionCreation()
 
+    @MainActor @Published private(set) var rescueNotice: LampRescueNotice?
+    @MainActor private var noticeRead = 0
+
+    @concurrent func oldestRescueNotice() async throws -> LampRescueNotice? {
+        try await database.phone.library.pendingRescueNotices().first { $0.kind == .notes }
+    }
+
+    @MainActor func readRescueNotices() async {
+        guard database.isClaimed(.notes) else { return }
+        noticeRead &+= 1
+        let read = noticeRead
+        do {
+            let next = try await oldestRescueNotice()
+            guard read == noticeRead, next != rescueNotice else { return }
+            rescueNotice = next
+        } catch {
+            print("[Sync] Failed to read rescue notices: \(PhoneLibrary.errorCase(error))")
+        }
+    }
+
+    @MainActor func dismissRescueNotice(id: UUID) async {
+        guard database.isClaimed(.notes), rescueNotice?.id == id else { return }
+        do {
+            try await database.phone.library.acknowledgeRescueNotice(id: id)
+            await readRescueNotices()
+        } catch {
+            print("[Sync] Failed to dismiss rescue notice: \(PhoneLibrary.errorCase(error))")
+        }
+    }
+
     /// Pending note conflicts that need user resolution
     @Published var pendingConflicts: [NoteConflict] = []
 
@@ -174,6 +204,7 @@ class ModuleSyncManager: ObservableObject {
                 print("[Sync] Failed to restore pending module conflicts: \(error)")
                 await MainActor.run { [weak self] in self?.restoredConflicts = true }
             }
+            if let self, self.notesStore.claimed { await self.readRescueNotices() }
         }
     }
 

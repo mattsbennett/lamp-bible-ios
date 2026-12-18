@@ -176,12 +176,6 @@ extension ModuleDatabase {
         await notifyNotesListChanged()
     }
 
-    @MainActor func notifyNotesListChanged() {
-        guard isAppDatabase else { return }
-        NotificationCenter.default.post(name: .libraryModulesDidChange, object: nil,
-            userInfo: [LibraryModulesChange.typesKey: Set([ModuleType.notes])])
-    }
-
     @discardableResult
     @concurrent func createNotesModule(_ module: Module) async throws -> String {
         guard module.type == .notes, isClaimed(.notes) else { throw ModuleSyncError.moduleNotEditable(module.id) }
@@ -243,6 +237,9 @@ struct NotesStore {
     let manager: ModuleSyncManager
     var afterRead: @Sendable () async -> Void = {}
     var beforeWrite: @Sendable () async throws -> Void = {}
+    #if DEBUG
+    var beforeRecovery: (@Sendable (Int) async throws -> Void)?
+    #endif
 
     static let shared = NotesStore(database: .shared, manager: .shared)
 
@@ -302,9 +299,17 @@ struct NotesStore {
         return entries
     }
 
+    // The closing editor can outlive both the picker row and the loaded chapter.
+    struct DraftSource: Equatable {
+        let localDeletions: Int
+        let name: String?
+        let titles: [Int: String]
+    }
+
     struct Chapter {
         let sections: [NoteSection]
         let isReadOnly: Bool
+        var source: DraftSource?
     }
 
     @concurrent nonisolated func chapter(_ scope: NotesScope, creatingMyNotes: Bool) async throws -> [NoteSection] {
@@ -318,21 +323,35 @@ struct NotesStore {
         }
         try Task.checkCancellation()
         let start = DispatchTime.now().uptimeNanoseconds
+        var source: DraftSource?
         let useLibrary = claimed
         let entries: [NoteEntry]
         let readOnly: Bool
         if !useLibrary {
             entries = try database.getNotesForChapter(moduleId: scope.moduleId, book: scope.book, chapter: scope.chapter)
             readOnly = false
-        } else if try await canEditInLibrary(scope.moduleId) {
-            entries = try await libraryChapter(scope)
-            readOnly = false
         } else {
-            try requireInstalledNotes(scope.moduleId)
-            entries = try await library.moduleVerseNotes(
-                moduleID: scope.moduleId, bookNumber: scope.book, chapterNumber: scope.chapter
-            ).map(NoteEntry.init)
-            readOnly = true
+            let personal = Self.isMyNotes(scope.moduleId)
+            let localDeletions = personal ? nil : database.notesDeletions(scope.moduleId).completed
+            let module = personal ? nil : try await library.editableModule(id: scope.moduleId)
+            if personal || module?.kind == .notes {
+                entries = try await libraryChapter(scope)
+                if let localDeletions {
+                    let titles = entries.compactMap { entry -> (Int, String)? in
+                        guard let title = entry.title, !ModuleDatabase.isVerseLabel(title) else { return nil }
+                        return (entry.verseId, title)
+                    }
+                    source = DraftSource(localDeletions: localDeletions, name: module?.name,
+                                         titles: Dictionary(uniqueKeysWithValues: titles))
+                }
+                readOnly = false
+            } else {
+                try requireInstalledNotes(scope.moduleId)
+                entries = try await library.moduleVerseNotes(
+                    moduleID: scope.moduleId, bookNumber: scope.book, chapterNumber: scope.chapter
+                ).map(NoteEntry.init)
+                readOnly = true
+            }
         }
         let sections = NotesLoad.sections(entries)
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
@@ -340,7 +359,14 @@ struct NotesStore {
         Logger(subsystem: "com.neus.Lamp-Bible", category: "NotesStore")
             .notice("NOTES READ store=\(store, privacy: .public) ms=\(ms, format: .fixed(precision: 2), privacy: .public)")
         await afterRead()
-        return Chapter(sections: sections, isReadOnly: readOnly)
+        return Chapter(sections: sections, isReadOnly: readOnly, source: source)
+    }
+
+    func searchTitle(moduleId: String) -> String {
+        if claimed, LampExactID.same(moduleId, LampPersonalModule.notes.id) {
+            return LampPersonalModule.notes.name
+        }
+        return (try? database.registry.getModule(id: moduleId))?.name ?? "Note"
     }
 
     @concurrent nonisolated func note(moduleId: String, verseId: Int, named id: String?) async throws -> NoteEntry? {
@@ -379,8 +405,15 @@ struct NotesStore {
         return rows
     }
 
+    // An editor opened before the claim predates all local deletions.
+    func deletedHere(_ scope: NotesScope, since localDeletions: Int) -> Bool {
+        claimed && !Self.isMyNotes(scope.moduleId) &&
+            database.notesDeletions(scope.moduleId).completed != localDeletions
+    }
+
     @concurrent nonisolated func saveChapter(
-        _ sections: [NoteSection], base: [NoteSection], in scope: NotesScope
+        _ sections: [NoteSection], base: [NoteSection], in scope: NotesScope,
+        localDeletions: Int? = nil
     ) async throws {
         let useLibrary = claimed
         try await beforeWrite()
@@ -402,6 +435,13 @@ struct NotesStore {
         // Use the live chapter to carry titles and skip notes already deleted.
         // Comparing the draft to it instead of its base would overwrite sync arrivals.
         let current = try await libraryChapter(scope)
+        // A reinstall during the read must not inherit the old draft's pictures.
+        func checkSource() throws {
+            if let localDeletions, deletedHere(scope, since: localDeletions) {
+                throw ModuleSyncError.moduleNotEditable(scope.moduleId)
+            }
+        }
+        try checkSource()
         let stored = Dictionary(uniqueKeysWithValues: current.map { ($0.verseId, $0) })
         var operations: [LampLibrary.VerseNoteOperation] = []
         for var note in changes.saved {
@@ -417,7 +457,72 @@ struct NotesStore {
         for was in changes.removed where !ModuleDatabase.isBlank(was) && stored[was.verseId] != nil {
             operations.append(.delete(reference: was.verseId))
         }
+        try checkSource()
         try await applyVerseNoteOperations(operations, moduleID: Self.owner(scope.moduleId))
+    }
+
+    struct Recovery {
+        var saved = 0
+        var appended = 0
+        var droppedPictures = false
+
+        func caption(_ name: String?) -> String {
+            let subject = name ?? "The notes module"
+            if saved == 0 { return "\(subject) was deleted, so the empty note was discarded." }
+            if saved == 1 {
+                let addition = appended > 0 ? " It was added under the existing note." : ""
+                return "\(subject) was deleted, so this note was saved in My Notes." + addition
+                    + (droppedPictures ? " Its pictures could not be kept." : "")
+            }
+            var message = "\(subject) was deleted, so these notes were saved in My Notes."
+            if appended == 1 { message += " One was added under an existing note." }
+            if appended > 1 { message += " \(appended) were added under existing notes." }
+            return message + (droppedPictures ? " Some pictures could not be kept." : "")
+        }
+    }
+
+    // Only the pane can vouch for an open draft. The module may disappear
+    // before the editability check or between that check and core's write.
+    @concurrent func recoverChapter(
+        _ sections: [NoteSection], base: [NoteSection], in scope: NotesScope,
+        source: DraftSource?, after error: Error
+    ) async throws -> Recovery? {
+        let id: String
+        switch error {
+        case ModuleSyncError.moduleNotEditable(let missing), LampLibraryError.moduleNotFound(let missing):
+            id = missing
+        default: throw error
+        }
+        guard claimed, !Self.isMyNotes(id), LampExactID.same(scope.moduleId, id),
+              try await library.editableModule(id: id)?.kind != .notes else { throw error }
+        do {
+            try requireInstalledNotes(id)
+            throw error
+        } catch ModuleSyncError.moduleNotFound { /* No read-only copy either. */ }
+        let deletions = database.notesDeletions(id)
+        guard deletions.pending == 0 else { throw error }
+        guard deletions.completed == (source?.localDeletions ?? 0) else { return nil }
+
+        let changes = ModuleDatabase.chapterChanges(
+            convertSectionsToEntries(sections, in: scope), base: convertSectionsToEntries(base, in: scope),
+            exactFootnoteIDs: true
+        )
+        guard !changes.saved.isEmpty else { return nil }
+        var recovery = Recovery()
+        for var entry in changes.saved {
+            #if DEBUG
+            try await beforeRecovery?(entry.verseId)
+            #endif
+            entry.title = source?.titles[entry.verseId]
+            let key = LampLibrary.noteID(moduleID: id, reference: entry.verseId)
+            let draft = entry.libraryCopy(id: key, owner: id)
+            // Only core can check whether My Notes has changed since a previous recovery.
+            guard let saved = try await library.recoverNote(draft) else { continue }
+            recovery.saved += 1
+            if saved.appended { recovery.appended += 1 }
+            recovery.droppedPictures = recovery.droppedPictures || saved.droppedPictures
+        }
+        return recovery
     }
 
     private func applyVerseNoteOperations(

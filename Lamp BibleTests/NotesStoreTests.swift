@@ -1,6 +1,7 @@
 import GRDB
 import LampCore
 import LampModuleKit
+import Observation
 import UIKit
 import XCTest
 import os
@@ -183,6 +184,465 @@ final class NotesStoreTests: XCTestCase {
         XCTAssertEqual(files.map { LampExactID($0.module.id) }, [LampExactID("class")])
     }
 
+    @MainActor func testPaneRecoversOnlyChangedVersesWhenPickerFallsBack() async throws {
+        let store = try await claimedNotes()
+        let library = store.database.phone.library
+        try await library.createEditableModule(kind: .notes, name: "Class notes", id: "class")
+        try await library.setPersonalVerseNote(reference: scope.verseId(1), moduleID: "class", content: "Unchanged")
+        try await library.setPersonalVerseNote(reference: scope.verseId(2), moduleID: "class", content: "Earlier")
+        try await library.setPersonalVerseNote(reference: scope.verseId(2), content: "Mine")
+        let pane = NotesPane()
+        let opened = await pane.loadNote(installedScope, store: store)
+        XCTAssertTrue(opened)
+        pane.sections = [
+            .verse(1, content: "Unchanged"), .verse(2, content: "Draft"),
+            .verseRange(start: 3, end: 5, content: "Range", footnotes: [.init(id: "a", content: .text("Source"))])
+        ]
+        pane.scheduleSave(store: store)
+        try await library.deleteEditableModule(id: "class")
+        let switched = await pane.loadNote(scope, store: store)
+        XCTAssertTrue(switched)
+        XCTAssertEqual(pane.load.scope, scope)
+        XCTAssertFalse(pane.hasUnsavedNotes)
+        XCTAssertEqual(pane.sections.map(\.content), ["Mine\n\n---\n\nDraft", "Range"])
+        XCTAssertEqual(pane.sections.last?.verseEnd, 5)
+        XCTAssertEqual(pane.sections.last?.footnotes?.first?.plainText, "Source")
+        XCTAssertEqual(pane.recovery?.caption,
+                       "Class notes was deleted, so these notes were saved in My Notes. One was added under an existing note.")
+        let untouched = try await library.verseNotes(reference: scope.verseId(1))
+        XCTAssertTrue(untouched.isEmpty)
+        XCTAssertEqual((store.manager as? FixtureManager)?.scheduled.withLock { $0 }, 1)
+        _ = await pane.loadNote(NotesScope(moduleId: scope.moduleId, book: 1, chapter: 2), store: store)
+        XCTAssertNil(pane.recovery)
+    }
+
+    @MainActor func testLateEditorRecoversAfterModuleAndPaneAreGone() async throws {
+        let store = try await claimedNotes()
+        let pane = NotesPane()
+        let opened = await pane.loadNote(scope, store: store)
+        XCTAssertTrue(opened)
+        let held = NoteSection.verse(4, content: "Before", footnotes: [.init(id: "a", content: .text("Source"))])
+        await pane.save(in: installedScope, store: store, lateEdit: ("v4", "Late"),
+                        heldSection: held).value
+        XCTAssertEqual(pane.recovery?.caption, "The notes module was deleted, so this note was saved in My Notes.")
+        let library = store.database.phone.library
+        try await library.setPersonalVerseNote(reference: scope.verseId(4), content: "Late plus a My Notes edit")
+        await pane.save(in: installedScope, store: store, lateEdit: ("v4", "Last key"),
+                        heldSection: held).value
+        let notes = try await library.verseNotes(reference: scope.verseId(4))
+        XCTAssertEqual(notes.map(\.content), ["Late plus a My Notes edit\n\n---\n\nLast key"])
+        XCTAssertEqual(notes.first?.footnotes.first?.content, "Source")
+        XCTAssertEqual(pane.recovery?.caption,
+                       "The notes module was deleted, so this note was saved in My Notes. It was added under the existing note.")
+    }
+
+    @MainActor func testUnclaimedLaunchAndSaveLeaveRecoveryAlone() async throws {
+        final class Manager: ModuleSyncManager {
+            @MainActor override func readRescueNotices() async {
+                XCTFail("Entered the rescue notice reader before the claim")
+            }
+        }
+        let fixture = try await originalNote()
+        let manager = Manager(database: fixture.database)
+        await manager.initialConflictLoad?.value
+        let pane = NotesPane()
+        _ = await pane.loadNote(scope, store: fixture)
+        withObservationTracking {
+            _ = pane.recovery
+        } onChange: {
+            XCTFail("Wrote the recovery caption before the claim")
+        }
+        pane.sections = [.verse(1, content: "Edit")]
+        await pane.save(in: scope, store: fixture).value
+        XCTAssertFalse(pane.hasUnsavedNotes)
+    }
+
+    @MainActor private func openStudy(title: String? = nil) async throws -> (NotesPane, NotesStore) {
+        let store = try await claimedNotes()
+        let library = store.database.phone.library
+        try await library.createEditableModule(kind: .notes, name: "Study", id: "class")
+        try await library.setPersonalVerseNote(reference: scope.verseId(1), moduleID: "class",
+                                               title: title, content: "Before")
+        let pane = NotesPane()
+        let opened = await pane.loadNote(installedScope, store: store)
+        XCTAssertTrue(opened)
+        pane.sections = [.verse(1, content: "Draft")]
+        return (pane, store)
+    }
+
+    // These four strict expected failures await core linking repeat recoverNote calls
+    // so they replace their own text while the My Notes verse is unchanged.
+    @MainActor func testClosingEditorShouldLeaveOnlyFinalDraftBelowExistingNote() async throws {
+        let (pane, store) = try await openStudy(title: "Heading")
+        let library = store.database.phone.library
+        try await library.setPersonalVerseNote(reference: scope.verseId(1), title: "Mine", content: "Prior")
+        try await library.deleteEditableModule(id: "class")
+        let held = pane.sections[0]
+        let source = pane.load.source
+        pane.scheduleSave(store: store)
+        _ = await pane.loadNote(scope, store: store)
+        XCTAssertEqual(pane.sections.map(\.content), ["Prior\n\n---\n\nHeading\n\nDraft"])
+        await pane.save(in: installedScope, store: store, lateEdit: ("v1", "Draft finished"),
+                        heldSection: held, heldSource: source).value
+        let notes = try await library.verseNotes(reference: scope.verseId(1))
+        XCTAssertEqual(notes.count, 1)
+        let body = try XCTUnwrap(notes.first?.content)
+        XCTAssertTrue(body.hasPrefix("Prior\n\n---\n\n"))
+        XCTAssertTrue(body.hasSuffix("Heading\n\nDraft finished"))
+        XCTExpectFailure("core: recoverNote links its own recoveries (repeat replaces)", strict: true) {
+            XCTAssertEqual(notes.map(\.content), ["Prior\n\n---\n\nHeading\n\nDraft finished"])
+        }
+        XCTAssertEqual(notes.first?.title, "Mine")
+    }
+
+    @MainActor func testTypingDuringRecoveryShouldLeaveOnlyLatestDraft() async throws {
+        let (pane, fixture) = try await openStudy()
+        var store = fixture
+        let library = store.database.phone.library
+        try await library.deleteEditableModule(id: "class")
+        let gate = FirstWrite()
+        store.beforeRecovery = { _ in await gate.hold() }
+        pane.save(in: installedScope, store: store)
+        for await _ in gate.started.stream {}
+        pane.sections[0].content = "Draft plus typing"
+        pane.scheduleSave(store: store)
+        pane.flushNotes(store: store)
+        await gate.release()
+        await pane.waitForSaves()
+        let notes = try await library.verseNotes(reference: scope.verseId(1))
+        XCTAssertEqual(notes.count, 1)
+        XCTAssertTrue(try XCTUnwrap(notes.first?.content).hasSuffix("Draft plus typing"))
+        XCTExpectFailure("core: recoverNote links its own recoveries (repeat replaces)", strict: true) {
+            XCTAssertEqual(notes.map(\.content), ["Draft plus typing"])
+        }
+    }
+
+    @MainActor func testRetryAfterPartialRecoveryShouldKeepOneCopyOfEachEditedVerse() async throws {
+        let (pane, fixture) = try await openStudy()
+        var store = fixture
+        let library = store.database.phone.library
+        try await library.deleteEditableModule(id: "class")
+        pane.sections.append(.verse(2, content: "Second"))
+        let second = scope.verseId(2)
+        store.beforeRecovery = { if $0 == second { throw CocoaError(.fileWriteUnknown) } }
+        await pane.save(in: installedScope, store: store).value
+        let firstPass = try await library.verseNotes(moduleID: LampPersonalModule.notes.id)
+        XCTAssertEqual(firstPass.map(\.content), ["Draft"])
+        XCTAssertTrue(pane.hasUnsavedNotes)
+        pane.sections[0].content = "Revised"
+        pane.flushNotes(store: fixture)
+        await pane.waitForSaves()
+        let notes = try await library.verseNotes(moduleID: LampPersonalModule.notes.id)
+        XCTAssertEqual(notes.count, 2)
+        let first = try XCTUnwrap(notes.first { $0.reference == scope.verseId(1) })
+        XCTAssertTrue(first.content.hasSuffix("Revised"))
+        XCTAssertEqual(notes.first { $0.reference == second }?.content, "Second")
+        XCTExpectFailure("core: recoverNote links its own recoveries (repeat replaces)", strict: true) {
+            XCTAssertEqual(notes.sorted { $0.reference < $1.reference }.map(\.content), ["Revised", "Second"])
+        }
+        XCTAssertFalse(pane.hasUnsavedNotes)
+    }
+
+    @MainActor func testRepeatedLateEditsShouldLeaveOnlyLastVersionOfRecoveredVerse() async throws {
+        let (pane, store) = try await openStudy()
+        let library = store.database.phone.library
+        let source = pane.load.source
+        let held = pane.sections[0]
+        _ = await pane.loadNote(scope, store: store)
+        try await library.deleteEditableModule(id: "class")
+        for text in ["Late", "Last character"] {
+            await pane.save(in: installedScope, store: store, lateEdit: ("v1", text),
+                            heldSection: held, heldSource: source).value
+        }
+        let notes = try await library.verseNotes(reference: scope.verseId(1))
+        XCTAssertEqual(notes.count, 1)
+        let body = try XCTUnwrap(notes.first?.content)
+        XCTAssertTrue(body.hasSuffix("Last character"))
+        XCTExpectFailure("core: recoverNote links its own recoveries (repeat replaces)", strict: true) {
+            XCTAssertEqual(notes.map(\.content), ["Last character"])
+        }
+        XCTAssertEqual(pane.recovery?.caption,
+                       "Study was deleted, so this note was saved in My Notes. It was added under the existing note.")
+    }
+
+    @MainActor func testOldPaneKeepsDraftUnsavedAfterLocalDeletionAndReinstall() async throws {
+        let (pane, store) = try await openStudy()
+        let library = store.database.phone.library
+        let held = pane.sections[0]
+        let source = pane.load.source
+        let deletion = ModuleDeletion(type: .notes, moduleID: "class", name: "Study")
+        try await deletion.perform(in: store.database, removed: {})
+        try await library.createEditableModule(kind: .notes, name: "New", id: "class")
+        try await library.setPersonalVerseNote(reference: scope.verseId(1), moduleID: "class", content: "New verse")
+        await pane.save(in: installedScope, store: store).value
+        XCTAssertTrue(pane.hasUnsavedNotes)
+        XCTAssertEqual(pane.sections.map(\.content), ["Draft"])
+        XCTAssertEqual(pane.load.savedSections.map(\.content), ["Before"])
+        let saved = try await library.verseNotes(moduleID: "class")
+        XCTAssertEqual(saved.map(\.content), ["New verse"])
+
+        // A closing editor can call back after the same scope has been loaded anew.
+        let fresh = NotesPane()
+        _ = await fresh.loadNote(installedScope, store: store)
+        fresh.noteEditorWrote("Last key", section: held, in: installedScope, source: source, store: store)
+        fresh.flushNotes(store: store)
+        await fresh.waitForSaves()
+        fresh.flushNotes(store: store)
+        await fresh.waitForSaves()
+        XCTAssertEqual(fresh.pendingEditorEdits.map(\.content), ["Last key"])
+        XCTAssertEqual(fresh.sections.map(\.content), ["New verse"])
+        XCTAssertEqual(fresh.load.savedSections.map(\.content), ["New verse"])
+        let afterEditor = try await library.verseNotes(moduleID: "class")
+        XCTAssertEqual(afterEditor.map(\.content), ["New verse"])
+        let recovered = try await library.verseNotes(moduleID: LampPersonalModule.notes.id)
+        XCTAssertTrue(recovered.isEmpty)
+    }
+
+    @MainActor func testReinstallDuringSaveKeepsReplacementIntact() async throws {
+        let (pane, fixture) = try await openStudy()
+        let database = fixture.database
+        let library = database.phone.library
+        let verse = scope.verseId(1)
+        let first = OSAllocatedUnfairLock(initialState: true)
+        var store = fixture
+        store.beforeWrite = {
+            // Publishing also calls beforeWrite. Reinstall only once.
+            guard first.withLock({ value in defer { value = false }; return value }) else { return }
+            let deletion = ModuleDeletion(type: .notes, moduleID: "class", name: "Study")
+            try await deletion.perform(in: database, removed: {})
+            try await library.createEditableModule(kind: .notes, name: "New", id: "class")
+            try await library.setPersonalVerseNote(reference: verse, moduleID: "class", content: "New verse")
+        }
+        await pane.save(in: installedScope, store: store).value
+        let saved = try await library.verseNotes(moduleID: "class")
+        XCTAssertEqual(saved.map(\.content), ["New verse"])
+        XCTAssertTrue(pane.hasUnsavedNotes)
+    }
+
+    @MainActor func testPendingLocalDeletionDefersRecoveryAndKeepsDraftUnsaved() async throws {
+        let (pane, store) = try await openStudy()
+        let library = store.database.phone.library
+        let deletion = ModuleDeletion(type: .notes, moduleID: "class", name: "Study")
+        let scope = installedScope
+        do {
+            try await ModuleDeletion.$beforeNotesDeletion.withValue({ @MainActor in
+                try await library.deleteEditableModule(id: "class")
+                await pane.save(in: scope, store: store).value
+                let recovered = try await library.verseNotes(moduleID: LampPersonalModule.notes.id)
+                XCTAssertTrue(recovered.isEmpty)
+                XCTAssertNil(pane.recovery)
+                XCTAssertTrue(pane.hasUnsavedNotes)
+                XCTAssertEqual(pane.load.savedSections.map(\.content), ["Before"])
+                throw CocoaError(.fileWriteUnknown)
+            }) {
+                try await deletion.perform(in: store.database, removed: { XCTFail("Deletion should fail") })
+            }
+            XCTFail("Expected the delete to fail")
+        } catch CocoaError.fileWriteUnknown {}
+        pane.flushNotes(store: store)
+        await pane.waitForSaves()
+        let recovered = try await library.verseNotes(moduleID: LampPersonalModule.notes.id)
+        XCTAssertEqual(recovered.map(\.content), ["Draft"])
+        XCTAssertFalse(pane.hasUnsavedNotes)
+    }
+
+    func testReopeningDatabaseKeepsCompletedAndPendingNotesDeletions() async throws {
+        let database = try UserModulesFixture.empty(in: self)
+        database.beginNotesDeletion("class")
+        database.finishNotesDeletion("class", succeeded: true)
+        database.beginNotesDeletion("class")
+        try database.forceResetDatabase()
+        let deletions = database.notesDeletions("class")
+        XCTAssertEqual(deletions.completed, 1)
+        XCTAssertEqual(deletions.pending, 1)
+    }
+
+    @MainActor func testLocalModuleDeletionSkipsPendingDraft() async throws {
+        let (pane, fixture) = try await openStudy()
+        var store = fixture
+        let gate = FirstWrite()
+        store.beforeWrite = { await gate.hold() }
+        pane.save(in: installedScope, store: store)
+        for await _ in gate.started.stream {}
+        let deletion = ModuleDeletion(type: .notes, moduleID: "class", name: "Study")
+        do {
+            try await deletion.perform(in: store.database, removed: {})
+        } catch {
+            await gate.release()
+            await pane.waitForSaves()
+            throw error
+        }
+        await gate.release()
+        _ = await pane.loadNote(scope, store: store)
+        let notes = try await store.database.phone.library.verseNotes(reference: scope.verseId(1))
+        XCTAssertTrue(notes.isEmpty)
+        XCTAssertNil(pane.recovery)
+        XCTAssertFalse(pane.hasUnsavedNotes)
+    }
+
+    @MainActor func testSaveDuringFailedLocalDeletionKeepsDraft() async throws {
+        let (pane, store) = try await openStudy()
+        let library = store.database.phone.library
+        let deletion = ModuleDeletion(type: .notes, moduleID: "class", name: "Study")
+        do {
+            try await ModuleDeletion.$beforeNotesDeletion.withValue({ @MainActor in
+                pane.sections[0].content = "Typed during delete"
+                pane.scheduleSave(store: store)
+                pane.flushNotes(store: store)
+                await pane.waitForSaves()
+                throw CocoaError(.fileWriteUnknown)
+            }) {
+                try await deletion.perform(in: store.database, removed: { XCTFail("Deletion should fail") })
+            }
+            XCTFail("Expected the delete to fail")
+        } catch CocoaError.fileWriteUnknown {}
+        let saved = try await library.verseNotes(moduleID: "class")
+        XCTAssertEqual(saved.map(\.content), ["Typed during delete"])
+        XCTAssertEqual(pane.load.savedSections.map(\.content), ["Typed during delete"])
+        XCTAssertFalse(pane.hasUnsavedNotes)
+        XCTAssertNil(pane.recovery)
+
+        // A failed local removal must not suppress a later loss through sync.
+        try await library.deleteEditableModule(id: "class")
+        pane.sections[0].content = "After failure"
+        await pane.save(in: installedScope, store: store).value
+        let recovered = try await library.verseNotes(moduleID: LampPersonalModule.notes.id)
+        XCTAssertEqual(recovered.map(\.content), ["After failure"])
+    }
+
+    @MainActor func testLocalDeletionSkipsEditorOpenedBeforeClaim() async throws {
+        let fixture = try await Task.detached { try self.fixture(["notes", "class"]) }.value
+        let database = fixture.database
+        let manager = FixtureManager(database: database)
+        await manager.initialConflictLoad?.value
+        let store = NotesStore(database: database, manager: manager)
+        let pane = NotesPane()
+        let opened = await pane.loadNote(installedScope, store: store)
+        XCTAssertTrue(opened)
+        XCTAssertNil(pane.load.source)
+        pane.sections = [.verse(1, content: "Pre-claim draft")]
+        try await database.phone.library.createEditableModule(kind: .notes, name: "Study", id: "class")
+        try await Task.detached { try database.write { try database.recordClaim(.notes, in: $0) } }.value
+        let deletion = ModuleDeletion(type: .notes, moduleID: "class", name: "Study")
+        try await deletion.perform(in: database, removed: {})
+        await pane.save(in: installedScope, store: store).value
+        let notes = try await database.phone.library.verseNotes(moduleID: LampPersonalModule.notes.id)
+        XCTAssertTrue(notes.isEmpty)
+        XCTAssertNil(pane.recovery)
+        XCTAssertFalse(pane.hasUnsavedNotes)
+    }
+
+    @MainActor func testLocalDeletionStillSkipsLateEditAfterUnrelatedError() async throws {
+        let (pane, store) = try await openStudy()
+        let held = pane.sections[0]
+        let deletion = ModuleDeletion(type: .notes, moduleID: "class", name: "Study")
+        try await deletion.perform(in: store.database, removed: {})
+        await pane.save(in: installedScope, store: store).value
+        _ = await pane.loadNote(scope, store: store)
+        var failing = store
+        failing.beforeWrite = { throw CocoaError(.fileWriteUnknown) }
+        pane.sections = [.verse(2, content: "Unrelated")]
+        await pane.save(in: scope, store: failing).value
+        XCTAssertTrue(pane.hasUnsavedNotes)
+        await pane.save(in: installedScope, store: store, lateEdit: ("v1", "Last key"), heldSection: held).value
+        let notes = try await store.database.phone.library.verseNotes(moduleID: LampPersonalModule.notes.id)
+        XCTAssertTrue(notes.isEmpty)
+        XCTAssertNil(pane.recovery)
+        XCTAssertTrue(pane.hasUnsavedNotes)
+    }
+
+    @MainActor func testReinstalledNotesCanRecoverWithoutRevivingDeletedEditor() async throws {
+        let (old, store) = try await openStudy()
+        let library = store.database.phone.library
+        let deletion = ModuleDeletion(type: .notes, moduleID: "class", name: "Study")
+        try await deletion.perform(in: store.database, removed: {})
+        try await library.createEditableModule(kind: .notes, name: "Study", id: "class")
+        let fresh = NotesPane()
+        let opened = await fresh.loadNote(installedScope, store: store)
+        XCTAssertTrue(opened)
+        fresh.sections = [.verse(1, content: "New draft")]
+        try await library.deleteEditableModule(id: "class")
+        await old.save(in: installedScope, store: store).value
+        await fresh.save(in: installedScope, store: store).value
+        let notes = try await library.verseNotes(moduleID: LampPersonalModule.notes.id)
+        XCTAssertEqual(notes.map(\.content), ["New draft"])
+        XCTAssertNil(old.recovery)
+        XCTAssertNotNil(fresh.recovery)
+    }
+
+    @MainActor func testUnchangedDraftDoesNotAnnounceDiscard() async throws {
+        let (pane, store) = try await openStudy()
+        pane.sections = pane.load.savedSections
+        try await store.database.phone.library.deleteEditableModule(id: "class")
+        await pane.save(in: installedScope, store: store).value
+        XCTAssertNil(pane.recovery)
+        XCTAssertFalse(pane.hasUnsavedNotes)
+    }
+
+    @MainActor func testPendingDraftForInstalledReadOnlyModuleIsNotRecovered() async throws {
+        let store = try await installedNotes()
+        let pane = NotesPane()
+        pane.load.apply(.success(.init(sections: [], isReadOnly: false)), for: installedScope)
+        pane.sections = [.verse(1, content: "Keep pending")]
+        await pane.save(in: installedScope, store: store).value
+        let notes = try await store.database.phone.library.verseNotes(reference: scope.verseId(1))
+        XCTAssertTrue(notes.isEmpty)
+        XCTAssertTrue(pane.hasUnsavedNotes)
+        XCTAssertNil(pane.recovery)
+    }
+
+    @MainActor func testRecoveryCarriesLoadedTitle() async throws {
+        let (pane, store) = try await openStudy(title: "From Mac")
+        let library = store.database.phone.library
+        try await library.deleteEditableModule(id: "class")
+        await pane.save(in: installedScope, store: store).value
+        let notes = try await library.verseNotes(reference: scope.verseId(1))
+        XCTAssertEqual(notes.first?.title, "From Mac")
+    }
+
+    @MainActor func testDeletionAloneDoesNotAnnounceDiscardedDraft() async throws {
+        let (pane, store) = try await openStudy()
+        try await store.database.phone.library.deleteEditableModule(id: "class")
+        pane.sections = []
+        await pane.save(in: installedScope, store: store).value
+        XCTAssertNil(pane.recovery)
+        XCTAssertFalse(pane.hasUnsavedNotes)
+    }
+
+    @MainActor func testPaneKeepsDraftOnUnrelatedSaveFailures() async throws {
+        let claimed = try await claimedNotes()
+        let old = try await Task.detached { try self.fixture(["class"]) }.value
+        let cases: [(NotesStore, NotesScope, Error)] = [
+            (claimed, scope, ModuleSyncError.moduleNotEditable(scope.moduleId)),
+            (old, installedScope, ModuleSyncError.moduleNotEditable(installedScope.moduleId)),
+            (claimed, installedScope, CocoaError(.fileWriteUnknown)),
+            (claimed, installedScope, ModuleSyncError.moduleNotEditable("other"))
+        ]
+        for (fixture, target, failure) in cases {
+            var store = fixture
+            store.beforeWrite = { throw failure }
+            let pane = NotesPane()
+            pane.load.apply(.success(.init(sections: [], isReadOnly: false)), for: target)
+            pane.sections = [.verse(1, content: "Keep this")]
+            await pane.save(in: target, store: store).value
+            XCTAssertTrue(pane.hasUnsavedNotes)
+            XCTAssertNil(pane.recovery)
+            XCTAssertEqual(pane.sections.map(\.content), ["Keep this"])
+            XCTAssertEqual(pane.load.scope, target)
+            let notes = try await store.database.phone.library.verseNotes(reference: scope.verseId(1))
+            XCTAssertTrue(notes.isEmpty)
+        }
+        try await claimed.database.phone.library.createEditableModule(kind: .notes, name: "Class", id: "class")
+        var store = claimed
+        store.beforeWrite = { throw ModuleSyncError.moduleNotEditable("class") }
+        let pane = NotesPane()
+        _ = await pane.loadNote(installedScope, store: store)
+        pane.sections = [.verse(1, content: "Keep this too")]
+        await pane.save(in: installedScope, store: store).value
+        XCTAssertTrue(pane.hasUnsavedNotes)
+        XCTAssertNil(pane.recovery)
+    }
+
     @MainActor func testPaneReadsInstalledNotes() async throws {
         let store = try await installedNotes()
         let pane = NotesPane()
@@ -257,6 +717,28 @@ final class NotesStoreTests: XCTestCase {
             XCTAssertEqual(opened?.content, "Zuntz in \(hit.moduleId)")
             XCTAssertEqual(opened.map { LampExactID($0.id) }, LampExactID(hit.id))
         }
+    }
+
+    @MainActor func testNoteEntrySheetKeepsTopInsetButRevealsLowMatches() {
+        let scroll = UIScrollView(frame: CGRect(x: 0, y: 0, width: 360, height: 700))
+        scroll.contentInset.top = 64
+        scroll.contentSize = CGSize(width: 360, height: 690)
+        scroll.contentOffset.y = -64
+        XCTAssertNil(NoteEntrySheet.scrollTarget(for: 50, in: scroll, claimed: true))
+        XCTAssertEqual(NoteEntrySheet.scrollTarget(for: 650, in: scroll, claimed: true), 0)
+        XCTAssertEqual(NoteEntrySheet.scrollTarget(for: 50, in: scroll, claimed: false), 0)
+    }
+
+    @concurrent func testNoteEntrySheetTitlesForSearchHits() async throws {
+        let store = try await searchableNotes()
+        let page = try await ModuleSearch(database: store.database)
+            .searchByKind(query: "zuntz", filter: .init(types: [.notes]))
+        let hits = page.results.sorted { ($0.verseId ?? 0) < ($1.verseId ?? 0) }
+        XCTAssertEqual(hits.map { store.searchTitle(moduleId: $0.moduleId) }, ["My Notes", "Study", "Published"])
+
+        let legacy = try fixture(["notes", LampPersonalModule.notes.id])
+        XCTAssertEqual(legacy.searchTitle(moduleId: "notes"), "Study")
+        XCTAssertEqual(legacy.searchTitle(moduleId: LampPersonalModule.notes.id), "Study")
     }
 
     @concurrent func testClaimedMyNotesReadsAcceptSearchOwner() async throws {

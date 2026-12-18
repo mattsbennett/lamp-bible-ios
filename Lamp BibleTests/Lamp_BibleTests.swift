@@ -5886,6 +5886,18 @@ final class SettledLibraryPassTests: XCTestCase {
         XCTAssertTrue(try store.phone.installedModules().isEmpty)
     }
 
+    @concurrent func testImportCancellationKeepsLaterRemovalOfSamePath() async throws {
+        let store = try await emptyClaimedNotes()
+        let source = UserModulesFixture.source
+        let path = "Notes/study.lamp"
+        try store.recordSyncLocalDeletion(source: source, path: path, milliseconds: 1)
+        let snapshot = try await store.notesOutsidePass(importing: LampExactID(path))
+        XCTAssertEqual(snapshot.removals.map(\.at), [1])
+        try store.recordSyncLocalDeletion(source: source, path: path, milliseconds: 2)
+        await store.finishNotesImport(LampExactID(path), snapshot: snapshot, source: source)
+        XCTAssertEqual(try store.pendingManifestChanges(source: source).map(\.at), [2])
+    }
+
     @concurrent func testAdoptionCancelsOnlyTheByteExactRemoval() async throws {
         let store = try await emptyClaimedNotes()
         let id = "caf\u{e9}"
@@ -6545,7 +6557,12 @@ final class SettledLibraryPassTests: XCTestCase {
     }
 
     func testRemoteDeletionRescuesOnlyUnsentNotes() async throws {
-        let (store, server, pass) = try await studyFixture()
+        let (store, server, original) = try await studyFixture()
+        var pass = original
+        let manager = ModuleSyncManager(database: store)
+        await manager.initialConflictLoad?.value
+        XCTAssertNil(manager.rescueNotice)
+        pass.noticeManager = manager
         let library = store.phone.library
         try await library.setPersonalVerseNote(reference: 1_001_011, moduleID: "study", content: "Already sent")
         _ = try await synced(pass)
@@ -6555,8 +6572,111 @@ final class SettledLibraryPassTests: XCTestCase {
         XCTAssertEqual(report.deletedHere, [studyPath])
         let notices = try await library.pendingRescueNotices()
         XCTAssertEqual(notices.flatMap(\.noteReferences), [1_001_012])
+        XCTAssertEqual(manager.rescueNotice, notices.first)
         let saved = try await library.verseNotes(reference: 1_001_012)
         XCTAssertEqual(saved.map(\.content), ["Offline"])
+    }
+
+    private func rescue(_ ids: [String], in store: ModuleDatabase) async throws -> [LampRescueNotice] {
+        let library = store.phone.library
+        for (index, id) in ids.enumerated() {
+            try await library.createEditableModule(kind: .notes, name: id, id: id)
+            try await library.setPersonalVerseNote(reference: 1_001_012 + index, moduleID: id, content: "Offline")
+        }
+        let side = PhonePassLibrary(storage: LibraryServerStorage(server: LibraryServer()),
+                                    source: UserModulesFixture.source, deviceName: "Fixture", database: store)
+        addTeardownBlock { await side.cleanUp() }
+        _ = try await side.recordsForPass()
+        _ = try await side.gather()
+        for id in ids { try await side.deleteLocally("Notes/\(id).lamp") }
+        let notices = try await library.pendingRescueNotices()
+        XCTAssertEqual(notices.map(\.moduleName), ids)
+        return notices
+    }
+
+    func testRescueNoticeWording() {
+        func message(_ count: Int, appended: Bool = false, pictures: Bool = false) -> String {
+            RescueNoticeBanner.message(LampRescueNotice(
+                id: UUID(), moduleName: "Study", kind: .notes, noteCount: count, writingTitles: [],
+                appended: appended, droppedPictures: pictures, destinations: nil
+            ))
+        }
+        let prefix = "“Study” was deleted on another device. "
+        let one = prefix + "1 note you wrote here hadn’t synced, so it was kept in My Notes."
+        let many = prefix + "3 notes you wrote here hadn’t synced, so they were kept in My Notes."
+        XCTAssertEqual(message(1), one)
+        XCTAssertEqual(message(3), many)
+        XCTAssertEqual(message(1, appended: true), one + " It was added under an existing note.")
+        XCTAssertEqual(message(3, appended: true, pictures: true),
+                       many + " At least one was added under an existing note. Some pictures could not be kept.")
+        XCTAssertEqual(message(1, pictures: true), one + " Some pictures could not be kept.")
+    }
+
+    func testRescueNoticeRestoredAtLaunch() async throws {
+        let store = try await emptyClaimedNotes()
+        let notices = try await rescue(["first", "second"], in: store)
+        let manager = ModuleSyncManager(database: store)
+        await manager.initialConflictLoad?.value
+        XCTAssertEqual(manager.rescueNotice, try XCTUnwrap(notices.first))
+    }
+
+    func testDismissAcknowledgesBeforeAnOlderReadReturns() async throws {
+        final class Manager: ModuleSyncManager {
+            let dismissDuringRead = OSAllocatedUnfairLock(initialState: false)
+
+            @concurrent override func oldestRescueNotice() async throws -> LampRescueNotice? {
+                let next = try await super.oldestRescueNotice()
+                if let next, dismissDuringRead.withLock({ flag in defer { flag = false }; return flag }) {
+                    await dismissRescueNotice(id: next.id)
+                }
+                return next
+            }
+        }
+        let store = try await emptyClaimedNotes()
+        let manager = Manager(database: store)
+        await manager.initialConflictLoad?.value
+        let notices = try await rescue(["first", "second"], in: store)
+        await manager.readRescueNotices()
+        XCTAssertEqual(manager.rescueNotice, notices.first)
+        manager.dismissDuringRead.withLock { $0 = true }
+        await manager.readRescueNotices()
+        let remaining = try await store.phone.library.pendingRescueNotices()
+        XCTAssertEqual(remaining, Array(notices.dropFirst()))
+        XCTAssertEqual(manager.rescueNotice, notices.last)
+        await manager.dismissRescueNotice(id: try XCTUnwrap(notices.last).id)
+        XCTAssertNil(manager.rescueNotice)
+    }
+
+    func testUnclaimedManagerNeverReadsRescues() async throws {
+        final class Manager: ModuleSyncManager {
+            @concurrent override func oldestRescueNotice() async throws -> LampRescueNotice? {
+                XCTFail("Read the library before the notes claim")
+                return nil
+            }
+        }
+        let (store, _, original) = try await UserModulesFixture.agreedPersonal(in: self)
+        let manager = Manager(database: store)
+        await manager.initialConflictLoad?.value
+        await manager.readRescueNotices()
+        var pass = original
+        pass.noticeManager = manager
+        _ = try await synced(pass)
+        XCTAssertNil(manager.rescueNotice)
+    }
+
+    func testFailedPassStillReadsRescues() async throws {
+        let (store, server, original) = try await settledNotes()
+        let manager = ModuleSyncManager(database: store)
+        await manager.initialConflictLoad?.value
+        var pass = original
+        pass.noticeManager = manager
+        let notices = try await rescue(["first"], in: store)
+        await server.seed(LampSyncSettingsStore.path, Data("broken bundle".utf8))
+        do {
+            _ = try await pass.run()
+            XCTFail("Expected a bad bundle")
+        } catch {}
+        XCTAssertEqual(manager.rescueNotice, try XCTUnwrap(notices.first))
     }
 
     func testCanonicalTwinAtAnotherSourceDoesNotAgreeToNotesExport() async throws {
@@ -6905,6 +7025,29 @@ final class SettledLibraryPassTests: XCTestCase {
         XCTAssertEqual(retried.entry(at: studyPath)?.isMember, false)
         let notes = try await store.phone.library.verseNotes(reference: 1_001_006)
         XCTAssertTrue(notes.contains { $0.moduleID == LampPersonalModule.notes.id && $0.content == "There" })
+    }
+
+    func testFinalListingFailureKeepsLastPickerAndPassResult() async throws {
+        let (original, server, fixturePass) = try await settledNotes()
+        let launch = expectation(description: "Reopening a claimed store starts a listing")
+        let attempts = OSAllocatedUnfairLock(initialState: 0)
+        let phone = PhoneLibrary(rootURL: original.phone.library.rootURL, loadNotes: {
+            if attempts.withLock({ $0 += 1; return $0 }) == 1 {
+                launch.fulfill()
+                return []
+            }
+            throw CocoaError(.fileReadUnknown)
+        })
+        let store = try await Task.detached { try ModuleDatabase(at: original.fileURL, phone: phone) }.value
+        await fulfillment(of: [launch], timeout: 5)
+        // Publish a known snapshot even if launch hasn't finished publishing yet.
+        try await phone.refreshEditableNotes { [] }
+        let pass = LibrarySyncPass(storage: LibraryServerStorage(server: server), source: UserModulesFixture.source,
+                                   database: store, defaults: fixturePass.defaults)
+        let report = try await synced(pass)
+        XCTAssertEqual(report.sent, [])
+        XCTAssertEqual(attempts.withLock { $0 }, 2)
+        XCTAssertEqual(phone.editableNotes, [])
     }
 
     func testFailedNotesListingRefusesOnlyNotes() async throws {

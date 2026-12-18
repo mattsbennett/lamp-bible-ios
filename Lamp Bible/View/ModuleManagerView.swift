@@ -450,6 +450,10 @@ struct ModuleDeletion: Sendable {
 
     var librarySetID: String? = nil
 
+    #if DEBUG
+    @TaskLocal static var beforeNotesDeletion: (@Sendable () async throws -> Void)?
+    #endif
+
     static func distinct(_ targets: [Self]) -> [Self] {
         var sets = Set<LampExactID>()
         var seen: [ModuleType: Set<LampExactID>] = [:]
@@ -527,14 +531,25 @@ struct ModuleDeletion: Sendable {
             try await store.deleteModule(id: moduleID)
         case .notes where database.isClaimed(.notes):
             let phone = database.phone
-            if let editable = try await phone.library.editableModule(id: moduleID) {
-                guard editable.kind == .notes else { throw ModuleSyncError.moduleNotEditable(moduleID) }
-                let stamp = try await phone.library.deleteEditableModule(id: moduleID, recordingRemoval: false)
-                await removedID(moduleID, stamp)
-            } else {
-                try await phone.remove(moduleID: moduleID, kind: .notes)
-                await removedID(moduleID, nil)
+            database.beginNotesDeletion(moduleID)
+            let stamp: Int64?
+            do {
+                #if DEBUG
+                try await Self.beforeNotesDeletion?()
+                #endif
+                if let editable = try await phone.library.editableModule(id: moduleID) {
+                    guard editable.kind == .notes else { throw ModuleSyncError.moduleNotEditable(moduleID) }
+                    stamp = try await phone.library.deleteEditableModule(id: moduleID, recordingRemoval: false)
+                } else {
+                    try await phone.remove(moduleID: moduleID, kind: .notes)
+                    stamp = nil
+                }
+            } catch {
+                database.finishNotesDeletion(moduleID, succeeded: false)
+                throw error
             }
+            database.finishNotesDeletion(moduleID, succeeded: true)
+            await removedID(moduleID, stamp)
             await database.refreshNotesList()
             return
         case .commentary, .dictionary, .book, .notes, .devotional, .quiz:
