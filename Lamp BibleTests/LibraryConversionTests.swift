@@ -711,7 +711,7 @@ final class LibraryConversionTests: XCTestCase {
             try await verify(job, server: fetch ? server : nil, expected: before)
             let side = PhonePassLibrary(storage: LibraryServerStorage(server: server), source: source,
                                         deviceName: "Phone", database: store)
-            _ = try await side.seeded(store.libraryRecords(source: source))
+            _ = try await side.seeded(store.libraryRecords(source: source), comparingWith: .init())
             let gathered = try await side.gather()
             await side.cleanUp()
             let quizzes = gathered.local.filter { $0.kind == .module(.quizzes) }
@@ -737,14 +737,37 @@ final class LibraryConversionTests: XCTestCase {
         }
     }
 
-    func testClaimedICloudSeedDoesNotAuthorizeDeletion() async throws {
+    private func claimedICloudQuiz() async throws -> (ModuleDatabase, ICloudLibraryStorage) {
         let store = try UserModulesFixture.empty(in: self)
         await conversion(store).run(nil)
         let url = try quizFile(in: store, id: "review", name: "Local")
         try await ModuleSyncManager.forPass(in: store).importModuleFromFile(url: url, moduleType: .quiz)
         let root = store.documentsURL.appendingPathComponent("Cloud")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        let storage = ICloudLibraryStorage(store: LampSyncDirectoryStore(root: root))
+        return (store, ICloudLibraryStorage(store: LampSyncDirectoryStore(root: root)))
+    }
+
+    func testClaimedICloudSeedRequiresMatchingManifestMember() async throws {
+        let (store, storage) = try await claimedICloudQuiz()
+        let digest = try LampSyncContentRevision.digest(forFileAt: installed("review", in: store).fileURL)
+        let revision = LampSyncDirectoryStore.revision(forDigest: digest)
+        let removed = try LampSyncLibraryManifest().recordingWrite(
+            review, revision: revision, replacing: nil, at: 1
+        ).removing(review, at: 2, revision: revision)
+        let different = try LampSyncLibraryManifest().recordingWrite(
+            review, revision: LampSyncDirectoryStore.revision(forDigest: String(repeating: "0", count: 64)),
+            replacing: nil, at: 1
+        )
+        for manifest in [LampSyncLibraryManifest(), different, removed] {
+            let side = PhonePassLibrary(storage: storage, source: storage.librarySource, deviceName: "Phone", database: store)
+            let records = await side.seeded(.init(), comparingWith: manifest)
+            await side.cleanUp()
+            XCTAssertNil(records.record(review, in: storage.librarySource)?.uploadedDigest, "\(manifest)")
+        }
+    }
+
+    func testClaimedICloudSeedDoesNotAuthorizeDeletion() async throws {
+        let (store, storage) = try await claimedICloudQuiz()
         let side = PhonePassLibrary(storage: storage, source: storage.librarySource, deviceName: "Phone", database: store)
         let digest = try LampSyncContentRevision.digest(forFileAt: installed("review", in: store).fileURL)
         let initial = try LampSyncLibraryManifest().recordingWrite(
@@ -1298,7 +1321,7 @@ final class LibraryConversionTests: XCTestCase {
         // instruction would record the return value or the download digest.
         let side = PhonePassLibrary(storage: LibraryServerStorage(server: server), source: source,
                                     deviceName: "Phone", database: store)
-        _ = try await side.seeded(store.libraryRecords(source: source))
+        _ = try await side.seeded(store.libraryRecords(source: source), comparingWith: .init())
         let result = try await side.install(review, from: url, agreedDigest: original.uploadedDigest)
         XCTAssertNil(result)
         // The app is killed before the end-of-batch inventory refresh.
@@ -1373,7 +1396,7 @@ final class LibraryConversionTests: XCTestCase {
         // that report directly from the engine's failed outcome.
         let storage = LibraryServerStorage(server: server)
         let side = PhonePassLibrary(storage: storage, source: source, deviceName: "Phone", database: store)
-        var records = try await side.seeded(store.libraryRecords(source: source))
+        var records = try await side.seeded(store.libraryRecords(source: source), comparingWith: .init())
         let engine = LampSyncBundlePass(store: storage, library: side, source: source)
         let outcome = try await engine.run(
             gathering: { try await side.gather() }, records: &records,
@@ -1410,7 +1433,7 @@ final class LibraryConversionTests: XCTestCase {
         }
         let cloud = ICloudLibraryStorage(store: LampSyncDirectoryStore(root: root))
         let side = PhonePassLibrary(storage: cloud, source: cloud.librarySource, deviceName: "Phone", database: store)
-        let seeded = await side.seeded(.init())
+        let seeded = await side.seeded(.init(), comparingWith: .init())
         XCTAssertNil(seeded.record(review, in: cloud.librarySource))
         let gathered = try await side.gather()
         await side.cleanUp()

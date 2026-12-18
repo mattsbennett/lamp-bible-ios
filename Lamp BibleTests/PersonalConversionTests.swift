@@ -206,6 +206,116 @@ final class PersonalConversionTests: XCTestCase {
         XCTAssertTrue(fetches.isEmpty)
     }
 
+    func testOwnNotesDeletedAtTheFlipNeedNoRescue() async throws {
+        try await ownNotesDeletedAtFlip(edit: false)
+    }
+
+    func testOwnNotesEditedAfterTheLastUploadRescueBothNotesAtTheFlip() async throws {
+        try await ownNotesDeletedAtFlip(edit: true)
+    }
+
+    private func ownNotesDeletedAtFlip(edit: Bool) async throws {
+        let (store, server, pass) = try await UserModulesFixture.agreedPersonal(in: self, myNotesOnly: true)
+        let source = UserModulesFixture.source
+        let path = "Notes/study.lamp"
+        try store.saveModule(Module(id: "study", type: .notes, name: "Study", filePath: "study.lamp", isEditable: true))
+        for note in UserModulesFixture.studyNotes() { try store.saveImportedNoteEntry(note) }
+        _ = try await pass.run()
+        let file = await server.file(path)
+        let uploaded = try XCTUnwrap(file)
+        let recorded = try XCTUnwrap(store.syncFileRecord(source: source, path: path)?.uploadedDigest)
+        XCTAssertEqual(recorded, LibrarySyncPass.digest(uploaded.data))
+        if edit {
+            try store.saveNoteEntry(NoteEntry(
+                id: NoteEntry.panelID(moduleId: "study", verseId: 1_001_012),
+                moduleId: "study", verseId: 1_001_012, content: "Edited"
+            ))
+        }
+
+        // Conversion still sees the last settled manifest. Only the first
+        // claimed pass sees the deletion made on the other device.
+        let bundle = await server.file(LampSyncSettingsStore.path)
+        let manifest = try LampSyncSettingsBundle.decode(XCTUnwrap(bundle).data).manifest
+        _ = try await LampSyncSettingsStore.update(in: pass.storage) { bundle in
+            bundle.manifest = try bundle.manifest.removing(path, at: 4_000_000_000_000, revision: uploaded.revision)
+        }
+        var conversion = job(store, .notes)
+        if !edit {
+            conversion.hook = { step in
+                guard step == .backedUp else { return }
+                // The backup holds the actual conversion exports in module ID order (notes, study).
+                let folder = try XCTUnwrap(self.backups(store, .notes).first)
+                let study = folder.appendingPathComponent("1.lamp")
+                XCTAssertEqual(try LampSyncContentRevision.digest(forFileAt: study), recorded)
+            }
+        }
+        await conversion.synced(source: source, storage: pass.storage, manifest: manifest)
+        XCTAssertTrue(store.isClaimed(.notes))
+        let library = store.phone.library
+        let study = try await library.verseNotes(moduleID: "study")
+        XCTAssertEqual(study.map(\.content), ["Untouched", edit ? "Edited" : "Draft"])
+        let original = try await library.verseNotes()
+
+        guard case .synced(_, let report) = try await pass.run() else { return XCTFail("Expected a synced pass") }
+        XCTAssertEqual(report.deletedHere, [path])
+        let module = try await library.editableModule(id: "study")
+        XCTAssertNil(module)
+        let notices = try await library.pendingRescueNotices()
+        let saved = try await library.verseNotes()
+        if edit {
+            // The old store never kept its last uploaded bytes. After an edit
+            // it can't prove which note was unchanged, so rescue both even
+            // though that can duplicate the untouched one.
+            XCTAssertEqual(notices.map(\.moduleName), ["Study"])
+            XCTAssertEqual(saved.filter { $0.reference == 1_001_011 }.map(\.content), ["Untouched"])
+            XCTAssertEqual(saved.filter { $0.reference == 1_001_012 }.map(\.content), ["Edited"])
+            XCTAssertEqual(saved.filter { $0.reference != 1_001_011 && $0.reference != 1_001_012 }, original)
+        } else {
+            XCTAssertEqual(notices, [])
+            XCTAssertEqual(saved, original)
+        }
+    }
+
+    func testWritingFlipMatchesExactPathsAcrossSourcesAndHonoursQueuedRemovals() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let exporter = ModuleSyncManager.forPass(in: store)
+        let files = [("current", "Writing/current.lamp"), ("old", "Devotionals/old.lamp"),
+                     ("superseded", "Devotionals/superseded.lamp"), ("queued", "Writing/queued.lamp"),
+                     ("Café", "Devotionals/Cafe\u{301}.lamp")]
+        for (id, path) in files {
+            let module = Module(id: id, type: .devotional, name: id, filePath: id + ".lamp", isEditable: true)
+            try store.saveModule(module)
+            _ = try store.saveNewDevotionalEntry(DevotionalEntry(
+                id: "entry-" + id, moduleId: id, title: "Evening", content: "Read John."
+            ))
+            let digest = try LibrarySyncPass.digest(exporter.exportDevotionalModuleToSQLite(module))
+            try store.write { db in
+                try SyncFileRecord(source: UserModulesFixture.otherSource, path: path, uploadedDigest: digest,
+                                   updatedAt: 1).save(db)
+            }
+        }
+        // Writing wins over Devotionals at the same source, in either insertion
+        // order. A different source's mismatch can't undo an agreement.
+        try store.write { db in
+            for (source, path) in [(UserModulesFixture.otherSource, "Devotionals/current.lamp"),
+                                   (UserModulesFixture.otherSource, "Writing/superseded.lamp"),
+                                   (UserModulesFixture.source, "Writing/old.lamp")] {
+                try SyncFileRecord(source: source, path: path, uploadedDigest: "different", updatedAt: 2).save(db)
+            }
+        }
+        try store.recordSyncLocalDeletion(source: UserModulesFixture.source, path: "Devotionals/queued.lamp")
+        await job(store, .devotional).run(nil)
+        XCTAssertTrue(store.isClaimed(.devotional))
+        let library = store.phone.library
+        let held = try await library.heldWritingIDs()
+        XCTAssertEqual(held.sorted(), files.map { "entry-" + $0.0 }.sorted())
+        let move = PersonalConversion(database: store, library: library)
+        let agreed = try move.readOnly(library.rootURL.appendingPathComponent("UserData.sqlite")) {
+            try String.fetchAll($0, sql: "SELECT module_id FROM agreed_module_items ORDER BY module_id")
+        }
+        XCTAssertEqual(agreed, ["current", "old"])
+    }
+
     func testLastWriteBeforeClaimRestagesAndLaterWriteSeesClaim() async throws {
         let store = try personal()
         let writer = try ModuleDatabase(at: store.fileURL)

@@ -12,7 +12,7 @@ import Security
 import CryptoKit
 import os
 import GRDB
-@testable import LampCore
+@_spi(Testing) @testable import LampCore
 import LampModuleKit
 import LampIntelligence
 @testable import Lamp_Bible
@@ -5312,6 +5312,14 @@ extension UserModulesFixture {
         ])
     }
 
+    // Both verses are empty in the fixture's My Notes.
+    static func studyNotes() -> [NoteEntry] {
+        [(1_001_011, "Untouched"), (1_001_012, "Draft")].map { verse, text in
+            NoteEntry(id: NoteEntry.panelID(moduleId: "study", verseId: verse),
+                      moduleId: "study", verseId: verse, content: text, lastModified: 1_730_000_010)
+        }
+    }
+
     @MainActor static func agreedPersonal(in test: XCTestCase, myNotesOnly: Bool = false) async throws -> (
         store: ModuleDatabase, server: LibraryServer, pass: LibrarySyncPass
     ) {
@@ -5523,10 +5531,45 @@ final class SettledLibraryPassTests: XCTestCase {
                 return try ModuleSyncManager.notesArchive([entry], moduleID: "study", name: "Study")
             }.value
         }
-        XCTExpectFailure("Core needs to agree on adoption of a download or skip adoption of a tombstoned path.") {
-            XCTAssertEqual(notices, [])
-            XCTAssertEqual(saved.map(\.content), [])
-        }
+        XCTAssertEqual(notices, [])
+        XCTAssertEqual(saved.map(\.content), [])
+    }
+
+    func testPhoneDownloadDeletedAfterAdoptionRescuesOnlyEditedAndAddedNotes() async throws {
+        let (store, server, pass) = try await settledNotes()
+        let library = store.phone.library
+        let original = try await library.verseNotes()
+        let bytes = try await Task.detached {
+            try ModuleSyncManager.notesArchive(UserModulesFixture.studyNotes(), moduleID: "study", name: "Study")
+        }.value
+        try await put(bytes, at: studyPath, on: server)
+        let arrival = try await synced(pass)
+        XCTAssertEqual(arrival.broughtDown, [studyPath])
+        let before = try await library.editableModule(id: "study")
+        XCTAssertNil(before)
+        _ = try await synced(pass)
+        let adopted = try await library.editableModule(id: "study")
+        XCTAssertEqual(adopted?.kind, .notes)
+
+        let notes = NotesStore(database: store, manager: .forPass(in: store))
+        let scope = NotesScope(moduleId: "study", book: 1, chapter: 1)
+        let base = try await notes.chapter(scope, creatingMyNotes: false)
+        XCTAssertEqual(base.map(\.content), ["Untouched", "Draft"])
+        let edited: [NoteSection] = [.verse(11, content: "Untouched"), .verse(12, content: "Edited")]
+        try await notes.saveChapter(edited, base: base, in: scope)
+        try await notes.saveChapter(edited + [.verse(13, content: "Added")], base: edited, in: scope)
+
+        try await removeStudyElsewhere(server, pass)
+        let report = try await synced(pass)
+        XCTAssertEqual(report.deletedHere, [studyPath])
+        let module = try await library.editableModule(id: "study")
+        XCTAssertNil(module)
+        let notices = try await library.pendingRescueNotices()
+        XCTAssertEqual(notices.map(\.moduleName), ["Study"])
+        let saved = try await library.verseNotes()
+        XCTAssertEqual(saved.filter { $0.reference == 1_001_012 }.map(\.content), ["Edited"])
+        XCTAssertEqual(saved.filter { $0.reference == 1_001_013 }.map(\.content), ["Added"])
+        XCTAssertEqual(saved.filter { $0.reference != 1_001_012 && $0.reference != 1_001_013 }, original)
     }
 
     private func deletionBeforeAdoption(
@@ -5689,7 +5732,7 @@ final class SettledLibraryPassTests: XCTestCase {
         let side = PhonePassLibrary(storage: LibraryServerStorage(server: LibraryServer()),
                                     source: source, deviceName: "Fixture", database: store)
         addTeardownBlock { await side.cleanUp() }
-        let records = try await side.seeded(side.recordsForPass())
+        let records = try await side.seeded(side.recordsForPass(), comparingWith: .init())
         XCTAssertEqual(records.record(path, in: source)?.installedRevision, "held")
         try store.clearPendingManifestChanges(store.pendingManifestChanges(source: source))
         _ = try await side.saveRecords(records, settled: [])
@@ -5803,7 +5846,7 @@ final class SettledLibraryPassTests: XCTestCase {
         let library = store.phone.library
         let file = try await studyFile(in: store)
         try await library.install(from: file)
-        try await library.saveVerseNote(LampVerseNote(
+        try await library.plantVerseNote(LampVerseNote(
             id: "study:1001001", moduleID: LampPersonalModule.notes.id, reference: 1_001_001, content: "Legacy"
         ))
         try await store.adoptInstalledNotes()
@@ -5952,7 +5995,7 @@ final class SettledLibraryPassTests: XCTestCase {
         var records = try await side.recordsForPass()
         let digest = try await LampSyncContentRevision.digest(for: library.editableModuleArchive(id: "study"))
         records.recordInstall(studyPath, in: UserModulesFixture.source, revision: "seed", digest: digest)
-        _ = await side.seeded(records)
+        _ = await side.seeded(records, comparingWith: .init())
         let gathered = try await side.gather()
         XCTAssertEqual(gathered.moduleDigestsByPath, [:])
         try await side.deleteLocally(studyPath, agreedDigest: nil, moduleExportAgreed: false)
@@ -6099,7 +6142,7 @@ final class SettledLibraryPassTests: XCTestCase {
                                     source: UserModulesFixture.source, deviceName: "Fixture", database: store)
         addTeardownBlock { await side.cleanUp() }
         let records = try await side.recordsForPass()
-        _ = await side.seeded(records)
+        _ = await side.seeded(records, comparingWith: .init())
         return try await side.gather()
     }
 
@@ -6134,7 +6177,7 @@ final class SettledLibraryPassTests: XCTestCase {
                                     source: UserModulesFixture.source, deviceName: "Fixture", database: store)
         do {
             let records = try await side.recordsForPass()
-            _ = await side.seeded(records)
+            _ = await side.seeded(records, comparingWith: .init())
             _ = try await side.gather()
             let url = store.documentsURL.appendingPathComponent("study.lamp")
             try UserModulesFixture.readOnlyNotes(id: "study").write(to: url)
@@ -6414,7 +6457,7 @@ final class SettledLibraryPassTests: XCTestCase {
         let side = PhonePassLibrary(storage: pass.storage, source: pass.source, deviceName: "Fixture", database: store)
         addTeardownBlock { await side.cleanUp() }
         let records = try await side.recordsForPass()
-        let seeded = await side.seeded(records)
+        let seeded = await side.seeded(records, comparingWith: .init())
         XCTAssertNotNil(seeded.record(studyPath, in: pass.source)?.uploadedDigest)
         let files = try await side.gather()
         XCTAssertTrue(files.local.contains { LampExactID.same($0.path, studyPath) })
@@ -6535,7 +6578,7 @@ final class SettledLibraryPassTests: XCTestCase {
         let side = PhonePassLibrary(storage: pass.storage, source: pass.source, deviceName: "Fixture", database: store)
         addTeardownBlock { await side.cleanUp() }
         let records = try await side.recordsForPass()
-        _ = await side.seeded(records)
+        _ = await side.seeded(records, comparingWith: .init())
         let gathered = try await side.gather()
         XCTAssertEqual(gathered.local.first { LampExactID.same($0.path, path) }?.digest, digest)
         XCTAssertNil(gathered.moduleDigestsByPath?[LampExactID(path)])
