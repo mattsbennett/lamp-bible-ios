@@ -216,15 +216,18 @@ final class XcodeProjectSourcesTests: XCTestCase {
         XCTAssertEqual(try capture(#"(?m)let claims = database\.claimedKinds[ \t]*$"#, in: registry).count, 4)
         XCTAssertTrue(includes("Self.oldModule(id: id, excluding: claims, in: $0)"))
         XCTAssertEqual(try capture(#"\boldModules?\s*\("#, in: registry).count, 7)
-        XCTAssertEqual(try capture(#"oldModules?\(.*?excluding: excluded\(claims\)\)"#, in: registry).count, 3)
+        XCTAssertEqual(try capture(#"oldModules?\(.*?excluding: excluded\(claims\)\)"#, in: registry).count, 2)
         XCTAssertTrue(try capture(#"(?i:\b(?:FROM|JOIN)\s+modules\b)"#, in: registry).isEmpty)
         XCTAssertTrue(includes("""
             if excluded(claims).contains(type) { return [] }
             return try database.read { try Module.filter(Column("type") == type.rawValue)
             """))
-        // Both ID lookups and the list query exclude old rows in SQL.
-        XCTAssertEqual(try capture(#"!claims\.map\(\\\.rawValue\)\.contains\(Column\("type"\)\)"#, in: registry).count, 3)
-        XCTAssertEqual(try capture(#"\bModule\s*\.\s*\w+"#, in: registry).map { $0[0] }, Array(repeating: "Module.filter", count: 4))
+        // Display lookups exclude frozen rows. Creation still has to avoid their IDs.
+        XCTAssertTrue(includes("oldModules(excluding: excluded(claims).subtracting(claims))"))
+        XCTAssertTrue(includes("Module.exists(db, key: id)"))
+        XCTAssertEqual(try capture(#"!claims\.map\(\\\.rawValue\)\.contains\(Column\("type"\)\)"#, in: registry).count, 2)
+        XCTAssertEqual(try capture(#"\bModule\s*\.\s*\w+"#, in: registry).map { $0[0] },
+                       ["Module.filter", "Module.filter", "Module.exists", "Module.filter"])
     }
 
     func testConflictScreensStayBehindTheStore() throws {
@@ -326,12 +329,12 @@ final class XcodeProjectSourcesTests: XCTestCase {
                       "Extend the K26 agreement map to Writing/ before claiming writings")
     }
 
-    func testProductionKindsSourceAllowsOnlyHighlightsAsPersonal() throws {
+    func testProductionKindsSourceAllowsOnlyHighlightsAndNotesAsPersonal() throws {
         let file = repositoryRoot.appendingPathComponent("Lamp Bible/Data/LibraryConversion.swift")
         let code = try strippingTrivia(String(contentsOf: file, encoding: .utf8), keepingStrings: true)
         let body = try XCTUnwrap(capture(#"\bfunc\s+productionKinds\b[^{]*\{([^}]*)\}"#, in: code).first?[1])
         XCTAssertEqual(body.filter { !$0.isWhitespace },
-                       #"environment["XCTestConfigurationFilePath"]==nil?[.quiz,.plan,.dictionary,.book,.commentary,.translation,.highlights]:[]"#)
+                       #"environment["XCTestConfigurationFilePath"]==nil?[.quiz,.plan,.dictionary,.book,.commentary,.translation,.highlights,.notes]:[]"#)
         // The live job takes exactly this list.
         let enabled = try XCTUnwrap(capture(#"\bstatic\s+let\s+enabledKinds\s*=\s*([^\n]*)"#, in: code).first?[1])
         XCTAssertEqual(enabled.trimmingCharacters(in: .whitespaces), "productionKinds(in: ProcessInfo.processInfo.environment)")

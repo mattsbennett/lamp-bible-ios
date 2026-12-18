@@ -75,6 +75,20 @@ final class PhoneLibraryTests: XCTestCase {
         return store
     }
 
+    @concurrent func testWritingSkipsFrozenNotesID() async throws {
+        let store = try registryStore([])
+        try store.saveModule(Module(id: "study", type: .notes, name: "Study", filePath: "study.lamp", isEditable: true))
+        try store.write { try store.recordClaim(.notes, in: $0) }
+        XCTAssertNil(try store.registry.getModule(id: "study"))
+        XCTAssertTrue(try store.registry.contains(id: "study"))
+        XCTAssertTrue(try store.registry.allIDs().contains("study"))
+        let draft = CreateModuleView.Draft(type: .devotional, name: "Study", description: "")
+        let module = try await draft.checkedModule(database: store) { draft }
+        XCTAssertEqual(module.id, "study-2")
+        try await store.insertModule(module)
+        XCTAssertEqual(try store.registry.getModule(id: "study-2")?.type, .devotional)
+    }
+
     @concurrent func testWritingBeforeFirstNotesListing() async throws {
         let store = try registryStore([.notes])
         try await store.phone.library.createEditableModule(kind: .notes, name: "Study")

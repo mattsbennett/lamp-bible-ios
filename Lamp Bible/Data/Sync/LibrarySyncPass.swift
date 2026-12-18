@@ -226,6 +226,13 @@ struct LibrarySyncPass {
         } catch {
             result = .failure(error)
         }
+        // A merge can set aside a pair, or the ledger can remove one,
+        // even when a later transfer fails or no module changed.
+        do {
+            try await manager.reloadPendingModuleConflicts()
+        } catch {
+            libraryPassLogger.warning("Could not reload conflicts after sync: \(PhoneLibrary.errorCase(error), privacy: .public)")
+        }
         await manager.readRescueNotices()
         return try result.get()
     }

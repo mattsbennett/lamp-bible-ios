@@ -214,6 +214,26 @@ final class PersonalWriteClaimTests: XCTestCase {
         }
     }
 
+    @concurrent func testClaimedNotesSkipOrphanLedgerDeletion() async throws {
+        let (store, _) = try UserModulesFixture.personal(in: self)
+        // Simulate an old row whose registry entry is missing.
+        var configuration = Configuration()
+        configuration.foreignKeysEnabled = false
+        let queue = try DatabaseQueue(path: store.fileURL.path, configuration: configuration)
+        try await queue.write { db in
+            try DevotionalEntry(id: "orphan", moduleId: "gone", title: "Draft", content: "Keep me").insert(db)
+        }
+        try store.write { try store.recordClaim(.notes, in: $0) }
+        var ledger = LampPersonalDeletionLedger()
+        ledger.recordDeletion(.devotional, "evening", at: Int64.max / 2)
+        ledger.recordDeletion(.devotional, "orphan", at: Int64.max / 2)
+        try store.mergePersonalDeletionLedger(ledger)
+        XCTAssertEqual(try store.applyPersonalDeletionLedger(), ["journal"])
+        XCTAssertFalse(try store.pendingModulePublications(type: .notes).contains("gone"))
+        XCTAssertTrue(try store.read { try DevotionalEntry.exists($0, key: "orphan") })
+        XCTAssertFalse(try store.read { try DevotionalEntry.exists($0, key: "evening") })
+    }
+
     func testOtherKindsStillWrite() throws {
         let (store, _) = try UserModulesFixture.personal(in: self)
         var history = LampPersonalDeletionLedger()

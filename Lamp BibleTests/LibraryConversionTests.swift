@@ -112,27 +112,68 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertTrue(LibraryConversion.live.kinds.isEmpty)
     }
 
-    func testProductionKindsAllowOnlyHighlightsAlongsideReadOnlyKinds() {
+    func testProductionKindsAllowOnlyHighlightsAndNotesAlongsideReadOnlyKinds() {
         XCTAssertEqual(LibraryConversion.productionKinds(in: [:]),
-                       [.quiz, .plan, .dictionary, .book, .commentary, .translation, .highlights])
+                       [.quiz, .plan, .dictionary, .book, .commentary, .translation, .highlights, .notes])
     }
 
-    func testProductionConvertsReadOnlyKindsAndHighlightsAfterSettlement() async throws {
+    func testProductionConvertsReadOnlyKindsHighlightsAndNotesAfterSettlement() async throws {
         let kinds = LibraryConversion.productionKinds(in: [:])
-        let (store, server, _) = try await agreed()
+        let (store, server, _) = try await UserModulesFixture.agreed(in: self, editableBook: false, notes: .myNotesOnly)
         let support = store.documentsURL.appendingPathComponent("Support")
         let job = LibraryConversion(database: store, phone: store.phone, support: support, kinds: kinds,
                                     availableBytes: { _ in .max })
         let before = try answers(job)
         XCTAssertFalse(store.isClaimed(.highlights))
+        XCTAssertFalse(store.isClaimed(.notes))
         try await migrated(job, server)
         XCTAssertTrue(store.isClaimed(.highlights))
+        XCTAssertTrue(store.isClaimed(.notes))
+        let notes = try await store.phone.library.verseNotes(reference: UserModulesFixture.verse)
+        XCTAssertEqual(notes.map(\.content), ["In the beginning.[^1]\n![Map](media/map)"])
         let sets = try await store.phone.library.highlightSets()
         XCTAssertEqual(sets.compactMap(\.moduleID).sorted(), ["heb1-highlights-2", "personal-highlights-HEB1", "verbs"])
         XCTAssertEqual(store.claimedKinds, Set(kinds))
         XCTAssertEqual(try store.plans.getPlan(id: "start")?.name, "Beginnings")
         try await quiet(store, server)
         try await verify(job, server: server, expected: before)
+    }
+
+    @concurrent func testProductionRequiresMatchingReadOnlyNotes() async throws {
+        for differs in [true, false] {
+            let (store, server, _) = try await UserModulesFixture.agreed(
+                in: self, editableBook: false, notes: .withReadOnlyClass
+            )
+            var job = LibraryConversion(database: store, phone: store.phone,
+                                        support: store.documentsURL.appendingPathComponent("Support"),
+                                        kinds: LibraryConversion.productionKinds(in: [:]), availableBytes: { _ in .max })
+            var blocked: [LibraryConversionPreflight.LogLine] = []
+            job.logBlocker = { blocked.append($0) }
+            if differs {
+                try store.write { try $0.execute(sql: "UPDATE note_entries SET content = 'My edit' WHERE module_id = 'class'") }
+            }
+            func oldNotes() throws -> [Row] {
+                try store.read { try Row.fetchAll($0, sql: "SELECT * FROM note_entries ORDER BY id") }
+            }
+            let before = try oldNotes()
+            try await migrated(job, server)
+            if differs {
+                XCTAssertTrue(blocked.contains(.init(
+                    publicText: "Library conversion notes blocked: readOnlyRowsDiffer", moduleID: "class"
+                )))
+                XCTAssertFalse(store.isClaimed(.notes))
+                XCTAssertEqual(try oldNotes(), before)
+                let files = try await store.phone.library.installedModuleFiles()
+                XCTAssertFalse(files.contains { $0.module.kind == .notes })
+                let notes = try await store.phone.library.verseNotes()
+                XCTAssertTrue(notes.isEmpty)
+            } else {
+                XCTAssertTrue(store.isClaimed(.notes))
+                XCTAssertEqual(try store.registry.getModule(id: "class")?.isEditable, false)
+                let rows = try store.phone.read(moduleID: "class", kind: .notes) { try NoteEntry.fetchAll($0) }
+                XCTAssertEqual(rows.map(\.content), ["Opening words."])
+            }
+        }
     }
 
     func testTranslationInterruptions() async throws {
