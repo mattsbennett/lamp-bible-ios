@@ -3,6 +3,7 @@ import GRDB
 import LampCore
 import LampModuleKit
 import SQLite3
+import SwiftUI
 import XCTest
 import os
 @testable import Lamp_Bible
@@ -147,6 +148,65 @@ final class PhoneLibraryTests: XCTestCase {
             XCTAssertThrowsError(try registry.allIDs()) { check($0) }
         }
         XCTAssertEqual(statements.withLock { $0 }, 0)
+    }
+
+    private final class ListingStore: ModuleDatabase {
+        @MainActor var posts = 0
+        @MainActor var onPost: (() -> Void)?
+        @MainActor override func notifyNotesListChanged() {
+            posts += 1
+            onPost?()
+        }
+    }
+
+    @concurrent private func listingStore() async throws -> ListingStore {
+        // Claim after opening so the automatic launch listing cannot race the test.
+        let phone = try makeLibrary()
+        let url = phone.library.rootURL.deletingLastPathComponent().appendingPathComponent("modules.db")
+        let store = try ListingStore(at: url, phone: phone)
+        try store.write { try store.recordClaim(.notes, in: $0) }
+        return store
+    }
+
+    @MainActor func testNotesListPostsOnlyOnChange() async throws {
+        let store = try await listingStore()
+        await store.refreshNotesList()
+        await store.refreshNotesList()
+        XCTAssertEqual(store.posts, 1)
+        try await store.phone.library.createEditableModule(kind: .notes, name: "Study")
+        await store.refreshNotesList()
+        await store.refreshNotesList()
+        XCTAssertEqual(store.posts, 2)
+    }
+
+    @MainActor func testFirstNotesLookupPostsItsListing() async throws {
+        let store = try await listingStore()
+        let posted = expectation(description: "The cold lookup notified the picker")
+        store.onPost = { posted.fulfill() }
+        let found = try await Task.detached { try store.registry.contains(id: "notes") }.value
+        XCTAssertTrue(found)
+        await fulfillment(of: [posted], timeout: 5)
+        XCTAssertEqual(store.posts, 1)
+    }
+
+    @MainActor func testPickerWaitsForListingThenFallsBackOnlyForMissingSelection() async throws {
+        let store = try await listingStore()
+        let module = try await store.phone.library.createEditableModule(kind: .notes, name: "Study")
+        var selected = module.id
+        let selection = Binding(get: { selected }, set: { selected = $0 })
+        let pane = NotesPane()
+        await pane.loadModules(from: store, selection: selection)
+        XCTAssertTrue(pane.modules.isEmpty)
+        XCTAssertEqual(selected, module.id)
+        XCTAssertEqual(store.posts, 1)
+        await pane.loadModules(from: store, selection: selection)
+        XCTAssertEqual(pane.modules.map(\.name), ["My Notes", "Study"])
+        XCTAssertEqual(selected, module.id)
+        selected = "gone"
+        await pane.loadModules(from: store, selection: selection)
+        XCTAssertEqual(selected, LampSyncLocalDeletion.notesCollectionID)
+        let accented = NotesModulePicker(rows: [("notes", "My Notes"), ("café", "Study")])
+        XCTAssertEqual(accented.fallback(for: "cafe\u{301}"), "notes")
     }
 
     @concurrent func testConcurrentContainsSharesFirstNotesLoad() async throws {

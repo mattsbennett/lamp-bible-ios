@@ -194,7 +194,8 @@ struct LibrarySyncPass {
     struct BundleMoved: Error {}
 
     private let database: ModuleDatabase
-    private let defaults: UserDefaults
+    let defaults: UserDefaults
+    var noticeManager: ModuleSyncManager?
     private var onSettled: ((LampSyncLibraryManifest) -> Void)?
 
     init(storage: Store, source: String) {
@@ -213,6 +214,23 @@ struct LibrarySyncPass {
     }
 
     private func run(knownArchiveRevision: String?, claims: Set<ModuleType>) async throws -> Outcome {
+        // A rescue can commit before a later transfer fails. Include early
+        // exits too, so a previously unreadable notice gets another chance.
+        guard claims.contains(.notes),
+              let manager = noticeManager ?? (database.isAppDatabase ? .shared : nil) else {
+            return try await performPass(knownArchiveRevision: knownArchiveRevision, claims: claims)
+        }
+        let result: Result<Outcome, Error>
+        do {
+            result = .success(try await performPass(knownArchiveRevision: knownArchiveRevision, claims: claims))
+        } catch {
+            result = .failure(error)
+        }
+        await manager.readRescueNotices()
+        return try result.get()
+    }
+
+    private func performPass(knownArchiveRevision: String?, claims: Set<ModuleType>) async throws -> Outcome {
         // The server calls the writing collection `writing`. Until it has that
         // name here too, what arrives as `Writing/writing.lamp` would be taken
         // into whatever module is called `writing`, so nothing syncs.

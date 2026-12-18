@@ -280,10 +280,11 @@ final class LibraryConversionTests: XCTestCase {
         ])
     }
 
-    func testHighlightsPreparationAndFlipLogs() async throws {
-        let store = try UserModulesFixture.settled(in: self)
+    private func preparationAndFlipLogs(
+        _ store: ModuleDatabase, kind: ModuleType
+    ) async -> [LibraryConversionPreflight.LogLine] {
         let budget = Budget()
-        var job = conversion(store, budget: budget, kind: .highlights)
+        var job = conversion(store, budget: budget, kind: kind)
         var lines: [LibraryConversionPreflight.LogLine] = []
         job.logProgress = { lines.append($0) }
         var rollback = true
@@ -299,11 +300,28 @@ final class LibraryConversionTests: XCTestCase {
             }
         }
         await job.run(nil)
-        XCTAssertFalse(store.isClaimed(.highlights))
+        XCTAssertFalse(store.isClaimed(kind))
         budget.advance(43)
         rollback = false
         await job.run(nil)
-        XCTAssertTrue(store.isClaimed(.highlights))
+        XCTAssertTrue(store.isClaimed(kind))
+        return lines
+    }
+
+    func testNotesPreparationAndFlipLogs() async throws {
+        let (store, _) = try UserModulesFixture.personal(in: self, myNotesOnly: true)
+        let lines = await preparationAndFlipLogs(store, kind: .notes)
+        XCTAssertEqual(lines, [
+            .init(publicText: "Library conversion notes prepared: modules=1 staged=1 seconds=2 retryAfter=43"),
+            .init(publicText: "Library conversion notes flip rolled back: modules=1 ms=1234 retryAfter=43"),
+            .init(publicText: "Library conversion notes prepared: modules=1 staged=1 seconds=2"),
+            .init(publicText: "Library conversion notes flip: modules=1 ms=1234")
+        ])
+    }
+
+    func testHighlightsPreparationAndFlipLogs() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        let lines = await preparationAndFlipLogs(store, kind: .highlights)
         XCTAssertEqual(lines, [
             .init(publicText: "Library conversion highlights prepared: modules=3 staged=3 seconds=2 retryAfter=43"),
             .init(publicText: "Library conversion highlights flip rolled back: modules=3 ms=1234 retryAfter=43"),

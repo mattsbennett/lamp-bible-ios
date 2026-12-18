@@ -316,6 +316,10 @@ struct SettingsView: View {
                         .accessibilityElement(children: .combine)
                     }
 
+                    if let notice = moduleSyncManager.rescueNotice {
+                        RescueNoticeBanner(notice: notice, manager: moduleSyncManager)
+                    }
+
                     // Sync status (for all backends except none)
                     if syncBackend != .none {
                         HStack {
