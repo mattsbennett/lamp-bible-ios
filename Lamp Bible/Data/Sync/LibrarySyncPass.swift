@@ -1075,7 +1075,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
     /// revision of a module with no record yet, the first pass compares most
     /// files without reading them.
     func seeded(
-        _ records: LampSyncFileRecords, comparingWith manifest: LampSyncLibraryManifest? = nil,
+        _ records: LampSyncFileRecords, comparingWith manifest: LampSyncLibraryManifest,
         rejected: [LampExactID: String] = [:]
     ) -> LampSyncFileRecords {
         var records = records
@@ -1117,10 +1117,8 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             // A seed says "unchanged". Where it cannot match the member
             // already read, let core compare both copies instead. A later
             // hand import must reach reconcile, not a blind download.
-            if let manifest {
-                guard let entry = manifest.entry(at: file.path), entry.isMember,
-                      LampSyncConditionalWrite.namesSameRevision(entry.revision, revision) else { continue }
-            }
+            guard let entry = manifest.entry(at: file.path), entry.isMember,
+                  LampSyncConditionalWrite.namesSameRevision(entry.revision, revision) else { continue }
             records.recordInstall(file.path, in: source, revision: revision, digest: file.digest)
         }
         for (path, revision) in seeds where records.record(path, in: source) == nil {

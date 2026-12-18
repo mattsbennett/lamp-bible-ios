@@ -436,13 +436,14 @@ struct PersonalConversion {
         try await join(rows, into: library, backup: backup)
         try hook(.joined)
 
+        let history = try importHistory(for: exports)
         for index in exports.indices {
             try Task.checkCancellation()
             guard exports[index].result.differences[.refused] == nil else { continue }
             let id = LampExactID(exports[index].module.id)
             exports[index].renamedAt = LampSyncEditableModules.renameTime(dates[id])
             do {
-                try await stage(&exports[index], in: library)
+                try await stage(&exports[index], in: library, history: history[id] ?? ImportHistory())
                 try hook(.staged(exports[index].module.id))
             } catch LampLibraryError.unsafeModuleIdentifier, LampLibraryError.reservedModuleIdentifier,
                     LampLibraryError.invalidPersonalContent("Add devotional content before saving.") {
@@ -563,7 +564,54 @@ struct PersonalConversion {
         return Cloud(file: file, before: try unpack(file, to: before), keys: Set(keys))
     }
 
-    private func stage(_ export: inout Export, in library: LampLibrary) async throws {
+    private struct ImportHistory {
+        var records = LampSyncFileRecords()
+        var removedHere: [String: Int64] = [:]
+    }
+
+    // Read both tables once, before any planning seeds. Match bytes before
+    // handing core a String-keyed dictionary for just this module.
+    private func importHistory(for exports: [Export]) throws -> [LampExactID: ImportHistory] {
+        var paths: [Data: (id: LampExactID, path: String)] = [:]
+        for export in exports where export.role == .editable {
+            let module = export.module
+            let path = try LampSyncFolderLayout.modulePath(kind: .init(module.type), moduleID: module.id)
+            let target = (LampExactID(module.id), path)
+            paths[Data(path.utf8)] = target
+            if module.type == .devotional, let old = LampSyncFolderLayout.formatThreePath(ofFormatFour: path) {
+                paths[Data(old.utf8)] = target
+            }
+        }
+        guard !paths.isEmpty else { return [:] }
+        return try database.read { db in
+            var history: [LampExactID: ImportHistory] = [:]
+            let rows = try Row.fetchCursor(db, sql: """
+                SELECT source, CAST(path AS BLOB) AS path, uploaded_digest FROM sync_file_records
+                """)
+            while let row = try rows.next() {
+                try Task.checkCancellation()
+                let key: Data = row["path"]
+                guard let (id, path) = paths[key] else { continue }
+                let source: String = row["source"]
+                // A format-4 record supersedes the old path at that source.
+                if !key.elementsEqual(path.utf8), history[id]?.records.record(path, in: source) != nil { continue }
+                history[id, default: .init()].records.sources[source, default: .init()].files[path] =
+                    .init(uploadedDigest: row["uploaded_digest"])
+            }
+            let removals = try Row.fetchCursor(db, sql: """
+                SELECT CAST(path AS BLOB) AS path, at FROM sync_pending_manifest_changes WHERE change = 'delete'
+                """)
+            while let row = try removals.next() {
+                try Task.checkCancellation()
+                guard let (id, path) = paths[row["path"]] else { continue }
+                let stamp: Int64 = row["at"]
+                history[id, default: .init()].removedHere[path] = max(stamp, history[id]?.removedHere[path] ?? stamp)
+            }
+            return history
+        }
+    }
+
+    private func stage(_ export: inout Export, in library: LampLibrary, history: ImportHistory) async throws {
         let module = export.module
         for picture in export.pictures {
             try Task.checkCancellation()
@@ -588,7 +636,10 @@ struct PersonalConversion {
                 author: module.author, version: module.version, id: module.id, renamedAt: export.renamedAt
             )
             try Task.checkCancellation()
-            try await library.importEditableModule(from: export.file, forSync: true, firstConversion: true)
+            try await library.importEditableModule(
+                from: export.file, forSync: true, firstConversion: true,
+                records: history.records, removedHere: history.removedHere
+            )
         } else if module.type == .notes {
             _ = try await library.importNotesForSync(from: export.file, firstConversion: true)
         } else {
