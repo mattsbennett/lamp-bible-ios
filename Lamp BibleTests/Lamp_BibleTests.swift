@@ -5475,6 +5475,548 @@ final class SettledLibraryPassTests: XCTestCase {
         try store.syncFileRecord(source: UserModulesFixture.source, path: "Notes/study.lamp")
     }
 
+    @concurrent private func studyFile(
+        in store: ModuleDatabase, id: String = "study", verse: Int = 1_001_001
+    ) async throws -> URL {
+        let peer = LampLibrary(rootURL: store.documentsURL.appendingPathComponent("Peer"))
+        try await peer.createEditableModule(kind: .notes, name: "Study", id: id, renamedAt: 1_000)
+        try await peer.setPersonalVerseNote(reference: verse, moduleID: id, content: "Study note")
+        let file = store.documentsURL.appendingPathComponent(id + ".lamp")
+        try await peer.editableModuleArchive(id: id).write(to: file)
+        return file
+    }
+
+    func testDownloadedNotesBecomeEditableOnTheNextPassThenSettle() async throws {
+        let (store, server, pass) = try await settledNotes()
+        let file = try await studyFile(in: store)
+        try await put(Data(contentsOf: file), at: studyPath, on: server)
+        let arrival = try await synced(pass)
+        XCTAssertEqual(arrival.broughtDown, [studyPath])
+        let library = store.phone.library
+        let before = try await library.editableModule(id: "study")
+        XCTAssertNil(before)
+        XCTAssertTrue(store.phone.installedModuleFiles?.contains { $0.module.id == "study" } == true)
+        _ = try await synced(pass)
+        XCTAssertEqual(store.phone.editableNotes?.map(\.id), ["study"])
+        XCTAssertFalse(store.phone.installedModuleFiles?.contains { $0.module.id == "study" } == true)
+        let rows = try await library.verseNotes(moduleID: "study")
+        XCTAssertEqual(rows.map(\.content), ["Study note"])
+        try await quiet(pass, server)
+    }
+
+    func testDownloadedNotesDeletedBeforeAdoptionNeedNoRescue() async throws {
+        let (notices, saved) = try await deletionBeforeAdoption { store, verse in
+            let file = try await studyFile(in: store, verse: verse)
+            return try Data(contentsOf: file)
+        }
+        XCTAssertEqual(notices, [])
+        XCTAssertEqual(saved.map(\.content), [])
+    }
+
+    func testPhoneDownloadDeletedBeforeAdoptionNeedsNoRescue() async throws {
+        let (notices, saved) = try await deletionBeforeAdoption { _, verse in
+            // A phone that hasn't claimed notes exports without renamed_at.
+            try await Task.detached {
+                let entry = NoteEntry(id: NoteEntry.panelID(moduleId: "study", verseId: verse),
+                                      moduleId: "study", verseId: verse, content: "Study note",
+                                      lastModified: 1_730_000_010)
+                return try ModuleSyncManager.notesArchive([entry], moduleID: "study", name: "Study")
+            }.value
+        }
+        XCTExpectFailure("Core needs to agree on adoption of a download or skip adoption of a tombstoned path.") {
+            XCTAssertEqual(notices, [])
+            XCTAssertEqual(saved.map(\.content), [])
+        }
+    }
+
+    private func deletionBeforeAdoption(
+        archive: (ModuleDatabase, Int) async throws -> Data
+    ) async throws -> ([LampRescueNotice], [LampVerseNote]) {
+        let (store, server, pass) = try await settledNotes()
+        let library = store.phone.library
+        let verse = 1_001_012 // No fixture note at this verse in My Notes.
+        let bytes = try await archive(store, verse)
+        try await put(bytes, at: studyPath, on: server)
+        let arrival = try await synced(pass)
+        XCTAssertEqual(arrival.broughtDown, [studyPath])
+        let before = try await library.editableModule(id: "study")
+        XCTAssertNil(before)
+        XCTAssertTrue(store.phone.installedModuleFiles?.contains { $0.module.id == "study" } == true)
+        let recorded = try await studyRecord(store)
+        XCTAssertEqual(recorded?.uploadedDigest, LibrarySyncPass.digest(bytes))
+
+        try await removeStudyElsewhere(server, pass)
+        let report = try await synced(pass)
+        XCTAssertEqual(report.deletedHere, [studyPath])
+        let notices = try await library.pendingRescueNotices()
+        let saved = try await library.verseNotes(reference: verse)
+        return (notices, saved)
+    }
+
+    func testAdoptedPickPublishesPresenceWithItsModule() async throws {
+        let (store, server, pass) = try await settledNotes()
+        let file = try await studyFile(in: store)
+        let key = "study:1001001"
+        var ledger = LampPersonalDeletionLedger()
+        ledger.recordDeletion(.note, key, at: 4_000_000_000_000)
+        let incoming = try ledger.encoded()
+        _ = try await LampSyncSettingsStore.update(in: pass.storage) { $0.personalDeletions = incoming }
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 4_000_000_001)],
+                                              ofItemAtPath: file.path)
+        try await store.phone.library.installReporting(from: file, dating: .keepSourceDate)
+        let report = try await synced(pass)
+        XCTAssertTrue(report.sent.contains(studyPath))
+        let written = await server.file(LampSyncSettingsStore.path)
+        let bundle = try LampSyncSettingsBundle.decode(XCTUnwrap(written).data)
+        let merged = LampSyncBundleLedgers.personalDeletions(in: bundle)
+        XCTAssertEqual(merged?.entry(.note, key)?.presentSince, 4_000_000_001_000)
+    }
+
+    @concurrent func testReadOnlyHandImportCancelsItsOwnQueuedRemoval() async throws {
+        let store = try await emptyClaimedNotes()
+        let file = store.documentsURL.appendingPathComponent("study.lamp")
+        try UserModulesFixture.readOnlyNotes(id: "study").write(to: file)
+        let source = UserModulesFixture.source
+        try store.recordSyncLocalDeletion(source: source, path: "Notes/study.lamp", milliseconds: 1)
+        let manager = ModuleSyncManager.forPass(in: store)
+        try await manager.importModuleFromFile(url: file, moduleType: .notes)
+        XCTAssertEqual(try store.registry.getModule(id: "study")?.isEditable, false)
+        XCTAssertTrue(try store.pendingManifestChanges(source: source).isEmpty)
+    }
+
+    @concurrent func testReadOnlyHandImportSucceedsAndCancelsRemovalWhenAdoptionThrows() async throws {
+        let store = try await emptyClaimedNotes()
+        let file = store.documentsURL.appendingPathComponent("study.lamp")
+        try UserModulesFixture.readOnlyNotes(id: "study").write(to: file)
+        let source = UserModulesFixture.source
+        try store.recordSyncLocalDeletion(source: source, path: "Notes/study.lamp", milliseconds: 1)
+        let manager = ModuleSyncManager.forPass(in: store)
+        try await ModuleDatabase.$beforeNotesAdoption.withValue({ throw CocoaError(.fileReadNoPermission) }) {
+            try await manager.importModuleFromFile(url: file, moduleType: .notes)
+        }
+        XCTAssertEqual(try store.registry.getModule(id: "study")?.isEditable, false)
+        XCTAssertTrue(try store.pendingManifestChanges(source: source).isEmpty)
+    }
+
+    nonisolated private func refuseQueueClear(in store: ModuleDatabase) throws {
+        try store.write { db in
+            try db.execute(sql: """
+                CREATE TRIGGER refuse_clear BEFORE DELETE ON sync_pending_manifest_changes
+                BEGIN SELECT RAISE(ABORT, 'cannot clear'); END
+                """)
+        }
+    }
+
+    @concurrent func testFailedQueueClearStillAdoptsHandImport() async throws {
+        let store = try await emptyClaimedNotes()
+        let file = try await studyFile(in: store)
+        let source = UserModulesFixture.source
+        try store.recordSyncLocalDeletion(source: source, path: "Notes/study.lamp", milliseconds: 1)
+        try refuseQueueClear(in: store)
+        try await ModuleSyncManager.forPass(in: store).importModuleFromFile(url: file, moduleType: .notes)
+        XCTAssertEqual(try store.pendingManifestChanges(source: source).map(\.at), [1])
+        XCTAssertEqual(try store.registry.getModule(id: "study")?.isEditable, true)
+    }
+
+    @concurrent func testReadOnlyPickKeepsRemovalQueuedAfterPick() async throws {
+        let store = try await emptyClaimedNotes()
+        try await installStudyArchive(in: store)
+        let source = UserModulesFixture.source
+        let path = "Notes/study.lamp"
+        let picked: Int64 = 1_730_000_000_000
+        try store.recordSyncLocalDeletion(source: source, path: path, milliseconds: picked + 1)
+        try store.recordSyncLocalDeletion(source: UserModulesFixture.otherSource, path: path, milliseconds: picked - 1)
+        try await store.adoptInstalledNotes(source: source)
+        XCTAssertEqual(try store.pendingManifestChanges(source: source).map(\.at), [picked + 1])
+        XCTAssertTrue(try store.pendingManifestChanges(source: UserModulesFixture.otherSource).isEmpty)
+    }
+
+    @concurrent func testNotesSnapshotSkipsVanishedPick() async throws {
+        let store = try await emptyClaimedNotes()
+        try await installStudyArchive(in: store)
+        let source = UserModulesFixture.source
+        let path = "Notes/study.lamp"
+        try store.recordSyncLocalDeletion(source: source, path: path, milliseconds: 1)
+        let snapshot = try await ModuleDatabase.$beforeNotesStat.withValue({ url in
+            try FileManager.default.removeItem(at: url)
+        }) {
+            try await store.notesSnapshot().notes
+        }
+        XCTAssertEqual(snapshot.removals.map(\.path), [path])
+        let files = try await store.phone.library.installedModuleFiles()
+        XCTAssertTrue(files.isEmpty)
+    }
+
+    @concurrent func testReadOnlyImportRetriesFailedCancellationBeforePlanning() async throws {
+        let store = try await emptyClaimedNotes()
+        let file = store.documentsURL.appendingPathComponent("study.lamp")
+        try UserModulesFixture.readOnlyNotes(id: "study").write(to: file)
+        let source = UserModulesFixture.source
+        let path = "Notes/study.lamp"
+        try store.recordSyncLocalDeletion(source: source, path: path, milliseconds: 1)
+        try refuseQueueClear(in: store)
+        try await ModuleSyncManager.forPass(in: store).importModuleFromFile(url: file, moduleType: .notes)
+        XCTAssertEqual(try store.pendingManifestChanges(source: source).map(\.path), [path])
+        try store.write { try $0.execute(sql: "DROP TRIGGER refuse_clear") }
+        let gathered = try await gatherInstalledNotes(store)
+        XCTAssertNil(gathered.deletedLocally[path])
+        XCTAssertTrue(gathered.local.contains { $0.path == path })
+        XCTAssertTrue(try store.pendingManifestChanges(source: source).isEmpty)
+    }
+
+    @concurrent func testReadOnlyDownloadDoesNotCancelQueuedRemoval() async throws {
+        let store = try await emptyClaimedNotes()
+        let file = store.documentsURL.appendingPathComponent("study.lamp")
+        try UserModulesFixture.readOnlyNotes(id: "study").write(to: file)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 0)],
+                                              ofItemAtPath: file.path)
+        let source = UserModulesFixture.source
+        let path = "Notes/study.lamp"
+        try store.recordSyncLocalDeletion(source: source, path: path, milliseconds: 1)
+        try await store.phone.library.installReporting(from: file, dating: .keepSourceDate)
+        try await store.adoptInstalledNotes(source: source)
+        XCTAssertEqual(try store.pendingManifestChanges(source: source).map(\.path), [path])
+    }
+
+    @concurrent func testCancelledNotesRemovalDoesNotSaveItsProvisionalRevision() async throws {
+        let store = try await emptyClaimedNotes()
+        let path = "Notes/study.lamp"
+        let source = UserModulesFixture.source
+        var held = LampSyncFileRecords()
+        held.recordInstall(path, in: source, revision: "held", digest: "sent")
+        try store.saveLibraryRecords(held, source: source)
+        try store.recordSyncLocalDeletion(source: source, path: path, milliseconds: 1)
+        let side = PhonePassLibrary(storage: LibraryServerStorage(server: LibraryServer()),
+                                    source: source, deviceName: "Fixture", database: store)
+        addTeardownBlock { await side.cleanUp() }
+        let records = try await side.seeded(side.recordsForPass())
+        XCTAssertEqual(records.record(path, in: source)?.installedRevision, "held")
+        try store.clearPendingManifestChanges(store.pendingManifestChanges(source: source))
+        _ = try await side.saveRecords(records, settled: [])
+        XCTAssertNil(try store.syncFileRecord(source: source, path: path))
+        var replaced = records
+        replaced.recordInstall(path, in: source, revision: "new", digest: "download")
+        _ = try await side.saveRecords(replaced, settled: [path])
+        XCTAssertEqual(try store.syncFileRecord(source: source, path: path)?.uploadedDigest, "download")
+    }
+
+    @concurrent func testClaimedNotesRemovalQueuesAndSchedulesOnlyForAnActiveEndpoint() async throws {
+        let endpoint = WebDAVModuleStorage(baseURL: URL(string: "https://nas.example/lamp/")!,
+                                           username: "reader", password: nil)
+        let source = endpoint.librarySource
+        let path = "Notes/study.lamp"
+        for active in [false, true] {
+            let store = try await emptyClaimedNotes()
+            for provider in [source, UserModulesFixture.otherSource] {
+                var records = LampSyncFileRecords()
+                records.recordInstall(path, in: provider, revision: "held", digest: "sent")
+                try store.saveLibraryRecords(records, source: provider)
+            }
+            let scheduled = OSAllocatedUnfairLock(initialState: [String]())
+            await ModuleSyncManager.forPass(in: store).removeFromLibrary(
+                type: .notes, moduleId: "study", storage: endpoint, removalStamp: 1234,
+                inUse: { _ in active }, schedule: { endpoint in
+                    scheduled.withLock { $0.append(endpoint.librarySource) }
+                }
+            )
+            XCTAssertEqual(try store.syncSources(recording: path), [])
+            XCTAssertEqual(try store.pendingManifestChanges(source: source).map(\.at), active ? [1234] : [])
+            XCTAssertTrue(try store.pendingManifestChanges(source: UserModulesFixture.otherSource).isEmpty)
+            XCTAssertEqual(scheduled.withLock { $0 }, active ? [source] : [])
+        }
+    }
+
+    func testQueuedNotesRemovalOutlastsLaterManifestTimeForSameRevision() async throws {
+        let (store, server, pass) = try await studyFixture()
+        _ = try await synced(pass)
+        let path = studyPath
+        let revision = await server.file(path)?.revision
+        _ = try await LampSyncSettingsStore.update(in: pass.storage) { bundle in
+            bundle.manifest = try bundle.manifest.recordingWrite(
+                path, revision: revision, replacing: revision, at: 4_000_000_000_000
+            )
+        }
+        let manager = ModuleSyncManager.forPass(in: store)
+        let target = ModuleDeletion(type: .notes, moduleID: "study", name: "Study")
+        try await target.perform(in: store, removedID: { id, stamp in
+            await manager.recordNotesRemoval(moduleId: id, source: pass.source, stamp: stamp)
+        })
+        let report = try await synced(pass)
+        XCTAssertEqual(report.deletionsSent, [path])
+        XCTAssertEqual(report.broughtDown, [])
+        try await quiet(pass, server)
+    }
+
+    func testHandImportAdoptsNotesUnderPassGate() async throws {
+        let store = try await emptyClaimedNotes()
+        let manager = ModuleSyncManager.forPass(in: store)
+        let file = try await studyFile(in: store)
+        try await LampLibrary.$beforeRemovingAdoptedInstall.withValue({ _ in
+            XCTAssertTrue(manager.isSyncing)
+        }) {
+            try await manager.importModuleFromFile(url: file, moduleType: .notes)
+        }
+        XCTAssertFalse(manager.isSyncing)
+        XCTAssertEqual(store.phone.editableNotes?.map(\.id), ["study"])
+        XCTAssertEqual(store.phone.installedModuleFiles?.count, 0)
+    }
+
+    func testSyncOffLaunchAdoptsNotesUnderPassGate() async throws {
+        let store = try await emptyClaimedNotes()
+        let file = try await studyFile(in: store)
+        try await store.phone.library.install(from: file)
+        let manager = ModuleSyncManager.forPass(in: store)
+        let job = LibraryConversion(database: store, phone: store.phone,
+            support: store.documentsURL.appendingPathComponent("Support"), kinds: [.notes], isSyncOff: { true })
+        await LampLibrary.$beforeRemovingAdoptedInstall.withValue({ _ in
+            XCTAssertTrue(manager.isSyncing)
+        }) {
+            await job.runAtLaunch(manager: manager) {}
+        }
+        XCTAssertFalse(manager.isSyncing)
+        XCTAssertEqual(store.phone.editableNotes?.map(\.id), ["study"])
+    }
+
+    @concurrent func testUnclaimedNotesNeverAdopt() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let file = try await studyFile(in: store)
+        try await store.phone.library.install(from: file)
+        // The launch guard must stop even the snapshot read. The pass
+        // overload must independently refuse an already supplied snapshot.
+        try await ModuleDatabase.$beforeNotesListing.withValue({
+            XCTFail("Unclaimed launch read the notes snapshot")
+        }) {
+            try await store.adoptInstalledNotes()
+        }
+        let adopted = try await store.adoptInstalledNotes(NotesSyncSnapshot(), source: UserModulesFixture.source)
+        XCTAssertFalse(adopted)
+        let gathered = try await gatherInstalledNotes(store)
+        XCTAssertNil(gathered.moduleDigestsByPath)
+        let installed = try await store.phone.library.installedModules()
+        XCTAssertEqual(installed.map(\.id), ["study"])
+        let editable = try await store.phone.library.editableModules(kind: .notes)
+        XCTAssertTrue(editable.isEmpty)
+    }
+
+    @concurrent func testAdoptionReportsTheLegacyMyNotesHolderOnTheModule() async throws {
+        let store = try await emptyClaimedNotes()
+        let library = store.phone.library
+        let file = try await studyFile(in: store)
+        try await library.install(from: file)
+        try await library.saveVerseNote(LampVerseNote(
+            id: "study:1001001", moduleID: LampPersonalModule.notes.id, reference: 1_001_001, content: "Legacy"
+        ))
+        try await store.adoptInstalledNotes()
+        let module = try XCTUnwrap(store.registry.getModule(id: "study"))
+        XCTAssertTrue(module.isEditable)
+        let held = try await library.itemsHeldElsewhere(moduleID: "study")
+        XCTAssertEqual(held.map(\.key), ["study:1001001"])
+        XCTAssertEqual(held.first?.holder.moduleID, LampPersonalModule.notes.id)
+        let caption = await DisplayModule.heldNotesCaption(for: module, in: store)
+        XCTAssertEqual(caption, "1 note stayed in My Notes")
+        let mine = try await library.verseNotes(reference: 1_001_001)
+        let theirs = try await library.verseNotes(moduleID: "study")
+        XCTAssertEqual(mine.map(\.content), ["Legacy"])
+        XCTAssertTrue(theirs.isEmpty)
+    }
+
+    @concurrent func testNotesAdoptionRefreshesRegistryAndCancelsOnlyItsRemoval() async throws {
+        let store = try await emptyClaimedNotes()
+        let file = try await studyFile(in: store)
+        try await store.phone.library.install(from: file)
+        try await store.phone.load()
+        let source = UserModulesFixture.source
+        let other = UserModulesFixture.otherSource
+        let path = "Notes/study.lamp"
+        try store.recordSyncLocalDeletion(source: source, path: path, milliseconds: 1)
+        try store.recordSyncLocalDeletion(source: source, path: "Notes/Study.lamp", milliseconds: 1)
+        try store.recordSyncLocalDeletion(source: other, path: path, milliseconds: 1)
+        try await LampLibrary.$beforeRemovingAdoptedInstall.withValue({ _ in
+            try store.recordSyncLocalDeletion(source: other, path: path, milliseconds: 2)
+        }) {
+            try await store.adoptInstalledNotes(source: source)
+        }
+        XCTAssertEqual(try store.registry.getAllModules(type: .notes).map(\.id),
+                       [LampSyncLocalDeletion.notesCollectionID, "study"])
+        XCTAssertEqual(try store.pendingManifestChanges(source: source).map(\.path), ["Notes/Study.lamp"])
+        XCTAssertEqual(try store.pendingManifestChanges(source: other).map(\.at), [2])
+        XCTAssertTrue(try store.phone.installedModules().isEmpty)
+    }
+
+    @concurrent func testAdoptionCancelsOnlyTheByteExactRemoval() async throws {
+        let store = try await emptyClaimedNotes()
+        let id = "caf\u{e9}"
+        let path = try LampSyncFolderLayout.modulePath(kind: .notes, moduleID: id)
+        let twin = try LampSyncFolderLayout.modulePath(kind: .notes, moduleID: "cafe\u{301}")
+        let source = UserModulesFixture.source
+        let file = try await studyFile(in: store, id: id)
+        try await store.phone.library.install(from: file)
+        for removal in [path, twin] {
+            try store.recordSyncLocalDeletion(source: source, path: removal, milliseconds: 1)
+        }
+        try await store.adoptInstalledNotes(source: source)
+        let queued = try store.pendingManifestChanges(source: source)
+        XCTAssertEqual(queued.map { LampExactID($0.path) }, [LampExactID(twin)])
+    }
+
+    @concurrent func testAdoptionCancelsRemovalEvenWhenInstallCleanupIsPending() async throws {
+        let store = try await emptyClaimedNotes()
+        let file = try await studyFile(in: store)
+        let source = UserModulesFixture.source
+        try store.recordSyncLocalDeletion(source: source, path: "Notes/study.lamp", milliseconds: 1)
+        try await store.phone.library.install(from: file)
+        try await LampLibrary.$beforeRemovingAdoptedInstall.withValue({ _ in
+            throw CocoaError(.fileWriteNoPermission)
+        }) {
+            try await store.adoptInstalledNotes(source: source)
+        }
+        XCTAssertEqual(store.phone.editableNotes?.map(\.id), ["study"])
+        XCTAssertEqual(try store.phone.installedModules().map(\.module.id), ["study"])
+        XCTAssertTrue(try store.pendingManifestChanges(source: source).isEmpty)
+    }
+
+    @concurrent func testOnlyExactRepickAfterRemovalOverridesItemDeletion() async throws {
+        let id = "caf\u{e9}"
+        let path = try LampSyncFolderLayout.modulePath(kind: .notes, moduleID: id)
+        let twin = try LampSyncFolderLayout.modulePath(kind: .notes, moduleID: "cafe\u{301}")
+        for (picked, removed, erased) in [(true, path, false), (true, twin, false), (false, path, false), (true, twin, true)] {
+            let store = try await emptyClaimedNotes()
+            let library = store.phone.library
+            let file = try await studyFile(in: store, id: id)
+            let digest = try LampSyncContentRevision.digest(forFileAt: file)
+            var ledger = LampPersonalDeletionLedger()
+            ledger.recordDeletion(.note, "\(id):1001001", at: 4_000_000_000_000)
+            try await library.mergePersonalDeletionLedger(ledger)
+            let source = UserModulesFixture.source
+            let other = UserModulesFixture.otherSource
+            var records = LampSyncFileRecords()
+            records.recordInstall(path, in: other, revision: "agreed", digest: digest)
+            try store.saveLibraryRecords(records, source: other)
+            try store.recordSyncLocalDeletion(source: source, path: removed, milliseconds: 1)
+            if erased {
+                let db = try DatabaseQueue(path: library.rootURL.appendingPathComponent("UserData.sqlite").path)
+                try await db.write { try $0.execute(sql: "INSERT INTO pending_erasure (path) VALUES (?)", arguments: [path]) }
+            }
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: picked ? 4_000_000_001 : 0)],
+                                                  ofItemAtPath: file.path)
+            try await library.installReporting(from: file, dating: .keepSourceDate)
+            try await store.adoptInstalledNotes(source: source)
+            let rows = try await library.verseNotes(moduleID: id)
+            XCTAssertEqual(rows.map(\.content), picked && (erased || LampExactID.same(removed, path)) ? ["Study note"] : [])
+            let queued = try store.pendingManifestChanges(source: source)
+            XCTAssertEqual(queued.map { LampExactID($0.path) }, LampExactID.same(removed, path) ? [] : [LampExactID(twin)])
+        }
+    }
+
+    @concurrent func testRestoredEditableNotesCancelQueuedRemovalBeforeGather() async throws {
+        let store = try await emptyClaimedNotes()
+        let peer = LampLibrary(rootURL: store.documentsURL.appendingPathComponent("Peer"))
+        let backup = store.documentsURL.appendingPathComponent("Backup")
+        try await peer.createEditableModule(kind: .notes, name: "Study", id: "study")
+        try await peer.setPersonalVerseNote(reference: 1_001_001, moduleID: "study", content: "Restored")
+        try await peer.exportPortableBackup(to: backup)
+        let source = UserModulesFixture.source
+        try store.recordSyncLocalDeletion(source: source, path: "Notes/study.lamp", milliseconds: 1)
+        try await store.phone.library.restorePortableBackup(from: backup)
+        let gathered = try await gatherInstalledNotes(store)
+        XCTAssertTrue(gathered.local.contains { $0.path == "Notes/study.lamp" })
+        XCTAssertNil(gathered.deletedLocally["Notes/study.lamp"])
+        XCTAssertTrue(try store.pendingManifestChanges(source: source).isEmpty)
+    }
+
+    func testActiveNotesAgreementAlonePreventsRescue() async throws {
+        let (store, server, pass) = try await studyFixture()
+        let library = store.phone.library
+        try await library.setPersonalVerseNote(reference: 1_001_012, moduleID: "study", content: "Sent")
+        _ = try await synced(pass)
+        _ = try await studyAgreement(store, clear: true)
+        let recorded = try await studyRecord(store)
+        let digest = try XCTUnwrap(recorded?.uploadedDigest)
+        let files = try await gatherInstalledNotes(store)
+        XCTAssertEqual(files.moduleDigestsByPath?[LampExactID(studyPath)], [digest])
+        try await removeStudyElsewhere(server, pass)
+        let report = try await synced(pass)
+        XCTAssertEqual(report.deletedHere, [studyPath])
+        let notices = try await library.pendingRescueNotices()
+        XCTAssertTrue(notices.isEmpty)
+    }
+
+    func testEmptyNotesAgreementMapExcludesProvisionalRecords() async throws {
+        let store = try await emptyClaimedNotes()
+        let library = store.phone.library
+        try await library.createEditableModule(kind: .notes, name: "Study", id: "study")
+        try await library.setPersonalVerseNote(reference: 1_001_012, moduleID: "study", content: "Offline")
+        let side = PhonePassLibrary(storage: LibraryServerStorage(server: LibraryServer()),
+                                    source: UserModulesFixture.source, deviceName: "Fixture", database: store)
+        addTeardownBlock { await side.cleanUp() }
+        var records = try await side.recordsForPass()
+        let digest = try await LampSyncContentRevision.digest(for: library.editableModuleArchive(id: "study"))
+        records.recordInstall(studyPath, in: UserModulesFixture.source, revision: "seed", digest: digest)
+        _ = await side.seeded(records)
+        let gathered = try await side.gather()
+        XCTAssertEqual(gathered.moduleDigestsByPath, [:])
+        try await side.deleteLocally(studyPath, agreedDigest: nil, moduleExportAgreed: false)
+        let notices = try await library.pendingRescueNotices()
+        XCTAssertEqual(notices.flatMap(\.noteReferences), [1_001_012])
+    }
+
+    func testRemoteNotesRemovalDropsEveryEndpointsRecord() async throws {
+        let (store, server, pass) = try await studyFixture()
+        _ = try await synced(pass)
+        let path = studyPath
+        try await Task.detached {
+            let other = UserModulesFixture.otherSource
+            var records = LampSyncFileRecords()
+            records.recordInstall(path, in: other, revision: "peer", digest: "old")
+            try store.saveLibraryRecords(records, source: other)
+        }.value
+        try await removeStudyElsewhere(server, pass)
+        let report = try await synced(pass)
+        XCTAssertEqual(report.deletedHere, [path])
+        let next = try await gatherInstalledNotes(store)
+        XCTAssertNil(next.moduleDigestsByPath?[LampExactID(path)])
+        let sources = try await Task.detached { try store.syncSources(recording: path) }.value
+        XCTAssertEqual(sources, [])
+    }
+
+    @concurrent func testPhoneAloneQueuesCoreRemovalStampAheadOfClock() async throws {
+        let store = try await emptyClaimedNotes()
+        let library = store.phone.library
+        let future: Int64 = 4_000_000_000_000
+        try await library.createEditableModule(kind: .notes, name: "Study", id: "study", renamedAt: future)
+        let source = UserModulesFixture.source
+        let path = "Notes/study.lamp"
+        for endpoint in [source, UserModulesFixture.otherSource] {
+            var records = LampSyncFileRecords()
+            records.recordInstall(path, in: endpoint, revision: "held", digest: "sent")
+            try store.saveLibraryRecords(records, source: endpoint)
+        }
+        let manager = ModuleSyncManager.forPass(in: store)
+        let target = ModuleDeletion(type: .notes, moduleID: "study", name: "Study")
+        try await target.perform(in: store, removedID: { id, stamp in
+            await manager.recordNotesRemoval(moduleId: id, source: source, stamp: stamp)
+        })
+        let queued = try store.pendingManifestChanges(source: source)
+        XCTAssertEqual(queued.map(\.at), [future + 1])
+        XCTAssertEqual(queued.first?.revision, "held")
+        XCTAssertEqual(try store.syncSources(recording: path), [])
+        XCTAssertTrue(LampSyncRemovedModules.load(fromLibraryAt: library.rootURL).removedAt.isEmpty)
+    }
+
+    @concurrent func testRefusedNotesCollectionPathQueuesNothing() async throws {
+        let store = try await emptyClaimedNotes()
+        let source = UserModulesFixture.source
+        let id = LampSyncLocalDeletion.notesCollectionID
+        let path = try LampSyncFolderLayout.modulePath(kind: .notes, moduleID: id)
+        var records = LampSyncFileRecords()
+        records.recordInstall(path, in: source, revision: "mine", digest: "sent")
+        try store.saveLibraryRecords(records, source: source)
+        let manager = ModuleSyncManager.forPass(in: store)
+        await manager.recordNotesRemoval(moduleId: id, source: source, stamp: 1234)
+        XCTAssertTrue(try store.pendingManifestChanges(source: source).isEmpty)
+        XCTAssertEqual(try store.syncSources(recording: path), [source])
+    }
+
     func testInstalledNotesArchiveLifecycle() async throws {
         let (store, server, pass) = try await settledNotes()
         func listed() throws -> Bool {
@@ -5488,6 +6030,20 @@ final class SettledLibraryPassTests: XCTestCase {
         XCTAssertEqual(first.broughtDown, [studyPath])
         XCTAssertTrue(try listed())
         try await quiet(pass, server)
+
+        XCTAssertTrue(try listed())
+        let notes = NotesStore(database: store, manager: .forPass(in: store))
+        let scope = NotesScope(moduleId: "study", book: 1, chapter: 1)
+        let pane = NotesPane()
+        let loaded = await pane.loadNote(scope, store: notes)
+        XCTAssertTrue(loaded)
+        XCTAssertTrue(pane.load.isReadOnly)
+        do {
+            try await notes.saveChapter([.verse(1, content: "Change")], base: [], in: scope)
+            XCTFail("An installed read-only archive accepted a save")
+        } catch ModuleSyncError.moduleNotEditable(let id) {
+            XCTAssertEqual(id, "study")
+        }
 
         try await removeStudyElsewhere(server, pass)
         let removal = try await synced(pass)
@@ -5721,12 +6277,10 @@ final class SettledLibraryPassTests: XCTestCase {
         let (store, server, pass) = try await studyFixture()
         _ = try await synced(pass)
         let target = ModuleDeletion(type: .notes, moduleID: "study", name: "Study")
-        try await target.perform(in: store) {
-            await Task.detached {
-                ModuleSyncManager.recordModuleRemoval(type: .notes, moduleId: "study",
-                                                     source: UserModulesFixture.source, database: store)
-            }.value
-        }
+        let manager = ModuleSyncManager.forPass(in: store)
+        try await target.perform(in: store, removedID: { id, stamp in
+            await manager.recordNotesRemoval(moduleId: id, source: pass.source, stamp: stamp)
+        })
         let source = UserModulesFixture.source
         let queued = try await Task.detached { try store.pendingManifestChanges(source: source) }.value
         XCTAssertEqual(queued.map(\.path), [studyPath])
@@ -5895,12 +6449,10 @@ final class SettledLibraryPassTests: XCTestCase {
         _ = try await synced(pass)
         let revision = await server.file(studyPath)?.revision
         let target = ModuleDeletion(type: .notes, moduleID: "study", name: "Study")
-        try await target.perform(in: store) {
-            await Task.detached {
-                ModuleSyncManager.recordModuleRemoval(type: target.type, moduleId: target.moduleID,
-                                                     source: UserModulesFixture.source, database: store)
-            }.value
-        }
+        let manager = ModuleSyncManager.forPass(in: store)
+        try await target.perform(in: store, removedID: { id, stamp in
+            await manager.recordNotesRemoval(moduleId: id, source: pass.source, stamp: stamp)
+        })
         XCTAssertEqual(store.phone.editableNotes, [])
         let queued = try await Task.detached { try store.pendingManifestChanges(source: UserModulesFixture.source) }.value
         XCTAssertEqual(queued.filter { $0.change == .delete }.map(\.path), [studyPath])
@@ -5986,6 +6538,8 @@ final class SettledLibraryPassTests: XCTestCase {
         _ = await side.seeded(records)
         let gathered = try await side.gather()
         XCTAssertEqual(gathered.local.first { LampExactID.same($0.path, path) }?.digest, digest)
+        XCTAssertNil(gathered.moduleDigestsByPath?[LampExactID(path)])
+        XCTAssertEqual(gathered.moduleDigestsByPath?[LampExactID(twin)], [digest])
         try await side.deleteLocally(path, agreedDigest: nil, moduleExportAgreed: false)
         let notices = try await library.pendingRescueNotices()
         XCTAssertEqual(notices.flatMap(\.noteReferences), [1_001_012])
@@ -6262,6 +6816,93 @@ final class SettledLibraryPassTests: XCTestCase {
         let writes = await server.writes
         XCTAssertTrue(writes.contains(verbs))
         try await checkPublishedVerbs(server, references: [1_001_004, 1_001_005])
+    }
+
+    func testNotesPreparationPropagatesCancellation() async throws {
+        let store = try await emptyClaimedNotes()
+        do {
+            _ = try await ModuleDatabase.$beforeNotesAdoption.withValue({ throw CancellationError() }) {
+                try await gatherInstalledNotes(store)
+            }
+            XCTFail("Cancellation became a notes refusal")
+        } catch is CancellationError {}
+    }
+
+    func testNotesPreparationPropagatesMainThreadError() async throws {
+        let store = try await emptyClaimedNotes()
+        do {
+            _ = try await ModuleDatabase.$beforeNotesListing.withValue({ throw PhoneLibrary.ReadError.mainThread }) {
+                try await gatherInstalledNotes(store)
+            }
+            XCTFail("Main-thread violation became a notes refusal")
+        } catch PhoneLibrary.ReadError.mainThread {}
+    }
+
+    func testPassAfterNotesRefusalSendsRemovalAndInstallsMyNotes() async throws {
+        let (store, server, pass) = try await studyFixture()
+        _ = try await synced(pass)
+        let manager = ModuleSyncManager.forPass(in: store)
+        let target = ModuleDeletion(type: .notes, moduleID: "study", name: "Study")
+        try await target.perform(in: store, removedID: { id, stamp in
+            await manager.recordNotesRemoval(moduleId: id, source: pass.source, stamp: stamp)
+        })
+        try await ModuleDatabase.$beforeNotesListing.withValue({ throw CocoaError(.fileReadNoPermission) }) {
+            try await checkNotesPreparationFailure((store, server, pass))
+        }
+        let queued = try await Task.detached { try store.pendingManifestChanges(source: UserModulesFixture.source) }.value
+        XCTAssertEqual(queued.filter { $0.change == .delete }.map(\.path), [studyPath])
+        let before = await server.file(LampSyncSettingsStore.path)
+        let refused = try LampSyncSettingsBundle.decode(XCTUnwrap(before).data).manifest
+        XCTAssertEqual(refused.entry(at: studyPath)?.isMember, true)
+
+        let report = try await synced(pass)
+        XCTAssertEqual(report.deletionsSent, [studyPath])
+        let after = await server.file(LampSyncSettingsStore.path)
+        let retried = try LampSyncSettingsBundle.decode(XCTUnwrap(after).data).manifest
+        XCTAssertEqual(retried.entry(at: studyPath)?.isMember, false)
+        let notes = try await store.phone.library.verseNotes(reference: 1_001_006)
+        XCTAssertTrue(notes.contains { $0.moduleID == LampPersonalModule.notes.id && $0.content == "There" })
+    }
+
+    func testFailedNotesListingRefusesOnlyNotes() async throws {
+        let fixture = try await claimedNotes()
+        try await ModuleDatabase.$beforeNotesListing.withValue({ throw CocoaError(.fileReadNoPermission) }) {
+            try await checkNotesPreparationFailure(fixture)
+        }
+    }
+
+    func testFailedNotesAdoptionRefusesOnlyNotes() async throws {
+        let fixture = try await claimedNotes()
+        try await ModuleDatabase.$beforeNotesAdoption.withValue({ throw CocoaError(.fileReadNoPermission) }) {
+            try await checkNotesPreparationFailure(fixture)
+        }
+    }
+
+    private func checkNotesPreparationFailure(
+        _ fixture: (ModuleDatabase, LibraryServer, LibrarySyncPass)
+    ) async throws {
+        let (store, server, pass) = fixture
+        try await store.phone.library.saveVerseHighlight(translationID: "HEB1", reference: 1_001_006,
+                                                        startOffset: 0, endOffset: 3, setID: "verbs")
+        try await put(noteArchive([note(1_001_006, "There")]), at: myNotes, on: server)
+        do {
+            _ = try await synced(pass)
+            XCTFail("Expected a notes refusal")
+        } catch LibrarySyncError.incomplete(let failures) {
+            XCTAssertTrue(failures.contains { $0.contains("Notes") }, "\(failures)")
+        } catch {
+            XCTFail("Notes error escaped the pass: \(error)")
+        }
+        let writes = await server.writes
+        XCTAssertTrue(writes.contains(verbs), "\(writes)")
+        let requests = await server.fetches + server.attempts + server.deleteAttempts
+        XCTAssertFalse(requests.contains { $0.hasPrefix("Notes/") || $0.hasPrefix("NoteMedia/") }, "\(requests)")
+        let pending = await pass.hasPersonalWork()
+        XCTAssertTrue(pending)
+        try await checkPublishedVerbs(server, references: [1_001_006])
+        let gathered = try await gatherInstalledNotes(store)
+        XCTAssertNil(gathered.moduleDigestsByPath)
+        XCTAssertNotNil(gathered.refused["Notes"])
     }
 
     func testThrowingNotesGatherRefusesNotesAndPicturesButSendsHighlights() async throws {

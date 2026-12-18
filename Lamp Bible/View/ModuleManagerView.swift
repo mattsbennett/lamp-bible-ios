@@ -151,6 +151,16 @@ struct DisplayModule: Identifiable {
     /// A translation whose words carry Strong's numbers, badged as such.
     var isStrongsTagged = false
     var hasDictionaryArticles = false
+    var heldNotesCaption: String?
+
+    @concurrent static func heldNotesCaption(for module: Module, in database: ModuleDatabase) async -> String? {
+        guard module.type == .notes, module.isEditable, database.isClaimed(.notes),
+              !LampExactID.same(module.id, LampSyncLocalDeletion.notesCollectionID),
+              let held = try? await database.phone.library.itemsHeldElsewhere(moduleID: module.id),
+              !held.isEmpty else { return nil }
+        return held.count == 1 ? "1 note stayed in My Notes" : "\(held.count) notes stayed in My Notes"
+    }
+
     var exactID: LampExactID { LampExactID(id) }
 
     // Reference to underlying user module (nil for bundled)
@@ -464,9 +474,9 @@ struct ModuleDeletion: Sendable {
     /// Shared by the row menus and the selection. The caller reloads once
     /// after the last target. Only the storage lookup needs the main actor.
     fileprivate func perform() async throws {
-        try await perform(in: .shared, removedID: { moduleID in
+        try await perform(in: .shared, removedID: { moduleID, stamp in
             let sync = ModuleSyncManager.shared
-            await sync.removeFromLibrary(type: type, moduleId: moduleID, storage: await sync.getStorage())
+            await sync.removeFromLibrary(type: type, moduleId: moduleID, storage: await sync.getStorage(), removalStamp: stamp)
         })
     }
 
@@ -477,10 +487,10 @@ struct ModuleDeletion: Sendable {
     }
 
     func perform(in database: ModuleDatabase, removed: () async -> Void) async throws {
-        try await perform(in: database, removedID: { _ in await removed() })
+        try await perform(in: database, removedID: { _, _ in await removed() })
     }
 
-    private func perform(in database: ModuleDatabase, removedID: (String) async -> Void) async throws {
+    func perform(in database: ModuleDatabase, removedID: (String, Int64?) async -> Void) async throws {
         try database.conversionGate.beginEdit(type)
         defer { database.conversionGate.endEdit(type) }
         switch type {
@@ -511,7 +521,7 @@ struct ModuleDeletion: Sendable {
                 guard let deleted = try await store.deleteSet(id: librarySetID) else {
                     throw ModuleSyncError.moduleNotFound(librarySetID)
                 }
-                if !deleted.moduleId.isEmpty { await removedID(deleted.moduleId) }
+                if !deleted.moduleId.isEmpty { await removedID(deleted.moduleId, nil) }
                 return
             }
             try await store.deleteModule(id: moduleID)
@@ -519,13 +529,12 @@ struct ModuleDeletion: Sendable {
             let phone = database.phone
             if let editable = try await phone.library.editableModule(id: moduleID) {
                 guard editable.kind == .notes else { throw ModuleSyncError.moduleNotEditable(moduleID) }
-                try await phone.library.deleteEditableModule(id: moduleID)
+                let stamp = try await phone.library.deleteEditableModule(id: moduleID, recordingRemoval: false)
+                await removedID(moduleID, stamp)
             } else {
                 try await phone.remove(moduleID: moduleID, kind: .notes)
+                await removedID(moduleID, nil)
             }
-            // Core queues only its own removal file. Carry the deletion
-            // through the same endpoint and phone queue as an installed file.
-            await removedID(moduleID)
             await database.refreshNotesList()
             return
         case .commentary, .dictionary, .book, .notes, .devotional, .quiz:
@@ -538,7 +547,7 @@ struct ModuleDeletion: Sendable {
                 try database.deleteModuleAndEntries(id: moduleID)
             }
         }
-        await removedID(moduleID)
+        await removedID(moduleID, nil)
     }
 }
 
@@ -1388,6 +1397,9 @@ struct ModuleManagerView: View {
 
                 guard !Task.isCancelled else { return snapshot }
                 var displayModule = DisplayModule(from: module)
+                if module.type == .notes, database.isClaimed(.notes) {
+                    displayModule.heldNotesCaption = await DisplayModule.heldNotesCaption(for: module, in: database)
+                }
                 if module.type == .dictionary {
                     let page = try? database.dictionaries.browse(moduleID: module.id, after: nil)
                     displayModule.hasDictionaryArticles = page?.divisions.isEmpty == false
@@ -1893,7 +1905,8 @@ struct ModuleRow: View {
             meta: meta,
             isBundled: module.isBundled,
             description: module.description,
-            isStrongsTagged: module.isStrongsTagged
+            isStrongsTagged: module.isStrongsTagged,
+            heldNotesCaption: module.heldNotesCaption
         )
     }
 
@@ -2114,6 +2127,8 @@ struct ModuleRowText: View {
     let description: String?
     var isStrongsTagged = false
 
+    var heldNotesCaption: String?
+
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -2137,6 +2152,11 @@ struct ModuleRowText: View {
             .foregroundStyle(Color.primary.opacity(0.7))
             .lineLimit(1)
             .minimumScaleFactor(0.85)
+            if let heldNotesCaption {
+                Text(heldNotesCaption)
+                    .font(.footnote)
+                    .foregroundStyle(LampTheme.caption)
+            }
             // A step below the facts: smaller and in the caption grey, so the
             // names and counts lead and the description is there to consult.
             if let description, !description.isEmpty {
