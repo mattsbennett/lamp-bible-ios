@@ -270,8 +270,6 @@ final class NotesStoreTests: XCTestCase {
         return (pane, store)
     }
 
-    // These four strict expected failures await core linking repeat recoverNote calls
-    // so they replace their own text while the My Notes verse is unchanged.
     @MainActor func testClosingEditorShouldLeaveOnlyFinalDraftBelowExistingNote() async throws {
         let (pane, store) = try await openStudy(title: "Heading")
         let library = store.database.phone.library
@@ -289,9 +287,7 @@ final class NotesStoreTests: XCTestCase {
         let body = try XCTUnwrap(notes.first?.content)
         XCTAssertTrue(body.hasPrefix("Prior\n\n---\n\n"))
         XCTAssertTrue(body.hasSuffix("Heading\n\nDraft finished"))
-        XCTExpectFailure("core: recoverNote links its own recoveries (repeat replaces)", strict: true) {
-            XCTAssertEqual(notes.map(\.content), ["Prior\n\n---\n\nHeading\n\nDraft finished"])
-        }
+        XCTAssertEqual(notes.map(\.content), ["Prior\n\n---\n\nHeading\n\nDraft finished"])
         XCTAssertEqual(notes.first?.title, "Mine")
     }
 
@@ -312,9 +308,7 @@ final class NotesStoreTests: XCTestCase {
         let notes = try await library.verseNotes(reference: scope.verseId(1))
         XCTAssertEqual(notes.count, 1)
         XCTAssertTrue(try XCTUnwrap(notes.first?.content).hasSuffix("Draft plus typing"))
-        XCTExpectFailure("core: recoverNote links its own recoveries (repeat replaces)", strict: true) {
-            XCTAssertEqual(notes.map(\.content), ["Draft plus typing"])
-        }
+        XCTAssertEqual(notes.map(\.content), ["Draft plus typing"])
     }
 
     @MainActor func testRetryAfterPartialRecoveryShouldKeepOneCopyOfEachEditedVerse() async throws {
@@ -337,9 +331,7 @@ final class NotesStoreTests: XCTestCase {
         let first = try XCTUnwrap(notes.first { $0.reference == scope.verseId(1) })
         XCTAssertTrue(first.content.hasSuffix("Revised"))
         XCTAssertEqual(notes.first { $0.reference == second }?.content, "Second")
-        XCTExpectFailure("core: recoverNote links its own recoveries (repeat replaces)", strict: true) {
-            XCTAssertEqual(notes.sorted { $0.reference < $1.reference }.map(\.content), ["Revised", "Second"])
-        }
+        XCTAssertEqual(notes.sorted { $0.reference < $1.reference }.map(\.content), ["Revised", "Second"])
         XCTAssertFalse(pane.hasUnsavedNotes)
     }
 
@@ -358,11 +350,8 @@ final class NotesStoreTests: XCTestCase {
         XCTAssertEqual(notes.count, 1)
         let body = try XCTUnwrap(notes.first?.content)
         XCTAssertTrue(body.hasSuffix("Last character"))
-        XCTExpectFailure("core: recoverNote links its own recoveries (repeat replaces)", strict: true) {
-            XCTAssertEqual(notes.map(\.content), ["Last character"])
-        }
-        XCTAssertEqual(pane.recovery?.caption,
-                       "Study was deleted, so this note was saved in My Notes. It was added under the existing note.")
+        XCTAssertEqual(notes.map(\.content), ["Last character"])
+        XCTAssertEqual(pane.recovery?.caption, "Study was deleted, so this note was saved in My Notes.")
     }
 
     @MainActor func testOldPaneKeepsDraftUnsavedAfterLocalDeletionAndReinstall() async throws {
