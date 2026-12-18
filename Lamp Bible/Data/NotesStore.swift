@@ -5,7 +5,165 @@ import LampModuleKit
 import UIKit
 import os
 
+// Core dates an install against all endpoints, while the pass plans against
+// just one. Keep both views of the same read, before provisional iCloud seeds.
+struct NotesSyncSnapshot {
+    var digests: [LampExactID: Set<String>] = [:]
+    var records = LampSyncFileRecords()
+    var removals: [SyncPendingManifestChange] = []
+    var removedHere: [LampExactID: Int64] = [:]
+    var pickedAt: [LampExactID: Int64] = [:]
+    var restored = Set<LampExactID>()
+
+    init() {}
+
+    init(in db: Database, installed: Set<LampExactID>) throws {
+        // Notes paths already have their format-4 spelling. Project only
+        // exact installed paths into core's String-keyed dating dictionaries.
+        let folder = ModuleType.notes.libraryFolder + "/*"
+        let rows = try Row.fetchCursor(db, sql: """
+            SELECT source, path, uploaded_digest FROM sync_file_records WHERE path GLOB ?
+            """, arguments: [folder])
+        while let row = try rows.next() {
+            let path = LampExactID(row["path"])
+            let digest: String? = row["uploaded_digest"]
+            if let digest { digests[path, default: []].insert(digest) }
+            if installed.contains(path) {
+                records.sources[row["source"], default: .init()].files[path.string] = .init(uploadedDigest: digest)
+            }
+        }
+        removals = try ModuleDatabase.pendingNotesRemovals(in: db)
+        for removal in removals {
+            let key = LampExactID(removal.path)
+            if installed.contains(key) { removedHere[key] = removal.at }
+        }
+    }
+
+    mutating func forget(_ path: String) {
+        digests[LampExactID(path)] = nil
+        for source in Array(records.sources.keys) {
+            records.forget(path, in: source)
+        }
+    }
+}
+
 extension ModuleDatabase {
+    static func pendingNotesRemovals(in db: Database) throws -> [SyncPendingManifestChange] {
+        try SyncPendingManifestChange.fetchAll(db, sql: """
+            SELECT * FROM sync_pending_manifest_changes WHERE change = 'delete' AND path GLOB ?
+            """, arguments: [ModuleType.notes.libraryFolder + "/*"])
+    }
+
+    #if DEBUG
+    @TaskLocal static var beforeNotesListing: (@Sendable () throws -> Void)?
+    @TaskLocal static var beforeNotesStat: (@Sendable (URL) throws -> Void)?
+    @TaskLocal static var beforeNotesAdoption: (@Sendable () throws -> Void)?
+    #endif
+
+    // The caller has applied pendingErasure to every source. A hand import
+    // includes its destination so the queue snapshot predates the install.
+    @concurrent func notesSnapshot(
+        passSource: String? = nil, importing path: LampExactID? = nil
+    ) async throws -> (notes: NotesSyncSnapshot, pass: LampSyncFileRecords) {
+        #if DEBUG
+        try Self.beforeNotesListing?()
+        #endif
+        let files = try await phone.library.installedModuleFiles().filter { $0.module.kind == .notes }
+        var installed = Set(files.compactMap { try? LampExactID($0.syncPath()) })
+        if let path { installed.insert(path) }
+        // K26 currently covers only Notes/*. Before claiming writings, include
+        // Writing/* and map format-3 Devotionals/ paths to Writing/ as well.
+        var (notes, pass) = try read { db in
+            let notes = try NotesSyncSnapshot(in: db, installed: installed)
+            let pass = try passSource.map { try Self.libraryRecords(source: $0, in: db) } ?? LampSyncFileRecords()
+            return (notes, pass)
+        }
+        if !notes.removals.isEmpty {
+            // A hand pick survives a failed queue clear even when its metadata
+            // forbids adoption. Fetches and restores have the epoch date.
+            for file in files {
+                guard let key = try? LampExactID(file.syncPath()), notes.removedHere[key] != nil else { continue }
+                #if DEBUG
+                try Self.beforeNotesStat?(file.fileURL)
+                #endif
+                guard let date = LampFileModification.date(of: file.fileURL) else { continue }
+                if date.timeIntervalSince1970 != 0 { notes.pickedAt[key] = LampSyncSavedAt.milliseconds(date) }
+            }
+            // A portable restore can bring back editable rows directly,
+            // without leaving an archive to adopt.
+            for module in try await phone.library.editableModules(kind: .notes) {
+                let path = try LampSyncFolderLayout.modulePath(kind: .notes, moduleID: module.id)
+                notes.restored.insert(LampExactID(path))
+            }
+        }
+        return (notes, pass)
+    }
+
+    @concurrent func notesOutsidePass(importing path: LampExactID? = nil) async throws -> NotesSyncSnapshot {
+        let pending = try await phone.library.pendingErasure()
+        try forgetErasedRecords(pending.paths, claims: claimedKinds)
+        return try await notesSnapshot(importing: path).notes
+    }
+
+    // No active provider means no provider revision to prefer.
+    @concurrent func adoptInstalledNotes(source: String = "") async throws {
+        guard isClaimed(.notes) else { return }
+        try await adoptInstalledNotes(notesOutsidePass(), source: source)
+    }
+
+    // The install committed. Cancel its deletion even if the following
+    // adoption fails, using the pre-install snapshot for both operations.
+    @concurrent func finishNotesImport(_ path: LampExactID, snapshot: NotesSyncSnapshot, source: String) async {
+        var snapshot = snapshot
+        let logger = Logger(subsystem: "com.neus.Lamp-Bible", category: "NotesStore")
+        do {
+            try clearPendingManifestChanges(snapshot.removals.filter { LampExactID($0.path) == path })
+        } catch {
+            logger.warning("Could not clear notes removal: \(PhoneLibrary.errorCase(error), privacy: .public)")
+        }
+        do {
+            snapshot.removals.removeAll { LampExactID($0.path) == path }
+            try await adoptInstalledNotes(snapshot, source: source)
+        } catch {
+            logger.warning("Notes installed but adoption failed: \(PhoneLibrary.errorCase(error), privacy: .public)")
+        }
+    }
+
+    // The pass supplies the snapshot it also uses for noteInstalledArchive.
+    @discardableResult
+    @concurrent func adoptInstalledNotes(
+        _ snapshot: NotesSyncSnapshot, source: String
+    ) async throws -> Bool {
+        guard isClaimed(.notes) else { return false }
+        var returned = snapshot.restored
+        #if DEBUG
+        try Self.beforeNotesAdoption?()
+        #endif
+        let results = try await phone.library.makeInstalledModulesEditable(
+            kinds: [.notes], records: snapshot.records, source: source,
+            removedHere: Dictionary(snapshot.removedHere.map { ($0.key.string, $0.value) }, uniquingKeysWith: max)
+        )
+        for result in results where result.verdict.madeEditable {
+            let path = try LampSyncFolderLayout.modulePath(kind: .notes, moduleID: result.module.id)
+            returned.insert(LampExactID(path))
+        }
+        let cancelled = snapshot.removals.filter { removal in
+            let key = LampExactID(removal.path)
+            // Different sources can have different removal times for the same pick.
+            if let picked = snapshot.pickedAt[key] { return removal.at < picked }
+            return returned.contains(key)
+        }
+        let adopted = results.contains { $0.verdict.madeEditable }
+        if adopted || !cancelled.isEmpty {
+            await phone.refreshAfterChange()
+            await refreshNotesList()
+            // The queue matches the original source, path and stamp. Never
+            // re-read the queue and cancel a deletion made during adoption.
+            try clearPendingManifestChanges(cancelled)
+        }
+        return adopted
+    }
+
     @concurrent func refreshNotesList() async {
         guard isClaimed(.notes) else { return }
         do {
@@ -41,11 +199,7 @@ extension ModuleDatabase {
     @concurrent fileprivate func creatingNotesModule(
         _ create: () async throws -> LampEditableModule
     ) async throws -> String {
-        let pending = try read {
-            try SyncPendingManifestChange.fetchAll($0, sql: """
-                SELECT * FROM sync_pending_manifest_changes WHERE change = 'delete' AND path GLOB ?
-                """, arguments: [ModuleType.notes.libraryFolder + "/*"])
-        }
+        let pending = try read(Self.pendingNotesRemovals)
         let created = try await create()
         let path = try LampSyncFolderLayout.modulePath(kind: .notes, moduleID: created.id)
         try clearPendingManifestChanges(pending.filter { LampExactID.same($0.path, path) })

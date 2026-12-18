@@ -2369,10 +2369,18 @@ class ModuleSyncManager: ObservableObject {
             fileHash: digest,
             modificationDate: Date()
         )
-        let carried = try await importModule(
-            fromDatabaseAt: databaseURL, fileInfo: fileInfo, type: document.type, mediaStorage: nil,
-            archive: { snapshot }, workFolder: folder, integrityChecked: inspected
-        )
+        func install() async throws -> CarriedMediaImport {
+            try await importModule(
+                fromDatabaseAt: databaseURL, fileInfo: fileInfo, type: document.type, mediaStorage: nil,
+                archive: { snapshot }, workFolder: folder, integrityChecked: inspected
+            )
+        }
+        let carried: CarriedMediaImport
+        if document.type == .notes, database.isClaimed(.notes) {
+            carried = try await installAndAdoptNotes(id: document.id, install)
+        } else {
+            carried = try await install()
+        }
 
         guard database.isAppDatabase else { return carried.report }
         if let endpoint = libraryEndpoint(for: await getStorage()), await LibrarySyncPass.isInUse(at: endpoint) {
@@ -2386,6 +2394,24 @@ class ModuleSyncManager: ObservableObject {
         print("[ModuleSyncManager] Imported module from file: \(document.id)")
         await SearchIndexMaintenance.refreshWordLists()
         return carried.report
+    }
+
+    // Keep a pass from seeing the dated hand pick before it becomes editable.
+    @MainActor private func installAndAdoptNotes(
+        id: String, _ install: () async throws -> CarriedMediaImport
+    ) async throws -> CarriedMediaImport {
+        try await LibrarySyncPass.withPassGate(self, waiting: true, schedule: {
+            if database.isAppDatabase, let endpoint = libraryEndpoint(for: getStorage()) {
+                LibrarySyncPass.schedule(on: endpoint, after: 0)
+            }
+        }) {
+            let path = try LampExactID(LampSyncFolderLayout.modulePath(kind: .notes, moduleID: id))
+            let snapshot = try await database.notesOutsidePass(importing: path)
+            let carried = try await install()
+            let endpoint = database.isAppDatabase ? libraryEndpoint(for: getStorage()) : nil
+            await database.finishNotesImport(path, snapshot: snapshot, source: endpoint?.librarySource ?? "")
+            return carried
+        }
     }
 
     /// A pass soon, for a change kept outside the modules (a writing's review

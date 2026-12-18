@@ -4466,6 +4466,20 @@ extension ModuleDatabase {
         }
     }
 
+    // Only the active endpoint can receive the phone's tombstone. No
+    // endpoint still describes a local copy after a successful removal.
+    func forgetNotesModuleRecords(_ path: String, queuingAt source: String? = nil, stamp: Int64? = nil) throws {
+        guard isClaimed(.notes), LampSyncFolderLayout.kind(of: path) == .module(.notes),
+              LampSyncLocalDeletion.target(of: path).isAllowed else { return }
+        try write { db in
+            if let source {
+                try recordSyncLocalDeletion(source: source, path: path, milliseconds: stamp ?? Self.nowMilliseconds(),
+                                            in: db, onlyIfRecorded: true)
+            }
+            try db.execute(sql: "DELETE FROM sync_file_records WHERE path = ?", arguments: [path])
+        }
+    }
+
     /// A file this device deleted. The tombstone records which copy it
     /// deleted, so a copy put back later is told apart from it.
     func recordSyncLocalDeletion(source: String, path: String, at time: Date = Date()) throws {
@@ -4474,13 +4488,21 @@ extension ModuleDatabase {
 
     func recordSyncLocalDeletion(source: String, path: String, milliseconds: Int64) throws {
         try write { db in
-            let deleted = try SyncFileRecord.fetchOne(db, key: ["source": source, "path": path])
-            _ = try SyncFileRecord.deleteOne(db, key: ["source": source, "path": path])
-            try SyncPendingManifestChange(
-                source: source, path: path, change: .delete,
-                revision: deleted?.pendingRevision ?? deleted?.lastRevision, at: milliseconds
-            ).save(db)
+            try recordSyncLocalDeletion(source: source, path: path, milliseconds: milliseconds,
+                                        in: db, onlyIfRecorded: false)
         }
+    }
+
+    func recordSyncLocalDeletion(
+        source: String, path: String, milliseconds: Int64, in db: Database, onlyIfRecorded: Bool
+    ) throws {
+        let deleted = try SyncFileRecord.fetchOne(db, key: ["source": source, "path": path])
+        if onlyIfRecorded && deleted == nil { return }
+        _ = try SyncFileRecord.deleteOne(db, key: ["source": source, "path": path])
+        try SyncPendingManifestChange(
+            source: source, path: path, change: .delete,
+            revision: deleted?.pendingRevision ?? deleted?.lastRevision, at: milliseconds
+        ).save(db)
     }
 
     /// How many times a collection's rows or its own row have changed,

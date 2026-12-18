@@ -55,7 +55,15 @@ struct LibraryConversion {
             logDeferred(.init(publicText: "Personal recovery deferred: \(PhoneLibrary.errorCase(error))"))
             return
         }
-        if off { await run(nil) }
+        if off {
+            await run(nil)
+            if database.isClaimed(.notes) {
+                do { try await database.adoptInstalledNotes() }
+                catch {
+                    logDeferred(.init(publicText: "Notes adoption deferred: \(PhoneLibrary.errorCase(error))"))
+                }
+            }
+        }
     }
 
     /// The pass gate serializes conversions. A hand import or removal can
