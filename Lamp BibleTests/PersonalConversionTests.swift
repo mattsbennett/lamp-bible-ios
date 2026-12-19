@@ -1,6 +1,6 @@
 import Foundation
 import GRDB
-import LampCore
+@testable import LampCore
 import LampModuleKit
 import XCTest
 import os
@@ -1079,7 +1079,7 @@ final class PersonalConversionTests: XCTestCase {
                                      manifest: manifest))
     }
 
-    private func changingNotes(_ original: Data, sql: String) async throws -> Data {
+    private func changingArchive(_ original: Data, sql: String) async throws -> Data {
         try await LampSyncScratchFile.with { file in
             try LampZlib.decompress(original, to: file)
             let queue = try DatabaseQueue(path: file.path)
@@ -1251,7 +1251,7 @@ final class PersonalConversionTests: XCTestCase {
             let files = try await store.phone.library.installedModuleFiles()
             let archive = try XCTUnwrap(files.first { $0.module.id == "class" }).fileURL
             if !sameBytes {
-                let other = try await changingNotes(Data(contentsOf: archive), sql: "UPDATE note_entries SET title = 'Other'")
+                let other = try await changingArchive(Data(contentsOf: archive), sql: "UPDATE note_entries SET title = 'Other'")
                 try other.write(to: archive, options: .atomic)
             }
             let date = Date(timeIntervalSince1970: sameBytes ? 42 : 0)
@@ -1295,7 +1295,7 @@ final class PersonalConversionTests: XCTestCase {
 
     func testReadOnlyNotesRefuseCarriedMediaBeforeInstall() async throws {
         try await checkRefusal("invalidMedia") { bytes in
-            try await self.changingNotes(bytes, sql: """
+            try await self.changingArchive(bytes, sql: """
                 CREATE TABLE module_media (path TEXT, size INTEGER, sha256 TEXT, bytes BLOB)
                 """)
         }
@@ -1334,10 +1334,10 @@ final class PersonalConversionTests: XCTestCase {
     func testReadOnlyNotesRememberBadArchivesPerRevision() async throws {
         try await checkRefusal("invalidDatabase") { _ in try LampZlib.compress(Data(repeating: 0xff, count: 4096)) }
         try await checkRefusal("identity") { bytes in
-            try await self.changingNotes(bytes, sql: "DROP TABLE IF EXISTS module_format; DROP TABLE module_meta")
+            try await self.changingArchive(bytes, sql: "DROP TABLE IF EXISTS module_format; DROP TABLE module_meta")
         }
         try await checkRefusal("ownership") { bytes in
-            try await self.changingNotes(bytes, sql: "UPDATE note_entries SET module_id = 'other'")
+            try await self.changingArchive(bytes, sql: "UPDATE note_entries SET module_id = 'other'")
         }
     }
 
@@ -1403,7 +1403,7 @@ final class PersonalConversionTests: XCTestCase {
             if field == "id" {
                 let file = await server.file(classPath)
                 let original = try XCTUnwrap(file)
-                let data = try await changingNotes(original.data, sql: "UPDATE note_entries SET id = 'Café'")
+                let data = try await changingArchive(original.data, sql: "UPDATE note_entries SET id = 'Café'")
                 await server.restore(classPath, .init(data: data, revision: original.revision))
             }
             try store.write { try $0.execute(sql: sql) }
@@ -1448,7 +1448,7 @@ final class PersonalConversionTests: XCTestCase {
         try await LampSyncScratchFile.with { file in
             try bytes.write(to: file)
             var move = PersonalConversion(database: store, library: store.phone.library)
-            move.fetchedNotes[LampExactID("class")] = .init(
+            move.fetchedModules[LampExactID("class")] = .init(
                 archive: file, identity: try LampFileIdentity(regularFileAt: file),
                 digest: LampSyncContentRevision.digest(for: bytes)
             )
@@ -1518,6 +1518,232 @@ final class PersonalConversionTests: XCTestCase {
         }
     }
 
+    private let dailyPath = "Writing/daily.lamp"
+
+    private func agreedWriting() async throws -> (ModuleDatabase, LibraryServer, LibraryConversion.Server) {
+        let (store, server, remote) = try await agreedNotes()
+        try store.write { try $0.execute(sql: "UPDATE devotional_entries SET footnotes_json = NULL") }
+        return (store, server, remote)
+    }
+
+    @concurrent func testInterruptedWritingFlipShowsReadOnlyFileOnce() async throws {
+        for stop in [Step.installed("daily"), .beforeCommit] {
+            let (store, server, remote) = try await agreedWriting()
+            var conversion = job(store, .devotional)
+            var stopped = false
+            conversion.hook = { if $0 == stop { stopped = true; throw Killed() } }
+            await conversion.run(remote)
+            XCTAssertTrue(stopped)
+            XCTAssertFalse(store.isClaimed(.devotional))
+            try await store.phone.load()
+            try await store.phone.refreshEditableWriting()
+            XCTAssertEqual(try store.phone.installedWriting().map(\.module.id), ["daily"])
+            let modules = try store.registry.getAllModules().filter { $0.type == .devotional }
+            XCTAssertEqual(modules.map(\.id).sorted(), ["daily", "journal", "writing"])
+            let side = PhonePassLibrary(storage: LibraryServerStorage(server: server), source: remote.source,
+                                        deviceName: "Fixture", database: store)
+            addTeardownBlock { await side.cleanUp() }
+            _ = try await side.recordsForPass()
+            let gathered = try await side.gather()
+            let paths = Array(gathered.heldWithoutAFile) + gathered.local.map(\.path)
+            XCTAssertEqual(paths.filter { $0 == dailyPath }, [dailyPath])
+            XCTAssertTrue(gathered.heldWithoutAFile.contains(dailyPath))
+            let hits = try await ModuleSearch(database: store).searchByKind(
+                query: "Morning", filter: .init(types: [.devotional])
+            ).results
+            XCTAssertEqual(hits.filter { $0.moduleId == "daily" }.map(\.id), ["morning"])
+        }
+    }
+
+    func testWritingInstallIntentSurvivesEachInterruption() async throws {
+        for stop in [Step.beforeInstall("daily"), .beforeRecordingIdentity("daily"), .installed("daily")] {
+            let (store, server, remote) = try await agreedWriting()
+            var conversion = job(store, .devotional)
+            var reached = false
+            conversion.hook = { if $0 == stop { reached = true; throw Killed() } }
+            await conversion.run(remote)
+            XCTAssertTrue(reached, "\(stop)")
+            XCTAssertFalse(store.isClaimed(.devotional))
+            let data = try Data(contentsOf: conversion.noteURL)
+            let note = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let personal = try XCTUnwrap(note["personal"] as? [String: [String: Any]])
+            let installs = try XCTUnwrap(personal["devotional"]?["installs"] as? [[String: Any]])
+            let original = await server.file(dailyPath)
+            XCTAssertEqual(installs.first?["digest"] as? String, LampSyncContentRevision.digest(for: try XCTUnwrap(original).data))
+            XCTAssertEqual(installs.first?["identity"] != nil, stop == .installed("daily"))
+            let files = try await store.phone.library.installedModuleFiles()
+            XCTAssertEqual(files.isEmpty, stop == .beforeInstall("daily"))
+            let reopened = try ModuleDatabase(at: store.fileURL)
+            var retry = job(reopened, .devotional)
+            retry.hook = { step in
+                if step == .preflight, let file = files.first { XCTAssertFalse(self.fm.fileExists(atPath: file.fileURL.path)) }
+            }
+            await retry.run(remote)
+            try await verify(reopened, kind: .devotional)
+            let reads = await server.fetches
+            XCTAssertEqual(reads.filter { $0 == dailyPath }.count, 2)
+        }
+    }
+
+    func testReadOnlyWritingKeepsServerBytesAndPicture() async throws {
+        let (store, server, remote) = try await agreedWriting()
+        let ref = DevotionalMediaReference(id: "map", type: .image, filename: "map.png", mimeType: "image/png")
+        let json = try XCTUnwrap(StoredJSON.string([ref]))
+        let sql = "UPDATE devotional_entries SET media_json = '\(json)' WHERE id = 'morning'"
+        try store.write { try $0.execute(sql: sql) }
+        let file = await server.file(dailyPath)
+        let original = try XCTUnwrap(file)
+        let bytes = try await changingArchive(original.data, sql: sql)
+        await server.restore(dailyPath, .init(data: bytes, revision: original.revision))
+        let folder = store.documentsURL.appendingPathComponent("WritingMedia/daily/morning")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data([4, 2]).write(to: folder.appendingPathComponent("map.png"))
+        var conversion = job(store, .devotional)
+        conversion.logBlocker = { XCTFail($0.publicText) }
+        conversion.logDeferred = { XCTFail($0.publicText) }
+        await conversion.run(remote)
+        try await verify(store, kind: .devotional)
+        let uploads = await server.attempts
+        XCTAssertEqual(uploads, [])
+        let installed = try XCTUnwrap(store.phone.installedModules().first { $0.module.id == "daily" })
+        XCTAssertEqual(try Data(contentsOf: installed.fileURL), bytes)
+        let record = try XCTUnwrap(store.syncFileRecord(source: remote.source, path: dailyPath))
+        XCTAssertEqual(record.uploadedDigest, LampSyncContentRevision.digest(for: bytes))
+        let writing = WritingStore(database: store, manager: .forPass(in: store))
+        let editable = try await writing.canEdit(moduleId: "daily")
+        XCTAssertFalse(editable)
+        let url = try XCTUnwrap(writing.mediaURL(for: ref, writingId: "morning", moduleId: "daily"))
+        XCTAssertEqual(try Data(contentsOf: url), Data([4, 2]))
+        try await store.adoptInstalledWriting()
+        XCTAssertEqual(store.phone.editableWriting?.map(\.id), ["journal"])
+    }
+
+    func testReadOnlyWritingChecksLocalPicturesBeforeFetching() async throws {
+        let cases: [(String?, String)] = [
+            (#"[{"filename":"missing.png"}]"#, "readOnlyMissingPictures"),
+            ("{", "invalidMedia"), (nil, "readOnlyMissingPictures")
+        ]
+        for (media, reason) in cases {
+            let (store, server, remote) = try await agreedWriting()
+            try store.write {
+                try $0.execute(sql: "UPDATE devotional_entries SET media_json = ? WHERE id = 'morning'", arguments: [media])
+                if media == nil {
+                    try $0.execute(sql: """
+                        UPDATE devotional_entries SET
+                            content_json = '[{"type":"paragraph","content":{"text":"![Photo](lamp-media://morning/photo.png)"}}]'
+                        WHERE id = 'morning'
+                        """)
+                }
+            }
+            var conversion = job(store, .devotional)
+            var blocked: [LibraryConversionPreflight.LogLine] = []
+            conversion.logBlocker = { blocked.append($0) }
+            await conversion.run(remote)
+            XCTAssertEqual(blocked, [.init(publicText: "Library conversion devotional blocked: \(reason)", moduleID: "daily")])
+            let reads = await server.fetches
+            XCTAssertFalse(reads.contains(dailyPath))
+            XCTAssertFalse(store.isClaimed(.devotional))
+        }
+    }
+
+    func testReadOnlyWritingRefusalsPrecedeInstallation() async throws {
+        for reason in ["readOnlyRowsDiffer", "conflicts", "invalidMedia"] {
+            let (store, server, remote) = try await agreedWriting()
+            let original = await server.file(dailyPath)
+            let file = try XCTUnwrap(original)
+            switch reason {
+            case "conflicts":
+                try store.write { try $0.execute(sql: """
+                    INSERT INTO sync_pending_module_conflicts (module_id, type, entry_key, payload)
+                    VALUES ('daily','devotional','morning',X'00')
+                    """) }
+            case "invalidMedia":
+                let bytes = try await changingArchive(file.data, sql: "CREATE TABLE module_media (path TEXT, size INTEGER, sha256 TEXT, bytes BLOB)")
+                await server.restore(dailyPath, .init(data: bytes, revision: file.revision))
+            default:
+                try store.write { try $0.execute(sql: "UPDATE devotional_entries SET title = 'Café' WHERE id = 'morning'") }
+                let bytes = try await changingArchive(file.data, sql: "UPDATE devotional_entries SET title = 'Cafe\u{301}'")
+                await server.restore(dailyPath, .init(data: bytes, revision: file.revision))
+            }
+            var conversion = job(store, .devotional)
+            var blocked: [LibraryConversionPreflight.LogLine] = []
+            conversion.logBlocker = { blocked.append($0) }
+            conversion.hook = { if $0 == .beforeInstall("daily") { XCTFail(reason) } }
+            await conversion.run(remote)
+            XCTAssertEqual(blocked, [.init(publicText: "Library conversion devotional blocked: \(reason)", moduleID: "daily")])
+            XCTAssertFalse(store.isClaimed(.devotional))
+        }
+    }
+
+    func testUploadedWritingDeletedElsewhereNeedsNoRescue() async throws {
+        let (store, _, remote) = try await agreedWriting()
+        await job(store, .devotional).run(remote)
+        XCTAssertTrue(store.isClaimed(.devotional))
+        let library = store.phone.library
+        let side = LampSyncLibrarySide(library: library, workspace: store.documentsURL, readRemote: { _ in throw Killed() })
+        _ = try await side.editableCollections(kinds: [.writing]) { _ in nil }
+        try await side.deleteLocally("Writing/journal.lamp")
+        let module = try await library.editableModule(id: "journal")
+        let notices = try await library.pendingRescueNotices()
+        let held = try await library.heldWritingIDs()
+        XCTAssertNil(module)
+        XCTAssertTrue(notices.isEmpty)
+        XCTAssertFalse(held.contains("evening"))
+    }
+
+    func testWritingConflictKeepsOtherCopyAndPicturesThroughFetch() async throws {
+        let (store, _, remote) = try await agreedWriting()
+        let folders = try conflictPictures(store, kind: .devotional, listPhoto: true)
+        await job(store, .devotional).run(remote)
+        XCTAssertTrue(store.isClaimed(.devotional))
+        let id = LampSyncConflict.identifier(kind: .devotional, itemKey: "evening")
+        guard case .devotional(_, let copy) = try await store.phone.library.syncConflictCopies(id: id) else {
+            return XCTFail("Missing writing conflict")
+        }
+        XCTAssertEqual(copy.moduleID, "journal")
+        XCTAssertEqual(try LampPortableDevotionalMedia.filenames(in: copy.mediaJSON).sorted(), ["photo.png", "remote.png"])
+        for name in ["photo.png", "remote.png"] {
+            XCTAssertEqual(try Data(contentsOf: folders.library.appendingPathComponent(name)),
+                           try Data(contentsOf: folders.phone.appendingPathComponent(name)))
+        }
+    }
+
+    func testWritingRetriesEachPrecommitHookWithReadOnlyInstall() async throws {
+        for stop in [Step.preflight, .exported, .backedUp, .joined, .staged("daily"), .staged("journal"),
+                     .staged(WritingCollection.id), .personalStaged, .checked, .beforeFlip, .beforeCommit] {
+            let (store, _, remote) = try await agreedWriting()
+            var conversion = job(store, .devotional)
+            var reached = false
+            conversion.hook = { if $0 == stop { reached = true; throw Killed() } }
+            await conversion.run(remote)
+            XCTAssertTrue(reached, "\(stop)")
+            let reopened = try ModuleDatabase(at: store.fileURL)
+            XCTAssertFalse(reopened.isClaimed(.devotional))
+            XCTAssertEqual(try reopened.getDevotionalEntry(id: "morning")?.title, "Morning")
+            await job(reopened, .devotional).run(remote)
+            try await verify(reopened, kind: .devotional)
+        }
+    }
+
+    func testWritingLaunchRecoversLostClaimAndAdoptsUnderGate() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let library = store.phone.library
+        _ = try await library.createEditableModule(kind: .devotional, name: "Journal", id: "journal")
+        let file = store.documentsURL.appendingPathComponent("extra.lamp")
+        try LampPersonalWritingFile.archive(rows: [], moduleID: "extra", name: "Extra").write(to: file)
+        try await library.install(from: file)
+        let manager = ModuleSyncManager.forPass(in: store)
+        var conversion = job(store, .devotional)
+        conversion.isSyncOff = { true }
+        await LampLibrary.$beforeRemovingAdoptedInstall.withValue({ _ in
+            XCTAssertTrue(manager.isSyncing)
+        }) {
+            await conversion.runAtLaunch(manager: manager) {}
+        }
+        XCTAssertTrue(store.isClaimed(.devotional))
+        XCTAssertEqual(store.phone.editableWriting?.map(\.id).sorted(), ["extra", "journal"])
+    }
+
     func testReadOnlyWritingBlocksWholeKindBeforeStaging() async throws {
         let (store, _, _) = try await UserModulesFixture.agreedPersonal(in: self)
         var conversion = job(store, .devotional)
@@ -1525,7 +1751,7 @@ final class PersonalConversionTests: XCTestCase {
         conversion.logBlocker = { blocked.append($0) }
         conversion.hook = { XCTFail("Unexpected step \($0)") }
         await conversion.run(nil)
-        XCTAssertEqual(blocked, [.init(publicText: "Library conversion devotional blocked: readOnly", moduleID: "daily")])
+        XCTAssertEqual(blocked, [.init(publicText: "Library conversion devotional blocked: readOnlyNoServerCopy", moduleID: "daily")])
         XCTAssertFalse(store.isClaimed(.devotional))
         XCTAssertFalse(fm.fileExists(atPath: conversion.noteURL.path))
         XCTAssertFalse(fm.fileExists(atPath: store.documentsURL.appendingPathComponent("Set Aside").path))

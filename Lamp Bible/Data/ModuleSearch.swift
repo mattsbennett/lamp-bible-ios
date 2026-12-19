@@ -260,7 +260,9 @@ class ModuleSearch {
         }
 
         do {
-            let userModules = try database.registry.getAllModules(omittingUnloadedNotes: true)
+            let userModules = try database.registry.getAllModules(
+                omittingUnloadedNotes: true, omittingUnloadedWriting: true
+            )
 
             // Get series info for commentary modules
             let books = try? CommentaryReadRetry.once("search commentary series") {
@@ -361,25 +363,31 @@ class ModuleSearch {
         }
     }
 
-    /// Get unique tags from all devotionals
-    func getAllDevotionalTags() -> [String] {
+    @concurrent func getAllDevotionalTags() async -> [String] {
+        @Sendable func tags(in db: Database) throws -> Set<String> {
+            let sql = "SELECT DISTINCT tags FROM devotional_entries WHERE tags IS NOT NULL AND tags != ''"
+            let values = try String.fetchAll(db, sql: sql)
+            return Set(values.flatMap { $0.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) } })
+        }
+        guard database.isClaimed(.devotional) else {
+            return (try? database.read(tags).sorted()) ?? []
+        }
+        var result = Set<String>()
         do {
-            return try database.read { db in
-                let sql = "SELECT DISTINCT tags FROM devotional_entries WHERE tags IS NOT NULL AND tags != ''"
-                let rows = try Row.fetchAll(db, sql: sql)
-                var allTags = Set<String>()
-                for row in rows {
-                    if let tagsStr: String = row["tags"] {
-                        for tag in tagsStr.split(separator: ",") {
-                            allTags.insert(String(tag).trimmingCharacters(in: .whitespaces))
-                        }
-                    }
+            for file in try await database.phone.library.searchDatabases(of: .devotional, including: nil) {
+                if Task.isCancelled { return [] }
+                do {
+                    guard let queue = try LampLibrary.openSearchDatabase(at: file.url) else { continue }
+                    defer { try? queue.close() }
+                    result.formUnion(try await queue.read(tags))
+                } catch {
+                    Self.logger.warning("Skipped writing tags file: \(PhoneLibrary.errorCase(error), privacy: .public)")
                 }
-                return Array(allTags).sorted()
             }
         } catch {
-            return []
+            Self.logger.warning("Skipped writing tags: \(PhoneLibrary.errorCase(error), privacy: .public)")
         }
+        return result.sorted()
     }
 
     /// Get all unique highlight colors used across all highlight sets
@@ -411,7 +419,8 @@ class ModuleSearch {
     func searchByKind(query: String, filter: ModuleSearchFilter = .default, limit: Int = 50) throws -> ModuleSearchPage {
         let request = Self.request(query: query, filter: filter)
         guard !needsLibraryNotes(request) else { throw PhoneLibrary.ReadError.notesNotLoaded }
-        return try gather(query: query, request: request, filter: filter, limit: limit, highlights: nil, notes: nil)
+        guard !needsLibraryWriting(request) else { throw PhoneLibrary.ReadError.writingNotLoaded }
+        return try gather(query: query, request: request, filter: filter, limit: limit, highlights: nil, personal: [:])
     }
 
     private func needsLibraryNotes(_ request: LampModuleSearchRequest) -> Bool {
@@ -419,70 +428,82 @@ class ModuleSearch {
     }
 
     private static let logger = Logger(subsystem: "com.neus.Lamp-Bible", category: "ModuleSearch")
-    private struct SkippedNotes: Error { let index: Int }
+    private func needsLibraryWriting(_ request: LampModuleSearchRequest) -> Bool {
+        (request.hasWords || !request.devotionalCriteria.isEmpty) && request.wants(.devotional)
+            && database.isClaimed(.devotional)
+    }
+
+    private struct SkippedFile: Error { let url: URL }
 
     /// Share the page among the kinds that matched. Prepare the library
     /// before core calls its synchronous database and snippet readers.
     @concurrent func searchByKind(
         query: String, filter: ModuleSearchFilter = .default, limit: Int = 50,
         highlights: HighlightStore.SearchSource? = nil,
-        openNotes: @escaping @Sendable (URL) throws -> DatabaseQueue? = { try LampLibrary.openSearchDatabase(at: $0) }
+        openSearch: @escaping @Sendable (URL) throws -> DatabaseQueue? = { try LampLibrary.openSearchDatabase(at: $0) }
     ) async throws -> ModuleSearchPage {
         let request = Self.request(query: query, filter: filter)
-        guard needsLibraryNotes(request) else {
-            return try gather(query: query, request: request, filter: filter, limit: limit, highlights: highlights, notes: nil)
+        // An empty list skips a claimed kind. An absent key uses the phone database.
+        var files: [ModuleType: [(url: URL, modules: [LampSearchedModule])]] = [:]
+        if needsLibraryNotes(request) {
+            let selected = filter.moduleIds.map { ids in
+                Set(ids.map { NoteMedia.isKeptByVerse($0) ? LampPersonalModule.notes.id : $0 })
+            }
+            files[.notes] = try await searchFiles(.notes, including: selected)
         }
-        // The picker names My Notes by its sync collection ID.
-        let selected = filter.moduleIds.map { ids in
-            Set(ids.map { NoteMedia.isKeptByVerse($0) ? LampPersonalModule.notes.id : $0 })
+        if needsLibraryWriting(request) {
+            files[.devotional] = try await searchFiles(.devotional, including: WritingStore.searchModuleIDs(filter.moduleIds))
         }
-        let files: [(url: URL, modules: [LampSearchedModule])]
-        do {
-            files = try await database.phone.library.searchDatabases(of: .notes, including: selected)
-        } catch {
-            try Self.checkSearchError(error)
-            Self.logger.warning("Skipped notes search: \(PhoneLibrary.errorCase(error), privacy: .public)")
-            // An empty list skips notes. Nil would search the frozen legacy store.
-            return try gather(query: query, request: request, filter: filter, limit: limit,
-                              highlights: highlights, notes: [])
-        }
-        // Core groups modules by file. Keep each reader through snippets and any retries.
-        var readers = [Int: DatabaseQueue]()
+        // Core reads again to cut snippets. Keep the same reader through retries
+        // and re-rank without a failed file so no stale hit survives.
+        var readers = [URL: DatabaseQueue]()
         defer { for queue in readers.values { try? queue.close() } }
-        var skipped = Set<Int>()
-        // Core requires a value from every read, including its second pass
-        // for snippets. Re-rank without a failed file so no stale hit survives.
+        var skipped = Set<URL>()
         while true {
             try Task.checkCancellation()
-            let notes = files.enumerated().compactMap { index, file -> LampModuleSearchDatabase? in
-                guard !skipped.contains(index) else { return nil }
-                return LampModuleSearchDatabase(id: "notes:\(index)", modules: file.modules) { body in
-                    do {
-                        guard let queue = try readers[index] ?? openNotes(file.url) else {
-                            throw SkippedNotes(index: index)
+            var personal: [ModuleType: [LampModuleSearchDatabase]] = [:]
+            for (kind, list) in files {
+                personal[kind] = list.enumerated().compactMap { index, file -> LampModuleSearchDatabase? in
+                    guard !skipped.contains(file.url) else { return nil }
+                    return LampModuleSearchDatabase(id: "\(kind.rawValue):\(index)", modules: file.modules) { body in
+                        do {
+                            guard let queue = try readers[file.url] ?? openSearch(file.url) else {
+                                throw SkippedFile(url: file.url)
+                            }
+                            readers[file.url] = queue
+                            try queue.read(body)
+                        } catch {
+                            try Self.checkSearchError(error)
+                            throw SkippedFile(url: file.url)
                         }
-                        readers[index] = queue
-                        try queue.read(body)
-                    } catch {
-                        try Self.checkSearchError(error)
-                        throw SkippedNotes(index: index)
                     }
                 }
             }
             do {
                 return try gather(query: query, request: request, filter: filter, limit: limit,
-                                  highlights: highlights, notes: notes)
-            } catch let failed as SkippedNotes {
-                skipped.insert(failed.index)
-                let id = files[failed.index].modules.first?.id ?? ""
-                Self.logger.warning("Skipped notes search file for \(id, privacy: .private)")
+                                  highlights: highlights, personal: personal)
+            } catch let failed as SkippedFile {
+                skipped.insert(failed.url)
+                Self.logger.warning("Skipped search file \(failed.url.lastPathComponent, privacy: .private)")
             }
+        }
+    }
+
+    @concurrent private func searchFiles(
+        _ kind: ModuleType, including selected: Set<String>?
+    ) async throws -> [(url: URL, modules: [LampSearchedModule])] {
+        do {
+            return try await database.phone.library.searchDatabases(of: kind, including: selected)
+        } catch {
+            try Self.checkSearchError(error)
+            Self.logger.warning("Skipped \(kind.rawValue, privacy: .public) search: \(PhoneLibrary.errorCase(error), privacy: .public)")
+            return []
         }
     }
 
     private func gather(query: String, request: LampModuleSearchRequest, filter: ModuleSearchFilter,
                         limit: Int, highlights: HighlightStore.SearchSource?,
-                        notes: [LampModuleSearchDatabase]?) throws -> ModuleSearchPage {
+                        personal: [ModuleType: [LampModuleSearchDatabase]]) throws -> ModuleSearchPage {
         // A failed highlight read belongs in the warning, but only a
         // failed Scripture search can suppress the preferred result and history.
         var missedHighlights = Set<LampExactID>()
@@ -531,7 +552,7 @@ class ModuleSearch {
         let perKind = limit + 1
         guard let found = try LampModuleSearch.gather(
             request, perKind: perKind,
-            from: sources(query: query, request: request, filter: filter, notes: notes, highlights: highlights,
+            from: sources(query: query, request: request, filter: filter, personal: personal, highlights: highlights,
                           translations: translations, unsearched: unsearched,
                           missedHighlight: { missedHighlights.insert(LampExactID($0)) })
         ) else { return ModuleSearchPage(results: [], moreIn: []) }
@@ -657,11 +678,11 @@ class ModuleSearch {
     /// and the bundled one, each with its modules of a kind, and the phone's
     /// own searches of verses, dictionaries, plans and highlights. `query`
     /// is as typed.
-    private func sources(
+    func sources(
         query: String,
         request: LampModuleSearchRequest,
         filter: ModuleSearchFilter,
-        notes: [LampModuleSearchDatabase]?,
+        personal: [ModuleType: [LampModuleSearchDatabase]],
         highlights: HighlightStore.SearchSource?,
         translations: @escaping () throws -> [String],
         unsearched: @escaping (String) -> Void,
@@ -681,7 +702,9 @@ class ModuleSearch {
         return LampModuleSearchSources(
             shape: Self.resultShape,
             databases: { kind in
-                if kind == .notes, let notes { return notes }
+                if let files = personal[kind] { return files }
+                // Even a request that needed no writing index must never open frozen rows.
+                if kind == .devotional, self.database.isClaimed(.devotional) { return [] }
                 if kind == .dictionary { return try dictionaries.searchDatabases(filter: filter) }
                 // The user's, then the bundled one where it holds the kind.
                 var databases: [LampModuleSearchDatabase]
@@ -832,7 +855,7 @@ class ModuleSearch {
             return result
         }
         case .notes: hits.map { noteResult($0) }
-        case .devotional: try devotionalResults(from: hits, in: db)
+        case .devotional: try devotionalResults(from: hits, in: db, library: source != "user")
         case .quiz where source.hasPrefix("quiz:"):
             try installedQuizResults(hits, in: db, source: source)
         default: hits.map { quizResult($0, source: source) }
@@ -1139,29 +1162,37 @@ class ModuleSearch {
 
     /// Core's writings with the subtitle, date and tags the list shows,
     /// which core's results don't carry, read from `db`.
-    static func devotionalResults(from hits: [LampModuleSearchResult], in db: Database) throws -> [ModuleSearchResult] {
+    static func devotionalResults(from hits: [LampModuleSearchResult], in db: Database, library: Bool = false) throws -> [ModuleSearchResult] {
         guard !hits.isEmpty else { return [] }
         let ids = hits.map { String($0.id.dropFirst("devotional:\($0.moduleID):".count)) }
+        struct Key: Hashable {
+            let module: LampExactID
+            let writing: LampExactID
+        }
         let details = Dictionary(
             try Row.fetchAll(db, sql: """
-                SELECT id, subtitle, date, tags FROM devotional_entries
+                SELECT module_id, id, subtitle, date, tags FROM devotional_entries
                 WHERE id IN (\(ids.map { _ in "?" }.joined(separator: ", ")))
-                """, arguments: StatementArguments(ids)).map { ($0["id"] as String, $0) },
+                """, arguments: StatementArguments(ids)).map { row in
+                    (Key(module: LampExactID(row["module_id"]), writing: LampExactID(row["id"])), row)
+                },
             uniquingKeysWith: { first, _ in first }
         )
         return zip(hits, ids).map { hit, id in
-            let subtitle: String? = details[id]?["subtitle"]
-            let tags: String? = details[id]?["tags"]
+            let detail = details[Key(module: LampExactID(hit.moduleID), writing: LampExactID(id))]
+            let subtitle: String? = detail?["subtitle"]
+            let tags: String? = detail?["tags"]
             return ModuleSearchResult(
                 id: id,
-                moduleId: hit.moduleID,
+                moduleId: library && LampExactID.same(hit.moduleID, LampPersonalModule.writing.id)
+                    ? WritingCollection.id : hit.moduleID,
                 moduleName: hit.moduleName,
                 moduleType: .devotional,
                 title: subtitle.map { "\(hit.title): \($0)" } ?? hit.title,
                 snippet: hit.snippet,
                 verseId: nil,
                 rank: 0,
-                monthDay: details[id]?["date"],
+                monthDay: detail?["date"],
                 tags: tags?.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) },
                 holdsPhrase: hit.holdsPhrase
             )

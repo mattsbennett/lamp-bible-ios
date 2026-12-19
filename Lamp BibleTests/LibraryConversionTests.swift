@@ -349,6 +349,18 @@ final class LibraryConversionTests: XCTestCase {
         return lines
     }
 
+    func testWritingPreparationAndFlipLogs() async throws {
+        let (store, _) = try UserModulesFixture.personal(in: self)
+        try store.write { try $0.execute(sql: "UPDATE devotional_entries SET footnotes_json = NULL") }
+        let lines = await preparationAndFlipLogs(store, kind: .devotional)
+        XCTAssertEqual(lines, [
+            .init(publicText: "Library conversion devotional prepared: modules=2 staged=2 seconds=2 retryAfter=43"),
+            .init(publicText: "Library conversion devotional flip rolled back: modules=2 ms=1234 retryAfter=43"),
+            .init(publicText: "Library conversion devotional prepared: modules=2 staged=2 seconds=2"),
+            .init(publicText: "Library conversion devotional flip: modules=2 ms=1234")
+        ])
+    }
+
     func testNotesPreparationAndFlipLogs() async throws {
         let (store, _) = try UserModulesFixture.personal(in: self, myNotesOnly: true)
         let lines = await preparationAndFlipLogs(store, kind: .notes)

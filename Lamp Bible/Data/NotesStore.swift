@@ -17,25 +17,35 @@ struct NotesSyncSnapshot {
 
     init() {}
 
-    init(in db: Database, installed: Set<LampExactID>) throws {
-        // Notes paths already have their format-4 spelling. Project only
-        // exact installed paths into core's String-keyed dating dictionaries.
-        let folder = ModuleType.notes.libraryFolder + "/*"
+    static func currentPath(_ path: String) -> LampExactID {
+        LampExactID(LampSyncFolderLayout.formatFourPath(ofFormatThree: path) ?? path)
+    }
+
+    init(in db: Database, installed: Set<LampExactID>, kinds: Set<ModuleType>) throws {
+        // Project only exact installed paths into core's String-keyed dating
+        // dictionaries. At a source, a current record supersedes the old spelling.
+        let notes = kinds.contains(.notes) ? ModuleType.notes.libraryFolder + "/*" : ""
+        let writing = kinds.contains(.devotional) ? ModuleType.devotional.libraryFolder + "/*" : ""
+        let old = kinds.contains(.devotional) ? LampSyncFolderLayout.FormatThree.writingFolder + "/*" : ""
         let rows = try Row.fetchCursor(db, sql: """
-            SELECT source, path, uploaded_digest FROM sync_file_records WHERE path GLOB ?
-            """, arguments: [folder])
+            SELECT source, path, uploaded_digest FROM sync_file_records
+            WHERE path GLOB ? OR path GLOB ? OR path GLOB ?
+            """, arguments: [notes, writing, old])
         while let row = try rows.next() {
-            let path = LampExactID(row["path"])
+            let original: String = row["path"]
+            let path = Self.currentPath(original)
             let digest: String? = row["uploaded_digest"]
             if let digest { digests[path, default: []].insert(digest) }
             if installed.contains(path) {
-                records.sources[row["source"], default: .init()].files[path.string] = .init(uploadedDigest: digest)
+                let source: String = row["source"]
+                if !LampExactID.same(original, path.string), records.record(path.string, in: source) != nil { continue }
+                records.sources[source, default: .init()].files[path.string] = .init(uploadedDigest: digest)
             }
         }
-        removals = try ModuleDatabase.pendingNotesRemovals(in: db)
+        removals = try kinds.flatMap { try ModuleDatabase.pendingModuleRemovals(in: db, kind: $0) }
         for removal in removals {
-            let key = LampExactID(removal.path)
-            if installed.contains(key) { removedHere[key] = removal.at }
+            let key = Self.currentPath(removal.path)
+            if installed.contains(key) { removedHere[key] = max(removedHere[key] ?? removal.at, removal.at) }
         }
     }
 
@@ -48,10 +58,12 @@ struct NotesSyncSnapshot {
 }
 
 extension ModuleDatabase {
-    static func pendingNotesRemovals(in db: Database) throws -> [SyncPendingManifestChange] {
-        try SyncPendingManifestChange.fetchAll(db, sql: """
-            SELECT * FROM sync_pending_manifest_changes WHERE change = 'delete' AND path GLOB ?
-            """, arguments: [ModuleType.notes.libraryFolder + "/*"])
+    static func pendingModuleRemovals(in db: Database, kind: ModuleType) throws -> [SyncPendingManifestChange] {
+        let folder = kind.libraryFolder + "/*"
+        let old = kind == .devotional ? LampSyncFolderLayout.FormatThree.writingFolder + "/*" : folder
+        return try SyncPendingManifestChange.fetchAll(db, sql: """
+            SELECT * FROM sync_pending_manifest_changes WHERE change = 'delete' AND (path GLOB ? OR path GLOB ?)
+            """, arguments: [folder, old])
     }
 
     #if DEBUG
@@ -63,18 +75,16 @@ extension ModuleDatabase {
     // The caller has applied pendingErasure to every source. A hand import
     // includes its destination so the queue snapshot predates the install.
     @concurrent func notesSnapshot(
-        passSource: String? = nil, importing path: LampExactID? = nil
+        passSource: String? = nil, importing path: LampExactID? = nil, kinds: Set<ModuleType> = [.notes]
     ) async throws -> (notes: NotesSyncSnapshot, pass: LampSyncFileRecords) {
         #if DEBUG
         try Self.beforeNotesListing?()
         #endif
-        let files = try await phone.library.installedModuleFiles().filter { $0.module.kind == .notes }
+        let files = try await phone.library.installedModuleFiles().filter { kinds.contains($0.module.kind) }
         var installed = Set(files.compactMap { try? LampExactID($0.syncPath()) })
         if let path { installed.insert(path) }
-        // K26 currently covers only Notes/*. Before claiming writings, include
-        // Writing/* and map format-3 Devotionals/ paths to Writing/ as well.
         var (notes, pass) = try read { db in
-            let notes = try NotesSyncSnapshot(in: db, installed: installed)
+            let notes = try NotesSyncSnapshot(in: db, installed: installed, kinds: kinds)
             let pass = try passSource.map { try Self.libraryRecords(source: $0, in: db) } ?? LampSyncFileRecords()
             return (notes, pass)
         }
@@ -91,18 +101,23 @@ extension ModuleDatabase {
             }
             // A portable restore can bring back editable rows directly,
             // without leaving an archive to adopt.
-            for module in try await phone.library.editableModules(kind: .notes) {
-                let path = try LampSyncFolderLayout.modulePath(kind: .notes, moduleID: module.id)
+            for module in try await phone.library.editableModules() where kinds.contains(module.kind) {
+                let path = try LampSyncFolderLayout.modulePath(kind: .init(module.kind), moduleID: module.id)
                 notes.restored.insert(LampExactID(path))
             }
         }
         return (notes, pass)
     }
 
-    @concurrent func notesOutsidePass(importing path: LampExactID? = nil) async throws -> NotesSyncSnapshot {
+    @concurrent func notesOutsidePass(importing path: LampExactID? = nil, kind: ModuleType = .notes) async throws -> NotesSyncSnapshot {
         let pending = try await phone.library.pendingErasure()
         try forgetErasedRecords(pending.paths, claims: claimedKinds)
-        return try await notesSnapshot(importing: path).notes
+        return try await notesSnapshot(importing: path, kinds: [kind]).notes
+    }
+
+    @concurrent func adoptInstalledWriting(source: String = "") async throws {
+        guard isClaimed(.devotional) else { return }
+        try await adoptInstalledModules(notesOutsidePass(kind: .devotional), kinds: [.devotional], source: source)
     }
 
     // No active provider means no provider revision to prefer.
@@ -113,19 +128,21 @@ extension ModuleDatabase {
 
     // The install committed. Cancel its deletion even if the following
     // adoption fails, using the pre-install snapshot for both operations.
-    @concurrent func finishNotesImport(_ path: LampExactID, snapshot: NotesSyncSnapshot, source: String) async {
+    @concurrent func finishModuleImport(
+        _ path: LampExactID, kind: ModuleType, snapshot: NotesSyncSnapshot, source: String
+    ) async {
         var snapshot = snapshot
         let logger = Logger(subsystem: "com.neus.Lamp-Bible", category: "NotesStore")
         do {
-            try clearPendingManifestChanges(snapshot.removals.filter { LampExactID($0.path) == path })
+            try clearPendingManifestChanges(snapshot.removals.filter { NotesSyncSnapshot.currentPath($0.path) == path })
         } catch {
-            logger.warning("Could not clear notes removal: \(PhoneLibrary.errorCase(error), privacy: .public)")
+            logger.warning("Could not clear module removal: \(PhoneLibrary.errorCase(error), privacy: .public)")
         }
         do {
-            snapshot.removals.removeAll { LampExactID($0.path) == path }
-            try await adoptInstalledNotes(snapshot, source: source)
+            snapshot.removals.removeAll { NotesSyncSnapshot.currentPath($0.path) == path }
+            try await adoptInstalledModules(snapshot, kinds: [kind], source: source)
         } catch {
-            logger.warning("Notes installed but adoption failed: \(PhoneLibrary.errorCase(error), privacy: .public)")
+            logger.warning("Module installed but adoption failed: \(PhoneLibrary.errorCase(error), privacy: .public)")
         }
     }
 
@@ -134,21 +151,28 @@ extension ModuleDatabase {
     @concurrent func adoptInstalledNotes(
         _ snapshot: NotesSyncSnapshot, source: String
     ) async throws -> Bool {
-        guard isClaimed(.notes) else { return false }
+        try await adoptInstalledModules(snapshot, kinds: [.notes], source: source)
+    }
+
+    @discardableResult
+    @concurrent func adoptInstalledModules(
+        _ snapshot: NotesSyncSnapshot, kinds: Set<ModuleType>, source: String
+    ) async throws -> Bool {
+        guard !kinds.isEmpty, kinds.isSubset(of: claimedKinds) else { return false }
         var returned = snapshot.restored
         #if DEBUG
         try Self.beforeNotesAdoption?()
         #endif
         let results = try await phone.library.makeInstalledModulesEditable(
-            kinds: [.notes], records: snapshot.records, source: source,
+            kinds: kinds, records: snapshot.records, source: source,
             removedHere: Dictionary(snapshot.removedHere.map { ($0.key.string, $0.value) }, uniquingKeysWith: max)
         )
         for result in results where result.verdict.madeEditable {
-            let path = try LampSyncFolderLayout.modulePath(kind: .notes, moduleID: result.module.id)
+            let path = try LampSyncFolderLayout.modulePath(kind: .init(result.module.kind), moduleID: result.module.id)
             returned.insert(LampExactID(path))
         }
         let cancelled = snapshot.removals.filter { removal in
-            let key = LampExactID(removal.path)
+            let key = NotesSyncSnapshot.currentPath(removal.path)
             // Different sources can have different removal times for the same pick.
             if let picked = snapshot.pickedAt[key] { return removal.at < picked }
             return returned.contains(key)
@@ -156,10 +180,13 @@ extension ModuleDatabase {
         let adopted = results.contains { $0.verdict.madeEditable }
         if adopted || !cancelled.isEmpty {
             await phone.refreshAfterChange()
-            await refreshNotesList()
+            if kinds.contains(.notes) { await refreshNotesList() }
+            if kinds.contains(.devotional) { await refreshWritingList() }
             // The queue matches the original source, path and stamp. Never
             // re-read the queue and cancel a deletion made during adoption.
             try clearPendingManifestChanges(cancelled)
+        } else if kinds == [.devotional] {
+            await refreshWritingList()
         }
         return adopted
     }
@@ -179,7 +206,7 @@ extension ModuleDatabase {
     @discardableResult
     @concurrent func createNotesModule(_ module: Module) async throws -> String {
         guard module.type == .notes, isClaimed(.notes) else { throw ModuleSyncError.moduleNotEditable(module.id) }
-        return try await creatingNotesModule {
+        return try await creatingPersonalModule {
             try await phone.library.createEditableModule(
                 kind: .notes, name: module.name, description: module.description,
                 author: module.author, version: module.version
@@ -190,14 +217,15 @@ extension ModuleDatabase {
     // The ID may only be known after creation. Take the queue snapshot
     // first so a subsequent deletion stays queued at its own timestamp.
     @discardableResult
-    @concurrent fileprivate func creatingNotesModule(
-        _ create: () async throws -> LampEditableModule
+    @concurrent func creatingPersonalModule(
+        kind: ModuleType = .notes, _ create: () async throws -> LampEditableModule
     ) async throws -> String {
-        let pending = try read(Self.pendingNotesRemovals)
+        let pending = try read { try Self.pendingModuleRemovals(in: $0, kind: kind) }
         let created = try await create()
-        let path = try LampSyncFolderLayout.modulePath(kind: .notes, moduleID: created.id)
-        try clearPendingManifestChanges(pending.filter { LampExactID.same($0.path, path) })
-        await refreshNotesList()
+        let path = try LampExactID(LampSyncFolderLayout.modulePath(kind: .init(kind), moduleID: created.id))
+        if kind == .devotional { await refreshWritingList() }
+        try clearPendingManifestChanges(pending.filter { NotesSyncSnapshot.currentPath($0.path) == path })
+        if kind == .notes { await refreshNotesList() }
         return created.id
     }
 
@@ -332,7 +360,7 @@ struct NotesStore {
             readOnly = false
         } else {
             let personal = Self.isMyNotes(scope.moduleId)
-            let localDeletions = personal ? nil : database.notesDeletions(scope.moduleId).completed
+            let localDeletions = personal ? nil : database.moduleDeletions(scope.moduleId).completed
             let module = personal ? nil : try await library.editableModule(id: scope.moduleId)
             if personal || module?.kind == .notes {
                 entries = try await libraryChapter(scope)
@@ -408,7 +436,7 @@ struct NotesStore {
     // An editor opened before the claim predates all local deletions.
     func deletedHere(_ scope: NotesScope, since localDeletions: Int) -> Bool {
         claimed && !Self.isMyNotes(scope.moduleId) &&
-            database.notesDeletions(scope.moduleId).completed != localDeletions
+            database.moduleDeletions(scope.moduleId).completed != localDeletions
     }
 
     @concurrent nonisolated func saveChapter(
@@ -499,7 +527,7 @@ struct NotesStore {
             try requireInstalledNotes(id)
             throw error
         } catch ModuleSyncError.moduleNotFound { /* No read-only copy either. */ }
-        let deletions = database.notesDeletions(id)
+        let deletions = database.moduleDeletions(id)
         guard deletions.pending == 0 else { throw error }
         guard deletions.completed == (source?.localDeletions ?? 0) else { return nil }
 
@@ -610,7 +638,7 @@ struct NotesStore {
         guard !imports.isEmpty else { return count }
         let owner = Self.owner(moduleId)
         if !LampExactID.same(owner, LampPersonalModule.notes.id), try await library.editableModule(id: owner) == nil {
-            try await database.creatingNotesModule {
+            try await database.creatingPersonalModule {
                 try await library.createEditableModule(kind: .notes, name: name, id: owner)
             }
         }

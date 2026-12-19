@@ -282,7 +282,7 @@ class DevotionalImportExportManager {
         }
 
         for mediaRef in mediaRefs {
-            guard let sourceURL = WritingStore.shared.mediaURL(
+            guard let sourceURL = try WritingStore.shared.mediaURL(
                 for: mediaRef,
                 writingId: devotionalId,
                 moduleId: moduleId

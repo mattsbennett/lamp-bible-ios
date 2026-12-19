@@ -6,7 +6,7 @@ import LampCore
 import LampModuleKit
 import os
 
-/// Installed files and editable notes. Bundled modules stay in BundledModuleDatabase.
+/// Installed files and editable notes and writing modules. Bundled modules stay in BundledModuleDatabase.
 final class PhoneLibrary: Sendable {
     static let shared = PhoneLibrary()
     private static let logger = Logger(subsystem: "com.neus.Lamp-Bible", category: "PhoneLibrary")
@@ -91,6 +91,7 @@ final class PhoneLibrary: Sendable {
     private struct Listing: Sendable {
         var files: [LampInstalledModuleFile] = []
         var translations: [LampExactID: TranslationSummary] = [:]
+        var incompleteWriting = false
         var otherKinds: Set<LampExactID> = []
         var unavailable: Set<LampExactID> = []
         var nextRetry: ContinuousClock.Instant?
@@ -107,6 +108,7 @@ final class PhoneLibrary: Sendable {
                 guard file.fileURL.isFileURL,
                       file.fileURL.deletingLastPathComponent().standardizedFileURL.path == modules else {
                     if file.module.kind == .translation { unavailable.insert(id) }
+                    if file.module.kind == .devotional { incompleteWriting = true }
                     PhoneLibrary.logger.error("Skipped installed module outside Modules")
                     continue
                 }
@@ -138,6 +140,7 @@ final class PhoneLibrary: Sendable {
                     // A file disappearing between enumeration and stat is
                     // also an incomplete catalog, not proof of removal.
                     if file.module.kind == .translation { unavailable.insert(id) }
+                    if file.module.kind == .devotional { incompleteWriting = true }
                     let reason = PhoneLibrary.errorCase(error)
                     PhoneLibrary.logger.error("Skipped installed module: \(reason, privacy: .public)")
                 }
@@ -170,10 +173,13 @@ final class PhoneLibrary: Sendable {
         var started = 0
         var published = 0
         var listing: Listing?
-        var firstNotesLoad: DispatchGroup?
+        var firstEditableLoad: [ModuleType: DispatchGroup] = [:]
         var notesGeneration = 0
         var notesPublished = 0
         var notes: [LampEditableModule]?
+        var writingGeneration = 0
+        var writingPublished = 0
+        var writing: [LampEditableModule]?
         // Readers keep the memo belonging to their snapshot. A late probe
         // can never put its result into the next generation.
         var absence = OSAllocatedUnfairLock(initialState: [LampExactID: Bool]())
@@ -181,11 +187,42 @@ final class PhoneLibrary: Sendable {
         var awaitingTranslations = false
         // Enumeration can fail before there is a listing, or invalidate one.
         var retryEnumerationAfter: ContinuousClock.Instant?
+        var retryWritingAfter: ContinuousClock.Instant?
         var retryTask: Task<Void, Never>?
         var firstLoad: DispatchGroup?
         var failure: Error?
     }
     private let state = OSAllocatedUnfairLock(initialState: State())
+
+    var editableWriting: [LampEditableModule]? { state.withLock { $0.writing } }
+
+    @discardableResult
+    @concurrent func refreshEditableWriting() async throws -> Bool {
+        let generation = state.withLock {
+            $0.writingGeneration += 1
+            return $0.writingGeneration
+        }
+        let modules: [LampEditableModule]
+        do {
+            modules = try await library.editableModules(kind: .devotional)
+        } catch {
+            // A failed refresh after a change cannot prove a saved choice is gone.
+            state.withLock {
+                guard generation > $0.writingPublished else { return }
+                $0.writingPublished = generation
+                $0.writing = nil
+            }
+            throw error
+        }
+        return state.withLock {
+            guard generation > $0.writingPublished else { return false }
+            $0.writingPublished = generation
+            let previous = $0.writing
+            $0.writing = modules
+            return previous != modules
+                || previous?.elementsEqual(modules, by: { LampExactID.same($0.id, $1.id) }) != true
+        }
+    }
 
     // Read only under the notes claim. A late pass must not publish a
     // listing from before a hand edit over the listing that followed it.
@@ -194,33 +231,40 @@ final class PhoneLibrary: Sendable {
     // Synchronous registry readers share one attempt. As for installed
     // files, run it outside the cooperative pool the readers may occupy.
     func loadEditableNotesIfNeeded(onChange: @escaping @MainActor @Sendable () -> Void) throws {
-        guard editableNotes == nil else { return }
-        guard !isMainThread() else { throw ReadError.notesNotLoaded }
+        try loadEditableIfNeeded(.notes, onChange: onChange)
+    }
+
+    func loadEditableIfNeeded(_ kind: ModuleType, onChange: @escaping @MainActor @Sendable () -> Void) throws {
+        let writing = kind == .devotional
+        let missing: ReadError = writing ? .writingNotLoaded : .notesNotLoaded
+        @Sendable func loaded(_ state: State) -> Bool { writing ? state.writing != nil : state.notes != nil }
+        guard !state.withLock({ loaded($0) }) else { return }
+        guard !isMainThread() else { throw missing }
         let wait = state.withLock { current -> DispatchGroup? in
-            guard current.notes == nil else { return nil }
-            if let pending = current.firstNotesLoad { return pending }
+            guard !loaded(current) else { return nil }
+            if let pending = current.firstEditableLoad[kind] { return pending }
             let pending = DispatchGroup()
             pending.enter()
-            current.firstNotesLoad = pending
+            current.firstEditableLoad[kind] = pending
             Task.detached(executorPreference: Loader.shared, priority: .userInitiated) { [self] in
                 let changed: Bool
                 do {
-                    changed = try await refreshEditableNotes()
+                    changed = try await (writing ? refreshEditableWriting() : refreshEditableNotes())
                 } catch {
-                    Self.logger.error("Could not list editable notes: \(Self.errorCase(error), privacy: .public)")
+                    Self.logger.error("Could not list editable modules: \(Self.errorCase(error), privacy: .public)")
                     changed = false
                 }
-                state.withLock { $0.firstNotesLoad = nil }
+                state.withLock { $0.firstEditableLoad[kind] = nil }
                 pending.leave()
                 if changed { await onChange() }
             }
             return pending
         }
         if let wait {
-            onNotesWait()
+            if !writing { onNotesWait() }
             wait.wait()
         }
-        guard editableNotes != nil else { throw ReadError.notesNotLoaded }
+        guard state.withLock({ loaded($0) }) else { throw missing }
     }
 
     @discardableResult
@@ -348,6 +392,12 @@ final class PhoneLibrary: Sendable {
             Self.logger.error("Translation summary unavailable: \(String(describing: type(of: error)), privacy: .public)")
             return nil
         }
+    }
+
+    func installedWriting() throws -> [LampInstalledModuleFile] {
+        let listing = try loadedListing(retryingIncompleteWriting: true)
+        guard !listing.incompleteWriting else { throw ReadError.writingNotLoaded }
+        return listing.files.filter { $0.module.kind == .devotional }
     }
 
     func installedModules() throws -> [LampInstalledModuleFile] {
@@ -513,6 +563,7 @@ final class PhoneLibrary: Sendable {
                     current.published = generation
                     current.listing = listing
                     current.retryEnumerationAfter = nil
+                    if !listing.incompleteWriting { current.retryWritingAfter = nil }
                     if listing.unavailable.isEmpty { current.awaitingTranslations = false }
                     current.failure = nil
                 case .failure(let error) where generation > current.published:
@@ -530,13 +581,25 @@ final class PhoneLibrary: Sendable {
         }
     }
 
-    private func loadedListing() throws -> Listing {
+    private func loadedListing(retryingIncompleteWriting: Bool = false) throws -> Listing {
         guard !isMainThread() else { throw ReadError.mainThread }
-        if let listing = state.withLock({ $0.listing }) { return listing }
+        if let listing = state.withLock({ $0.listing }), !retryingIncompleteWriting || !listing.incompleteWriting {
+            return listing
+        }
         let wait = state.withLock { current -> DispatchGroup? in
-            if current.listing == nil, current.firstLoad == nil {
-                _ = startLoad(&current) { [library] in try await library.installedModuleFiles() }
+            if let listing = current.listing {
+                guard retryingIncompleteWriting, listing.incompleteWriting else { return nil }
+                // Join one fresh enumeration. Other kinds can still use this listing.
+                if let pending = current.firstLoad { return pending }
+                let start = now()
+                if let retry = current.retryWritingAfter, retry > start { return nil }
+                current.retryWritingAfter = start + Self.summaryBackoff
+                current.firstLoad = DispatchGroup()
+                current.firstLoad?.enter()
+            } else if let pending = current.firstLoad {
+                return pending
             }
+            _ = startLoad(&current) { [library] in try await library.installedModuleFiles() }
             return current.firstLoad
         }
         wait?.wait()
@@ -558,12 +621,13 @@ final class PhoneLibrary: Sendable {
     #endif
 
     enum ReadError: LocalizedError {
-        case mainThread, unresolved, notesNotLoaded
+        case mainThread, unresolved, notesNotLoaded, writingNotLoaded
 
         var errorDescription: String? {
             switch self {
             case .mainThread: "Lamp couldn’t open the library here. Please try again."
             case .unresolved: "Lamp can’t read this translation yet. Please try again in a moment."
+            case .writingNotLoaded: "Lamp hasn’t loaded your writing modules yet. Please try again in a moment."
             case .notesNotLoaded: "Lamp hasn’t loaded your notes modules yet. Please try again in a moment."
             }
         }

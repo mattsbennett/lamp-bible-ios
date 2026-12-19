@@ -1088,7 +1088,7 @@ struct SearchView: View {
                 let translations = (try? TranslationDatabase.shared.getAllTranslations()) ?? []
                 return (
                     moduleSearch.getSearchableModules(highlights: source),
-                    moduleSearch.getAllDevotionalTags(),
+                    await moduleSearch.getAllDevotionalTags(),
                     moduleSearch.getAllHighlightColors(source),
                     HighlightMarkChoices.load(source),
                     translations.filter { translation in

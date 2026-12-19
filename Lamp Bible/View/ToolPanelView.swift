@@ -1334,17 +1334,33 @@ struct RescueNoticeBanner: View {
     let notice: LampRescueNotice
     let manager: ModuleSyncManager
     var show: ((Int) -> Void)?
+    @State private var opening = false
+    @State private var rescuedWriting: LinkedWriting?
     @State private var bookNames: [Int: String] = [:]
 
-    static func message(_ notice: LampRescueNotice) -> String {
+    var message: String {
+        Self.message(notice, phoneWorkspace: manager.phoneWorkspaceNoticeID == notice.id)
+    }
+
+    static func message(_ notice: LampRescueNotice, phoneWorkspace: Bool = false) -> String {
         var message = "“\(notice.moduleName)” was deleted on another device. "
-        message += notice.noteCount == 1
-            ? "1 note you wrote here hadn’t synced, so it was kept in My Notes."
-            : "\(notice.noteCount) notes you wrote here hadn’t synced, so they were kept in My Notes."
-        if notice.appended {
+        if notice.noteCount > 0 {
             message += notice.noteCount == 1
-                ? " It was added under an existing note."
-                : " At least one was added under an existing note."
+                ? "1 note you wrote here hadn’t synced, so it was kept in My Notes."
+                : "\(notice.noteCount) notes you wrote here hadn’t synced, so they were kept in My Notes."
+            if notice.appended {
+                message += notice.noteCount == 1
+                    ? " It was added under an existing note."
+                    : " At least one was added under an existing note."
+            }
+        } else {
+            let titles = notice.writingTitles.map { "“\($0.isEmpty ? "Untitled" : $0)”" }
+            let one = titles.count == 1
+            message += titles.formatted(.list(type: .and)) + " hadn’t synced, so "
+                + (one ? "it was kept in My Writing." : "they were kept in My Writing.")
+            if notice.workspaceStayedUnderOldID || phoneWorkspace {
+                message += (one ? " Its" : " Their") + " documents, review marks, sources and chats stay with the deleted module."
+            }
         }
         if notice.droppedPictures { message += " Some pictures could not be kept." }
         return message
@@ -1360,7 +1376,7 @@ struct RescueNoticeBanner: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            let text = Text(verbatim: Self.message(notice))
+            let text = Text(verbatim: message)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
             if show != nil {
@@ -1374,7 +1390,17 @@ struct RescueNoticeBanner: View {
                 text
             }
             HStack(spacing: 20) {
-                if let show, let first = notice.noteReferences.first {
+                if let first = notice.writingIDs.first {
+                    Button("Show") { opening = true }
+                        .task(id: opening) {
+                            guard opening else { return }
+                            let linked = await LinkedWriting.load(id: first)
+                            guard !Task.isCancelled else { return }
+                            opening = false
+                            rescuedWriting = linked
+                        }
+                        .sheet(item: $rescuedWriting) { LinkedWritingSheet(linked: $0) }
+                } else if let show, let first = notice.noteReferences.first {
                     if notice.noteReferences.count == 1 {
                         Button("Show") { show(first) }
                     } else {
@@ -1672,7 +1698,7 @@ final class NotesPane {
             } catch {
                 if lateEdit == nil, scope == load.scope { hasUnsavedNotes = true }
                 if let lateEdit, let heldSection, store.claimed {
-                    let deletions = store.database.notesDeletions(scope.moduleId)
+                    let deletions = store.database.moduleDeletions(scope.moduleId)
                     if deletions.pending > 0 || deletions.completed != localDeletions {
                         pendingEditorEdits.append(.init(scope: scope, source: source, section: heldSection,
                                                         content: lateEdit.content))
@@ -2299,7 +2325,7 @@ struct ToolPanelView: View {
         } else if panelMode == .notes {
             return notesModules.first(where: { LampExactID.same($0.id, notesModuleId) })?.name ?? "Notes"
         } else if panelMode == .devotionals {
-            return devotionalsModules.first(where: { $0.id == devotionalsModuleId })
+            return devotionalsModules.first(where: { LampExactID.same($0.id, devotionalsModuleId) })
                 .map { DevotionalPickerView.displayName(ofModuleNamed: $0.name) } ?? "Writing"
         }
         return panelMode.displayName
@@ -2347,6 +2373,9 @@ struct ToolPanelView: View {
             .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { notification in
                 let changed = LibraryModulesChange.types(in: notification)
                 if changed.contains(.commentary) { commentaryRevision &+= 1 }
+                if changed.contains(.devotional), moduleDatabase.isClaimed(.devotional) {
+                    Task { await loadDevotionalsModules() }
+                }
                 guard changed.contains(.notes) else { return }
                 // The module in use may be the one deleted: the picker moves
                 // to one still here, and that module's notes load.
@@ -2521,7 +2550,7 @@ struct ToolPanelView: View {
                                 showingDevotionalPicker = true
                                 selectedDevotional = nil
                             } label: {
-                                if panelMode == .devotionals && devotionalsModuleId == module.id {
+                                if panelMode == .devotionals && LampExactID.same(devotionalsModuleId, module.id) {
                                     Label(DevotionalPickerView.displayName(ofModuleNamed: module.name), systemImage: "checkmark")
                                 } else {
                                     Text(DevotionalPickerView.displayName(ofModuleNamed: module.name))
@@ -3728,22 +3757,22 @@ struct ToolPanelView: View {
         do {
             writingPickerGeneration &+= 1
             let generation = writingPickerGeneration
-            let database = moduleDatabase
-            let modules = try await Task.detached { try database.registry.getAllModules(type: .devotional) }.value
+            let store = WritingStore(database: moduleDatabase, manager: .shared)
+            let modules = try await store.modules()
             guard generation == writingPickerGeneration else { return }
             devotionalsModules = modules.map { ($0.id, $0.name) }
 
             // If no modules exist yet, the default will be created on first use
             // If current selection is not in list, select first available
-            if !devotionalsModules.isEmpty && !devotionalsModules.contains(where: { $0.id == devotionalsModuleId }) {
-                devotionalsModuleId = devotionalsModules.first?.id ?? WritingCollection.id
+            if !modules.isEmpty {
+                let choice = DevotionalPickerView.selection(devotionalsModuleId, in: modules)
+                if !LampExactID.same(choice, devotionalsModuleId) { devotionalsModuleId = choice }
             }
 
             // If still empty, try to create default module
             if devotionalsModules.isEmpty {
-                try await WritingStore.shared.ensureMyWriting()
-                // Reload after creating default
-                let updatedModules = try await Task.detached { try database.registry.getAllModules(type: .devotional) }.value
+                try await store.ensureMyWriting()
+                let updatedModules = try await store.modules()
                 guard generation == writingPickerGeneration else { return }
                 devotionalsModules = updatedModules.map { ($0.id, $0.name) }
             }

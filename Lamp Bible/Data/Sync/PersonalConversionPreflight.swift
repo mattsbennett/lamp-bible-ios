@@ -38,7 +38,7 @@ enum PersonalConversionPreflight {
                 : [.oldCollection, .relatedIDs, .differentSeriesID, .subscriptions, .readOnlyRows]
             fields += [.changeTags, .invalidMedia, .missingPictures]
             if kind == .devotional { fields.append(.readOnlyMissingPictures) }
-            if kind == .notes { fields += [.readOnlyNoServerCopy, .readOnlyRowsDiffer] }
+            fields += [.readOnlyNoServerCopy, .readOnlyRowsDiffer]
             return fields + [.unreferencedFiles, .conflicts, .orphanConflicts]
         }
 
@@ -48,8 +48,10 @@ enum PersonalConversionPreflight {
             case .invalidPath, .pathMismatch, .pendingRevision, .orphanSets, .readOnlyNoServerCopy, .readOnlyRowsDiffer,
                  .noSet, .multipleSets, .differingPairs, .invalidReferences, .oldCollection, .orphanConflicts:
                 true
-            case .missingPictures, .invalidMedia: kind == .devotional && (role == .collection || role == .editable)
-            case .conflicts: kind == .notes && role == .readOnly
+            case .invalidMedia: kind == .devotional && role != nil
+            case .readOnlyMissingPictures: kind == .devotional && role == .readOnly
+            case .missingPictures: kind == .devotional && (role == .collection || role == .editable)
+            case .conflicts: role == .readOnly
             default: false
             }
         }
@@ -81,6 +83,8 @@ enum PersonalConversionPreflight {
         var modules: [Module] = []
         var ledger: [Ledger] = []
         var unreferencedFiles = 0
+        // No export covers these paths during a rehearsal.
+        var readOnlyWritingPictures = Set<String>()
 
         func count(_ check: Check) -> Int {
             if check == .unreferencedFiles { return unreferencedFiles }
@@ -189,7 +193,7 @@ enum PersonalConversionPreflight {
                     }
                     if record?.pendingRevision != nil { module.add(.pendingRevision) }
                     if inputs.source != nil, path != nil, record == nil { module.add(.noRecord) }
-                    if kind == .notes, module.role == .readOnly, record?.effectiveRevision == nil {
+                    if kind != .highlights, module.role == .readOnly, record?.effectiveRevision == nil {
                         module.add(.readOnlyNoServerCopy)
                     }
                     if kind == .highlights {
@@ -220,6 +224,7 @@ enum PersonalConversionPreflight {
                     report.modules.append(module)
                 }
                 if kind != .highlights { report.unreferencedFiles = pictures.unreferenced(kind) }
+                report.readOnlyWritingPictures = pictures.readOnlyWriting
                 for item in ledgerKinds(kind) {
                     let row = try Row.fetchOne(db, sql: """
                         SELECT COUNT(*) AS total, COUNT(deleted_at) AS deletions FROM personal_sync_ledger WHERE kind = ?
@@ -250,12 +255,15 @@ enum PersonalConversionPreflight {
 
     // Compare the stored rows before the phone writer can normalize lists or
     // rebuild references. Import recomputes search_text from content and footnotes.
-    static func matchesReadOnlyNotes(_ database: ModuleDatabase, id: String, server: Database) throws -> Bool {
-        try database.read { db in
+    static func matchesReadOnlyRows(
+        _ database: ModuleDatabase, kind: ModuleType, id: String, server: Database
+    ) throws -> Bool {
+        let table = kind == .notes ? "note_entries" : "devotional_entries"
+        return try database.read { db in
             let local = try Row.fetchCursor(db, sql: """
-                SELECT * FROM note_entries WHERE module_id = ? ORDER BY id COLLATE BINARY
+                SELECT * FROM \(table) WHERE module_id = ? ORDER BY id COLLATE BINARY
                 """, arguments: [id])
-            let remote = try Row.fetchCursor(server, sql: "SELECT * FROM note_entries ORDER BY id COLLATE BINARY")
+            let remote = try Row.fetchCursor(server, sql: "SELECT * FROM \(table) ORDER BY id COLLATE BINARY")
             while let row = try local.next() {
                 try Task.checkCancellation()
                 guard let copy = try remote.next() else { return false }
@@ -316,7 +324,7 @@ enum PersonalConversionPreflight {
 
     private static func writings(_ db: Database, _ module: inout Module, _ pictures: inout Pictures) throws {
         let entries = try Row.fetchCursor(db, sql: """
-            SELECT id, media_json, related_ids != '' AS related,
+            SELECT id, media_json, content_json, related_ids != '' AS related,
                    series_id IS NOT NULL AND series_id IS NOT series_name AS different,
                    subscription_id, is_read_only, record_change_tag FROM devotional_entries WHERE module_id = ?
             """, arguments: [module.id])
@@ -328,7 +336,8 @@ enum PersonalConversionPreflight {
             if (row["is_read_only"] as Int?) == 1 { module.add(.readOnlyRows) }
             if (row["record_change_tag"] as String?) != nil { module.add(.changeTags) }
             let missing: Check = module.role == .readOnly ? .readOnlyMissingPictures : .missingPictures
-            pictures.check(row["media_json"], module: &module, missing: missing) { id, name in
+            pictures.check(row["media_json"], module: &module, missing: missing,
+                           content: module.role == .readOnly ? row["content_json"] : nil, writingID: row["id"]) { id, name in
                 try LampPortableDevotionalMedia.iOSRemotePath(moduleID: id, devotionalID: row["id"], filename: name)
             }
         }
@@ -351,13 +360,27 @@ enum PersonalConversionPreflight {
         module.add(.orphanConflicts, row?["missing"] ?? 0)
     }
 
+    static func linkedPictures(_ content: String, writingID: String) throws -> [String] {
+        let markdown = LampPortableDevotionalMedia.plainMarkdown(from: content) ?? content
+        return try LampPortableDevotionalMedia.references(in: markdown, devotionalID: writingID).map(\.filename)
+    }
+
     private struct Pictures {
         let database: ModuleDatabase
         var referenced = Set<String>()
+        var readOnlyWriting = Set<String>()
 
         mutating func check(_ json: String?, module: inout Module, missing: Check = .missingPictures,
+                            content: String? = nil, writingID: String? = nil,
                             path: (String, String) throws -> String) {
-            guard let names = try? LampPortableDevotionalMedia.filenames(in: json) else {
+            var names: [String]
+            do {
+                names = try LampPortableDevotionalMedia.filenames(in: json)
+                if let content, let writingID {
+                    names += try PersonalConversionPreflight.linkedPictures(content, writingID: writingID)
+                    names = Set(names.map(LampExactID.init)).map(\.string)
+                }
+            } catch {
                 module.add(.invalidMedia)
                 return
             }
@@ -369,6 +392,9 @@ enum PersonalConversionPreflight {
                 let url = database.documentsURL.appendingPathComponent(remotePath)
                 if (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
                     referenced.insert(LampBookMediaFiles.fileSystemKey(remotePath))
+                    if missing == .readOnlyMissingPictures {
+                        readOnlyWriting.insert(LampBookMediaFiles.fileSystemKey(url.standardizedFileURL.path))
+                    }
                 } else {
                     module.add(missing)
                 }

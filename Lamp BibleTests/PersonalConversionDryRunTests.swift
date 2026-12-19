@@ -72,6 +72,42 @@ final class PersonalConversionDryRunTests: XCTestCase {
         }
     }
 
+    func testReadOnlyFlagDoesNotSkipHighlightSets() async throws {
+        let store = try settled()
+        try store.write { try $0.execute(sql: "UPDATE modules SET is_editable = 0 WHERE type = 'highlights'") }
+        let run = try diagnostic(store, kind: .highlights)
+        let reports = await run.run { _ in }
+        XCTAssertEqual(reports.first?.total.readOnlySkipped, 0)
+        XCTAssertEqual(reports.first?.total.differences, [:])
+    }
+
+    func testDryRunSkipsAndCountsReadOnlyWriting() async throws {
+        let store = try settled()
+        try store.write { db in
+            try db.execute(sql: """
+                UPDATE devotional_entries SET media_json = '[{"filename":"map.png"}]',
+                    content_json = '[{"type":"paragraph","content":{"text":"![Photo](lamp-media://morning/photo.png)"}}]'
+                WHERE id = 'morning'
+                """)
+        }
+        let folder = store.documentsURL.appendingPathComponent("WritingMedia/daily/morning")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        for name in ["map.png", "photo.png", "spare.png"] {
+            try Data([1]).write(to: folder.appendingPathComponent(name))
+        }
+        var run = try diagnostic(store, kind: .devotional)
+        run.afterStage = { _, root in
+            let files = try await LampLibrary(rootURL: root).installedModuleFiles()
+            XCTAssertTrue(files.isEmpty)
+        }
+        var lines: [Run.Line] = []
+        let reports = await run.run { lines.append($0) }
+        XCTAssertEqual(reports.first?.total.readOnlySkipped, 1)
+        XCTAssertTrue(lines.first?.publicText.contains("readOnlySkipped=1") == true)
+        XCTAssertEqual(reports.first?.unreferencedFiles, 1)
+        XCTAssertEqual(lines.filter { $0.moduleID == "daily" && $0.publicText.contains("readOnlySkipped=1") }.count, 1)
+    }
+
     func testDryRunCountsReadOnlyNotesWithoutInstallingThePhoneExport() async throws {
         var run = try diagnostic(settled(), kind: .notes)
         run.afterStage = { _, root in

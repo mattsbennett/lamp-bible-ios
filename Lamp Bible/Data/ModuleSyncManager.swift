@@ -125,27 +125,62 @@ class ModuleSyncManager: ObservableObject {
     private let devotionalCreation = DefaultCollectionCreation()
 
     @MainActor @Published private(set) var rescueNotice: LampRescueNotice?
+    @MainActor @Published private(set) var phoneWorkspaceNoticeID: UUID?
     @MainActor private var noticeRead = 0
 
+    // Notices link to the new copies. Only the rescue ledger maps those
+    // back to the original IDs used by the phone's separate document store.
+    @concurrent private func phoneWorkspace(for notice: LampRescueNotice?) async throws -> UUID? {
+        guard let notice, notice.kind == .devotional, !notice.workspaceStayedUnderOldID,
+              !notice.writingIDs.isEmpty else { return nil }
+        let file = database.phone.library.rootURL.appendingPathComponent("UserData.sqlite")
+        var config = Configuration()
+        config.readonly = true
+        let queue = try DatabaseQueue(path: file.path, configuration: config)
+        let copies = String(decoding: try JSONEncoder().encode(notice.writingIDs), as: UTF8.self)
+        let originals = try await queue.read { db in
+            try String.fetchAll(db, sql: """
+                SELECT item_key FROM rescued_items
+                WHERE kind = ? AND new_key IN (SELECT value FROM json_each(?))
+                """, arguments: [LampModuleKind.devotional.rawValue, copies])
+        }
+        guard !originals.isEmpty else { return nil }
+        let documents = LibrarySyncPass.documentStore(in: database.documentsURL)
+        for id in originals {
+            var folder: ObjCBool = false
+            if FileManager.default.fileExists(atPath: documents.folderURL(writingID: id).path,
+                                              isDirectory: &folder), folder.boolValue { return notice.id }
+        }
+        let ids = Set(originals.map(LampExactID.init))
+        let reviews = LampWritingReviewStore(rootURL: database.documentsURL)
+        for (id, key) in try reviews.reviewed() where ids.contains(LampExactID(id)) {
+            if let review = try? reviews.review(writingID: id, documentKey: key), !review.isEmpty { return notice.id }
+        }
+        return nil
+    }
+
     @concurrent func oldestRescueNotice() async throws -> LampRescueNotice? {
-        try await database.phone.library.pendingRescueNotices().first { $0.kind == .notes }
+        try await database.phone.library.pendingRescueNotices().first { database.isClaimed($0.kind) }
     }
 
     @MainActor func readRescueNotices() async {
-        guard database.isClaimed(.notes) else { return }
+        guard database.isClaimed(.notes) || database.isClaimed(.devotional) else { return }
         noticeRead &+= 1
         let read = noticeRead
         do {
             let next = try await oldestRescueNotice()
-            guard read == noticeRead, next != rescueNotice else { return }
-            rescueNotice = next
+            // A failed workspace check must never hide the rescue itself.
+            let workspace = try? await phoneWorkspace(for: next)
+            guard read == noticeRead else { return }
+            if workspace != phoneWorkspaceNoticeID { phoneWorkspaceNoticeID = workspace }
+            if next != rescueNotice { rescueNotice = next }
         } catch {
             print("[Sync] Failed to read rescue notices: \(PhoneLibrary.errorCase(error))")
         }
     }
 
     @MainActor func dismissRescueNotice(id: UUID) async {
-        guard database.isClaimed(.notes), rescueNotice?.id == id else { return }
+        guard let rescueNotice, database.isClaimed(rescueNotice.kind), rescueNotice.id == id else { return }
         do {
             try await database.phone.library.acknowledgeRescueNotice(id: id)
             await readRescueNotices()
@@ -206,7 +241,9 @@ class ModuleSyncManager: ObservableObject {
                 print("[Sync] Failed to restore pending module conflicts: \(error)")
                 await MainActor.run { [weak self] in self?.restoredConflicts = true }
             }
-            if let self, self.notesStore.claimed { await self.readRescueNotices() }
+            if let self, self.notesStore.claimed || self.writingStore.usesLibrary {
+                await self.readRescueNotices()
+            }
         }
     }
 
@@ -768,10 +805,11 @@ class ModuleSyncManager: ObservableObject {
             verifyIntegrity: !integrityChecked && !claimed
         )
 
+        let here = await LibrarySyncPass.here
         let prepared = try LampModuleMedia.prepare(
             databaseAt: tempURL, moduleID: fileInfo.id, kind: type,
             stagingFolder: workFolder.appendingPathComponent("media", isDirectory: true),
-            beforeStaging: { try Self.requireFreeSpace($0, at: workFolder) }
+            beforeStaging: { try Self.requireFreeSpace($0, at: workFolder, here: here) }
         )
         let hasMediaFolder = await pass?.hasMediaFolder(for: type, id: fileInfo.id) ?? true
         var carried = CarriedMediaImport(strippedDatabaseURL: prepared.strippedDatabaseURL)
@@ -1042,11 +1080,11 @@ class ModuleSyncManager: ObservableObject {
 
     /// Refuses an import this device hasn't `bytes` free for, beside
     /// `folder`, with room to spare, where the volume says how much it has.
-    nonisolated static func requireFreeSpace(_ bytes: Int64, at folder: URL) throws {
+    nonisolated static func requireFreeSpace(_ bytes: Int64, at folder: URL, here: String) throws {
         let values = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
         if let available = values?.volumeAvailableCapacityForImportantUsage, available < bytes + (64 << 20) {
             throw ModuleSyncError.importFailed(
-                "There isn't enough free space on this device to take in this module and its pictures."
+                "There isn't enough free space on \(here) to take in this module and its pictures."
             )
         }
     }
@@ -2395,6 +2433,12 @@ class ModuleSyncManager: ObservableObject {
     /// plans and quizzes are kept in tables of their own.
     func existingModuleName(id moduleId: String) -> String? {
         let claims = database.claimedKinds
+        if claims.contains(.devotional) {
+            do {
+                if let writing = try database.registry.getAllModules(type: .devotional)
+                    .first(where: { LampExactID.same($0.id, moduleId) }) { return writing.name }
+            } catch { return moduleId }
+        }
         guard let files = try? database.claimedModules(in: claims) else { return moduleId }
         if let file = files.first(where: { LampExactID.same($0.module.id, moduleId) }) {
             return file.module.name
@@ -2456,8 +2500,8 @@ class ModuleSyncManager: ObservableObject {
             )
         }
         let carried: CarriedMediaImport
-        if document.type == .notes, database.isClaimed(.notes) {
-            carried = try await installAndAdoptNotes(id: document.id, install)
+        if [.notes, .devotional].contains(document.type), database.isClaimed(document.type) {
+            carried = try await installAndAdopt(id: document.id, kind: document.type, install)
         } else {
             carried = try await install()
         }
@@ -2477,19 +2521,19 @@ class ModuleSyncManager: ObservableObject {
     }
 
     // Keep a pass from seeing the dated hand pick before it becomes editable.
-    @MainActor private func installAndAdoptNotes(
-        id: String, _ install: () async throws -> CarriedMediaImport
+    @MainActor private func installAndAdopt(
+        id: String, kind: ModuleType, _ install: () async throws -> CarriedMediaImport
     ) async throws -> CarriedMediaImport {
         try await LibrarySyncPass.withPassGate(self, waiting: true, schedule: {
             if database.isAppDatabase, let endpoint = libraryEndpoint(for: getStorage()) {
                 LibrarySyncPass.schedule(on: endpoint, after: 0)
             }
         }) {
-            let path = try LampExactID(LampSyncFolderLayout.modulePath(kind: .notes, moduleID: id))
-            let snapshot = try await database.notesOutsidePass(importing: path)
+            let path = try LampExactID(LampSyncFolderLayout.modulePath(kind: .init(kind), moduleID: id))
+            let snapshot = try await database.notesOutsidePass(importing: path, kind: kind)
             let carried = try await install()
             let endpoint = database.isAppDatabase ? libraryEndpoint(for: getStorage()) : nil
-            await database.finishNotesImport(path, snapshot: snapshot, source: endpoint?.librarySource ?? "")
+            await database.finishModuleImport(path, kind: kind, snapshot: snapshot, source: endpoint?.librarySource ?? "")
             return carried
         }
     }

@@ -28,23 +28,44 @@ struct ModuleRegistry {
         guard claims.contains(.notes) else { return [] }
         guard let editable = database.phone.editableNotes else { return nil }
         let installed = (try? database.claimedModules(in: [.notes])) ?? []
-        let id = LampSyncLocalDeletion.notesCollectionID
+        return personalModules(.notes, editable: editable, installed: installed)
+    }
+
+    // Until the claim, even a complete listing can contain a staged install.
+    // A failed inventory must never look like an authoritative empty list.
+    private func writingModules(in claims: Set<ModuleType>) throws -> [Module] {
+        guard claims.contains(.devotional) else { return [] }
+        guard !Thread.isMainThread else { throw PhoneLibrary.ReadError.writingNotLoaded }
+        try database.phone.loadEditableIfNeeded(.devotional) { [database] in
+            database.notifyWritingListChanged()
+        }
+        guard let editable = database.phone.editableWriting else { throw PhoneLibrary.ReadError.writingNotLoaded }
+        return try personalModules(.devotional, editable: editable, installed: database.phone.installedWriting())
+    }
+
+    private func personalModules(
+        _ kind: ModuleType, editable: [LampEditableModule], installed: [LampInstalledModuleFile]
+    ) -> [Module] {
+        let id = kind == .notes ? LampSyncLocalDeletion.notesCollectionID : WritingCollection.id
+        let collection = Module(id: id, type: kind, name: kind == .notes ? "My Notes" : LampPersonalModule.writing.name,
+                                description: kind == .notes ? "Personal Bible study notes" : nil,
+                                filePath: "\(id).lamp", isEditable: true)
         let owners = Set(([id] + editable.map(\.id)).map(LampBookMediaFiles.fileSystemKey))
         let archives = installed.compactMap { file -> Module? in
             let module = file.module
             guard !owners.contains(LampBookMediaFiles.fileSystemKey(module.id)) else { return nil }
-            return Module(id: module.id, type: .notes, name: module.name,
+            return Module(id: module.id, type: kind, name: module.name,
                           filePath: "\(module.id).lamp", isEditable: false)
         }
-        return [Module(id: id, type: .notes, name: "My Notes", description: "Personal Bible study notes",
-                       filePath: "\(id).lamp", isEditable: true)] + editable.map {
-            Module(id: $0.id, type: .notes, name: $0.name, description: $0.description,
+        return [collection] + editable.map {
+            Module(id: $0.id, type: kind, name: $0.name, description: $0.description,
                    author: $0.author, version: $0.version, filePath: "\($0.id).lamp", isEditable: true,
                    createdAt: Int($0.created), updatedAt: $0.renamedAt.map { Int($0 / 1_000) })
         } + archives
     }
 
     private func checkLookupThread(in claims: Set<ModuleType>) throws {
+        if claims.contains(.devotional), Thread.isMainThread { throw PhoneLibrary.ReadError.writingNotLoaded }
         if claims.contains(.notes), Thread.isMainThread {
             throw database.phone.editableNotes == nil
                 ? PhoneLibrary.ReadError.notesNotLoaded : PhoneLibrary.ReadError.mainThread
@@ -65,6 +86,10 @@ struct ModuleRegistry {
         guard !id.utf8.contains(0) else { return nil }
         let claims = database.claimedKinds
         try checkLookupThread(in: claims)
+        let writing = Result { try writingModules(in: claims) }
+        if case .success(let modules) = writing, let module = modules.first(where: { LampExactID.same($0.id, id) }) {
+            return module
+        }
         let notes = notesModules(in: claims)
         if let note = notes?.first(where: { LampExactID.same($0.id, id) }) {
             return note
@@ -79,8 +104,12 @@ struct ModuleRegistry {
         if let dictionary = try dictionaries.getModule(id: id) { return dictionary }
         if commentaries.claimed, let commentary = try commentaries.getModule(id: id) { return commentary }
         if books.claimed, let book = try books.getModule(id: id) { return book }
-        guard notes == nil else { return nil }
-        return try notesForLookup(in: claims).first { LampExactID.same($0.id, id) }
+        if notes == nil, let note = try notesForLookup(in: claims).first(where: { LampExactID.same($0.id, id) }) {
+            return note
+        }
+        // Other owners can answer, but a failed writing inventory cannot prove absence.
+        _ = try writing.get()
+        return nil
     }
 
     func oldModule(id: String, excluding claims: Set<ModuleType>) throws -> Module? {
@@ -92,12 +121,15 @@ struct ModuleRegistry {
         try Module.filter(Column("id") == id && !claims.map(\.rawValue).contains(Column("type"))).fetchOne(db)
     }
 
-    func getAllModules(type: ModuleType? = nil, omittingUnloadedNotes: Bool = false) throws -> [Module] {
+    func getAllModules(
+        type: ModuleType? = nil, omittingUnloadedNotes: Bool = false, omittingUnloadedWriting: Bool = false
+    ) throws -> [Module] {
         if type == .commentary { return try database.commentaries.getAllModules() }
         if type == .book { return try database.books.getAllModules() }
         if type == .dictionary { return try database.dictionaries.getAllModules() }
         let claims = database.claimedKinds
         if let type {
+            if type == .devotional, claims.contains(.devotional) { return try writingModules(in: claims) }
             if type == .notes, claims.contains(.notes) {
                 guard let notes = notesModules(in: claims) else { throw PhoneLibrary.ReadError.notesNotLoaded }
                 return notes
@@ -107,7 +139,14 @@ struct ModuleRegistry {
         }
         let books = database.books
         let dictionaries = database.dictionaries
+        if claims.contains(.devotional) { try checkLookupThread(in: claims) }
         var modules = try oldModules(excluding: excluded(claims))
+        do {
+            modules += try writingModules(in: claims)
+        } catch {
+            guard omittingUnloadedWriting, !(error is CancellationError) else { throw error }
+            Self.logger.error("Could not list writing: \(PhoneLibrary.errorCase(error), privacy: .public)")
+        }
         if let notes = notesModules(in: claims) {
             modules += notes
         } else if !omittingUnloadedNotes {
@@ -149,6 +188,7 @@ struct ModuleRegistry {
         // Frozen registrations still occupy the primary key used by insertModule.
         var others = try oldModules(excluding: excluded(claims).subtracting(claims)).map(\.id)
         others += notes.map(\.id)
+        others += try writingModules(in: claims).map(\.id)
         return try others + dictionaries.dictionaryIDs() + books.bookIDs() + database.commentaries.commentaryIDs()
     }
 
@@ -157,6 +197,7 @@ struct ModuleRegistry {
         let claims = database.claimedKinds
         try checkLookupThread(in: claims)
         let notes = try notesForLookup(in: claims)
+        if try writingModules(in: claims).contains(where: { LampExactID.same($0.id, id) }) { return true }
         if notes.contains(where: { LampExactID.same($0.id, id) }) { return true }
         if try database.claimedModules(in: claims).contains(where: {
             LampExactID.same($0.module.id, id)
@@ -216,26 +257,26 @@ class ModuleDatabase {
 
     // A pre-claim editor has no source and predates every local deletion.
     // A fresh install of the same ID starts with the current deletion count.
-    struct NotesDeletions {
+    struct ModuleDeletions {
         var completed = 0
         var pending = 0
     }
 
-    func notesDeletions(_ id: String) -> NotesDeletions {
-        ownership.withLock { $0.notesDeletions[LampExactID(id)] ?? NotesDeletions() }
+    func moduleDeletions(_ id: String) -> ModuleDeletions {
+        ownership.withLock { $0.moduleDeletions[LampExactID(id)] ?? ModuleDeletions() }
     }
 
-    func beginNotesDeletion(_ id: String) {
-        ownership.withLock { $0.notesDeletions[LampExactID(id), default: NotesDeletions()].pending += 1 }
+    func beginModuleDeletion(_ id: String) {
+        ownership.withLock { $0.moduleDeletions[LampExactID(id), default: ModuleDeletions()].pending += 1 }
     }
 
-    func finishNotesDeletion(_ id: String, succeeded: Bool) {
+    func finishModuleDeletion(_ id: String, succeeded: Bool) {
         let key = LampExactID(id)
         ownership.withLock { state in
-            guard var deletions = state.notesDeletions[key] else { return }
+            guard var deletions = state.moduleDeletions[key] else { return }
             deletions.pending -= 1
             if succeeded { deletions.completed += 1 }
-            state.notesDeletions[key] = deletions.pending == 0 && deletions.completed == 0 ? nil : deletions
+            state.moduleDeletions[key] = deletions.pending == 0 && deletions.completed == 0 ? nil : deletions
         }
     }
 
@@ -252,11 +293,28 @@ class ModuleDatabase {
     private struct Ownership {
         var generation = UUID()
         var claims: Set<ModuleType> = []
-        var notesDeletions: [LampExactID: NotesDeletions] = [:]
+        var moduleDeletions: [LampExactID: ModuleDeletions] = [:]
     }
     private let ownership = OSAllocatedUnfairLock(initialState: Ownership())
 
     var claimedKinds: Set<ModuleType> { ownership.withLock { $0.claims } }
+
+    @concurrent func refreshWritingList() async {
+        guard isClaimed(.devotional) else { return }
+        do {
+            guard try await phone.refreshEditableWriting() else { return }
+            await notifyWritingListChanged()
+        } catch {
+            Logger(subsystem: "com.neus.Lamp-Bible", category: "WritingStore")
+                .error("Could not list writing modules: \(PhoneLibrary.errorCase(error), privacy: .public)")
+        }
+    }
+
+    @MainActor func notifyWritingListChanged() {
+        guard isAppDatabase else { return }
+        NotificationCenter.default.post(name: .libraryModulesDidChange, object: nil,
+            userInfo: [LibraryModulesChange.typesKey: Set([ModuleType.devotional])])
+    }
 
     @MainActor func notifyNotesListChanged() {
         guard isAppDatabase else { return }
@@ -342,11 +400,31 @@ class ModuleDatabase {
     /// deleted them, not as sync took them away, each with the second of the
     /// copy the deletion removed: a save from an editor holding that copy, or
     /// an older one, is not put back. One holding a later copy (the writing
-    /// brought back since, by an import) is. Read and changed only inside a
-    /// write, so a save and a deletion are never judged out of turn.
+    /// brought back since, by an import) is. Legacy writes take turns in
+    /// SQLite. Library writes take turns across calls on the same line.
     /// Keyed by the id's exact bytes: two imported ids that differ only in
     /// their Unicode form are two writings to SQLite.
-    private var writingsDeletedHere: [LampExactID: Int] = [:]
+    private let writingsDeletedHere = OSAllocatedUnfairLock(initialState: [LampExactID: Int]())
+    let writingChanges = WritingChangeLine()
+
+    func wasDeletedHere(_ id: String, over second: Int) -> Bool {
+        writingsDeletedHere.withLock { $0[LampExactID(id)].map { second <= $0 } ?? false }
+    }
+
+    @discardableResult
+    func noteWritingDeletedHere(_ id: String, second: Int) -> Int? {
+        writingsDeletedHere.withLock { notes in
+            let key = LampExactID(id)
+            let previous = notes[key]
+            notes[key] = max(previous ?? .min, second)
+            return previous
+        }
+    }
+
+    func takeBackWritingDeletion(_ id: String, previous: Int?) {
+        writingsDeletedHere.withLock { $0[LampExactID(id)] = previous }
+    }
+
     /// Which database this is. Changed whenever the file behind it is made
     /// again — first open, a recovery, a reset from Settings — so that
     /// anything keeping an answer about its contents can tell that the
@@ -478,7 +556,7 @@ class ModuleDatabase {
 
         // A late commit from the old queue cannot claim the new file.
         // Open editors remember local deletions across a change of file.
-        ownership.withLock { $0 = Ownership(notesDeletions: $0.notesDeletions) }
+        ownership.withLock { $0 = Ownership(moduleDeletions: $0.moduleDeletions) }
         dbQueue = try DatabaseQueue(path: fileURL.path, configuration: config)
         try dbQueue.writeWithoutTransaction { db in
             try db.execute(sql: "PRAGMA journal_mode = WAL")
@@ -3415,7 +3493,7 @@ class ModuleDatabase {
     func saveHeldDevotionalEntry(_ entry: DevotionalEntry, over base: Int?) throws -> HeldWritingSave {
         try writePersonal(.devotional) { db in
             let savedAt = base ?? 0
-            let deletedHere = writingsDeletedHere[LampExactID(entry.id)].map { savedAt <= $0 } ?? false
+            let deletedHere = wasDeletedHere(entry.id, over: savedAt)
             let stored = try DevotionalEntry.exists(db, key: entry.id)
             var second = 0
             let outcome = try LampPersonalLedgerStore.saveHeld(
@@ -3522,9 +3600,7 @@ class ModuleDatabase {
     /// note; still before any later write, so saves are judged in turn.
     private func noteWritingDeletedHere(_ db: Database, _ id: String, second: Int) {
         db.afterNextTransaction(onCommit: { [weak self] _ in
-            guard let self else { return }
-            let key = LampExactID(id)
-            self.writingsDeletedHere[key] = max(self.writingsDeletedHere[key] ?? .min, second)
+            self?.noteWritingDeletedHere(id, second: second)
         })
     }
 
@@ -4487,8 +4563,9 @@ extension ModuleDatabase {
 
     // Only the active endpoint can receive the phone's tombstone. No
     // endpoint still describes a local copy after a successful removal.
-    func forgetNotesModuleRecords(_ path: String, queuingAt source: String? = nil, stamp: Int64? = nil) throws {
-        guard isClaimed(.notes), LampSyncFolderLayout.kind(of: path) == .module(.notes),
+    func forgetPersonalModuleRecords(_ path: String, queuingAt source: String? = nil, stamp: Int64? = nil) throws {
+        guard let kind = LibrarySyncPass.moduleType(of: path), [.notes, .devotional].contains(kind), isClaimed(kind),
+              LampSyncFolderLayout.kind(of: path) == .module(.init(kind)),
               LampSyncLocalDeletion.target(of: path).isAllowed else { return }
         try write { db in
             if let source {

@@ -41,6 +41,43 @@ final class XcodeProjectSourcesTests: XCTestCase {
         return try String(contentsOf: file, encoding: .utf8)
     }
 
+    func testStoppedWritingViewWiring() throws {
+        let source = try strippingTrivia(viewSource("DevotionalView")).filter { !$0.isWhitespace }
+        func check(_ code: String, line: UInt = #line) {
+            XCTAssertTrue(source.contains(code.filter { !$0.isWhitespace }), code, line: line)
+        }
+        check("private var mode: DevotionalViewMode { get { saveLine.access.mode(for: requestedMode) }")
+        check("""
+            .onDisappear {
+                syncPollingTask?.cancel()
+                if WritingStore.shared.usesLibrary && (fullScreenImageItem != nil || openDeck != nil) { return }
+                saveTask?.cancel()
+                let departure = WritingSaveLine.Departure(.init(writing: devotional, markdown: markdownContent))
+                if hasUnsavedChanges { saveNowSync(departure) }
+                countOpen(nil)
+                unstored?.retainIfStopped(saveLine, dirty: hasUnsavedChanges, departure: departure)
+                onBack?()
+            """)
+        check("""
+            let finalText = line.pageText(text)
+            departure.received(finalText)
+            markdownContent = finalText
+            """)
+        check("""
+            .onAppear {
+                countOpen(LampExactID(devotional.id))
+                unstored?.remove(.init(writing: devotional, markdown: markdownContent))
+            """)
+        check("beforeStop: readMarkdownBeforeStop")
+        check("""
+            private func readMarkdownBeforeStop() async {
+                guard mode == .edit, editMode == .markdown, let page = tiptapCoordinator else { return }
+                let generation = documentGeneration
+                guard let live = await Self.readPage(page, within: 1),
+            """)
+        check("markdownContent = saveLine.pageText(live) hasUnsavedChanges = true")
+    }
+
     private func writingBypasses(_ code: String) throws -> [String] {
         let patterns = [
             #"\.\s*(?:saveDevotionalEntry|saveHeldDevotionalEntry|saveKeptCopyEntry|saveNewDevotionalEntry|deleteDevotionalEntry|getDevotionalEntry|importDevotionalEntries|getAllWritingIDs|getAllWritingTitles|noteWritingDeletedHere|recordWritingDeletion)\s*\("#,
@@ -116,8 +153,8 @@ final class XcodeProjectSourcesTests: XCTestCase {
         let file = repositoryRoot.appendingPathComponent("Lamp Bible/Data/WritingStore.swift")
         let code = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
         for name in [
-            "writing", "held", "storedSecond", "titles", "list", "all", "usedCategories", "ensureMyWriting",
-            "saveHeld", "saveKeptCopy", "saveNew", "delete", "publish", "reset", "importStore", "resolve", "conflicts",
+            "writing", "held", "heldWriting", "canEdit", "storedSecond", "titles", "list", "all", "usedCategories", "ensureMyWriting",
+            "saveHeld", "saveKeptCopy", "saveNew", "recover", "editorAccess", "delete", "publish", "reset", "importStore", "resolve", "conflicts",
         ] {
             let declaration = #"@concurrent\s+nonisolated\s+func\s+\#(name)\s*\("#
             XCTAssertEqual(try capture(declaration, in: code).count, 1, name)
@@ -145,7 +182,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
             var code = try strippingTrivia(String(contentsOf: file, encoding: .utf8), keepingStrings: true)
             switch path {
             case "Lamp Bible/Data/WritingStore.swift":
-                XCTAssertEqual(try capture(#"LampLibrary|phone\s*\.\s*library|LampSync"#, in: code).count, 0)
+                XCTAssertEqual(try capture(#"LampSync"#, in: code).count, 0)
                 continue
             case "Lamp Bible/Data/WritingImporter.swift":
                 code = code.replacingOccurrences(
@@ -306,13 +343,92 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 try allow("compareCopies")
                 try allow("compareArchive")
             case "Lamp Bible/Data/Sync/PersonalConversionPreflight.swift":
-                try allow("matchesReadOnlyNotes", 2)
+                try allow("matchesReadOnlyRows")
                 try allow("notes", 2)
                 try allow("conflicts")
             default: break
             }
             XCTAssertEqual(remaining, 0, path)
         }
+    }
+
+    // Count the old readers by owner. Only conversion, old-store CRUD and
+    // archive readers may mention the table outside the two routing points.
+    func testWritingReadsStayBehindOwnership() throws {
+        let sites = [
+            #"(?i:\b(?:FROM|JOIN)\s+["\x60\[]?devotional_entries\b)"#,
+            #"\bDevotionalEntry\s*\.\s*(?:fetch\w*|filter|all|order|select|exists|databaseTableName)\b"#,
+            #"\.\s*(?:getDevotionalEntry|getAllWritingIDs|getAllWritingTitles|getAllDevotionalEntries|getDevotionalsForList|getUsedCategories)\s*\("#,
+        ].joined(separator: "|")
+        var readers: [String: [String: Int]] = [:]
+        for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            if text.contains("resolveSyncConflict") {
+                XCTAssertTrue(try capture(#"\bresolveSyncConflict\s*\("#, in: strippingTrivia(text)).isEmpty, file.path)
+            }
+            guard text.localizedCaseInsensitiveContains("devotional") || text.contains("getAllWriting")
+                || text.contains("getUsedCategories") else { continue }
+            let code = try foldingSQLLiterals(strippingTrivia(text, keepingStrings: true))
+            let name = file.deletingPathExtension().lastPathComponent
+            let member = #"(?m)^    (?! )[^/\n]*?\b(?:func|var|let) (\w+)"#
+            var owner = ""
+            for match in try capture(member + "|" + sites, in: code) {
+                if !match[1].isEmpty { owner = match[1] }
+                else { readers[name, default: [:]][owner, default: 0] += 1 }
+            }
+            let compact = code.filter { !$0.isWhitespace }
+            switch name {
+            case "ModuleSearch":
+                XCTAssertTrue(compact.contains("guarddatabase.isClaimed(.devotional)else{return(try?database.read(tags)"))
+                XCTAssertTrue(compact.contains("guard!needsLibraryWriting(request)else{throwPhoneLibrary.ReadError.writingNotLoaded}"))
+                XCTAssertTrue(compact.contains("ifneedsLibraryWriting(request){files[.devotional]=tryawaitsearchFiles(.devotional,"))
+                XCTAssertTrue(compact.contains("ifletfiles=personal[kind]{returnfiles}"))
+            case "LibrarySyncPass":
+                XCTAssertTrue(compact.contains("database.registry.oldModules(excluding:claims,editableOnly:true)"))
+                XCTAssertTrue(compact.contains("else{deleted=tryLampWritingReviewStore.deletedWritings(in:database.personalDeletionLedger())heldWritings=trydatabase.getAllWritingIDs()"))
+                XCTAssertTrue(compact.contains("excluded.formUnion(collectionClaims)"))
+            case "WritingStore":
+                XCTAssertTrue(compact.contains("else{entry=trydatabase.getDevotionalEntry(id:id)"))
+                XCTAssertTrue(compact.contains("WRITINGLISTstore="))
+            case "DevotionalPickerView":
+                XCTAssertTrue(compact.contains("WRITINGOPENstore="))
+            default: break
+            }
+        }
+        XCTAssertEqual(readers, [
+            "LibrarySyncPass": ["gather": 1, "savedAt": 1],
+            "ModuleSearch": ["getAllDevotionalTags": 1, "devotionalResults": 1],
+            "WritingStore": ["writing": 1, "held": 1, "titles": 1, "list": 2, "all": 1, "usedCategories": 1],
+            "DevotionalStorage": ["getAllWritingIDs": 1, "getAllWritingTitles": 1, "deleteAllDevotionals": 1,
+                                  "getAllDevotionalEntries": 1,
+                                  "getDevotionals": 1, "getDevotionalsForList": 1, "getAllTags": 1, "getUsedCategories": 1],
+            "ModuleDatabase": ["migrator": 5, "requireUnclaimedModule": 1, "resetPersonalModule": 2,
+                               "saveHeldDevotionalEntry": 1, "deleteDevotionalEntry": 1,
+                               "saveDevotionalEntry": 1, "writingSecondStatement": 1, "getDevotionalEntry": 1,
+                               "deleteDevotionalsForSubscription": 1, "deleteAllEntriesForModule": 1, "wipeAllSyncableData": 1],
+            "ModuleSyncManager": ["importDevotionalModuleFromSQLite": 2, "saveDevotionalChoice": 2,
+                                  "exportDevotionalModuleToSQLite": 1, "devotionalMediaItems": 1],
+            "WritingImporter": ["saveImportedWriting": 2, "importableWritings": 1,
+                                "writingRefusal": 1, "deleteImportedWriting": 1, "moduleID": 1],
+            "PersonalConversionPreflight": ["writings": 1, "conflicts": 1],
+        ])
+    }
+
+    func testWritingWorkspacePathsStayOnPhoneSide() throws {
+        let file = repositoryRoot.appendingPathComponent("Lamp Bible/Data/Sync/LibrarySyncPass.swift")
+        let code = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
+        let routing = try XCTUnwrap(capture(#"func claimedCollection\(.*?\n    \}"#, in: code, acrossLines: true).first?[0])
+        XCTAssertEqual(try capture(#"\bcase\s+([^\n:]+)"#, in: routing).map { $0[1] },
+                       [".module(.notes), .noteMedia", ".module(.devotionals), .devotionalMedia"])
+        XCTAssertTrue(routing.contains("default: nil"))
+        let compact = code.filter { !$0.isWhitespace }
+        XCTAssertTrue(compact.contains("kind!=.writingReview&&kind!=.writingDocument"))
+        XCTAssertTrue(compact.contains("heldBack(from:sidePaths(publishing))"))
+        XCTAssertTrue(compact.contains("letmembers=sidePaths(Set(manifest.members.map(\\.path)))"))
+        XCTAssertTrue(compact.contains("iflettype=claimedCollection(kind),case.module=kind"))
+        XCTAssertEqual(try capture(#"\b(?:personalSide|side)\??\.(install|keptOverInstall|reconcile|deleteLocally)\("#,
+                                   in: code).map { $0[1] },
+                       ["keptOverInstall", "install", "deleteLocally", "install", "reconcile", "deleteLocally"])
     }
 
     func testLibraryOperationsSpecifyKinds() throws {
@@ -343,6 +459,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
         XCTAssertTrue(includes("claims.intersection([.notes, .devotional, .highlights]).union([.dictionary, .book, .commentary])"))
         XCTAssertEqual(try capture(#"(?m)let claims = database\.claimedKinds[ \t]*$"#, in: registry).count, 4)
         XCTAssertTrue(includes("Self.oldModule(id: id, excluding: claims, in: $0)"))
+        XCTAssertTrue(includes("if type == .devotional, claims.contains(.devotional) { return try writingModules(in: claims) }"))
         XCTAssertEqual(try capture(#"\boldModules?\s*\("#, in: registry).count, 7)
         XCTAssertEqual(try capture(#"oldModules?\(.*?excluding: excluded\(claims\)\)"#, in: registry).count, 2)
         XCTAssertTrue(try capture(#"(?i:\b(?:FROM|JOIN)\s+modules\b)"#, in: registry).isEmpty)
