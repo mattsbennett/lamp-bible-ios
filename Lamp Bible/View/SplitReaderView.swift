@@ -194,7 +194,8 @@ struct SplitReaderView: View {
         .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { notification in
             let changed = LibraryModulesChange.types(in: notification)
             if changed.contains(.commentary) { commentarySeries = [] }
-            if changed.contains(.commentary) || (changed.contains(.notes) && ModuleDatabase.shared.isClaimed(.notes)) {
+            if changed.contains(.commentary) || (changed.contains(.notes) && ModuleDatabase.shared.isClaimed(.notes))
+                || (changed.contains(.devotional) && ModuleDatabase.shared.isClaimed(.devotional)) {
                 toolRevision &+= 1
             }
         }
@@ -216,13 +217,15 @@ struct SplitReaderView: View {
                 series = await ToolPanelView.commentarySeriesList(bundled: .shared, user: user)
                 if series.failed { print("Couldn’t load all split reader commentary series after retry") }
             }
-            let devotionals = (try? user.registry.getAllModules(type: .devotional)) ?? []
+            let devotionals: [Module]?
+            do { devotionals = try await WritingStore.shared.modules() }
+            catch { devotionals = user.isClaimed(.devotional) ? nil : [] }
             return (notes: notes, series: series.names, devotionals: devotionals)
         }.value
         guard !Task.isCancelled, revision == toolRevision else { return }
         notesModules = loaded.notes
         commentarySeries = loaded.series
-        devotionalsModules = loaded.devotionals
+        if let modules = loaded.devotionals { devotionalsModules = modules }
     }
 
     @ViewBuilder

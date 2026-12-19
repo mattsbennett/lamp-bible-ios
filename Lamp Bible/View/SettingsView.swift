@@ -22,9 +22,11 @@ struct SettingsView: View {
 
     /// How many modules and translations the library holds, for the sync
     /// section. It fetches every row of both, so it runs off the main actor.
-    static func libraryModuleCount() async -> Int {
+    static func libraryModuleCount(database: ModuleDatabase = .shared) async -> Int {
         await Task.detached(priority: .userInitiated) {
-            let modules = (try? ModuleDatabase.shared.registry.getAllModules(omittingUnloadedNotes: true).count) ?? 0
+            let modules = (try? database.registry.getAllModules(
+                omittingUnloadedNotes: true, omittingUnloadedWriting: true
+            ).count) ?? 0
             let translations = (try? TranslationDatabase.shared.getAllTranslations().count) ?? 0
             return modules + translations
         }.value

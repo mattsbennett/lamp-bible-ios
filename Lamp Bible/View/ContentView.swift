@@ -22,6 +22,7 @@ struct ContentView: View {
     @State private var showingDevotionalImport = false
     /// A finished import, said without an alert to dismiss.
     @State private var importToast: LampToast?
+    @State private var unstored = WritingSaveLine.Unstored()
     /// What the iCloud Import/Writing folder holds that's new, offered
     /// for review.
     @State private var dropFolderImport: PendingWritingImport?
@@ -40,12 +41,23 @@ struct ContentView: View {
     var body: some View {
         PlanView()
             .lampToast($importToast)
+            .alert("Writing Couldn’t Be Saved", isPresented: Binding(
+                get: { unstored.next != nil }, set: { _ in }
+            ), presenting: unstored.next) { edit in
+                Button("Copy Text") {
+                    UIPasteboard.general.string = edit.markdown
+                    unstored.remove(edit)
+                }
+                Button("Discard") { unstored.remove(edit) }
+            } message: { edit in
+                Text("“\(edit.writing.meta.title)” can no longer be edited in this module. You can still copy your text.")
+            }
             // A writing put back with no writing view of it showing, which
             // would say so itself.
             .onReceive(NotificationCenter.default.publisher(for: .writingPutBack)) { note in
                 guard let id = note.userInfo?["id"] as? String, let title = note.userInfo?["title"] as? String,
                       DevotionalView.openWritings[LampExactID(id)] == nil else { return }
-                importToast = DevotionalView.putBackNotice(title)
+                importToast = note.userInfo?["notice"] as? LampToast ?? DevotionalView.putBackNotice(title)
             }
             .onChange(of: deepLinkManager.moduleFileDelivery, initial: true) { _, _ in
                 Task { await drainImports() }
@@ -149,6 +161,7 @@ struct ContentView: View {
                     )
                 }
             }
+            .environment(unstored)
     }
 
     // MARK: - Files opened from outside Lamp
@@ -205,8 +218,8 @@ struct ContentView: View {
                 let preview = try DevotionalSharingManager.shared.previewFile(url)
                 guard preview.devotionalCount > 0 else { return .failed("Could not read .lamp file.") }
                 // Stage while access is held. Only this copy outlives the read.
+                devotionalModules = try await Self.writingDestinations()
                 let staged = try DevotionalSharingManager.shared.stageForImport(url)
-                devotionalModules = await Self.writingDestinations()
                 devotionalImportPreview = preview
                 stagedDevotionalURL = staged
                 // A different sheet may have opened while loading destinations.
@@ -302,8 +315,13 @@ struct ContentView: View {
         guard dropFolderImport == nil, !showingDevotionalImport, deepLinkManager.moduleImports.isIdle,
               let pending = await WritingDropFolder.pendingImport(),
               dropFolderImport == nil, !showingDevotionalImport, deepLinkManager.moduleImports.isIdle else { return }
-        devotionalModules = await Self.writingDestinations()
-        dropFolderImport = pending
+        do {
+            devotionalModules = try await Self.writingDestinations()
+            dropFolderImport = pending
+        } catch {
+            importAlertMessage = error.localizedDescription
+            showingImportAlert = true
+        }
     }
 
     /// Module used when the recipient has only one place to put the devotional
@@ -311,11 +329,12 @@ struct ContentView: View {
         devotionalModules.first(where: { $0.isEditable })?.id ?? WritingCollection.id
     }
 
-    @concurrent nonisolated private static func writingDestinations() async -> [Module] {
+    @concurrent nonisolated private static func writingDestinations() async throws -> [Module] {
         do {
             try await WritingStore.shared.ensureMyWriting()
-            return try ModuleDatabase.shared.registry.getAllModules(type: .devotional)
+            return try await WritingStore.shared.modules()
         } catch {
+            if WritingStore.shared.usesLibrary { throw error }
             return []
         }
     }
@@ -332,7 +351,7 @@ struct ContentView: View {
         Task {
             if let selection {
                 let id = selection.isEmpty ? defaultDevotionalModuleId : selection
-                let name = devotionalModules.first(where: { $0.id == id })?.name
+                let name = devotionalModules.first(where: { LampExactID.same($0.id, id) })?.name
                 do {
                     let imported = try await DevotionalSharingManager.shared.importAndSave(staged, moduleId: id)
                     deepLinkManager.moduleImports.writingDismissed(imported: imported.count, into: name)
@@ -584,13 +603,13 @@ struct LampToast: Equatable, Identifiable {
     /// An import's confirmation, `message` followed by what became of the
     /// media the module carried. Anything not added is said, and the
     /// confirmation is marked and stays longer, so it is seen.
-    static func imported(title: String, message: String, media: LampModuleMediaReport) -> LampToast {
+    @MainActor static func imported(title: String, message: String, media: LampModuleMediaReport) -> LampToast {
         var totals = ImportMediaTotals()
         totals.add(media)
         return imported(title: title, message: message, totals: totals)
     }
 
-    static func imported(title: String, message: String?, totals: ImportMediaTotals) -> LampToast {
+    @MainActor static func imported(title: String, message: String?, totals: ImportMediaTotals) -> LampToast {
         let account = totals.account
         let lines = [message].compactMap { $0 } + account.lines
         var toast = LampToast(title: title, message: lines.isEmpty ? nil : lines.joined(separator: "\n"))
@@ -624,7 +643,7 @@ struct ImportMediaTotals {
     /// each outcome that happened, in the Mac's words (core record 0146):
     /// "media files", since a report names each by its path alone. None
     /// when it carried none. `keptOut`: any of it was not added.
-    var account: (lines: [String], keptOut: Bool) {
+    @MainActor var account: (lines: [String], keptOut: Bool) {
         func mediaFiles(_ n: Int) -> String { n == 1 ? "1 media file" : "\(n) media files" }
         var lines: [String] = []
         if added > 0 { lines.append("\(mediaFiles(added)) added.") }
@@ -636,7 +655,7 @@ struct ImportMediaTotals {
             lines.append("\(mediaFiles(blocked)) couldn't be put in place: something else is already at that path.")
         }
         if placeless > 0 {
-            lines.append("\(mediaFiles(placeless)) couldn't be put in place: \(placeless == 1 ? "its path isn't" : "their paths aren't") one Lamp writes this module's media to on this device.")
+            lines.append("\(mediaFiles(placeless)) couldn't be put in place: \(placeless == 1 ? "its path isn't" : "their paths aren't") one Lamp writes this module's media to on \(LibrarySyncPass.here).")
         }
         if skippedForKind > 0 {
             lines.append("\(mediaFiles(skippedForKind)) skipped: this kind of module doesn't carry media files in this version.")

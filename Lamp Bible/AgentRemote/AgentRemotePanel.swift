@@ -39,9 +39,7 @@ extension AgentRemoteWriting {
         let id = id, module = moduleID
         guard let endpoint = libraryEndpoint(for: ModuleSyncManager.shared.getStorage()) else { return false }
         let source = endpoint.librarySource
-        return await Task.detached(priority: .userInitiated) {
-            LibrarySyncPass.hasUnsentWriting(id, inModule: module, source: source)
-        }.value
+        return await LibrarySyncPass.hasUnsentWriting(id, inModule: module, source: source)
     }
 }
 

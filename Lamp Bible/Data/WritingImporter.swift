@@ -257,7 +257,7 @@ final class PhoneWritingImportStore: LampWritingImportStore {
     func importableWritings() throws -> [LampDevotional] {
         let names = try editableModuleNames()
         let entries = try database.read { db in
-            try DevotionalEntry.filter(names.keys.contains(Column("module_id"))).fetchAll(db)
+            try DevotionalEntry.filter(names.keys.map(\.string).contains(Column("module_id"))).fetchAll(db)
         }
         let offered = entries.filter { !$0.isFromSubscription }
         seen = Dictionary(offered.compactMap { entry in Self.snapshot(entry).map { (entry.id, $0) } }) { first, _ in first }
@@ -288,7 +288,7 @@ final class PhoneWritingImportStore: LampWritingImportStore {
             if let existing, !Self.isImportable(existing, names: names) { return nil }
             // The collection chosen for new writing, removed by sync while
             // the sheet was open: never a writing in no collection.
-            if existing == nil, names[newWritingModuleID] == nil {
+            if existing == nil, names[LampExactID(newWritingModuleID)] == nil {
                 throw LampLibraryError.invalidPersonalContent(
                     "The collection chosen for new writing is no longer here. Import again and choose another."
                 )
@@ -365,7 +365,7 @@ final class PhoneWritingImportStore: LampWritingImportStore {
     func removeImportedMedia(writingID: String, filename: String) throws {
         guard LampPortableDevotionalMedia.isSafePathComponent(writingID),
               LampPortableDevotionalMedia.isSafePathComponent(filename) else { return }
-        let file = store.mediaFolder(writingId: writingID, moduleId: try moduleID(of: writingID))
+        let file = try store.mediaFolder(writingId: writingID, moduleId: try moduleID(of: writingID))
             .appendingPathComponent(filename)
         if fileManager.fileExists(atPath: file.path) {
             try fileManager.removeItem(at: file)
@@ -387,15 +387,17 @@ final class PhoneWritingImportStore: LampWritingImportStore {
     func deleteImportedDeck(id: String, expecting current: LampPresentationDeck) -> Bool { false }
 
     /// The collections the person can edit, by id, with their names.
-    private func editableModuleNames() throws -> [String: String] {
-        Dictionary(
-            try database.registry.getAllModules(type: .devotional).filter(\.isEditable).map { ($0.id, $0.name) },
+    private func editableModuleNames() throws -> [LampExactID: String] {
+        // This adapter reads old rows only. A claim while planning invalidates that inventory.
+        guard !database.isClaimed(.devotional) else { throw ModuleDatabase.PersonalWriteError.claimed(.devotional) }
+        return Dictionary(
+            try database.registry.getAllModules(type: .devotional).filter(\.isEditable).map { (LampExactID($0.id), $0.name) },
             uniquingKeysWith: { first, _ in first }
         )
     }
 
-    private static func isImportable(_ entry: DevotionalEntry, names: [String: String]) -> Bool {
-        !entry.isFromSubscription && names[entry.moduleId] != nil
+    private static func isImportable(_ entry: DevotionalEntry, names: [LampExactID: String]) -> Bool {
+        !entry.isFromSubscription && names[LampExactID(entry.moduleId)] != nil
     }
 
     /// A stored writing as core reads it, the one way both what's offered and
@@ -404,10 +406,10 @@ final class PhoneWritingImportStore: LampWritingImportStore {
     /// A body kept as blocks — headings, lists — is read as the Markdown the
     /// phone exports it as, not as its plain text, so an unchanged export
     /// comes back unchanged, and its blocks are kept.
-    private static func writing(of entry: DevotionalEntry, names: [String: String]) -> LampDevotional {
+    private static func writing(of entry: DevotionalEntry, names: [LampExactID: String]) -> LampDevotional {
         let read = LampPersonalWritingFile.writing(
             from: entry.writingFileRow(moduleID: entry.moduleId),
-            moduleName: names[entry.moduleId] ?? LampPersonalModule.writing.name
+            moduleName: names[LampExactID(entry.moduleId)] ?? LampPersonalModule.writing.name
         )
         guard let markdown = LampPortableDevotionalContent.markdown(from: entry.contentJson),
               markdown != read.content else { return read }
@@ -461,7 +463,7 @@ extension DevotionalEntry {
 
     /// A row of the writings file as the phone stores it, as sync stores the
     /// rows of a file it takes in.
-    init(row: LampPersonalWritingFile.Row) {
+    init(row: LampPersonalWritingFile.Row, forList: Bool = false) {
         self.id = row.id
         self.moduleId = row.moduleID
         self.title = row.title
@@ -482,7 +484,7 @@ extension DevotionalEntry {
         self.created = row.created
         self.lastModified = row.lastModified
         // As core writes it into the file, which is what sync stores.
-        self.searchText = LampPersonalFile.searchText([
+        self.searchText = forList ? nil : LampPersonalFile.searchText([
             row.title,
             row.subtitle,
             LampPersonalFile.searchableText(in: row.summaryJSON),

@@ -6,6 +6,7 @@
 //
 
 import LampCore
+import LampModuleKit
 import os
 import SwiftUI
 import UniformTypeIdentifiers
@@ -57,7 +58,13 @@ struct DevotionalPickerView: View {
 
     /// The currently selected module
     private var selectedModule: Module? {
-        devotionalModules.first { $0.id == selectedModuleId }
+        devotionalModules.first { LampExactID.same($0.id, selectedModuleId) }
+    }
+
+    // Only resolve a saved choice after the complete listing succeeds.
+    nonisolated static func selection(_ saved: String, in modules: [Module]) -> String {
+        if modules.contains(where: { LampExactID.same($0.id, saved) }) { return saved }
+        return modules.first?.id ?? WritingCollection.id
     }
 
     /// A module's name as the library shows it. The default module was
@@ -251,7 +258,7 @@ struct DevotionalPickerView: View {
         .onDisappear { opening?.cancel() }
         .onChange(of: selectedModuleId) { opening?.cancel() }
         .sheet(isPresented: $showingNewDevotional) {
-            DevotionalEditorSheet(moduleId: selectedModuleId) { newDevotional in
+            DevotionalEditorSheet(moduleId: selectedModuleId, moduleName: Self.displayName(of: selectedModule)) { _ in
                 loadDevotionals()
             }
         }
@@ -337,7 +344,7 @@ struct DevotionalPickerView: View {
         .task {
             // Only load if we haven't loaded yet or module changed
             let targetModuleId = selectedModuleId.isEmpty ? initialModuleId : selectedModuleId
-            if lastLoadedModuleId != targetModuleId || devotionals.isEmpty {
+            if !LampExactID.same(lastLoadedModuleId, targetModuleId) || devotionals.isEmpty {
                 loadDevotionals()
             }
         }
@@ -416,7 +423,7 @@ struct DevotionalPickerView: View {
                 try await DevotionalSharingManager.shared.importAndSave(staged, moduleId: targetModuleId)
                 // Show the module the devotional landed in, otherwise the import looks
                 // like it did nothing when the destination isn't the current module.
-                if selectedModuleId != targetModuleId {
+                if !LampExactID.same(selectedModuleId, targetModuleId) {
                     selectedModuleId = targetModuleId
                 }
                 loadDevotionals()
@@ -438,8 +445,11 @@ struct DevotionalPickerView: View {
         Task {
             do {
                 let pending = try await WritingImporter.plan(urls, access: access)
-                if let modules = try? ModuleDatabase.shared.registry.getAllModules(type: .devotional) {
-                    devotionalModules = modules
+                do {
+                    devotionalModules = try await WritingStore.shared.modules()
+                } catch {
+                    // The legacy sheet can still use its current destinations.
+                    if WritingStore.shared.usesLibrary { throw error }
                 }
                 pendingWritingImport = pending
             } catch {
@@ -455,7 +465,7 @@ struct DevotionalPickerView: View {
                 let result = try await WritingImporter.apply(pending, selecting: itemIDs, into: moduleID)
                 let summary = WritingImporter.summary(of: result)
                 writingToast = LampToast(title: summary.title, message: summary.message)
-                if selectedModuleId != moduleID,
+                if !LampExactID.same(selectedModuleId, moduleID),
                    result.imported.contains(where: { $0.action == .create }) {
                     selectedModuleId = moduleID
                 }
@@ -658,14 +668,14 @@ struct DevotionalPickerView: View {
     private var moduleButtons: some View {
         ForEach(devotionalModules, id: \.id) { module in
             Button {
-                if selectedModuleId != module.id {
+                if !LampExactID.same(selectedModuleId, module.id) {
                     selectedModuleId = module.id
                     loadDevotionals()
                 }
             } label: {
                 HStack {
                     Text(Self.displayName(of: module))
-                    if module.id == selectedModuleId {
+                    if LampExactID.same(module.id, selectedModuleId) {
                         Image(systemName: "checkmark")
                     }
                 }
@@ -803,7 +813,7 @@ struct DevotionalPickerView: View {
             guard let entry else { return missing() }
             guard let whole = entry.toDevotional() else { return failed(CocoaError(.fileReadCorruptFile)) }
             let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
-            WritingStore.logger.notice("WRITING OPEN store=legacy ms=\(ms, format: .fixed(precision: 2), privacy: .public)")
+            WritingStore.logger.notice("WRITING OPEN store=\(store.usesLibrary ? "library" : "legacy", privacy: .public) ms=\(ms, format: .fixed(precision: 2), privacy: .public)")
             show(whole)
         } catch {
             guard !Task.isCancelled else { return }
@@ -841,7 +851,7 @@ struct DevotionalPickerView: View {
         Task {
             // Another module's writings stay hidden while this one loads: a
             // row opened or deleted meanwhile would act under the wrong module.
-            if devotionals.isEmpty || requestedModuleId != lastLoadedModuleId {
+            if devotionals.isEmpty || !LampExactID.same(requestedModuleId, lastLoadedModuleId) {
                 isLoading = true
             }
             do {
@@ -849,11 +859,8 @@ struct DevotionalPickerView: View {
                 try await WritingStore.shared.ensureMyWriting()
 
                 let loaded = try await Task.detached(priority: .userInitiated) {
-                    let modules = try ModuleDatabase.shared.registry.getAllModules(type: .devotional)
-                    // If the selected module doesn't exist, fall back to first available
-                    let moduleId = modules.contains(where: { $0.id == requestedModuleId })
-                        ? requestedModuleId
-                        : (modules.first?.id ?? WritingCollection.id)
+                    let modules = try await WritingStore.shared.modules()
+                    let moduleId = Self.selection(requestedModuleId, in: modules)
                     let list = try await WritingStore.shared.list(moduleId: moduleId, sort: sort)
                     return LoadedWritings(
                         modules: modules,
@@ -873,7 +880,18 @@ struct DevotionalPickerView: View {
                 availableCategories = loaded.categories
                 lastLoadedModuleId = loaded.moduleId
             } catch {
-                print("Failed to load devotionals: \(error)")
+                guard generation == loadGeneration else { return }
+                if WritingStore.shared.usesLibrary {
+                    if !LampExactID.same(requestedModuleId, lastLoadedModuleId) {
+                        devotionals = []
+                        devotionalsVersion &+= 1
+                        availableTags = []
+                        availableCategories = []
+                    }
+                    openError = error.localizedDescription
+                } else {
+                    print("Failed to load devotionals: \(error)")
+                }
             }
             if generation == loadGeneration { isLoading = false }
         }
@@ -1226,8 +1244,19 @@ struct DevotionalFilterSheet: View {
 
 struct DevotionalEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
-    let moduleId: String
+    @State private var moduleId: String
+    @State private var moduleName: String
+    @State private var openedAfter: Int
+    @State private var saving = false
+    @State private var saveFailure: String?
     let onSave: (Devotional) -> Void
+
+    init(moduleId: String, moduleName: String, onSave: @escaping (Devotional) -> Void) {
+        _moduleId = State(initialValue: moduleId)
+        _moduleName = State(initialValue: moduleName)
+        _openedAfter = State(initialValue: WritingStore.shared.database.moduleDeletions(moduleId).completed)
+        self.onSave = onSave
+    }
 
     @State private var title: String = ""
     @State private var subtitle: String = ""
@@ -1253,6 +1282,9 @@ struct DevotionalEditorSheet: View {
                 }
             }
             .navigationTitle("New Writing")
+            .alert("Couldn’t Save Writing", isPresented: Binding(
+                get: { saveFailure != nil }, set: { if !$0 { saveFailure = nil } }
+            )) { Button("OK", role: .cancel) {} } message: { Text(saveFailure ?? "") }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -1264,7 +1296,7 @@ struct DevotionalEditorSheet: View {
                     Button("Create") {
                         createDevotional()
                     }
-                    .disabled(title.isEmpty)
+                    .disabled(title.isEmpty || saving)
                 }
             }
         }
@@ -1302,16 +1334,24 @@ struct DevotionalEditorSheet: View {
             ])
         )
 
-        // Use Task to call async save and export to iCloud
+        saving = true
         Task {
+            defer { saving = false }
             do {
-                try await WritingStore.shared.saveNew(devotional, moduleId: moduleId)
-                await MainActor.run {
+                do {
+                    try await WritingStore.shared.saveNew(devotional, moduleId: moduleId)
                     onSave(devotional)
-                    dismiss()
+                } catch {
+                    let saved = try await WritingStore.shared.recover(
+                        devotional, moduleId: moduleId, over: nil, openedAfter: openedAfter, after: error,
+                        reserving: { _ in true }
+                    )
+                    DevotionalView.sayRecovery(saved, moduleName: moduleName, id: saved?.writing.id ?? devotional.id)
+                    if let saved, let copy = try WritingStore.entry(saved.writing).toDevotional() { onSave(copy) }
                 }
+                dismiss()
             } catch {
-                print("Failed to save devotional: \(error)")
+                saveFailure = error.localizedDescription
             }
         }
     }

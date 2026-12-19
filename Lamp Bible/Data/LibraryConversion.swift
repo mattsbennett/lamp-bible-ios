@@ -57,6 +57,12 @@ struct LibraryConversion {
         }
         if off {
             await run(nil)
+            if database.isClaimed(.devotional) {
+                do { try await database.adoptInstalledWriting() }
+                catch {
+                    logDeferred(.init(publicText: "Writing adoption deferred: \(PhoneLibrary.errorCase(error))"))
+                }
+            }
             if database.isClaimed(.notes) {
                 do { try await database.adoptInstalledNotes() }
                 catch {
@@ -233,7 +239,7 @@ struct LibraryConversion {
     var isSyncOff: () -> Bool = { true }
     var readNote: (URL) throws -> Data = { try Data(contentsOf: $0, options: .mappedIfSafe) }
     var fileDigest: (URL) throws -> String = { try LampSyncContentRevision.digest(forFileAt: $0) }
-    var requireFreeSpace: (Int64, URL) throws -> Void = ModuleSyncManager.requireFreeSpace(_:at:)
+    var requireFreeSpace: ((Int64, URL) throws -> Void)? = nil
     var logMedia: (LibraryConversionPreflight.LogLine) -> Void = { $0.write() }
     var availableBytes: (URL) -> Int64? = LibraryConversionPreflight.capacity(at:)
     var logBlocker: (LibraryConversionPreflight.LogLine) -> Void = { $0.write() }
@@ -810,6 +816,10 @@ struct LibraryConversion {
     }
 
     private func notify(_ kind: ModuleType) async {
+        if kind == .devotional {
+            await database.refreshWritingList()
+            return
+        }
         if kind == .notes {
             await database.refreshNotesList()
             return
@@ -934,12 +944,14 @@ struct LibraryConversion {
                     throw Refusal.editableBook
                 }
                 try Task.checkCancellation()
+                let here = await LibrarySyncPass.here
                 prepared = try LampModuleMedia.prepare(
                     databaseAt: scratch, moduleID: entry.id, kind: kind,
                     stagingFolder: folder.appendingPathComponent("media"),
                     beforeStaging: { bytes in
                         stagingMedia = true
-                        try requireFreeSpace(bytes, folder)
+                        if let requireFreeSpace { try requireFreeSpace(bytes, folder) }
+                        else { try ModuleSyncManager.requireFreeSpace(bytes, at: folder, here: here) }
                     }
                 )
             } catch {
@@ -1035,7 +1047,7 @@ struct LibraryConversion {
                 }
             }
             try db.inTransaction(.immediate) {
-                if kind == .translation || kind == .highlights || kind == .notes { start = clock() }
+                if kind == .translation || PersonalConversionPreflight.kinds.contains(kind) { start = clock() }
                 guard database.generation == generation else { throw Failure.changed }
                 let blockers = try LibraryConversionPreflight.blockers(in: db, source: source)
                 if recovering {
@@ -1087,12 +1099,12 @@ private extension LibraryConversion {
         }
     }
 
-    // A read-only notes file must survive adoption as an installed archive.
-    // The pass writer cannot reproduce it, even when every note matches.
-    private func fetchReadOnlyNote(
-        id: String, path: String, revision: String, server: Server, move: PersonalConversion,
+    // A read-only personal file must survive adoption as an installed archive.
+    // The pass writer cannot reproduce it, even when every row matches.
+    private func fetchReadOnlyModule(
+        kind: ModuleType, id: String, path: String, revision: String, server: Server, move: PersonalConversion,
         recordIntent: (String) throws -> Void
-    ) async throws -> PersonalConversion.FetchedNotesModule? {
+    ) async throws -> PersonalConversion.FetchedModule? {
         try await LampSyncScratchFile.with { scratch in
             let archive = scratch.appendingPathExtension("lamp")
             try await download(path, revision: revision, from: server, to: archive)
@@ -1101,9 +1113,9 @@ private extension LibraryConversion {
             try Task.checkCancellation()
             do {
                 let content = try LampPortableModuleInspector.inspect(databaseAt: scratch, requireImportSchema: true)
-                guard content.kind == .notes, LampExactID.same(content.id, id) else { throw Refusal.identity }
+                guard content.kind == kind, LampExactID.same(content.id, id) else { throw Refusal.identity }
                 try LampPortableModuleInspector.validateOwnership(
-                    databaseURL: scratch, expectedID: id, kind: .notes, verifyIntegrity: false
+                    databaseURL: scratch, expectedID: id, kind: kind, verifyIntegrity: false
                 )
                 try move.readOnly(scratch) { db in
                     // Core strips carried media on install. We need the exact server bytes.
@@ -1115,7 +1127,7 @@ private extension LibraryConversion {
                 throw inspectionFailure(error)
             }
             let matches = try move.readOnly(scratch) { db in
-                try PersonalConversionPreflight.matchesReadOnlyNotes(database, id: id, server: db)
+                try PersonalConversionPreflight.matchesReadOnlyRows(database, kind: kind, id: id, server: db)
             }
             guard matches else { return nil }
             try FileManager.default.removeItem(at: scratch)
@@ -1126,7 +1138,7 @@ private extension LibraryConversion {
             try Task.checkCancellation()
             try await library.installReporting(from: archive, dating: .keepSourceDate)
             try hook(.beforeRecordingIdentity(id))
-            guard let installed = file(id, .notes, in: try await library.installedModuleFiles()) else {
+            guard let installed = file(id, kind, in: try await library.installedModuleFiles()) else {
                 throw Failure.incomplete
             }
             return .init(archive: installed.fileURL, identity: try LampFileIdentity(regularFileAt: installed.fileURL),
@@ -1134,10 +1146,10 @@ private extension LibraryConversion {
         }
     }
 
-    private func discardNotesArchive(_ id: String, identity: LampFileIdentity) async throws {
+    private func discardArchive(_ kind: ModuleType, _ id: String, identity: LampFileIdentity) async throws {
         let discarded = try await library.discardInstalledCopy(moduleID: id, ifUnchangedSince: identity)
         if !discarded {
-            logDeferred(.init(publicText: "Library conversion notes discard skipped: archive changed or missing",
+            logDeferred(.init(publicText: "Library conversion \(kind.rawValue) discard skipped: archive changed or missing",
                               moduleID: id))
         }
     }
@@ -1147,7 +1159,7 @@ private extension LibraryConversion {
     ) async throws {
         var finishedPreparation = false
         defer {
-            if kind == .highlights || kind == .notes, !finishedPreparation {
+            if !finishedPreparation {
                 prepared(kind, since: preparing, modules: progress.total, staged: nil, progress: progress)
             }
         }
@@ -1169,11 +1181,11 @@ private extension LibraryConversion {
             guard let prior = note.personal?[kind.rawValue], prior.belongs(to: stage) else { throw Failure.changed }
             try requireSameStores()
             try database.read { try ModuleDatabase.requireUnclaimed(kind, in: $0) }
-            if kind == .notes, let installs = prior.installs, !installs.isEmpty {
+            if let installs = prior.installs, !installs.isEmpty {
                 let files = try await library.installedModuleFiles()
                 for install in installs {
                     try Task.checkCancellation()
-                    guard let archive = file(install.id, .notes, in: files)?.fileURL else { continue }
+                    guard let archive = file(install.id, kind, in: files)?.fileURL else { continue }
                     let current = try LampFileIdentity(regularFileAt: archive)
                     if current != install.identity {
                         // A kill can leave just the intent. A later local choice
@@ -1182,7 +1194,7 @@ private extension LibraryConversion {
                               let digest = install.digest, try fileDigest(archive) == digest else { continue }
                     }
                     try Task.checkCancellation()
-                    try await discardNotesArchive(install.id, identity: current)
+                    try await discardArchive(kind, install.id, identity: current)
                 }
                 try await phone.load()
             }
@@ -1216,9 +1228,6 @@ private extension LibraryConversion {
             }
             try block(reason, id: owner?.id)
         }
-        if kind == .devotional, let file = scan.modules.first(where: { $0.role == .readOnly }) {
-            try block("readOnly", id: file.id)
-        }
         let ids = Set(scan.modules.map { LampExactID($0.id) })
         guard ids.count == scan.modules.count, ids == Set(snapshot.changes.keys) else { throw Failure.changed }
         let installed = try await library.installedModuleFiles()
@@ -1228,11 +1237,22 @@ private extension LibraryConversion {
         }) { try block("libraryOnly", id: file.module.id) }
 
         let paths = try scan.modules.map { try LampSyncFolderLayout.modulePath(kind: .init(kind), moduleID: $0.id) }
-        let readOnly = scan.modules.indices.filter { kind == .notes && scan.modules[$0].role == .readOnly }
+        let readOnly = scan.modules.indices.filter { kind != .highlights && scan.modules[$0].role == .readOnly }
+        // The dry run skips these archives. A real move must clone their
+        // pictures, so reject missing or malformed references before fetching.
+        if kind == .devotional {
+            for index in readOnly {
+                let module = scan.modules[index]
+                for check in [PersonalConversionPreflight.Check.invalidMedia, .readOnlyMissingPictures]
+                    where module.counts[check] != nil {
+                    try block(check.rawValue, id: module.id)
+                }
+            }
+        }
         func reject(_ check: PersonalConversionPreflight.Check, at index: Int) throws -> Never {
             // A launch scan has no remote bytes. Report the evidence learned during the pass.
             scan.modules[index].add(check)
-            logProgress(.init(publicText: "Library conversion notes \(check.rawValue)=\(scan.count(check))"))
+            logProgress(.init(publicText: "Library conversion \(kind.rawValue) \(check.rawValue)=\(scan.count(check))"))
             try block(check.rawValue, id: scan.modules[index].id)
         }
         if let server {
@@ -1295,9 +1315,9 @@ private extension LibraryConversion {
                 guard let revision = records.record(path, in: server.source)?.installedRevision else {
                     try reject(.readOnlyNoServerCopy, at: index)
                 }
-                let fetched: PersonalConversion.FetchedNotesModule
+                let fetched: PersonalConversion.FetchedModule
                 do {
-                    let copy = try await fetchReadOnlyNote(id: id, path: path, revision: revision,
+                    let copy = try await fetchReadOnlyModule(kind: kind, id: id, path: path, revision: revision,
                                                            server: server, move: move) { digest in
                         stage.installs?.append(.init(id: id, digest: digest, identity: nil))
                         note.personal?[kind.rawValue] = stage
@@ -1320,10 +1340,10 @@ private extension LibraryConversion {
                 note.personal?[kind.rawValue] = stage
                 do { try save(note) }
                 catch {
-                    try await discardNotesArchive(id, identity: fetched.identity)
+                    try await discardArchive(kind, id, identity: fetched.identity)
                     throw error
                 }
-                move.fetchedNotes[LampExactID(id)] = fetched
+                move.fetchedModules[LampExactID(id)] = fetched
                 try hook(.installed(id))
                 progress.moduleID = nil
             }
@@ -1348,9 +1368,7 @@ private extension LibraryConversion {
             throw Failure.blocked
         }
         finishedPreparation = true
-        if kind == .highlights || kind == .notes {
-            prepared(kind, since: preparing, modules: paths.count, staged: paths.count, progress: progress)
-        }
+        prepared(kind, since: preparing, modules: paths.count, staged: paths.count, progress: progress)
         if !readOnly.isEmpty { try await phone.load() }
         try hook(.beforeFlip)
         try Task.checkCancellation()
@@ -1370,7 +1388,7 @@ private extension LibraryConversion {
             }
             guard try move.libraryFingerprint(kind) == fingerprint else { throw ClaimChange.library }
             for index in readOnly {
-                guard let fetched = move.fetchedNotes[LampExactID(scan.modules[index].id)],
+                guard let fetched = move.fetchedModules[LampExactID(scan.modules[index].id)],
                       try LampFileIdentity(regularFileAt: fetched.archive) == fetched.identity else {
                     throw ClaimChange.library
                 }

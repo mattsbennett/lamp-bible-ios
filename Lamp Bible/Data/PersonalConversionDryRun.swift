@@ -81,7 +81,7 @@ struct PersonalConversionDryRun {
 
         func fields(for kind: ModuleType) -> String {
             var line = "items=\(items) bytesChanged=\(bytesChanged)"
-            if kind == .notes { line += " readOnlySkipped=\(readOnlySkipped)" }
+            if kind != .highlights { line += " readOnlySkipped=\(readOnlySkipped)" }
             if kind == .devotional {
                 line += " trimmed=\(trimmed) unwrapped=\(unwrapped) markdownFootnotes=\(markdownFootnotes)"
                 line += " flattenedFootnotes=\(flattenedFootnotes) richSummary=\(richSummary) searchTextChanged=\(searchTextChanged)"
@@ -252,12 +252,12 @@ struct PersonalConversion {
     typealias Records = [LampExactID: LampSyncEditableModules.ModuleRecord]
     var renameTimes: (Records) async throws -> [LampExactID: Int64] = { _ in [:] }
 
-    struct FetchedNotesModule {
+    struct FetchedModule {
         let archive: URL
         let identity: LampFileIdentity
         let digest: String
     }
-    var fetchedNotes: [LampExactID: FetchedNotesModule] = [:]
+    var fetchedModules: [LampExactID: FetchedModule] = [:]
 
     enum Failure: Error { case missingModule, invalidLedger, invalidMediaPath, missingSet, readOnly }
 
@@ -375,7 +375,7 @@ struct PersonalConversion {
         for (index, owner) in scan.modules.enumerated() {
             try Task.checkCancellation()
             // A rehearsal has no server. Its export would mark the file editable.
-            if dryRun, kind == .notes, owner.role == .readOnly {
+            if dryRun, kind != .highlights, owner.role == .readOnly {
                 report.modules.append((owner.id, Result(items: owner.items, readOnlySkipped: 1)))
                 continue
             }
@@ -420,9 +420,10 @@ struct PersonalConversion {
         if kind == .devotional {
             // The export can also name a picture just in Markdown. Count
             // what the copy leaves behind, including folders with no owner.
-            let referenced = Set(exports.flatMap(\.pictures).map {
+            var referenced = Set(exports.flatMap(\.pictures).map {
                 LampBookMediaFiles.fileSystemKey($0.source.standardizedFileURL.path)
             })
+            if dryRun { referenced.formUnion(scan.readOnlyWritingPictures) }
             let files = LibrarySyncPass.mediaFiles(
                 in: database.documentsURL, directory: LampSyncFolderLayout.devotionalMediaDirectory
             )
@@ -623,13 +624,10 @@ struct PersonalConversion {
             _ = try await library.importHighlightSetForSync(
                 from: export.file, setID: set, moduleID: module.id, firstConversion: true
             )
-        } else if module.type == .notes, export.role == .readOnly {
-            // The phone export is for backup and picture discovery only.
-            guard export.cloud == nil, fetchedNotes[LampExactID(module.id)] != nil else { throw Failure.readOnly }
-            return
         } else if export.role == .readOnly {
-            guard dryRun else { throw Failure.readOnly }
-            try await library.install(from: export.file)
+            // The phone export is for backup and picture discovery only.
+            guard export.cloud == nil, fetchedModules[LampExactID(module.id)] != nil else { throw Failure.readOnly }
+            return
         } else if export.role == .editable {
             _ = try await library.createEditableModule(
                 kind: module.type == .notes ? .notes : .devotional, name: module.name, description: module.description,
@@ -831,10 +829,8 @@ private extension PersonalConversion {
             // Only writings can name a file directly outside the media list.
             if !notes {
                 let content: String = row["content_json"]
-                let markdown = LampPortableDevotionalMedia.plainMarkdown(from: content) ?? content
                 do {
-                    let linked = try LampPortableDevotionalMedia.references(in: markdown, devotionalID: owner)
-                    names += linked.map(\.filename)
+                    names += try Scan.linkedPictures(content, writingID: owner)
                 } catch is LampPortableDevotionalMedia.ReferenceError {
                     // Count the remaining rows and listed pictures, but don't stage the module.
                     if export.result.differences[.refused] == nil { export.result.add(.refused) }
@@ -871,7 +867,7 @@ extension PersonalConversionDryRun {
     ]
 }
 
-private extension PersonalConversion {
+extension PersonalConversion {
     // An archive only sees rows under its own module or set. Check the
     // other direction too. Reading pendingSyncConflicts would retire rows.
     private static func checkCoverage(_ db: Database, kind: ModuleType, exports: [Export], result: inout Result) throws {
@@ -971,7 +967,7 @@ private extension PersonalConversion {
         export.result.add(.conflictCopy, expected.count)
     }
 
-    enum RowKey: Comparable {
+    private enum RowKey: Comparable {
         case id(LampExactID)
         case theme(LampExactID, Int)
         case highlight(Int, Int, Int, Int, Color)
@@ -985,8 +981,8 @@ private extension PersonalConversion {
 
     private func compareArchive(_ export: inout Export, in library: LampLibrary) async throws {
         let module = export.module
-        if module.type == .notes, export.role == .readOnly {
-            guard let fetched = fetchedNotes[LampExactID(module.id)],
+        if module.type != .highlights, export.role == .readOnly {
+            guard let fetched = fetchedModules[LampExactID(module.id)],
                   try LampSyncContentRevision.digest(forFileAt: fetched.archive) == fetched.digest else {
                 export.result.add(.refused)
                 return
@@ -1072,7 +1068,7 @@ private extension PersonalConversion {
 
     // Saving Markdown rebuilds the array. Require the same IDs, order,
     // words and formatting, not just matching plain text.
-    private static func markdownRebuildsFootnotes(_ stored: String, from content: String) -> Bool {
+    static func markdownRebuildsFootnotes(_ stored: String, from content: String) -> Bool {
         guard !LampPortableDevotionalContent.isStructured(content),
               let notes = MarkdownDevotionalConverter.parseFootnotes(from: content),
               let rebuilt = StoredJSON.string(notes), let expected = canonicalJSON(rebuilt),

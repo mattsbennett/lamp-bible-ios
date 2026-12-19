@@ -227,7 +227,13 @@ class DevotionalMediaStorage {
         devotionalId: String,
         moduleId: String
     ) throws -> SavedAudio {
-        try ensureMediaDirectory(devotionalId: devotionalId, moduleId: moduleId)
+        try saveAudio(from: sourceURL, id: id, into: mediaDirectory(devotionalId: devotionalId, moduleId: moduleId))
+    }
+
+    func saveAudio(from sourceURL: URL, id: String, into folder: URL) throws -> SavedAudio {
+        if !fileManager.fileExists(atPath: folder.path) {
+            try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
 
         // Determine filename and mime type
         let sourceExtension = sourceURL.pathExtension.lowercased()
@@ -253,7 +259,7 @@ class DevotionalMediaStorage {
         }
 
         // Copy to destination
-        let destURL = mediaDirectory(devotionalId: devotionalId, moduleId: moduleId).appendingPathComponent(filename)
+        let destURL = folder.appendingPathComponent(filename)
         if fileManager.fileExists(atPath: destURL.path) {
             try fileManager.removeItem(at: destURL)
         }

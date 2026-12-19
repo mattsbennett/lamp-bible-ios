@@ -138,6 +138,11 @@ enum AgentRemoteWritingStamp {
 
     static func current(writingID: String, store: WritingStore = .shared) async -> (revision: Int?, digest: String)? {
         await Task.detached(priority: .userInitiated) {
+            if store.usesLibrary {
+                guard let writing = try? await store.heldWriting(spelled: writingID),
+                      let digest = LampAgentRemoteWritingRevision.digest(of: writing) else { return nil }
+                return (writing.lastModified.map(LampAgentRemoteWritingRevision.of(lastModified:)), digest)
+            }
             guard let entry = try? await store.held(spelled: writingID) else { return nil }
             let revision = entry.lastModified.map {
                 LampAgentRemoteWritingRevision.of(lastModified: Date(timeIntervalSince1970: TimeInterval($0)))

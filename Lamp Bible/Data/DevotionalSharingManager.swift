@@ -97,7 +97,7 @@ class DevotionalSharingManager {
             try fileManager.createDirectory(at: mediaDir, withIntermediateDirectories: true)
 
             for mediaRef in media {
-                if let sourceURL = WritingStore.shared.mediaURL(
+                if let sourceURL = try WritingStore.shared.mediaURL(
                     for: mediaRef,
                     writingId: devotional.meta.id,
                     moduleId: moduleId
@@ -385,7 +385,7 @@ class DevotionalSharingManager {
         let sourceMediaDir = root.appendingPathComponent("media")
         if fileManager.fileExists(atPath: sourceMediaDir.path), let media = devotional.media {
             try WritingStore.shared.ensureMediaFolder(writingId: newId, moduleId: moduleId)
-            let destMediaDir = WritingStore.shared.mediaFolder(writingId: newId, moduleId: moduleId)
+            let destMediaDir = try WritingStore.shared.mediaFolder(writingId: newId, moduleId: moduleId)
 
             for mediaRef in media {
                 let sourceURL = sourceMediaDir.appendingPathComponent(mediaRef.filename)

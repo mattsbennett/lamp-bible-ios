@@ -437,11 +437,11 @@ final class NotesStoreTests: XCTestCase {
 
     func testReopeningDatabaseKeepsCompletedAndPendingNotesDeletions() async throws {
         let database = try UserModulesFixture.empty(in: self)
-        database.beginNotesDeletion("class")
-        database.finishNotesDeletion("class", succeeded: true)
-        database.beginNotesDeletion("class")
+        database.beginModuleDeletion("class")
+        database.finishModuleDeletion("class", succeeded: true)
+        database.beginModuleDeletion("class")
         try database.forceResetDatabase()
-        let deletions = database.notesDeletions("class")
+        let deletions = database.moduleDeletions("class")
         XCTAssertEqual(deletions.completed, 1)
         XCTAssertEqual(deletions.pending, 1)
     }
