@@ -7557,13 +7557,626 @@ final class SettledLibraryPassTests: XCTestCase {
         XCTAssertEqual(library.entry(.highlightSet, key)?.deletedAt, 101)
     }
 
+    private let phonePath = "Highlights/demo-highlights.lamp"
+    private let defaultID = "personal-highlights:DEMO"
+    private let defaultPath = "Highlights/personal-highlights-demo-highlights.lamp"
+
+    private func highlightPhone(_ server: LibraryServer) async throws -> (ModuleDatabase, LibrarySyncPass) {
+        let store = try await Task.detached { try UserModulesFixture.empty(in: self) }.value
+        await LibraryConversion(database: store, phone: store.phone,
+                                support: store.documentsURL.appendingPathComponent("Support"),
+                                kinds: [.highlights, .notes]).run(nil)
+        XCTAssertTrue(store.isClaimed(.highlights))
+        let suite = "highlight-phone-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let pass = LibrarySyncPass(storage: LibraryServerStorage(server: server), source: UserModulesFixture.source,
+                                   database: store, defaults: defaults)
+        return (store, pass)
+    }
+
+    @discardableResult
+    private func phoneSet(_ library: LampLibrary, id: String = "phone", offset: Int = 1) async throws -> LampVerseHighlightKey {
+        try await library.saveHighlightSet(.init(id: id, name: "My DEMO Highlights", translationID: "DEMO"))
+        try await library.recordHighlightSetModuleID("demo-highlights", forSet: id)
+        return try await library.saveVerseHighlight(translationID: "DEMO", reference: UserModulesFixture.verse,
+                                                    startOffset: offset, endOffset: offset + 1, setID: id).key
+    }
+
+    private func checkFold(_ library: LampLibrary, into id: String, offsets: [Int] = [0, 1],
+                           file: StaticString = #filePath, line: UInt = #line) async throws {
+        let sets = try await library.highlightSets(translationID: "DEMO")
+        XCTAssertEqual(sets.map(\.id), [id], file: file, line: line)
+        let marks = try await library.verseHighlights(setIDs: [id])
+        XCTAssertEqual(marks.map(\.startOffset).sorted(), offsets, file: file, line: line)
+    }
+
+    func testSheetSetsMadeOnTwoPhonesBeforeSyncKeepSeparateFiles() async throws {
+        let server = LibraryServer()
+        let (a, first) = try await highlightPhone(server)
+        let (b, second) = try await highlightPhone(server)
+        let left = try await HighlightManager(database: a).createHighlightSet(name: "Study", translationId: "DEMO")
+        let right = try await HighlightManager(database: b).createHighlightSet(name: "Study", translationId: "DEMO")
+        for (phone, sheet, offset) in [(a, left, 0), (b, right, 1)] {
+            let library = phone.phone.library
+            let sets = try await library.highlightSets()
+            XCTAssertNil(try XCTUnwrap(sets.first).moduleID)
+            try await library.saveVerseHighlight(translationID: "DEMO", reference: UserModulesFixture.verse,
+                                                 startOffset: offset, endOffset: offset + 1, setID: sheet.id)
+        }
+        _ = try await synced(first)
+        _ = try await synced(second)
+        _ = try await synced(first)
+        for phone in [a, b] {
+            let library = phone.phone.library
+            let sets = try await library.highlightSets()
+            XCTAssertEqual(Set(sets.map(\.id)), [left.id, right.id])
+            for (sheet, offset) in [(left, 0), (right, 1)] {
+                let module = "\(sheet.id.lowercased())-highlights"
+                XCTAssertEqual(sets.first { $0.id == sheet.id }?.moduleID, module)
+                let marks = try await library.verseHighlights(setIDs: [sheet.id])
+                XCTAssertEqual(marks.map(\.startOffset), [offset])
+            }
+        }
+    }
+
+    func testInstallReportsTheFoldToTheReaderBeforeReturning() async throws {
+        try await checkArrivalFold(reconciling: false)
+    }
+
+    func testReconcileReportsTheFoldToTheReaderBeforeReturning() async throws {
+        try await checkArrivalFold(reconciling: true)
+    }
+
+    private func checkArrivalFold(reconciling: Bool) async throws {
+        let server = LibraryServer()
+        let (publisher, first) = try await highlightPhone(server)
+        let (store, pass) = try await highlightPhone(server)
+        try await phoneSet(publisher.phone.library, id: "published", offset: 0)
+        _ = try await synced(first)
+        try await phoneSet(store.phone.library)
+        let reader = HighlightManager(database: store)
+        await reader.loadSetsForTranslation("DEMO", chapters: [.init(book: 1, chapter: 1)])
+        XCTAssertEqual(reader.activeSetId, "phone")
+        let defaults = pass.defaults
+        defaults.set("phone", forKey: "highlight_active_set_id")
+        let side = PhonePassLibrary(storage: pass.storage, source: pass.source, deviceName: "Fixture", database: store,
+                                    onHighlightFolds: { await reader.applyFolds($0, defaults: defaults) })
+        do {
+            _ = try await side.recordsForPass()
+            _ = try await side.gather()
+            let remote = await server.file(phonePath)
+            let url = store.documentsURL.appendingPathComponent("demo-highlights.lamp")
+            try XCTUnwrap(remote?.data).write(to: url)
+            if reconciling {
+                _ = try await side.reconcile([phonePath: url])
+            } else {
+                _ = try await side.install(phonePath, from: url)
+            }
+        } catch {
+            await side.cleanUp()
+            throw error
+        }
+        await side.cleanUp()
+        // The pass's final flush must not mask a missing immediate report.
+        try await checkFold(store.phone.library, into: "published")
+        XCTAssertEqual(reader.activeSetId, "published")
+        XCTAssertEqual(defaults.string(forKey: "highlight_active_set_id"), "published")
+        XCTAssertEqual(reader.getHighlights(for: UserModulesFixture.verse).map(\.sc).sorted(), [0, 1])
+    }
+
+    func testTwoPhonesFirstSyncFoldsIntoThePublishedSetAndGoesQuiet() async throws {
+        let server = LibraryServer()
+        let (a, first) = try await highlightPhone(server)
+        let (b, second) = try await highlightPhone(server)
+        try await phoneSet(a.phone.library, id: "z", offset: 0)
+        try await phoneSet(b.phone.library, id: "a")
+        _ = try await synced(first)
+        let arrival = try await synced(second)
+        XCTAssertEqual(arrival.broughtDown, [phonePath])
+        try await checkFold(b.phone.library, into: "z")
+        _ = try await synced(first)
+        try await checkFold(a.phone.library, into: "z")
+        try await quiet(second, server)
+        try await quiet(first, server)
+    }
+
+    func testMigratesTwoStoredNamesUsingTheServerSetBeforeMinting() async throws {
+        let server = LibraryServer()
+        let (store, pass) = try await highlightPhone(server)
+        let library = store.phone.library
+        try await phoneSet(library, id: "z", offset: 0)
+        _ = try await synced(pass)
+        // An earlier pass imported the second set under the same name.
+        try await phoneSet(library, id: "a")
+        let report = try await synced(pass)
+        XCTAssertEqual(report.sent, [phonePath])
+        try await checkFold(library, into: "z")
+        try await quiet(pass, server)
+    }
+
+    func testLocalFoldRepointsActiveAndRememberedSetsAndReloadsWithoutADownload() async throws {
+        let server = LibraryServer()
+        let (store, original) = try await highlightPhone(server)
+        var pass = original
+        let reader = HighlightManager(database: store)
+        pass.highlightManager = reader
+        let library = store.phone.library
+        try await phoneSet(library)
+        await reader.loadSetsForTranslation("DEMO", chapters: [.init(book: 1, chapter: 1)])
+        XCTAssertEqual(reader.activeSetId, "phone")
+        pass.defaults.set("phone", forKey: "highlight_active_set_id")
+        // An alphabetical fallback would select this unrelated set.
+        try await library.saveHighlightSet(.init(id: "other", name: "A", translationID: "DEMO"))
+        try await library.recordHighlightSetModuleID("demo-highlights-2", forSet: "other")
+        try await library.saveVerseHighlight(translationID: "DEMO", reference: UserModulesFixture.verse,
+                                             startOffset: 0, endOffset: 1)
+        try await library.recordHighlightSetModuleID("default", forSet: defaultID)
+        // The engine lists files after gather. A tap during transfers must
+        // already target the surviving set, even on a slow connection.
+        let active = OSAllocatedUnfairLock(initialState: reader.activeSetId)
+        let observation = reader.$activeSetId.sink { id in active.withLock { $0 = id } }
+        defer { observation.cancel() }
+        await server.whileListing("Highlights") {
+            XCTAssertEqual(active.withLock { $0 }, "personal-highlights:DEMO")
+        }
+        let report = try await synced(pass)
+        XCTAssertEqual(report.broughtDown, [])
+        XCTAssertEqual(pass.defaults.string(forKey: "highlight_active_set_id"), defaultID)
+        XCTAssertEqual(reader.activeSetId, defaultID)
+        XCTAssertEqual(reader.getHighlights(for: UserModulesFixture.verse).map(\.sc).sorted(), [0, 1])
+        reader.beginTranslation("OTHER")
+        let remembered = try await reader.resolved(.init(setId: nil, translationId: "DEMO"))
+        XCTAssertEqual(remembered.setId, defaultID)
+    }
+
+    func testGatherCancellationAfterFoldStillRepointsReader() async throws {
+        let (store, original) = try await highlightPhone(LibraryServer())
+        var pass = original
+        let reader = HighlightManager(database: store, preferences: pass.defaults)
+        pass.highlightManager = reader
+        let library = store.phone.library
+        try await phoneSet(library)
+        await reader.loadSetsForTranslation("DEMO")
+        XCTAssertEqual(reader.activeSetId, "phone")
+        pass.defaults.set("phone", forKey: "highlight_active_set_id")
+        // Make a fallback to the first set distinguishable from the redirect.
+        try await library.saveHighlightSet(.init(id: "other", name: "A", translationID: "DEMO"))
+        try await library.saveVerseHighlight(translationID: "DEMO", reference: UserModulesFixture.verse,
+                                             startOffset: 0, endOffset: 1)
+        do {
+            _ = try await Task {
+                try await PhonePassLibrary.$cancelAfterGatherFold.withValue(true) { try await pass.run() }
+            }.value
+            XCTFail("Expected cancellation before the ordinary gather report")
+        } catch is CancellationError {}
+        let marks = try await library.verseHighlights(setIDs: [defaultID])
+        XCTAssertEqual(marks.map(\.startOffset).sorted(), [0, 1])
+        XCTAssertEqual(reader.activeSetId, defaultID)
+        XCTAssertEqual(pass.defaults.string(forKey: "highlight_active_set_id"), defaultID)
+        reader.beginTranslation("OTHER")
+        let remembered = try await reader.resolved(.init(setId: nil, translationId: "DEMO"))
+        XCTAssertEqual(remembered.setId, defaultID)
+    }
+
+    func testPanelCapturedBeforeTwoFoldsEditsTheSurvivor() async throws {
+        let server = LibraryServer()
+        let (store, original) = try await highlightPhone(server)
+        var pass = original
+        let reader = HighlightManager(database: store)
+        pass.highlightManager = reader
+        let library = store.phone.library
+        let ref = UserModulesFixture.verse
+        try await phoneSet(library, id: "z", offset: 0)
+        _ = try await synced(pass)
+        try await phoneSet(library, id: "a")
+        await reader.loadSetsForTranslation("DEMO", chapters: [.init(book: 1, chapter: 1)])
+        reader.selectSet("a")
+        let captured = reader.target
+        let originalMark = try XCTUnwrap(reader.getHighlights(for: ref).first)
+        _ = try await synced(pass)
+        XCTAssertEqual(reader.activeSetId, "z")
+        _ = try await library.ensureDefaultHighlightSet(translationID: "DEMO")
+        _ = try await synced(pass)
+        XCTAssertEqual(reader.activeSetId, defaultID)
+
+        let made = try await reader.mark([.init(ref: ref, sc: 4, ec: 5)], style: .highlight, color: .yellow, to: captured)
+        try reader.removeHighlight(originalMark)
+        await reader.writeTail?.value
+        XCTAssertNil(reader.writeFailure)
+        XCTAssertEqual(made.map(\.setId), [defaultID])
+        XCTAssertEqual(reader.getHighlights(for: ref).map(\.sc).sorted(), [0, 4])
+        try await checkFold(library, into: defaultID, offsets: [0, 4])
+
+        // A changed, renamed old file can stand on its own again.
+        _ = try await putHighlights(server, setID: "z", id: "demo-highlights", ref: ref, translationID: "DEMO")
+        let arrival = try await synced(pass)
+        XCTAssertTrue(arrival.broughtDown.contains(phonePath))
+        let returned = try await library.highlightSets()
+        XCTAssertEqual(returned.first { $0.id == "z" }?.name, "Elsewhere")
+        await reader.reloadAfterExternalChange()
+        reader.selectSet("z")
+        XCTAssertEqual(reader.activeSetId, "z")
+    }
+
+    func testFirstHighlightCreationFinishingAfterFoldSelectsAndRemembersSurvivor() async throws {
+        let (store, pass) = try await highlightPhone(LibraryServer())
+        let reader = HighlightManager(database: store, preferences: pass.defaults)
+        await reader.loadSetsForTranslation("DEMO")
+        try await phoneSet(store.phone.library)
+        // The menu saw no set. The store found the old phone set just
+        // before the pass folded it, while creation was off main.
+        reader.afterMakingSet = { [unowned reader] in
+            _ = try await store.phone.library.ensureDefaultHighlightSet(translationID: "DEMO")
+            var sync = pass
+            sync.highlightManager = reader
+            _ = try await self.synced(sync)
+        }
+        let target = try await reader.resolved(reader.target)
+        XCTAssertEqual(target.setId, defaultID)
+        XCTAssertEqual(reader.activeSetId, defaultID)
+        XCTAssertEqual(reader.availableSets.map(\.id), [defaultID])
+        XCTAssertEqual(pass.defaults.string(forKey: "highlight_active_set_id"), defaultID)
+        reader.beginTranslation("OTHER")
+        let remembered = try await reader.resolved(.init(setId: nil, translationId: "DEMO"))
+        XCTAssertEqual(remembered.setId, defaultID)
+    }
+
+    func testInFlightAddAndRemovalRetryAfterFold() async throws {
+        enum Operation { case add, remove, removeSearchHit }
+        for operation in [Operation.add, .remove, .removeSearchHit] {
+            let (store, pass) = try await highlightPhone(LibraryServer())
+            let library = store.phone.library
+            try await phoneSet(library)
+            let marks = try await library.verseHighlights(setIDs: ["phone"])
+            let mark = HighlightEntry(try XCTUnwrap(marks.first))
+            let reader = HighlightManager(database: store)
+            // A captured menu after navigation has no visible chapter.
+            // The fold can report without a reload waiting on this write.
+            reader.beforeLibraryWrite = { [unowned reader] in
+                _ = try await library.ensureDefaultHighlightSet(translationID: "DEMO")
+                var sync = pass
+                sync.highlightManager = reader
+                _ = try await self.synced(sync)
+            }
+            switch operation {
+            case .add:
+                try reader.addHighlight(ref: mark.ref, startChar: 3, endChar: 4, style: .highlight,
+                                        color: .yellow, to: .init(setId: "phone", translationId: "DEMO"))
+            case .remove:
+                try reader.removeHighlight(mark)
+            case .removeSearchHit:
+                let removed = try await reader.removeSearchHit(mark, setId: mark.setId)
+                XCTAssertTrue(removed)
+            }
+            await reader.writeTail?.value
+            XCTAssertNil(reader.writeFailure)
+            try await checkFold(library, into: defaultID, offsets: operation == .add ? [1, 3] : [])
+        }
+    }
+
+    func testFirstHighlightCreatesAnUnpublishedDefaultNamedByThePass() async throws {
+        let server = LibraryServer()
+        let (store, pass) = try await highlightPhone(server)
+        let reader = HighlightManager(database: store)
+        await reader.loadSetsForTranslation("DEMO")
+        let target = try await reader.resolved(reader.target)
+        try reader.addHighlight(ref: UserModulesFixture.verse, startChar: 0, endChar: 1,
+                                style: .highlight, color: .yellow, to: target)
+        await reader.writeTail?.value
+        XCTAssertEqual(target.setId, defaultID)
+        let rows = try await HighlightStore(database: store).listing()
+        XCTAssertEqual(rows.map(\.librarySetID), [defaultID])
+        XCTAssertEqual(rows.first?.count, 1)
+        XCTAssertEqual(rows.first?.module.id, "")
+        XCTAssertEqual(rows.first?.module.filePath, "")
+        let report = try await synced(pass)
+        XCTAssertEqual(report.sent.filter { $0.hasPrefix("Highlights/") }, [defaultPath])
+        let sets = try await store.phone.library.highlightSets()
+        XCTAssertEqual(sets.first?.moduleID, "personal-highlights-demo-highlights")
+        try await quiet(pass, server)
+    }
+
+    func testBlankAndAutomaticSheetTitlesReserveTheFirstPath() async throws {
+        for title in [nil, "My DEMO Highlights"] {
+            let server = LibraryServer()
+            let (store, pass) = try await highlightPhone(server)
+            let reader = HighlightManager(database: store)
+            let sheet = try await reader.createHighlightSet(name: title, translationId: "DEMO")
+            XCTAssertEqual(sheet.moduleId, "")
+            if title == nil { XCTAssertEqual(sheet.name, "DEMO Highlights") }
+            _ = try await store.phone.library.ensureDefaultHighlightSet(translationID: "DEMO")
+            _ = try await synced(pass)
+            let sets = try await store.phone.library.highlightSets()
+            XCTAssertEqual(Set(sets.map(\.id)), [sheet.id, defaultID])
+        }
+    }
+
+    // The publisher still has only its old set at its next gather. Its
+    // edits go up before it first takes in the default.
+    private func firstDefaultFold(_ server: LibraryServer) async throws
+        -> (ModuleDatabase, LibrarySyncPass, ModuleDatabase, LibrarySyncPass) {
+        let (a, old) = try await highlightPhone(server)
+        let (b, current) = try await highlightPhone(server)
+        try await phoneSet(a.phone.library)
+        _ = try await synced(old)
+        try await b.phone.library.saveVerseHighlight(translationID: "DEMO", reference: UserModulesFixture.verse,
+                                                     startOffset: 0, endOffset: 1)
+        _ = try await synced(current)
+        _ = try await synced(current)
+        return (a, old, b, current)
+    }
+
+    func testOldPhoneSetFoldsWhenDefaultArrivesAndKeepsItsRevisionWithoutFetching() async throws {
+        let server = LibraryServer()
+        let (a, old, _, _) = try await firstDefaultFold(server)
+        let previous = await server.file(phonePath)
+        let arrival = try await synced(old)
+        XCTAssertEqual(arrival.broughtDown, [defaultPath])
+        await server.resetLog()
+        _ = try await synced(old)
+        let reads = await server.fetches
+        XCTAssertFalse(reads.contains(phonePath))
+        try await checkFold(a.phone.library, into: defaultID)
+        try await quiet(old, server)
+        let after = await server.file(phonePath)
+        XCTAssertEqual(after?.revision, try XCTUnwrap(previous).revision)
+    }
+
+    func testAnOldBuildsRemovalFromThePhoneSetReachesTheDefault() async throws {
+        let server = LibraryServer()
+        let (a, old, b, current) = try await firstDefaultFold(server)
+        let phone = a.phone.library, library = b.phone.library
+        try await checkFold(library, into: defaultID)
+        let marks = try await phone.verseHighlights(setIDs: ["phone"])
+        let removed = try XCTUnwrap(marks.first?.key)
+        let other = try await phone.saveVerseHighlight(translationID: "DEMO", reference: UserModulesFixture.verse,
+                                                       startOffset: 0, endOffset: 1, setID: "phone").key
+        let time: Int64 = 3_000_000_000_000
+        try await LampLibrary.$fixedMilliseconds.withValue(time) {
+            _ = try await phone.deleteVerseHighlight(key: removed)
+            _ = try await phone.deleteVerseHighlight(key: other)
+        }
+        let later = try await LampLibrary.$fixedMilliseconds.withValue(time + 1) {
+            try await library.saveVerseHighlight(translationID: "DEMO", reference: UserModulesFixture.verse,
+                                                 startOffset: 0, endOffset: 1).key
+        }
+        _ = try await synced(old)
+        let arrival = try await synced(current)
+        XCTAssertTrue(arrival.broughtDown.contains(phonePath))
+        _ = try await synced(current)
+        try await checkFold(library, into: defaultID, offsets: [0])
+        let ledger = try await library.personalDeletionLedger()
+        XCTAssertEqual(ledger.entry(.highlight, later.ledgerKey), .init(presentSince: time + 1, deletedAt: time))
+        try await quiet(current, server)
+    }
+
+    func testDeletingNeverSyncedDefaultKeepsMacMarksAndRejectsDeletedMarkOnLaterFold() async throws {
+        let server = LibraryServer()
+        let (desktop, macPass) = try await highlightPhone(server)
+        let (device, phonePass) = try await highlightPhone(server)
+        let mac = desktop.phone.library, phone = device.phone.library
+        let ref = UserModulesFixture.verse
+        for offset in [0, 1] {
+            try await mac.saveVerseHighlight(translationID: "DEMO", reference: ref,
+                                             startOffset: offset, endOffset: offset + 1)
+        }
+        try await mac.saveHighlightTheme(.init(setID: defaultID, color: "123456", style: .highlight, name: "Promises"))
+        _ = try await synced(macPass)
+
+        let mark = try await phone.saveVerseHighlight(translationID: "DEMO", reference: ref,
+                                                      startOffset: 2, endOffset: 3)
+        try await phone.saveHighlightTheme(.init(setID: defaultID, color: "abcdef", style: .highlight, name: "Places"))
+        let deletion: Int64 = 3_000_000_000_000
+        try await LampLibrary.$fixedMilliseconds.withValue(deletion) {
+            try await HighlightManager(database: device).deleteHighlightSet(id: defaultID)
+        }
+        let local = try await phone.highlightSets()
+        XCTAssertTrue(local.isEmpty)
+        let ledger = try await phone.personalDeletionLedger()
+        XCTAssertNil(ledger.entry(.highlightSet, defaultID)?.deletedAt)
+        XCTAssertEqual(ledger.entry(.highlight, mark.key.ledgerKey)?.deletedAt, deletion)
+        XCTAssertTrue(ledger.entries(of: .highlightTheme).values.allSatisfy { $0.deletedAt == nil })
+        let localThemes = try await phone.highlightThemes(setID: defaultID)
+        XCTAssertTrue(localThemes.isEmpty)
+        _ = try await synced(phonePass)
+        _ = try await synced(macPass)
+        for library in [phone, mac] {
+            try await checkFold(library, into: defaultID)
+            let themes = try await library.highlightThemes(setID: defaultID)
+            XCTAssertEqual(themes.map(\.name), ["Promises"])
+        }
+
+        // An older file holds a copy of the deleted mark and one neither
+        // default had. The deletion must reach the Mac before it folds.
+        try await LampLibrary.$fixedMilliseconds.withValue(deletion - 1000) {
+            try await phoneSet(mac, offset: 2)
+            try await mac.saveVerseHighlight(translationID: "DEMO", reference: ref,
+                                             startOffset: 3, endOffset: 4, setID: "phone")
+        }
+        _ = try await synced(macPass)
+        _ = try await synced(phonePass)
+        try await checkFold(mac, into: defaultID, offsets: [0, 1, 3])
+        try await checkFold(phone, into: defaultID, offsets: [0, 1, 3])
+    }
+
+    func testDeletingDefaultRecordedOnlyAtAnotherSourceKeepsMacMarks() async throws {
+        let server = LibraryServer()
+        let (desktop, macPass) = try await highlightPhone(server)
+        let mac = desktop.phone.library
+        for offset in [0, 1] {
+            try await mac.saveVerseHighlight(translationID: "DEMO", reference: UserModulesFixture.verse,
+                                             startOffset: offset, endOffset: offset + 1)
+        }
+        _ = try await synced(macPass)
+        let (store, pass) = try await highlightPhone(server)
+        let library = store.phone.library
+        try await library.saveVerseHighlight(translationID: "DEMO", reference: UserModulesFixture.verse,
+                                             startOffset: 2, endOffset: 3)
+        let module = "personal-highlights-demo-highlights"
+        try await library.recordHighlightSetModuleID(module, forSet: defaultID)
+        let source = UserModulesFixture.otherSource, path = defaultPath
+        XCTAssertNotEqual(source, pass.source)
+        try await Task.detached {
+            var records = LampSyncFileRecords()
+            records.recordInstall(path, in: source, revision: "installed", digest: nil)
+            try store.saveLibraryRecords(records, source: source)
+        }.value
+        let active = pass.source
+        let deletion = ModuleDeletion(type: .highlights, moduleID: module, name: "My Highlights")
+        try await deletion.perform(in: store, source: active, removedID: { id, _ in
+            await Task.detached {
+                ModuleSyncManager.recordModuleRemoval(type: .highlights, moduleId: id, source: active, database: store)
+            }.value
+        })
+        let ledger = try await library.personalDeletionLedger()
+        XCTAssertNil(ledger.entry(.highlightSet, defaultID)?.deletedAt)
+        let queued = try await Task.detached { try store.pendingManifestDeletions(source: active) }.value
+        XCTAssertTrue(queued.isEmpty)
+        _ = try await synced(pass)
+        _ = try await synced(macPass)
+        try await checkFold(mac, into: defaultID)
+        try await checkFold(library, into: defaultID)
+    }
+
+    func testDeletingNamedButUnsyncedDefaultQueuesOnlyTheFoldedPath() async throws {
+        let (store, pass) = try await highlightPhone(LibraryServer())
+        let library = store.phone.library
+        try await phoneSet(library)
+        _ = try await synced(pass)
+        _ = try await library.ensureDefaultHighlightSet(translationID: "DEMO")
+        // Gather has assigned a name, but the pass hasn't published it.
+        let side = PhonePassLibrary(storage: pass.storage, source: pass.source, deviceName: "Fixture", database: store)
+        do {
+            _ = try await side.recordsForPass()
+            _ = try await side.gather()
+        } catch {
+            await side.cleanUp()
+            throw error
+        }
+        await side.cleanUp()
+        let sets = try await library.highlightSets()
+        XCTAssertEqual(sets.map(\.id), [defaultID])
+        let module = try XCTUnwrap(sets.first?.moduleID)
+        let deletion = ModuleDeletion(type: .highlights, moduleID: module, name: "My Highlights", librarySetID: defaultID)
+        var paths: [String] = []
+        try await deletion.perform(in: store, source: pass.source, removedID: { id, _ in paths.append(id) })
+        XCTAssertEqual(paths, ["demo-highlights"])
+        let ledger = try await library.personalDeletionLedger()
+        XCTAssertNil(ledger.entry(.highlightSet, defaultID)?.deletedAt)
+        XCTAssertNotNil(ledger.entry(.highlightSet, "phone")?.deletedAt)
+    }
+
+    func testDeletingDefaultQueuesOnlyRecordedFoldedPathsInEitherMode() async throws {
+        for recordedDefault in [false, true] {
+            let (store, pass) = try await highlightPhone(LibraryServer())
+            let library = store.phone.library
+            try await phoneSet(library)
+            try await library.saveHighlightSet(.init(id: "old", name: "My OLD Highlights", translationID: "DEMO"))
+            try await library.recordHighlightSetModuleID("old-highlights", forSet: "old")
+            _ = try await library.ensureDefaultHighlightSet(translationID: "DEMO")
+            let module = "personal-highlights-demo-highlights"
+            try await library.recordHighlightSetModuleID(module, forSet: defaultID)
+            let side = LampSyncLibrarySide(library: library, workspace: store.documentsURL, defaults: pass.defaults,
+                                           readRemote: { _ in throw URLError(.badURL) })
+            let folds = try await side.foldHighlightSets([:], onServer: nil)
+            XCTAssertEqual(Set(folds.map(\.from)), ["phone", "old"])
+            let source = UserModulesFixture.otherSource
+            let paths = recordedDefault ? [phonePath, defaultPath] : [phonePath]
+            try await Task.detached {
+                var records = LampSyncFileRecords()
+                for path in paths {
+                    records.recordInstall(path, in: source, revision: "installed", digest: nil)
+                }
+                try store.saveLibraryRecords(records, source: source)
+            }.value
+            let deletion = ModuleDeletion(type: .highlights, moduleID: module, name: "My Highlights", librarySetID: defaultID)
+            var queued: [String] = []
+            try await deletion.perform(in: store, source: source, removedID: { id, _ in queued.append(id) })
+            XCTAssertEqual(queued, recordedDefault ? [module, "demo-highlights"] : ["demo-highlights"])
+        }
+    }
+
+    func testDeletingDefaultSparesFoldedPathNowOwnedByAnotherSet() async throws {
+        for bySet in [true, false] {
+            let server = LibraryServer()
+            let (_, _, store, pass) = try await firstDefaultFold(server)
+            let library = store.phone.library
+            try await checkFold(library, into: defaultID)
+            _ = try await putHighlights(server, setID: "replacement", id: "demo-highlights", ref: UserModulesFixture.verse)
+            let arrival = try await synced(pass)
+            XCTAssertTrue(arrival.broughtDown.contains(phonePath))
+            let sets = try await library.highlightSets()
+            XCTAssertEqual(sets.first { $0.id == "replacement" }?.moduleID, "demo-highlights")
+            let module = try XCTUnwrap(sets.first { $0.id == defaultID }?.moduleID)
+            let deletion = ModuleDeletion(type: .highlights, moduleID: module, name: "My Highlights",
+                                          librarySetID: bySet ? defaultID : nil)
+            let source = pass.source
+            try await deletion.perform(in: store, source: source, removedID: { id, _ in
+                await Task.detached {
+                    ModuleSyncManager.recordModuleRemoval(type: .highlights, moduleId: id, source: source, database: store)
+                }.value
+            })
+            let queued = try await Task.detached { try store.pendingManifestDeletions(source: source) }.value
+            XCTAssertEqual(Array(queued.keys), [defaultPath])
+            let report = try await synced(pass)
+            XCTAssertEqual(report.deletionsSent, [defaultPath])
+            let kept = await server.file(phonePath)
+            XCTAssertNotNil(kept)
+            let marks = try await library.verseHighlights(setIDs: ["replacement"])
+            XCTAssertEqual(marks.count, 1)
+        }
+    }
+
+    func testDisputedFoldedNameCannotAuthorizeDeletion() async throws {
+        let (_, _, store, pass) = try await firstDefaultFold(LibraryServer())
+        let library = store.phone.library
+        for id in ["one", "two"] {
+            try await library.saveHighlightSet(.init(id: id, name: id, translationID: "DEMO"))
+            try await library.recordHighlightSetModuleID("demo-highlights", forSet: id)
+        }
+        let deletion = try await HighlightStore(database: store).deleteSet(id: defaultID, source: pass.source)
+        XCTAssertEqual(deletion?.moduleIDs, ["personal-highlights-demo-highlights"])
+        let remaining = try await library.highlightSets()
+        XCTAssertEqual(Set(remaining.map(\.id)), ["one", "two"])
+        XCTAssertTrue(remaining.allSatisfy { $0.moduleID == "demo-highlights" })
+    }
+
+    func testDeletionQueuesEachExactPublicationNameOnce() {
+        let set = HighlightSet(moduleId: "current", name: "Study", translationId: "DEMO")
+        let deletion = HighlightStore.Deletion(set: set, foldedModuleIDs: ["old", "current", "old", "", "Café", "Cafe\u{301}"])
+        XCTAssertEqual(deletion.moduleIDs.map(LampExactID.init), ["current", "old", "Café", "Cafe\u{301}"].map(LampExactID.init))
+    }
+
+    func testDeletingFoldedDefaultQueuesBothPathsAndLeavesNoOrphanTombstone() async throws {
+        let server = LibraryServer()
+        let (a, old, b, current) = try await firstDefaultFold(server)
+        _ = try await synced(old)
+        _ = try await synced(old)
+        let deletion = ModuleDeletion(type: .highlights, moduleID: "", name: "My Highlights", librarySetID: defaultID)
+        let source = current.source
+        try await deletion.perform(in: b, source: source, removedID: { id, _ in
+            await Task.detached {
+                ModuleSyncManager.recordModuleRemoval(type: .highlights, moduleId: id, source: source, database: b)
+            }.value
+        })
+        let queued = try await Task.detached { try b.pendingManifestDeletions(source: source) }.value
+        XCTAssertEqual(Set(queued.keys), [phonePath, defaultPath])
+        let sent = try await synced(current)
+        XCTAssertEqual(Set(sent.deletionsSent), [phonePath, defaultPath])
+        _ = try await synced(old)
+        let remaining = try await a.phone.library.highlightSets()
+        XCTAssertEqual(remaining, [])
+        try await quiet(old, server)
+    }
+
     func testClaimedEditAndNewSetsPublishOnceUnderDistinctNames() async throws {
         let (store, server, pass) = try await settledHighlights()
         let library = store.phone.library
         try await library.saveVerseHighlight(translationID: "HEB1", reference: 1_001_003, startOffset: 0,
                                              endOffset: 3, setID: "verbs")
         for (id, name) in [("free", "chosen"), ("new", nil), ("second", "verbs")] {
-            try await library.saveHighlightSet(.init(id: id, name: id, translationID: "HEB1"))
+            try await library.saveHighlightSet(.init(id: id, name: id, translationID: id == "second" ? "OTHER" : "HEB1"))
             if let name { try await library.recordHighlightSetModuleID(name, forSet: id) }
         }
         let pending = await pass.hasPersonalWork()
@@ -7579,7 +8192,7 @@ final class SettledLibraryPassTests: XCTestCase {
         try await quiet(pass, server)
     }
 
-    func testTwoLiveHighlightSetsWithOneModuleIDLogPublicWarning() async throws {
+    func testOnlyUnfoldedHighlightSetsWithOneModuleIDLogPublicWarning() async throws {
         let (store, _, pass) = try await settledHighlights()
         let library = store.phone.library
         let lines = OSAllocatedUnfairLock(initialState: [LibraryConversionPreflight.LogLine]())
@@ -7598,7 +8211,12 @@ final class SettledLibraryPassTests: XCTestCase {
             try await library.recordHighlightSetModuleID(module, forSet: set)
         }
         _ = try await side.gather()
-        let warning = LibraryConversionPreflight.LogLine(publicText: "Library sync highlights: two sets with one module ID")
+        XCTAssertEqual(lines.withLock { $0 }, [])
+
+        try await library.saveHighlightSet(.init(id: "other", name: "Other", translationID: "OTHER"))
+        try await library.recordHighlightSetModuleID("verbs", forSet: "other")
+        _ = try await side.gather()
+        let warning = LibraryConversionPreflight.LogLine(publicText: "Library sync highlights: two sets with one module ID after folding")
         XCTAssertEqual(lines.withLock { $0 }, [warning])
 
         // Only the two spellings collide this time.
@@ -7768,11 +8386,11 @@ final class SettledLibraryPassTests: XCTestCase {
     }
 
     private func putHighlights(_ server: LibraryServer, setID: String, id: String, ref: Int,
-                               written: Int64 = ModuleDatabase.nowMilliseconds()) async throws -> String {
+                               translationID: String = "HEB1", written: Int64 = ModuleDatabase.nowMilliseconds()) async throws -> String {
         let path = "Highlights/\(id).lamp"
         let data = try await Task.detached {
             try ModuleSyncManager.highlightsArchive(
-                HighlightSet(id: setID, moduleId: id, name: "Elsewhere", translationId: "HEB1",
+                HighlightSet(id: setID, moduleId: id, name: "Elsewhere", translationId: translationID,
                              created: 1_730_000_000, lastModified: 1_730_000_001),
                 moduleID: id, highlights: [HighlightEntry(setId: setID, ref: ref, sc: 0, ec: 5)], themes: []
             )
@@ -7879,6 +8497,23 @@ final class SettledLibraryPassTests: XCTestCase {
         let next = try await synced(pass)
         XCTAssertEqual(next.deletionsSent, ["Highlights/empty.lamp"])
         try await quiet(pass, server)
+    }
+
+    func testHighlightTombstoneAfterLedgerSweepIsAlreadyDone() async throws {
+        let (store, server, _) = try await settledHighlights()
+        let side = PhonePassLibrary(storage: LibraryServerStorage(server: server), source: UserModulesFixture.source,
+                                    deviceName: "Fixture", database: store)
+        addTeardownBlock { await side.cleanUp() }
+        _ = try await side.recordsForPass()
+        _ = try await side.gather()
+        var ledger = LampPersonalDeletionLedger()
+        ledger.recordDeletion(.highlightSet, "verbs", at: 3_000_000_000_000)
+        var bundle = LampSyncSettingsBundle()
+        bundle.personalDeletions = try ledger.encoded()
+        try await side.receive(bundle)
+        try await side.deleteLocally(verbs)
+        let kept = await side.keptThoughDeletedElsewhere
+        XCTAssertEqual(kept, [])
     }
 
     func testClaimedDeletionAfterEditKeepsTheSet() async throws {
@@ -19017,6 +19652,22 @@ final class ReaderPoetryLinesTests: XCTestCase {
         let (oneLineWindow, oneLineView, _) = try await host(chapter(#"{"indent":1}"#))
         defer { oneLineWindow.isHidden = true }
         XCTAssertTrue(indentedView.attributedText.isEqual(to: oneLineView.attributedText))
+    }
+
+    func testOverlappingFillAndUnderlineInOneSetDrawTogether() async throws {
+        let verse = verse(1, "Blessed is the man")
+        let marks = [
+            HighlightEntry(setId: "one", ref: verse.ref, sc: 0, ec: 10, color: .yellow),
+            HighlightEntry(setId: "one", ref: verse.ref, sc: 8, ec: 14, style: .underlineSolid, color: .blue)
+        ]
+        let (window, text, coordinator) = try await host([verse], highlights: [verse.ref: marks])
+        defer { window.isHidden = true }
+        let start = try XCTUnwrap(coordinator.verseTextRanges[verse.ref]).location
+        let overlap = text.attributedText.attributes(at: start + 8, effectiveRange: nil)
+        XCTAssertNotNil(overlap[.backgroundColor])
+        XCTAssertEqual(overlap[.underlineStyle] as? Int, NSUnderlineStyle.thick.rawValue)
+        XCTAssertNil(text.attributedText.attribute(.underlineStyle, at: start, effectiveRange: nil))
+        XCTAssertNil(text.attributedText.attribute(.backgroundColor, at: start + 12, effectiveRange: nil))
     }
 
     /// A real pointed Hebrew psalm verse from the bundle, set in lines: every

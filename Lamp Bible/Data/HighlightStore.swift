@@ -2,6 +2,7 @@ import Foundation
 import GRDB
 import LampCore
 import LampModuleKit
+import os
 
 /// A set switch must draw its marks in the same turn as the tap.
 /// The old store still assigns a saved mark's ID synchronously.
@@ -184,36 +185,99 @@ struct HighlightStore {
         return source
     }
 
-    @concurrent nonisolated func deleteSet(id: String) async throws -> HighlightSet? {
+    struct Deletion {
+        let set: HighlightSet
+        let moduleIDs: [String]
+
+        init(set: HighlightSet, foldedModuleIDs: [String], keepingSetElsewhere: Bool = false) {
+            self.set = set
+            var seen = Set<LampExactID>()
+            // A folded name must not put the unsynced set's own path back in the queue.
+            if keepingSetElsewhere { seen.insert(LampExactID(set.moduleId)) }
+            moduleIDs = ([set.moduleId] + foldedModuleIDs).filter {
+                !$0.isEmpty && seen.insert(LampExactID($0)).inserted
+            }
+        }
+    }
+
+    @concurrent nonisolated func deleteSet(id: String, source: String? = nil) async throws -> Deletion? {
         if !claimed {
             do {
                 guard let set = try database.getHighlightSet(id: id) else { return nil }
                 try database.deleteModule(id: set.moduleId)
-                return set
+                return Deletion(set: set, foldedModuleIDs: [])
             } catch ModuleDatabase.PersonalWriteError.claimed(.highlights) {}
         }
         guard let set = try await librarySet(id) else { return nil }
-        if let moduleID = set.moduleID {
-            // The picker will queue a deletion for this path. A second live
-            // set sharing it has to be named by the pass first.
+        if let moduleID = set.moduleID, !moduleID.isEmpty {
+            // A second live set sharing this name must be resolved by the pass first.
             guard let current = try await owner(of: moduleID), LampExactID.same(current.id, id)
             else { throw ModuleSyncError.moduleNotEditable(moduleID) }
         }
-        try await library.deleteHighlightSet(id: id)
-        return HighlightSet(set)
+        return try await deleteLibrarySet(set, source: source)
+    }
+
+    @concurrent private func deleteLibrarySet(_ set: LampHighlightSet, source: String?) async throws -> Deletion {
+        // Gather can name a set before it ever syncs. Another device may
+        // already have a default with the same ID and marks we never saw.
+        let keepingSetElsewhere: Bool
+        // Match recordModuleRemoval. A record at a previous source
+        // cannot authorize deleting the active library's default.
+        if let source, let id = set.moduleID,
+           (try? LampSyncFolderLayout.modulePath(kind: .highlights, moduleID: id)) != nil {
+            keepingSetElsewhere = try database.syncFileRecords(source: source, type: .highlights, moduleID: id).isEmpty
+        } else {
+            // A picked archive can also carry a name the sync folder won't accept.
+            keepingSetElsewhere = true
+        }
+        let folded = try await library.deleteHighlightSet(id: set.id, keepingSetElsewhere: keepingSetElsewhere)
+        // A changed file can now name a different set. The fold row
+        // remembers its old path, not who owns that path today.
+        var recordedAndUnowned: [String] = []
+        for id in folded {
+            do {
+                // A local fold alone says nothing about a file another
+                // phone may have published at this path.
+                let path = try LampSyncFolderLayout.modulePath(kind: .highlights, moduleID: id)
+                guard try !database.syncSources(recording: path).isEmpty,
+                      try await owner(of: id) == nil else { continue }
+                recordedAndUnowned.append(id)
+            } catch {
+                // Core has committed the deletion. Refuse this disputed
+                // or unreadable path without losing the other removals.
+                Logger(subsystem: "com.neus.Lamp-Bible", category: "HighlightStore")
+                    .warning("Could not verify folded highlight path: \(PhoneLibrary.errorCase(error), privacy: .public)")
+            }
+        }
+        return Deletion(set: HighlightSet(set), foldedModuleIDs: recordedAndUnowned, keepingSetElsewhere: keepingSetElsewhere)
     }
 
     @concurrent nonisolated func makeSet(
-        name: String?, description: String?, translationId: String
+        name: String?, description: String?, translationId: String, forFirstHighlight: Bool = false
     ) async throws -> HighlightSet {
         let translation = try database.isAppDatabase
             ? TranslationDatabase.shared.getTranslation(id: translationId)
             : database.translations.getTranslation(id: translationId)
         let abbreviation = translation?.abbreviation ?? translationId
-        let setName = name ?? "My \(abbreviation.uppercased()) Highlights"
+        let title = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let automatic = forFirstHighlight && title.isEmpty
+        let setName = title.isEmpty
+            ? (automatic ? "My \(abbreviation.uppercased()) Highlights" : "\(abbreviation.uppercased()) Highlights")
+            : title
         let base = "\(abbreviation.lowercased())-highlights"
+        // The old store needs a module immediately. Reserve the
+        // unsuffixed name for its automatic first set.
+        func legacyName() throws -> String {
+            var suffix = automatic ? 1 : 2
+            while true {
+                try Task.checkCancellation()
+                let id = suffix == 1 ? base : "\(base)-\(suffix)"
+                if try !database.registry.contains(id: id) { return id }
+                suffix += 1
+            }
+        }
         while !claimed {
-            let moduleId = try await database.registry.availableID(base: base)
+            let moduleId = try legacyName()
             let now = Int(Date().timeIntervalSince1970)
             let module = Module(
                 id: moduleId, type: .highlights, name: setName, description: description,
@@ -229,22 +293,21 @@ struct HighlightStore {
                 if try database.createHighlightSet(set, module: module) { return set }
             } catch ModuleDatabase.PersonalWriteError.claimed(.highlights) { break }
         }
-        let taken = try await Set(library.highlightSets().compactMap { $0.moduleID.map(LampExactID.init) })
-        var moduleID = base
-        var suffix = 1
-        while try taken.contains(LampExactID(moduleID)) || database.registry.contains(id: moduleID) {
+        if automatic {
+            let sets = try await library.highlightSets()
+            // A menu captured before the first load may have missed a set.
+            if let existing = Self.ordered(sets.filter {
+                LampTranslationID.sameTranslation($0.translationID, translationId)
+            }).first { return existing }
             try Task.checkCancellation()
-            suffix += 1
-            moduleID = "\(base)-\(suffix)"
+            return try await HighlightSet(library.ensureDefaultHighlightSet(translationID: translationId))
         }
+        // Let the pass mint from the UUID. A local sequence number
+        // would give independent choices on two phones the same file.
         try Task.checkCancellation()
-        let saved = try await library.saveHighlightSet(.init(
+        return try await HighlightSet(library.saveHighlightSet(.init(
             name: setName, description: description, translationID: translationId
-        ))
-        try await library.recordHighlightSetModuleID(moduleID, forSet: saved.id)
-        var result = HighlightSet(saved)
-        result.moduleId = moduleID
-        return result
+        )))
     }
 
     struct Listing {
@@ -267,7 +330,7 @@ struct HighlightStore {
         }
         return sets.map { set in
             let module = Module(id: set.moduleId, type: .highlights, name: set.name, description: set.description,
-                                filePath: "\(set.moduleId).lamp", isEditable: true,
+                                filePath: set.moduleId.isEmpty ? "" : "\(set.moduleId).lamp", isEditable: true,
                                 createdAt: set.created, updatedAt: set.lastModified)
             return Listing(set: set, module: module, count: counts[LampExactID(set.id), default: 0],
                            librarySetID: set.id)
@@ -275,6 +338,7 @@ struct HighlightStore {
     }
 
     private func owner(of moduleID: String) async throws -> LampHighlightSet? {
+        guard !moduleID.isEmpty else { return nil }
         let matches = try await library.highlightSets().filter { LampExactID.same($0.moduleID, moduleID) }
         // The pass must settle a disputed publication name before it can identify a single set.
         guard matches.count <= 1 else { throw ModuleSyncError.moduleNotEditable(moduleID) }
@@ -306,13 +370,15 @@ struct HighlightStore {
                                                 translationID: set.translationID))
     }
 
-    @concurrent func deleteModule(id: String) async throws {
+    @concurrent func deleteModule(id: String, source: String?) async throws -> [String] {
         if !claimed {
-            do { return try database.deleteModule(id: id) }
-            catch ModuleDatabase.PersonalWriteError.claimed(.highlights) {}
+            do {
+                try database.deleteModule(id: id)
+                return [id]
+            } catch ModuleDatabase.PersonalWriteError.claimed(.highlights) {}
         }
         guard let set = try await owner(of: id) else { throw ModuleSyncError.moduleNotFound(id) }
-        try await library.deleteHighlightSet(id: set.id)
+        return try await deleteLibrarySet(set, source: source).moduleIDs
     }
 
     @concurrent func importFile(_ url: URL, unpacked: URL, moduleID: String) async throws {
@@ -348,6 +414,26 @@ struct HighlightStore {
         case clear(String, Int)
         case theme(HighlightTheme, removing: Bool)
 
+        func inSet(_ id: String) -> Self {
+            guard !LampExactID.same(id, setID) else { return self }
+            switch self {
+            case .add(var entry):
+                entry.setId = id
+                return .add(entry)
+            case .remove(var entry):
+                entry.setId = id
+                return .remove(entry)
+            case .move(var entry, let start, let end):
+                entry.setId = id
+                return .move(entry, start, end)
+            case .clear(_, let ref):
+                return .clear(id, ref)
+            case .theme(var theme, let removing):
+                theme.setId = id
+                return .theme(theme, removing: removing)
+            }
+        }
+
         var setID: String {
             switch self {
             case .add(let entry), .remove(let entry), .move(let entry, _, _): entry.setId
@@ -359,7 +445,10 @@ struct HighlightStore {
 
     /// nil hands the edit to the library FIFO. Only a refusal of the
     /// edit itself can do this. Once committed, the flip includes it.
-    struct Written { var saved: HighlightEntry? }
+    struct Written {
+        var saved: HighlightEntry?
+        var missedRemoval = false
+    }
 
     func writeHere(_ edit: Edit) throws -> Written? {
         guard !claimed else { return nil }
@@ -396,7 +485,7 @@ struct HighlightStore {
             return Written(saved: HighlightEntry(saved))
         case .remove(let entry):
             guard let key = entry.libraryKey else { return Written() }
-            try await library.deleteVerseHighlight(key: key)
+            return try await Written(missedRemoval: !library.deleteVerseHighlight(key: key))
         case .move(var entry, let sc, let ec):
             guard entry.sc != sc || entry.ec != ec else { return Written() }
             guard let source = entry.libraryKey else { throw HighlightError.highlightNotFound }
