@@ -273,6 +273,12 @@ enum ModuleSharing {
         from store: any LampSyncRemoteStore,
         into folder: URL
     ) async throws -> Prepared {
+        // One spelling for every path made below it. A device's temporary
+        // folder is `/private/var/…`, and standardizing drops `/private` only
+        // from a path that exists: a picture's place, not made yet, failed
+        // core's check that it lies inside the folder, and every picture was
+        // left out as missing from the library.
+        let folder = folder.standardizedFileURL
         let fileManager = FileManager.default
         // Named so the launch sweep (`TemporaryFileSweeper`) removes one an
         // app killed while sharing left.
