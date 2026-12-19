@@ -19786,14 +19786,9 @@ extension CompiledModuleLandingTests {
         XCTAssertEqual(try Data(contentsOf: prepared.file), try Data(contentsOf: library.held))
     }
 
-    /// A commentary's picture goes only under the spelling the library
-    /// holds it by, as its sync takes it: one named `plate.png` is not sent
-    /// with the bytes of `Plate.png`, which a store that ignores case gives
-    /// for it.
-    func testACommentarysPictureIsSentOnlyUnderItsOwnSpelling() async throws {
-        let id = "shared-\(UUID().uuidString.prefix(8).lowercased())"
-        let root = try Self.scratchFolder()
-        defer { try? FileManager.default.removeItem(at: root) }
+    fileprivate static func sharedCommentary(
+        id: String, plateName: String, in root: URL
+    ) throws -> (store: LampSyncDirectoryStore, path: String) {
         let json = #"""
         {"meta": {"schemaVersion": "2.3", "id": "\#(id)", "type": "commentary", "seriesAbbrev": "S",
                   "seriesFull": "S", "title": "C"},
@@ -19813,15 +19808,27 @@ extension CompiledModuleLandingTests {
             at: library.appendingPathComponent(path).deletingLastPathComponent(), withIntermediateDirectories: true
         )
         try FileManager.default.copyItem(at: compiled, to: library.appendingPathComponent(path))
-        for (name, bytes) in [("kept.png", Self.firstPicture), ("Plate.png", Self.secondPicture)] {
+        for (name, bytes) in [("kept.png", Self.firstPicture), (plateName, Self.secondPicture)] {
             let place = library.appendingPathComponent(try LampSyncFolderLayout.commentaryMediaPath(moduleID: id, filename: name))
             try FileManager.default.createDirectory(at: place.deletingLastPathComponent(), withIntermediateDirectories: true)
             try bytes.write(to: place)
         }
+        return (LampSyncDirectoryStore(root: library), path)
+    }
+
+    /// A commentary's picture goes only under the spelling the library
+    /// holds it by, as its sync takes it: one named `plate.png` is not sent
+    /// with the bytes of `Plate.png`, which a store that ignores case gives
+    /// for it.
+    func testACommentarysPictureIsSentOnlyUnderItsOwnSpelling() async throws {
+        let id = "shared-\(UUID().uuidString.prefix(8).lowercased())"
+        let root = try Self.scratchFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = try Self.sharedCommentary(id: id, plateName: "Plate.png", in: root)
 
         let prepared = try await ModuleSharing.write(
-            moduleID: id, type: .commentary, name: "C", libraryPath: path,
-            from: CaseBlindStore(inner: LampSyncDirectoryStore(root: library)), into: root.appendingPathComponent("out")
+            moduleID: id, type: .commentary, name: "C", libraryPath: library.path,
+            from: CaseBlindStore(inner: library.store), into: root.appendingPathComponent("out")
         )
 
         XCTAssertEqual(prepared.media?.files, 1)
@@ -20195,12 +20202,44 @@ final class ModuleSharingTests: XCTestCase {
         }
     }
 
-    func testSharingBookUnderPrivateTmpCarriesAllPictures() async throws {
+    private func privateTmpFolder(create: Bool = true) throws -> URL {
         let folder = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
-        addTeardownBlock { try FileManager.default.removeItem(at: folder) }
+        if create {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        }
+        addTeardownBlock {
+            if FileManager.default.fileExists(atPath: folder.path) {
+                try FileManager.default.removeItem(at: folder)
+            }
+        }
+        return folder
+    }
 
+    func testSharingCommentaryUnderPrivateTmpCarriesAllPictures() async throws {
+        let folder = try privateTmpFolder()
+        let commentary = try CompiledModuleLandingTests.sharedCommentary(id: "pictures", plateName: "plate.png", in: root)
+        let library = ModuleSharing.Library(
+            store: commentary.store, recorded: [commentary.path], installed: Installed(), folder: folder
+        )
+        let prepared = try await ModuleSharing.prepare(moduleID: "pictures", type: .commentary, name: "C", in: library)
+
+        XCTAssertEqual(prepared.media?.files, 2)
+        XCTAssertEqual(prepared.media?.missing, 0)
+        XCTAssertNil(prepared.leftOut)
+    }
+
+    func testSharingBookUnderPrivateTmpCarriesAllPictures() async throws {
+        try await checkBookPictures(in: privateTmpFolder())
+    }
+
+    func testSharingBookUnderPrivateTmpCreatesMissingFolderAndCarriesAllPictures() async throws {
+        let folder = try privateTmpFolder(create: false)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+        try await checkBookPictures(in: folder)
+    }
+
+    private func checkBookPictures(in folder: URL) async throws {
         let book = try CompiledModuleLandingTests.sharedBook(
             id: "pictures", inLibrary: [("figures/one.png", Data([1])), ("two.png", Data([2]))], in: root
         )

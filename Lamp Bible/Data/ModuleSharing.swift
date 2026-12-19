@@ -273,20 +273,20 @@ enum ModuleSharing {
         from store: any LampSyncRemoteStore,
         into folder: URL
     ) async throws -> Prepared {
-        // One spelling for every path made below it. A device's temporary
-        // folder is `/private/var/…`, and standardizing drops `/private` only
-        // from a path that exists: a picture's place, not made yet, failed
-        // core's check that it lies inside the folder, and every picture was
-        // left out as missing from the library.
-        let folder = folder.standardizedFileURL
         let fileManager = FileManager.default
         // Named so the launch sweep (`TemporaryFileSweeper`) removes one an
         // app killed while sharing left.
-        let scratch = folder.appendingPathComponent("lamp-share-\(UUID().uuidString)", isDirectory: true)
-        let output = scratch.appendingPathComponent("out", isDirectory: true)
+        let scratchURL = folder.appendingPathComponent("lamp-share-\(UUID().uuidString)", isDirectory: true)
         do {
             try Task.checkCancellation()
-            try fileManager.createDirectory(at: output, withIntermediateDirectories: true)
+            try fileManager.createDirectory(
+                at: scratchURL.appendingPathComponent("out", isDirectory: true), withIntermediateDirectories: true
+            )
+            // Standardizing drops /private only for existing paths. Start from
+            // the new scratch folder so pictures yet to be written pass core's
+            // check that they lie inside the cache.
+            let scratch = scratchURL.standardizedFileURL
+            let output = scratch.appendingPathComponent("out", isDirectory: true)
             let downloaded = scratch.appendingPathComponent("library.lamp")
             guard try await store.read(path: libraryPath, into: downloaded) != nil else {
                 throw Failure.notInLibrary(name)
@@ -365,7 +365,7 @@ enum ModuleSharing {
             try fileManager.moveItem(at: downloaded, to: shared)
             return Prepared(file: shared, folder: scratch, media: nil, leftOut: leftOut)
         } catch {
-            try? fileManager.removeItem(at: scratch)
+            try? fileManager.removeItem(at: scratchURL)
             throw error
         }
     }
