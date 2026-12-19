@@ -3741,7 +3741,7 @@ struct ToolPanelView: View {
 
             // If still empty, try to create default module
             if devotionalsModules.isEmpty {
-                try await ModuleSyncManager.shared.ensureDefaultDevotionalsModule()
+                try await WritingStore.shared.ensureMyWriting()
                 // Reload after creating default
                 let updatedModules = try await Task.detached { try database.registry.getAllModules(type: .devotional) }.value
                 guard generation == writingPickerGeneration else { return }

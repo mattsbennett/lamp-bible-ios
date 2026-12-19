@@ -24,7 +24,7 @@ enum WritingImporter {
         let name = sourceName ?? Self.sourceName(of: urls)
         let (plan, planned) = try await Task.detached(priority: .userInitiated) {
             let files = try urls.flatMap { try LampWritingImport.files(at: $0) }
-            let store = try PhoneWritingImportStore(newWritingModuleID: WritingCollection.id)
+            let store = try await WritingStore.shared.importStore(newWritingsInto: WritingCollection.id)
             let plan = try await LampWritingImport.plan(files, in: store, workspace: LampWritingImportNoWorkspace(), comparingWithLibrary: true)
             return (plan, store.seen)
         }.value
@@ -38,7 +38,7 @@ enum WritingImporter {
         _ pending: PendingWritingImport, selecting itemIDs: Set<String>, into moduleID: String
     ) async throws -> LampWritingImportResult {
         let plan = pending.plan
-        let store = try PhoneWritingImportStore(newWritingModuleID: moduleID, planned: pending.planned)
+        let store = try await WritingStore.shared.importStore(newWritingsInto: moduleID, planned: pending.planned)
         let outcome: Result<LampWritingImportResult, Error> = await Task.detached(priority: .userInitiated) {
             do {
                 return .success(try await LampWritingImport.apply(
@@ -54,7 +54,7 @@ enum WritingImporter {
         // file failed is published too.
         for id in store.touchedModuleIDs.sorted() {
             do {
-                try await ModuleSyncManager.shared.exportModule(id: id)
+                try await WritingStore.shared.publish(moduleId: id)
             } catch {
                 print("[WritingImport] Export of \(id) failed: \(error)")
             }
@@ -137,7 +137,7 @@ enum WritingDropFolder {
             guard let files = try? LampWritingImport.files(at: folder), !files.isEmpty else { return nil }
             let fingerprint = Self.fingerprint(of: files) + (downloading ? "+downloading" : "")
             guard fingerprint != reviewed,
-                  let store = try? PhoneWritingImportStore(newWritingModuleID: WritingCollection.id),
+                  let store = try? await WritingStore.shared.importStore(newWritingsInto: WritingCollection.id),
                   let plan = try? await LampWritingImport.plan(files, in: store, workspace: LampWritingImportNoWorkspace(), comparingWithLibrary: true)
             else { return nil }
             let pending = PendingWritingImport(
@@ -213,7 +213,8 @@ enum WritingDropFolder {
 /// import of it reaches the phone by sync, so what an import compares and
 /// writes can't drift between them.
 final class PhoneWritingImportStore: LampWritingImportStore {
-    private let database: ModuleDatabase
+    private let store: WritingStore
+    private var database: ModuleDatabase { store.database }
     /// Where a writing not already in Lamp goes. One already in Lamp stays in
     /// its own collection.
     let newWritingModuleID: String
@@ -231,8 +232,8 @@ final class PhoneWritingImportStore: LampWritingImportStore {
     private var planned: [String: Data]?
     private let fileManager = FileManager.default
 
-    init(database: ModuleDatabase = .shared, newWritingModuleID: String, planned: [String: Data]? = nil) throws {
-        self.database = database
+    init(store: WritingStore, newWritingModuleID: String, planned: [String: Data]? = nil) throws {
+        self.store = store
         self.newWritingModuleID = newWritingModuleID
         self.planned = planned
     }
@@ -349,15 +350,14 @@ final class PhoneWritingImportStore: LampWritingImportStore {
             throw LampLibraryError.unsafeModuleIdentifier(writingID)
         }
         let moduleID = try moduleID(of: writingID)
-        let storage = DevotionalMediaStorage.shared
-        try storage.ensureMediaDirectory(devotionalId: writingID, moduleId: moduleID)
+        try store.ensureMediaFolder(writingId: writingID, moduleId: moduleID)
         let base = url.deletingPathExtension().lastPathComponent
             .replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "-", options: .regularExpression)
         let filename = "\(base.isEmpty ? "attachment" : base)-\(UUID().uuidString.prefix(8))"
             + (url.pathExtension.isEmpty ? "" : ".\(url.pathExtension.lowercased())")
         try fileManager.copyItem(
             at: url,
-            to: storage.mediaDirectory(devotionalId: writingID, moduleId: moduleID).appendingPathComponent(filename)
+            to: store.mediaFolder(writingId: writingID, moduleId: moduleID).appendingPathComponent(filename)
         )
         return filename
     }
@@ -365,8 +365,7 @@ final class PhoneWritingImportStore: LampWritingImportStore {
     func removeImportedMedia(writingID: String, filename: String) throws {
         guard LampPortableDevotionalMedia.isSafePathComponent(writingID),
               LampPortableDevotionalMedia.isSafePathComponent(filename) else { return }
-        let file = DevotionalMediaStorage.shared
-            .mediaDirectory(devotionalId: writingID, moduleId: try moduleID(of: writingID))
+        let file = store.mediaFolder(writingId: writingID, moduleId: try moduleID(of: writingID))
             .appendingPathComponent(filename)
         if fileManager.fileExists(atPath: file.path) {
             try fileManager.removeItem(at: file)

@@ -21,7 +21,14 @@ class DevotionalMediaStorage {
     private let fileManager = FileManager.default
     private let scope: LampMediaScope
 
-    private init(scope: LampMediaScope) {
+    private let documents: URL
+
+    convenience init(writingDocuments: URL) {
+        self.init(scope: .devotional, documents: writingDocuments)
+    }
+
+    private init(scope: LampMediaScope, documents: URL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]) {
+        self.documents = documents
         self.scope = scope
     }
 
@@ -112,8 +119,7 @@ class DevotionalMediaStorage {
     /// Get the base media directory in Documents: the folder the scope syncs
     /// under, which the library pass mirrors path for path.
     private var mediaBaseDirectory: URL {
-        let docs = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        return docs.appendingPathComponent(scope.remoteDirectory)
+        documents.appendingPathComponent(scope.remoteDirectory)
     }
 
     /// Get the media directory for a specific module
@@ -219,9 +225,8 @@ class DevotionalMediaStorage {
         from sourceURL: URL,
         id: String = UUID().uuidString,
         devotionalId: String,
-        moduleId: String,
-        generateWaveform: Bool = true
-    ) async throws -> DevotionalMediaReference {
+        moduleId: String
+    ) throws -> SavedAudio {
         try ensureMediaDirectory(devotionalId: devotionalId, moduleId: moduleId)
 
         // Determine filename and mime type
@@ -258,22 +263,29 @@ class DevotionalMediaStorage {
         let attributes = try fileManager.attributesOfItem(atPath: destURL.path)
         let size = attributes[.size] as? Int
 
-        // Extract audio metadata
-        let (duration, waveform) = try await extractAudioMetadata(from: destURL, generateWaveform: generateWaveform)
+        return SavedAudio(url: destURL, id: id, mimeType: mimeType, size: size)
+    }
 
-        return DevotionalMediaReference(
-            id: id,
-            type: .audio,
-            filename: filename,
-            mimeType: mimeType,
-            size: size,
-            duration: duration,
-            waveform: waveform
-        )
+    /// File placement is synchronous. Only inspecting the recording needs AVFoundation.
+    struct SavedAudio {
+        let url: URL
+        let id: String
+        let mimeType: String
+        let size: Int?
+
+        func withMetadata(generateWaveform: Bool = true) async throws -> DevotionalMediaReference {
+            let (duration, waveform) = try await DevotionalMediaStorage.extractAudioMetadata(
+                from: url, generateWaveform: generateWaveform
+            )
+            return DevotionalMediaReference(
+                id: id, type: .audio, filename: url.lastPathComponent, mimeType: mimeType,
+                size: size, duration: duration, waveform: waveform
+            )
+        }
     }
 
     /// Extract duration and optionally generate waveform from audio file
-    private func extractAudioMetadata(from url: URL, generateWaveform: Bool) async throws -> (duration: Double, waveform: [Float]?) {
+    private static func extractAudioMetadata(from url: URL, generateWaveform: Bool) async throws -> (duration: Double, waveform: [Float]?) {
         let asset = AVURLAsset(url: url)
         let duration = try await asset.load(.duration)
         let durationSeconds = CMTimeGetSeconds(duration)
@@ -287,7 +299,7 @@ class DevotionalMediaStorage {
     }
 
     /// Generate waveform data from audio file
-    func generateWaveformData(from audioURL: URL, samples: Int = 100) async throws -> [Float] {
+    private static func generateWaveformData(from audioURL: URL, samples: Int = 100) async throws -> [Float] {
         let file = try AVAudioFile(forReading: audioURL)
         let format = file.processingFormat
         let frameCount = AVAudioFrameCount(file.length)

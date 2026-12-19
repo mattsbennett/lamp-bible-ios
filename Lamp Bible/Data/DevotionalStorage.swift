@@ -31,20 +31,6 @@ class DevotionalStorage {
         db = database
     }
 
-    // MARK: - CRUD Operations
-
-    /// Get a single devotional by ID
-    func getDevotional(id: String) throws -> Devotional? {
-        guard let entry = try db.getDevotionalEntry(id: id) else {
-            return nil
-        }
-        return entry.toDevotional()
-    }
-
-    func getAllWritingIDs() throws -> Set<String> {
-        try db.getAllWritingIDs()
-    }
-
     /// Every writing's title, by its ID in capitals, so a deck can name the
     /// writing it was made from.
     func getAllWritingTitles() throws -> [String: String] {
@@ -57,17 +43,6 @@ class DevotionalStorage {
         }
     }
 
-    /// Get all devotionals for a module
-    func getAllDevotionals(moduleId: String) throws -> [Devotional] {
-        try db.read { db in
-            let entries = try DevotionalEntry
-                .filter(Column("module_id") == moduleId)
-                .order(Column("date").desc, Column("title"))
-                .fetchAll(db)
-            return entries.compactMap { $0.toDevotional() }
-        }
-    }
-
     /// Get all devotional entries for a module (raw database records)
     func getAllDevotionalEntries(moduleId: String) throws -> [DevotionalEntry] {
         try db.read { db in
@@ -75,11 +50,6 @@ class DevotionalStorage {
                 .filter(Column("module_id") == moduleId)
                 .fetchAll(db)
         }
-    }
-
-    /// Delete a devotional by ID
-    func deleteDevotional(id: String) throws {
-        try db.deleteDevotionalEntry(id: id)
     }
 
     /// Delete all devotionals for a module
@@ -192,59 +162,6 @@ class DevotionalStorage {
         }
     }
 
-    func getDevotionalsByDate(moduleId: String, date: String) throws -> [Devotional] {
-        try db.read { db in
-            let entries = try DevotionalEntry
-                .filter(Column("module_id") == moduleId)
-                .filter(Column("date") == date)
-                .order(Column("title"))
-                .fetchAll(db)
-            return entries.compactMap { $0.toDevotional() }
-        }
-    }
-
-    /// Get devotionals by date range
-    func getDevotionalsByDateRange(moduleId: String, startDate: String, endDate: String) throws -> [Devotional] {
-        try db.read { db in
-            let entries = try DevotionalEntry
-                .filter(Column("module_id") == moduleId)
-                .filter(Column("date") >= startDate && Column("date") <= endDate)
-                .order(Column("date").desc, Column("title"))
-                .fetchAll(db)
-            return entries.compactMap { $0.toDevotional() }
-        }
-    }
-
-    /// Get devotionals by tag
-    func getDevotionalsByTag(moduleId: String, tag: String) throws -> [Devotional] {
-        try db.read { db in
-            // Use LIKE for comma-separated tag matching
-            let entries = try DevotionalEntry
-                .filter(Column("module_id") == moduleId)
-                .filter(
-                    Column("tags") == tag ||                           // Exact single tag
-                    Column("tags").like("\(tag),%") ||                 // Tag at start
-                    Column("tags").like("%,\(tag)") ||                 // Tag at end
-                    Column("tags").like("%,\(tag),%")                  // Tag in middle
-                )
-                .order(Column("date").desc, Column("title"))
-                .fetchAll(db)
-            return entries.compactMap { $0.toDevotional() }
-        }
-    }
-
-    /// Get devotionals in a series
-    func getDevotionalsInSeries(moduleId: String, seriesId: String) throws -> [Devotional] {
-        try db.read { db in
-            let entries = try DevotionalEntry
-                .filter(Column("module_id") == moduleId)
-                .filter(Column("series_id") == seriesId)
-                .order(SQL("COALESCE(series_order, 999999)"), Column("title"))
-                .fetchAll(db)
-            return entries.compactMap { $0.toDevotional() }
-        }
-    }
-
     // MARK: - Tag Operations
 
     /// Get all unique tags across all devotionals in a module
@@ -266,29 +183,6 @@ class DevotionalStorage {
         }
     }
 
-    /// Get tag counts for a module
-    func getTagCounts(moduleId: String) throws -> [String: Int] {
-        let tags = try getAllTags(moduleId: moduleId)
-        var counts: [String: Int] = [:]
-
-        try db.read { db in
-            for tag in tags {
-                let count = try DevotionalEntry
-                    .filter(Column("module_id") == moduleId)
-                    .filter(
-                        Column("tags") == tag ||
-                        Column("tags").like("\(tag),%") ||
-                        Column("tags").like("%,\(tag)") ||
-                        Column("tags").like("%,\(tag),%")
-                    )
-                    .fetchCount(db)
-                counts[tag] = count
-            }
-        }
-
-        return counts
-    }
-
     // MARK: - Category Operations
 
     /// The categories in use, in one module or the whole library, by name.
@@ -300,90 +194,6 @@ class DevotionalStorage {
                 request = request.filter(Column("module_id") == moduleId)
             }
             return LampWritingCategory.kindsHeld(try request.fetchAll(db))
-        }
-    }
-
-    // MARK: - Series Operations
-
-    /// Get all series in a module
-    func getAllSeries(moduleId: String) throws -> [(id: String, name: String)] {
-        try db.read { db in
-            let rows = try Row.fetchAll(db, sql: """
-                SELECT DISTINCT series_id, series_name FROM devotional_entries
-                WHERE module_id = ? AND series_id IS NOT NULL
-                ORDER BY series_name
-            """, arguments: [moduleId])
-
-            return rows.compactMap { row in
-                guard let id: String = row["series_id"],
-                      let name: String = row["series_name"] else { return nil }
-                return (id: id, name: name)
-            }
-        }
-    }
-
-    // MARK: - Date Operations
-
-    /// Get the date range of devotionals in a module
-    func getDateRange(moduleId: String) throws -> (earliest: String?, latest: String?) {
-        try db.read { db in
-            let row = try Row.fetchOne(db, sql: """
-                SELECT MIN(date) as earliest, MAX(date) as latest FROM devotional_entries
-                WHERE module_id = ? AND date IS NOT NULL
-            """, arguments: [moduleId])
-
-            return (earliest: row?["earliest"], latest: row?["latest"])
-        }
-    }
-
-    /// Get distinct dates that have devotionals
-    func getDatesWithDevotionals(moduleId: String) throws -> [String] {
-        try db.read { db in
-            let rows = try Row.fetchAll(db, sql: """
-                SELECT DISTINCT date FROM devotional_entries
-                WHERE module_id = ? AND date IS NOT NULL
-                ORDER BY date DESC
-            """, arguments: [moduleId])
-
-            return rows.compactMap { $0["date"] as String? }
-        }
-    }
-
-    // MARK: - Count Operations
-
-    /// Get total count of devotionals in a module
-    func getDevotionalCount(moduleId: String) throws -> Int {
-        try db.read { db in
-            try DevotionalEntry
-                .filter(Column("module_id") == moduleId)
-                .fetchCount(db)
-        }
-    }
-
-    // MARK: - Bulk Operations
-
-    /// Import multiple devotionals
-    func importDevotionals(_ devotionals: [Devotional], moduleId: String) throws {
-        let entries = devotionals.map { DevotionalEntry(from: $0, moduleId: moduleId) }
-        try db.importDevotionalEntries(entries)
-    }
-
-    /// Export all devotionals from a module
-    func exportDevotionals(moduleId: String) throws -> [Devotional] {
-        try getAllDevotionals(moduleId: moduleId)
-    }
-}
-
-// MARK: - ModuleDatabase Extension for Enhanced Devotional Queries
-
-extension ModuleDatabase {
-
-    /// Get all devotional entries for a module
-    func getAllDevotionalEntries(moduleId: String) throws -> [DevotionalEntry] {
-        try read { db in
-            try DevotionalEntry
-                .filter(Column("module_id") == moduleId)
-                .fetchAll(db)
         }
     }
 }

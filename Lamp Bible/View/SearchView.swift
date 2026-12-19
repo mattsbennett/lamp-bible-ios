@@ -3399,9 +3399,7 @@ struct DevotionalEntrySheet: View {
                 let (entryId, moduleId) = (entryId, moduleId)
                 let (loadedEntry, loadedModule) = await Task.detached(priority: .userInitiated) {
                     (
-                        try? ModuleDatabase.shared.read { db in
-                            try DevotionalEntry.filter(Column("id") == entryId).fetchOne(db)
-                        },
+                        try? await WritingStore.shared.writing(id: entryId, in: moduleId),
                         try? ModuleDatabase.shared.read { db in
                             try Module.filter(Column("id") == moduleId).fetchOne(db)
                         }

@@ -6,7 +6,6 @@
 //
 
 import Foundation
-import GRDB
 import LampCore
 
 /// Converts between module entries and markdown format for import/export
@@ -117,15 +116,11 @@ struct MarkdownConverter {
     // MARK: - Devotionals Export
 
     /// Export all devotionals from a module to markdown
-    static func exportDevotionalsToMarkdown(moduleId: String) throws -> String {
-        let database = ModuleDatabase.shared
-        let entries = try database.read { db in
-            try DevotionalEntry.filter(Column("module_id") == moduleId)
-                .order(Column("date"), Column("title"))
-                .fetchAll(db)
-        }
-
-        guard let module = try database.registry.getModule(id: moduleId) else {
+    @concurrent nonisolated static func exportDevotionalsToMarkdown(
+        moduleId: String, store: WritingStore
+    ) async throws -> String {
+        let entries = try await store.all(moduleId: moduleId)
+        guard let module = try store.database.registry.getModule(id: moduleId) else {
             throw MarkdownError.moduleNotFound
         }
 
@@ -175,36 +170,12 @@ struct MarkdownConverter {
         ))
     }
 
-    /// Export devotionals to individual markdown files (returns dict of title -> markdown)
-    static func exportDevotionalsToMarkdownByEntry(moduleId: String) throws -> [String: String] {
-        let database = ModuleDatabase.shared
-        let entries = try database.read { db in
-            try DevotionalEntry.filter(Column("module_id") == moduleId)
-                .order(Column("date"), Column("title"))
-                .fetchAll(db)
-        }
-
-        var results: [String: String] = [:]
-
-        for entry in entries {
-            let markdown = entry.toDevotional().map(
-                MarkdownDevotionalConverter.devotionalToMarkdown
-            ) ?? "---\ntitle: \(entry.title)\n---\n\n\(entry.content)"
-
-            // Use title as filename, sanitized
-            let filename = entry.title
-                .replacingOccurrences(of: "/", with: "-")
-                .replacingOccurrences(of: ":", with: "-")
-            results[filename] = markdown
-        }
-
-        return results
-    }
-
     // MARK: - Devotionals Import
 
     /// Import devotionals from markdown into a module
-    static func importDevotionalsFromMarkdown(_ markdown: String, moduleId: String) throws -> Int {
+    @concurrent nonisolated static func importDevotionalsFromMarkdown(
+        _ markdown: String, moduleId: String, store: WritingStore
+    ) async throws -> Int {
         let drafts = try LampPersonalMarkdownParser.devotionals(
             from: markdown, filename: "Writing"
         )
@@ -244,11 +215,9 @@ struct MarkdownConverter {
                 },
                 markdownContent: body
             )
-            // Dated as core dates a writing made here.
-            _ = try ModuleDatabase.shared.saveNewDevotionalEntry(
-                DevotionalEntry(from: devotional, moduleId: moduleId)
-            )
+            try await store.saveNew(devotional, moduleId: moduleId, publishing: false)
         }
+        try await store.publish(moduleId: moduleId)
         return drafts.count
     }
 

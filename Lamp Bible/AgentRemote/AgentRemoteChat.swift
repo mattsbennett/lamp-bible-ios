@@ -126,14 +126,19 @@ struct AgentRemoteChat: Equatable {
 enum AgentRemoteWritingStamp {
     static let unreadable = "This writing couldn’t be read on this device. Try again."
 
-    static func current(writingID: String) async -> (revision: Int?, digest: String)? {
+    /// Nil leaves an unreadable writing's message for retry. Otherwise the
+    /// caller gets the client's answer about whether it accepted the send.
+    @MainActor static func sendIfReadable(
+        writingID: String, store: WritingStore = .shared,
+        send: (_ revision: Int?, _ digest: String) -> Bool
+    ) async -> Bool? {
+        guard let stamp = await current(writingID: writingID, store: store) else { return nil }
+        return send(stamp.revision, stamp.digest)
+    }
+
+    static func current(writingID: String, store: WritingStore = .shared) async -> (revision: Int?, digest: String)? {
         await Task.detached(priority: .userInitiated) {
-            // A writing's id isn't spelled alike on every platform: the Mac's
-            // chat may name it in another case than it's kept in here.
-            let spellings = [writingID, writingID.uppercased(), writingID.lowercased()]
-            guard let entry = spellings.lazy.compactMap({ (try? ModuleDatabase.shared.getDevotionalEntry(id: $0)).flatMap({ $0 }) }).first else {
-                return nil
-            }
+            guard let entry = try? await store.held(spelled: writingID) else { return nil }
             let revision = entry.lastModified.map {
                 LampAgentRemoteWritingRevision.of(lastModified: Date(timeIntervalSince1970: TimeInterval($0)))
             }

@@ -127,6 +127,72 @@ final class WritingSaveLine {
         await enqueue(save).value
     }
 
+    /// A snapshot taken on the way out can still name the revision before
+    /// an autosave. Choose the base only when the write reaches its turn.
+    func base(over opened: Int?) -> Int? {
+        [opened, storedRevision].compactMap { $0 }.max()
+    }
+
+    /// The view takes its last snapshot before going away. Only when its
+    /// turn comes do we know which revision or kept copy it should follow.
+    func enqueueLeaving(
+        over opened: Int?, text: String, carry: LampWritingReviewWork.Carry?,
+        write: @escaping @MainActor (Int?, KeptCopy?, Int) async -> DevotionalView.WriteOutcome
+    ) -> Task<DevotionalView.WriteOutcome, Never> {
+        let snapshot = takeSnapshot()
+        return enqueue {
+            // Kept as a copy already, this very text.
+            let keptCopy: WritingSaveLine.KeptCopy?
+            switch self.keptText(snapshot, text) {
+            case .holds:
+                carry?.reservation.giveUp()
+                return .keptCopy
+            case .unknown: keptCopy = nil
+            case .after: keptCopy = self.keptCopy
+            }
+            // A save that took its text later is stored already.
+            if self.isSuperseded(snapshot) {
+                carry?.reservation.giveUp()
+                return self.storedRevision.map { .saved($0) } ?? .failed
+            }
+            let outcome = await write(self.base(over: opened), keptCopy, snapshot)
+            if case .saved(let committed) = outcome { self.stored(snapshot, as: committed) }
+            return outcome
+        }
+    }
+
+    /// The text alone cannot tell whether details or attachments changed
+    /// while a save was in flight.
+    struct Edit: Equatable {
+        let writing: Devotional
+        let markdown: String
+    }
+
+    /// Advance the line's base before another save can take its turn.
+    func saveHeld(
+        _ edit: Edit, moduleId: String, over base: Int?, snapshot: Int, store: WritingStore = .shared
+    ) async throws -> ModuleDatabase.HeldWritingSave {
+        let result = try await store.saveHeld(edit.writing, moduleId: moduleId, over: base)
+        switch result {
+        case .saved(let second), .putBack(let second): stored(snapshot, as: second)
+        case .newer, .notStored: break
+        }
+        return result
+    }
+
+    /// Wait for queued edits, including any added while waiting. A save
+    /// starting during the read invalidates it even if it also finished.
+    func load(id: String, moduleId: String, store: WritingStore = .shared) async -> Devotional? {
+        while true {
+            await drained()
+            let before = last
+            let stored = await Task.detached(priority: .userInitiated) {
+                try? await store.writing(id: id, in: moduleId)?.toDevotional()
+            }.value
+            if before == last { return stored }
+        }
+    }
+
     /// Snapshot `snapshot` is stored, as `revision`.
     func stored(_ snapshot: Int, as revision: Int) {
         storedSnapshot = max(storedSnapshot, snapshot)
@@ -372,12 +438,11 @@ struct LinkedWriting: Identifiable {
 
     /// The writing of this id, read off the main thread; nil if it's gone.
     /// A Mac's chat may name it in another case than it's kept in here.
-    static func load(id: String, opensAssistant: Bool = false) async -> LinkedWriting? {
-        let entry = await Task.detached {
-            [id, id.uppercased(), id.lowercased()].lazy
-                .compactMap { (try? ModuleDatabase.shared.getDevotionalEntry(id: $0)).flatMap { $0 } }.first
-        }.value
-        guard let entry, let devotional = entry.toDevotional() else { return nil }
+    static func load(
+        id: String, opensAssistant: Bool = false, store: WritingStore = .shared
+    ) async -> LinkedWriting? {
+        guard let entry = try? await store.held(spelled: id),
+              let devotional = entry.toDevotional() else { return nil }
         return LinkedWriting(devotional: devotional, moduleId: entry.moduleId, opensAssistant: opensAssistant)
     }
 }
@@ -1500,7 +1565,7 @@ struct DevotionalView: View {
         // brings has to be known to it first.
         var mediaMap: [String: String] = [:]
         for ref in stored.media ?? [] {
-            if let url = DevotionalMediaStorage.shared.getMediaURL(for: ref, devotionalId: stored.meta.id, moduleId: moduleId) {
+            if let url = WritingStore.shared.mediaURL(for: ref, writingId: stored.meta.id, moduleId: moduleId) {
                 mediaMap[ref.id] = url.absoluteString
             }
         }
@@ -1519,11 +1584,8 @@ struct DevotionalView: View {
     private func takeInNewerStoredCopy(regardless: Bool = false) async {
         // Not while the writing is handed to the assistant, which reads the
         // editor and saves what it shows itself.
-        guard !isSaving, regardless || !handingToAssistant else { return }
-        let id = devotional.meta.id
-        let stored = await Task.detached(priority: .userInitiated) {
-            try? DevotionalStorage.shared.getDevotional(id: id)
-        }.value
+        guard regardless || !handingToAssistant else { return }
+        let stored = await saveLine.load(id: devotional.meta.id, moduleId: moduleId)
         // Read or presented only, with nothing here waiting to be saved: while
         // editing, typing the editor hasn't reported yet can't be ruled out,
         // and asking the assistant leaves editing first (askAssistant).
@@ -1700,10 +1762,10 @@ struct DevotionalView: View {
             do {
                 let mediaId = UUID().uuidString
                 print("[DevotionalView] Saving image with mediaId: \(mediaId)")
-                let mediaRef = try DevotionalMediaStorage.shared.saveImage(
+                let mediaRef = try WritingStore.shared.saveImage(
                     image,
                     id: mediaId,
-                    devotionalId: devotional.meta.id,
+                    writingId: devotional.meta.id,
                     moduleId: moduleId
                 )
                 print("[DevotionalView] Image saved: \(mediaRef.filename)")
@@ -1715,8 +1777,8 @@ struct DevotionalView: View {
                 devotional.media?.append(mediaRef)
 
                 // Get local file URL for display
-                let localURL = DevotionalMediaStorage.shared.getMediaURL(
-                    for: mediaRef, devotionalId: devotional.meta.id, moduleId: moduleId
+                let localURL = WritingStore.shared.mediaURL(
+                    for: mediaRef, writingId: devotional.meta.id, moduleId: moduleId
                 )?.absoluteString ?? ""
 
                 await MainActor.run {
@@ -1736,18 +1798,24 @@ struct DevotionalView: View {
         }
     }
 
+    @concurrent nonisolated private static func saveRecording(
+        from url: URL, id: String, writingId: String, moduleId: String
+    ) async throws -> DevotionalMediaReference {
+        try await WritingStore.shared.saveAudio(from: url, id: id, writingId: writingId, moduleId: moduleId)
+            .withMetadata()
+    }
+
     private func insertAudioBlock(from audioURL: URL) {
         print("[DevotionalView] insertAudioBlock called with URL: \(audioURL)")
         Task {
             do {
                 let mediaId = UUID().uuidString
                 print("[DevotionalView] Saving audio with mediaId: \(mediaId)")
-                let mediaRef = try await DevotionalMediaStorage.shared.saveAudio(
+                let mediaRef = try await Self.saveRecording(
                     from: audioURL,
                     id: mediaId,
-                    devotionalId: devotional.meta.id,
-                    moduleId: moduleId,
-                    generateWaveform: true
+                    writingId: devotional.meta.id,
+                    moduleId: moduleId
                 )
                 print("[DevotionalView] Audio saved: \(mediaRef.filename)")
 
@@ -2258,8 +2326,10 @@ struct DevotionalView: View {
                 return
             }
 
-            await saveNow()
+            // Let edits made while the database writes schedule their own
+            // autosave. The line owns the running save from here.
             saveTask = nil
+            await saveNow()
         }
     }
 
@@ -2285,7 +2355,7 @@ struct DevotionalView: View {
 
         // The write as the view goes is in this line too, so it's stored
         // already if it was asked for first; what it stored is judged from.
-        let base = [baseLastModified, saveLine.storedRevision].compactMap { $0 }.max()
+        let base = saveLine.base(over: baseLastModified)
         // A newer copy stored since this one was loaded (another device's,
         // or the assistant's, brought by sync) is never written over: the
         // edits here are kept as a copy of their own beside it. Asked before
@@ -2299,7 +2369,7 @@ struct DevotionalView: View {
         }
 
         guard syncBlocksFromMarkdown() else { return .failed }
-        let savedMarkdown = markdownContent
+        let edit = WritingSaveLine.Edit(writing: devotional, markdown: markdownContent)
         let snapshot = saveLine.takeSnapshot()
 
         if storedIsNewer {
@@ -2325,9 +2395,7 @@ struct DevotionalView: View {
             let carry = marksReviewable ? WritingReviewMarks.saves.reserveCarry(for: writingID) : nil
             let written: ModuleDatabase.HeldWritingSave
             do {
-                written = try await ModuleSyncManager.shared.saveHeldDevotional(
-                    devotional, moduleId: moduleId, over: base
-                )
+                written = try await saveLine.saveHeld(edit, moduleId: moduleId, over: base, snapshot: snapshot)
             } catch {
                 carry?.reservation.giveUp()
                 throw error
@@ -2351,17 +2419,14 @@ struct DevotionalView: View {
                 saveState = .idle
                 return .deletedHere
             }
-            saveLine.stored(snapshot, as: committed)
             if let carry {
-                WritingReviewMarks.carry(carry, for: writingID, from: previous, to: savedMarkdown, savedAs: committed)
+                WritingReviewMarks.carry(carry, for: writingID, from: previous, to: edit.markdown, savedAs: committed)
             }
-            // Not back over a save as the view went, made while this one
-            // wrote, of newer text. The saved text is each write's own, set
-            // as it's stored, in the line's order.
+            // Compare before updating the revision on the live writing.
+            if edit == .init(writing: devotional, markdown: markdownContent) { hasUnsavedChanges = false }
             devotional.meta.lastModified = max(devotional.meta.lastModified ?? committed, committed)
             baseLastModified = max(baseLastModified ?? committed, committed)
-            persistedMarkdown = savedMarkdown
-            if markdownContent == savedMarkdown { hasUnsavedChanges = false }
+            persistedMarkdown = edit.markdown
             lastSaveTime = Date()
             saveState = .saved
             print("[DevotionalView] Saved devotional: \(devotional.meta.title)")
@@ -2376,7 +2441,7 @@ struct DevotionalView: View {
 
             // A restore owed for the writing is recorded if this text holds it.
             await WritingRestoreObligations.shared.settle(
-                writingID: devotional.meta.id, saved: savedMarkdown, current: markdownContent
+                writingID: devotional.meta.id, saved: edit.markdown, current: markdownContent
             )
             return .saved(committed)
         } catch {
@@ -2417,7 +2482,7 @@ struct DevotionalView: View {
                 guard syncBlocksFromMarkdown() else { return }
             }
         }
-        let kept = (devotional, markdownContent)
+        let kept = WritingSaveLine.Edit(writing: devotional, markdown: markdownContent)
         // Taken after the editor's last read: a save the view queued as it
         // went, while that read was under way, took older text than this.
         let through = saveLine.takeSnapshot()
@@ -2426,7 +2491,7 @@ struct DevotionalView: View {
             saveState = .error
             return
         }
-        saveLine.kept(copy, through: through, text: kept.1)
+        saveLine.kept(copy, through: through, text: kept.markdown)
         keptEdits(as: copy.title, holding: kept)
     }
 
@@ -2455,26 +2520,8 @@ struct DevotionalView: View {
         // In line after a save under way (an autosave's), rather than not
         // at all: it holds what was typed since that save took its text.
         let line = saveLine
-        let snapshot = line.takeSnapshot()
-        inFlightWrite = line.enqueue {
-            // Kept as a copy already, this very text.
-            let keptCopy: WritingSaveLine.KeptCopy?
-            switch line.keptText(snapshot, keptMarkdown) {
-            case .holds:
-                carry?.reservation.giveUp()
-                return .keptCopy
-            case .unknown: keptCopy = nil
-            case .after: keptCopy = line.keptCopy
-            }
-            // A save that took its text later is stored already.
-            if line.isSuperseded(snapshot) {
-                carry?.reservation.giveUp()
-                return line.storedRevision.map { .saved($0) } ?? .failed
-            }
-            // Judged against what the saves before it stored, and dated, by
-            // the database, when its turn comes.
-            let base = [base, line.storedRevision].compactMap { $0 }.max()
-            let outcome = await Self.writeAsTheViewGoes(
+        inFlightWrite = line.enqueueLeaving(over: base, text: keptMarkdown, carry: carry) { base, keptCopy, snapshot in
+            await Self.writeAsTheViewGoes(
                 devToSave, keptMarkdown: keptMarkdown, moduleId: modId, base: base,
                 keptCopy: keptCopy, previous: previous, carry: carry,
                 stored: { committed in
@@ -2488,11 +2535,9 @@ struct DevotionalView: View {
                 },
                 kept: { copy in
                     line.kept(copy, through: snapshot, text: keptMarkdown)
-                    keptEdits(as: copy.title, holding: (devToSave, keptMarkdown))
+                    keptEdits(as: copy.title, holding: .init(writing: devToSave, markdown: keptMarkdown))
                 }
             )
-            if case .saved(let committed) = outcome { line.stored(snapshot, as: committed) }
-            return outcome
         }
         hasUnsavedChanges = false
     }
@@ -2538,7 +2583,7 @@ struct DevotionalView: View {
             // only then is it what the next save is judged against.
             if await !Self.storedIsNewer(id: devToSave.meta.id, than: base) {
                 do {
-                    let written = try await ModuleSyncManager.shared.saveHeldDevotional(
+                    let written = try await WritingStore.shared.saveHeld(
                         devToSave, moduleId: modId, over: base
                     )
                     if case .notStored = written {
@@ -2601,10 +2646,10 @@ struct DevotionalView: View {
     /// (editing taken up, or its details changed, while the copy saved),
     /// what's here stays, unsaved: the next save finds the newer version
     /// too, and keeps all of it as well.
-    private func keptEdits(as title: String, holding kept: (writing: Devotional, markdown: String)) {
+    private func keptEdits(as title: String, holding kept: WritingSaveLine.Edit) {
         keptEditsNotice = "This writing changed on another device or by the assistant while you edited it. Your edits were kept as “\(title)”."
         keptCopies += 1
-        let unchanged = mode != .edit && markdownContent == kept.markdown && devotional == kept.writing
+        let unchanged = mode != .edit && kept == .init(writing: devotional, markdown: markdownContent)
         if unchanged {
             hasUnsavedChanges = false
             saveTask?.cancel()
@@ -2917,11 +2962,8 @@ struct DevotionalView: View {
     /// copy began from. Read from the row itself: decoding a writing with no
     /// date gives it the time it was read, which would look newer every time.
     nonisolated static func storedIsNewer(id: String, than base: Int?) async -> Bool {
-        await Task.detached(priority: .userInitiated) {
-            guard let entry = (try? ModuleDatabase.shared.getDevotionalEntry(id: id)).flatMap({ $0 }),
-                  let stored = entry.lastModified else { return false }
-            return stored > (base ?? 0)
-        }.value
+        guard let stored = try? await WritingStore.shared.storedSecond(id: id) else { return false }
+        return stored > (base ?? 0)
     }
 
     /// Saves `devotional` as a writing of its own, "(your edits)", with its
@@ -2933,32 +2975,32 @@ struct DevotionalView: View {
     /// `publishing` false leaves the collection unpublished, for a test.
     nonisolated static func keepAsCopy(
         _ devotional: Devotional, moduleId: String, over earlier: WritingSaveLine.KeptCopy? = nil,
-        publishing: Bool = true
+        publishing: Bool = true, store: WritingStore = .shared
     ) async -> WritingSaveLine.KeptCopy? {
         if let earlier, let copy = await keep(
-            devotional, moduleId: moduleId, as: earlier.id, over: earlier.second, publishing: publishing
+            devotional, moduleId: moduleId, as: earlier.id, over: earlier.second, publishing: publishing, store: store
         ) {
             return copy
         }
-        return await keep(devotional, moduleId: moduleId, as: UUID().uuidString, over: nil, publishing: publishing)
+        return await keep(devotional, moduleId: moduleId, as: UUID().uuidString, over: nil, publishing: publishing, store: store)
     }
 
     /// One write of a kept copy, under `id`: a new writing, or, given the
     /// second it was stored as, over that copy only.
     nonisolated private static func keep(
-        _ devotional: Devotional, moduleId: String, as id: String, over second: Int?, publishing: Bool
+        _ devotional: Devotional, moduleId: String, as id: String, over second: Int?, publishing: Bool,
+        store: WritingStore
     ) async -> WritingSaveLine.KeptCopy? {
         var copy = devotional
         copy.meta.id = id
         copy.meta.title = devotional.meta.title + " (your edits)"
-        let media = DevotionalMediaStorage.shared
-        let from = media.mediaDirectory(devotionalId: devotional.meta.id, moduleId: moduleId)
-        let to = media.mediaDirectory(devotionalId: id, moduleId: moduleId)
+        let from = store.mediaFolder(writingId: devotional.meta.id, moduleId: moduleId)
+        let to = store.mediaFolder(writingId: id, moduleId: moduleId)
         let files = FileManager.default
         // Over a copy changed or gone since, nothing goes in its folder, which
         // sync publishes whatever its writing names. Checked again as it's
         // written; this keeps the window for a pass in between to a moment.
-        if let second, (try? ModuleDatabase.shared.getDevotionalEntry(id: id))??.lastModified != second {
+        if let second, (try? await store.storedSecond(id: id)) != second {
             return nil
         }
         let made = !files.fileExists(atPath: to.path)
@@ -2983,11 +3025,11 @@ struct DevotionalView: View {
             }
             let stored: Int?
             if let second {
-                stored = try await ModuleSyncManager.shared.saveKeptCopy(
+                stored = try await store.saveKeptCopy(
                     copy, moduleId: moduleId, over: second, publishing: publishing
                 )
             } else {
-                stored = try await ModuleSyncManager.shared.saveDevotional(copy, moduleId: moduleId, publishing: publishing)
+                stored = try await store.saveNew(copy, moduleId: moduleId, publishing: publishing)
             }
             guard let stored else {
                 takeBack()
@@ -3138,8 +3180,8 @@ struct DevotionalView: View {
     /// Handle image tap from TipTap editor (by mediaId)
     private func handleImageTapByMediaId(_ mediaId: String) {
         guard let mediaRef = devotional.media?.first(where: { $0.id == mediaId }) else { return }
-        let url = DevotionalMediaStorage.shared.getMediaURL(
-            for: mediaRef, devotionalId: devotional.meta.id, moduleId: moduleId
+        let url = WritingStore.shared.mediaURL(
+            for: mediaRef, writingId: devotional.meta.id, moduleId: moduleId
         )
         handleImageTap(mediaRef: mediaRef, imageURL: url)
     }
@@ -3147,8 +3189,8 @@ struct DevotionalView: View {
     /// Handle audio block tap from TipTap editor
     private func handleAudioBlockTap(_ mediaId: String) {
         guard let mediaRef = devotional.media?.first(where: { $0.id == mediaId }) else { return }
-        if let url = DevotionalMediaStorage.shared.getMediaURL(
-            for: mediaRef, devotionalId: devotional.meta.id, moduleId: moduleId
+        if let url = WritingStore.shared.mediaURL(
+            for: mediaRef, writingId: devotional.meta.id, moduleId: moduleId
         ) {
             editorAudioPlayer.load(url: url)
             editorAudioPlayer.togglePlayback()
@@ -3160,8 +3202,8 @@ struct DevotionalView: View {
         guard let refs = devotional.media else { return [:] }
         var map: [String: String] = [:]
         for ref in refs {
-            if let url = DevotionalMediaStorage.shared.getMediaURL(
-                for: ref, devotionalId: devotional.meta.id, moduleId: moduleId
+            if let url = WritingStore.shared.mediaURL(
+                for: ref, writingId: devotional.meta.id, moduleId: moduleId
             ) {
                 map[ref.id] = url.absoluteString
             }

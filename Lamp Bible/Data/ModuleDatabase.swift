@@ -2933,27 +2933,32 @@ class ModuleDatabase {
 
     func removePendingModuleConflict(moduleId: String, type: ModuleType, key: String) throws -> Bool {
         try writePersonal(type) { db in
-            try Self.requireUnclaimedModule(moduleId, in: db)
-            let exists = try Int.fetchOne(
-                db,
-                sql: "SELECT 1 FROM sync_pending_module_conflicts WHERE module_id = ? AND type = ? AND entry_key = ? LIMIT 1",
-                arguments: [moduleId, type.rawValue, key]
-            ) != nil
-            guard exists else { throw SyncError.conflictDetected }
-            try db.execute(
-                sql: "DELETE FROM sync_pending_module_conflicts WHERE module_id = ? AND type = ? AND entry_key = ?",
-                arguments: [moduleId, type.rawValue, key]
-            )
-            let hasMore = try Int.fetchOne(
-                db,
-                sql: "SELECT 1 FROM sync_pending_module_conflicts WHERE module_id = ? LIMIT 1",
-                arguments: [moduleId]
-            ) != nil
-            if !hasMore {
-                try Self.markPendingModulePublication(moduleId: moduleId, type: type, in: db)
-            }
-            return hasMore
+            try Self.removePendingModuleConflict(moduleId: moduleId, type: type, key: key, in: db)
         }
+    }
+
+    static func removePendingModuleConflict(moduleId: String, type: ModuleType, key: String, in db: Database) throws -> Bool {
+        try requireUnclaimed(type, in: db)
+        try Self.requireUnclaimedModule(moduleId, in: db)
+        let exists = try Int.fetchOne(
+            db,
+            sql: "SELECT 1 FROM sync_pending_module_conflicts WHERE module_id = ? AND type = ? AND entry_key = ? LIMIT 1",
+            arguments: [moduleId, type.rawValue, key]
+        ) != nil
+        guard exists else { throw SyncError.conflictDetected }
+        try db.execute(
+            sql: "DELETE FROM sync_pending_module_conflicts WHERE module_id = ? AND type = ? AND entry_key = ?",
+            arguments: [moduleId, type.rawValue, key]
+        )
+        let hasMore = try Int.fetchOne(
+            db,
+            sql: "SELECT 1 FROM sync_pending_module_conflicts WHERE module_id = ? LIMIT 1",
+            arguments: [moduleId]
+        ) != nil
+        if !hasMore {
+            try Self.markPendingModulePublication(moduleId: moduleId, type: type, in: db)
+        }
+        return hasMore
     }
 
     enum ModuleCreation {
@@ -3460,18 +3465,23 @@ class ModuleDatabase {
     /// throws, writing nothing.
     func saveNewDevotionalEntry(_ entry: DevotionalEntry, datedAfter: Int? = nil) throws -> Int {
         try writePersonal(.devotional) { db in
-            var second = 0
-            _ = try LampPersonalLedgerStore.saveHeld(
-                db, .devotional, entry.id, storedSecondStatement: Self.writingSecondStatement,
-                held: .nothing, datedAfter: datedAfter, now: Self.nowMilliseconds()
-            ) { stamp in
-                var dated = entry
-                second = Int(stamp / 1_000)
-                dated.lastModified = second
-                try dated.save(db)
-            }
-            return second
+            try Self.saveNewDevotionalEntry(entry, datedAfter: datedAfter, in: db)
         }
+    }
+
+    static func saveNewDevotionalEntry(_ entry: DevotionalEntry, datedAfter: Int? = nil, in db: Database) throws -> Int {
+        try requireUnclaimed(.devotional, in: db)
+        var second = 0
+        _ = try LampPersonalLedgerStore.saveHeld(
+            db, .devotional, entry.id, storedSecondStatement: Self.writingSecondStatement,
+            held: .nothing, datedAfter: datedAfter, now: Self.nowMilliseconds()
+        ) { stamp in
+            var dated = entry
+            second = Int(stamp / 1_000)
+            dated.lastModified = second
+            try dated.save(db)
+        }
+        return second
     }
 
     /// Deletes a writing the person deleted here. `copySavedAt` is the second
@@ -3521,33 +3531,6 @@ class ModuleDatabase {
     func getDevotionalEntry(id: String) throws -> DevotionalEntry? {
         try dbQueue.read { db in
             try DevotionalEntry.fetchOne(db, key: id)
-        }
-    }
-
-    func getDevotionalsForDate(moduleId: String, date: String) throws -> [DevotionalEntry] {
-        try dbQueue.read { db in
-            try DevotionalEntry
-                .filter(Column("module_id") == moduleId)
-                .filter(Column("date") == date)
-                .fetchAll(db)
-        }
-    }
-
-    func getDevotionalsWithTag(moduleId: String, tag: String) throws -> [DevotionalEntry] {
-        try dbQueue.read { db in
-            try DevotionalEntry
-                .filter(Column("module_id") == moduleId)
-                .filter(Column("tags").like("%\(tag)%"))
-                .fetchAll(db)
-        }
-    }
-
-    /// Get devotionals by subscription ID
-    func getDevotionalsForSubscription(subscriptionId: String) throws -> [DevotionalEntry] {
-        try dbQueue.read { db in
-            try DevotionalEntry
-                .filter(Column("subscription_id") == subscriptionId)
-                .fetchAll(db)
         }
     }
 

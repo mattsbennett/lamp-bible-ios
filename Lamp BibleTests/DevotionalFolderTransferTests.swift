@@ -72,7 +72,7 @@ final class DevotionalFolderTransferTests: XCTestCase {
         ])
         try JSONEncoder().encode(deck).write(to: folder.appendingPathComponent("watch.lampdeck"))
 
-        let store = try PhoneWritingImportStore(newWritingModuleID: moduleId)
+        let store = try await WritingStore.shared.importStore(newWritingsInto: moduleId)
         let plan = try await LampWritingImport.plan(LampWritingImport.files(at: folder), in: store, workspace: LampWritingImportNoWorkspace())
         XCTAssertEqual(plan.items.map(\.kind), [.writing, .deck])
         XCTAssertEqual(plan.items.map(\.action), [.create, .rejected])
@@ -101,7 +101,7 @@ final class DevotionalFolderTransferTests: XCTestCase {
             {"writings": [{"file": "watch.md", "documents": [{"file": "outline.md"}], "sources": [{"folder": "research"}]}]}
             """, named: "lamp-import.json")
 
-        let store = try PhoneWritingImportStore(newWritingModuleID: moduleId)
+        let store = try await WritingStore.shared.importStore(newWritingsInto: moduleId)
         let plan = try await LampWritingImport.plan(
             LampWritingImport.files(at: folder), in: store, workspace: LampWritingImportNoWorkspace()
         )
@@ -242,7 +242,7 @@ final class DevotionalFolderTransferTests: XCTestCase {
         _ = try manager.exportDevotional(devotional, moduleId: moduleId, to: folder)
 
         let files = try LampWritingImport.files(at: folder)
-        let store = try PhoneWritingImportStore(newWritingModuleID: moduleId)
+        let store = try await WritingStore.shared.importStore(newWritingsInto: moduleId)
         let plan = try await LampWritingImport.plan(files, in: store, workspace: LampWritingImportNoWorkspace(), comparingWithLibrary: true)
 
         XCTAssertEqual(plan.items.map(\.action), [.unchanged], "\(plan.items.map(\.changes))")
@@ -548,7 +548,7 @@ final class DevotionalFolderTransferTests: XCTestCase {
         _ = try manager.exportDevotional(devotional, moduleId: moduleId, to: folder)
 
         let files = try LampWritingImport.files(at: folder)
-        let store = try PhoneWritingImportStore(newWritingModuleID: moduleId)
+        let store = try await WritingStore.shared.importStore(newWritingsInto: moduleId)
         let plan = try await LampWritingImport.plan(files, in: store, workspace: LampWritingImportNoWorkspace(), comparingWithLibrary: true)
 
         XCTAssertEqual(plan.items.map(\.action), [.unchanged], "\(plan.items.map(\.changes))")

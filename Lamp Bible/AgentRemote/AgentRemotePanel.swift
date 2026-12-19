@@ -1098,19 +1098,16 @@ struct AgentRemotePanel: View {
         stampingSend = true
         Task {
             defer { stampingSend = false }
-            // Not read, it isn't sent: without the stamp the Mac would take it
-            // as from an older phone and skip its check of its own copy.
-            guard let stamp = await AgentRemoteWritingStamp.current(writingID: writingID) else {
+            let sent = await AgentRemoteWritingStamp.sendIfReadable(writingID: writingID) { revision, digest in
+                client.send(
+                    words, reading: nil, selection: chosen,
+                    writingRevision: revision, writingDigest: digest, inChat: summary.id
+                )
+            }
+            if sent == nil {
                 client.keepUnstamped(words, selection: chosen, writingID: writingID, key: summary.id, startsChat: false, known: known)
-                clearSent(words, chosen: chosen, from: destination)
-                return
             }
-            if client.send(
-                words, reading: nil, selection: chosen,
-                writingRevision: stamp.revision, writingDigest: stamp.digest, inChat: summary.id
-            ) {
-                clearSent(words, chosen: chosen, from: destination)
-            }
+            if sent != false { clearSent(words, chosen: chosen, from: destination) }
         }
     }
 
