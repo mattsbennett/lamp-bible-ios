@@ -5066,9 +5066,9 @@ actor LibraryServer {
         deletes = []
     }
 
-    func fetch(_ path: String) -> LampSyncRemoteFile? {
+    func fetch(_ path: String) async -> LampSyncRemoteFile? {
         fetches.append(path)
-        whileFetching.removeValue(forKey: path)?()
+        await whileFetching.removeValue(forKey: path)?()
         return visible(path)
     }
 
@@ -5081,12 +5081,12 @@ actor LibraryServer {
 
     func readFile(_ path: String) async throws -> LampSyncRemoteFile? {
         try await fileReads.removeValue(forKey: LampExactID(path))?()
-        return fetch(path)
+        return await fetch(path)
     }
 
     /// What the person does on the device while `path` downloads, once.
-    private var whileFetching: [String: @Sendable () -> Void] = [:]
-    func whileFetching(_ path: String, _ action: @escaping @Sendable () -> Void) {
+    private var whileFetching: [String: @Sendable () async -> Void] = [:]
+    func whileFetching(_ path: String, _ action: @escaping @Sendable () async -> Void) {
         whileFetching[path] = action
     }
 
@@ -6405,6 +6405,28 @@ final class SettledLibraryPassTests: XCTestCase {
         XCTAssertFalse(gathered.local.contains { $0.path == studyPath })
         let picture = try LampSyncFolderLayout.noteModuleMediaPath(moduleID: "study", filename: "map.png")
         XCTAssertTrue(gathered.local.contains { $0.path == picture })
+    }
+
+    func testErasedNotesModuleRefusalNamesThisDevice() async throws {
+        let (store, server, pass) = try await studyFixture()
+        _ = try await synced(pass)
+        let file = try await studyFile(in: store)
+        try await put(Data(contentsOf: file), at: studyPath, on: server)
+        await server.whileFetching(studyPath) {
+            do { try await store.phone.library.erasePersonalData(kinds: [.notes]) }
+            catch { XCTFail("Could not erase notes: \(error)") }
+        }
+        do {
+            _ = try await pass.run()
+            XCTFail("Installed a module erased during its download")
+        } catch let error as LibrarySyncError {
+            let device = UIDevice.current.userInterfaceIdiom == .pad ? "this iPad" : "this iPhone"
+            XCTAssertTrue(error.localizedDescription.contains("\(studyPath) was erased on \(device) while sync was running"),
+                          error.localizedDescription)
+            XCTAssertFalse(error.localizedDescription.contains("this Mac"))
+        }
+        XCTAssertEqual(LibrarySyncPass.here(for: .phone), "this iPhone")
+        XCTAssertEqual(LibrarySyncPass.here(for: .pad), "this iPad")
     }
 
     func testEarlierRemoteNotesModuleRenameLoses() async throws {
@@ -8698,6 +8720,34 @@ final class SettledLibraryPassTests: XCTestCase {
         }
     }
 
+    func testEraseAfterGatherStopsPublicationOfMergedHighlights() async throws {
+        let (store, server, pass) = try await settledNotes()
+        let library = store.phone.library
+        let path = try await putHighlights(server, setID: "verbs", id: "verbs", ref: 1_001_003)
+        let remote = await server.file(path)
+        let rows = try await library.verseNotes()
+        try await put(noteArchive(rows + [note(1_001_006, "There")]), at: myNotes, on: server)
+        // Downloads are in path order. The highlight install has already
+        // offered its merged export when the notes download starts.
+        await server.whileFetching(myNotes) {
+            do { try await library.erasePersonalData(kinds: [.highlights], keepingModules: true) }
+            catch { XCTFail("Could not erase highlights: \(error)") }
+        }
+        let report = try await synced(pass)
+        XCTAssertEqual(report.changedDuringPass, [path])
+        XCTAssertFalse(report.sent.contains(path))
+        let attempts = await server.attempts
+        XCTAssertFalse(attempts.contains(path))
+        let after = await server.file(path)
+        XCTAssertEqual(after?.revision, remote?.revision)
+        let pending = try await library.pendingErasure()
+        XCTAssertEqual(pending.paths, ["Highlights/"])
+        let retry = try await synced(pass)
+        XCTAssertTrue(retry.broughtDown.contains(path))
+        let retired = try await library.pendingErasure()
+        XCTAssertEqual(retired.paths, [])
+    }
+
     func testDirectLibraryEraseWithRecordsNeverPublishesEmptyHighlights() async throws {
         let (store, server, pass) = try await settledHighlights()
         try await store.phone.library.erasePersonalData(kinds: [.highlights], includingLedger: false, keepingModules: true)
@@ -8964,6 +9014,32 @@ final class SettledLibraryPassTests: XCTestCase {
         XCTAssertFalse(manager.isSyncing)
         let marker = try await Task.detached { try store.pendingBackendTransition() }.value
         XCTAssertNil(marker)
+    }
+
+    func testPassQueuedDuringWipeStartsWithForgottenRecords() async throws {
+        let (store, server, pass) = try await settledHighlights()
+        let manager = ModuleSyncManager.forPass(in: store)
+        let path = verbs
+        try await prepareLateAgreement(in: store, path: path)
+        var queued = false
+        try await SyncCoordinator.wipePersonalData(in: store, manager: manager, schedule: { queued = true }) { step in
+            guard step == .erasedLibrary else { return }
+            do {
+                try await LibrarySyncPass.withPassGate(manager, schedule: {}) { XCTFail("Pass entered during wipe") }
+            } catch SyncError.alreadyRunning {}
+        }
+        XCTAssertTrue(queued)
+        let report = try await LibrarySyncPass.withPassGate(manager, schedule: {}) {
+            let pending = try await store.phone.library.pendingErasure()
+            XCTAssertEqual(pending.paths, [])
+            let sources = try await Task.detached { try store.syncSources(recording: path) }.value
+            XCTAssertEqual(sources, [])
+            return try await synced(pass)
+        }
+        XCTAssertTrue(report.broughtDown.contains(path))
+        XCTAssertEqual(report.deletionsSent, [])
+        let changes = await server.attempts + server.deleteAttempts
+        XCTAssertFalse(changes.contains { $0.hasPrefix("Highlights/") })
     }
 
     func testWipeKeepsPassGateThroughEraseAndRechecksClaims() async throws {
