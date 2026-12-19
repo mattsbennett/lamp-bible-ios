@@ -1640,8 +1640,9 @@ struct ModuleManagerView: View {
         do {
             // Every entry goes, each as its own deletion; the module stays.
             if module.type == .devotional {
-                try database.resetPersonalModule(moduleId: module.id)
-                try await syncManager.exportModule(id: module.id)
+                let store = WritingStore(database: database, manager: syncManager)
+                try await store.reset(moduleId: module.id)
+                try await store.publish(moduleId: module.id)
             } else if module.type == .notes {
                 let store = NotesStore(database: database, manager: syncManager)
                 try await store.reset(moduleId: module.id)
@@ -1714,11 +1715,9 @@ struct ModuleManagerView: View {
                 )
                 try await store.publish(moduleId: moduleId)
             case .devotional:
-                let content = pendingMarkdownContent
-                count = try await Task.detached {
-                    try MarkdownConverter.importDevotionalsFromMarkdown(content, moduleId: moduleId)
-                }.value
-                try await syncManager.exportModule(id: moduleId)
+                count = try await MarkdownConverter.importDevotionalsFromMarkdown(
+                    pendingMarkdownContent, moduleId: moduleId, store: WritingStore(database: database, manager: syncManager)
+                )
             default:
                 alertMessage = "Markdown import not supported for this module type"
                 showingAlert = true
@@ -1746,7 +1745,9 @@ struct ModuleManagerView: View {
                     moduleId: module.id, store: NotesStore(database: database, manager: syncManager)
                 )
             case .devotional:
-                markdown = try await Task.detached { try MarkdownConverter.exportDevotionalsToMarkdown(moduleId: module.id) }.value
+                markdown = try await MarkdownConverter.exportDevotionalsToMarkdown(
+                    moduleId: module.id, store: WritingStore(database: database, manager: syncManager)
+                )
             default:
                 alertMessage = "Markdown export not supported for this module type"
                 showingAlert = true

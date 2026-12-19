@@ -302,12 +302,7 @@ struct ContentView: View {
         guard dropFolderImport == nil, !showingDevotionalImport, deepLinkManager.moduleImports.isIdle,
               let pending = await WritingDropFolder.pendingImport(),
               dropFolderImport == nil, !showingDevotionalImport, deepLinkManager.moduleImports.isIdle else { return }
-        do {
-            try await ModuleSyncManager.shared.ensureDefaultDevotionalsModule()
-            devotionalModules = try ModuleDatabase.shared.registry.getAllModules(type: .devotional)
-        } catch {
-            devotionalModules = []
-        }
+        devotionalModules = await Self.writingDestinations()
         dropFolderImport = pending
     }
 
@@ -318,7 +313,7 @@ struct ContentView: View {
 
     @concurrent nonisolated private static func writingDestinations() async -> [Module] {
         do {
-            try await ModuleSyncManager.shared.ensureDefaultDevotionalsModule()
+            try await WritingStore.shared.ensureMyWriting()
             return try ModuleDatabase.shared.registry.getAllModules(type: .devotional)
         } catch {
             return []

@@ -175,7 +175,7 @@ final class ImportIndexMeasurementTests: XCTestCase {
     ///
     /// What this holds is the pair of claims the change rests on: a row has
     /// what it draws, and a reader opening one gets the whole writing.
-    func testTheListCarriesWhatARowDrawsAndNoMore() throws {
+    func testTheListCarriesWhatARowDrawsAndNoMore() async throws {
         let database = ModuleDatabase.shared
         let moduleID = "list-\(UUID().uuidString.prefix(6))"
         try database.saveModule(Module(
@@ -218,7 +218,8 @@ final class ImportIndexMeasurementTests: XCTestCase {
         XCTAssertNil(listed.summary)
 
         // A reader opening it gets the whole writing.
-        let opened = try XCTUnwrap(try DevotionalStorage.shared.getDevotional(id: id))
+        let row = try await WritingStore.shared.writing(id: id, in: moduleID)
+        let opened = try XCTUnwrap(row?.toDevotional())
         XCTAssertEqual(opened.footnotes?.map(\.plainText), ["A note"])
         XCTAssertEqual(opened.meta.title, "Living Hope")
     }

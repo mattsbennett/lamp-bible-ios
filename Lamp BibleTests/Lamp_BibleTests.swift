@@ -363,16 +363,12 @@ final class Lamp_BibleTests: XCTestCase {
         XCTAssertEqual(example.toDevotional()?.markdownContent, example.contentJson)
     }
 
-    func testMultiDevotionalMarkdownPreservesRichFieldsAcrossImport() throws {
+    func testMultiDevotionalMarkdownPreservesRichFieldsAcrossImport() async throws {
         let sourceID = "markdown-source-\(UUID().uuidString)"
         let targetID = "markdown-target-\(UUID().uuidString)"
-        let database = ModuleDatabase.shared
-        defer {
-            for id in [sourceID, targetID] {
-                try? database.deleteAllEntriesForModule(moduleId: id)
-                try? database.deleteModule(id: id)
-            }
-        }
+        let database = try UserModulesFixture.empty(in: self)
+        let store = WritingStore(database: database, manager: ModuleSyncManager(database: database))
+        await store.manager.initialConflictLoad?.value
         try database.saveModule(Module(
             id: sourceID, type: .devotional, name: "Writing", filePath: "writing.lamp"
         ))
@@ -396,19 +392,16 @@ final class Lamp_BibleTests: XCTestCase {
             footnotes: [DevotionalFootnote(id: "one", content: .plain("A footnote."))]
         )
         try database.saveDevotionalEntry(DevotionalEntry(from: rich, moduleId: sourceID))
-        let markdown = try MarkdownConverter.exportDevotionalsToMarkdown(moduleId: sourceID)
+        let markdown = try await MarkdownConverter.exportDevotionalsToMarkdown(moduleId: sourceID, store: store)
         XCTAssertTrue(markdown.contains("## A body heading"))
-        let individual = try XCTUnwrap(
-            MarkdownConverter.exportDevotionalsToMarkdownByEntry(moduleId: sourceID)["Morning Hope"]
-        )
+        let individual = MarkdownDevotionalConverter.devotionalToMarkdown(rich)
         XCTAssertTrue(individual.contains("series:"))
         XCTAssertTrue(individual.contains("## A body heading"))
         XCTAssertEqual(try LampPersonalMarkdownParser.devotionals(
             from: individual, filename: "Morning Hope"
         ).first?.footnotes, "[^one]: A footnote.")
-        XCTAssertEqual(try MarkdownConverter.importDevotionalsFromMarkdown(
-            markdown, moduleId: targetID
-        ), 1)
+        let count = try await MarkdownConverter.importDevotionalsFromMarkdown(markdown, moduleId: targetID, store: store)
+        XCTAssertEqual(count, 1)
         let imported = try database.read { db in
             try DevotionalEntry.filter(Column("module_id") == targetID).fetchOne(db)
         }
@@ -4299,6 +4292,7 @@ final class ModuleDatabaseWriteTests: XCTestCase {
     func testDefaultWritingCanBeSavedAfterDeletionAndReset() async throws {
         let store = try UserModulesFixture.empty(in: self)
         let manager = ModuleSyncManager(database: store)
+        let writings = WritingStore(database: store, manager: manager)
         let id = WritingCollection.id
         func reopenAndSave() async throws {
             XCTAssertNil(try store.registry.getModule(id: id))
@@ -4308,8 +4302,8 @@ final class ModuleDatabaseWriteTests: XCTestCase {
                 meta: DevotionalMeta(id: "reflection", title: "Saved", created: 100, lastModified: nil),
                 markdownContent: "A reflection."
             )
-            try await manager.saveDevotional(writing, moduleId: id, publishing: false)
-            try await manager.exportModule(id: id)
+            try await writings.saveNew(writing, moduleId: id, publishing: false)
+            try await writings.publish(moduleId: id)
             XCTAssertEqual(try store.getDevotionalEntry(id: "reflection")?.title, "Saved")
         }
         try await manager.ensureDefaultDevotionalsModule()
@@ -11853,7 +11847,7 @@ final class DevotionalOpenCategoryTests: XCTestCase {
     }
 
     /// Both importers once discarded any kind they did not know.
-    func testImportingMarkdownKeepsAKindOffTheList() throws {
+    func testImportingMarkdownKeepsAKindOffTheList() async throws {
         let markdown = """
         ---
         id: "W1"
@@ -11865,17 +11859,16 @@ final class DevotionalOpenCategoryTests: XCTestCase {
         """
         XCTAssertEqual(MarkdownDevotionalConverter.parseMarkdown(markdown)?.meta.category, "lament")
 
-        let database = ModuleDatabase.shared
+        let database = try UserModulesFixture.empty(in: self)
+        let store = WritingStore(database: database, manager: ModuleSyncManager(database: database))
+        await store.manager.initialConflictLoad?.value
         let moduleID = "open-kinds-\(UUID().uuidString)"
         try database.saveModule(Module(
             id: moduleID, type: .devotional, name: "Imported", filePath: "imported.lamp"
         ))
-        defer {
-            try? database.deleteAllEntriesForModule(moduleId: moduleID)
-            try? database.deleteModule(id: moduleID)
-        }
-        XCTAssertEqual(try MarkdownConverter.importDevotionalsFromMarkdown(markdown, moduleId: moduleID), 1)
-        XCTAssertEqual(try DevotionalStorage.shared.getUsedCategories(moduleId: moduleID), ["lament"])
+        let count = try await MarkdownConverter.importDevotionalsFromMarkdown(markdown, moduleId: moduleID, store: store)
+        XCTAssertEqual(count, 1)
+        XCTAssertEqual(try DevotionalStorage(database: database).getUsedCategories(moduleId: moduleID), ["lament"])
     }
 
     /// Filters and the offered list hold every kind in the library, each
@@ -16709,9 +16702,9 @@ final class WritingConditionalSaveTests: XCTestCase {
     /// store records it present at its own time where that is ahead of the
     /// clock: at the clock, the ledger read it as saved at the end of its
     /// second, and a deletion made in that second lost to it.
-    func testAnImportedCopyIsRecordedAtItsOwnTime() throws {
+    func testAnImportedCopyIsRecordedAtItsOwnTime() async throws {
         let (id, entry) = try writing()
-        let store = try PhoneWritingImportStore(newWritingModuleID: entry("", nil).moduleId)
+        let store = try await WritingStore.shared.importStore(newWritingsInto: entry("", nil).moduleId)
         let stamp = (Int64(now) + 600) * 1_000 + 1
         let writing = LampDevotional(
             id: id, moduleID: "personal-devotionals", moduleName: "My Writing",
@@ -16726,9 +16719,9 @@ final class WritingConditionalSaveTests: XCTestCase {
     /// A file's time past any stamp, which front matter can give in seconds,
     /// is recorded at the latest stamp rather than trapping in the
     /// conversion to milliseconds.
-    func testAnImportedCopyDatedPastAnyStampIsRecordedAtTheLatest() throws {
+    func testAnImportedCopyDatedPastAnyStampIsRecordedAtTheLatest() async throws {
         let (id, entry) = try writing()
-        let store = try PhoneWritingImportStore(newWritingModuleID: entry("", nil).moduleId)
+        let store = try await WritingStore.shared.importStore(newWritingsInto: entry("", nil).moduleId)
         let writing = LampDevotional(
             id: id, moduleID: "personal-devotionals", moduleName: "My Writing",
             title: "Imported", content: "From a file.",

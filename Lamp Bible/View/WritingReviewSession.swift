@@ -41,15 +41,17 @@ enum WritingReviewMarks {
     static let work = LampWritingReviewWork(hold: hold)
     static let saves = LampWritingReviewWork.Saves(work: work, texts: WritingReviewTexts.shared.texts)
 
+    nonisolated static func revisionReader(_ store: WritingStore) -> @Sendable (String) async -> Int? {
+        { try? await store.storedSecond(id: $0) }
+    }
+
     /// Take the texts known when the save commits. A body brought by sync
     /// since then has a different revision, even if its Markdown is the same.
     static func carry(
         _ carry: LampWritingReviewWork.Carry, for writingID: String,
         from previous: String?, to current: String, savedAs revision: Int,
         in store: LampWritingReviewStore = LibrarySyncPass.reviewStore,
-        storedRevision: @escaping @Sendable (String) -> Int? = {
-            try? ModuleDatabase.shared.getDevotionalEntry(id: $0)?.lastModified
-        },
+        storedRevision: @escaping @Sendable (String) async -> Int? = revisionReader(.shared),
         onWrite: @escaping @MainActor () -> Void = { WritingReviewMarks.marksChanged() }
     ) {
         guard let previous else { return carry.reservation.giveUp() }
@@ -59,7 +61,7 @@ enum WritingReviewMarks {
             stillStored: { _ in
                 // Core checked before the database read. Sync may have
                 // removed the file during it, so check again as on the phone.
-                guard storedRevision(writingID) == revision,
+                guard await storedRevision(writingID) == revision,
                       let url = try? store.url(writingID: writingID) else { return false }
                 return FileManager.default.fileExists(atPath: url.path)
             },

@@ -386,7 +386,7 @@ struct TipTapEditorView<Header: View>: UIViewRepresentable {
 
         var map: [String: String] = [:]
         for ref in refs {
-            if let url = DevotionalMediaStorage.shared.getMediaURL(for: ref, devotionalId: devId, moduleId: modId) {
+            if let url = WritingStore.shared.mediaURL(for: ref, writingId: devId, moduleId: modId) {
                 map[ref.id] = url.absoluteString
             }
         }

@@ -132,7 +132,7 @@ final class PresentationDeckSyncTests: XCTestCase {
             ),
             moduleId: moduleID
         ))
-        XCTAssertTrue(try DevotionalStorage.shared.getAllWritingIDs().contains(writingID.uppercased()))
+        XCTAssertTrue(try ModuleDatabase.shared.getAllWritingIDs().contains(writingID.uppercased()))
     }
 
     func testArchivePullStoresPublishedDecks() async throws {

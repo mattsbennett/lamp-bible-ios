@@ -41,6 +41,134 @@ final class XcodeProjectSourcesTests: XCTestCase {
         return try String(contentsOf: file, encoding: .utf8)
     }
 
+    private func writingBypasses(_ code: String) throws -> [String] {
+        let patterns = [
+            #"\.\s*(?:saveDevotionalEntry|saveHeldDevotionalEntry|saveKeptCopyEntry|saveNewDevotionalEntry|deleteDevotionalEntry|getDevotionalEntry|importDevotionalEntries|getAllWritingIDs|getAllWritingTitles|noteWritingDeletedHere|recordWritingDeletion)\s*\("#,
+            #"\bDevotionalEntry\s*\.\s*(?:fetch\w*|filter|all|order|select|deleteOne|deleteAll|exists|updateAll|find|matching|limit)\b"#,
+            #"(?i:\b(?:FROM|JOIN|INTO|UPDATE)\s+["\x60\[]?devotional_entries\b|devotional_entries_fts)"#,
+            #"\bDevotionalStorage\s*(?:\.\s*shared\b|\()"#,
+            #"\bPhoneWritingImportStore\s*\("#,
+            #"\bDevotionalMediaStorage\s*\.\s*shared\b"#,
+            #"\bDevotionalMediaStorage\s*\(\s*writingDocuments\s*:"#,
+            #"\bensureDefaultDevotionalsModule\s*\("#,
+            #"\b(?:removePendingModuleConflict|pendingModuleConflictExists)\s*\(\s*(?:moduleId\s*:[^,]+,\s*)?type\s*:\s*\.\s*devotional\b"#,
+            #"\bfirstPendingModuleConflicts\s*\(\s*type\s*:\s*\.\s*devotional\b"#,
+            #"\bDevotionalConflict\s*\.\s*self\b"#,
+            #"\b(?:saveDevotionalChoice|oldWritingConflicts|resolveOldWritingConflict)\s*\("#,
+            #"\bwritePersonal\s*\(\s*\.\s*devotional\b"#,
+        ]
+        var matches = try capture(patterns.joined(separator: "|"), in: code).map { $0[0] }
+        // GRDB's instance methods are shared by every record. Recognize
+        // explicit types and constructors, without guessing from a name alone.
+        if code.contains("DevotionalEntry") {
+            let write = #"\s*\.\s*(?:insert|save|update|upsert|delete)\s*\(\s*db\b"#
+            // Other functions in the same file reuse names like "entry"
+            // for highlights and generic records.
+            let functions = code.replacingOccurrences(of: #"\bfunc\s+"#, with: "func ", options: .regularExpression)
+            for scope in functions.components(separatedBy: "func ") where scope.contains("DevotionalEntry") {
+                let bindings = try capture(#"\b(\w+)\s*(?::|=)\s*DevotionalEntry\b"#, in: scope)
+                let receivers = Set(bindings.map { $0[1] })
+                let calls = try capture(#"\b(\w+)"# + write, in: scope)
+                matches += calls.filter { receivers.contains($0[1]) }.map { $0[0] }
+            }
+            matches += try capture(#"\bDevotionalEntry\s*\((?:[^()]|\([^()]*\))*\)"# + write, in: code).map { $0[0] }
+        }
+        return matches.map { $0.filter { !$0.isWhitespace } }
+    }
+
+    func testWritingGuardCatchesBypasses() throws {
+        let samples = [
+            ".saveDevotionalEntry(", ".saveHeldDevotionalEntry(", ".saveKeptCopyEntry(", ".saveNewDevotionalEntry(",
+            ".deleteDevotionalEntry(", ".getDevotionalEntry(", ".importDevotionalEntries(", ".getAllWritingIDs(",
+            ".getAllWritingTitles(", ".noteWritingDeletedHere(", ".recordWritingDeletion(",
+            "DevotionalEntry.fetchOne", "DevotionalEntry\n.filter", "DevotionalEntry.all", "DevotionalEntry.order",
+            "DevotionalEntry.select", "DevotionalEntry.deleteOne", "DevotionalEntry.deleteAll", "DevotionalEntry.exists",
+            "DevotionalEntry.updateAll", "DevotionalEntry.find", "DevotionalEntry.matching", "DevotionalEntry.limit",
+            "removePendingModuleConflict(moduleId: id, type: .devotional",
+            "pendingModuleConflictExists(moduleId: id,\n type: .devotional",
+            "DevotionalMediaStorage(writingDocuments: root)", "ensureDefaultDevotionalsModule(",
+            "let entry = DevotionalEntry(from: item, moduleId: id)\ntry database.write { db in try entry.insert(db) }",
+            "func write(_ item: DevotionalEntry) { try database.write { db in try item.save(db) } }",
+            "var d: DevotionalEntry = value\ntry d.update(db)",
+            "try DevotionalEntry(from: item, moduleId: id).upsert(db)",
+            "let copy = DevotionalEntry()\ntry copy.delete(db)",
+            "\"from\n devotional_entries\"", "JOIN devotional_entries", "INTO devotional_entries",
+            "UPDATE devotional_entries", "devotional_entries_fts", "DevotionalStorage.shared", "DevotionalStorage(",
+            "PhoneWritingImportStore(", "DevotionalMediaStorage.shared", "firstPendingModuleConflicts(type: .devotional",
+            "oldWritingConflicts(", "resolveOldWritingConflict(",
+            "DevotionalConflict.self", "saveDevotionalChoice(", "writePersonal(.devotional",
+        ]
+        for sample in samples {
+            XCTAssertEqual(try writingBypasses(sample).count, 1, sample)
+        }
+    }
+
+    func testWritingGuardDistinguishesSameNameInOtherFunctions() throws {
+        XCTAssertEqual(try writingBypasses("""
+            func read(_ entry: DevotionalEntry) { print(entry.id) }
+            func save(_ entry: Highlight) { try database.write { db in try entry.insert(db) } }
+            """), [])
+    }
+
+    // Swift 5 in the app already sends nonisolated async calls off main.
+    // The runtime probe alone can't detect losing the explicit guarantee.
+    func testWritingWritesExplicitlyLeaveTheCaller() throws {
+        let file = repositoryRoot.appendingPathComponent("Lamp Bible/Data/WritingStore.swift")
+        let code = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
+        for name in [
+            "writing", "held", "storedSecond", "titles", "list", "all", "usedCategories", "ensureMyWriting",
+            "saveHeld", "saveKeptCopy", "saveNew", "delete", "publish", "reset", "importStore", "resolve", "conflicts",
+        ] {
+            let declaration = #"@concurrent\s+nonisolated\s+func\s+\#(name)\s*\("#
+            XCTAssertEqual(try capture(declaration, in: code).count, 1, name)
+        }
+    }
+
+    func testOnlyWritingStoreBuildsTheImportStore() throws {
+        for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
+            let code = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
+            let calls = try capture(#"\bPhoneWritingImportStore\s*(?:\.\s*init\s*)?\("#, in: code)
+            XCTAssertEqual(calls.count, file.lastPathComponent == "WritingStore.swift" ? 1 : 0, file.path)
+        }
+    }
+
+    func testWritingStaysBehindTheStore() throws {
+        let allowed = Set([
+            "ModuleDatabase", "ModuleModels", "DevotionalModels", "DevotionalStorage", "DevotionalMediaStorage",
+            "ModuleSearch", "LibraryConversion", "PersonalConversionDryRun", "Sync/PersonalConversionPreflight",
+            "Sync/LibraryConversionPreflight", "Sync/LibrarySyncPass", "Sync/SyncableEntry", "Sync/SyncTypes",
+        ].map { "Lamp Bible/Data/\($0).swift" })
+        var sites: [String] = []
+        for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
+            let path = String(file.resolvingSymlinksInPath().path.dropFirst(repositoryRoot.path.count + 1))
+            if allowed.contains(path) { continue }
+            var code = try strippingTrivia(String(contentsOf: file, encoding: .utf8), keepingStrings: true)
+            switch path {
+            case "Lamp Bible/Data/WritingStore.swift":
+                XCTAssertEqual(try capture(#"LampLibrary|phone\s*\.\s*library|LampSync"#, in: code).count, 0)
+                continue
+            case "Lamp Bible/Data/WritingImporter.swift":
+                code = code.replacingOccurrences(
+                    of: #"(?ms)^final class PhoneWritingImportStore\b.*?^\}"#, with: "", options: .regularExpression
+                )
+            case "Lamp Bible/Data/ModuleSyncManager.swift":
+                let names = [
+                    "importDevotionalModuleFromSQLite", "exportDevotionalModuleToSQLite", "devotionalMediaItems",
+                    "downloadDevotionalMedia", "dropSettledPendingConflicts", "saveDevotionalChoice", "exportModule",
+                    "ensureDefaultDevotionalsModule", "oldWritingConflicts", "resolveOldWritingConflict",
+                ].joined(separator: "|")
+                code = code.replacingOccurrences(
+                    of: #"(?ms)^    [^\n]*?\bfunc (?:\#(names))\s*\(.*?^    \}"#,
+                    with: "", options: .regularExpression
+                )
+            default: break
+            }
+            sites += try writingBypasses(code).map { "\(path):\($0)" }
+        }
+        let remaining: [String] = []
+        XCTAssertEqual(sites.sorted(), remaining.sorted())
+    }
+
     private func notesBypasses(_ code: String) throws -> [String] {
         let patterns = [
             #"\.\s*(?:saveNoteEntry|saveImportedNoteEntry|deleteNoteEntry|getNoteEntry|saveChapterNotes|getNotesForChapter|getNotesForVerse|getAllNotesForBook|getBookNumbersWithNotes)\s*\("#,
@@ -79,10 +207,10 @@ final class XcodeProjectSourcesTests: XCTestCase {
                     of: #"(?ms)^    [^\n]*?\bfunc (?:\#(names))\s*\(.*?^    \}"#,
                     with: "", options: .regularExpression
                 )
-            case "Lamp Bible/View/ModuleManagerView.swift":
-                let writing = #"if\s+module\.type\s*==\s*\.devotional\s*\{\s*try\s+database\.resetPersonalModule\s*\("#
-                XCTAssertEqual(try capture(writing, in: code).count, 1)
-                code = code.replacingOccurrences(of: writing, with: "", options: .regularExpression)
+            case "Lamp Bible/Data/WritingStore.swift":
+                code = code.replacingOccurrences(
+                    of: #"try\s+database\.resetPersonalModule\(moduleId: moduleId\)"#, with: "", options: .regularExpression
+                )
             default: break
             }
             XCTAssertEqual(try notesBypasses(code), [], path)
@@ -234,7 +362,8 @@ final class XcodeProjectSourcesTests: XCTestCase {
         let file = repositoryRoot.appendingPathComponent("Lamp Bible/Data/ModuleSyncManager.swift")
         let code = try strippingTrivia(String(contentsOf: file, encoding: .utf8), keepingStrings: true)
         let start = try XCTUnwrap(code.range(of: "class ModuleSyncManager:")).lowerBound
-        for name in ["init", "resolveConflict", "resolveAllConflicts", "reloadPendingModuleConflicts"] {
+        for name in ["init", "resolveConflict", "resolveAllConflicts", "reloadPendingModuleConflicts",
+                     "resolveDevotionalConflict", "resolveAllDevotionalConflicts"] {
             let declaration = name == "init" ? name : "func\\s+\(name)"
             let pattern = #"(?ms)^    (?:[@\w]+ +)*\#(declaration)\s*\(.*?^    \}"#
             let bodies = try capture(pattern, in: String(code[start...]))
@@ -917,6 +1046,12 @@ final class XcodeProjectSourcesTests: XCTestCase {
             try allow("private static func deleteRecordingHighlights", [
                 "entry.delete(db", "recordPersonalDeletion(db, .highlight"
             ], kind: ".highlights")
+            try allow("static func saveNewDevotionalEntry", [
+                "LampPersonalLedgerStore.saveHeld(\n            db, .devotional", "dated.save(db"
+            ], after: "try requireUnclaimed(.devotional, in: db)", kind: ".devotional")
+            try allow("static func removePendingModuleConflict", [
+                "DELETE FROM sync_pending_module_conflicts"
+            ], after: "try requireUnclaimed(type, in: db)", kind: "type")
             try allow("static func recordWritingDeletion", [
                 "LampPersonalLedgerStore.recordDeletion(\n            db, .devotional"
             ], after: "try requireUnclaimed(.devotional, in: db)", kind: ".devotional")
@@ -1729,7 +1864,9 @@ final class XcodeProjectSourcesTests: XCTestCase {
         let compiled = try compiledFiles(in: try projectFile())
         XCTAssertGreaterThan(try XCTUnwrap(compiled["Lamp Bible"]).count, 50)
         XCTAssertTrue(try XCTUnwrap(compiled["Lamp Bible"]).contains("NotesStore.swift"))
+        XCTAssertTrue(try XCTUnwrap(compiled["Lamp Bible"]).contains("WritingStore.swift"))
         XCTAssertTrue(try XCTUnwrap(compiled["Lamp BibleTests"]).contains("NotesStoreTests.swift"))
+        XCTAssertTrue(try XCTUnwrap(compiled["Lamp BibleTests"]).contains("WritingStoreTests.swift"))
         XCTAssertGreaterThan(try swiftFileNames(under: "Lamp Bible").count, 50)
         XCTAssertEqual(Set(compiled.keys), [
             "Lamp Bible", "Lamp BibleTests", "Lamp BibleUITests", "LampBibleWidgetExtension",

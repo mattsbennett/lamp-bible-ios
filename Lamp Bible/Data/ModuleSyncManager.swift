@@ -186,9 +186,11 @@ class ModuleSyncManager: ObservableObject {
 
     private let now: @Sendable () -> Date
 
+    private var writingStore: WritingStore { WritingStore(database: database, manager: self) }
     private var notesStore: NotesStore { NotesStore(database: database, manager: self) }
     private(set) var initialConflictLoad: Task<Void, Never>?
     @MainActor private(set) var conflictTask: Task<Void, Error>?
+    @MainActor private var resolvingWritings: [LampExactID: Set<LampExactID>] = [:]
     @MainActor private var resolving: [LampExactID: Set<LampExactID>] = [:]
 
     init(database source: ModuleDatabase, now: @escaping @Sendable () -> Date = { Date() }) {
@@ -237,10 +239,10 @@ class ModuleSyncManager: ObservableObject {
         do {
             notes = .success(try await notesStore.conflicts(droppingSettled: dropsSettledConflicts))
         } catch { notes = .failure(error) }
-        let devotionals = Result {
-            if dropsSettledConflicts { try dropSettledPendingConflicts(.devotional) }
-            return try database.firstPendingModuleConflicts(type: .devotional, as: DevotionalConflict.self)
-        }
+        let devotionals: Result<(moduleId: String, conflicts: [DevotionalConflict])?, Error>
+        do {
+            devotionals = .success(try await writingStore.conflicts(droppingSettled: dropsSettledConflicts))
+        } catch { devotionals = .failure(error) }
         await MainActor.run {
             if case .success(let list) = notes {
                 self.conflictModuleId = list?.moduleId
@@ -250,7 +252,8 @@ class ModuleSyncManager: ObservableObject {
             }
             if case .success(let list) = devotionals {
                 self.devotionalConflictModuleId = list?.moduleId
-                self.pendingDevotionalConflicts = list?.conflicts ?? []
+                let hidden = list.flatMap { resolvingWritings[LampExactID($0.moduleId)] }
+                self.pendingDevotionalConflicts = list?.conflicts.filter { hidden?.contains(LampExactID($0.id)) != true } ?? []
             }
             if !restoredConflicts { restoredConflicts = true }
         }
@@ -2265,34 +2268,71 @@ class ModuleSyncManager: ObservableObject {
 
     // MARK: - Devotional Conflict Resolution
 
-    /// Resolve a devotional conflict with user's choice
-    func resolveDevotionalConflict(_ conflict: DevotionalConflict, resolution: DevotionalConflictResolution) {
-        guard let moduleId = devotionalConflictModuleId else { return }
+    func oldWritingConflicts(droppingSettled: Bool) throws -> (moduleId: String, conflicts: [DevotionalConflict])? {
+        if droppingSettled && dropsSettledConflicts { try dropSettledPendingConflicts(.devotional) }
+        return try database.firstPendingModuleConflicts(type: .devotional, as: DevotionalConflict.self)
+    }
 
-        do {
-            guard try database.pendingModuleConflictExists(
-                moduleId: moduleId, type: .devotional, key: conflict.id
-            ) else { return }
-            try saveDevotionalChoice(conflict, resolution: resolution, moduleId: moduleId)
+    /// True only when this choice settled the last conflict in its module.
+    func resolveOldWritingConflict(
+        _ conflict: DevotionalConflict, in moduleId: String, keeping choice: DevotionalConflictResolution
+    ) throws -> Bool {
+        try database.writePersonal(.devotional) { db in
+            guard let payload = try Data.fetchOne(db, sql: """
+                SELECT payload FROM sync_pending_module_conflicts
+                WHERE module_id = ? AND type = ? AND entry_key = ?
+                """, arguments: [moduleId, ModuleType.devotional.rawValue, conflict.id])
+            else { return false }
 
-            let hasMore = try database.removePendingModuleConflict(
-                moduleId: moduleId,
-                type: .devotional,
-                key: conflict.id
+            // A pass can replace the pair under the same key while the choice
+            // waits. Compare every field by bytes, independent of JSON key order.
+            let pending = try JSONDecoder().decode(DevotionalConflict.self, from: payload)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            guard try encoder.encode(pending) == encoder.encode(conflict) else { return false }
+
+            try saveDevotionalChoice(conflict, resolution: choice, moduleId: moduleId, in: db)
+            return try !ModuleDatabase.removePendingModuleConflict(
+                moduleId: moduleId, type: .devotional, key: conflict.id, in: db
             )
-            Task {
-                do { try await reloadPendingModuleConflicts() }
-                catch { print("[Sync] Failed to reload conflicts: \(error)") }
-            }
+        }
+    }
 
-            if !hasMore {
-                Task {
-                    do { try await exportModule(id: moduleId) }
-                    catch { print("[DevotionalSync] Failed to export resolved conflict: \(error)") }
-                }
+    @MainActor
+    func resolveDevotionalConflict(_ conflict: DevotionalConflict, resolution: DevotionalConflictResolution) {
+        guard let moduleId = devotionalConflictModuleId,
+              let index = pendingDevotionalConflicts.firstIndex(where: { LampExactID.same($0.id, conflict.id) })
+        else { return }
+        let module = LampExactID(moduleId), key = LampExactID(conflict.id)
+        resolvingWritings[module, default: []].insert(key)
+        pendingDevotionalConflicts.remove(at: index)
+
+        enqueueConflictWork { [self] in
+            var last: Bool?
+            do {
+                last = try await writingStore.resolve(conflict, in: moduleId, keeping: resolution)
+            } catch {
+                print("[DevotionalSync] Failed to resolve conflict: \(error)")
             }
-        } catch {
-            print("[DevotionalSync] Failed to resolve conflict: \(error)")
+            resolvingWritings[module]?.remove(key)
+            if resolvingWritings[module]?.isEmpty == true { resolvingWritings[module] = nil }
+            do {
+                try await loadConflicts()
+            } catch {
+                // A refusal can also prevent the reload (e.g. a claim).
+                if last == nil, LampExactID.same(devotionalConflictModuleId, moduleId),
+                   !pendingDevotionalConflicts.contains(where: { LampExactID.same($0.id, conflict.id) }) {
+                    // Resolve All removes every row at index zero. Restore
+                    // in the same binary key order as the pending list.
+                    let place = pendingDevotionalConflicts.firstIndex { key < LampExactID($0.id) }
+                    pendingDevotionalConflicts.insert(conflict, at: place ?? pendingDevotionalConflicts.endIndex)
+                }
+                print("[DevotionalSync] Failed to reload conflicts: \(error)")
+            }
+            if last == true {
+                do { try await writingStore.publish(moduleId: moduleId) }
+                catch { print("[DevotionalSync] Failed to export resolved conflict: \(error)") }
+            }
         }
     }
 
@@ -2304,35 +2344,44 @@ class ModuleSyncManager: ObservableObject {
     func saveDevotionalChoice(
         _ conflict: DevotionalConflict, resolution: DevotionalConflictResolution, moduleId: String
     ) throws {
+        try database.writePersonal(.devotional) { db in
+            try saveDevotionalChoice(conflict, resolution: resolution, moduleId: moduleId, in: db)
+        }
+    }
+
+    private func saveDevotionalChoice(
+        _ conflict: DevotionalConflict, resolution: DevotionalConflictResolution, moduleId: String, in db: Database
+    ) throws {
         let bothCopies = [conflict.localEntry.meta.lastModified, conflict.cloudEntry.meta.lastModified]
             .compactMap { $0 }.max()
         switch resolution {
         case .keepLocal:
-            guard let entry = try database.read({ db in
-                try DevotionalEntry.fetchOne(db, key: conflict.id)
-            }) else { throw ModuleSyncError.moduleNotFound(conflict.id) }
-            _ = try database.saveNewDevotionalEntry(entry, datedAfter: bothCopies)
+            guard let entry = try DevotionalEntry.fetchOne(db, key: conflict.id) else {
+                throw ModuleSyncError.moduleNotFound(conflict.id)
+            }
+            _ = try ModuleDatabase.saveNewDevotionalEntry(entry, datedAfter: bothCopies, in: db)
 
         case .keepCloud:
             // Replace local with cloud version
             let entry = DevotionalEntry(from: conflict.cloudEntry, moduleId: moduleId)
-            _ = try database.saveNewDevotionalEntry(entry, datedAfter: bothCopies)
+            _ = try ModuleDatabase.saveNewDevotionalEntry(entry, datedAfter: bothCopies, in: db)
 
         case .keepBoth:
-            guard let localEntry = try database.read({ db in
-                try DevotionalEntry.fetchOne(db, key: conflict.id)
-            }) else { throw ModuleSyncError.moduleNotFound(conflict.id) }
-            _ = try database.saveNewDevotionalEntry(localEntry, datedAfter: bothCopies)
+            guard let localEntry = try DevotionalEntry.fetchOne(db, key: conflict.id) else {
+                throw ModuleSyncError.moduleNotFound(conflict.id)
+            }
+            _ = try ModuleDatabase.saveNewDevotionalEntry(localEntry, datedAfter: bothCopies, in: db)
             // Keep local, add cloud as new entry with modified ID.
             var cloudDevotional = conflict.cloudEntry
             cloudDevotional.meta.id = UUID().uuidString
             cloudDevotional.meta.title = "[From other device] \(conflict.cloudEntry.meta.title)"
             let entry = DevotionalEntry(from: cloudDevotional, moduleId: moduleId)
-            _ = try database.saveNewDevotionalEntry(entry)
+            _ = try ModuleDatabase.saveNewDevotionalEntry(entry, in: db)
         }
     }
 
     /// Resolve all devotional conflicts with the same choice
+    @MainActor
     func resolveAllDevotionalConflicts(resolution: DevotionalConflictResolution) {
         let conflicts = pendingDevotionalConflicts
         for conflict in conflicts {
@@ -2667,65 +2716,6 @@ class ModuleSyncManager: ObservableObject {
                 createdAt: Int(Date().timeIntervalSince1970)
             ))
         }
-    }
-
-    // MARK: - Save Devotional Entry (with auto-export)
-
-    /// Saves a writing made here that no editor held (a new one, or a copy)
-    /// and exports it. Returns the second it was stored as: after any copy
-    /// stored and any deletion, as core dates a save. `publishing` false
-    /// leaves the collection unpublished, for a test.
-    @discardableResult
-    func saveDevotional(_ devotional: Devotional, moduleId: String, publishing: Bool = true) async throws -> Int {
-        let saved = try database.saveNewDevotionalEntry(DevotionalEntry(from: devotional, moduleId: moduleId))
-        if publishing { exportInBackground(moduleId) }
-        return saved
-    }
-
-    /// Saves edits kept beside a newer version over the copy they were kept
-    /// as (`ModuleDatabase.saveKeptCopyEntry`), and exports it. Nil, having
-    /// written nothing, where that copy changed or went since.
-    func saveKeptCopy(
-        _ devotional: Devotional, moduleId: String, over second: Int, publishing: Bool = true
-    ) async throws -> Int? {
-        let stored = try database.saveKeptCopyEntry(DevotionalEntry(from: devotional, moduleId: moduleId), over: second)
-        if stored != nil, publishing { exportInBackground(moduleId) }
-        return stored
-    }
-
-    /// Saves an edit of a writing an editor holds, over the copy stored at
-    /// `base`, checked and written in one transaction
-    /// (`ModuleDatabase.saveHeldDevotionalEntry`), and exports it when
-    /// anything was written.
-    func saveHeldDevotional(
-        _ devotional: Devotional, moduleId: String, over base: Int?
-    ) async throws -> ModuleDatabase.HeldWritingSave {
-        let outcome = try database.saveHeldDevotionalEntry(
-            DevotionalEntry(from: devotional, moduleId: moduleId), over: base
-        )
-        switch outcome {
-        case .saved, .putBack: exportInBackground(moduleId)
-        case .newer, .notStored: break
-        }
-        return outcome
-    }
-
-    /// The module's file written again, in a detached task, so it finishes
-    /// even if the caller is cancelled.
-    private func exportInBackground(_ moduleId: String) {
-        Task.detached {
-            do {
-                try await self.exportModule(id: moduleId)
-            } catch {
-                print("[ModuleSyncManager] Background export failed: \(error)")
-            }
-        }
-    }
-
-    /// Delete a devotional entry and export to iCloud
-    func deleteDevotional(id: String, moduleId: String, copySavedAt: Int? = nil) async throws {
-        try database.deleteDevotionalEntry(id: id, copySavedAt: copySavedAt)
-        try await exportModule(id: moduleId)
     }
 
     // MARK: - Zlib Decompression

@@ -368,6 +368,15 @@ struct DeckLibraryView: View {
 
     // MARK: - Actions
 
+    @concurrent nonisolated static func listing(
+        _ decks: PresentationDeckStorage, store: WritingStore
+    ) async -> (entries: [PresentationDeckEntry], titles: [String: String]?) {
+        let titles = try? await store.titles()
+        // Unable to read the writings, list every deck rather than hide one.
+        let entries = titles.map { decks.listedEntries(writingIDs: Set($0.keys)) } ?? decks.entries()
+        return (entries, titles)
+    }
+
     /// Reads and decodes every deck file, so off the main actor, as the
     /// writing views already read the decks. A read that a later one
     /// overtakes drops its result, so a removed deck can't come back.
@@ -376,9 +385,7 @@ struct DeckLibraryView: View {
         let generation = loadGeneration
         let (loaded, listed, large) = await Task.detached(priority: .userInitiated) {
             let decks = PresentationDeckStorage.shared
-            let titles = try? DevotionalStorage.shared.getAllWritingTitles()
-            // Unable to read the writings, list every deck rather than hide one.
-            let entries = titles.map { decks.listedEntries(writingIDs: Set($0.keys)) } ?? decks.entries()
+            let (entries, titles) = await Self.listing(decks, store: .shared)
             // Dated by the file date the listing already read.
             let shelf = LampPresentationShelf(decks: entries.map { entry in
                 LampPresentationShelf.Deck(entry.deck, modified: entry.modifiedAt ?? .distantPast) {

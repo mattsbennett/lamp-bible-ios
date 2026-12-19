@@ -96,9 +96,11 @@ final class PersonalWriteClaimTests: XCTestCase {
         refused(.notes, try store.removePendingModuleConflict(moduleId: "notes", type: .notes, key: conflict.id))
     }
 
-    func testWritingsHeldCopiesPictureImportUndoAndConflict() throws {
+    func testWritingsHeldCopiesPictureImportUndoAndConflict() async throws {
         let (store, _) = try UserModulesFixture.personal(in: self)
-        let importer = try PhoneWritingImportStore(database: store, newWritingModuleID: "journal")
+        let manager = ModuleSyncManager(database: store)
+        await manager.initialConflictLoad?.value
+        let importer = try await WritingStore(database: store, manager: manager).importStore(newWritingsInto: "journal")
         let writing = try XCTUnwrap(importer.importableWritings().first { $0.id == "evening" })
         var entry = try XCTUnwrap(store.getDevotionalEntry(id: "evening"))
         let second = try XCTUnwrap(entry.lastModified)

@@ -6,6 +6,7 @@
 //
 
 import LampCore
+import os
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -18,6 +19,8 @@ struct DevotionalPickerView: View {
     var onBack: (() -> Void)?
 
     // State
+    @State private var openError: String?
+    @State private var opening: Task<Void, Never>?
     @State private var selectedModuleId: String = ""
     @State private var devotionals: [Devotional] = []
     @State private var searchText: String = ""
@@ -39,7 +42,7 @@ struct DevotionalPickerView: View {
     @State private var pendingImportURL: URL? = nil
     /// Markdown files or a folder, planned and waiting to be chosen from.
     @State private var pendingWritingImport: PendingWritingImport? = nil
-    @State private var importToast: LampToast? = nil
+    @State private var writingToast: LampToast? = nil
     @State private var devotionalModules: [Module] = []
     @State private var selectedImportModuleId: String = ""
     @State private var lastLoadedModuleId: String = ""
@@ -60,12 +63,12 @@ struct DevotionalPickerView: View {
     /// A module's name as the library shows it. The default module was
     /// created as "My Devotionals"; what it holds is all the person's
     /// writing, of which a devotional is one kind.
-    static func displayName(of module: Module?) -> String {
+    nonisolated static func displayName(of module: Module?) -> String {
         guard let module else { return "Writing" }
         return displayName(ofModuleNamed: module.name)
     }
 
-    static func displayName(ofModuleNamed name: String) -> String {
+    nonisolated static func displayName(ofModuleNamed name: String) -> String {
         name == "My Devotionals" ? "My Writing" : name
     }
 
@@ -245,6 +248,8 @@ struct DevotionalPickerView: View {
                 }
             }
         }
+        .onDisappear { opening?.cancel() }
+        .onChange(of: selectedModuleId) { opening?.cancel() }
         .sheet(isPresented: $showingNewDevotional) {
             DevotionalEditorSheet(moduleId: selectedModuleId) { newDevotional in
                 loadDevotionals()
@@ -302,11 +307,12 @@ struct DevotionalPickerView: View {
                 }
             )
         }
-        .lampToast($importToast)
+        .lampToast($writingToast)
         // A writing put back is listed again; the app says so.
         .onReceive(NotificationCenter.default.publisher(for: .writingPutBack)) { _ in
             loadDevotionals()
         }
+        .writingOpenAlert($openError)
         .alert("Import Error", isPresented: $showingImportError) {
             Button("OK") { }
         } message: {
@@ -448,7 +454,7 @@ struct DevotionalPickerView: View {
             do {
                 let result = try await WritingImporter.apply(pending, selecting: itemIDs, into: moduleID)
                 let summary = WritingImporter.summary(of: result)
-                importToast = LampToast(title: summary.title, message: summary.message)
+                writingToast = LampToast(title: summary.title, message: summary.message)
                 if selectedModuleId != moduleID,
                    result.imported.contains(where: { $0.action == .create }) {
                     selectedModuleId = moduleID
@@ -710,7 +716,12 @@ struct DevotionalPickerView: View {
                         if let onSelect = onSelect {
                             // When used with onSelect callback (e.g., in ToolPanel)
                             Button {
-                                onSelect(whole(devotional))
+                                opening?.cancel()
+                                let moduleId = selectedModuleId
+                                opening = Task {
+                                    await Self.open(devotional, in: moduleId, missing: writingMissing,
+                                                    failed: { openError = $0.localizedDescription }, show: onSelect)
+                                }
                             } label: {
                                 DevotionalListRow(devotional: devotional, hasSlides: hasSlides(devotional))
                             }
@@ -721,19 +732,10 @@ struct DevotionalPickerView: View {
                             // its own disclosure mark in its own colour.
                             ZStack {
                                 NavigationLink {
-                                    // Built on the push, not with the row:
-                                    // the writing view's init converts and
-                                    // re-encodes the writing.
-                                    DeferredDestination {
-                                        DevotionalView(
-                                            devotional: whole(devotional),
-                                            moduleId: selectedModuleId,
-                                            initialMode: .read,
-                                            onBack: {
-                                                loadDevotionals()
-                                            }
-                                        )
+                                    WritingDestination(row: devotional, moduleId: selectedModuleId, missing: writingMissing) {
+                                        loadDevotionals()
                                     }
+                                    .id(devotional.meta.id)
                                 } label: {
                                     EmptyView()
                                 }
@@ -783,18 +785,30 @@ struct DevotionalPickerView: View {
 
     // MARK: - Actions
 
-    /// The whole writing, for a reader opening it.
-    ///
-    /// The list carries what a row draws and no more — no footnotes, media,
-    /// summary or key scriptures — so a writing on its way to the reader is
-    /// fetched by id. One row, read where the push is already deferred
-    /// because the writing view's init converts and re-encodes
-    /// (`lamp-bible-core/Documentation/ScalabilityPlan.md`, 3b).
-    ///
-    /// The list's own copy is the fallback: a writing deleted from under the
-    /// list opens as the list last saw it rather than not at all.
-    private func whole(_ devotional: Devotional) -> Devotional {
-        (try? DevotionalStorage.shared.getDevotional(id: devotional.meta.id)) ?? devotional
+    private func writingMissing() {
+        loadDevotionals()
+        writingToast = LampToast(title: "This writing is no longer here.", systemImage: "info.circle")
+    }
+
+    /// Only a complete writing can safely be edited. A list row omits
+    /// footnotes, media, summary and key scriptures.
+    static func open(
+        _ row: Devotional, in moduleId: String, store: WritingStore = .shared,
+        missing: () -> Void, failed: (Error) -> Void, show: (Devotional) -> Void
+    ) async {
+        let start = DispatchTime.now().uptimeNanoseconds
+        do {
+            let entry = try await store.writing(id: row.meta.id, in: moduleId)
+            guard !Task.isCancelled else { return }
+            guard let entry else { return missing() }
+            guard let whole = entry.toDevotional() else { return failed(CocoaError(.fileReadCorruptFile)) }
+            let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+            WritingStore.logger.notice("WRITING OPEN store=legacy ms=\(ms, format: .fixed(precision: 2), privacy: .public)")
+            show(whole)
+        } catch {
+            guard !Task.isCancelled else { return }
+            failed(error)
+        }
     }
 
     private func hasSlides(_ devotional: Devotional) -> Bool {
@@ -832,7 +846,7 @@ struct DevotionalPickerView: View {
             }
             do {
                 // Ensure the default devotionals module exists
-                try await ModuleSyncManager.shared.ensureDefaultDevotionalsModule()
+                try await WritingStore.shared.ensureMyWriting()
 
                 let loaded = try await Task.detached(priority: .userInitiated) {
                     let modules = try ModuleDatabase.shared.registry.getAllModules(type: .devotional)
@@ -840,18 +854,13 @@ struct DevotionalPickerView: View {
                     let moduleId = modules.contains(where: { $0.id == requestedModuleId })
                         ? requestedModuleId
                         : (modules.first?.id ?? WritingCollection.id)
+                    let list = try await WritingStore.shared.list(moduleId: moduleId, sort: sort)
                     return LoadedWritings(
                         modules: modules,
                         moduleId: moduleId,
-                        // The list, not the whole writings: a row draws the
-                        // meta and an excerpt, and parsing every body to
-                        // find that was the cost item 3b names. A reader
-                        // opening one fetches it whole by id, below.
-                        devotionals: try DevotionalStorage.shared.getDevotionalsForList(
-                            moduleId: moduleId, sort: sort
-                        ),
-                        tags: try DevotionalStorage.shared.getAllTags(moduleId: moduleId),
-                        categories: try DevotionalStorage.shared.getUsedCategories(moduleId: moduleId)
+                        devotionals: list.writings,
+                        tags: list.tags,
+                        categories: list.categories
                     )
                 }.value
 
@@ -876,7 +885,7 @@ struct DevotionalPickerView: View {
         Task {
             for devotional in toDelete {
                 do {
-                    try await ModuleSyncManager.shared.deleteDevotional(
+                    try await WritingStore.shared.delete(
                         id: devotional.meta.id, moduleId: moduleId, copySavedAt: devotional.meta.lastModified
                     )
                 } catch {
@@ -1296,7 +1305,7 @@ struct DevotionalEditorSheet: View {
         // Use Task to call async save and export to iCloud
         Task {
             do {
-                try await ModuleSyncManager.shared.saveDevotional(devotional, moduleId: moduleId)
+                try await WritingStore.shared.saveNew(devotional, moduleId: moduleId)
                 await MainActor.run {
                     onSave(devotional)
                     dismiss()
@@ -1371,9 +1380,7 @@ struct DevotionalCategoryField: View {
         .task {
             // Every writing's category in the library, so read off the main
             // actor; the suggestions show meanwhile.
-            let used = await Task.detached(priority: .userInitiated) {
-                (try? DevotionalStorage.shared.getUsedCategories()) ?? []
-            }.value
+            let used = (try? await WritingStore.shared.usedCategories()) ?? []
             offered = LampWritingCategory.offered(forLibraryHolding: used)
         }
     }
@@ -1385,16 +1392,43 @@ struct DevotionalCategoryField: View {
     DevotionalPickerView(isFullScreen: true)
 }
 
-/// A navigation destination built when it is shown rather than when the link
-/// is: a `NavigationLink` makes its destination with every render of the row.
-private struct DeferredDestination<Content: View>: View {
-    let content: () -> Content
+/// Build the editor only after the read completes. Saving a list row
+/// while the read is in flight would drop its summary, footnotes and media.
+private struct WritingDestination: View {
+    let row: Devotional
+    let moduleId: String
+    let missing: () -> Void
+    let onBack: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var openError: String?
+    @State private var whole: Devotional?
 
-    init(@ViewBuilder content: @escaping () -> Content) {
-        self.content = content
+    var body: some View {
+        if let whole {
+            DevotionalView(devotional: whole, moduleId: moduleId, initialMode: .read, onBack: onBack)
+        } else {
+            ProgressView().task {
+                await DevotionalPickerView.open(row, in: moduleId, missing: {
+                    dismiss()
+                    missing()
+                }, failed: { openError = $0.localizedDescription }) { whole = $0 }
+            }
+            .writingOpenAlert($openError) { dismiss() }
+        }
     }
+}
 
-    var body: some View { content() }
+private extension View {
+    func writingOpenAlert(_ message: Binding<String?>, onClose: @escaping () -> Void = {}) -> some View {
+        alert("Open Error", isPresented: Binding(
+            get: { message.wrappedValue != nil },
+            set: { if !$0 { message.wrappedValue = nil } }
+        )) {
+            Button("OK") { onClose() }
+        } message: {
+            Text(message.wrappedValue ?? "")
+        }
+    }
 }
 
 /// The writing list's filtered writings and what they were filtered from,

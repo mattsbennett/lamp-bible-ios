@@ -203,6 +203,16 @@ class DevotionalImportExportManager {
         return fileURL
     }
 
+    // Folder exports have always put later dates first. Keep the store's
+    // title order within a date, including the undated group at the end.
+    @concurrent nonisolated private func exportRows(moduleId: String) async throws -> [Devotional] {
+        try await WritingStore.shared.all(moduleId: moduleId).sorted { lhs, rhs in
+            guard let left = lhs.date else { return false }
+            guard let right = rhs.date else { return true }
+            return right.utf8.lexicographicallyPrecedes(left.utf8)
+        }.compactMap { $0.toDevotional() }
+    }
+
     /// Export all devotionals from a module (with shared media folder)
     func exportAllDevotionals(moduleId: String) async throws -> [URL] {
         guard await SyncCoordinator.shared.settings.backend.usesICloudDocuments else {
@@ -212,7 +222,7 @@ class DevotionalImportExportManager {
             throw ExportError.directoryNotAvailable
         }
         return try exportAllDevotionals(
-            try DevotionalStorage.shared.getAllDevotionals(moduleId: moduleId),
+            try await exportRows(moduleId: moduleId),
             moduleId: moduleId,
             to: exportDir
         )
@@ -272,9 +282,9 @@ class DevotionalImportExportManager {
         }
 
         for mediaRef in mediaRefs {
-            guard let sourceURL = DevotionalMediaStorage.shared.getMediaURL(
+            guard let sourceURL = WritingStore.shared.mediaURL(
                 for: mediaRef,
-                devotionalId: devotionalId,
+                writingId: devotionalId,
                 moduleId: moduleId
             ) else {
                 print("[DevotionalExport] Media file not found: \(mediaRef.filename)")
@@ -326,7 +336,7 @@ class DevotionalImportExportManager {
             throw ExportError.directoryNotAvailable
         }
         return try exportAllToSingleFile(
-            try DevotionalStorage.shared.getAllDevotionals(moduleId: moduleId),
+            try await exportRows(moduleId: moduleId),
             to: exportDir
         )
     }
