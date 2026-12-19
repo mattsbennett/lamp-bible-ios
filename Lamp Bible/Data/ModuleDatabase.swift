@@ -4324,8 +4324,10 @@ class ModuleDatabase {
             try Self.forgetPersonalRecords(in: db)
             try db.execute(sql: "DELETE FROM sync_backend_transition WHERE id = 1")
         }
-        // The transition has committed. Leave unfinished cleanup for the next
-        // pass so a failure here cannot roll the provider back.
+        // The provider wipe holds the pass gate through cleanup. No pass can
+        // still publish a pre-wipe export, so once every source has forgotten
+        // these records we can retire this snapshot. The transition committed
+        // above. Leave failed cleanup for the next pass without rolling it back.
         guard !claims.isEmpty else { return }
         var step = "pendingErasure"
         do {

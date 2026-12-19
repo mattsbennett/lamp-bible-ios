@@ -267,7 +267,8 @@ struct LibrarySyncPass {
         // The library is an actor of its own, so what it reads and writes
         // runs off the main thread.
         let library = PhonePassLibrary(
-            storage: storage, source: source, deviceName: Self.deviceName, database: database, claims: claims,
+            storage: storage, source: source, deviceName: Self.deviceName,
+            here: Self.here(for: UIDevice.current.userInterfaceIdiom), database: database, claims: claims,
             onHighlightFolds: { folds in
                 let manager = highlightManager ?? (database.isAppDatabase ? .shared : nil)
                 await manager?.applyFolds(folds, defaults: defaults)
@@ -689,6 +690,11 @@ struct LibrarySyncPass {
     /// What a kept copy of this device's edits is named after.
     @MainActor static var deviceName: String { UIDevice.current.name }
 
+    /// Refusals describe the device, even if the owner has renamed it.
+    static func here(for idiom: UIUserInterfaceIdiom) -> String {
+        idiom == .pad ? "this iPad" : "this iPhone"
+    }
+
     /// A document the writer deleted here, as they last saw it (`seen`):
     /// removed, and its deletion recorded for the server this device syncs
     /// with (`source`, nil for none) and every other it was sent to or taken
@@ -855,6 +861,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
     /// (`LibrarySyncPass.deviceName`), read on the main thread when the
     /// pass began.
     let deviceName: String
+    private let here: String
     /// The bundle as the pass read it, which says what the library holds.
     private(set) var opened: LampSyncSettingsBundle?
     /// Deletions made here that this pass carries to the manifest.
@@ -940,7 +947,8 @@ actor PhonePassLibrary: LampSyncPassLibrary {
     private let documentStore: LampWritingDocumentStore
     private let reviewStore: LampWritingReviewStore
 
-    init(storage: LibrarySyncPass.Store, source: String, deviceName: String, database: ModuleDatabase,
+    init(storage: LibrarySyncPass.Store, source: String, deviceName: String, here: String = "this device",
+         database: ModuleDatabase,
          claims: Set<ModuleType>? = nil, isAppDatabase: Bool? = nil,
          onHighlightFolds: @escaping @MainActor @Sendable ([LampLibrary.HighlightSetFold]) async -> Void = { _ in },
          logHighlightWarning: @escaping @Sendable (LibraryConversionPreflight.LogLine) -> Void = { $0.write(level: .error) },
@@ -948,6 +956,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         self.storage = storage
         self.source = source
         self.deviceName = deviceName
+        self.here = here
         self.database = database
         self.claims = claims ?? database.claimedKinds
         useArchive = isAppDatabase ?? database.isAppDatabase
@@ -1013,7 +1022,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             }
             return (LampSyncLocalFiles.describe([]), [])
         }
-        let installed = LampSyncLocalFiles.installedModules(files, here: deviceName)
+        let installed = LampSyncLocalFiles.installedModules(files, here: here)
         // At gather the personal side must first decide which notes archives
         // still own their paths. A seed only compares bytes.
         var notes: [LampSyncLocalFiles.Candidate] = []
@@ -1090,7 +1099,8 @@ actor PhonePassLibrary: LampSyncPassLibrary {
                 personalSide = LampSyncLibrarySide(
                     library: library, workspace: scratch.appendingPathComponent("Personal"),
                     learned: learned, pendingErasure: pendingErasure,
-                    deviceName: deviceName, readRemote: { [storage] path in try await storage.readFile(path: path) }
+                    deviceName: deviceName, here: here,
+                    readRemote: { [storage] path in try await storage.readFile(path: path) }
                 )
             }
         }
@@ -1410,7 +1420,6 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         }
         gathered.savedAt.merge(collections.savedAt) { _, saved in saved }
         gathered.refused.merge(collections.refused) { _, reason in reason }
-        gathered.withheld.formUnion(collections.withheld)
         if !collections.skipped.isEmpty, gathered.refused[ModuleType.highlights.libraryFolder] == nil {
             let skipped = collections.skipped.sorted().joined(separator: ", ")
             let reason = "Could not identify every highlights file. Skipped sets: \(skipped)."
@@ -1572,7 +1581,6 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         gathered.savedAt.merge(collections.savedAt) { _, saved in saved }
         gathered.refused.merge(refused) { _, reason in reason }
         gathered.heldWithoutAFile.formUnion(collections.heldWithoutAFile)
-        gathered.withheld.formUnion(collections.withheld)
         gathered.withheld.formUnion(withheld.filter { LampSyncFolderLayout.kind(of: $0) == .noteMedia })
         for refusal in archives.unreadable + described.unreadable + media.unreadable {
             gathered.refused[refusal.path] = refusal.reason
@@ -1613,6 +1621,10 @@ actor PhonePassLibrary: LampSyncPassLibrary {
 
     private nonisolated func claimsNotes(_ kind: LampSyncFileKind?) -> Bool {
         claims.contains(.notes) && (kind == .module(.notes) || kind == .noteMedia)
+    }
+
+    func heldBack(from publishing: Set<String>) async throws -> Set<String> {
+        try await personalSide?.heldBack(from: publishing) ?? []
     }
 
     func keptOverInstall(_ path: String) async throws -> LampSyncKeptExport? {
