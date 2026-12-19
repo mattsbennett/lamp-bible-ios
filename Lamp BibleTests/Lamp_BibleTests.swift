@@ -19545,7 +19545,7 @@ extension CompiledModuleLandingTests {
     /// pictures as the library keeps it, or carrying `carried` as a phone
     /// may have left it, and the pictures `inLibrary` beside it, under
     /// `root`.
-    private static func sharedBook(
+    fileprivate static func sharedBook(
         id: String, inLibrary: [(String, Data)], carried: [(String, Data)] = [], json: String? = nil, in root: URL
     ) throws -> (store: LampSyncDirectoryStore, path: String, held: URL) {
         let source = root.appendingPathComponent("source", isDirectory: true)
@@ -20193,6 +20193,23 @@ final class ModuleSharingTests: XCTestCase {
             let action = ModuleSharePresenter.action(moduleID: "id", type: type, name: "Name", isBundled: false)
             XCTAssertEqual(action != nil, allowed.contains(type), type.rawValue)
         }
+    }
+
+    func testSharingBookUnderPrivateTmpCarriesAllPictures() async throws {
+        let folder = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        addTeardownBlock { try FileManager.default.removeItem(at: folder) }
+
+        let book = try CompiledModuleLandingTests.sharedBook(
+            id: "pictures", inLibrary: [("figures/one.png", Data([1])), ("two.png", Data([2]))], in: root
+        )
+        let library = ModuleSharing.Library(store: book.store, recorded: [book.path], installed: Installed(), folder: folder)
+        let prepared = try await ModuleSharing.prepare(moduleID: "pictures", type: .book, name: "Pictures", in: library)
+
+        XCTAssertEqual(prepared.media?.files, 2)
+        XCTAssertEqual(prepared.media?.missing, 0)
+        XCTAssertNil(prepared.leftOut)
     }
 
     func testPlanAndQuizFiles() async throws {
