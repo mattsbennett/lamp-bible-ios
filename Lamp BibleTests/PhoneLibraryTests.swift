@@ -105,7 +105,9 @@ final class PhoneLibraryTests: XCTestCase {
         let set = try await HighlightStore(database: store).makeSet(
             name: "Marks", description: nil, translationId: "DEMO"
         )
-        XCTAssertEqual(set.moduleId, "demo-highlights-2")
+        XCTAssertEqual(set.moduleId, "")
+        let sets = try await store.phone.library.highlightSets()
+        XCTAssertNil(try XCTUnwrap(sets.first { $0.id == set.id }).moduleID)
     }
 
     @concurrent func testTranslationImportBeforeFirstNotesListing() async throws {

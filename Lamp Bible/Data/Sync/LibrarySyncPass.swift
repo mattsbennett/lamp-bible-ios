@@ -196,6 +196,7 @@ struct LibrarySyncPass {
     private let database: ModuleDatabase
     let defaults: UserDefaults
     var noticeManager: ModuleSyncManager?
+    var highlightManager: HighlightManager?
     private var onSettled: ((LampSyncLibraryManifest) -> Void)?
 
     init(storage: Store, source: String) {
@@ -266,8 +267,13 @@ struct LibrarySyncPass {
         // The library is an actor of its own, so what it reads and writes
         // runs off the main thread.
         let library = PhonePassLibrary(
-            storage: storage, source: source, deviceName: Self.deviceName, database: database, claims: claims
+            storage: storage, source: source, deviceName: Self.deviceName, database: database, claims: claims,
+            onHighlightFolds: { folds in
+                let manager = highlightManager ?? (database.isAppDatabase ? .shared : nil)
+                await manager?.applyFolds(folds, defaults: defaults)
+            }
         )
+        let foldsBefore = claims.contains(.highlights) ? await database.phone.library.highlightSetFoldCount : nil
         let result: Result<Outcome, Error>
         do {
             result = .success(try await sync(library, initial: initial.bundle.manifest))
@@ -277,7 +283,14 @@ struct LibrarySyncPass {
         // Flush any installs left by a pass that threw before core finished
         // the batch, then notify open lists once, however the pass ended.
         await library.finishInstalling()
+        // An operation can throw after committing a fold.
+        await library.reportHighlightFolds()
         var changed = await library.takeChangedModuleTypes()
+        // A throw between the commit and its report still requires a reload.
+        if case .failure = result, let foldsBefore,
+           await database.phone.library.highlightSetFoldCount != foldsBefore {
+            changed.insert(.highlights)
+        }
         if claims.contains(.notes) {
             do {
                 if try await database.phone.refreshEditableNotes() { changed.insert(.notes) }
@@ -914,6 +927,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
     private let database: ModuleDatabase
     nonisolated let claims: Set<ModuleType>
     private let useArchive: Bool
+    private let onHighlightFolds: @MainActor @Sendable ([LampLibrary.HighlightSetFold]) async -> Void
     private let logHighlightWarning: @Sendable (LibraryConversionPreflight.LogLine) -> Void
     private let archiveDigests: @Sendable () -> [String: String]
     private var needsRefresh = false
@@ -928,6 +942,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
 
     init(storage: LibrarySyncPass.Store, source: String, deviceName: String, database: ModuleDatabase,
          claims: Set<ModuleType>? = nil, isAppDatabase: Bool? = nil,
+         onHighlightFolds: @escaping @MainActor @Sendable ([LampLibrary.HighlightSetFold]) async -> Void = { _ in },
          logHighlightWarning: @escaping @Sendable (LibraryConversionPreflight.LogLine) -> Void = { $0.write(level: .error) },
          archivedDigests: @escaping @Sendable () -> [String: String] = { PhonePassLibrary.archivedDigests() }) {
         self.storage = storage
@@ -936,6 +951,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         self.database = database
         self.claims = claims ?? database.claimedKinds
         useArchive = isAppDatabase ?? database.isAppDatabase
+        self.onHighlightFolds = onHighlightFolds
         self.logHighlightWarning = logHighlightWarning
         archiveDigests = archivedDigests
         moduleMedia = ModuleMediaStorage(documentsURL: database.documentsURL)
@@ -1042,6 +1058,19 @@ actor PhonePassLibrary: LampSyncPassLibrary {
 
     private let learned = LampSyncLibrarySide.Learned()
     var deferredMerges: Set<String> { learned.deferredMerges }
+    private var reportedFolds = 0
+
+    // A fold retires the old write target immediately. Don't wait for the
+    // remaining network transfers to redirect the reader and its menus.
+    func reportHighlightFolds() async {
+        let folds = learned.foldedHighlightSets
+        guard folds.count > reportedFolds else { return }
+        let pending = Array(folds.dropFirst(reportedFolds))
+        reportedFolds = folds.count
+        changedModuleTypes.insert(.highlights)
+        await onHighlightFolds(pending)
+    }
+
     private var personalSide: LampSyncLibrarySide?
 
     private func requirePersonalSide() throws {
@@ -1235,32 +1264,49 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         return LibrarySyncPass.digest(document.jsonData)
     }
 
-    private func highlightNames(
-        _ sets: [LampHighlightSet], manifest: LampSyncLibraryManifest, into gathered: inout LampSyncBundlePass.Gathered
-    ) async throws -> [LampExactID: String] {
-        guard Set(sets.map { LampExactID($0.id) }).count == sets.count else {
-            throw LibrarySyncError.incomplete(["Ambiguous highlight set IDs"])
-        }
-        let live = sets.compactMap(\.moduleID)
-        let counts = Dictionary(grouping: live, by: LampBookMediaFiles.fileSystemKey)
-        var names = [LampExactID: String]()
+    private struct HighlightNames {
+        let sets: [LampHighlightSet]
+        var stored = [LampExactID: String]()
+        var unique = [LampExactID: String]()
         var unresolved = [LampHighlightSet]()
-        for set in sets {
-            if let id = set.moduleID, counts[LampBookMediaFiles.fileSystemKey(id)]?.count == 1 {
-                names[LampExactID(set.id)] = id
-            } else {
-                unresolved.append(set)
+
+        init(_ sets: [LampHighlightSet]) throws {
+            guard Set(sets.map { LampExactID($0.id) }).count == sets.count else {
+                throw LibrarySyncError.incomplete(["Ambiguous highlight set IDs"])
+            }
+            self.sets = sets
+            let counts = Dictionary(grouping: sets.compactMap(\.moduleID), by: LampBookMediaFiles.fileSystemKey)
+            for set in sets {
+                let key = LampExactID(set.id)
+                stored[key] = set.moduleID
+                if let id = set.moduleID, counts[LampBookMediaFiles.fileSystemKey(id)]?.count == 1 {
+                    unique[key] = id
+                } else {
+                    unresolved.append(set)
+                }
             }
         }
-        guard !unresolved.isEmpty else { return names }
+    }
 
-        // A folded filename collision also needs discovery, but only an
-        // identical published ID means two sets share a module.
-        if Set(live.map(LampExactID.init)).count != live.count {
-            logHighlightWarning(.init(publicText: "Library sync highlights: two sets with one module ID"))
+    private func highlightNames(
+        _ side: LampSyncLibrarySide, manifest: LampSyncLibraryManifest, into gathered: inout LampSyncBundlePass.Gathered
+    ) async throws -> HighlightNames {
+        let library = database.phone.library
+        var names = try await HighlightNames(library.highlightSets())
+        // The two defaults can already have distinct, unambiguous paths.
+        _ = try await side.foldHighlightSets(names.stored, onServer: nil)
+        #if DEBUG
+        // Simulate a later operation failing inside core before we can report.
+        if Self.cancelAfterGatherFold, learned.foldedHighlightSets.count > reportedFolds {
+            withUnsafeCurrentTask { $0?.cancel() }
+            try Task.checkCancellation()
         }
+        #endif
+        await reportHighlightFolds()
+        names = try await HighlightNames(library.highlightSets())
+        guard !names.unresolved.isEmpty else { return names }
 
-        let skipped = unresolved.map { $0.name.isEmpty ? $0.id : $0.name }.sorted().joined(separator: ", ")
+        let skipped = names.unresolved.map { $0.name.isEmpty ? $0.id : $0.name }.sorted().joined(separator: ", ")
         let reason = "Could not identify every highlights file. Skipped sets: \(skipped)."
         let found: [LampExactID: String]
         let listed: [LampSyncRemoteEntry]
@@ -1280,17 +1326,16 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             guard let id = LampSyncFolderLayout.remoteModuleID(of: path) else { return true }
             return !identified.contains(LampExactID(id))
         }
-        let discovered = found
         if !unread.isEmpty {
-            skippedHighlightSets = Set(unresolved.map { LampExactID($0.id) })
+            skippedHighlightSets = Set(names.unresolved.map { LampExactID($0.id) })
             blocked.listingFailure = reason
             gathered.refused[ModuleType.highlights.libraryFolder] = reason
             for path in unread { gathered.refused[path] = "Could not read its highlight set." }
             // Installing a discovered file would also assign its name.
             // Leave those paths and any shared local names out of the plan.
             var refused = Set(unread)
-            for set in unresolved {
-                for id in [set.moduleID, discovered[LampExactID(set.id)]].compactMap({ $0 }) {
+            for set in names.unresolved {
+                for id in [set.moduleID, found[LampExactID(set.id)]].compactMap({ $0 }) {
                     refused.insert(try LampSyncFolderLayout.modulePath(kind: .highlights, moduleID: id))
                 }
             }
@@ -1298,17 +1343,27 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             gathered.withheld.formUnion(refused)
             return names
         }
+        _ = try await side.foldHighlightSets(names.stored, onServer: found)
+        await reportHighlightFolds()
+        names = try await HighlightNames(library.highlightSets())
+        let live = names.stored.values
+        // Filesystem equivalents need separate paths too, but only an exact
+        // duplicate left after folding means two sets still share a name.
+        if Set(live.map(LampExactID.init)).count != live.count {
+            logHighlightWarning(.init(publicText: "Library sync highlights: two sets with one module ID after folding"))
+        }
         var taken = Set(live).union(found.values)
         taken.formUnion(manifest.paths.compactMap { LampSyncFolderLayout.remoteModuleID(of: $0) })
-        for set in unresolved {
-            let id = discovered[LampExactID(set.id)] ?? LampSyncHighlightModules.mintedModuleID(forSet: set.id, avoiding: taken)
-            names[LampExactID(set.id)] = id
+        for set in names.unresolved {
+            let id = found[LampExactID(set.id)] ?? LampSyncHighlightModules.mintedModuleID(forSet: set.id, avoiding: taken)
+            names.unique[LampExactID(set.id)] = id
             taken.insert(id)
         }
-        guard names.count == sets.count, Set(names.values.map(LampBookMediaFiles.fileSystemKey)).count == sets.count
+        guard names.unique.count == names.sets.count,
+              Set(names.unique.values.map(LampBookMediaFiles.fileSystemKey)).count == names.sets.count
         else { throw LibrarySyncError.incomplete(["Ambiguous highlights paths"]) }
-        for set in unresolved {
-            guard let id = names[LampExactID(set.id)] else { throw LibrarySyncError.incomplete(["Missing highlight ID"]) }
+        for set in names.unresolved {
+            guard let id = names.unique[LampExactID(set.id)] else { throw LibrarySyncError.incomplete(["Missing highlight ID"]) }
             try await database.phone.library.recordHighlightSetModuleID(id, forSet: set.id)
         }
         return names
@@ -1323,11 +1378,11 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         var digests: [LampExactID: (set: LampHighlightSet, digest: String)] = [:]
         skippedHighlightSets = []
         let library = database.phone.library
-        let sets = try await library.highlightSets()
-        let names = try await highlightNames(sets, manifest: manifest, into: &gathered)
+        let resolved = try await highlightNames(side, manifest: manifest, into: &gathered)
+        let names = resolved.unique
         let ledger = try await library.personalDeletionLedger()
         // Read before export. An edit between the two then protects the set from deletion.
-        for set in sets {
+        for set in resolved.sets {
             guard let id = names[LampExactID(set.id)] else { continue }
             let path = try LampSyncFolderLayout.modulePath(kind: .highlights, moduleID: id)
             rejectedHighlights[LampExactID(path)] = nil
@@ -1363,10 +1418,26 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             gathered.refused[ModuleType.highlights.libraryFolder] = reason
         }
         // A missing export alone cannot stand for a held set on the phone.
-        // Only a rejection matching this source's recorded revision can.
+        // A folded phone file stays held at its agreed revision, just like
+        // a rejection matching this source's record. Changes still come down.
         gathered.heldWithoutAFile.formUnion(collections.heldWithoutAFile.filter {
-            rejectedHighlights[LampExactID($0)] != nil
+            collections.foldedAwayPaths.contains($0) || rejectedHighlights[LampExactID($0)] != nil
         })
+        // The incoming ledger can already have swept a set. Let the engine
+        // settle its recorded revision under an explicit tombstone. Never
+        // claim a different revision: a restored file must still come down.
+        if skippedHighlightSets.isEmpty, collections.skipped.isEmpty {
+            let live = Set(names.values.map(LampBookMediaFiles.fileSystemKey))
+            for entry in manifest.tombstones where entry.kind == .module(.highlights) {
+                guard recordedPaths.contains(LampExactID(entry.path)),
+                      let module = LampSyncFolderLayout.remoteModuleID(of: entry.path),
+                      !live.contains(LampBookMediaFiles.fileSystemKey(module)),
+                      let revision = seededRecords.record(entry.path, in: source)?.effectiveRevision,
+                      LampSyncConditionalWrite.namesSameRevision(revision, entry.deletedRevision)
+                        || LampSyncConditionalWrite.namesSameRevision(revision, entry.revision) else { continue }
+                gathered.heldWithoutAFile.insert(entry.path)
+            }
+        }
         let described = LampSyncLocalFiles.describe(collections.keptInstalled + collections.candidates)
         for refusal in described.unreadable { gathered.refused[refusal.path] = refusal.reason }
         for file in described.files {
@@ -1407,6 +1478,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
     }
 
     #if DEBUG
+    @TaskLocal static var cancelAfterGatherFold = false
     @TaskLocal static var changeDuringNotesGather = false
     @TaskLocal static var skipNoteArchiveObservation = false
     #endif
@@ -1556,6 +1628,7 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         }
         try checkHighlightArrival(path, from: url)
         let digest = try await personalSide.install(path, from: url)
+        await reportHighlightFolds()
         let library = database.phone.library
         rejectedHighlights[LampExactID(path)] = nil
         let sets = try await library.highlightSets()
@@ -2274,7 +2347,9 @@ actor PhonePassLibrary: LampSyncPassLibrary {
                     if kind == .module(.highlights) { try checkHighlightArrival(path, from: url) }
                     if kind == .noteMedia { changedModuleTypes.insert(.notes) }
                     if claims.contains(.notes) { prepareNoteArchiveRefresh(path) }
-                    return try await personalSide.reconcile([path: url])[path]
+                    let result = try await personalSide.reconcile([path: url])[path]
+                    await reportHighlightFolds()
+                    return result
                 }
                 continue
             }
@@ -2315,10 +2390,13 @@ actor PhonePassLibrary: LampSyncPassLibrary {
             guard let held = heldModules[path] else { return }
             if held.type == .highlights, claims.contains(.highlights) {
                 try await claimedWork {
+                    let owners = try await database.phone.library.highlightSets().filter {
+                        LampExactID.same($0.moduleID, held.id)
+                    }
+                    // Swept after gathering: nothing remains to delete.
+                    guard !owners.isEmpty else { return }
                     guard let personalSide, let gathered = highlightDigests[LampExactID(path)],
-                          let current = try await database.phone.library.highlightSets().first(where: {
-                              LampExactID.same($0.id, gathered.set.id) && $0.moduleID.map { LampExactID.same($0, held.id) } == true
-                          }),
+                          owners.count == 1, let current = owners.first, LampExactID.same(current.id, gathered.set.id),
                           try await documentDigest(current, moduleID: held.id) == gathered.digest else {
                         keptThoughDeletedElsewhere.insert(path)
                         return
@@ -2842,6 +2920,11 @@ extension LibrarySyncPass {
         var revisions = (defaults.dictionary(forKey: revisionsKey) as? [String: String]) ?? [:]
         revisions[source] = revision
         defaults.set(revisions, forKey: revisionsKey)
+    }
+
+    @concurrent nonisolated static func activeSource(for storage: ModuleStorage?) async -> String? {
+        guard let endpoint = libraryEndpoint(for: storage), await isInUse(at: endpoint) else { return nil }
+        return endpoint.librarySource
     }
 
     static func isInUse(at storage: any LibraryEndpoint) -> Bool {

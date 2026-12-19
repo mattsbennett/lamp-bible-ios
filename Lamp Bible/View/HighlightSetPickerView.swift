@@ -197,19 +197,11 @@ struct NewHighlightSetSheet: View {
     @State private var errorMessage: String?
     @State private var creation: Task<Void, Never>?
 
-    private var defaultName: String {
-        if let translationId = highlightManager.currentTranslationId,
-           let translation = try? TranslationDatabase.shared.getTranslation(id: translationId) {
-            return "My \(translation.abbreviation.uppercased()) Highlights"
-        }
-        return "My Highlights"
-    }
-
     var body: some View {
         NavigationView {
             Form {
                 Section {
-                    TextField(defaultName, text: $name)
+                    TextField("Name (optional)", text: $name)
                     TextField("Description (optional)", text: $description)
                 }
 

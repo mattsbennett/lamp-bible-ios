@@ -478,9 +478,11 @@ struct ModuleDeletion: Sendable {
     /// Shared by the row menus and the selection. The caller reloads once
     /// after the last target. Only the storage lookup needs the main actor.
     fileprivate func perform() async throws {
-        try await perform(in: .shared, removedID: { moduleID, stamp in
-            let sync = ModuleSyncManager.shared
-            await sync.removeFromLibrary(type: type, moduleId: moduleID, storage: await sync.getStorage(), removalStamp: stamp)
+        let sync = ModuleSyncManager.shared
+        let storage = await sync.getStorage()
+        let source = type == .highlights ? await LibrarySyncPass.activeSource(for: storage) : nil
+        try await perform(in: .shared, source: source, removedID: { moduleID, stamp in
+            await sync.removeFromLibrary(type: type, moduleId: moduleID, storage: storage, removalStamp: stamp)
         })
     }
 
@@ -494,7 +496,7 @@ struct ModuleDeletion: Sendable {
         try await perform(in: database, removedID: { _, _ in await removed() })
     }
 
-    func perform(in database: ModuleDatabase, removedID: (String, Int64?) async -> Void) async throws {
+    func perform(in database: ModuleDatabase, source: String? = nil, removedID: (String, Int64?) async -> Void) async throws {
         try database.conversionGate.beginEdit(type)
         defer { database.conversionGate.endEdit(type) }
         switch type {
@@ -520,15 +522,18 @@ struct ModuleDeletion: Sendable {
             }
         case .highlights:
             let store = HighlightStore(database: database)
+            let paths: [String]
             if let librarySetID {
-                // Only the current publication path, if any, can go to sync.
-                guard let deleted = try await store.deleteSet(id: librarySetID) else {
+                // Use the current names even if the list predates a fold.
+                guard let deleted = try await store.deleteSet(id: librarySetID, source: source) else {
                     throw ModuleSyncError.moduleNotFound(librarySetID)
                 }
-                if !deleted.moduleId.isEmpty { await removedID(deleted.moduleId, nil) }
-                return
+                paths = deleted.moduleIDs
+            } else {
+                paths = try await store.deleteModule(id: moduleID, source: source)
             }
-            try await store.deleteModule(id: moduleID)
+            for id in paths { await removedID(id, nil) }
+            return
         case .notes where database.isClaimed(.notes):
             let phone = database.phone
             database.beginNotesDeletion(moduleID)

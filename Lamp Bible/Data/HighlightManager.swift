@@ -8,6 +8,7 @@
 import Foundation
 import SwiftUI
 import Combine
+import LampCore
 import LampModuleKit
 
 /// Observable manager for Bible text highlighting
@@ -16,6 +17,11 @@ class HighlightManager: ObservableObject {
     static let shared = HighlightManager(database: .shared)
     private let store: HighlightStore
     private let isAppDatabase: Bool
+    private let preferences: UserDefaults?
+    #if DEBUG
+    var beforeLibraryWrite: (() async throws -> Void)?
+    var afterMakingSet: (() async throws -> Void)?
+    #endif
 
     // MARK: - Published State
 
@@ -80,10 +86,11 @@ class HighlightManager: ObservableObject {
 
     // MARK: - Initialization
 
-    init(database: ModuleDatabase, afterRead: @escaping @Sendable () async -> Void = {}) {
+    init(database: ModuleDatabase, preferences: UserDefaults? = nil, afterRead: @escaping @Sendable () async -> Void = {}) {
         store = HighlightStore(database: database, afterRead: afterRead)
         isAppDatabase = database.isAppDatabase
-        if isAppDatabase { loadPreferences() }
+        self.preferences = isAppDatabase ? .standard : preferences
+        if let preferences = self.preferences { loadPreferences(preferences) }
     }
 
     // MARK: - Sync
@@ -221,6 +228,8 @@ class HighlightManager: ObservableObject {
                 passage = loaded
                 loadFailed = false
                 needsReload = external != externalGeneration
+                // An old phone can send back a renamed set in its own right.
+                for set in loaded.sets { retired[LampExactID(set.id)] = nil }
                 availableSets = loaded.sets
                 let key = Self.translationKey(translationId)
                 if !availableSets.contains(where: { LampExactID.same($0.id, firstSetIDs[key]) }) {
@@ -242,10 +251,12 @@ class HighlightManager: ObservableObject {
     }
 
     func themes(for setId: String) -> [HighlightTheme] {
-        passage.themes[LampExactID(setId)] ?? []
+        passage.themes[LampExactID(live(setId))] ?? []
     }
 
     func changeTheme(_ theme: HighlightTheme, removing: Bool = false) {
+        var theme = theme
+        theme.setId = live(theme.setId)
         do {
             try persist(.theme(theme, removing: removing))
         } catch {
@@ -273,6 +284,42 @@ class HighlightManager: ObservableObject {
     private var firstSets: [LampExactID: Task<HighlightSet, Error>] = [:]
     private var firstSetIDs: [LampExactID: String] = [:]
 
+    // A selection, panel or theme sheet can still have an old ID. Only
+    // forward this session's reader actions, never sync or set deletions.
+    private var retired: [LampExactID: String] = [:]
+
+    private func live(_ id: String) -> String {
+        retired[LampExactID(id)] ?? id
+    }
+
+    private func live(_ entry: HighlightEntry) -> HighlightEntry {
+        var entry = entry
+        entry.setId = live(entry.setId)
+        return entry
+    }
+
+    // Apply in order: a shared-name survivor can itself join the default.
+    // A missed write can follow a fold once reported. Core deliberately
+    // keeps no permanent redirect for retired set IDs.
+    func applyFolds(_ folds: [LampLibrary.HighlightSetFold], defaults: UserDefaults) async {
+        let preference = "highlight_active_set_id"
+        for fold in folds {
+            retired[LampExactID(fold.into)] = nil
+            retired = retired.mapValues { LampExactID.same($0, fold.from) ? fold.into : $0 }
+            retired[LampExactID(fold.from)] = fold.into
+            if LampExactID.same(defaults.string(forKey: preference), fold.from) {
+                defaults.set(fold.into, forKey: preference)
+            }
+            if LampExactID.same(activeSetId, fold.from) { activeSetId = fold.into }
+            for (key, id) in firstSetIDs where LampExactID.same(id, fold.from) {
+                firstSetIDs[key] = fold.into
+            }
+        }
+        // An in-flight snapshot can still contain the retired set.
+        localGeneration &+= 1
+        await reloadAfterExternalChange()
+    }
+
     private static func translationKey(_ id: String) -> LampExactID {
         LampExactID(LampTranslationID.original(id))
     }
@@ -287,7 +334,24 @@ class HighlightManager: ObservableObject {
             throw HighlightError.noTranslationSelected
         }
         let previousSet = activeSetId
-        let set = try await store.makeSet(name: name, description: description, translationId: translationId)
+        var set = try await store.makeSet(
+            name: name, description: description, translationId: translationId, forFirstHighlight: forFirstHighlight
+        )
+        #if DEBUG
+        try await afterMakingSet?()
+        #endif
+        // The first-set lookup may have returned an existing set just
+        // as it folded. Publish the survivor, including its name and path.
+        while !LampExactID.same(set.id, live(set.id)) {
+            let id = live(set.id)
+            if let loaded = availableSets.first(where: { LampExactID.same($0.id, id) }) {
+                set = loaded
+            } else if let current = try await store.set(id: id) {
+                set = current
+            } else if LampExactID.same(id, live(set.id)) {
+                throw LampLibraryError.highlightSetNotFound(id)
+            }
+        }
         let key = Self.translationKey(translationId)
         localGeneration &+= 1
         if forFirstHighlight || firstSetIDs[key] == nil { firstSetIDs[key] = set.id }
@@ -322,8 +386,10 @@ class HighlightManager: ObservableObject {
     /// Delete a highlight set
     func deleteHighlightSet(id: String) async throws {
         await writeTail?.value
-        guard let set = try await store.deleteSet(id: id) else { return }
-        let moduleId = set.moduleId
+        let storage = isAppDatabase ? ModuleSyncManager.shared.getStorage() : nil
+        let source = await LibrarySyncPass.activeSource(for: storage)
+        guard let deletion = try await store.deleteSet(id: id, source: source) else { return }
+        let set = deletion.set
         localGeneration &+= 1
         let key = Self.translationKey(set.translationId)
         if LampExactID.same(firstSetIDs[key], id) { firstSetIDs[key] = nil }
@@ -332,12 +398,12 @@ class HighlightManager: ObservableObject {
         passage.themes[LampExactID(id)] = nil
         if LampExactID.same(activeSetId, id) { selectSet(availableSets.first?.id) }
 
-        // Out of the library: a tombstone the next pass carries to every device.
-        if isAppDatabase, !moduleId.isEmpty {
-            await ModuleSyncManager.shared.removeFromLibrary(
-                type: .highlights, moduleId: moduleId,
-                storage: ModuleSyncManager.shared.getStorage()
-            )
+        // Even an unsynced set can have folded files to remove.
+        if isAppDatabase {
+            let sync = ModuleSyncManager.shared
+            for id in deletion.moduleIDs {
+                await sync.removeFromLibrary(type: .highlights, moduleId: id, storage: storage)
+            }
         }
 
         await reloadShownChapters()
@@ -390,7 +456,7 @@ class HighlightManager: ObservableObject {
     /// The target with a set to save to, made for its translation if it
     /// has none: several highlights saved together go to one set.
     func resolved(_ target: Target) async throws -> Target {
-        if target.setId != nil { return target }
+        if let id = target.setId { return Target(setId: live(id), translationId: target.translationId) }
         guard let translationId = target.translationId else { throw HighlightError.noTranslationSelected }
         let key = Self.translationKey(translationId)
         if currentTranslationId.map(Self.translationKey) == key, let activeSetId {
@@ -423,7 +489,7 @@ class HighlightManager: ObservableObject {
         }
         do {
             let set = try await creation.value
-            return Target(setId: set.id, translationId: translationId)
+            return Target(setId: live(set.id), translationId: translationId)
         } catch is CancellationError where pending != nil {
             try Task.checkCancellation()
             return try await resolved(target)
@@ -434,7 +500,8 @@ class HighlightManager: ObservableObject {
     /// resolve their target once before making any changes.
     @discardableResult
     func addHighlight(ref: Int, startChar: Int, endChar: Int, style: HighlightStyle, color: HighlightColor, to target: Target) throws -> HighlightEntry {
-        guard let setId = target.setId else { throw HighlightError.noActiveSet }
+        guard let id = target.setId else { throw HighlightError.noActiveSet }
+        let setId = live(id)
 
         var highlight = HighlightEntry(
             setId: setId,
@@ -474,8 +541,13 @@ class HighlightManager: ObservableObject {
         writeTail = Task { [writeTail] in
             await writeTail?.value
             do {
-                try await store.writeLibrary(edit)
-                scheduleSync(setId: edit.setID)
+                // Another fold can land while this edit waits its turn.
+                let pending = edit.inSet(live(edit.setID))
+                #if DEBUG
+                try await beforeLibraryWrite?()
+                #endif
+                try await writeLibrary(pending)
+                scheduleSync(setId: live(pending.setID))
             } catch {
                 let message = switch edit {
                 case .add: "Couldn’t save the highlight."
@@ -494,6 +566,23 @@ class HighlightManager: ObservableObject {
         return nil
     }
 
+    // The fold can commit after the FIFO chose a set. Only retry
+    // a definite miss, and only once, against a reported survivor.
+    private func writeLibrary(_ pending: HighlightStore.Edit) async throws {
+        do {
+            let result = try await store.writeLibrary(pending)
+            guard result.missedRemoval else { return }
+        } catch LampLibraryError.highlightSetNotFound(let id) {
+            guard case .add = pending, !LampExactID.same(id, live(id)) else {
+                throw LampLibraryError.highlightSetNotFound(id)
+            }
+        }
+        let survivor = live(pending.setID)
+        if !LampExactID.same(survivor, pending.setID) {
+            try await store.writeLibrary(pending.inSet(survivor))
+        }
+    }
+
     private func edit(setId: String, ref: Int, _ change: (inout [HighlightEntry]) -> Void) {
         localGeneration &+= 1
         let key = LampExactID(setId)
@@ -508,7 +597,7 @@ class HighlightManager: ObservableObject {
     /// A menu can outlive a page. Only the shown chapters (or a newly
     /// created, empty set) can answer without going back to disk.
     func cachedMarks(for target: Target, refs: [Int]) -> [Int: [HighlightEntry]]? {
-        guard let id = target.setId, let rows = passage.marks[LampExactID(id)] else { return nil }
+        guard let id = target.setId, let rows = passage.marks[LampExactID(live(id))] else { return nil }
         guard shownChapters.isEmpty || refs.allSatisfy({ ref in
             shownChapters.contains { $0.book == ref / 1_000_000 && $0.chapter == ref / 1000 % 1000 }
         }) else { return nil }
@@ -523,7 +612,7 @@ class HighlightManager: ObservableObject {
             let local = localGeneration
             let external = externalGeneration
             await writeTail?.value
-            let rows = try await store.marks(setId: setId, refs: Set(refs))
+            let rows = try await store.marks(setId: live(setId), refs: Set(refs))
             if !shouldRestart(local: local, external: external, remaining: &remaining) { return rows }
         }
     }
@@ -589,11 +678,24 @@ class HighlightManager: ObservableObject {
         guard LampExactID.same(entry.setId, setId) else { return false }
         let removal = Task { [writeTail] in
             await writeTail?.value
-            guard try await store.removeSearchHit(entry) else { return false }
-            edit(setId: entry.setId, ref: entry.ref) { entries in
-                if let index = entries.firstIndex(where: { $0.key == entry.key }) { entries.remove(at: index) }
+            // Search can see a returned set before this reader loads it.
+            if retired[LampExactID(entry.setId)] != nil, try await store.set(id: entry.setId) != nil {
+                retired[LampExactID(entry.setId)] = nil
             }
-            scheduleSync(setId: entry.setId)
+            var hit = live(entry)
+            #if DEBUG
+            try await beforeLibraryWrite?()
+            #endif
+            if try await !store.removeSearchHit(hit) {
+                let retry = live(hit)
+                guard !LampExactID.same(retry.setId, hit.setId),
+                      try await store.removeSearchHit(retry) else { return false }
+                hit = retry
+            }
+            edit(setId: hit.setId, ref: hit.ref) { entries in
+                if let index = entries.firstIndex(where: { $0.key == hit.key }) { entries.remove(at: index) }
+            }
+            scheduleSync(setId: hit.setId)
             return true
         }
         writeTail = Task { _ = await removal.result }
@@ -601,6 +703,7 @@ class HighlightManager: ObservableObject {
     }
 
     func removeHighlight(_ highlight: HighlightEntry) throws {
+        let highlight = live(highlight)
         guard let id = highlight.id else { return }
         let queued = try persist(.remove(highlight)) == nil
         edit(setId: highlight.setId, ref: highlight.ref) { entries in
@@ -611,6 +714,7 @@ class HighlightManager: ObservableObject {
     }
 
     func updateHighlight(_ highlight: HighlightEntry, newSc: Int, newEc: Int) throws {
+        let highlight = live(highlight)
         guard let id = highlight.id else { return }
         let queued = try persist(.move(highlight, newSc, newEc)) == nil
         edit(setId: highlight.setId, ref: highlight.ref) { entries in
@@ -669,22 +773,22 @@ class HighlightManager: ObservableObject {
     // MARK: - Preferences
 
     private func savePreferences() {
-        guard isAppDatabase else { return }
-        UserDefaults.standard.set(activeSetId, forKey: "highlight_active_set_id")
-        UserDefaults.standard.set(selectedColor.hex, forKey: "highlight_selected_color")
-        UserDefaults.standard.set(selectedStyle.rawValue, forKey: "highlight_selected_style")
+        guard let preferences else { return }
+        preferences.set(activeSetId, forKey: "highlight_active_set_id")
+        preferences.set(selectedColor.hex, forKey: "highlight_selected_color")
+        preferences.set(selectedStyle.rawValue, forKey: "highlight_selected_style")
     }
 
-    private func loadPreferences() {
-        if let savedSetId = UserDefaults.standard.string(forKey: "highlight_active_set_id") {
+    private func loadPreferences(_ preferences: UserDefaults) {
+        if let savedSetId = preferences.string(forKey: "highlight_active_set_id") {
             activeSetId = savedSetId
         }
 
-        if let savedColorHex = UserDefaults.standard.string(forKey: "highlight_selected_color") {
+        if let savedColorHex = preferences.string(forKey: "highlight_selected_color") {
             selectedColor = HighlightColor(hex: savedColorHex)
         }
 
-        if let savedStyleRaw = UserDefaults.standard.object(forKey: "highlight_selected_style") as? Int,
+        if let savedStyleRaw = preferences.object(forKey: "highlight_selected_style") as? Int,
            let savedStyle = HighlightStyle(rawValue: savedStyleRaw) {
             selectedStyle = savedStyle
         }
@@ -704,6 +808,7 @@ class HighlightManager: ObservableObject {
 
     /// Select active set and save preference
     func selectSet(_ setId: String?) {
+        let setId = setId.map(live)
         guard !LampExactID.same(setId, activeSetId) else { return }
         localGeneration &+= 1
         activeSetId = setId

@@ -467,9 +467,10 @@ final class HighlightStoreTests: XCTestCase {
         let again = try await store.passage(translation: "HEB1", chapters: [first])
         XCTAssertFalse(again.themes[LampExactID("verbs"), default: []].contains(theme))
         let made = try await manager.createHighlightSet(name: "New")
-        XCTAssertEqual(made.moduleId, "heb1-highlights")
+        XCTAssertEqual(made.moduleId, "")
         let next = try await manager.createHighlightSet(name: "Next")
-        XCTAssertEqual(next.moduleId, "heb1-highlights-3")
+        XCTAssertEqual(next.moduleId, "")
+        XCTAssertNotEqual(made.id, next.id)
         try await manager.deleteHighlightSet(id: made.id)
         let deleted = try await store.set(id: made.id)
         XCTAssertNil(deleted)
@@ -698,7 +699,7 @@ final class HighlightStoreTests: XCTestCase {
         XCTAssertEqual(frames, [[0, 7], [0, 7, 12]])
     }
 
-    func testModuleListRenameAndDeleteUseLiveOwners() async throws {
+    @concurrent nonisolated func testModuleListRenameAndDeleteUseLiveOwners() async throws {
         let (database, _) = try UserModulesFixture.personal(in: self)
         await flip(database)
         let store = HighlightStore(database: database)
@@ -715,10 +716,12 @@ final class HighlightStoreTests: XCTestCase {
         try await store.rename(module)
         let renamed = try await store.set(id: "blank")
         XCTAssertEqual(renamed?.name, "Renamed")
-        var removed = false
+        // Conversion preserved a module name, but this phone never synced its file.
+        XCTAssertTrue(try database.syncSources(recording: "Highlights/empty.lamp").isEmpty)
+        var queued = false
         try await ModuleDeletion(type: .highlights, moduleID: "empty", name: module.name)
-            .perform(in: database) { removed = true }
-        XCTAssertTrue(removed)
+            .perform(in: database) { queued = true }
+        XCTAssertFalse(queued)
         let after = try await store.listing()
         XCTAssertFalse(after.contains { $0.set.id == "blank" })
         XCTAssertEqual(try database.getHighlightSet(id: "blank")?.name, "Empty")
@@ -744,6 +747,29 @@ final class HighlightStoreTests: XCTestCase {
         let marks = try await database.phone.library.verseHighlights(setIDs: ["hand"])
         XCTAssertEqual(marks.map(\.startOffset), [1])
         XCTAssertNil(try database.getHighlightSet(id: "hand"))
+    }
+
+    @concurrent nonisolated func testDeletingPickedHighlightsWithAnUnpublishableNameStaysLocal() async throws {
+        let database = try UserModulesFixture.empty(in: self)
+        await flip(database)
+        // The archive's own ID can start with a dot even when the picked filename doesn't.
+        let url = database.documentsURL.appendingPathComponent("study.lamp")
+        let set = HighlightSet(id: "hand", moduleId: ".study", name: "Study", translationId: "HEB1")
+        try ModuleSyncManager.highlightsArchive(set, moduleID: set.moduleId, highlights: [
+            HighlightEntry(setId: set.id, ref: 1001001, sc: 1, ec: 5)
+        ], themes: []).write(to: url)
+        let manager = ModuleSyncManager.forPass(in: database)
+        await manager.initialConflictLoad?.value
+        try await manager.importModuleFromFile(url: url, moduleType: .highlights)
+        let store = HighlightStore(database: database)
+        let imported = try await store.set(id: set.id)
+        XCTAssertEqual(imported?.moduleId, set.moduleId)
+        let deletion = try await store.deleteSet(id: set.id)
+        XCTAssertEqual(deletion?.moduleIDs, [])
+        let after = try await store.set(id: set.id)
+        XCTAssertNil(after)
+        let ledger = try await database.phone.library.personalDeletionLedger()
+        XCTAssertNil(ledger.entry(.highlightSet, set.id)?.deletedAt)
     }
 
     private final class Verses: TranslationDatabase {
