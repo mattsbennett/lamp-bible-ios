@@ -16,7 +16,7 @@ struct BookListView: View {
     let loadVersesClosure: () -> Void
     /// Takes the reader to a verse chosen by holding its chapter, as BBCCCVVV.
     let onPickVerse: (Int) -> Void
-    var onTranslationChange: ((String) -> Void)? = nil
+    var onTranslationChange: ((TranslationModule) -> Void)? = nil
 
     init(
         currentVerseId: Binding<Int>,
@@ -25,7 +25,7 @@ struct BookListView: View {
         translationAbbreviation: Binding<String>,
         loadVersesClosure: @escaping () -> Void,
         onPickVerse: @escaping (Int) -> Void,
-        onTranslationChange: ((String) -> Void)? = nil
+        onTranslationChange: ((TranslationModule) -> Void)? = nil
     ) {
         _currentVerseId = currentVerseId
         _showingBookPicker = showingBookPicker
@@ -179,7 +179,7 @@ struct BookListView: View {
                                 Button {
                                     translationId = trans.id
                                     translationAbbreviation = trans.abbreviation
-                                    onTranslationChange?(trans.id)
+                                    onTranslationChange?(trans)
                                 } label: {
                                     // A menu item's second text is its subtitle:
                                     // the badge a list row gives a tagged text.

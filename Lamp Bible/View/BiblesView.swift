@@ -4,36 +4,49 @@ import SwiftUI
 
 struct PhoneBibles {
     let shelf: LampBibleShelf
-    let info: [LampExactID: DisplayModule]
-    private let books: [LampExactID: [Int: Int]]
+    struct Choice {
+        let translation: TranslationModule
+        let counts: [Int: Int]
+    }
+    private let choices: [LampExactID: Choice]
+
+    @concurrent func info(for id: LampExactID, database: TranslationDatabase = .shared) async -> DisplayModule? {
+        guard let choice = choices[id] else { return nil }
+        return DisplayModule(translation: choice.translation, database: database)
+    }
 
     @concurrent static func load(database supplied: TranslationDatabase? = nil, hidden: String? = nil) async throws -> Self {
         let database = supplied ?? .shared
         let stored = hidden ?? UserDatabase.shared.getSettings().hiddenTranslations
         let hiddenIDs = Set(database.held(Array(LampModuleSelection.identifiers(in: stored))).map(LampExactID.init))
         let translations = try database.getAllTranslations().filter { !hiddenIDs.contains(LampExactID($0.id)) }
-        var info: [LampExactID: DisplayModule] = [:]
-        var books: [LampExactID: [Int: Int]] = [:]
+        var choices: [LampExactID: Choice] = [:]
         let modules = translations.map { translation in
             let id = LampExactID(translation.id)
-            let display = DisplayModule(translation: translation, database: database)
             let counts = database.chapterCounts(translationId: translation.id)
-            info[id] = display
-            books[id] = counts
+            choices[id] = Choice(translation: translation, counts: counts)
             return LampInstalledModule(
                 id: translation.id, kind: .translation, name: translation.name,
                 abbreviation: translation.abbreviation, language: translation.language,
-                isBundled: display.isBundled, tagsStrongs: display.isStrongsTagged, coveredBooks: counts
+                isBundled: translation.isBundled, tagsStrongs: translation.features?.strongs == true, coveredBooks: counts
             )
         }
-        return Self(shelf: LampBibleShelf(modules), info: info, books: books)
+        return Self(shelf: LampBibleShelf(modules), choices: choices)
     }
 
     @MainActor func open(_ id: LampExactID, at verse: Int, in navigator: AppNavigator) {
-        guard let counts = books[id] else { return }
+        guard let choice = choices[id] else { return }
+        if case .passage = navigator.path.first {
+            navigator.pendingBible = choice
+            PhoneLibraryPlaces.open(.reader, in: navigator)
+            return
+        }
+        let book = verse / 1_000_000
+        let chapter = verse / 1_000 % 1_000
+        let place = LampTranslationCoverage.landing(book: book, chapter: chapter, chapterCounts: choice.counts)
         let destination: Int
-        if counts[verse / 1_000_000] == nil, let first = counts.keys.min() {
-            destination = first * 1_000_000 + 1_001
+        if let place, place.book != book || place.chapter != chapter {
+            destination = place.book * 1_000_000 + place.chapter * 1_000 + 1
         } else {
             destination = verse
         }
@@ -47,6 +60,7 @@ struct BiblesView: View {
     @State private var revision = 0
     @State private var loaded: PhoneBibles?
     @State private var failed = false
+    @State private var infoID: LampExactID?
     @State private var info: DisplayModule?
 
     var body: some View {
@@ -78,7 +92,7 @@ struct BiblesView: View {
                                 .buttonStyle(.plain)
                                 .accessibilityIdentifier("lamp.bibles." + row.moduleID)
                                 .contextMenu {
-                                    Button("Get Info", systemImage: "info.circle") { info = loaded.info[row.id] }
+                                    Button("Get Info", systemImage: "info.circle") { infoID = row.id }
                                 }
                             }
                         }
@@ -97,6 +111,13 @@ struct BiblesView: View {
                 LampHeaderTitle(LampLibraryPlace.bibles.displayName)
             } actions: { EmptyView() }
         }
+        .task(id: infoID) {
+            guard let infoID else { return }
+            let module = await loaded?.info(for: infoID)
+            guard !Task.isCancelled, self.infoID == infoID else { return }
+            self.infoID = nil
+            info = module
+        }
         .sheet(item: $info) { ModuleInfoSheet(module: $0) }
         .onReceive(NotificationCenter.default.publisher(for: .translationsDidChange)) { _ in reload() }
         .onReceive(NotificationCenter.default.publisher(for: .userDatabaseDidChange)) { _ in reload() }
@@ -110,7 +131,6 @@ struct BiblesView: View {
     }
 
     private func reload() {
-        loaded = nil
         failed = false
         revision &+= 1
     }

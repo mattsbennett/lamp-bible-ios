@@ -110,7 +110,12 @@ final class AppNavigator {
         if path.last == .chats && !aiEnabled() { path.removeLast() }
     }
 
-    private(set) var path: [Screen] = []
+    var pendingBible: PhoneBibles.Choice?
+    private(set) var path: [Screen] = [] {
+        didSet {
+            if oldValue.first != path.first { pendingBible = nil }
+        }
+    }
     private(set) var cover: Cover?
     // A book or deck can itself open from a linked sheet. Leave that sheet
     // mounted underneath it. Each presenter owns at most one sheet.

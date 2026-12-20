@@ -2388,21 +2388,35 @@ struct ReaderView: View {
                 requestScrollAnimated = false
                 requestScrollToVerseId = verseId
             },
-            onTranslationChange: { newTranslationId in
-                // Update translation metadata
-                if let translation = try? TranslationDatabase.shared.getTranslation(id: newTranslationId) {
-                    translationAbbreviation = translation.abbreviation
-                    translationName = translation.name
-                }
-
-                // Check if in plan mode - reload the plan reading, otherwise load chapter
-                if toolbarMode == .plan && planReadingIndex >= 0 {
-                    loadPlanReading(at: planReadingIndex)
-                } else {
-                    loadVerses(loadingCase: LOADING_TRANSLATION, forTranslationId: newTranslationId)
-                }
-            }
+            onTranslationChange: { switchTranslation(to: $0) }
         )
+    }
+
+    @Environment(\.studyNavigator) private var studyNavigator
+
+    private func applyPendingBible() {
+        guard let navigator = studyNavigator, let choice = navigator.pendingBible else { return }
+        navigator.pendingBible = nil
+        switchTranslation(to: choice.translation, counts: choice.counts)
+    }
+
+    private func switchTranslation(to translation: TranslationModule, counts: [Int: Int]? = nil) {
+        translationId = translation.id
+        translationAbbreviation = translation.abbreviation
+        translationName = translation.name
+        let fetch = VerseFetch.translationChange(to: translation.id, chapterCounts: counts,
+                                                  current: loadState.currentFetch, planMode: toolbarMode == .plan,
+                                                  verse: currentVerseId)
+        if case let .planReading(_, start, _) = fetch {
+            planSpeech.stop()
+            scrollContainerId = UUID()
+            currentVerseId = start
+            visibleVerseId = start
+            load(fetch, navigation: .plan(scrollToEnd: false))
+        } else {
+            if !isHistoryNavigation { NavigationHistory.shared.updateCurrentPosition(to: currentVerseId) }
+            load(fetch, navigation: .chapterOrRange(LOADING_TRANSLATION, nil))
+        }
     }
 
     @ViewBuilder
@@ -2658,12 +2672,25 @@ struct ReaderView: View {
             }
         }
 
+        static func translationChange(
+            to id: String, chapterCounts: [Int: Int]?, current: VerseFetch?, planMode: Bool, verse: Int
+        ) -> VerseFetch {
+            if planMode, let current, case .planReading = current {
+                return current.switching(to: id)
+            }
+            let (_, chapter, book) = splitVerseId(verse)
+            return VerseFetch.chapter(translationId: id, book: book, chapter: chapter)
+                .switching(to: id, chapterCounts: chapterCounts)
+        }
+
         /// Keep a reading's exact bounds. A chapter uses the usual landing
         /// rule when the new translation doesn't cover the book.
-        func switching(to id: String) -> VerseFetch {
+        func switching(to id: String, chapterCounts: [Int: Int]? = nil) -> VerseFetch {
             switch self {
             case let .chapter(_, book, chapter):
-                let place = ReaderView.placeInTranslation(id, book: book, chapter: chapter)
+                let counts = chapterCounts ?? TranslationDatabase.shared.chapterCounts(translationId: id)
+                let place = LampTranslationCoverage.landing(book: book, chapter: chapter, chapterCounts: counts)
+                    ?? (book, chapter)
                 return .chapter(translationId: id, book: place.book, chapter: place.chapter)
             case let .range(_, start, end):
                 return .range(translationId: id, startRef: start, endRef: end)
@@ -2917,7 +2944,7 @@ struct ReaderView: View {
         }
     }
 
-    func loadVerses(loadingCase: String, targetVerseId: Int? = nil, forTranslationId: String? = nil) {
+    func loadVerses(loadingCase: String, targetVerseId: Int? = nil) {
         let (_, currentChapter, currentBook) = splitVerseId(currentVerseId)
 
         // Save current scroll position to history before navigating away
@@ -2964,13 +2991,6 @@ struct ReaderView: View {
 
         case LOADING_CURRENT:
             fetch = .chapter(translationId: translationId, book: currentBook, chapter: currentChapter)
-
-        case LOADING_TRANSLATION:
-            // Use explicitly passed translation ID, or fall back to current translation
-            let newTranslationId = forTranslationId ?? translationId
-            translationId = newTranslationId
-            let place = Self.placeInTranslation(newTranslationId, book: currentBook, chapter: currentChapter)
-            fetch = .chapter(translationId: newTranslationId, book: place.book, chapter: place.chapter)
 
         default:
             break
@@ -3046,19 +3066,6 @@ struct ReaderView: View {
     private func hasNextChapter(book: Int, chapter: Int) -> Bool {
         let chapterCount = TranslationDatabase.shared.chapterCounts(translationId: translationId)[book] ?? 0
         return chapter < chapterCount || nextCoveredBook(after: book, translationId: translationId) != nil
-    }
-
-    /// Where a translation reads a place from, by core's rule: the place,
-    /// at its last chapter where the translation numbers fewer, else the
-    /// same testament's first book it has — so switching to the Brenton
-    /// Septuagint in Matthew opens Genesis rather than an empty page. A
-    /// translation that holds nothing keeps the place.
-    private nonisolated static func placeInTranslation(_ translationId: String, book: Int, chapter: Int) -> (book: Int, chapter: Int) {
-        LampTranslationCoverage.landing(
-            book: book,
-            chapter: chapter,
-            chapterCounts: TranslationDatabase.shared.chapterCounts(translationId: translationId)
-        ) ?? (book, chapter)
     }
 
     /// Get the label for the previous chapter (e.g., "Genesis 49")
@@ -4155,9 +4162,13 @@ struct ReaderView: View {
                 Task { await highlightManager.reloadAfterExternalChange() }
             }
         }
+        .onChange(of: studyNavigator?.pendingBible.map { LampExactID($0.translation.id) }) {
+            if openedFor == date { applyPendingBible() }
+        }
         .task(id: date) {
             let action = ReaderAppearance.action(openedFor: openedFor, date: date)
             if action == .resume {
+                applyPendingBible()
                 if toolbarMode == .plan { loadQuizForCurrentReading() }
                 return
             }
@@ -4195,6 +4206,7 @@ struct ReaderView: View {
                     loadPlanReading(at: 0)
                 }
             }
+            applyPendingBible()
         }
         .onChange(of: toolbarMode) { _, newMode in
             if newMode == .plan {

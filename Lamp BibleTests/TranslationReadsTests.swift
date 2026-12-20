@@ -413,7 +413,8 @@ final class TranslationReadsTests: XCTestCase {
         XCTAssertEqual(installed.abbreviation, id)
         XCTAssertTrue(installed.tagsStrongs)
         XCTAssertEqual(installed.coverageLine, "1 book")
-        XCTAssertEqual(bibles.info[installed.id]?.isBundled, false)
+        let info = await bibles.info(for: installed.id, database: database)
+        XCTAssertEqual(info?.isBundled, false)
         XCTAssertFalse(sections.flatMap(\.rows).contains { $0.moduleID == "SECOND" })
         XCTAssertEqual(sections.last?.title, "Biblical Languages")
         XCTAssertEqual(sections.last?.rows.map(\.moduleID), ["TAHOT", "TAGNT", "LXX"])
@@ -426,6 +427,36 @@ final class TranslationReadsTests: XCTestCase {
 
     func testBibleOpensAtFirstBookWhenUncovered() async throws {
         try await checkBibleOpening(at: 19_023_004, expected: 40_001_001)
+    }
+
+    func testBibleClampsToLastChapter() async throws {
+        try await checkBibleOpening(at: 43_022_016, expected: 43_021_001)
+    }
+
+    func testBibleKeepsPlanReading() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let database = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
+        let bibles = try await PhoneBibles.load(database: database, hidden: "")
+        try await MainActor.run {
+            let navigator = AppNavigator()
+            let passage = AppNavigator.Passage(verseID: 43_003_016, planMode: true, planID: LampExactID("plan"))
+            navigator.open(.passage(passage))
+            navigator.open(.bibles)
+            bibles.open(LampExactID("TAGNT"), at: 43_003_018, in: navigator)
+            XCTAssertEqual(navigator.path, [.passage(passage)])
+            let choice = try XCTUnwrap(navigator.pendingBible)
+            let reading = ReaderView.VerseFetch.planReading(translationId: "BSB", startRef: 43_003_016, endRef: 43_004_002)
+            let fetch = ReaderView.VerseFetch.translationChange(
+                to: choice.translation.id, chapterCounts: choice.counts,
+                current: reading, planMode: passage.planMode, verse: 43_003_018
+            )
+            guard case let .planReading(id, start, end) = fetch else {
+                return XCTFail("Lost plan reading")
+            }
+            XCTAssertEqual(id, "TAGNT")
+            XCTAssertEqual(start, 43_003_016)
+            XCTAssertEqual(end, 43_004_002)
+        }
     }
 
     private func checkBibleOpening(at verse: Int, expected: Int) async throws {
