@@ -687,6 +687,23 @@ struct LinkedWritingSheet: View {
     }
 }
 
+struct KeyScripturesRow: View {
+    let labels: [String]
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: "book")
+            WrappingHStack(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 4) {
+                ForEach(labels.indices, id: \.self) { index in
+                    Text(labels[index]).fixedSize()
+                }
+            }
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+    }
+}
+
 struct DevotionalView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
@@ -1467,18 +1484,8 @@ struct DevotionalView: View {
             }
 
             // Key scriptures
-            if let scriptures = devotional.meta.keyScriptures, !scriptures.isEmpty {
-                HStack(spacing: 6) {
-                    Image(systemName: "book")
-                        .font(.caption)
-                    ForEach(scriptures, id: \.sv) { scripture in
-                        if let label = scripture.label {
-                            Text(label)
-                                .font(.caption)
-                        }
-                    }
-                }
-                .foregroundStyle(.secondary)
+            if let labels = devotional.meta.keyScriptures?.compactMap(\.label), !labels.isEmpty {
+                KeyScripturesRow(labels: labels)
             }
 
             Divider()
