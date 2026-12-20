@@ -4280,9 +4280,9 @@ struct ToolPanelView: View {
             let json = try NoteMedia.appending(ref, to: sections[index].mediaJson)
             let media = try notesStore.picturesAfterAdding(ref, to: json, moduleId: scope.moduleId, verseId: verseId)
             sections[index].mediaJson = json
-            guard let url = media[ref.id] else { return }
+            guard media[ref.id] != nil else { return }
             pictureInserted = true
-            noteEditor.insertPicture(id: ref.id, at: url, media: media)
+            noteEditor.insertPicture(id: ref.id, media: media)
             scheduleSave()
         } catch {
             print("[Notes] Failed to add a picture: \(error)")

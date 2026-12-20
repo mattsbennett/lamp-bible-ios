@@ -886,6 +886,74 @@ final class PersonalConversionTests: XCTestCase {
         return (phone, library)
     }
 
+    func testDamagedLocalPictureUsesPublishedDestinationOrBlocksWithPath() async throws {
+        enum Destination { case absent, damaged, published }
+        for state in [Destination.absent, .damaged, .published] {
+            let (store, server, pass) = try await UserModulesFixture.agreedPersonal(in: self, claimingWriting: true)
+            let path = "WritingMedia/writing/Café/map.png"
+            let local = store.documentsURL.appendingPathComponent(path)
+            let original = try Data(contentsOf: local)
+            let target = store.phone.library.rootURL.appendingPathComponent("Media/Devotionals/Café/map.png")
+            if state != .absent {
+                try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try (state == .published ? original : Data([9])).write(to: target)
+            }
+            let damaged = Data([0])
+            try damaged.write(to: local)
+            let bundle = await server.file(LampSyncSettingsStore.path)
+            let manifest = try LampSyncSettingsBundle.decode(XCTUnwrap(bundle).data).manifest
+            var conversion = job(store, .devotional)
+            var lines: [LibraryConversionPreflight.LogLine] = []
+            conversion.logMedia = { lines.append($0) }
+            conversion.logBlocker = { lines.append($0) }
+            await conversion.synced(source: UserModulesFixture.source, storage: pass.storage, manifest: manifest)
+            XCTAssertEqual(store.isClaimed(.devotional), state == .published, "\(lines)")
+            XCTAssertTrue(lines.contains { $0.path == path && $0.publicText.contains("local bytes differ from the published copy") }, "\(lines)")
+            XCTAssertEqual(try Data(contentsOf: local), damaged)
+            if state == .published { XCTAssertEqual(try Data(contentsOf: target), original) }
+            if state == .absent { XCTAssertFalse(fm.fileExists(atPath: target.path)) }
+        }
+    }
+
+    func testConversionRemovesAbandonedCopiesAndObsoleteEditorCache() async throws {
+        let store = try personal()
+        let cache = store.documentsURL.appendingPathComponent("TipTapEditorCache")
+        try fm.createDirectory(at: cache, withIntermediateDirectories: true)
+        try Data([1]).write(to: cache.appendingPathComponent("index.html"))
+        var launch = job(store, .notes)
+        launch.isSyncOff = { false }
+        await launch.runAtLaunch(manager: .forPass(in: store)) {}
+        XCTAssertFalse(fm.fileExists(atPath: cache.path))
+        try fm.createDirectory(at: cache, withIntermediateDirectories: true)
+        await launch.runAtLaunch(manager: .forPass(in: store)) {}
+        XCTAssertTrue(fm.fileExists(atPath: cache.path), "Only remove the old cache once")
+        for folder in ["Notes/1001001", "Devotionals/Café"] {
+            let dir = store.phone.library.rootURL.appendingPathComponent("Media/\(folder)")
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try Data([1]).write(to: dir.appendingPathComponent(".\(UUID()).tmp"))
+            try Data([1]).write(to: dir.appendingPathComponent(".abandoned.tmp"))
+            try Data([2]).write(to: dir.appendingPathComponent(".photo.png"))
+            let conversion = job(store, folder.hasPrefix("Notes") ? .notes : .devotional)
+            await conversion.run(nil)
+            let names = try fm.contentsOfDirectory(atPath: dir.path)
+            XCTAssertFalse(names.contains { $0.hasSuffix(".tmp") })
+            XCTAssertTrue(names.contains(".photo.png"))
+        }
+    }
+
+    func testRetryRepairsTruncatedPicturesWithoutServerRecords() async throws {
+        for kind in [ModuleType.notes, .devotional] {
+            let store = try personal()
+            let folders = try conflictPictures(store, kind: kind, listPhoto: true)
+            try fm.createDirectory(at: folders.library, withIntermediateDirectories: true)
+            let target = folders.library.appendingPathComponent("remote.png")
+            try Data().write(to: target)
+            await job(store, kind).run(nil)
+            XCTAssertTrue(store.isClaimed(kind))
+            XCTAssertEqual(try Data(contentsOf: target), Data([1]))
+        }
+    }
+
     func testConflictPicturesUseMetadataAndIgnoreNoteMarkdown() async throws {
         for kind in [ModuleType.notes, .devotional] {
             let store = try personal()

@@ -13227,6 +13227,66 @@ final class NoteEditorPageTests: XCTestCase {
         handle.run(js)
     }
 
+    func testPooledPageSwitchesFromDocumentsToClaimedPicturesAndRevokesOldURLs() async throws {
+        let database = try UserModulesFixture.empty(in: self)
+        let manager = ModuleSyncManager(database: database)
+        await manager.initialConflictLoad?.value
+        let store = NotesStore(database: database, manager: manager)
+        let verse = 1_001_001
+        func picture(width: CGFloat) throws -> NotePictureMap {
+            let image = UIGraphicsImageRenderer(size: CGSize(width: width, height: 10)).image { _ in }
+            let ref = try store.savePicture(image, moduleId: "notes", verseId: verse)
+            // The two documents deliberately use the same image ID.
+            let shared = DevotionalMediaReference(id: "map", type: .image, filename: ref.filename, mimeType: ref.mimeType)
+            let json = try NoteMedia.appending(shared, to: nil)
+            return store.pictures(json, moduleId: "notes", verseId: verse)
+        }
+        let view = host()
+        defer { view.detach() }
+        func open(_ key: String, media: NotePictureMap) async throws -> WKWebView {
+            view.attach(key: key, markdown: "![Photo](media/map)", fontSize: 16, media: media)
+            await eventually("note loaded") { view.isShowingDocument }
+            return try XCTUnwrap(view.subviews.compactMap { $0 as? WKWebView }.first)
+        }
+        func shown(_ web: WKWebView) async throws -> [String] {
+            let result = try await web.callAsyncJavaScript("""
+                const img = document.querySelector('figure.image-block img')
+                try { await img.decode() } catch {}
+                return [img.src, String(img.naturalWidth)]
+                """, arguments: [:], in: nil, contentWorld: .page)
+            return try XCTUnwrap(result as? [String])
+        }
+        let map = try picture(width: 10)
+        let first = try await open("before", media: map)
+        let old = try await shown(first)
+        XCTAssertTrue(old[0].hasPrefix("lamp-picture://"))
+        XCTAssertGreaterThan(Int(old[1]) ?? 0, 0)
+        view.detach()
+
+        let retaken = try await open("before", media: map)
+        let same = try await shown(retaken)
+        XCTAssertEqual(same, old)
+        view.detach()
+        // Even another key referencing the very same file gets a fresh address.
+        let other = try await open("other", media: map)
+        let changed = try await shown(other)
+        XCTAssertNotEqual(changed[0], same[0])
+        view.detach()
+
+        try database.write { try database.recordClaim(.notes, in: $0) }
+        let second = try await open("after", media: picture(width: 30))
+        XCTAssertTrue(first === second)
+        let current = try await shown(second)
+        XCTAssertTrue(current[0].hasPrefix("lamp-picture://"))
+        XCTAssertGreaterThan(Int(current[1]) ?? 0, Int(old[1]) ?? 0)
+        let leaked = try await second.callAsyncJavaScript("""
+            const img = new Image()
+            img.src = old
+            try { await img.decode(); return true } catch { return false }
+            """, arguments: ["old": old[0]], in: nil, contentWorld: .page)
+        XCTAssertEqual(leaked as? Bool, false)
+    }
+
     func testAnOpenedSectionReportsItsHeightAndItsEdits() async {
         let view = host()
         var heights: [CGFloat] = []
@@ -16719,6 +16779,7 @@ extension LibrarySyncPassTests {
         try FileManager.default.createDirectory(at: picture.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data("a picture".utf8).write(to: picture)
 
+        try Data([1]).write(to: picture.deletingLastPathComponent().appendingPathComponent(".abandoned.tmp"))
         let found = LibrarySyncPass.mediaFiles(in: documents, directory: "NoteMedia")
 
         XCTAssertEqual(Array(found.keys), ["NoteMedia/notes-1/pic.jpg"])

@@ -6,6 +6,101 @@
 import SwiftUI
 import UIKit
 import WebKit
+import UniformTypeIdentifiers
+import ImageIO
+
+/// WebKit may read the bundled editor, but neither Documents nor the library.
+/// Give each picture this page knows an opaque URL. Never take a file path
+/// from the page, including from Markdown pasted into the editor.
+@MainActor
+final class WritingPictures: NSObject, WKURLSchemeHandler {
+    static let scheme = "lamp-picture"
+    private var urls: [EditorPicture: URL] = [:]
+    private var files: [URL: EditorPicture] = [:]
+    private var loads: [ObjectIdentifier: Task<Void, Never>] = [:]
+
+    func address(_ picture: EditorPicture) -> String {
+        guard picture.url.isFileURL else { return "" }
+        if let url = urls[picture] { return url.absoluteString }
+        let url = URL(string: "\(Self.scheme)://image/\(UUID().uuidString)")!
+        urls[picture] = url
+        files[url] = picture
+        return url.absoluteString
+    }
+
+    /// Retain stable addresses for unchanged pictures, revoking everything
+    /// left out of the new map (including all of a pooled page's old note).
+    func register<T>(_ build: ((EditorPicture) -> String) -> T) -> T {
+        var current = Set<EditorPicture>()
+        let result = build { picture in
+            current.insert(picture)
+            return address(picture)
+        }
+        urls = urls.filter { current.contains($0.key) }
+        files = files.filter { current.contains($0.value) }
+        return result
+    }
+
+    func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
+        guard let url = task.request.url, let picture = files[url] else {
+            task.didFailWithError(URLError(.fileDoesNotExist))
+            return
+        }
+        let key = ObjectIdentifier(task)
+        loads[key] = Task {
+            defer { loads[key] = nil }
+            do {
+                try await Self.read(picture) { mime, data in
+                    try Task.checkCancellation()
+                    guard self.files[url] != nil else { throw URLError(.cancelled) }
+                    if let mime {
+                        // Revoking an address would otherwise leave WebKit free
+                        // to serve the previous note's image from memory.
+                        guard let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+                            headerFields: ["Content-Type": mime, "Cache-Control": "no-store"]) else {
+                            throw URLError(.badServerResponse)
+                        }
+                        task.didReceive(response)
+                    }
+                    task.didReceive(data)
+                }
+                if !Task.isCancelled { task.didFinish() }
+            } catch {
+                if !Task.isCancelled { task.didFailWithError(error) }
+            }
+        }
+    }
+
+    func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {
+        loads.removeValue(forKey: ObjectIdentifier(task))?.cancel()
+    }
+
+    nonisolated static func imageType(for picture: EditorPicture, prefix: Data) -> String? {
+        if let type = UTType(filenameExtension: picture.url.pathExtension), type.conforms(to: .image),
+           let mime = type.preferredMIMEType { return mime }
+        if let mime = picture.mimeType, UTType(mimeType: mime)?.conforms(to: .image) == true { return mime }
+        guard let source = CGImageSourceCreateWithData(prefix as CFData, nil),
+              let identifier = CGImageSourceGetType(source),
+              let type = UTType(identifier as String), type.conforms(to: .image) else { return nil }
+        return type.preferredMIMEType
+    }
+
+    @concurrent private static func read(
+        _ picture: EditorPicture, send: @MainActor (String?, Data) throws -> Void
+    ) async throws {
+        let file = picture.url
+        let values = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard values.isRegularFile == true, values.isSymbolicLink == false else { throw URLError(.noPermissionsToReadFile) }
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        guard let first = try handle.read(upToCount: 32 * 1024), !first.isEmpty,
+              let mime = imageType(for: picture, prefix: first) else { throw URLError(.cannotDecodeContentData) }
+        try await send(mime, first)
+        while !Task.isCancelled, let chunk = try handle.read(upToCount: 256 * 1024), !chunk.isEmpty {
+            try await send(nil, chunk)
+        }
+    }
+}
 
 /// Container that holds WKWebView and can embed a SwiftUI header
 class TipTapWebViewContainer: UIView, UIScrollViewDelegate {
@@ -20,17 +115,12 @@ class TipTapWebViewContainer: UIView, UIScrollViewDelegate {
     /// Told when the header scrolls up out of sight and back, so the host
     /// can put the title in its bar while the header is hidden.
     var onHeaderScrolledAway: ((Bool) -> Void)?
-    /// The media refs the editor's map was last built from, and the map: an
-    /// update comes with every keystroke, and building the map looks for
-    /// each file on disk. A map missing a file is built again next update,
-    /// so a file that arrives late still shows.
-    var mediaMapKey: String?
-    var mediaMap: [String: String] = [:]
-    var mediaMapComplete = false
+    /// The map itself is the key. Each picture includes its file stamp.
+    var mediaMap: [String: EditorPicture] = [:]
 
     override init(frame: CGRect) {
         let config = WKWebViewConfiguration()
-        config.preferences.setValue(true, forKey: "allowFileAccessFromFileURLs")
+        config.setURLSchemeHandler(WritingPictures(), forURLScheme: WritingPictures.scheme)
         // Apple's Writing Tools only with the AI features on, fixed when the
         // editor opens.
         config.writingToolsBehavior = AIFeatures.shared.writingTools
@@ -263,10 +353,8 @@ struct TipTapEditorView<Header: View>: UIViewRepresentable {
         // Set up onReady callback - capture binding directly
         let contentBinding = $markdownContent
         let initialContent = markdownContent
-        let mediaMap = buildMediaMap()
-        container.mediaMapKey = mediaMapKey
+        let mediaMap = mediaMapKey()
         container.mediaMap = mediaMap
-        container.mediaMapComplete = mediaMap.count == (mediaRefs?.count ?? 0)
         let initialEditMode = editMode
         let initialFontSize = fontSize
         let initialViewMode = viewMode
@@ -274,9 +362,9 @@ struct TipTapEditorView<Header: View>: UIViewRepresentable {
 
         coordinator.onReady = { [weak container] in
             DispatchQueue.main.async {
-                coordinator.setContent(initialContent)
                 // The latest map: a page loaded again holds none of it.
                 coordinator.setMediaMap(container?.mediaMap ?? mediaMap)
+                coordinator.setContent(initialContent)
                 if initialEditMode == .markdown {
                     coordinator.switchToMarkdown()
                 }
@@ -301,8 +389,8 @@ struct TipTapEditorView<Header: View>: UIViewRepresentable {
         }
 
         // Load the editor HTML
-        if let page = TipTapPage.editorPage() {
-            webView.loadFileURL(page.url, allowingReadAccessTo: page.readable)
+        if let page = Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "TipTapEditor") {
+            webView.loadFileURL(page, allowingReadAccessTo: page.deletingLastPathComponent())
         } else {
             print("[TipTapEditorView] ERROR: TipTapEditor/index.html not found in bundle!")
         }
@@ -351,15 +439,11 @@ struct TipTapEditorView<Header: View>: UIViewRepresentable {
             }
         }
 
-        // Update media map when refs change
-        let key = mediaMapKey
-        if key != container.mediaMapKey || !container.mediaMapComplete {
-            let map = buildMediaMap()
-            let changed = key != container.mediaMapKey || map != container.mediaMap
-            container.mediaMapKey = key
+        // Sync can replace a file without changing its reference.
+        let map = mediaMapKey()
+        if map != container.mediaMap {
             container.mediaMap = map
-            container.mediaMapComplete = map.count == (mediaRefs?.count ?? 0)
-            if changed { coordinator.setMediaMap(map) }
+            coordinator.setMediaMap(map)
         }
 
         // Update header
@@ -372,22 +456,15 @@ struct TipTapEditorView<Header: View>: UIViewRepresentable {
 
     // MARK: - Helpers
 
-    /// What the media map is built from: the writing, its module, and each
-    /// ref's id and file.
-    private var mediaMapKey: String {
-        let refs = (mediaRefs ?? []).map { "\($0.id)=\($0.filename)" }.joined(separator: ",")
-        return "\(devotionalId ?? "")|\(moduleId ?? "")|\(refs)"
-    }
-
-    private func buildMediaMap() -> [String: String] {
+    func mediaMapKey(store: WritingStore = .shared) -> [String: EditorPicture] {
         guard let refs = mediaRefs,
               let devId = devotionalId,
               let modId = moduleId else { return [:] }
 
-        var map: [String: String] = [:]
+        var map: [String: EditorPicture] = [:]
         for ref in refs {
-            if let url = try? WritingStore.shared.mediaURL(for: ref, writingId: devId, moduleId: modId) {
-                map[ref.id] = url.absoluteString
+            if let url = try? store.mediaURL(for: ref, writingId: devId, moduleId: modId) {
+                map[ref.id] = EditorPicture(url, mimeType: ref.mimeType)
             }
         }
         return map

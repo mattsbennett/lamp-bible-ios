@@ -491,6 +491,54 @@ struct Devotional: Codable, Identifiable, Equatable, Hashable {
     // Identifiable conformance (not stored, derived from meta.id)
     var id: String { meta.id }
 
+    // Isolate each destination (without its optional Markdown title) so
+    // core can validate ownership and filenames independently for display.
+    private static let portableLink = try! NSRegularExpression(
+        pattern: #"(!?)\[[^\]]*\]\((lamp-media://[^)]*?)(?:\s+(?:"[^"]*"|'[^']*'))?\)"#
+    )
+
+    static func portableReferences(in text: String, owner: String) -> [LampPortableDevotionalMedia.Reference] {
+        let range = NSRange(text.startIndex..., in: text)
+        return portableLink.matches(in: text, range: range).compactMap { match in
+            guard let destination = Range(match.range(at: 2), in: text) else { return nil }
+            let prefix = match.range(at: 1).length == 1 ? "!" : ""
+            let link = "\(prefix)[](\(text[destination]))"
+            guard let ref = try? LampPortableDevotionalMedia.references(in: link, devotionalID: owner).first,
+                  LampExactID.same(ref.devotionalID, owner) else { return nil }
+            return ref
+        }
+    }
+
+    /// A portable picture names its owner both in the body and in its
+    /// media ID. When the files travel with a copy, change both together.
+    mutating func giveCopyIdentity(_ newID: String) {
+        let old = meta.id
+        meta.id = newID
+        guard let references = media else { return }
+        var replacements: [LampExactID: String] = [:]
+        for (index, ref) in references.enumerated() {
+            guard LampExactID.same(ref.id, "lamp-media://\(old)/\(ref.filename)") else { continue }
+            let link = "lamp-media://\(newID)/\(ref.filename)"
+            replacements[LampExactID(ref.id)] = link
+            var moved = DevotionalMediaReference(
+                id: link, type: ref.type, filename: ref.filename, mimeType: ref.mimeType,
+                size: ref.size, width: ref.width, height: ref.height, duration: ref.duration,
+                waveform: ref.waveform, transcription: ref.transcription, alt: ref.alt
+            )
+            moved.created = ref.created
+            media?[index] = moved
+        }
+        guard let text = markdownContent, !replacements.isEmpty else { return }
+        let result = NSMutableString(string: text)
+        for match in Self.portableLink.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
+            let range = match.range(at: 2)
+            if let link = replacements[LampExactID(result.substring(with: range))] {
+                result.replaceCharacters(in: range, with: link)
+            }
+        }
+        markdownContent = result as String
+    }
+
     // Hashable conformance (use id for hashing)
     func hash(into hasher: inout Hasher) {
         hasher.combine(id)
@@ -842,8 +890,23 @@ struct DevotionalEntry: Codable, FetchableRecord, PersistableRecord, Identifiabl
 
         let footnotes = footnotesJson.flatMap(Devotional.footnotes(fromStoredJSON:))
 
-        let media: [DevotionalMediaReference]? = mediaJson.flatMap { json in
+        var media: [DevotionalMediaReference]? = mediaJson.flatMap { json in
             try? JSONDecoder().decode([DevotionalMediaReference].self, from: Data(json.utf8))
+        }
+
+        // A Mac writing can name a picture only in Markdown. Use the
+        // authored link as its ID, as the portable exporter does, without
+        // discarding richer metadata or changing the stored row.
+        if let markdownContent, markdownContent.contains("lamp-media://") {
+            var listed = Set((media ?? []).map { LampExactID($0.id) })
+            for link in Devotional.portableReferences(in: markdownContent, owner: id)
+            where listed.insert(LampExactID(link.id)).inserted {
+                var ref = DevotionalMediaReference(id: link.id, type: link.kind == .image ? .image : .audio,
+                                                   filename: link.filename, mimeType: link.mimeType)
+                ref.created = nil
+                if media == nil { media = [] }
+                media?.append(ref)
+            }
         }
 
         let series: DevotionalSeriesInfo? = {

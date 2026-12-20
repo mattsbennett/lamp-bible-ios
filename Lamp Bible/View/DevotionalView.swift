@@ -1134,6 +1134,13 @@ struct DevotionalView: View {
         .onReceive(NotificationCenter.default.publisher(for: .writingsDidChange)) { _ in
             Task { await takeInNewerStoredCopy() }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { notification in
+            guard LibraryModulesChange.types(in: notification).contains(.devotional) else { return }
+            // Pictures can arrive without a newer writing revision, even
+            // while editing. Refresh their URLs without replacing typed text.
+            tiptapCoordinator?.setMediaMap(buildMediaMap())
+            Task { await takeInNewerStoredCopy() }
+        }
         .task(id: devotional.meta.id) {
             #if DEBUG
             if UserDefaults.standard.bool(forKey: "OtherFilesDemo") {
@@ -1264,6 +1271,7 @@ struct DevotionalView: View {
     }
 
     var body: some View {
+        let showMarks = Self.showsReviewMarks(mode: mode, marksReviewable: marksReviewable)
         editorWithSheets
         .fullScreenCover(item: $openDeck) { entry in
             DeckViewerView(entry: entry)
@@ -1276,11 +1284,9 @@ struct DevotionalView: View {
             if marksReviewable, UserDefaults.standard.bool(forKey: "ReviewMarksDemo") { seedReviewMarksDemo() }
         }
         #endif
-        // The writing's review marks, followed while it's open and marks are
-        // shown (while editing); another writing, or marks turned off or the
-        // mode left, starts again.
-        .task(id: ReviewFollowing(writingID: devotional.meta.id, isShown: showsReviewMarks)) {
-            await reviewSession.follow(writingID: devotional.meta.id, text: markdownContent, isShown: showsReviewMarks)
+        // Reading and editing share the same marks as the writer switches modes.
+        .task(id: ReviewFollowing(writingID: devotional.meta.id, isShown: showMarks)) {
+            await reviewSession.follow(writingID: devotional.meta.id, text: markdownContent, isShown: showMarks)
         }
         .onChange(of: markdownContent) { _, text in reviewSession.textChanged(text) }
         .task(id: AccessRequest(module: LampExactID(moduleId), attempt: accessAttempt)) {
@@ -1831,10 +1837,10 @@ struct DevotionalView: View {
         guard markdown != markdownContent else { return }
         // The editor resolves images as it draws them: the media the copy
         // brings has to be known to it first.
-        var mediaMap: [String: String] = [:]
+        var mediaMap: [String: EditorPicture] = [:]
         for ref in stored.media ?? [] {
             if let url = try? WritingStore.shared.mediaURL(for: ref, writingId: stored.meta.id, moduleId: moduleId) {
-                mediaMap[ref.id] = url.absoluteString
+                mediaMap[ref.id] = EditorPicture(url, mimeType: ref.mimeType)
             }
         }
         tiptapCoordinator?.setMediaMap(mediaMap)
@@ -2046,11 +2052,12 @@ struct DevotionalView: View {
                 // Get local file URL for display
                 let localURL = try WritingStore.shared.mediaURL(
                     for: mediaRef, writingId: devotional.meta.id, moduleId: moduleId
-                )?.absoluteString ?? ""
+                )
 
                 await MainActor.run {
                     // Insert via TipTap
-                    tiptapCoordinator?.insertImage(mediaId: mediaId, caption: "", localURL: localURL)
+                    let picture = localURL.map { EditorPicture($0, mimeType: mediaRef.mimeType) }
+                    tiptapCoordinator?.insertImage(mediaId: mediaId, caption: "", picture: picture)
 
                     // Update media map so editor can resolve the new image
                     tiptapCoordinator?.setMediaMap(buildMediaMap())
@@ -2238,7 +2245,7 @@ struct DevotionalView: View {
                     .accessibilityLabel("Ask the Assistant")
                 }
             }
-            if showsReviewMarks && reviewSession.count > 0 {
+            if Self.showsReviewMarks(mode: mode, marksReviewable: marksReviewable) && reviewSession.count > 0 {
                 ToolbarItem(placement: .bottomBar) {
                     reviewControl
                 }
@@ -2307,7 +2314,7 @@ struct DevotionalView: View {
         PanelMenuState(
             mode: mode, editMode: editMode, editable: writingIsEditable, canType: canType,
             assistant: aiFeatures.isEnabled, files: showsFilesButton, syncIsOff: syncIsOff,
-            review: showsReviewMarks ? reviewSession.count : 0,
+            review: Self.showsReviewMarks(mode: mode, marksReviewable: marksReviewable) ? reviewSession.count : 0,
             unshown: reviewSession.unshownMarks, canRestore: reviewSession.canRestore,
             fontSize: fontSize, presentFontMultiplier: presentFontMultiplier,
             syncStatus: syncStatus, decks: linkedDecks.map { "\($0.id)\u{1F}\($0.title)" }
@@ -2393,7 +2400,7 @@ struct DevotionalView: View {
             note: mode == .edit ? syncNote : nil,
             items: actions
         ))
-        if showsReviewMarks && reviewSession.count > 0 {
+        if Self.showsReviewMarks(mode: mode, marksReviewable: marksReviewable) && reviewSession.count > 0 {
             var review: [Item] = []
             if mode == .edit && editMode == .markdown {
                 review.append(Item(id: "review-visual", title: "Visual Edit", systemImage: "pencil") {
@@ -2406,23 +2413,27 @@ struct DevotionalView: View {
                 review.append(Item(id: "review-previous", title: "Previous Change", systemImage: "chevron.up") {
                     tiptapCoordinator?.goToReviewMark(forward: false)
                 })
-                // Both can answer with an alert.
-                review.append(Item(id: "review-selection", title: "Mark Selection as Reviewed",
-                                   systemImage: "text.badge.checkmark", opensSomething: true) { markSelectionAsReviewed() })
-                if mode == .edit && reviewSession.canRestore {
-                    review.append(Item(id: "review-restore", title: "Restore Original Wording",
-                                       systemImage: "arrow.uturn.backward", opensSomething: true) { restoreSelection() })
+                if editing {
+                    // Both can answer with an alert.
+                    review.append(Item(id: "review-selection", title: "Mark Selection as Reviewed",
+                                       systemImage: "text.badge.checkmark", opensSomething: true) { markSelectionAsReviewed() })
+                    if reviewSession.canRestore {
+                        review.append(Item(id: "review-restore", title: "Restore Original Wording",
+                                           systemImage: "arrow.uturn.backward", opensSomething: true) { restoreSelection() })
+                    }
                 }
             }
-            review.append(Item(id: "review-all", title: "Mark All as Reviewed", systemImage: "checkmark.circle") {
-                reviewSession.clearAll()
-            })
+            if editing {
+                review.append(Item(id: "review-all", title: "Mark All as Reviewed", systemImage: "checkmark.circle") {
+                    markAllAsReviewed()
+                })
+            }
             let count = reviewSession.count == 1 ? "1 to Review" : "\(reviewSession.count) to Review"
             let title: String
             if mode == .edit && editMode == .markdown {
                 title = "\(count). Changes are marked in Visual."
             } else if reviewSession.unshownMarks > 0 {
-                title = "\(count). Some can’t be shown here; Mark All as Reviewed clears them too."
+                title = "\(count). \(unshownReviewMessage)"
             } else {
                 title = count
             }
@@ -3097,10 +3108,10 @@ struct DevotionalView: View {
         return aiFeatures.marksReviews && writingIsEditable
     }
 
-    /// Whether they're drawn now: only while editing, since reviewing one
-    /// clears it or puts wording back. Reading shows the writing as it reads.
-    private var showsReviewMarks: Bool {
-        marksReviewable && mode == .edit
+    private var editing: Bool { mode == .edit }
+
+    static func showsReviewMarks(mode: DevotionalViewMode, marksReviewable: Bool) -> Bool {
+        marksReviewable && mode != .present
     }
 
     #if DEBUG
@@ -3196,18 +3207,18 @@ struct DevotionalView: View {
         reviewSession.onMarksChanged = { [weak coordinator] marked, changes in
             coordinator?.setReviewMarks(marked, changes: changes)
         }
-        coordinator.onReviewClear = { [weak reviewSession] marked, pageText in
+        coordinator.connectReviewActions(editing: { editing }, clear: { [weak reviewSession] marked, pageText in
             reviewSession?.clear(markedMarkdown: marked, pageText: pageText, answersPage: true, wholeBlock: true)
-        }
-        coordinator.onReviewRestore = { [weak reviewSession] changeID, pageText in
+        }, restore: { [weak reviewSession] changeID, pageText in
             reviewSession?.restore(changeID: changeID, pageText: pageText)
-        }
+        })
         reviewSession.applyRestore = { [weak coordinator] text, expected in
             guard let coordinator else { return nil }
             // A newer copy stored since this one was loaded would take the
             // save as a copy of its own beside it: the restore would never
             // reach this writing.
             guard await !Self.storedIsNewer(id: devotional.meta.id, than: baseLastModified) else { return nil }
+            guard editing else { return nil }
             let generation = documentGeneration
             let restored = await withCheckedContinuation { continuation in
                 coordinator.restoreWording(text, expecting: expected) { continuation.resume(returning: $0) }
@@ -3251,9 +3262,13 @@ struct DevotionalView: View {
         }
     }
 
-    /// How much is still to read, and the clears that don't need a
-    /// paragraph's ✓: the selection, or everything. Markdown editing draws
-    /// no marks, and says where they are.
+    private var unshownReviewMessage: String {
+        editing
+            ? "Some changes can’t be shown here. Mark All as Reviewed clears them too."
+            : "Some changes can’t be shown here. They’re still counted."
+    }
+
+    /// Step through changes in either mode. Only editing can clear or restore them.
     private var reviewControl: some View {
         Menu {
             if mode == .edit && editMode == .markdown {
@@ -3265,7 +3280,7 @@ struct DevotionalView: View {
             } else {
                 if reviewSession.unshownMarks > 0 {
                     Section {
-                        Text("Some changes can’t be shown here. They’re still counted, and Mark All as Reviewed clears them too.")
+                        Text(unshownReviewMessage)
                     }
                 }
                 // Each selects the change it lands on, for the two below it.
@@ -3277,18 +3292,21 @@ struct DevotionalView: View {
                         Label("Previous Change", systemImage: "chevron.up")
                     }
                 }
-                Button(action: markSelectionAsReviewed) {
-                    Label("Mark Selection as Reviewed", systemImage: "text.badge.checkmark")
-                }
-                // In editing, where the change it makes is saved.
-                if mode == .edit && reviewSession.canRestore {
-                    Button(action: restoreSelection) {
-                        Label("Restore Original Wording", systemImage: "arrow.uturn.backward")
+                if editing {
+                    Button(action: markSelectionAsReviewed) {
+                        Label("Mark Selection as Reviewed", systemImage: "text.badge.checkmark")
+                    }
+                    if reviewSession.canRestore {
+                        Button(action: restoreSelection) {
+                            Label("Restore Original Wording", systemImage: "arrow.uturn.backward")
+                        }
                     }
                 }
             }
-            Button(action: { reviewSession.clearAll() }) {
-                Label("Mark All as Reviewed", systemImage: "checkmark.circle")
+            if editing {
+                Button(action: { markAllAsReviewed() }) {
+                    Label("Mark All as Reviewed", systemImage: "checkmark.circle")
+                }
             }
         } label: {
             // The count beside the mark: a bar's label shows its icon alone.
@@ -3307,9 +3325,14 @@ struct DevotionalView: View {
         .accessibilityHint("Passages the assistant changed that you haven’t read yet")
     }
 
+    private func markAllAsReviewed() {
+        guard editing else { return }
+        reviewSession.clearAll()
+    }
+
     private func markSelectionAsReviewed() {
         tiptapCoordinator?.reviewMarkdownForSelection { marked, pageText in
-            guard let marked else { return }
+            guard editing, let marked else { return }
             reviewSession.clear(markedMarkdown: marked, pageText: pageText)
         }
     }
@@ -3324,6 +3347,7 @@ struct DevotionalView: View {
     /// passage, touched either way, refuses the whole.
     private func restoreSelection() {
         tiptapCoordinator?.reviewChangesForSelection { ids, unnamed, caret, marked, pageText in
+            guard editing else { return }
             if unnamed, let marked {
                 reviewSession.restore(markedMarkdown: marked, pageText: pageText)
             } else if !ids.isEmpty {
@@ -3389,7 +3413,7 @@ struct DevotionalView: View {
         store: WritingStore
     ) async -> WritingSaveLine.KeptCopy? {
         var copy = devotional
-        copy.meta.id = id
+        copy.giveCopyIdentity(id)
         copy.meta.title = devotional.meta.title + " (your edits)"
         guard let from = try? store.sourceFolder(for: devotional, moduleId: moduleId),
               let to = try? store.mediaFolder(writingId: id, moduleId: moduleId) else { return nil }
@@ -3595,14 +3619,14 @@ struct DevotionalView: View {
     }
 
     /// Build a media map for the TipTap editor { mediaId: fileURL }
-    private func buildMediaMap() -> [String: String] {
+    private func buildMediaMap() -> [String: EditorPicture] {
         guard let refs = devotional.media else { return [:] }
-        var map: [String: String] = [:]
+        var map: [String: EditorPicture] = [:]
         for ref in refs {
             if let url = try? WritingStore.shared.mediaURL(
                 for: ref, writingId: devotional.meta.id, moduleId: moduleId
             ) {
-                map[ref.id] = url.absoluteString
+                map[ref.id] = EditorPicture(url, mimeType: ref.mimeType)
             }
         }
         return map

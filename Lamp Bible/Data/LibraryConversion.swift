@@ -46,8 +46,29 @@ struct LibraryConversion {
         LibraryRecordsMove.schedule()
     }
 
+    // Older editors copied the bundle into Documents for file access.
+    // A folder created at that path after migration belongs to the user.
+    private func removeOldEditorCache() {
+        let files = FileManager.default
+        let marker = support.appendingPathComponent(".removed-tiptap-cache")
+        guard !files.fileExists(atPath: marker.path) else { return }
+        let cache = database.documentsURL.appendingPathComponent("TipTapEditorCache")
+        do {
+            if files.fileExists(atPath: cache.path), try cache.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true {
+                try files.removeItem(at: cache)
+            }
+            try files.createDirectory(at: support, withIntermediateDirectories: true)
+            try Data().write(to: marker, options: .atomic)
+        } catch {
+            logDeferred(.init(publicText: "Editor cache cleanup deferred"))
+        }
+    }
+
     @MainActor func runAtLaunch(manager: ModuleSyncManager, schedule: () -> Void) async {
-        let off = await Task.detached { isSyncOff() }.value
+        let off = await Task.detached {
+            removeOldEditorCache()
+            return isSyncOff()
+        }.value
         guard !manager.isSyncing, off || kinds.contains(where: PersonalConversionPreflight.kinds.contains) else { return }
         LibrarySyncPass.takeGate(manager)
         defer { LibrarySyncPass.releaseGate(manager, schedule: schedule) }
@@ -1303,11 +1324,20 @@ private extension LibraryConversion {
         })
         try requireSameStores()
         if try move.hasPersonalRows(kind) { try block("libraryOnly") }
+        if kind == .notes || kind == .devotional {
+            try move.sweepTemporaryPictures(kind == .notes ? .note : .devotional)
+        }
         if note.personal == nil { note.personal = [:] }
         note.personal?[kind.rawValue] = stage
         try save(note)
 
         if let server, let records = inputs.records {
+            move.damagedPicture = { id, path, kept in
+                let action = kept ? "kept published picture" : "blocked"
+                progress.queue(.init(publicText: "Library conversion \(kind.rawValue) \(action): local bytes differ from the published copy",
+                                     moduleID: id, path: path), to: kept ? logMedia : logBlocker)
+            }
+            move.uploadedDigest = { records.record($0, in: server.source)?.uploadedDigest }
             for (offset, index) in readOnly.enumerated() {
                 try Task.checkCancellation()
                 let id = scan.modules[index].id
@@ -1367,6 +1397,9 @@ private extension LibraryConversion {
             progress.queue(.init(publicText: message, moduleID: failure?.id, path: failure?.result.firstPictureMismatch),
                            to: logBlocker)
             throw Failure.blocked
+        }
+        if kind == .devotional, let server, let records = inputs.records {
+            try move.keepPublishedPictures(server, records: records)
         }
         finishedPreparation = true
         prepared(kind, since: preparing, modules: paths.count, staged: paths.count, progress: progress)

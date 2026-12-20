@@ -16,7 +16,7 @@ class TipTapEditorCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDel
     weak var webView: WKWebView?
     private var isReady = false
     private var pendingContent: String?
-    private var pendingMediaMap: [String: String]?
+    private var pendingMediaMap: [String: EditorPicture]?
     private var pendingMode: String?
     private var pendingViewMode: String?
     private var pendingTheme: Bool?
@@ -143,13 +143,13 @@ class TipTapEditorCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDel
             appliedTheme = nil
             appliedFontSize = nil
             // Apply any pending state
-            if let content = pendingContent {
-                pendingContent = nil
-                setContent(content)
-            }
             if let map = pendingMediaMap {
                 pendingMediaMap = nil
                 setMediaMap(map)
+            }
+            if let content = pendingContent {
+                pendingContent = nil
+                setContent(content)
             }
             if let mode = pendingMode {
                 pendingMode = nil
@@ -272,6 +272,22 @@ class TipTapEditorCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDel
     }
 
     // MARK: - Review marks
+
+    /// The page can outlive an edit. Check the host's mode at delivery.
+    func connectReviewActions(
+        editing: @escaping () -> Bool,
+        clear: @escaping (String, String?) -> Void,
+        restore: @escaping (String, String?) -> Void
+    ) {
+        onReviewClear = { marked, text in
+            guard editing() else { return }
+            clear(marked, text)
+        }
+        onReviewRestore = { id, text in
+            guard editing() else { return }
+            restore(id, text)
+        }
+    }
 
     /// Shows the writing assistant's changes still to read: the document's
     /// Markdown with markers at each edge (`LampWritingReview.markedMarkdown`),
@@ -471,11 +487,15 @@ class TipTapEditorCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDel
         evaluateJS("window.editorAPI.insertScriptureQuote(\"\(escapedCitation)\", \"\(escapedQuotation)\")")
     }
 
-    func insertImage(mediaId: String, caption: String, localURL: String) {
+    private var pictures: WritingPictures? {
+        webView?.configuration.urlSchemeHandler(forURLScheme: WritingPictures.scheme) as? WritingPictures
+    }
+
+    func insertImage(mediaId: String, caption: String, picture: EditorPicture?) {
         guard isReady else { return }
         let escapedId = mediaId.jsEscaped()
         let escapedCaption = caption.jsEscaped()
-        let escapedURL = localURL.jsEscaped()
+        let escapedURL = picture.flatMap { pictures?.address($0) } ?? ""
         evaluateJS("window.editorAPI.insertImage(\"\(escapedId)\", \"\(escapedCaption)\", \"\(escapedURL)\")")
     }
 
@@ -608,12 +628,14 @@ class TipTapEditorCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDel
         evaluateJS("window.editorAPI.setFontSize(\(Int(size)))")
     }
 
-    func setMediaMap(_ map: [String: String]) {
+    func setMediaMap(_ map: [String: EditorPicture]) {
         guard isReady else {
             pendingMediaMap = map
             return
         }
-        if let data = try? JSONSerialization.data(withJSONObject: map),
+        guard let pictures else { return }
+        let addresses = pictures.register { map.mapValues($0) }
+        if let data = try? JSONSerialization.data(withJSONObject: addresses),
            let json = String(data: data, encoding: .utf8) {
             evaluateJS("window.editorAPI.setMediaMap(\(json))")
         }

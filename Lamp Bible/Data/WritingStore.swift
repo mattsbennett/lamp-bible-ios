@@ -66,7 +66,9 @@ struct WritingStore {
 
     func mediaURL(for ref: DevotionalMediaReference, writingId: String, moduleId: String) throws -> URL? {
         let folder = try mediaFolder(writingId: writingId, moduleId: moduleId)
-        if usesLibrary, !LampPortableDevotionalMedia.isSafePathComponent(ref.filename) {
+        guard LampPortableDevotionalMedia.isSafePathComponent(writingId),
+              LampPortableDevotionalMedia.isSafePathComponent(moduleId),
+              LampPortableDevotionalMedia.isSafePathComponent(ref.filename) else {
             throw LampPortableDevotionalMedia.MetadataError.unsafeFilename(ref.filename)
         }
         let url = folder.appendingPathComponent(ref.filename)
@@ -98,9 +100,7 @@ struct WritingStore {
         for name in listed + linked.map(\.filename) {
             let source = old.appendingPathComponent(name)
             let target = folder.appendingPathComponent(name)
-            guard !files.fileExists(atPath: target.path), files.fileExists(atPath: source.path) else { continue }
-            try files.createDirectory(at: folder, withIntermediateDirectories: true)
-            try files.copyItem(at: source, to: target)
+            try PersonalConversion.copyMissingPicture(from: source, to: target)
         }
     }
 

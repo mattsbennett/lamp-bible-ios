@@ -455,8 +455,11 @@ struct WritingDocumentMarks: Equatable, Sendable {
 
     /// Nil where the document has none to draw. Off the main actor: the
     /// whole document is compared.
-    nonisolated static func load(writingID: String, document: String, text: String, known: [String]) -> Self? {
-        guard let review = try? LibrarySyncPass.reviewStore.review(writingID: writingID, document: document),
+    nonisolated static func load(
+        writingID: String, document: String, text: String, known: [String],
+        reviews: LampWritingReviewStore = LibrarySyncPass.reviewStore
+    ) -> Self? {
+        guard let review = try? reviews.review(writingID: writingID, document: document),
               !review.isEmpty else { return nil }
         let live = review.carryingToText(text, from: known)
         let drawing = live.drawing(in: text)
@@ -540,9 +543,9 @@ struct WritingDocumentPage: View {
         _held = State(initialValue: file?.contents)
     }
 
-    /// Marks are for editing: reviewing one clears it or puts wording back,
-    /// so reading shows the file as it reads.
-    private var marksShown: Bool { showsMarks && editable && editing }
+    /// Show the passages counted in Files as soon as the document opens.
+    /// Only editing offers to clear a mark or put the earlier words back.
+    var marksShown: Bool { showsMarks && editable }
 
     private func isEdit(_ candidate: String) -> Bool {
         held?.isEdit(candidate, baseline: baseline, canEdit: canEdit) == true
@@ -607,7 +610,7 @@ struct WritingDocumentPage: View {
                     .accessibilityLabel("More")
                 }
             }
-            if marksShown, review.count > 0 {
+            if editing, marksShown, review.count > 0 {
                 ToolbarItem(placement: .bottomBar) { reviewMenu }
             }
         }
@@ -744,9 +747,11 @@ struct WritingDocumentPage: View {
             coordinator?.setReviewMarks(marked, changes: changes)
         }
         coordinator.onReviewClear = { [weak review] marked, pageText in
+            guard editing else { return }
             review?.clear(markedMarkdown: marked, pageText: pageText, answersPage: true, wholeBlock: true)
         }
         coordinator.onReviewRestore = { [weak review] changeID, pageText in
+            guard editing else { return }
             review?.restore(changeID: changeID, pageText: pageText)
         }
         coordinator.onLinkTapped = { address in

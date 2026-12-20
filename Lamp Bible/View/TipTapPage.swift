@@ -20,6 +20,7 @@ final class TipTapPage: NSObject, WKScriptMessageHandler, WKNavigationDelegate, 
         case note
     }
 
+    private let pictures = WritingPictures()
     let kind: Kind
     let webView: WKWebView
     private(set) var isReady = false
@@ -53,6 +54,7 @@ final class TipTapPage: NSObject, WKScriptMessageHandler, WKNavigationDelegate, 
         let configuration = WKWebViewConfiguration()
         let controller = WKUserContentController()
         configuration.userContentController = controller
+        configuration.setURLSchemeHandler(pictures, forURLScheme: WritingPictures.scheme)
         offersWritingTools = AIFeatures.shared.isEnabled
         configuration.writingToolsBehavior = offersWritingTools ? .default : .none
         webView = WKWebView(frame: .zero, configuration: configuration)
@@ -81,47 +83,18 @@ final class TipTapPage: NSObject, WKScriptMessageHandler, WKNavigationDelegate, 
         keyboardBar = bar
         hasKeyboardBar = NoteKeyboardBar.install(holder, in: webView)
 
-        guard let page = Self.editorPage() else {
+        guard let page = Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "TipTapEditor") else {
             print("[TipTapPage] TipTapEditor/index.html is not in the bundle")
             isDead = true
             return
         }
-        webView.loadFileURL(page.url, allowingReadAccessTo: page.readable)
+        // Both Documents and the claimed library stay outside the page's
+        // read scope. Only the current note's registered pictures are served.
+        webView.loadFileURL(page, allowingReadAccessTo: page.deletingLastPathComponent())
     }
 
-    /// The editor's page, copied into Documents so it can show the pictures
-    /// a note or a writing keeps there: a page loaded from the app bundle
-    /// can read only what is beside it. The copy is refreshed whenever the
-    /// bundled page differs from it.
-    static func editorPage() -> (url: URL, readable: URL)? {
-        guard let bundled = Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "TipTapEditor") else {
-            return nil
-        }
-        let manager = FileManager.default
-        let documents = manager.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let folder = documents.appendingPathComponent("TipTapEditorCache", isDirectory: true)
-        let copy = folder.appendingPathComponent("index.html")
-        let stamp = { (url: URL) -> String? in
-            guard let attributes = try? manager.attributesOfItem(atPath: url.path) else { return nil }
-            let date = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-            return "\(date)|\(attributes[.size] as? Int ?? -1)"
-        }
-        if stamp(copy) == nil || stamp(copy) != stamp(bundled) {
-            do {
-                try manager.createDirectory(at: folder, withIntermediateDirectories: true)
-                try? manager.removeItem(at: copy)
-                try manager.copyItem(at: bundled, to: copy)
-            } catch {
-                // The bundled page still edits; it just can't show pictures.
-                return (bundled, bundled.deletingLastPathComponent())
-            }
-        }
-        return (copy, documents)
-    }
-
-    /// Where each of the document's pictures is, by id, for the editor.
     func useMedia(_ media: NotePictureMap) {
-        let json = media.editorJSON
+        let json = pictures.register { media.editorJSON(address: $0) }
         run("window.editorAPI.setMediaMap(\(json))")
     }
 
@@ -475,10 +448,11 @@ final class NoteEditorHandle: ObservableObject {
 
     /// Puts a picture where the caret was kept by `saveSelection`, the editor
     /// told where it and the note's others are, and brings the keyboard back.
-    func insertPicture(id: String, at url: URL, media: NotePictureMap) {
+    func insertPicture(id: String, media: NotePictureMap) {
         host?.page?.useMedia(media)
         TipTapKeyboard.allowFocus()
-        run("restoreSelection(); window.editorAPI.insertImage(\(TipTapPage.literal(id)), '', \(TipTapPage.literal(url.absoluteString)))")
+        // The image node resolves its ID from the map just installed.
+        run("restoreSelection(); window.editorAPI.insertImage(\(TipTapPage.literal(id)), '', '')")
     }
 
     func dismissKeyboard() { run("blur()") }
@@ -550,7 +524,9 @@ final class NoteEditorHostView: UIView {
     ) {
         let page = TipTapPagePool.shared.take(.note)
         self.page = page
-        // Before the text, which finds its pictures as it is loaded.
+        // Keep addresses across a host rebuild, but revoke even shared
+        // files before a different document can use this page.
+        if page.documentKey != key { page.useMedia([:]) }
         page.useMedia(media)
         self.media = media
         page.useVerseCatalog(translationId: UserDatabase.shared.getSettings().readerTranslation)

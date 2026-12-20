@@ -63,6 +63,21 @@ final class DevotionalFolderTransferTests: XCTestCase {
         )
     }
 
+    func testPortablePictureExportsBesideTheMarkdown() throws {
+        let id = UUID().uuidString
+        let source = try WritingStore.shared.mediaFolder(writingId: id, moduleId: moduleId)
+        guard !WritingStore.shared.usesLibrary else { return XCTFail("Expected an unclaimed fixture") }
+        defer { try? FileManager.default.removeItem(at: source.deletingLastPathComponent()) }
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        let bytes = Data([4, 6])
+        try bytes.write(to: source.appendingPathComponent("map.jpg"))
+        var row = DevotionalEntry(id: id, moduleId: moduleId, title: "Map", content: "", lastModified: 1)
+        row.contentJson = "![Map](lamp-media://\(id)/map.jpg)"
+        let output = try manager.exportDevotional(XCTUnwrap(row.toDevotional()), moduleId: moduleId, to: folder)
+        XCTAssertTrue(try String(contentsOf: output, encoding: .utf8).contains("![Map](media/map.jpg)"))
+        XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("media/map.jpg")), bytes)
+    }
+
     /// A deck beside a writing is refused on the phone, which keeps no decks
     /// of its own, while its writing comes in; the Mac imports the deck.
     func testADeckBesideAWritingIsLeftToTheMac() async throws {

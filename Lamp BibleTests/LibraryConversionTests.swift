@@ -183,6 +183,33 @@ final class LibraryConversionTests: XCTestCase {
         try await verify(job, server: server, expected: before)
     }
 
+    func testPublishedPictureRetryUsesTheRecordBeforeTheSource() async throws {
+        let phone = try UserModulesFixture.empty(in: self)
+        let server = LibraryServer()
+        let path = "WritingMedia/writing/map/old.jpg"
+        let good = Data([1, 2, 3])
+        let revision = await server.seed(path, good)
+        let manifest = try LampSyncLibraryManifest().recordingWrite(path, revision: revision, replacing: nil, at: 1)
+        let remote = LibraryConversion.Server(source: source, storage: LibraryServerStorage(server: server), manifest: manifest)
+        let move = PersonalConversion(database: phone, library: phone.phone.library)
+        let old = phone.documentsURL.appendingPathComponent(path)
+        let target = phone.phone.library.rootURL.appendingPathComponent("Media/Devotionals/map/old.jpg")
+        for file in [old, target] {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        }
+        try Data([1]).write(to: old)
+        try good.write(to: target)
+        var records = LampSyncFileRecords()
+        records.sources[source, default: .init()].files[path] = .init(uploadedDigest: LibrarySyncPass.digest(good))
+        try move.keepPublishedPictures(remote, records: records)
+        XCTAssertEqual(try Data(contentsOf: target), good)
+
+        try good.write(to: old)
+        try Data([1]).write(to: target)
+        try move.keepPublishedPictures(remote, records: .init())
+        XCTAssertEqual(try Data(contentsOf: target), good)
+    }
+
     func testLegacyWritingKeepsItsRowsWhenTheOtherDeviceConverts() async throws {
         let phone = try UserModulesFixture.empty(in: self)
         let tablet = try UserModulesFixture.empty(in: self)
@@ -222,6 +249,10 @@ final class LibraryConversionTests: XCTestCase {
         _ = try await LampSyncSettingsStore.update(in: LibraryServerStorage(server: server)) { bundle in
             bundle.manifest = try bundle.manifest.recordingWrite(mediaPath, revision: revision, replacing: nil, at: 125_000)
         }
+        // The server still lists earlier pictures after their paragraphs
+        // were removed. Legacy sync holds even those files by path.
+        let earlier = (1...9).map { "WritingMedia/writing/\($0 < 5 ? "map" : "morning")/old-\($0).jpg" }
+        for path in earlier { _ = try UserModulesFixture.picture(in: phone, path: path) }
         _ = try await runPass(phone, server)
         _ = try await runPass(tablet, server)
         func rows() throws -> [Row] {
@@ -245,6 +276,10 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertEqual(oldMorning.contentJson, morning.contentJson)
         XCTAssertEqual(LampPortableDevotionalMedia.plainMarkdown(from: oldMorning.contentJson), "Read Genesis.")
         let legacy = await server.file(path)
+        // A previous conversion died partway through copying an orphan.
+        let interrupted = phone.phone.library.rootURL.appendingPathComponent("Media/Devotionals/map/old-1.jpg")
+        try FileManager.default.createDirectory(at: interrupted.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try bytes.prefix(8).write(to: interrupted)
         var job = conversion(phone, kind: .devotional)
         job.logBlocker = { XCTFail($0.publicText) }
         job.logDeferred = { XCTFail($0.publicText) }
@@ -254,7 +289,24 @@ final class LibraryConversionTests: XCTestCase {
             rootURL: phone.phone.library.rootURL, scope: .devotional, ownerID: picture.id
         ))
         XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("map.png")), bytes)
+        let installedMap = try await phone.phone.library.heldWriting(id: picture.id)
+        let opened = try XCTUnwrap(WritingStore.entry(XCTUnwrap(installedMap)).toDevotional())
+        XCTAssertEqual(opened.media?.first?.id, "lamp-media://map/map.png")
+        XCTAssertEqual(opened.media?.first?.filename, "map.png")
+        for path in earlier {
+            let parts = LampPath.components(path)
+            let target = folder.deletingLastPathComponent().appendingPathComponent(parts[2]).appendingPathComponent(parts[3])
+            XCTAssertEqual(try Data(contentsOf: target), try Data(contentsOf: phone.documentsURL.appendingPathComponent(path)))
+        }
         let sent = try await runPass(phone, server)
+        XCTAssertEqual(sent.fetchedAgain, [])
+        XCTAssertEqual(sent.broughtDown.filter { $0.hasPrefix("WritingMedia/") }, [])
+        let pictureUploads = await server.attempts.filter { $0.hasPrefix("WritingMedia/") }
+        XCTAssertEqual(pictureUploads, [])
+        let serverPicture = await server.file(earlier[0])
+        XCTAssertEqual(serverPicture?.data, bytes)
+        let convertedFetches = await server.fetches.filter { $0.hasPrefix("WritingMedia/") }
+        XCTAssertEqual(convertedFetches, [])
         XCTAssertEqual(sent.sent, [path])
         let converted = await server.file(path)
         XCTAssertNotEqual(legacy?.data, converted?.data)

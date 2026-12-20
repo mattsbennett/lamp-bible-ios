@@ -7,6 +7,7 @@
 //
 
 import GRDB
+import LampModuleKit
 import XCTest
 @testable import Lamp_Bible
 
@@ -381,6 +382,51 @@ final class DevotionalSharingTests: XCTestCase {
     }
 
     // MARK: - Bundles
+
+    func testForeignLinkDoesNotHideOtherPortablePictures() throws {
+        var row = DevotionalEntry(id: "old", moduleId: "writing", title: "Map", content: "")
+        row.contentJson = """
+            ![A](lamp-media://old/a.png) ![Foreign](lamp-media://other/b.jpg)
+            ![C](lamp-media://old/c.jpg) ![Again](lamp-media://old/a.png)
+            """
+        XCTAssertEqual(row.toDevotional()?.media?.map(\.filename), ["a.png", "c.jpg"])
+    }
+
+    func testCopyRewritesOnlyTheDestinationOfATitledPicture() throws {
+        var row = DevotionalEntry(id: "old", moduleId: "writing", title: "Map", content: "")
+        row.contentJson = #"![Map](lamp-media://old/x.jpg "t") lamp-media://old/x.jpg"#
+        var copy = try XCTUnwrap(row.toDevotional())
+        copy.giveCopyIdentity("new")
+        XCTAssertEqual(copy.markdownContent, #"![Map](lamp-media://new/x.jpg "t") lamp-media://old/x.jpg"#)
+        XCTAssertEqual(copy.media?.first?.id, "lamp-media://new/x.jpg")
+        XCTAssertEqual(copy.media?.first?.filename, "x.jpg")
+
+        // A rich reference already names just the file, with no title.
+        row.mediaJson = StoredJSON.string([DevotionalMediaReference(
+            id: "lamp-media://old/x.jpg", type: .image, filename: "x.jpg", mimeType: "image/jpeg"
+        )])
+        var listed = try XCTUnwrap(row.toDevotional())
+        listed.giveCopyIdentity("new")
+        XCTAssertEqual(listed.markdownContent, #"![Map](lamp-media://new/x.jpg "t") lamp-media://old/x.jpg"#)
+        XCTAssertEqual(listed.media?.count, 1)
+    }
+
+    func testSharedPortablePictureBelongsToTheImportedWriting() throws {
+        let module = WritingCollection.id
+        var source = makeDevotional(id: UUID().uuidString)
+        let link = "lamp-media://\(source.id)/map.png"
+        source.markdownContent = "![Map](\(link))"
+        let ref = DevotionalMediaReference(id: link, type: .image, filename: "map.png", mimeType: "image/png")
+        source.media = [ref]
+        try stageMedia(ref, devotionalId: source.id, moduleId: module, bytes: Data([1, 2]))
+        let archive = try track(manager.exportForSharing(source, moduleId: module))
+        let copy = try XCTUnwrap(manager.importFromFile(archive, moduleId: module).first)
+        createdMediaDirectories.append(try WritingStore.shared.mediaFolder(writingId: copy.id, moduleId: module))
+        let body = try XCTUnwrap(copy.markdownContent)
+        let links = try LampPortableDevotionalMedia.references(in: body, devotionalID: copy.id)
+        XCTAssertEqual(links.map(\.id), ["lamp-media://\(copy.id)/map.png"])
+        XCTAssertEqual(copy.media?.map(\.id), links.map(\.id))
+    }
 
     /// A writing with an attachment travels as a ZIP holding the writing and
     /// its media. This is the whole trip: out and back, with the image.

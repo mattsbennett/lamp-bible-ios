@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import LampModuleKit
 import UIKit
 import UniformTypeIdentifiers
 import Compression
@@ -96,7 +97,9 @@ class DevotionalSharingManager {
             let mediaDir = bundleDir.appendingPathComponent("media")
             try fileManager.createDirectory(at: mediaDir, withIntermediateDirectories: true)
 
-            for mediaRef in media {
+            // Portable and metadata links can point at the same file.
+            var copied = Set<LampExactID>()
+            for mediaRef in media where copied.insert(LampExactID(mediaRef.filename)).inserted {
                 if let sourceURL = try WritingStore.shared.mediaURL(
                     for: mediaRef,
                     writingId: devotional.meta.id,
@@ -358,7 +361,7 @@ class DevotionalSharingManager {
     private func withFreshIdentity(_ devotional: Devotional) -> Devotional {
         var copy = devotional
         let now = Int(Date().timeIntervalSince1970)
-        copy.meta.id = UUID().uuidString
+        copy.giveCopyIdentity(UUID().uuidString)
         copy.meta.created = now
         copy.meta.lastModified = now
         return copy
@@ -387,7 +390,9 @@ class DevotionalSharingManager {
             try WritingStore.shared.ensureMediaFolder(writingId: newId, moduleId: moduleId)
             let destMediaDir = try WritingStore.shared.mediaFolder(writingId: newId, moduleId: moduleId)
 
-            for mediaRef in media {
+            // Portable and metadata links can point at the same file.
+            var copied = Set<LampExactID>()
+            for mediaRef in media where copied.insert(LampExactID(mediaRef.filename)).inserted {
                 let sourceURL = sourceMediaDir.appendingPathComponent(mediaRef.filename)
                 if fileManager.fileExists(atPath: sourceURL.path) {
                     let destURL = destMediaDir.appendingPathComponent(mediaRef.filename)

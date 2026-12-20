@@ -32,7 +32,7 @@ import { codeFence, codeLines } from './code-fence.js'
 import { searchPattern, findMatches } from './search.js'
 import { traceDocument, placeByTrace, markdownRange, aroundLink, wholeLines, tidyKeeping } from './review-trace.js'
 import { MARK_START, MARK_END, MARK_POINT, PLACE_END, placeDigit, readMarkers, withoutSpans, withoutTypedChanges, restorableByBlock, nextMark } from './review-marks.js'
-import { ImageBlock } from './extensions/image-caption.js'
+import { ImageBlock, replaceMediaImages } from './extensions/image-caption.js'
 import { LampStrike, LampUnderline } from './inline-marks.js'
 import { FallbackMarks, installMarkFallback, fallbackChecks } from './mark-fallback.js'
 
@@ -42,13 +42,10 @@ let mediaMap = {}
 // Resolve media/id references to HTML figure elements that ImageBlock can parse
 function resolveMediaPaths(md) {
   // Images: ![caption](media/id) -> <figure class="image-block">...</figure>
-  const figure = (caption, id) => {
+  return replaceMediaImages(md, (caption, id, title) => {
     const url = mediaMap[id] || (id.startsWith('lamp-media://') ? id : `media/${id}`)
-    return `<figure class="image-block" data-media-id="${escapeHtmlAttribute(id)}"><img src="${escapeHtmlAttribute(url)}" alt="${escapeHtmlAttribute(caption)}"><figcaption>${escapeHtmlContent(caption)}</figcaption></figure>`
-  }
-  return md
-    .replace(/!\[([^\]]*)\]\(media\/([^)]+)\)/g, (match, caption, id) => figure(caption, id))
-    .replace(/!\[([^\]]*)\]\((lamp-media:\/\/[^)]+)\)/g, (match, caption, id) => figure(caption, id))
+    return `<figure class="image-block" data-media-id="${escapeHtmlAttribute(id)}" data-title-suffix="${escapeHtmlAttribute(title)}"><img src="${escapeHtmlAttribute(url)}" alt="${escapeHtmlAttribute(caption)}"><figcaption>${escapeHtmlContent(caption)}</figcaption></figure>`
+  })
 }
 
 // Resolve audio block markdown to HTML that AudioBlock can parse
@@ -1029,6 +1026,7 @@ function reviewClearButton() {
   const clear = event => {
     event.preventDefault()
     event.stopPropagation()
+    if (!editor.isEditable) return
     const doc = editor.state.doc
     const pos = editor.view.posAtDOM(button, 0)
     const $pos = doc.resolve(Math.min(pos, doc.content.size))
@@ -1175,6 +1173,7 @@ function reviewRestoreButton() {
   const open = event => {
     event.preventDefault()
     event.stopPropagation()
+    if (!editor.isEditable) return
     if (reviewPopover?.button === button) {
       // A tap can come as more than one press; only a later one closes.
       if (performance.now() - reviewPopover.openedAt > 400) closeReviewPopover()
@@ -1816,7 +1815,8 @@ function initEditor() {
       FootnoteRef,
       FootnoteDefinition,
       AudioBlock,
-      ImageBlock,
+      // Undo can recreate an image from before its file arrived by sync.
+      ImageBlock.configure({ sourceFor: id => mediaMap[id] }),
     ],
     content: '',
     autofocus: false,
@@ -2665,6 +2665,7 @@ window.editorAPI = {
   },
 
   insertImage(mediaId, caption, fileURL) {
+    if (fileURL) mediaMap[mediaId] = fileURL
     editor.chain().focus().insertContent({
       type: 'imageBlock',
       attrs: {
@@ -2784,7 +2785,16 @@ window.editorAPI = {
   },
 
   setMediaMap(map) {
-    mediaMap = map || {}
+    mediaMap = Object.assign(Object.create(null), map)
+    // A picture can arrive by sync after its paragraph is on screen.
+    // Refresh the image without replacing text, selection or undo history.
+    for (const figure of editor.view.dom.querySelectorAll('figure.image-block')) {
+      const src = mediaMap[figure.dataset.mediaId]
+      const image = figure.querySelector('img')
+      if (!image || !figure.dataset.mediaId) continue
+      if (!src) image.removeAttribute('src')
+      else if (image.getAttribute('src') !== src) image.src = src
+    }
   },
 
   focus() {

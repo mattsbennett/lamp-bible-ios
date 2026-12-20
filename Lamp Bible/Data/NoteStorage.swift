@@ -58,16 +58,6 @@ enum NoteMedia {
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
-    /// Where each of a note's pictures is, by id, for the editor and the
-    /// note as drawn. A picture not on this device yet is left out.
-    static func map(_ mediaJson: String?, moduleId: String, verseId: Int, documents: URL) -> [String: URL] {
-        var map: [String: URL] = [:]
-        for ref in DevotionalMediaReference.list(fromJSON: mediaJson) {
-            if let url = url(for: ref, moduleId: moduleId, verseId: verseId, documents: documents) { map[ref.id] = url }
-        }
-        return map
-    }
-
     /// The note's list with one more picture. Every entry already there is
     /// kept whole, including fields this version doesn't know.
     static func appending(_ ref: DevotionalMediaReference, to mediaJson: String?) throws -> String {

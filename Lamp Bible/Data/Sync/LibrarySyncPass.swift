@@ -802,6 +802,11 @@ struct LibrarySyncPass {
         }
     }
 
+    nonisolated static func isTemporaryMedia(_ url: URL) -> Bool {
+        let name = url.lastPathComponent
+        return name.hasPrefix(".") && name.hasSuffix(".tmp")
+    }
+
     /// The files under `directory` of `documents`, by server path: the
     /// directory's own name, then each file's path within it. On a device the
     /// walk names each file under /private/var though Documents is under
@@ -817,7 +822,7 @@ struct LibrarySyncPass {
         var media: [String: URL] = [:]
         for case let url as URL in files
         where (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
-            guard let relative = LampPath.relativePath(of: url, under: root) else { continue }
+            guard !isTemporaryMedia(url), let relative = LampPath.relativePath(of: url, under: root) else { continue }
             let path = "\(directory)/\(relative)"
             if let prefix, LampPath.removingPrefix(prefix, from: path) == nil { continue }
             media[path] = url

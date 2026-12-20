@@ -318,10 +318,8 @@ class DevotionalImportExportManager {
 
         // Replace media ID references with actual filenames
         for (mediaId, filename) in mediaFilenames {
-            markdown = markdown.replacingOccurrences(
-                of: "media/\(mediaId)",
-                with: "media/\(filename)"
-            )
+            let link = mediaId.hasPrefix("lamp-media://") ? mediaId : "media/\(mediaId)"
+            markdown = markdown.replacingOccurrences(of: "](\(link))", with: "](media/\(filename))")
         }
 
         return markdown

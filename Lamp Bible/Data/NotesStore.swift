@@ -798,17 +798,16 @@ struct NotesStore {
     }
 
     func pictures(_ mediaJson: String?, moduleId: String, verseId: Int) -> NotePictureMap {
-        guard claimed else {
-            return .legacy(NoteMedia.map(mediaJson, moduleId: moduleId, verseId: verseId, documents: database.documentsURL))
-        }
         guard let folder = try? pictureFolder(moduleId: moduleId, verseId: verseId) else { return [:] }
-        var result: [LampExactID: URL] = [:]
+        var result: [LampExactID: EditorPicture] = [:]
         for ref in DevotionalMediaReference.list(fromJSON: mediaJson)
         where LampPortableDevotionalMedia.isSafePathComponent(ref.filename) {
             let url = folder.appendingPathComponent(ref.filename)
-            if FileManager.default.fileExists(atPath: url.path) { result[LampExactID(ref.id)] = url }
+            if FileManager.default.fileExists(atPath: url.path) {
+                result[LampExactID(ref.id)] = EditorPicture(url, mimeType: ref.mimeType)
+            }
         }
-        return .library(result)
+        return NotePictureMap(result)
     }
 
     func savePicture(_ image: UIImage, moduleId: String, verseId: Int) throws -> DevotionalMediaReference {
@@ -858,9 +857,7 @@ struct NotesStore {
         for filename in try LampPortableDevotionalMedia.filenames(in: json) {
             let target = folder.appendingPathComponent(filename)
             let source = old.appendingPathComponent(filename)
-            guard !files.fileExists(atPath: target.path), files.fileExists(atPath: source.path) else { continue }
-            try files.createDirectory(at: folder, withIntermediateDirectories: true)
-            try files.copyItem(at: source, to: target)
+            try PersonalConversion.copyMissingPicture(from: source, to: target)
         }
     }
 }
@@ -893,53 +890,52 @@ private extension NoteEntry {
     }
 }
 
-/// A library merge may keep two picture IDs with different UTF-8 spellings
-/// of the same text. Keep them distinct through lookup and the editor bridge.
-enum NotePictureMap: Equatable, ExpressibleByDictionaryLiteral {
-    case legacy([String: URL])
-    case library([LampExactID: URL])
-
-    init(dictionaryLiteral elements: (String, URL)...) {
-        self = .legacy(Dictionary(uniqueKeysWithValues: elements))
-    }
-
-    subscript(id: String) -> URL? {
-        switch self {
-        case .legacy(let map): map[id]
-        case .library(let map): map[LampExactID(id)]
-        }
-    }
-
-    var isEmpty: Bool {
-        switch self {
-        case .legacy(let map): map.isEmpty
-        case .library(let map): map.isEmpty
-        }
-    }
+/// A new map after sync must distinguish a file replaced at the same path.
+struct EditorPicture: Hashable {
+    let url: URL
+    let mimeType: String?
+    private let modified: Date?
+    private let size: Int?
 
     var cacheKey: String {
-        switch self {
-        case .legacy(let map):
-            return map.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value.path)" }.joined(separator: ",")
-        case .library:
-            return Data(editorJSON.utf8).base64EncodedString()
-        }
+        "\(url.absoluteString)|\(modified?.timeIntervalSinceReferenceDate ?? 0)|\(size ?? -1)"
     }
 
-    var editorJSON: String {
-        switch self {
-        case .legacy(let map):
-            return (try? JSONSerialization.data(withJSONObject: map.mapValues(\.absoluteString), options: [.sortedKeys]))
-                .map { String(decoding: $0, as: UTF8.self) } ?? "{}"
-        case .library(let map):
-            // A single Swift String dictionary would coalesce equivalent keys.
-            let encoder = JSONEncoder()
-            let pairs = map.sorted { $0.key < $1.key }.compactMap { key, url -> String? in
-                guard let id = try? encoder.encode(key.string), let value = try? encoder.encode(url.absoluteString)
-                else { return nil }
-                return String(decoding: id, as: UTF8.self) + ":" + String(decoding: value, as: UTF8.self)
-            }
-            return "{" + pairs.joined(separator: ",") + "}"
+    init(_ url: URL, mimeType: String? = nil) {
+        self.url = url
+        self.mimeType = mimeType
+        // A URL reused after sync can still cache the previous file's values.
+        let values = try? FileManager.default.attributesOfItem(atPath: url.path)
+        modified = values?[.modificationDate] as? Date
+        size = values?[.size] as? Int
+    }
+}
+
+/// A library merge may keep two picture IDs with different UTF-8 spellings
+/// of the same text. Keep them distinct through lookup and the editor bridge.
+struct NotePictureMap: Equatable, ExpressibleByDictionaryLiteral {
+    private let files: [LampExactID: EditorPicture]
+
+    init(_ files: [LampExactID: EditorPicture]) { self.files = files }
+
+    init(dictionaryLiteral elements: (String, URL)...) {
+        files = Dictionary(uniqueKeysWithValues: elements.map { (LampExactID($0.0), EditorPicture($0.1)) })
+    }
+
+    subscript(id: String) -> URL? { files[LampExactID(id)]?.url }
+    var isEmpty: Bool { files.isEmpty }
+
+    var cacheKey: String { Data(editorJSON { $0.cacheKey }.utf8).base64EncodedString() }
+    var editorJSON: String { editorJSON { $0.url.absoluteString } }
+
+    func editorJSON(address: (EditorPicture) -> String) -> String {
+        // A single Swift String dictionary would coalesce equivalent keys.
+        let encoder = JSONEncoder()
+        let pairs = files.sorted { $0.key < $1.key }.compactMap { key, picture -> String? in
+            guard let id = try? encoder.encode(key.string), let value = try? encoder.encode(address(picture))
+            else { return nil }
+            return String(decoding: id, as: UTF8.self) + ":" + String(decoding: value, as: UTF8.self)
         }
+        return "{" + pairs.joined(separator: ",") + "}"
     }
 }

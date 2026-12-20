@@ -1,3 +1,4 @@
+import WebKit
 import AVFoundation
 import UIKit
 import GRDB
@@ -509,6 +510,270 @@ final class WritingStoreTests: XCTestCase {
     private func draft(_ title: String = "Edited", id: String = "abc") -> Devotional {
         Devotional(meta: DevotionalMeta(id: id, title: title, created: 1, lastModified: 42),
                    markdownContent: "Text of \(title)")
+    }
+
+    @MainActor func testClaimedDocumentShowsExistingAndNewMarksWhenOpenedToRead() async throws {
+        let store = try await claimedStore()
+        let root = store.database.documentsURL
+        let reviews = LampWritingReviewStore(rootURL: root)
+        let documents = LibrarySyncPass.documentStore(in: root)
+        let id = "abc", name = "outline.md"
+        let text = "One bright day."
+        let body = LampWritingReview(writingID: id).markingAssistantChange(from: "Before", to: "Held")
+        try reviews.save(body)
+        XCTAssertTrue(try documents.write(Data(text.utf8), writingID: id, name: name, replacing: nil))
+        try reviews.save(LampWritingReview(writingID: id, document: name)
+            .markingAssistantChange(from: "One day.", to: text))
+
+        let canEdit = try await store.canEdit(moduleId: "journal")
+        let file = try XCTUnwrap(documents.documents(writingID: id).first.map(WritingFile.init))
+        let page = WritingDocumentPage(writingID: id, name: name, file: file,
+                                       canEdit: canEdit, showsMarks: true, fontSize: 18)
+        XCTAssertTrue(page.marksShown)
+        let read = try XCTUnwrap(file.contents.decoded?.text)
+        func count(_ text: String) -> Int? {
+            WritingDocumentMarks.load(writingID: id, document: name, text: text, known: [],
+                                      reviews: LampWritingReviewStore(rootURL: root))?.count
+        }
+        XCTAssertEqual(count(read), 1)
+        let changed = read + "\n\nTomorrow."
+        XCTAssertTrue(try documents.write(Data(changed.utf8), writingID: id, name: name, replacing: file.contents.bytes))
+        _ = try reviews.update(writingID: id, document: name) {
+            $0.markingAssistantChange(from: read, to: changed)
+        }
+        let reopened = try XCTUnwrap(documents.documents(writingID: id).first?.text)
+        XCTAssertEqual(count(reopened), 2)
+        XCTAssertEqual(try reviews.review(writingID: id), body)
+    }
+
+    @MainActor private func editor() async throws -> (WKWebView, TipTapEditorCoordinator) {
+        let container = TipTapWebViewContainer()
+        let web = container.webView
+        let bridge = TipTapEditorCoordinator()
+        bridge.webView = web
+        let ready = expectation(description: "editor ready")
+        bridge.onReady = { ready.fulfill() }
+        web.configuration.userContentController.add(bridge, name: "tiptapBridge")
+        let page = try XCTUnwrap(Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "TipTapEditor"))
+        web.loadFileURL(page, allowingReadAccessTo: page.deletingLastPathComponent())
+        await fulfillment(of: [ready], timeout: 20)
+        return (web, bridge)
+    }
+
+    @MainActor func testReadingShowsWritingMarksWithoutAllowingReviewActions() async throws {
+        let (web, bridge) = try await editor()
+        defer { web.configuration.userContentController.removeScriptMessageHandler(forName: "tiptapBridge") }
+        let text = "One bright day."
+        let review = LampWritingReview(writingID: "w").markingAssistantChange(from: "One dark day.", to: text)
+        let mode = DevotionalViewMode.read
+        bridge.setMode(mode.rawValue)
+        bridge.load(text)
+        if DevotionalView.showsReviewMarks(mode: mode, marksReviewable: true) {
+            bridge.setReviewMarks(review.markedMarkdown(in: text),
+                                  changes: review.changes(in: text, ranges: review.highlightedRanges(in: text)))
+        }
+        let visible = try await web.evaluateJavaScript("""
+            Array.from(document.querySelectorAll('.review-mark')).some(mark =>
+                mark.getClientRects().length && mark.textContent.includes('bright'))
+            """)
+        XCTAssertEqual(visible as? Bool, true)
+        XCTAssertFalse(DevotionalView.showsReviewMarks(mode: .read, marksReviewable: false))
+        XCTAssertFalse(DevotionalView.showsReviewMarks(mode: .present, marksReviewable: true))
+        XCTAssertTrue(DevotionalView.showsReviewMarks(mode: .edit, marksReviewable: true))
+    }
+
+    @MainActor func testReadOnlyPageRejectsEvenSyntheticReviewPresses() async throws {
+        let (web, bridge) = try await editor()
+        defer { web.configuration.userContentController.removeScriptMessageHandler(forName: "tiptapBridge") }
+        bridge.onReviewClear = { _, _ in XCTFail("Read mode sent a clear") }
+        bridge.onReviewRestore = { _, _ in XCTFail("Read mode sent a restore") }
+        let result = try await web.callAsyncJavaScript("""
+            const page = window.editorAPI
+            page.setMode('read')
+            page.load('One bright day.')
+            page.setReviewMarks('One \(LampWritingReview.markStart)bright\(LampWritingReview.markEnd) day.', [{id:'1', now:'bright', before:'dark'}])
+            const press = selector => {
+                const button = document.querySelector(selector)
+                const hidden = getComputedStyle(button).display === 'none'
+                button.dispatchEvent(new PointerEvent('pointerdown', {bubbles:true, cancelable:true}))
+                return hidden
+            }
+            const hiddenRestore = press('.review-restore')
+            const preview = !!document.querySelector('.review-popover')
+            const hiddenClear = press('.review-clear')
+            return {
+                hiddenRestore, hiddenClear, previewClosed: !preview,
+                markRemains: !!document.querySelector('.review-mark'),
+                readOnly: !document.querySelector('.ProseMirror').isContentEditable,
+                refusedRestore: page.restoreWording('One dark day.', 'One bright day.') === null,
+                unchanged: page.getContent() === 'One bright day.'
+            }
+            """, arguments: [:], in: nil, contentWorld: .page)
+        let checks = try XCTUnwrap(result as? [String: Bool])
+        for (name, passed) in checks { XCTAssertTrue(passed, name) }
+    }
+
+    @MainActor func testReviewBridgeChecksEditingWhenEachMessageArrives() {
+        let bridge = TipTapEditorCoordinator()
+        var mode = DevotionalViewMode.edit
+        var actions: [String] = []
+        bridge.connectReviewActions(editing: { mode == .edit }, clear: { _, _ in actions.append("clear") },
+                                    restore: { _, _ in actions.append("restore") })
+        mode = .read
+        bridge.onReviewClear?("marked", nil)
+        bridge.onReviewRestore?("id", nil)
+        XCTAssertTrue(actions.isEmpty)
+        mode = .edit
+        bridge.onReviewClear?("marked", nil)
+        bridge.onReviewRestore?("id", nil)
+        XCTAssertEqual(actions, ["clear", "restore"])
+    }
+
+    @MainActor func testBundleCSPBlocksDataImages() async throws {
+        let (web, _) = try await editor()
+        defer { web.configuration.userContentController.removeScriptMessageHandler(forName: "tiptapBridge") }
+        let loaded = try await web.callAsyncJavaScript("""
+            const img = new Image()
+            img.src = document.createElement('canvas').toDataURL()
+            try { await img.decode(); return true } catch { return false }
+            """, arguments: [:], in: nil, contentWorld: .page)
+        XCTAssertEqual(loaded as? Bool, false)
+    }
+
+    @MainActor func testSamePathReplacementChangesBothPictureKeys() throws {
+        let store = try fixture()
+        let ref = DevotionalMediaReference(id: "pic", type: .image, filename: "map.png", mimeType: "image/png")
+        try store.ensureMediaFolder(writingId: "abc", moduleId: "journal")
+        let file = try store.mediaFolder(writingId: "abc", moduleId: "journal").appendingPathComponent(ref.filename)
+        let view = TipTapEditorView(markdownContent: .constant(""), fontSize: 16, editMode: .visual,
+                                    viewMode: .read, mediaRefs: [ref], devotionalId: "abc", moduleId: "journal")
+        var previous: (NotePictureMap, [String: EditorPicture])?
+        for (size, time) in [(1, 10), (1, 20), (2, 20)] {
+            try Data(repeating: 1, count: size).write(to: file, options: .atomic)
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: Double(time))],
+                                                  ofItemAtPath: file.path)
+            let note: NotePictureMap = ["pic": file]
+            let writing = view.mediaMapKey(store: store)
+            if let previous {
+                XCTAssertNotEqual(note.cacheKey, previous.0.cacheKey)
+                XCTAssertNotEqual(writing, previous.1)
+            }
+            previous = (note, writing)
+        }
+    }
+
+    @MainActor func testUnregisteredPictureRequestFails() throws {
+        final class Request: NSObject, WKURLSchemeTask {
+            let request = URLRequest(url: URL(string: "lamp-picture://image/\(UUID().uuidString)")!)
+            var error: URLError?
+            func didReceive(_ response: URLResponse) { XCTFail("Unexpected response") }
+            func didReceive(_ data: Data) { XCTFail("Unexpected data") }
+            func didFinish() { XCTFail("Unexpected success") }
+            func didFailWithError(_ error: Error) { self.error = error as? URLError }
+        }
+        let web = TipTapWebViewContainer().webView
+        let handler = try XCTUnwrap(web.configuration.urlSchemeHandler(forURLScheme: WritingPictures.scheme))
+        let task = Request()
+        handler.webView(web, start: task)
+        XCTAssertEqual(task.error?.code, .fileDoesNotExist)
+    }
+
+    @MainActor func testEditorServesOnlyRegisteredPicturesFromUnclaimedDocuments() async throws {
+        let store = try fixture()
+        XCTAssertFalse(store.usesLibrary)
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 9, height: 6)).image { _ in }
+        let ref = try store.saveImage(image, id: "photo", writingId: "abc", moduleId: "journal")
+        let file = try XCTUnwrap(store.mediaURL(for: ref, writingId: "abc", moduleId: "journal"))
+        XCTAssertEqual(file.deletingLastPathComponent().standardizedFileURL.path,
+                       store.database.documentsURL.appendingPathComponent("WritingMedia/journal/abc").standardizedFileURL.path)
+        let (web, bridge) = try await editor()
+        defer { web.configuration.userContentController.removeScriptMessageHandler(forName: "tiptapBridge") }
+        let picture = EditorPicture(file, mimeType: ref.mimeType)
+        bridge.setMediaMap([ref.id: picture])
+        let titled = #"![Photo](media/photo "A map (north)")"#
+        bridge.load(titled)
+        let saved = try await web.evaluateJavaScript("window.editorAPI.getContent()")
+        XCTAssertEqual(saved as? String, titled)
+        func width(src: String? = nil) async throws -> Int? {
+            try await web.callAsyncJavaScript("""
+                const img = document.querySelector('figure.image-block img')
+                if (src) img.src = src
+                try { await img.decode(); return img.naturalWidth } catch { return 0 }
+                """, arguments: ["src": src ?? ""], in: nil, contentWorld: .page) as? Int
+        }
+        let original = try await width()
+        XCTAssertGreaterThan(original ?? 0, 0)
+        let unknown = "lamp-picture://image/\(UUID().uuidString)"
+        for src in [file.path, file.absoluteString, unknown] {
+            let forged = try await width(src: src)
+            XCTAssertEqual(forged, 0, src)
+        }
+        // Reload the same file name after a sync replacement.
+        bridge.setMediaMap([ref.id: picture])
+        let before = try await web.evaluateJavaScript("document.querySelector('figure img').src") as? String
+        XCTAssertTrue(before?.hasPrefix("lamp-picture://") == true)
+        let replacement = UIGraphicsImageRenderer(size: CGSize(width: 29, height: 6)).image { _ in }
+        try XCTUnwrap(replacement.jpegData(compressionQuality: 1)).write(to: file, options: .atomic)
+        bridge.setMediaMap([ref.id: EditorPicture(file, mimeType: ref.mimeType)])
+        let after = try await web.evaluateJavaScript("document.querySelector('figure img').src") as? String
+        XCTAssertNotEqual(before, after)
+        let replaced = try await width()
+        XCTAssertGreaterThan(replaced ?? 0, original ?? 0)
+    }
+
+    func testPictureTypeUsesImageExtensionThenMetadataThenFileSignature() throws {
+        let jpg = URL(fileURLWithPath: "/tmp/photo.jpg")
+        let file = jpg.deletingPathExtension()
+        let png = try XCTUnwrap(UIGraphicsImageRenderer(size: CGSize(width: 2, height: 2)).image { _ in }.pngData())
+        XCTAssertEqual(WritingPictures.imageType(for: EditorPicture(jpg, mimeType: "image/gif"), prefix: png), "image/jpeg")
+        XCTAssertEqual(WritingPictures.imageType(for: EditorPicture(file, mimeType: "image/gif"), prefix: png), "image/gif")
+        XCTAssertEqual(WritingPictures.imageType(for: EditorPicture(file, mimeType: "text/html"), prefix: png), "image/png")
+        XCTAssertNil(WritingPictures.imageType(for: EditorPicture(file), prefix: Data("unknown".utf8)))
+    }
+
+    @MainActor func testClaimedPicturesLoadInTheEditorOnInsertAndAfterSync() async throws {
+        let store = try await claimedStore()
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 9, height: 6)).image { _ in }
+        let ref = try store.saveImage(image, id: "photo", writingId: "abc", moduleId: "journal")
+        let url = try XCTUnwrap(store.mediaURL(for: ref, writingId: "abc", moduleId: "journal"))
+        let (web, bridge) = try await editor()
+        defer { web.configuration.userContentController.removeScriptMessageHandler(forName: "tiptapBridge") }
+        func decoded() async throws -> Bool {
+            try await web.callAsyncJavaScript("""
+                const img = document.querySelector('figure.image-block img')
+                if (!img) return false
+                try { await img.decode(); return img.naturalWidth > 0 && img.src.startsWith("lamp-picture:") } catch { return false }
+                """, arguments: [:], in: nil, contentWorld: .page) as? Bool == true
+        }
+        bridge.insertImage(mediaId: ref.id, caption: "", picture: EditorPicture(url, mimeType: ref.mimeType))
+        let inserted = try await decoded()
+        XCTAssertTrue(inserted)
+        func hasSource() async throws -> Bool? {
+            try await web.evaluateJavaScript(
+                "document.querySelector('figure.image-block img')?.hasAttribute('src')"
+            ) as? Bool
+        }
+        bridge.setMediaMap([:])
+        bridge.load("![Photo](media/photo)")
+        let waiting = try await hasSource()
+        XCTAssertEqual(waiting, false)
+        bridge.setMediaMap([ref.id: EditorPicture(url, mimeType: ref.mimeType)])
+        let arrived = try await decoded()
+        XCTAssertTrue(arrived)
+        // Undo reconstructs the node from the document loaded before sync.
+        let undid = try await web.evaluateJavaScript("""
+            (() => {
+              const editor = document.querySelector('.ProseMirror').editor
+              editor.commands.clearContent()
+              return editor.commands.undo()
+            })()
+            """)
+        XCTAssertEqual(undid as? Bool, true)
+        let restored = try await decoded()
+        XCTAssertTrue(restored)
+        bridge.setMediaMap([:])
+        let stillShown = try await hasSource()
+        XCTAssertEqual(stillShown, false)
     }
 
     func testAppMediaFolderKeepsTheDocumentsLayout() throws {

@@ -252,6 +252,49 @@ struct PersonalConversion {
     typealias Records = [LampExactID: LampSyncEditableModules.ModuleRecord]
     var renameTimes: (Records) async throws -> [LampExactID: Int64] = { _ in [:] }
 
+    // Earlier builds staged copies alongside pictures. Preserve other
+    // hidden media and directories.
+    func sweepTemporaryPictures(_ scope: LampMediaScope) throws {
+        let folder = library.rootURL.appendingPathComponent("Media/\(scope.folder)")
+        let manager = FileManager.default
+        guard let files = manager.enumerator(at: folder, includingPropertiesForKeys: [.isRegularFileKey]) else { return }
+        for case let file as URL in files {
+            try Task.checkCancellation()
+            guard LibrarySyncPass.isTemporaryMedia(file),
+                  try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { continue }
+            try manager.removeItem(at: file)
+        }
+    }
+
+    static func copyMissingPicture(from source: URL, to target: URL) throws {
+        let files = FileManager.default
+        guard !files.fileExists(atPath: target.path), files.fileExists(atPath: source.path) else { return }
+        try Picture(source: source, destination: target).install(replacing: false)
+    }
+
+    var damagedPicture: (String, String, Bool) -> Void = { _, _, _ in }
+    var uploadedDigest: (String) -> String? = { _ in nil }
+
+    /// The manifest can still own an earlier picture no current row mentions.
+    /// After the claim core answers those members from disk. Repair interrupted
+    /// copies, but only introduce a new file with bytes agreed at this source.
+    func keepPublishedPictures(_ server: LibraryConversion.Server, records: LampSyncFileRecords) throws {
+        for member in server.manifest.members where member.kind == .devotionalMedia {
+            try Task.checkCancellation()
+            let parts = LampPath.components(member.path)
+            guard parts.count == 4, LampExactID.same(parts[1], WritingCollection.id),
+                  LampPortableDevotionalMedia.isSafePathComponent(parts[3]),
+                  let folder = LampPortableDevotionalMedia.folderURL(
+                    rootURL: library.rootURL, scope: .devotional, ownerID: parts[2]
+                  ) else { continue }
+            let target = folder.appendingPathComponent(parts[3])
+            let digest = records.record(member.path, in: server.source)?.uploadedDigest
+            guard digest != nil || FileManager.default.fileExists(atPath: target.path) else { continue }
+            try Picture(source: database.documentsURL.appendingPathComponent(member.path),
+                        destination: target, uploadedDigest: digest).copy()
+        }
+    }
+
     struct FetchedModule {
         let archive: URL
         let identity: LampFileIdentity
@@ -259,7 +302,7 @@ struct PersonalConversion {
     }
     var fetchedModules: [LampExactID: FetchedModule] = [:]
 
-    enum Failure: Error { case missingModule, invalidLedger, invalidMediaPath, missingSet, readOnly }
+    enum Failure: Error { case missingModule, invalidLedger, invalidMediaPath, damagedReplacement, missingSet, readOnly }
 
     // Take these before preflight so a change to an owner's role, sets or
     // conflicts during the scan can't invalidate the checks we just made.
@@ -465,12 +508,13 @@ struct PersonalConversion {
             if export.result.differences[.refused] == nil {
                 for picture in export.pictures {
                     try Task.checkCancellation()
-                    if try !picture.matches() {
-                        export.result.add(.picture)
-                        if export.result.firstPictureMismatch == nil {
-                            export.result.firstPictureMismatch = LampPath.relativePath(
-                                of: picture.source, under: database.documentsURL
-                            ) ?? picture.source.lastPathComponent
+                    let check = try picture.check()
+                    if !check.matches || check.damagedLocal {
+                        let path = picture.path(in: database.documentsURL)
+                        if check.damagedLocal { damagedPicture(id, path, check.matches) }
+                        if !check.matches {
+                            export.result.add(.picture)
+                            export.result.firstPictureMismatch = export.result.firstPictureMismatch ?? path
                         }
                     }
                 }
@@ -650,7 +694,12 @@ struct PersonalConversion {
         let module = export.module
         for picture in export.pictures {
             try Task.checkCancellation()
-            try picture.copy()
+            do { try picture.copy() }
+            catch Failure.damagedReplacement {
+                // Neither copy is usable. Never stage the damaged destination.
+                damagedPicture(module.id, picture.path(in: database.documentsURL), false)
+                throw LibraryConversion.Failure.blocked
+            }
         }
         try Task.checkCancellation()
         if module.type == .highlights {
@@ -786,20 +835,69 @@ private extension PersonalConversion {
     struct Picture {
         let source: URL
         let destination: URL
+        var uploadedDigest: String?
 
         func copy() throws {
-            let manager = FileManager.default
-            guard !manager.fileExists(atPath: destination.path),
-                  manager.fileExists(atPath: source.path),
-                  try source.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { return }
-            try manager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try manager.copyItem(at: source, to: destination)
+            func regular(_ file: URL) -> Bool {
+                let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                return values?.isRegularFile == true && values?.isSymbolicLink == false
+            }
+            let exists = FileManager.default.fileExists(atPath: destination.path)
+            if exists {
+                guard regular(destination) else { throw Failure.invalidMediaPath }
+                let held = try LampSyncContentRevision.digest(forFileAt: destination)
+                if let uploadedDigest {
+                    if held == uploadedDigest { return }
+                } else if regular(source), try held == LampSyncContentRevision.digest(forFileAt: source) {
+                    return
+                }
+            }
+            guard regular(source) else {
+                // A missing orphan can be fetched. A damaged one must never
+                // become a local edit if there's no good copy to put back.
+                if exists { throw Failure.invalidMediaPath }
+                return
+            }
+            try install(replacing: exists)
         }
 
-        func matches() throws -> Bool {
-            guard FileManager.default.fileExists(atPath: source.path),
-                  FileManager.default.fileExists(atPath: destination.path) else { return false }
-            return try LampSyncContentRevision.digest(forFileAt: source) == LampSyncContentRevision.digest(forFileAt: destination)
+        /// A crash may leave a private temporary file, never a partial sync
+        /// member. Saves crossing the claim only fill gaps: a library file
+        /// that arrived since the flip can be newer than Documents.
+        func install(replacing: Bool) throws {
+            let manager = FileManager.default
+            let folder = destination.deletingLastPathComponent()
+            try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+            // Core fingerprints every regular file below the media folder.
+            // Stage in the app's temporary directory on the same volume.
+            let temporary = manager.temporaryDirectory.appendingPathComponent(".\(UUID().uuidString).tmp")
+            defer { try? manager.removeItem(at: temporary) }
+            try manager.copyItem(at: source, to: temporary)
+            if let uploadedDigest, try LampSyncContentRevision.digest(forFileAt: temporary) != uploadedDigest {
+                if replacing { throw Failure.damagedReplacement }
+                return
+            }
+            if replacing {
+                guard rename(temporary.path, destination.path) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+            } else {
+                try manager.moveItem(at: temporary, to: destination)
+            }
+        }
+
+        func path(in documents: URL) -> String {
+            LampPath.relativePath(of: source, under: documents) ?? source.lastPathComponent
+        }
+
+        func check() throws -> (matches: Bool, damagedLocal: Bool) {
+            let files = FileManager.default
+            let local = files.fileExists(atPath: source.path)
+                ? try LampSyncContentRevision.digest(forFileAt: source) : nil
+            let damaged = uploadedDigest != nil && local != nil && local != uploadedDigest
+            guard let expected = uploadedDigest ?? local, files.fileExists(atPath: destination.path)
+            else { return (false, damaged) }
+            return (try LampSyncContentRevision.digest(forFileAt: destination) == expected, damaged)
         }
     }
 
@@ -879,7 +977,8 @@ private extension PersonalConversion {
                     rootURL: root, scope: notes ? .note : .devotional, ownerID: owner
                 ) else { throw Failure.invalidMediaPath }
                 export.pictures.append(Picture(source: database.documentsURL.appendingPathComponent(path),
-                                               destination: folder.appendingPathComponent(name)))
+                                               destination: folder.appendingPathComponent(name),
+                                               uploadedDigest: uploadedDigest(path)))
             }
         }
     }

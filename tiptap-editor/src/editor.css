@@ -621,7 +621,7 @@ body.mode-present .review-mark {
   border-bottom: none;
 }
 body.mode-present .review-point,
-body.mode-present .review-clear {
+body:not(.mode-edit) .review-clear {
   display: none;
 }
 body.dark {
