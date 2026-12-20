@@ -196,7 +196,7 @@ struct ContentView: View {
     // MARK: - Files opened from outside Lamp
 
     private var anotherPresentation: Bool {
-        showingImportAlert || dropFolderImport != nil || navigator.presented != nil
+        showingImportAlert || dropFolderImport != nil || navigator.libraryIsUp || navigator.presented != nil
             || deepLinkManager.pendingReaderChat != nil || deepLinkManager.pendingCommentaryPage != nil
             || deepLinkManager.pendingCommentaryAlert != nil || deepLinkManager.pendingArticle != nil
     }

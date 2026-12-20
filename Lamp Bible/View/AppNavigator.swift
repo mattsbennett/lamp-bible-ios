@@ -18,6 +18,7 @@ final class AppNavigator {
     enum Screen: Hashable {
         case passage(Passage)
         case search, books, writings, decks, plans, settings
+        case modules(ModuleManagerView.Action?)
     }
 
     enum Item {
@@ -60,6 +61,21 @@ final class AppNavigator {
         // Two links may arrive before SwiftUI draws either presentation.
         didSet { oldValue?.onClose() }
     }
+    // An outside link can arrive while the Library is up. Wait for the
+    // sheet to close before presenting the item or handling a queued import.
+    private enum LibraryState { case closed, showing, closing }
+    private var libraryState = LibraryState.closed
+    var libraryIsUp: Bool { libraryState != .closed }
+    var showingLibrary: Bool {
+        get { libraryState == .showing }
+        set {
+            if newValue { libraryState = .showing }
+            else if libraryIsUp { libraryState = .closing }
+        }
+    }
+
+    func libraryDidDismiss() { libraryState = .closed }
+
     private var writingLoad: Task<Void, Never>?
     private var chapterName = "Reader"
 
@@ -77,6 +93,7 @@ final class AppNavigator {
     }
 
     func open(_ screen: Screen) {
+        showingLibrary = false
         writingLoad?.cancel()
         presented = nil
         if case .passage(let passage) = screen {
@@ -100,14 +117,15 @@ final class AppNavigator {
 
     /// A dismissal from an outgoing sheet must not close its replacement.
     func presentation(fullScreen: Bool) -> Binding<Presentation?> {
-        let current = presented?.item.fullScreen == fullScreen ? presented?.id : nil
+        let current = !libraryIsUp && presented?.item.fullScreen == fullScreen ? presented?.id : nil
         return Binding(
-            get: { self.presented?.item.fullScreen == fullScreen ? self.presented : nil },
+            get: { !self.libraryIsUp && self.presented?.item.fullScreen == fullScreen ? self.presented : nil },
             set: { if $0 == nil, let current, self.presented?.id == current { self.presented = nil } }
         )
     }
 
     func present(_ item: Item, onClose: @escaping () -> Void = {}) {
+        showingLibrary = false
         writingLoad?.cancel()
         removeItem()
         presented = Presentation(item: item, onClose: onClose)

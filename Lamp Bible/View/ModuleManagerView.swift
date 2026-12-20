@@ -590,6 +590,9 @@ struct ModuleDeletion: Sendable {
 }
 
 struct ModuleManagerView: View {
+    enum Action: Hashable { case importModule, createModule }
+    var initialAction: Action? = nil
+    @State private var handledAction = false
     @Environment(\.dismiss) var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @State private var library = ModuleLibrarySnapshot()
@@ -1330,6 +1333,13 @@ struct ModuleManagerView: View {
         library = snapshot
         selection?.reconcile(with: snapshot)
         isLoading = false
+        if let initialAction, !handledAction {
+            handledAction = true
+            switch initialAction {
+            case .importModule: showingImportSheet = true
+            case .createModule: showingCreateModule = true
+            }
+        }
     }
 
     private nonisolated static func readLibrary(database: ModuleDatabase) async -> ModuleLibrarySnapshot {

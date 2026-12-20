@@ -50,6 +50,9 @@ struct UserSettings: Codable, Equatable, FetchableRecord, PersistableRecord, Ide
     /// the writer reads and clears them (`writing.reviewMarks`). Nil until
     /// someone chooses, and only a choice travels, as `aiEnabled`'s does.
     var reviewMarksEnabled: Bool? = nil
+    /// Ordered Continue IDs. Nil means no choice, an empty string means
+    /// the reader removed the last one.
+    var continueKeeps: String?
     var updatedAt: Date = Date()
 
     // MARK: - CodingKeys for snake_case mapping
@@ -82,6 +85,7 @@ struct UserSettings: Codable, Equatable, FetchableRecord, PersistableRecord, Ide
         case aiEnabled = "ai_enabled"
         case defaultCommentarySeries = "default_commentary_series"
         case reviewMarksEnabled = "review_marks_enabled"
+        case continueKeeps = "continue_keeps"
         case updatedAt = "updated_at"
     }
 

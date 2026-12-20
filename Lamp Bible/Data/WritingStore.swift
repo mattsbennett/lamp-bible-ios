@@ -300,6 +300,26 @@ struct WritingStore {
         return titles
     }
 
+    /// The dates for Continue, across editable modules without reading the bodies.
+    @concurrent nonisolated func modificationDates() async throws -> [(id: String, modified: Date)] {
+        let dates: [(id: String, modified: Date)]
+        if usesLibrary {
+            dates = try await library.heldWritingModificationDates()
+        } else {
+            dates = try database.read { db in
+                try Row.fetchAll(db, sql: """
+                    SELECT id, last_modified FROM devotional_entries
+                    WHERE module_id = ? OR module_id IN (SELECT id FROM modules WHERE is_editable = 1)
+                    """, arguments: [WritingCollection.id]).map { row in
+                        let second: Int64 = row["last_modified"] ?? 0
+                        return (row["id"], Date(timeIntervalSince1970: Double(second)))
+                    }
+            }
+        }
+        await afterRead()
+        return dates
+    }
+
     // Match DevotionalStorage's SQL. Only the two title sorts use the
     // localized collation. Date ties and export use SQLite BINARY.
     private static func precedes(_ lhs: DevotionalEntry, _ rhs: DevotionalEntry, sort: DevotionalSortOption) -> Bool {

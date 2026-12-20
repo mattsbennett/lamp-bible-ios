@@ -82,6 +82,7 @@ final class WritingStoreTests: XCTestCase {
             ("storedSecond", { _ = try await store.storedSecond(id: "abc") }),
             ("canEdit", { _ = try await store.canEdit(moduleId: "journal") }),
             ("titles", { _ = try await store.titles() }),
+            ("modificationDates", { _ = try await store.modificationDates() }),
             ("list", { _ = try await store.list(moduleId: "journal", sort: .titleAZ) }),
             ("all", { _ = try await store.all(moduleId: "journal") }),
             ("usedCategories", { _ = try await store.usedCategories() }),
@@ -131,6 +132,16 @@ final class WritingStoreTests: XCTestCase {
             preserveLastModified: true
         )
         return store
+    }
+
+    func testContinueUsesEditsInOtherWritingModulesFromTheOwningStore() async throws {
+        let old = try fixture()
+        try insert("abc", in: old, second: 1)
+        let legacy = try await old.modificationDates()
+        XCTAssertEqual(legacy.first { $0.id == "abc" }?.modified, Date(timeIntervalSince1970: 1))
+        let claimed = try await claimedStore()
+        let held = try await claimed.modificationDates()
+        XCTAssertEqual(held.first { $0.id == "abc" }?.modified, Date(timeIntervalSince1970: 42))
     }
 
     func testClaimReadsOnlyLibraryAndLeavesOldTablesUntouched() async throws {

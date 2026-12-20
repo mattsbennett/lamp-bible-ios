@@ -5,6 +5,7 @@
 //  Created by Matthew Bennett on 2023-11-04.
 //
 import SwiftUI
+import LampCore
 import LampModuleKit
 
 /// The inputs that actually change plan metadata. Anything else (marking a
@@ -31,6 +32,13 @@ struct PlanView: View {
     /// Inputs currently being built, so concurrent refreshes don't duplicate work.
     @State private var buildingMetaDataInputs: PlanMetaDataInputs?
     @State private var metaDataRetryCount = 0
+    @ObservedObject private var aiFeatures = AIFeatures.shared
+    @State private var recent: [ContinueCard] = []
+    @State private var recentRevision = 0
+    @State private var completed: Set<LampExactID> = []
+    @AppStorage(UserDatabase.libraryNoteKey) private var libraryNotePending = false
+    @State private var showingLibraryNote = false
+    @State private var keepError: String?
     @State private var settingsGeneration = 0
     @Environment(AppNavigator.self) private var navigator
     @SceneStorage("readerCurrentVerseId") private var readerVerseID = 1_001_001
@@ -55,6 +63,30 @@ struct PlanView: View {
         GeometryReader { geometry in
             NavigationStack(path: $navigator.stack) {
                 mainContent(geometry: geometry)
+                    .task(id: recentRevision) {
+                        guard let userSettings else { return }
+                        let loaded = await ContinueCard.recent(keeps: Set(userSettings.keptIDs))
+                        guard !Task.isCancelled else { return }
+                        recent = loaded
+                    }
+                    .onReceive(NotificationCenter.default.publisher(for: .bookReadingDidChange)) { _ in
+                        recentRevision &+= 1
+                    }
+                    .onReceive(NotificationCenter.default.publisher(for: .writingsDidChange)) { _ in
+                        recentRevision &+= 1
+                    }
+                    .onReceive(NotificationCenter.default.publisher(for: .presentationDecksDidChange)) { _ in
+                        recentRevision &+= 1
+                    }
+                    .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { _ in
+                        recentRevision &+= 1
+                    }
+                    .onChange(of: navigator.presented?.id) {
+                        if navigator.presented == nil { recentRevision &+= 1 }
+                    }
+                    .alert("Couldn’t Update Continue", isPresented: keepAlert(inLibrary: false)) {
+                        Button("OK", role: .cancel) {}
+                    } message: { Text(keepError ?? "") }
                     .task(id: planViewRefreshId) {
                         let loaded = await Task.detached(priority: .userInitiated) {
                             ReadingPlanLibrary.allPlans()
@@ -91,8 +123,6 @@ struct PlanView: View {
                         )
                     }
                     .toolbar {
-                        // Up here so the bar below keeps to five; the remote
-                        // that was here went to the decks it presents.
                         ToolbarItem(placement: .topBarTrailing) {
                             NavigationLink(value: AppNavigator.Screen.settings) {
                                 Image(systemName: "gear")
@@ -132,6 +162,14 @@ struct PlanView: View {
                         Text(deckImportError ?? "")
                     }
             }
+            .sheet(isPresented: $navigator.showingLibrary, onDismiss: navigator.libraryDidDismiss) {
+                LibrarySheet(current: .today, strip: strip(inLibrary: true)) { action in
+                    navigator.open(.modules(action))
+                }
+                .alert("Couldn’t Update Continue", isPresented: keepAlert(inLibrary: true)) {
+                    Button("OK", role: .cancel) {}
+                } message: { Text(keepError ?? "") }
+            }
         }
     }
 
@@ -161,6 +199,8 @@ struct PlanView: View {
             DeckLibraryView(inSheet: false)
         case .plans:
             PlanPickerView()
+        case .modules(let action):
+            ModuleManagerView(initialAction: action)
         case .settings:
             SettingsView(externalApps: externalBibleApps, planViewRefreshId: $planViewRefreshId)
         }
@@ -175,8 +215,15 @@ struct PlanView: View {
         settingsGeneration &+= 1
         let generation = settingsGeneration
         Task {
-            let settings = await Task.detached(priority: .userInitiated) { UserDatabase.shared.getSettings() }.value
+            let (settings, ids) = await Task.detached(priority: .userInitiated) {
+                let database = UserDatabase.shared
+                return (database.getSettings(), Set(database.getCompletedReadings().map { LampExactID($0.id) }))
+            }.value
             guard generation == settingsGeneration else { return }
+            if userSettings == nil || userSettings?.continueKeeps != settings.continueKeeps {
+                recentRevision &+= 1
+            }
+            completed = ids
             refreshMetaData(using: settings)
         }
     }
@@ -243,11 +290,11 @@ struct PlanView: View {
     /// be as tall as it needs.
     private var bottomBar: some View {
         HStack(spacing: 0) {
-            bottomBarLink("Read", systemImage: "book.fill", destination: .passage(.init()))
-            bottomBarLink("Search", systemImage: "magnifyingglass", destination: .search)
-            bottomBarLink("Books", systemImage: "books.vertical.fill", destination: .books)
-            bottomBarLink("Write", systemImage: "pencil.line", destination: .writings)
-            bottomBarLink("Decks", systemImage: "rectangle.on.rectangle", destination: .decks)
+            bottomBarButton("Read", systemImage: "book.fill") { navigator.open(.passage(.init())) }
+            bottomBarButton(LampLibraryPlaces.title, systemImage: LampLibraryPlaces.systemImage) {
+                navigator.showingLibrary = true
+            }
+            bottomBarButton("Search", systemImage: LampLibraryPlace.search.systemImage) { navigator.open(.search) }
         }
         .padding(.horizontal, 8)
         .frame(height: Self.bottomBarHeight)
@@ -256,12 +303,12 @@ struct PlanView: View {
     }
 
     /// One destination in the bottom bar, an equal share of its width.
-    private func bottomBarLink(
+    private func bottomBarButton(
         _ title: String,
         systemImage: String,
-        destination: AppNavigator.Screen
+        action: @escaping () -> Void
     ) -> some View {
-        NavigationLink(value: destination) {
+        Button(action: action) {
             VStack(spacing: 4) {
                 // Monochrome, as the bar's glass draws its items: these are
                 // destinations, none of them selected, so none takes the accent.
@@ -270,10 +317,6 @@ struct PlanView: View {
                     // The size a toolbar gave them, before the bar was its own.
                     .imageScale(.large)
                     .foregroundColor(iOS26OrLater ? .primary : .accentColor)
-                    // These glyphs differ in intrinsic height - books.vertical.fill
-                    // is noticeably taller than pencil.line - so without a
-                    // shared box each label sits at its own baseline and the row
-                    // reads as ragged.
                     .frame(height: 26)
                 Text(title)
                     .font(.caption2)
@@ -289,6 +332,99 @@ struct PlanView: View {
         }
     }
 
+    // MARK: - Library and Continue
+
+    private func keepAlert(inLibrary: Bool) -> Binding<Bool> {
+        Binding(get: { keepError != nil && navigator.showingLibrary == inLibrary },
+                set: { if !$0 { keepError = nil } })
+    }
+
+    private func strip(inLibrary: Bool) -> ContinueStrip {
+        let ids = userSettings?.keptIDs ?? []
+        let today = Calendar.current.isDateInToday(date) && plansMetaData.date == date
+            ? ContinueCard.reading(in: plansMetaData.planMetaData.filter { userSettings?.isPlanSelected($0.id) == true },
+                                   completed: completed) : nil
+        return ContinueStrip(
+            cards: ContinueCard.ordered(today: today, keeps: ids, recent: recent, aiEnabled: aiFeatures.isEnabled),
+            keeps: Set(ids),
+            open: { target in
+                if inLibrary { navigator.showingLibrary = false }
+                open(target)
+            },
+            setKept: { id, kept in
+                Task {
+                    do {
+                        try await Task.detached {
+                            try UserDatabase.shared.updateSettings { $0.setKept(kept, id: id) }
+                        }.value
+                    } catch {
+                        keepError = error.localizedDescription
+                    }
+                }
+            }
+        )
+    }
+
+    private func open(_ target: ContinueTarget) {
+        switch target {
+        case .place(let place):
+            PhoneLibraryPlaces.open(place, in: navigator)
+        case .reading(let reading, let planID):
+            if let settings = userSettings, !settings.planInAppBible {
+                openOutsideLamp(reading, appName: settings.planExternalBible)
+            } else {
+                navigator.open(.passage(.init(verseID: reading.sv, planMode: true, planID: LampExactID(planID))))
+            }
+        case .book(let id):
+            let place = BookPlaceLink(moduleID: id, sectionID: nil, blockID: nil)
+            navigator.present(.book(BookLinkedBook(moduleID: id, place: place)))
+        case .writing(let id):
+            navigator.openWriting(id: id)
+        case .deck(let deck):
+            navigator.present(.deck(deck, slide: 0))
+        }
+    }
+
+    /// Match the plan’s reading rows. With no Bible selected, tapping a
+    /// reading marks it read or undoes its tick.
+    private func openOutsideLamp(_ reading: ReadingMetaData, appName: String?) {
+        let app = externalBibleApps.first { $0.name == appName && $0.isInstalled }
+        Task {
+            if let app {
+                let url = await Task.detached { app.getFullUrl(sv: reading.sv, ev: reading.ev) }.value
+                guard let url, await UIApplication.shared.open(url) else { return }
+            }
+            let id = reading.id
+            await Task.detached {
+                let db = UserDatabase.shared
+                if !db.isReadingCompleted(id) { try? db.addCompletedReading(id) }
+                else if app == nil { try? db.removeCompletedReading(id) }
+            }.value
+            WidgetDataService.shared.refreshWidget()
+        }
+    }
+
+    @ViewBuilder
+    private var continueSection: some View {
+        if showingLibraryNote || libraryNotePending {
+            HStack {
+                Text("Books, Writing and Decks are now in Library.")
+                    .font(.subheadline)
+                Spacer()
+                Button("Dismiss", systemImage: "xmark") { showingLibraryNote = false }
+                    .labelStyle(.iconOnly)
+                    .frame(minWidth: 44, minHeight: 44)
+            }
+            .onAppear {
+                showingLibraryNote = true
+                libraryNotePending = false
+            }
+            .onDisappear { showingLibraryNote = false }
+        }
+        strip(inLibrary: false)
+            .padding(.vertical, 8)
+    }
+
     // MARK: - Main Content
 
     @ViewBuilder
@@ -296,7 +432,14 @@ struct PlanView: View {
         VStack {
             if let userSettings {
                 if userSettings.planIds.isEmpty {
-                    emptyStateView
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            continueSection.padding(.horizontal, 16)
+                            emptyStateView
+                        }
+                        .frame(minHeight: geometry.size.height - Self.bottomBarHeight)
+                    }
+                    .background(LampTheme.groupedBackground.ignoresSafeArea())
                 } else {
                     plansScrollView(geometry: geometry)
                 }
@@ -345,6 +488,7 @@ struct PlanView: View {
         ScrollView {
             ScrollViewReader { proxy in
                 VStack(alignment: .leading, spacing: 0) {
+                    continueSection
                     plansHeader
                     ForEach(plans, id: \.exactID) { plan in
                         planSection(plan: plan, geometry: geometry, proxy: proxy)

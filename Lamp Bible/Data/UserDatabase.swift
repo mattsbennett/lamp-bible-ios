@@ -42,6 +42,7 @@ class UserDatabase {
     private let localWriteSuppressionWindow: TimeInterval = 1.0
 
     private static let lastExportedAtKey = "UserDatabase.lastExportedAt"
+    static let libraryNoteKey = "library.showUpgradeNote"
 
     /// True when local changes have been made that haven't been exported yet
     var hasUnsyncedChanges: Bool {
@@ -59,7 +60,7 @@ class UserDatabase {
             atPath: localURL.appendingPathComponent("user.db").path
         )
 
-        setupDatabase()
+        setupDatabase(announceUpgrade: directory == nil)
         if directory == nil { startFileMonitoring() }
     }
 
@@ -69,7 +70,7 @@ class UserDatabase {
 
     // MARK: - Database Setup
 
-    private func setupDatabase() {
+    private func setupDatabase(announceUpgrade: Bool = false) {
         let dbURL = localURL.appendingPathComponent("user.db")
 
         // Create directory if needed
@@ -82,10 +83,23 @@ class UserDatabase {
         let config = Configuration()
 
         do {
-            dbQueue = try DatabaseQueue(path: dbURL.path, configuration: config)
-
-            // Run migrations
-            try Self.migrator.migrate(dbQueue!)
+            let queue = try DatabaseQueue(path: dbURL.path, configuration: config)
+            // v1 inserts the singleton even on a fresh install. Check before
+            // running any migrations, while the two cases are still distinct.
+            let upgrading = try queue.read { db in
+                guard try db.tableExists("user_settings"),
+                      try !db.columns(in: "user_settings").contains(where: { $0.name == "continue_keeps" })
+                else { return false }
+                return try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM user_settings WHERE id = 1)") == true
+            }
+            try Self.migrator(upgrading: upgrading).migrate(queue)
+            dbQueue = queue
+            if upgrading && announceUpgrade {
+                // The seed still needs exporting. Keep the row’s original
+                // time so an upgrade does not look like a new user edit.
+                UserDefaults.standard.removeObject(forKey: Self.lastExportedAtKey)
+                UserDefaults.standard.set(true, forKey: Self.libraryNoteKey)
+            }
             print("[UserDB] Database initialized at: \(dbURL.path)")
         } catch {
             print("[UserDB] Failed to initialize: \(error)")
@@ -221,6 +235,10 @@ class UserDatabase {
     // MARK: - Migrations
 
     static var migrator: DatabaseMigrator {
+        migrator(upgrading: false)
+    }
+
+    private static func migrator(upgrading: Bool) -> DatabaseMigrator {
         var migrator = DatabaseMigrator()
 
         #if DEBUG
@@ -362,6 +380,15 @@ class UserDatabase {
             try db.create(table: "sync_backend_transition") { t in
                 t.column("id", .integer).primaryKey()
                 t.column("previous_settings_json", .text).notNull()
+            }
+        }
+
+        migrator.registerMigration("v14_continue_keeps") { db in
+            try db.alter(table: "user_settings") { t in
+                t.add(column: "continue_keeps", .text)
+            }
+            if upgrading {
+                try db.execute(sql: "UPDATE user_settings SET continue_keeps = 'books,writing,decks' WHERE id = 1")
             }
         }
 
@@ -690,6 +717,7 @@ class UserDatabase {
                         ai_enabled = COALESCE(?, ai_enabled),
                         default_commentary_series = COALESCE(?, default_commentary_series),
                         review_marks_enabled = COALESCE(?, review_marks_enabled),
+                        continue_keeps = COALESCE(?, continue_keeps),
                         updated_at = ?
                     WHERE id = 1
                     """, arguments: [
@@ -721,6 +749,7 @@ class UserDatabase {
                         remote.aiEnabled,
                         remote.defaultCommentarySeries,
                         remote.reviewMarksEnabled,
+                        remote.continueKeeps,
                         remote.updatedAt
                     ])
                 // Plans chosen on a phone without plan progress reach the

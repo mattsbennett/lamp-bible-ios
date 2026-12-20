@@ -153,7 +153,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
         let file = repositoryRoot.appendingPathComponent("Lamp Bible/Data/WritingStore.swift")
         let code = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
         for name in [
-            "writing", "held", "heldWriting", "canEdit", "storedSecond", "titles", "list", "all", "usedCategories", "ensureMyWriting",
+            "writing", "held", "heldWriting", "canEdit", "storedSecond", "titles", "modificationDates", "list", "all", "usedCategories", "ensureMyWriting",
             "saveHeld", "saveKeptCopy", "saveNew", "recover", "editorAccess", "delete", "publish", "reset", "importStore", "resolve", "conflicts",
         ] {
             let declaration = #"@concurrent\s+nonisolated\s+func\s+\#(name)\s*\("#
@@ -416,7 +416,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
             "LibrarySyncPass": ["gather": 1, "savedAt": 1],
             "LibraryRecordsMove": ["inventory": 1],
             "ModuleSearch": ["getAllDevotionalTags": 1, "devotionalResults": 1],
-            "WritingStore": ["writing": 1, "held": 1, "titles": 1, "list": 2, "all": 1, "usedCategories": 1],
+            "WritingStore": ["writing": 1, "held": 1, "titles": 1, "modificationDates": 1, "list": 2, "all": 1, "usedCategories": 1],
             "DevotionalStorage": ["getAllWritingIDs": 1, "getAllWritingTitles": 1, "deleteAllDevotionals": 1,
                                   "getAllDevotionalEntries": 1,
                                   "getDevotionals": 1, "getDevotionalsForList": 1, "getAllTags": 1, "getUsedCategories": 1],

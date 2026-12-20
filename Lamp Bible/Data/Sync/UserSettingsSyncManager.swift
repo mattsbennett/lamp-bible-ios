@@ -360,11 +360,13 @@ class UserSettingsSyncManager {
         take(\.aiEnabled)
         take(\.defaultCommentarySeries)
         take(\.reviewMarksEnabled)
+        if local.continueKeeps != nil { take(\.continueKeeps) }
         // Only a choice travels: a device that never chose, or a build that
         // doesn't know the setting and wrote the row without it, has no say.
         if merged.aiEnabled == nil { merged.aiEnabled = local.aiEnabled }
         if merged.defaultCommentarySeries == nil { merged.defaultCommentarySeries = local.defaultCommentarySeries }
         if merged.reviewMarksEnabled == nil { merged.reviewMarksEnabled = local.reviewMarksEnabled }
+        if merged.continueKeeps == nil { merged.continueKeeps = local.continueKeeps }
         merged.updatedAt = max(local.updatedAt, remote.updatedAt)
         return merged
     }
@@ -392,7 +394,10 @@ class UserSettingsSyncManager {
                 base: factorySettings, local: localSettings, remote: remoteSettings
             )
         }
-        if let base, LampSyncThreeWayValue.decide(
+        // An older build can drop the column even when only its row
+        // changed. Restore the choice and publish it back in that case too.
+        let missingKeeps = (localSettings.continueKeeps == nil) != (remoteSettings.continueKeeps == nil)
+        if let base, missingKeeps || LampSyncThreeWayValue.decide(
             base: comparableSettings(base.settings),
             local: comparableSettings(localSettings),
             remote: comparableSettings(remoteSettings)
