@@ -123,6 +123,10 @@
 			</array>
 			<key>UTTypeDescription</key>
 			<string>Lamp Module Bundle</string>
+			<key>UTTypeIconFiles</key>
+			<array>
+				<string>LampFileIcon</string>
+			</array>
 			<key>UTTypeIdentifier</key>
 			<string>com.neus.lamp-bible.lampbundle</string>
 			<key>UTTypeTagSpecification</key>

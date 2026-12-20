@@ -22918,7 +22918,16 @@ final class ModuleBundleImportTests: XCTestCase {
         XCTAssertNil(keeper?.note)
         XCTAssertTrue(FileManager.default.fileExists(atPath: folder.path))
         keeper = nil
-        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+        try await waitForCleanup()
+    }
+
+    private func waitForCleanup() async throws {
+        for _ in 0..<100 {
+            let names = try FileManager.default.contentsOfDirectory(atPath: root.path)
+            if !names.contains(where: { $0.hasPrefix("lamp-bundle-") }) { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTFail("Unpacked bundle still present after release")
     }
 
     func testTruncatedBundleUsesCoreErrorAndLeavesNothing() async throws {
@@ -22927,9 +22936,25 @@ final class ModuleBundleImportTests: XCTestCase {
         try LampModuleBundle.write([(file, "one.lamp")], to: bundleURL)
         let bytes = try Data(contentsOf: bundleURL)
         try bytes.dropLast().write(to: bundleURL)
+        try await assertDamagedBundleLeavesNothing()
+    }
+
+    func testCorruptMemberUsesCoreErrorAndLeavesNothing() async throws {
+        let file = root.appendingPathComponent("one.lamp")
+        let payload = Data("second member payload".utf8)
+        try payload.write(to: file)
+        try LampModuleBundle.write([(file, "one.lamp"), (file, "two.lamp")], to: bundleURL)
+        var bytes = try Data(contentsOf: bundleURL)
+        let body = try XCTUnwrap(bytes.range(of: payload, options: .backwards))
+        bytes[body.lowerBound] ^= 1
+        try bytes.write(to: bundleURL)
+        try await assertDamagedBundleLeavesNothing()
+    }
+
+    private func assertDamagedBundleLeavesNothing() async throws {
         do {
             _ = try await ModuleBundleImport.unpack(bundleURL, in: root)
-            XCTFail("Opened a truncated bundle")
+            XCTFail("Opened a damaged bundle")
         } catch {
             XCTAssertEqual(error as? LampModuleBundle.ReadError, .damaged)
             XCTAssertEqual(error.localizedDescription, LampModuleBundle.ReadError.damaged.localizedDescription)
@@ -22948,9 +22973,12 @@ final class ModuleBundleImportTests: XCTestCase {
             bytes.replaceSubrange(range, with: "two.json".utf8)
         }
         try bytes.write(to: bundleURL)
-        let bundle = try await ModuleBundleImport.unpack(bundleURL, in: root)
-        XCTAssertEqual(bundle.members.map(\.lastPathComponent), ["one.lamp"])
-        XCTAssertEqual(bundle.note, "1 item needs a newer Lamp")
+        do {
+            let bundle = try await ModuleBundleImport.unpack(bundleURL, in: root)
+            XCTAssertEqual(bundle.members.map(\.lastPathComponent), ["one.lamp"])
+            XCTAssertEqual(bundle.note, "1 item needs a newer Lamp")
+        }
+        try await waitForCleanup()
     }
 
     @MainActor func testBundleIsAnIncomingModuleFile() throws {
@@ -22965,6 +22993,7 @@ final class ModuleBundleImportTests: XCTestCase {
         XCTAssertEqual(UTType.lampBundle.identifier, identifier)
         let exports = try XCTUnwrap(info["UTExportedTypeDeclarations"] as? [[String: Any]])
         let type = try XCTUnwrap(exports.first { $0["UTTypeIdentifier"] as? String == identifier })
+        XCTAssertEqual(type["UTTypeIconFiles"] as? [String], ["LampFileIcon"])
         let parents = try XCTUnwrap(type["UTTypeConformsTo"] as? [String])
         XCTAssertEqual(Set(parents), ["public.data", "public.content"])
         let tags = try XCTUnwrap(type["UTTypeTagSpecification"] as? [String: Any])
@@ -23036,7 +23065,7 @@ final class ModuleImportQueueTests: XCTestCase {
         let summary = try finish()
         XCTAssertEqual(summary.confirmation?.title, "Imported 3 Modules")
         XCTAssertEqual(summary.confirmation?.message, "C, A, B")
-        XCTAssertNil(summary.failureMessage)
+        XCTAssertNil(summary.issuesMessage)
     }
 
     func testArrivalDuringUnpackWaitsForEveryMember() throws {
@@ -23107,7 +23136,7 @@ final class ModuleImportQueueTests: XCTestCase {
         read(URL(fileURLWithPath: "/Broken.lampbundle"))
         queue.record(.failed(LampModuleBundle.ReadError.damaged.localizedDescription))
         let summary = try finish()
-        XCTAssertEqual(summary.failureMessage,
+        XCTAssertEqual(summary.issuesMessage,
                        "Couldn't import “Broken.lampbundle”: This module bundle is damaged and can't be opened.")
         XCTAssertEqual(summary.confirmation?.title, "Imported “A”")
     }
@@ -23159,11 +23188,11 @@ final class ModuleImportQueueTests: XCTestCase {
         queue.answer(.keep)
         let summary = try finish()
         XCTAssertNil(summary.confirmation)
-        XCTAssertEqual(summary.failureMessage, note)
+        XCTAssertEqual(summary.issuesMessage, "“Books.lampbundle”: \(note)")
         queue.enqueue(b)
         read(b)
         queue.record(.imported("B", type: "Book", media: .init()))
-        XCTAssertNil(try finish().failureMessage)
+        XCTAssertNil(try finish().issuesMessage)
     }
 
     func testFIFOIncludesMidReadArrivalsAndRepeatedURLs() throws {
@@ -23181,7 +23210,7 @@ final class ModuleImportQueueTests: XCTestCase {
         let summary = try finish()
         XCTAssertEqual(summary.confirmation?.title, "Imported 3 Modules")
         XCTAssertEqual(summary.confirmation?.message, "First, Second, Third")
-        XCTAssertNil(summary.failureMessage)
+        XCTAssertNil(summary.issuesMessage)
     }
 
     func testLaunchStaggerCannotSplitOrReorderABatch() throws {
@@ -23336,7 +23365,7 @@ final class ModuleImportQueueTests: XCTestCase {
         replace(4, "A")
         queue.record(.replaced("A", type: "Book", media: .init()))
         let summary = try finish()
-        XCTAssertEqual(summary.failureMessage, """
+        XCTAssertEqual(summary.issuesMessage, """
             Couldn't import “A.lamp”: Bad data
             Couldn't import “C.lamp”: Save failed
             Couldn't import “B.json”: No space
@@ -23348,7 +23377,7 @@ final class ModuleImportQueueTests: XCTestCase {
         queue.record(.failed("Unreadable"))
         let failed = try finish()
         XCTAssertNil(failed.confirmation)
-        XCTAssertEqual(failed.failureMessage, "Couldn't import “C.lamp”: Unreadable")
+        XCTAssertEqual(failed.issuesMessage, "Couldn't import “C.lamp”: Unreadable")
     }
 
     func testKeepReleasesHeldCopiesBeforeLaterReads() {
@@ -23405,7 +23434,7 @@ final class ModuleImportQueueTests: XCTestCase {
         let summary = try finish()
         XCTAssertEqual(summary.confirmation?.title, "Imported “Atlas”")
         XCTAssertEqual(summary.confirmation?.message, "Book · ready to use")
-        XCTAssertNotNil(summary.failureMessage)
+        XCTAssertNotNil(summary.issuesMessage)
     }
 
     func testLongNamesAreShortenedWithoutSplittingCharacters() throws {

@@ -247,7 +247,7 @@ struct ContentView: View {
         let toast = summary.confirmation.map {
             LampToast.imported(title: $0.title, message: $0.message, totals: summary.media)
         }
-        guard let message = summary.failureMessage else {
+        guard let message = summary.issuesMessage else {
             if let toast { importToast = toast }
             return
         }
@@ -520,7 +520,7 @@ struct ModuleImportQueue<Held> {
         case .unpacked(let urls, let keeper, let note):
             members = urls[...]
             keepers.append(keeper)
-            if let note { summary.note(note) }
+            if let note { summary.note("“\(url.lastPathComponent)”: \(note)") }
         case .imported(let name, let type, let media):
             summary.add(name: name, type: type, replaced: false, media: media)
         case .replaced(let name, let type, let media):
@@ -589,7 +589,7 @@ struct ModuleImportSummary {
         issues.append(line.split(whereSeparator: \.isNewline).joined(separator: " "))
     }
 
-    var failureMessage: String? { issues.isEmpty ? nil : issues.joined(separator: "\n") }
+    var issuesMessage: String? { issues.isEmpty ? nil : issues.joined(separator: "\n") }
 
     var confirmation: (title: String, message: String?)? {
         let writing = writings == 1 ? "Writing imported" : "\(writings) writings imported"

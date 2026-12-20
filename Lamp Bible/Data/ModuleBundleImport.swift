@@ -29,6 +29,9 @@ final class ModuleBundleImport: Sendable {
     }
 
     deinit {
-        try? FileManager.default.removeItem(at: folder)
+        let folder = folder
+        DispatchQueue.global(qos: .utility).async {
+            try? FileManager.default.removeItem(at: folder)
+        }
     }
 }
