@@ -537,6 +537,10 @@ struct StudyReaderUI {
 
     private func openLibraryPlace(_ place: String, title: String) {
         launch()
+        chooseLibraryPlace(place, title: title)
+    }
+
+    private func chooseLibraryPlace(_ place: String, title: String) {
         let library = app.buttons["Library"].firstMatch
         XCTAssertTrue(library.waitForExistence(timeout: 45))
         library.tap()
@@ -551,29 +555,37 @@ struct StudyReaderUI {
         XCTAssertTrue(heading.wait(for: \.label, toEqual: title, timeout: 10))
     }
 
-    func openCommentaries(empty: Bool = false) {
+    func openCommentaries() {
         app.launchArguments.append("-lamp-study-today")
-        if !empty {
-            app.launchEnvironment["LAMP_TEST_COMMENTARY"] = #"""
-                {"meta":{"schemaVersion":"2.3","id":"beginnings","type":"commentary","title":"Beginnings",
-                         "seriesFull":"First Things","seriesAbbrev":"FT"},
-                 "book":"Gen","bookNumber":1,
-                 "frontMatter":{"sections":[{"id":"intro","title":"Introduction","blocks":[
-                    {"type":"paragraph","content":{"text":"Reading Genesis."}}]}]},
-                 "chapters":[{"chapter":1,"sections":[{"id":"light","title":"The first day","sv":1001001,"ev":1001005,
-                    "blocks":[{"type":"paragraph","content":{"text":"God names the light Day and the darkness Night."}}]}]}]}
-                """#
-        }
-        openLibraryPlace("commentaries", title: "Commentaries")
-        let target = empty ? app.staticTexts["No Commentaries"] : app.buttons["lamp.commentaries.beginnings"]
-        XCTAssertTrue(target.firstMatch.waitForExistence(timeout: 15))
+        app.launchEnvironment["LAMP_TEST_COMMENTARY"] = #"""
+            {"meta":{"schemaVersion":"2.3","id":"beginnings","type":"commentary","title":"Beginnings",
+                     "seriesFull":"First Things","seriesAbbrev":"FT"},
+             "book":"Gen","bookNumber":1,
+             "frontMatter":{"sections":[{"id":"intro","title":"Introduction","blocks":[
+                {"type":"paragraph","content":{"text":"Reading Genesis."}}]}]},
+             "chapters":[{"chapter":1,"sections":[{"id":"light","title":"The first day","sv":1001001,"ev":1001005,
+                "blocks":[{"type":"paragraph","content":{"text":"God names the light Day and the darkness Night."}}]}]}]}
+            """#
+        launch()
+        let read = app.buttons["Read"].firstMatch
+        XCTAssertTrue(read.waitForExistence(timeout: 45))
+        read.tap()
+        let references = "OpenBible.info Bible Cross References"
+        tap("lamp.study.tools")
+        tap(references)
+        XCTAssertTrue(showsCommentary(references))
+        chooseLibraryPlace("commentaries", title: "Commentaries")
+        XCTAssertTrue(app.buttons["lamp.commentaries.beginnings"].firstMatch.waitForExistence(timeout: 15))
+    }
+
+    private func showsCommentary(_ name: String) -> Bool {
+        let selected = NSPredicate(format: "identifier == %@ AND value == %@", "lamp.study.tools", name)
+        return app.buttons.matching(selected).firstMatch.waitForExistence(timeout: 15)
     }
 
     func chooseCommentary() {
         tap("lamp.commentaries.beginnings")
-        let tools = app.buttons["lamp.study.tools"].firstMatch
-        XCTAssertTrue(tools.waitForExistence(timeout: 15))
-        XCTAssertEqual(tools.value as? String, "First Things", "Commentary tool did not select First Things")
+        XCTAssertTrue(showsCommentary("First Things"), "Commentary tool did not select First Things")
         XCTAssertTrue(app.buttons["lamp.study.pinned"].firstMatch.exists)
         XCTAssertNotNil(hittableText("God names the light Day and the darkness Night.", timeout: 15))
     }

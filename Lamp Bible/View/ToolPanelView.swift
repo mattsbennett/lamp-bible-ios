@@ -1175,15 +1175,15 @@ struct CommentaryFrontMatterEntry {
     let request: CommentaryFrontMatterEntryRequest
     let contents: CommentaryFrontMatterContents?
 
-    /// The bundle's contents where it has front matter, else the user's
-    /// database's where it has the book, else the bundle's: the bundle
-    /// holds no front matter, so a volume installed under a bundled series'
-    /// name has its sections only there, as
-    /// `CommentaryFrontMatterPages.preferring` has it for a page.
+    /// Use bundled sections when they match the selection. Otherwise an
+    /// installed volume may have sections missing from the bundle.
     static func preferring(
-        _ bundled: CommentaryFrontMatterContents?, else user: () throws -> CommentaryFrontMatterContents?
+        _ bundled: CommentaryFrontMatterContents?, moduleID: LampExactID? = nil,
+        else user: () throws -> CommentaryFrontMatterContents?
     ) rethrows -> CommentaryFrontMatterContents? {
-        if let bundled, !bundled.sections.isEmpty { return bundled }
+        if let bundled, !bundled.sections.isEmpty, moduleID == nil || moduleID == LampExactID(bundled.moduleID) {
+            return bundled
+        }
         return try user() ?? bundled
     }
 
@@ -3414,15 +3414,8 @@ struct ToolPanelView: View {
         return request
     }
 
-    /// Reads the request's pages off the main actor, from the bundled
-    /// database first and then the user's, each in one read, and builds the
-    /// rows there too. Applied only if the panel still asks for them: a
-    /// later request's load may finish first.
-    /// The rows for `request`, bundled series first; nil if cancelled, which
-    /// is never taken for "not in the bundle". It reads off the main actor:
-    /// the app target doesn't set approachable concurrency, so a plain
-    /// nonisolated async function already leaves its caller's actor, and
-    /// `@concurrent` keeps it off main should that setting be turned on.
+    /// Read and draw pages off the main actor. A later request can finish
+    /// first, so the panel only applies rows for its current request.
     @concurrent nonisolated static func readCommentaryRows(
         _ request: CommentaryPanelRequest,
         bundled: BundledModuleDatabase,
@@ -3458,7 +3451,7 @@ struct ToolPanelView: View {
         if Task.isCancelled { return nil }
         // The bundle holds no front matter: a volume installed under its
         // series' name may (found by Codex).
-        let contents = try? CommentaryFrontMatterEntry.preferring(fromBundle) {
+        let contents = try? CommentaryFrontMatterEntry.preferring(fromBundle, moduleID: request.moduleID) {
             try user.commentaries.commentaryFrontMatterContents(
                 seriesFull: request.series, bookNumber: request.book, moduleID: request.moduleID
             )
@@ -3701,8 +3694,9 @@ struct ToolPanelView: View {
         let names: [String]
         let failed: Bool
 
-        nonisolated func replacement(for selection: String, preferred: String?) -> String? {
-            guard !failed, let first = names.first,
+        nonisolated func replacement(for selection: String, preferred: String?, lockedModule: LampExactID? = nil) -> String? {
+            // A single volume's own title need not be a picker choice.
+            guard lockedModule == nil, !failed, let first = names.first,
                   !names.contains(where: { LampExactID.same($0, selection) }) else { return nil }
             return names.first { LampExactID.same($0, preferred) } ?? first
         }
@@ -3746,11 +3740,11 @@ struct ToolPanelView: View {
         if let id = pane.commentaryModuleID {
             guard !list.failed else { return }
             let installed = await Self.hasCommentary(id, user: moduleDatabase)
-            guard !Task.isCancelled, generation == seriesGeneration,
-                  id == pane.commentaryModuleID, installed == false else { return }
-            pane.followCommentarySeries()
+            guard !Task.isCancelled, generation == seriesGeneration, id == pane.commentaryModuleID else { return }
+            if installed == false { pane.followCommentarySeries() }
         }
-        if let replacement = list.replacement(for: selectedCommentarySeries, preferred: preferred) {
+        if let replacement = list.replacement(for: selectedCommentarySeries, preferred: preferred,
+                                              lockedModule: pane.commentaryModuleID) {
             selectedCommentarySeries = replacement
         }
     }

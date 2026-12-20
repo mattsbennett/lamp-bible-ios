@@ -242,37 +242,121 @@ final class CommentaryReadsTests: XCTestCase {
         let store = try UserModulesFixture.empty(in: self)
         try store.write { db in
             for (id, books, series) in [("all", Array(1...67), nil), ("one", [1], "Origins"),
-                                        ("single", [67], nil), ("hidden", [4], nil)] {
+                                        ("single", [67], nil)] {
                 try Module(id: id, type: .commentary, name: id, filePath: id + ".lamp").insert(db)
                 for book in books {
                     try CommentaryBook(moduleId: id, bookNumber: book, seriesFull: series).insert(db)
                 }
             }
         }
-        let loaded = try await PhoneCommentaries.load(database: store, hiddenIDs: ["hidden"])
+        let loaded = try await PhoneCommentaries.load(database: store)
         XCTAssertEqual(loaded.shelf.sections.map(\.title), ["Whole Bible", "Origins", "Single Volumes"])
         let rows = loaded.shelf.sections.flatMap(\.rows)
         XCTAssertEqual(rows.map(\.moduleID), ["all", "one", "single"])
         XCTAssertEqual(rows.first?.coverageLine, "Whole Bible with Apocrypha")
         XCTAssertEqual(rows.last?.books, [67])
-        let hidden = try await PhoneCommentaries.load(database: store, hiddenIDs: ["all", "one", "single", "hidden"])
-        XCTAssertTrue(hidden.shelf.sections.isEmpty)
-        XCTAssertTrue(hidden.allHidden)
         let empty = try UserModulesFixture.empty(in: self)
-        let none = try await PhoneCommentaries.load(database: empty, hiddenIDs: [])
+        let none = try await PhoneCommentaries.load(database: empty)
         XCTAssertTrue(none.shelf.sections.isEmpty)
-        XCTAssertFalse(none.allHidden)
-        let picker = await ToolPanelView.commentarySeriesList(bundled: .shared, user: empty)
-        XCTAssertTrue(picker.names.contains("OpenBible.info Bible Cross References"))
-        XCTAssertTrue(picker.names.contains("Treasury of Scripture Knowledge, Enhanced v1.2"))
+
+        let bundled = try BundledModuleDatabase.shared.getBundledCommentarySeriesNames()
+        var seen = Set(bundled.map(LampExactID.init))
+        let installed = try store.commentaries.getCommentarySeriesNames()
+        let expected = bundled + installed.filter { seen.insert(LampExactID($0)).inserted }
+        let picker = await ToolPanelView.commentarySeriesList(bundled: .shared, user: store)
+        XCTAssertFalse(picker.failed)
+        XCTAssertEqual(picker.names.map(LampExactID.init), expected.map(LampExactID.init))
+    }
+
+    @MainActor
+    func testPerBookSeriesFollowsReaderToExodus() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        try store.write { db in
+            for (id, book) in [("Genesis", 1), ("Exodus", 2)] {
+                try Module(id: id, type: .commentary, name: id, filePath: id + ".lamp").insert(db)
+                try CommentaryBook(moduleId: id, bookNumber: book, seriesFull: "Origins").insert(db)
+                try CommentaryUnit(moduleId: id, book: book, chapter: 1, sv: book * 1_000_000 + 1_001,
+                                   unitType: .section, title: id).insert(db)
+            }
+        }
+        let shelf = try await PhoneCommentaries.load(database: store).shelf
+        let genesis = try XCTUnwrap(shelf.sections.first?.rows.first)
+        XCTAssertEqual(genesis.moduleID, "Genesis")
+        let suite = TemporaryDefaults()
+        suite.defaults.set("previous", forKey: "selectedCommentaryModuleID")
+        let pane = PhoneStudyPane(defaults: suite.defaults, aiEnabled: false)
+        pane.showCommentary(.init(row: genesis, in: shelf))
+        XCTAssertNil(pane.commentaryModuleID)
+        XCTAssertNil(suite.defaults.string(forKey: "selectedCommentaryModuleID"))
+        let series = try XCTUnwrap(suite.defaults.string(forKey: "selectedCommentarySeries"))
+        let request = CommentaryPanelRequest(moduleID: pane.commentaryModuleID, series: series,
+                                             book: 2, chapters: .numbered(1...1), fontSize: 17)
+        let rows = await ToolPanelView.readCommentaryRows(request, bundled: .shared, user: store)
+        XCTAssertEqual(rows?.1.first?.unit.moduleID, "Exodus")
+    }
+
+    @MainActor
+    func testOverlappingVolumePrefersSelectionThenFallsBackToSeries() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        try store.write { db in
+            try db.execute(sql: "UPDATE commentary_books SET series_full = 'Origins' WHERE module_id = 'beginnings'")
+        }
+        let shelf = try await PhoneCommentaries.load(database: store).shelf
+        let genesis = try XCTUnwrap(shelf.sections.flatMap(\.rows).first { $0.moduleID == "beginnings" })
+        let suite = TemporaryDefaults()
+        let pane = PhoneStudyPane(defaults: suite.defaults, aiEnabled: false)
+        pane.showCommentary(.init(row: genesis, in: shelf))
+        XCTAssertEqual(pane.commentaryModuleID, genesis.id)
+        let restored = PhoneStudyPane(defaults: suite.defaults, aiEnabled: false)
+        let lock = try XCTUnwrap(restored.commentaryModuleID)
+        XCTAssertEqual(lock, genesis.id)
+        for (book, expected) in [(1, "beginnings"), (2, "origins")] {
+            let request = CommentaryPanelRequest(moduleID: lock, series: "Origins", book: book,
+                                                 chapters: .numbered(1...1), fontSize: 17)
+            let rows = await ToolPanelView.readCommentaryRows(request, bundled: .shared, user: store)
+            XCTAssertEqual(rows?.1.first?.unit.moduleID, expected)
+            let front = await ToolPanelView.readCommentaryFrontMatterEntry(
+                .init(moduleID: lock, series: request.series, book: book), bundled: .shared, user: store
+            )
+            XCTAssertEqual(front?.contents?.moduleID, expected)
+        }
+        let combined = try XCTUnwrap(shelf.sections.flatMap(\.rows).first { $0.moduleID == "origins" })
+        restored.showCommentary(.init(row: combined, in: shelf))
+        XCTAssertEqual(restored.commentaryModuleID, combined.id)
+        let reads = store.commentaries
+        let panel = try reads.commentaryPanelPages(seriesFull: "Origins", bookNumber: 1,
+                                                   chapters: .numbered(1...1), moduleID: restored.commentaryModuleID)
+        let front = try reads.commentaryFrontMatterContents(seriesFull: "Origins", bookNumber: 1,
+                                                            moduleID: restored.commentaryModuleID)
+        XCTAssertEqual(panel?.book.moduleId, "origins")
+        XCTAssertEqual(front?.moduleID, "origins")
+        restored.followCommentarySeries()
+        XCTAssertNil(PhoneStudyPane(defaults: suite.defaults, aiEnabled: false).commentaryModuleID)
+    }
+
+    func testBundledSeriesFallbackForMissingBook() throws {
+        let bundled = BundledModuleDatabase.shared
+        let series = "OpenBible.info Bible Cross References"
+        let lock = LampExactID("other-volume")
+        let panel = try bundled.commentaryPanelPages(seriesFull: series, bookNumber: 2,
+                                                     chapters: .numbered(1...1), moduleID: lock)
+        let book = try XCTUnwrap(panel?.book)
+        XCTAssertEqual(book.bookNumber, 2)
+        let front = try bundled.commentaryFrontMatterContents(seriesFull: series, bookNumber: 2, moduleID: lock)
+        XCTAssertEqual(front?.moduleID, book.moduleId)
     }
 
     func testCommentaryWithoutSeriesOpensByModule() async throws {
         let store = try UserModulesFixture.settled(in: self)
         try store.write { db in
-            try db.execute(sql: "UPDATE commentary_books SET series_full = NULL, series_abbrev = NULL WHERE module_id = 'beginnings'")
+            try db.execute(sql: "UPDATE commentary_books SET series_full = NULL WHERE module_id = 'beginnings'")
         }
-        let request = CommentaryPanelRequest(moduleID: LampExactID("beginnings"), series: "Beginnings",
+        let shelf = try await PhoneCommentaries.load(database: store).shelf
+        let row = try XCTUnwrap(shelf.sections.flatMap(\.rows).first { $0.moduleID == "beginnings" })
+        XCTAssertNil(row.series)
+        XCTAssertEqual(row.abbreviation, "FT")
+        XCTAssertTrue(PhoneCommentaries.Selection(row: row, in: shelf).lockToModule)
+        let request = CommentaryPanelRequest(moduleID: row.id, series: row.name,
                                              book: 1, chapters: .numbered(1...1), fontSize: 17)
         let rows = await ToolPanelView.readCommentaryRows(request, bundled: .shared, user: store)
         XCTAssertEqual(rows?.1.first?.unit.moduleID, "beginnings")

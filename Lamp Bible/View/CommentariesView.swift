@@ -4,11 +4,10 @@ import SwiftUI
 
 struct PhoneCommentaries {
     let shelf: LampCommentaryShelf
-    let allHidden: Bool
     let info: [LampExactID: DisplayModule]
 
     @concurrent static func load(
-        database: ModuleDatabase? = nil, includeBundle: Bool = true, hiddenIDs: Set<String>
+        database: ModuleDatabase? = nil, includeBundle: Bool = true
     ) async throws -> Self {
         var volumes: [Volume] = []
         if includeBundle {
@@ -24,16 +23,31 @@ struct PhoneCommentaries {
         let installed = try (database ?? .shared).commentaries.shelfModules()
         volumes += installed.sorted { $0.module.name.localizedStandardCompare($1.module.name) == .orderedAscending }
         let modules = volumes.map(\.module)
-        let shelf = LampCommentaryShelf(modules, hiddenIDs: hiddenIDs)
-        let allHidden = shelf.sections.isEmpty && !LampCommentaryShelf.choices(modules).isEmpty
-        return Self(shelf: shelf, allHidden: allHidden,
+        return Self(shelf: LampCommentaryShelf(modules),
                     info: Dictionary(volumes.map { ($0.info.exactID, $0.info) }, uniquingKeysWith: { first, _ in first }))
     }
 
     struct Selection: Identifiable {
         let row: LampCommentaryShelf.Row
-        var introduction = false
+        let introduction: Bool
+        let lockToModule: Bool
         let id = UUID()
+
+        init(row: LampCommentaryShelf.Row, in shelf: LampCommentaryShelf, introduction: Bool = false) {
+            self.row = row
+            self.introduction = introduction
+            if let series = row.series {
+                // A series can ship both as one file and as individual volumes.
+                let books = Set(row.books)
+                lockToModule = shelf.sections.contains { section in
+                    section.rows.contains {
+                        $0.id != row.id && LampExactID.same($0.series, series) && !books.isDisjoint(with: $0.books)
+                    }
+                }
+            } else {
+                lockToModule = true
+            }
+        }
 
         @MainActor func open(
             at verse: Int, translation: String, in navigator: AppNavigator, pane: PhoneStudyPane,
@@ -41,22 +55,31 @@ struct PhoneCommentaries {
         ) async throws {
             let current = verse / 1_000_000
             let book = row.openingBook(current: current, introduction: introduction) ?? current
-            let preferred = introduction ? nil : row.series ?? row.name
             guard book > 0, book <= (Int.max - 1_001) / 1_000_000 else { throw CocoaError(.fileReadCorruptFile) }
-            let replacement = try await prepare(book, translation, preferred, user: user)
+            let replacement = introduction ? nil : try await prepare(book, translation, user: user)
             try Task.checkCancellation()
             guard navigator.path.last == .commentaries else { return }
-            let target = book == current ? verse : book * 1_000_000 + 1_001
-            pane.showCommentary(row)
-            navigator.open(.passage(.init(verseID: target, translationID: replacement.map(LampExactID.init))))
             if introduction {
                 navigator.present(.commentary(.frontMatter(.init(moduleID: row.moduleID, bookNumber: book, sectionID: nil))))
+                return
+            }
+            if let series = row.series {
+                try await saveDefault(series, user: user)
+                try Task.checkCancellation()
+                guard navigator.path.last == .commentaries else { return }
+            }
+            pane.showCommentary(self)
+            if case .passage = navigator.path.first, book == current, replacement == nil {
+                PhoneLibraryPlaces.open(.reader, in: navigator)
+            } else {
+                let target = book == current ? verse : book * 1_000_000 + 1_001
+                navigator.open(.passage(.init(verseID: target, translationID: replacement.map(LampExactID.init))))
             }
         }
     }
 
     @concurrent private static func prepare(
-        _ book: Int, _ translation: String, _ preferred: String?, user supplied: UserDatabase?
+        _ book: Int, _ translation: String, user supplied: UserDatabase?
     ) async throws -> String? {
         let user = supplied ?? .shared
         let settings = user.getSettings()
@@ -72,11 +95,12 @@ struct PhoneCommentaries {
                 covers: { database.covers(book, translationId: $0.id) == true }
             )?.id
         }
-        try Task.checkCancellation()
-        if let preferred {
-            try user.updateSettingsIfChanged { $0.defaultCommentarySeries = preferred }
-        }
         return replacement
+    }
+
+    @concurrent private static func saveDefault(_ series: String, user: UserDatabase?) async throws {
+        try Task.checkCancellation()
+        try (user ?? .shared).updateSettingsIfChanged { $0.defaultCommentarySeries = series }
     }
 }
 
@@ -95,14 +119,14 @@ struct CommentariesView: View {
         ZStack {
             if let loaded {
                 if loaded.shelf.sections.isEmpty {
-                    ContentUnavailableView(loaded.allHidden ? "All Commentaries Hidden" : "No Commentaries",
+                    ContentUnavailableView("No Commentaries",
                                            systemImage: LampLibraryPlace.commentaries.systemImage)
                 } else {
                     List(loaded.shelf.sections) { section in
                         Section(section.title) {
                             ForEach(section.rows) { row in
                                 Button {
-                                    selection = .init(row: row)
+                                    selection = .init(row: row, in: loaded.shelf)
                                 } label: {
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text(row.abbreviation ?? row.moduleID).font(.headline)
@@ -119,7 +143,7 @@ struct CommentariesView: View {
                                 .contextMenu {
                                     if row.hasFrontMatter {
                                         Button("Read Introduction", systemImage: "book") {
-                                            selection = .init(row: row, introduction: true)
+                                            selection = .init(row: row, in: loaded.shelf, introduction: true)
                                         }
                                         Divider()
                                     }
@@ -159,12 +183,7 @@ struct CommentariesView: View {
         }
         .task(id: revision) {
             let request = revision
-            var defaults = UserDefaults.standard
-            #if DEBUG && targetEnvironment(simulator)
-            if StudyUITestLibrary.current != nil { defaults = StudyUITestLibrary.preferences }
-            #endif
-            let hidden = Set(defaults.stringArray(forKey: "modules.hiddenIDs") ?? [])
-            let result = try? await PhoneCommentaries.load(hiddenIDs: hidden)
+            let result = try? await PhoneCommentaries.load()
             guard !Task.isCancelled, request == revision else { return }
             loaded = result
             failed = result == nil
@@ -173,7 +192,6 @@ struct CommentariesView: View {
 
     private func reload() {
         selection = nil
-        loaded = nil
         failed = false
         revision &+= 1
     }

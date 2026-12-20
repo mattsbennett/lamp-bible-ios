@@ -110,12 +110,17 @@ final class PhoneStudyPane {
         }
     }
 
-    /// A series name alone cannot distinguish two volumes on the same book.
+    /// Identifies an ungrouped volume or one of several covering the same book.
     private(set) var commentaryModuleID: LampExactID?
 
-    func showCommentary(_ row: LampCommentaryShelf.Row) {
-        commentaryModuleID = row.id
-        defaults.set(row.moduleID, forKey: "selectedCommentaryModuleID")
+    func showCommentary(_ selection: PhoneCommentaries.Selection) {
+        let row = selection.row
+        if selection.lockToModule {
+            commentaryModuleID = row.id
+            defaults.set(row.moduleID, forKey: "selectedCommentaryModuleID")
+        } else {
+            followCommentarySeries()
+        }
         defaults.set(row.series ?? row.name, forKey: "selectedCommentarySeries")
         mode = .commentary
         revealPanel()

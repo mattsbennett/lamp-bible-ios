@@ -984,15 +984,23 @@ class BundledModuleDatabase {
             """, arguments: [moduleID, bookNumber])
     }
 
+    private static func commentaryBook(
+        seriesFull: String, bookNumber: Int, preferring moduleID: LampExactID?, in db: Database
+    ) throws -> CommentaryBook? {
+        if let moduleID, let book = try commentaryBook(moduleID: moduleID.string, bookNumber: bookNumber, in: db) {
+            return book
+        }
+        return try commentaryBook(seriesFull: seriesFull, bookNumber: bookNumber, in: db)
+    }
+
     /// The commentary panel's pages of a series, a chapter range or the
     /// page of no chapter, in one read; none if the series lacks the book.
     func commentaryPanelPages(seriesFull: String, bookNumber: Int, chapters: CommentaryPanelChapters,
                               moduleID: LampExactID? = nil) throws -> CommentaryPanelContent? {
         guard isAvailable else { return nil }
         return try read { db in
-            let volume = try moduleID.map { try Self.commentaryBook(moduleID: $0.string, bookNumber: bookNumber, in: db) }
-                ?? Self.commentaryBook(seriesFull: seriesFull, bookNumber: bookNumber, in: db)
-            guard let book = volume else { return nil }
+            guard let book = try Self.commentaryBook(seriesFull: seriesFull, bookNumber: bookNumber,
+                                                     preferring: moduleID, in: db) else { return nil }
             return try CommentaryPanelPages.load(in: db, book: book, series: seriesFull, chapters: chapters)
         }
     }
@@ -1018,9 +1026,8 @@ class BundledModuleDatabase {
     func commentaryFrontMatterContents(seriesFull: String, bookNumber: Int, moduleID: LampExactID? = nil) throws -> CommentaryFrontMatterContents? {
         guard isAvailable else { return nil }
         return try read { db in
-            let volume = try moduleID.map { try Self.commentaryBook(moduleID: $0.string, bookNumber: bookNumber, in: db) }
-                ?? Self.commentaryBook(seriesFull: seriesFull, bookNumber: bookNumber, in: db)
-            guard let book = volume else { return nil }
+            guard let book = try Self.commentaryBook(seriesFull: seriesFull, bookNumber: bookNumber,
+                                                     preferring: moduleID, in: db) else { return nil }
             return try CommentaryFrontMatterPages.contents(in: db, book: book, series: seriesFull)
         }
     }

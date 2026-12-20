@@ -224,11 +224,12 @@ struct CommentaryReads {
         guard !series.utf8.contains(0) else { return nil }
         let ids = try commentaryIDs()
         if let moduleID {
-            return try read(moduleID.string, missing: nil) { db in
+            let selected: T? = try read(moduleID.string, missing: nil) { db in
                 guard let book = try CommentaryRows.book(moduleID: moduleID.string, bookNumber: number,
                                                           in: db, installed: claimed) else { return nil }
                 return try body(db, book, ids)
             }
+            if let selected { return selected }
         }
         if !claimed {
             return try store.read { db in
@@ -439,8 +440,12 @@ extension PhoneCommentaries {
         let info: DisplayModule
 
         init(_ header: Module, in db: Database, bundled: Bool) throws {
-            let metadata = try LampCommentaryMetadata.read(in: db, moduleID: header.id)
+            var metadata = try LampCommentaryMetadata.read(in: db, moduleID: header.id)
             let first = try CommentaryRows.books(in: db, module: header.id, first: true).first
+            // The picker and the panel look up full series names. An abbreviation alone is only a label.
+            if let series = metadata.series, !LampExactID.same(series, first?.seriesFull) {
+                metadata = LampCommentaryMetadata(books: metadata.books, frontMatterBooks: metadata.frontMatterBooks)
+            }
             module = LampInstalledModule(
                 id: header.id, kind: .commentary, name: header.name,
                 abbreviation: first?.seriesAbbrev ?? header.seriesAbbrev, isBundled: bundled, commentary: metadata

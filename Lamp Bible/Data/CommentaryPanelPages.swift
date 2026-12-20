@@ -264,14 +264,10 @@ extension CommentaryPanelPages {
         )
     }
 
-    /// The rows the panel shows for `request`, and whether the series has a
-    /// volume of any book they are in; nil once cancelled, which is never
-    /// taken for "not in the series". Each book's volume is read from the
-    /// bundled database first, then the user's, in one read each; the
-    /// books in the order their chapters are shown, as covered English
-    /// chapters can cross into another book. No chapters (a reader's
-    /// chapter no English chapter holds) read nothing, and show the empty
-    /// page. Reads the databases, so never on main.
+    /// Read each book in chapter order, preferring the chosen volume when
+    /// it covers the book. Without a lock, bundled series take precedence.
+    /// An empty chapter mapping shows an empty page. A cancelled or failed
+    /// read returns nil so the panel never reports a missing book for it.
     nonisolated static func read(
         _ request: CommentaryPanelRequest,
         bundled: BundledModuleDatabase,
@@ -287,9 +283,14 @@ extension CommentaryPanelPages {
             if Task.isCancelled { return nil }
             let content: CommentaryPanelContent?
             do {
-                content = try fromBundle ?? reads.commentaryPanelPages(
-                    seriesFull: request.series, bookNumber: book, chapters: request.chapters, moduleID: request.moduleID
-                )
+                if let fromBundle, request.moduleID == nil || request.moduleID == LampExactID(fromBundle.book.moduleId) {
+                    content = fromBundle
+                } else {
+                    // A bundled series match must yield to the chosen installed volume.
+                    content = try reads.commentaryPanelPages(
+                        seriesFull: request.series, bookNumber: book, chapters: request.chapters, moduleID: request.moduleID
+                    ) ?? fromBundle
+                }
             } catch { return nil }
             if Task.isCancelled { return nil }
             if let content { contents.append(content) }
