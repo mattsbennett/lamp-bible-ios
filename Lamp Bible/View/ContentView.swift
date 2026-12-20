@@ -63,7 +63,7 @@ struct LinkedSheetHost: View {
 }
 
 /// Use the scene's last translation. A scene without one needs the saved default.
-private struct LinkedReferenceSheet<Content: View>: View {
+struct LinkedReferenceSheet<Content: View>: View {
     @SceneStorage("readerTranslationId") private var sceneTranslation = ""
     @State private var savedTranslation: String?
     let content: (String) -> Content

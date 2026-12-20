@@ -240,6 +240,10 @@ struct PlanView: View {
                            screenNavigator: navigator)
         case .writing(let writing):
             DevotionalView(devotional: writing.linked.devotional, moduleId: writing.linked.moduleId)
+        case .dictionaries:
+            DictionariesView()
+        case .dictionaryEntry(let place, let others):
+            DictionariesView(place: place, others: others)
         case .books:
             BookLibraryView()
         case .writings:

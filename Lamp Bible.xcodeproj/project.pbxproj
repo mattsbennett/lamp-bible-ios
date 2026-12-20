@@ -64,6 +64,7 @@
 		CB8CD18222BB4F29A439F228 /* LampScreenHeader.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB8CD18122BB4F29A439F228 /* LampScreenHeader.swift */; };
 		CB1AD18822BB4F29A439F228 /* ContinueStrip.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB1AD18722BB4F29A439F228 /* ContinueStrip.swift */; };
 		CB1AD18622BB4F29A439F228 /* LibrarySheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB1AD18522BB4F29A439F228 /* LibrarySheet.swift */; };
+		DA9CF13622BB4F29A439F228 /* DictionariesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA9CF13522BB4F29A439F228 /* DictionariesView.swift */; };
 		B84968D42AF72D5F00955089 /* PlanView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B84968D32AF72D5F00955089 /* PlanView.swift */; };
 		B84968DA2AF9FDEA00955089 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B84968D92AF9FDEA00955089 /* SettingsView.swift */; };
 		B84968DE2AFB3D4000955089 /* ExternalBibleApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B84968DD2AFB3D4000955089 /* ExternalBibleApp.swift */; };
@@ -337,6 +338,7 @@
 		CB8CD18122BB4F29A439F228 /* LampScreenHeader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LampScreenHeader.swift; sourceTree = "<group>"; };
 		CB1AD18722BB4F29A439F228 /* ContinueStrip.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContinueStrip.swift; sourceTree = "<group>"; };
 		CB1AD18522BB4F29A439F228 /* LibrarySheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibrarySheet.swift; sourceTree = "<group>"; };
+		DA9CF13522BB4F29A439F228 /* DictionariesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DictionariesView.swift; sourceTree = "<group>"; };
 		B84968D32AF72D5F00955089 /* PlanView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlanView.swift; sourceTree = "<group>"; };
 		B84968D92AF9FDEA00955089 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		B84968DD2AFB3D4000955089 /* ExternalBibleApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExternalBibleApp.swift; sourceTree = "<group>"; };
@@ -721,6 +723,7 @@
 				CB8CD18122BB4F29A439F228 /* LampScreenHeader.swift */,
 				CB1AD18722BB4F29A439F228 /* ContinueStrip.swift */,
 				CB1AD18522BB4F29A439F228 /* LibrarySheet.swift */,
+				DA9CF13522BB4F29A439F228 /* DictionariesView.swift */,
 				B84968D32AF72D5F00955089 /* PlanView.swift */,
 				B851FFD22B7B1BCF00C74C1D /* ReadingsView.swift */,
 				B82BBB852B4CF238002248CC /* ReaderBottomToolbarView.swift */,
@@ -1187,6 +1190,7 @@
 				CB8CD18222BB4F29A439F228 /* LampScreenHeader.swift in Sources */,
 				CB1AD18822BB4F29A439F228 /* ContinueStrip.swift in Sources */,
 				CB1AD18622BB4F29A439F228 /* LibrarySheet.swift in Sources */,
+				DA9CF13622BB4F29A439F228 /* DictionariesView.swift in Sources */,
 				B84968D42AF72D5F00955089 /* PlanView.swift in Sources */,
 				B85B89852F19F216004B4F61 /* DevotionalPickerView.swift in Sources */,
 				B85B89862F19F216004B4F61 /* DevotionalBlockRenderer.swift in Sources */,

@@ -2117,9 +2117,15 @@ struct DevotionalView: View {
         let header = WritingHeader(mode: mode, inSheet: closeHost != nil)
         if header == .endPresentation {
             LampScreenHeader(compact: true) {
-                Button { withAnimation { mode = .read } } label: { LampHeaderIcon("xmark") }
+                HStack(spacing: 0) {
+                    Button { withAnimation { mode = .read } } label: {
+                        Image(systemName: "xmark")
+                            .frame(width: LampHeaderGeometry.compactHeight, height: LampHeaderGeometry.compactHeight)
+                            .contentShape(Rectangle())
+                    }
                     .accessibilityLabel("End Presentation")
-                    .contextMenu {
+                    Divider().frame(height: 20)
+                    Menu {
                         if showsFilesButton {
                             Button("Files", systemImage: "doc.on.doc") { showingFiles = true }
                         }
@@ -2131,7 +2137,14 @@ struct DevotionalView: View {
                             setPresentFontMultiplier(presentFontMultiplier + 0.25)
                         }
                         .disabled(presentFontMultiplier >= 4)
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .frame(width: LampHeaderGeometry.compactHeight, height: LampHeaderGeometry.compactHeight)
+                            .contentShape(Rectangle())
                     }
+                    .menuIndicator(.hidden)
+                    .accessibilityLabel("More")
+                }
             } actions: { EmptyView() }
         } else {
             standardWritingHeader(close: header == .sheet ? closeHost : nil)

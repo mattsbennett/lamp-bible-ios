@@ -42,6 +42,30 @@ final class DictionaryArticlePagesTests: XCTestCase {
         try XCTUnwrap(DictionaryArticlePlace(.dictionaryEntry(moduleID: module, key: key, anchor: anchor)))
     }
 
+    func testBundledGreekLinkOpensTheNamedLexicon() async throws {
+        let user = try database()
+        let url = try XCTUnwrap(URL(string: "lampbible://dictionary?module=strongs_greek&entry=G26"))
+        let target = try XCTUnwrap(DictionaryArticlePlace(XCTUnwrap(LampApplicationLink(url: url))))
+        let available = try await DictionaryArticlePages.contains(target, user: user)
+        XCTAssertTrue(available)
+        let result = try await DictionaryArticlePages.read(target, fontSize: 17, user: user)
+        let page = try XCTUnwrap(result)
+        XCTAssertEqual(page.entry.moduleID, "strongs_greek")
+        XCTAssertEqual(page.lexicon?.strongsId, "G26")
+        XCTAssertEqual(page.lexicon?.lemma, "ἀγάπη")
+        XCTAssertFalse(page.senses.isEmpty)
+    }
+
+    func testCatalogListsSensesWithoutArticles() async throws {
+        let user = try database()
+        let catalog = try await PhoneDictionaryCatalog.load(user: user)
+        let older = try XCTUnwrap(catalog.shelf.dictionaries.first { $0.moduleID == "older" })
+        XCTAssertTrue(older.listsEntries)
+        guard case .dictionaries(let index) = try await catalog.listing(.source(older.id), user: user)
+        else { return XCTFail("Expected a Bible dictionary") }
+        XCTAssertEqual(index.sections.flatMap(\.entries).map(\.title), ["Alpha"])
+    }
+
     @MainActor
     func testDictionaryTapPrefersHostAndFallsBackToLocalSheet() async throws {
         let user = try database()
@@ -275,7 +299,7 @@ final class DictionaryArticlePagesTests: XCTestCase {
         XCTAssertEqual(last.divisions.map(\.name), ["A", "B"])
         XCTAssertEqual(last.divisions.flatMap(\.articles).map(\.key), ["item-200", "item-201", "last"])
         XCTAssertNil(last.next)
-        var list = DictionaryArticleList()
+        var list = LampDictionaryArticleList()
         list.append(page)
         list.append(last)
         XCTAssertEqual(list.divisions.map { $0.id?.string }, [nil, "A", "B"])

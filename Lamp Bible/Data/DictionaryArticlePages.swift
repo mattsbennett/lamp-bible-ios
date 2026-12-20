@@ -10,6 +10,12 @@ struct DictionaryArticlePlace: Hashable, Identifiable, Sendable {
 
     var id: Self { self }
 
+    init(moduleID: String, key: String) {
+        self.moduleID = LampExactID(moduleID)
+        self.key = LampExactID(key)
+        anchor = nil
+    }
+
     init?(_ link: LampApplicationLink) {
         guard case let .dictionaryEntry(moduleID, key, anchor) = link else { return nil }
         self.moduleID = LampExactID(moduleID)
@@ -24,6 +30,8 @@ struct DictionaryArticlePlace: Hashable, Identifiable, Sendable {
 
 struct DictionaryArticlePage: Sendable {
     let entry: LampDictionaryResult
+    let lexicon: LexiconEntry?
+    let senses: [DictionarySense]
     let title: String
     let document: BookSectionDocument?
     let anchor: LampBlockAnchor?
@@ -32,9 +40,6 @@ struct DictionaryArticlePage: Sendable {
 }
 
 enum DictionaryArticlePages {
-    // The phone opens articles and entry links only from the user's database.
-    // The bundle has no articles, so a book link to a bundled lexicon entry
-    // opens its web address if supplied, or does nothing.
     /// Check at tap time, without laying out the article or reading on the main actor.
     @concurrent nonisolated static func contains(_ place: DictionaryArticlePlace, user: ModuleDatabase?) async throws -> Bool {
         try Task.checkCancellation()
@@ -46,7 +51,23 @@ enum DictionaryArticlePages {
     ) async throws -> DictionaryArticlePage? {
         try Task.checkCancellation()
         let reads = user.dictionaries
-        guard let found = try reads.resolveDictionaryLink(place) else { return nil }
+        guard let resolution = try reads.resolve(place) else { return nil }
+        let found = resolution.destination
+        let entry = found.entry
+        let lexicon: LexiconEntry?
+        if resolution.module.isHeadword {
+            lexicon = nil
+        } else if let source = resolution.bundled {
+            var raw = DictionaryEntry(id: entry.entryID, moduleId: entry.moduleID, key: entry.key, lemma: entry.lemma,
+                                      transliteration: entry.transliteration, pronunciation: entry.pronunciation)
+            raw.sensesJson = found.sensesJSON
+            lexicon = LexiconLookup.bundledReference(raw, in: source)
+        } else {
+            lexicon = LexiconEntry(id: entry.entryID, strongsId: entry.key, lemma: entry.lemma,
+                                   xlit: entry.transliteration, pron: entry.pronunciation,
+                                   lexiconKey: "user-\(entry.moduleID)", lexiconName: entry.moduleName,
+                                   sensesJson: found.sensesJSON)
+        }
         try Task.checkCancellation()
         let document = found.article.map {
             BookSectionDocument(
@@ -70,7 +91,8 @@ enum DictionaryArticlePages {
         )
         try Task.checkCancellation()
         return DictionaryArticlePage(
-            entry: found.entry, title: found.article?.summary.title ?? found.entry.lemma,
+            entry: entry, lexicon: lexicon, senses: parseUserSensesStatic(found.sensesJSON),
+            title: found.article?.summary.title ?? found.entry.lemma,
             document: document, anchor: found.anchor,
             mediaByID: mediaByID, mediaLookup: .dictionary(folders)
         )
@@ -80,31 +102,6 @@ enum DictionaryArticlePages {
         moduleID: String, after: LampDictionaryReader.BrowseCursor?, user: ModuleDatabase
     ) async throws -> LampDictionaryReader.BrowsePage? {
         try user.dictionaries.browse(moduleID: moduleID, after: after)
-    }
-}
-
-/// A division may start on one page and finish on the next.
-struct DictionaryArticleList {
-    struct Division: Identifiable {
-        let id: LampExactID?
-        var articles: [LampDictionaryArticleSummary]
-    }
-
-    private(set) var divisions: [Division] = []
-    private(set) var next: LampDictionaryReader.BrowseCursor?
-    private(set) var hasMore = true
-
-    mutating func append(_ page: LampDictionaryReader.BrowsePage?) {
-        for division in page?.divisions ?? [] {
-            let id = division.name.map(LampExactID.init)
-            if let last = divisions.indices.last, divisions[last].id == id {
-                divisions[last].articles.append(contentsOf: division.articles)
-            } else {
-                divisions.append(Division(id: id, articles: division.articles))
-            }
-        }
-        next = page?.next
-        hasMore = next != nil
     }
 }
 

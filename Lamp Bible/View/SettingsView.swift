@@ -32,7 +32,6 @@ struct SettingsView: View {
         }.value
     }
 
-    @Environment(\.dismiss) var dismiss
     @Environment(AppNavigator.self) private var navigator: AppNavigator?
     @State private var userSettings: UserSettings = UserDatabase.shared.getSettings()
     private let settingsChanged = NotificationCenter.default.publisher(for: .userDatabaseDidChange)
@@ -202,9 +201,7 @@ struct SettingsView: View {
 
                 // MARK: - Tool Settings
                 Section {
-                    NavigationLink {
-                        ModuleManagerView()
-                    } label: {
+                    NavigationLink(value: AppNavigator.Screen.modules(nil)) {
                         SettingsRowLabel(
                             title: "Module Manager",
                             subtitle: "Install, import and remove modules",
@@ -810,14 +807,8 @@ struct SettingsView: View {
             // Even room between groups, so a footer never sits against the
             // next group's header.
             .listSectionSpacing(20)
-            .navigationBarBackButtonHidden(true)
-            .navigationTitle("Settings")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button { dismiss() } label: {
-                        Image(systemName: "arrow.backward")
-                    }
-                }
+            .lampScreenBar {
+                LampScreenHeader { LampHeaderTitle("Settings") } actions: { EmptyView() }
             }
             // Migration confirmation dialog
             .alert("Migrate Data?", isPresented: $showingMigrationDialog) {

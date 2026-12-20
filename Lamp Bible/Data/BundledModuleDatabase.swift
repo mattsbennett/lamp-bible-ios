@@ -545,6 +545,10 @@ class BundledModuleDatabase {
 
     // MARK: - Lexicon (Dictionary) Queries
 
+    func dictionary(id: LampExactID) -> Lexicon? {
+        lexicons().first { LampExactID($0.moduleId) == id }
+    }
+
     /// Get a dictionary entry by module and key
     func getDictionaryEntry(moduleId: String, key: String) throws -> DictionaryEntry? {
         guard isAvailable else { return nil }
@@ -2034,6 +2038,18 @@ extension BundledModuleDatabase.Lexicon {
 
     private var shipped: (moduleId: String, key: String, searchId: String, name: String)? {
         Self.firstShipped.first { $0.moduleId == moduleId }
+    }
+
+    var dictionaryReader: LampDictionaryReader.Module {
+        .init(id: moduleId, name: name, isHeadword: LampDictionaryKeyType.isHeadword(keyType))
+    }
+
+    var shelfName: String {
+        switch moduleId {
+        case "bdb": "BDB"
+        case "tbesg": "TBESG"
+        default: shortName
+        }
     }
 
     /// The key an entry, a lexicon order and a hidden list name it by.

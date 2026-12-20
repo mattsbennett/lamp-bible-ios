@@ -122,11 +122,76 @@ struct DictionaryReads {
         return found
     }
 
-    func resolveDictionaryLink(_ place: DictionaryArticlePlace) throws -> LampDictionaryReader.LinkDestination? {
+    struct Resolution {
+        let destination: LampDictionaryReader.LinkDestination
+        let module: LampDictionaryReader.Module
+        let bundled: BundledModuleDatabase.Lexicon?
+    }
+
+    func resolve(_ place: DictionaryArticlePlace) throws -> Resolution? {
         let id = place.moduleID.string
-        return try read(id, missing: nil) { db in
-            guard let module = try header(id, in: db) else { return nil }
-            return try LampDictionaryReader.resolve(place.link, in: db, module: module.dictionaryReader)
+        // An installed edition owns the whole ID, including keys it lacks.
+        let local: (owned: Bool, result: Resolution?) = try read(id, missing: (false, nil)) { db in
+            guard let module = try header(id, in: db)?.dictionaryReader else { return (false, nil) }
+            let found = try LampDictionaryReader.resolve(place.link, in: db, module: module)
+            return (true, found.map { Resolution(destination: $0, module: module, bundled: nil) })
+        }
+        if local.owned { return local.result }
+        try Task.checkCancellation()
+        let bundle = BundledModuleDatabase.shared
+        guard let source = bundle.dictionary(id: place.moduleID) else { return nil }
+        return try bundle.read { db in
+            try LampDictionaryReader.resolve(place.link, in: db, module: source.dictionaryReader).map {
+                Resolution(destination: $0, module: source.dictionaryReader, bundled: source)
+            }
+        }
+    }
+
+    func resolveDictionaryLink(_ place: DictionaryArticlePlace) throws -> LampDictionaryReader.LinkDestination? {
+        try resolve(place)?.destination
+    }
+
+    func catalog() throws -> PhoneDictionaryCatalog {
+        var sources: [LampDictionarySource] = []
+        var unreadable: [LampExactID] = []
+        let ids = try dictionaryIDs()
+        for id in ids {
+            try Task.checkCancellation()
+            let source: LampDictionarySource? = try read(id, missing: nil, listing: true) { db in
+                guard let module = try header(id, in: db) else { return nil }
+                let short = module.seriesAbbrev?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return try module.dictionaryReader.source(in: db, short: short, bundled: false)
+            }
+            if let source { sources.append(source) }
+            else { unreadable.append(LampExactID(id)) }
+        }
+        let owned = Set(ids.map(LampExactID.init))
+        let bundle = BundledModuleDatabase.shared
+        for item in bundle.lexicons() where !owned.contains(LampExactID(item.moduleId)) {
+            try Task.checkCancellation()
+            sources.append(try bundle.read {
+                try item.dictionaryReader.source(in: $0, short: item.shelfName, bundled: true, language: item.language)
+            })
+        }
+        return PhoneDictionaryCatalog(shelf: LampDictionaryShelf(sources), unreadable: unreadable,
+                                      bundleUnavailable: !bundle.isReady)
+    }
+
+    func page<T>(_ source: LampDictionarySource, _ body: (Database) throws -> T) throws -> T? {
+        try Task.checkCancellation()
+        if source.isBundled { return try BundledModuleDatabase.shared.read(body) }
+        return try read(source.moduleID, missing: nil) { try body($0) }
+    }
+
+    func entries(_ source: LampDictionarySource, after: LampDictionaryReader.EntryCursor?) throws -> LampDictionaryReader.EntryPage? {
+        try page(source) {
+            try LampDictionaryReader.entries(in: $0, module: source.reader, after: after, limit: 200)
+        }
+    }
+
+    func articles(_ source: LampDictionarySource, after: LampDictionaryReader.BrowseCursor?) throws -> LampDictionaryReader.BrowsePage? {
+        try page(source) {
+            try LampDictionaryReader.articles(in: $0, module: source.reader, after: after, limit: 200)
         }
     }
 
@@ -212,5 +277,116 @@ struct DictionaryReads {
 private extension Module {
     var dictionaryReader: LampDictionaryReader.Module {
         .init(id: id, name: name, isHeadword: LampDictionaryKeyType.isHeadword(keyType))
+    }
+}
+
+private extension LampDictionaryReader.Module {
+    func source(in db: Database, short: String?, bundled: Bool, language: String? = nil) throws -> LampDictionarySource {
+        let articles = try isHeadword && LampDictionaryReader.hasUsableArticle(in: db, module: self)
+        return LampDictionarySource(moduleID: id, name: short.flatMap { $0.isEmpty ? nil : $0 } ?? name,
+                                    isHeadword: isHeadword, language: language, isBundled: bundled, hasArticles: articles)
+    }
+}
+
+private extension LampDictionarySource {
+    var reader: LampDictionaryReader.Module {
+        .init(id: moduleID, name: name, isHeadword: kind == .dictionary)
+    }
+}
+
+struct PhoneDictionaryCatalog {
+    typealias Scope = LampDictionaryShelf.Scope
+    let shelf: LampDictionaryShelf
+    let unreadable: [LampExactID]
+    let bundleUnavailable: Bool
+
+    struct Choice: Identifiable {
+        let id: Scope
+        let title: String
+        let kind: LampDictionarySource.Kind?
+    }
+
+    var choices: [Choice] {
+        [Choice(id: .allDictionaries, title: "All Dictionaries", kind: nil)]
+            + (shelf.dictionaries + shelf.lexicons).map {
+                Choice(id: .source($0.id), title: $0.name, kind: $0.kind)
+            }
+    }
+
+    @concurrent static func load(user: ModuleDatabase = .shared) async throws -> Self {
+        try user.dictionaries.catalog()
+    }
+
+    enum Listing {
+        case dictionaries(LampDictionaryIndex)
+        case lexicon(LampDictionaryEntryList)
+    }
+
+    @concurrent func listing(_ scope: Scope, user: ModuleDatabase = .shared) async throws -> Listing {
+        let reads = user.dictionaries
+        if let source = shelf.lexicons.first(where: { scope == .source($0.id) }) {
+            var list = LampDictionaryEntryList()
+            while list.hasMore {
+                try Task.checkCancellation()
+                guard let page = try reads.entries(source, after: list.next) else { throw CocoaError(.fileNoSuchFile) }
+                list.append(page)
+            }
+            return .lexicon(list)
+        }
+        let sources = shelf.dictionaries.filter { scope == .allDictionaries || scope == .source($0.id) }
+        return .dictionaries(try await LampDictionaryIndex.load(sources, entries: { source, cursor in
+            try reads.entries(source, after: cursor)
+        }, page: { source, cursor in
+            try reads.articles(source, after: cursor)
+        }))
+    }
+}
+
+extension PhoneDictionaryCatalog {
+    struct Match: Identifiable {
+        let id: DictionaryArticlePlace
+        let title: String
+        let source: String
+        let snippet: String
+    }
+
+    /// A submitted search includes definitions and article bodies. The live
+    /// filter only needs the index already in memory.
+    @concurrent func search(_ text: String, in scope: Scope, user: ModuleDatabase = .shared) async throws -> [Match] {
+        let query = LampSearchQuery(text)
+        let plan = shelf.searchPlan(for: text, in: scope)
+        let reads = user.dictionaries
+        var matches: [Match] = []
+        var seen: Set<DictionaryArticlePlace> = []
+        for source in shelf.dictionaries + shelf.lexicons where plan.entries.contains(source.id) {
+            try Task.checkCancellation()
+            let limit = 100 - matches.count
+            guard limit > 0 else { break }
+            let read: Bool? = try reads.page(source) { db in
+                if plan.articles.contains(source.id) {
+                    let module = LampSearchedModule(id: source.moduleID, name: source.name, isHeadwordDictionary: true)
+                    for hit in try LampModuleSearch.dictionaryArticles(in: db, modules: [module], query: query, limit: limit) {
+                        guard let key = hit.entryKey else { continue }
+                        let place = DictionaryArticlePlace(moduleID: source.moduleID, key: key)
+                        if seen.insert(place).inserted {
+                            matches.append(Match(id: place, title: hit.title, source: source.name, snippet: hit.snippet))
+                        }
+                    }
+                }
+                let hits = try LampModuleSearch.dictionaryEntries(in: db, dictionaries: [source.moduleID],
+                                                                 query: query, limit: 100 - matches.count)
+                for hit in hits {
+                    try Task.checkCancellation()
+                    let place = DictionaryArticlePlace(moduleID: source.moduleID, key: hit.key)
+                    guard seen.insert(place).inserted else { continue }
+                    let body = hit.searchText ?? DictionarySearchText.text(fromSensesJSON: hit.sensesJSON)
+                    matches.append(Match(id: place, title: hit.lemma, source: source.name,
+                                         snippet: query.markedSnippet(body, limit: 160)))
+                }
+                return true
+            }
+            guard read != nil else { throw CocoaError(.fileNoSuchFile) }
+        }
+        return matches
     }
 }

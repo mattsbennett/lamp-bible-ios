@@ -604,7 +604,6 @@ struct ModuleManagerView: View {
     var initialAction: Action? = nil
     @State private var opening = InitialAction()
     @Environment(AppNavigator.self) private var navigator: AppNavigator?
-    @Environment(\.dismiss) var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @State private var library = ModuleLibrarySnapshot()
     @State private var selection: ModuleShareSelection? = nil
@@ -638,7 +637,6 @@ struct ModuleManagerView: View {
     @State private var selectedCommentarySeries: CommentarySeriesGroup? = nil
     @State private var selectedDictionarySeries: DictionarySeriesGroup? = nil
     @State private var selectedDictionary: DisplayModule?
-    @State private var selectedBookModule: DisplayModule? = nil
     private struct ListedQuiz: Identifiable {
         let quiz: QuizModule
         let isBundled: Bool
@@ -745,8 +743,26 @@ struct ModuleManagerView: View {
                     modulesList(sections)
                 }
             }
-            .navigationTitle(batch?.title ?? "Modules")
-            .navigationBarBackButtonHidden(true)
+            .lampScreenBar {
+                LampScreenHeader {
+                    LampHeaderTitle(batch?.title ?? "Modules")
+                } actions: {
+                    if batch != nil {
+                        Button("Cancel") { selection = nil }.foregroundStyle(Color.accentColor)
+                    } else {
+                        LampHeaderMore {
+                            Button("Select", systemImage: "checkmark.circle") { selection = ModuleShareSelection() }
+                                .disabled(isLoading || !library.sections().contains { $0.rows.contains(where: \.isSelectable) })
+                            Button("Import Module", systemImage: "square.and.arrow.down") { showingImportSheet = true }
+                            Button("Create New Module", systemImage: "plus.square") { showingCreateModule = true }
+                            Button(isSyncing ? "Syncing…" : "Sync", systemImage: "arrow.triangle.2.circlepath") {
+                                syncAllModules()
+                            }
+                            .disabled(isSyncing)
+                        }
+                    }
+                }
+            }
             .toolbar { moduleToolbar(batch) }
             .lampToast($toast)
             .task {
@@ -911,9 +927,6 @@ struct ModuleManagerView: View {
     @ToolbarContentBuilder
     private func moduleToolbar(_ batch: ModuleShareSelection.Batch?) -> some ToolbarContent {
         if let batch {
-            ToolbarItem(placement: .topBarLeading) {
-                Button("Cancel") { selection = nil }
-            }
             ToolbarItemGroup(placement: .bottomBar) {
                 Button("Share", systemImage: "square.and.arrow.up") {
                     ModuleSharePresenter.share(name: batch.name, requests: batch.requests) {
@@ -946,47 +959,6 @@ struct ModuleManagerView: View {
                 } message: { confirmed in
                     Text(confirmed.deleteMessage)
                 }
-            }
-        } else {
-            ToolbarItem(placement: .topBarLeading) {
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "arrow.backward")
-                }
-            }
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                Button("Select") {
-                    selection = ModuleShareSelection()
-                }
-                .disabled(isLoading || !library.sections().contains { $0.rows.contains(where: \.isSelectable) })
-
-                Menu {
-                    Button {
-                        showingImportSheet = true
-                    } label: {
-                        Label("Import Module", systemImage: "square.and.arrow.down")
-                    }
-                    Button {
-                        showingCreateModule = true
-                    } label: {
-                        Label("Create New Module", systemImage: "plus.square")
-                    }
-                } label: {
-                    Image(systemName: "plus")
-                }
-
-                Button {
-                    syncAllModules()
-                } label: {
-                    if isSyncing {
-                        ProgressView()
-                    } else {
-                        Image(systemName: "arrow.triangle.2.circlepath")
-                    }
-                }
-                .disabled(isSyncing)
-                .accessibilityLabel("Sync")
             }
         }
     }
@@ -1201,9 +1173,6 @@ struct ModuleManagerView: View {
             QuizDetailView(quiz: item.quiz, isBundled: item.isBundled)
         }
         .dictionaryBrowseSheet($selectedDictionary)
-        .fullScreenCover(item: $selectedBookModule) { module in
-            BookModuleView(moduleId: module.id)
-        }
         .sheet(item: $moduleToEdit) { edit in
             ModuleEditSheet(module: edit.module) { updatedModule in
                 Task { await saveModuleMetadata(updatedModule, librarySetID: edit.librarySetID) }
@@ -1305,7 +1274,7 @@ struct ModuleManagerView: View {
                 syncAllModules()
             },
             onOpen: displayModule.hasDictionaryArticles ? { selectedDictionary = displayModule }
-                : displayModule.type == .book ? { selectedBookModule = displayModule } : nil,
+                : displayModule.type == .book ? { navigator?.open(.book(LampExactID(displayModule.id))) } : nil,
             selection: selection
         )
     }

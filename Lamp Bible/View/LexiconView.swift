@@ -3088,7 +3088,7 @@ struct LexiconLookup {
     /// A bundled lexicon's entry reached by its key: one keyed by Strong's
     /// under its number, one keyed otherwise, as BDB, under the Strong's
     /// number its mappings lead back to.
-    private static func bundledReference(_ entry: DictionaryEntry, in lexicon: BundledModuleDatabase.Lexicon) -> LexiconEntry {
+    static func bundledReference(_ entry: DictionaryEntry, in lexicon: BundledModuleDatabase.Lexicon) -> LexiconEntry {
         if lexicon.isKeyedByStrongs {
             return bundledEntry(entry, in: lexicon, strongsId: entry.key)
         }

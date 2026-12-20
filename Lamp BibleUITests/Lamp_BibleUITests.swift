@@ -13,7 +13,7 @@ final class Lamp_BibleUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Read"].exists)
         XCTAssertTrue(app.buttons["Search"].exists)
         settings.tap()
-        XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Settings"].waitForExistence(timeout: 5))
     }
 
     // Each screen below is pushed onto Today's stack. A screen that wraps
@@ -31,10 +31,10 @@ final class Lamp_BibleUITests: XCTestCase {
     func testSettingsOpensTheModuleManager() {
         let app = launchOnToday()
         app.buttons["Settings"].tap()
-        XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Settings"].waitForExistence(timeout: 5))
         keepScreenshot("settings")
         app.buttons["Manager"].tap()
-        XCTAssertTrue(app.navigationBars["Modules"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Modules"].waitForExistence(timeout: 10))
         keepScreenshot("module-manager")
     }
 
@@ -54,7 +54,51 @@ final class Lamp_BibleUITests: XCTestCase {
     func testLibraryOpensDecks() { assertLibraryPush("decks") }
     func testLibraryOpensReadingPlans() { assertLibraryPush("plans") }
 
-    private func assertLibraryPush(_ place: String) {
+    func testLibraryOpensDictionariesAndSwitchesSource() {
+        let app = assertLibraryPush("dictionaries")
+        choose("Strong's Greek", in: app)
+        let greek = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "lamp.dictionary.entry.strongs_greek.")).firstMatch
+        XCTAssertTrue(greek.waitForExistence(timeout: 15))
+        choose("BDB", in: app)
+        let row = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "lamp.dictionary.entry.bdb.")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 15))
+        row.tap()
+        XCTAssertTrue(app.staticTexts["BROWN-DRIVER-BRIGGS"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["lamp.dictionary.browse"].exists)
+    }
+
+    func testDictionaryPushOpensG26OverTheList() {
+        let app = assertLibraryPush("dictionaries")
+        choose("Strong's Greek", in: app)
+        let search = app.textFields.firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 10))
+        search.tap()
+        search.typeText("G26")
+        let entry = app.buttons["lamp.dictionary.entry.strongs_greek.G26"]
+        XCTAssertTrue(entry.waitForExistence(timeout: 15))
+        entry.tap()
+        let lemma = app.staticTexts["ἀγάπη"].firstMatch
+        XCTAssertTrue(lemma.waitForExistence(timeout: 10))
+        Thread.sleep(forTimeInterval: 0.5)
+        XCTAssertTrue(lemma.exists)
+        XCTAssertFalse(search.exists)
+        XCTAssertTrue(app.buttons["lamp.header.library"].exists)
+        XCTAssertTrue(app.buttons["lamp.dictionary.browse"].exists)
+    }
+
+    private func choose(_ source: String, in app: XCUIApplication) {
+        let menu = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Source, ")).firstMatch
+        XCTAssertTrue(menu.waitForExistence(timeout: 10))
+        menu.tap()
+        // A menu drops the identifiers of the items inside its sections, so
+        // a source is found by the short name it shows.
+        let item = app.buttons[source].firstMatch
+        XCTAssertTrue(item.waitForExistence(timeout: 5))
+        item.tap()
+    }
+
+    @discardableResult
+    private func assertLibraryPush(_ place: String) -> XCUIApplication {
         let app = launchOnToday()
         let library = app.buttons["Library"]
         XCTAssertTrue(library.waitForExistence(timeout: 5))
@@ -77,7 +121,9 @@ final class Lamp_BibleUITests: XCTestCase {
         let title = app.descendants(matching: .any)["lamp.header.title"].firstMatch
         XCTAssertTrue(title.waitForExistence(timeout: 10))
         XCTAssertFalse(app.buttons["Reading Plan"].exists, "Today is still in front")
+        Thread.sleep(forTimeInterval: 0.5)
         XCTAssertTrue(title.exists, "The Library destination disappeared")
+        return app
     }
 
     private func launchOnToday() -> XCUIApplication {

@@ -29,6 +29,8 @@ final class AppNavigator {
         case book(LampExactID, section: LampExactID? = nil, place: BookPlaceLink? = nil)
         indirect case writing(Writing)
         case passage(Passage)
+        case dictionaries
+        case dictionaryEntry(DictionaryArticlePlace, others: [DictionaryArticlePlace] = [])
         case search, books, writings, decks, plans, settings
         case modules(ModuleManagerView.Action?)
     }
@@ -47,6 +49,7 @@ final class AppNavigator {
     var currentPlace: LampLibraryPlace {
         switch path.last {
         case .passage: .reader
+        case .dictionaries, .dictionaryEntry: .dictionaries
         case .books, .book: .books
         case .writings, .writing: .writing
         case .decks: .decks

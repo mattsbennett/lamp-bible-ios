@@ -13,10 +13,12 @@ extension View {
         readerTranslationID: String? = nil, onNavigateToVerse: ((Int) -> Void)? = nil
     ) -> some View {
         sheet(item: place) { root in
-            DictionaryArticleSheet(
-                root: .article(root), translationID: translationID ?? UserDatabase.shared.getSettings().readerTranslation,
-                readerTranslationID: readerTranslationID, onNavigateToVerse: onNavigateToVerse
-            )
+            LinkedReferenceSheet { reader in
+                DictionaryArticleSheet(
+                    root: .article(root), translationID: translationID ?? reader,
+                    readerTranslationID: readerTranslationID, onNavigateToVerse: onNavigateToVerse
+                )
+            }
         }
     }
 }
@@ -31,6 +33,11 @@ struct DictionaryArticleSheet: View {
     let translationID: String
     var readerTranslationID: String? = nil
     var onNavigateToVerse: ((Int) -> Void)?
+
+    var screenNavigator: AppNavigator?
+    var others: [DictionaryArticlePlace] = []
+    var sources: [LampDictionarySource] = []
+    var onTitle: ((String) -> Void)?
 
     private struct Lookup: Identifiable {
         let key: String
@@ -51,17 +58,23 @@ struct DictionaryArticleSheet: View {
     private let text = LampToolText.current
 
     var body: some View {
-        NavigationStack(path: $path) {
-            ZStack {
-                switch root {
-                case .article(let place): page(place)
-                case .browse(let module):
-                    DictionaryArticleBrowseView(module: module, text: text) { path.append($0) }
-                        .id(LampExactID(module.id))
-                        .toolbar { close }
+        ZStack {
+            if screenNavigator != nil, case .article(let place) = root {
+                page(place)
+            } else {
+                NavigationStack(path: $path) {
+                    ZStack {
+                        switch root {
+                        case .article(let place): page(place)
+                        case .browse(let module):
+                            DictionaryArticleBrowseView(module: module, text: text) { path.append($0) }
+                                .id(LampExactID(module.id))
+                                .toolbar { close }
+                        }
+                    }
+                    .navigationDestination(for: DictionaryArticlePlace.self) { page($0) }
                 }
             }
-            .navigationDestination(for: DictionaryArticlePlace.self) { page($0) }
         }
         .sheet(item: $preview) { _ in
             PreviewSheet(
@@ -100,19 +113,22 @@ struct DictionaryArticleSheet: View {
                 preview = nil
                 lookup = nil
                 commentary = nil
-                dismiss()
+                if screenNavigator == nil { dismiss() }
                 navigate(verse)
             }
         }
     }
 
     private func page(_ place: DictionaryArticlePlace) -> some View {
-        DictionaryArticlePageView(place: place, text: text, onOpen: open) { entry in
+        DictionaryArticlePageView(
+            place: place, text: text, translationID: translationID, navigate: navigate,
+            onOpen: open, others: others, sources: sources, onTitle: onTitle, closeSheet: screenNavigator == nil ? { dismiss() } : nil,
+            back: path.isEmpty ? nil : { _ = path.popLast() }
+        ) { entry in
             places.cancel()
             lookup = Lookup(key: entry.key, lexicon: "user-\(entry.moduleID)")
         }
         .id(place)
-        .toolbar { close }
     }
 
     private var close: some ToolbarContent {
@@ -128,7 +144,8 @@ struct DictionaryArticleSheet: View {
         case .dictionaryPlace(let link):
             places.openDictionary(link, url: url, local: { place in
                 guard origin == path else { return }
-                path.append(place)
+                if let screenNavigator { screenNavigator.open(.dictionaryEntry(place)) }
+                else { path.append(place) }
             }, web: { address in
                 guard origin == path else { return }
                 openURL(address)
@@ -151,7 +168,9 @@ struct DictionaryArticleSheet: View {
             places.books.open(place) { opening in
                 guard origin == path else { return }
                 switch opening {
-                case .book(let book): linkedBook = book
+                case .book(let book):
+                    if let screenNavigator { screenNavigator.open(.book(LampExactID(book.moduleID), place: book.place)) }
+                    else { linkedBook = book }
                 case .alert(let missing): alert = missing
                 }
             }
@@ -176,7 +195,14 @@ struct DictionaryArticleSheet: View {
 struct DictionaryArticlePageView: View {
     let place: DictionaryArticlePlace
     let text: LampToolText
+    let translationID: String
+    let navigate: ((Int) -> Void)?
     let onOpen: (URL, [PreviewItem]) -> OpenURLAction.Result
+    let others: [DictionaryArticlePlace]
+    let sources: [LampDictionarySource]
+    let onTitle: ((String) -> Void)?
+    let closeSheet: (() -> Void)?
+    let back: (() -> Void)?
     let onSenses: (LampDictionaryResult) -> Void
 
     private struct Loaded {
@@ -189,12 +215,27 @@ struct DictionaryArticlePageView: View {
     @State private var landed: UUID?
     private var style: BookTextStyle { .tool(text) }
 
-    var body: some View {
+    @ViewBuilder var body: some View {
+        if let closeSheet {
+            content.lampScreenBar {
+                LampScreenHeader(close: closeSheet) {
+                    LampHeaderTitle(loaded?.page?.title ?? place.key.string)
+                } actions: {
+                    if let back {
+                        Button(action: back) { LampHeaderIcon("chevron.backward") }.accessibilityLabel("Previous Entry")
+                    }
+                }
+            }
+        } else {
+            content
+        }
+    }
+
+    private var content: some View {
         ZStack {
             if let loaded, loaded.place == place {
                 if let page = loaded.page {
                     article(page, serial: loaded.serial)
-                        .navigationTitle(page.entry.moduleName)
                         .environment(\.openURL, OpenURLAction { onOpen($0, page.document?.references ?? []) })
                 } else {
                     ContentUnavailableView("Entry Not Found", systemImage: "book.closed")
@@ -209,6 +250,7 @@ struct DictionaryArticlePageView: View {
             let page = try? await DictionaryArticlePages.read(place, fontSize: style.fontSize, user: .shared)
             guard !Task.isCancelled else { return }
             loaded = Loaded(place: place, page: page)
+            onTitle?(page?.title ?? place.key.string)
         }
     }
 
@@ -216,12 +258,20 @@ struct DictionaryArticlePageView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: style.paragraphSpacing) {
-                    Text(verbatim: page.title)
-                        .font(style.font(1.4, weight: .bold))
-                        .id(-1)
-                    if !page.entry.senses.isEmpty {
-                        Button { onSenses(page.entry) } label: {
-                            Label("Senses", systemImage: "list.bullet").font(style.font())
+                    if let lexicon = page.lexicon {
+                        LexiconEntryView(entry: lexicon, senses: page.senses, translationId: translationID,
+                                         onNavigateToVerse: navigate, baseFontSize: text.size)
+                            .id(-1)
+                    } else {
+                        Text(verbatim: page.entry.moduleName)
+                            .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        Text(verbatim: page.title)
+                            .font(style.font(1.4, weight: .bold))
+                            .id(-1)
+                        if !page.entry.senses.isEmpty {
+                            Button { onSenses(page.entry) } label: {
+                                Label("Senses", systemImage: "list.bullet").font(style.font())
+                            }
                         }
                     }
                     if let document = page.document {
@@ -233,6 +283,17 @@ struct DictionaryArticlePageView: View {
                             .equatable()
                             .environment(\.moduleMediaLookup, page.mediaLookup)
                             .id(index)
+                        }
+                    }
+                    ForEach(others) { other in
+                        if let url = other.link.placeURL {
+                            Divider()
+                            Button {
+                                _ = onOpen(url, [])
+                            } label: {
+                                Label(sources.first { $0.id == other.moduleID }?.name ?? other.moduleID.string,
+                                      systemImage: "character.book.closed")
+                            }
                         }
                     }
                 }
@@ -252,9 +313,9 @@ struct DictionaryArticlePageView: View {
 extension View {
     func dictionaryBrowseSheet(_ module: Binding<DisplayModule?>) -> some View {
         sheet(item: module) { dictionary in
-            DictionaryArticleSheet(
-                root: .browse(dictionary), translationID: UserDatabase.shared.getSettings().readerTranslation
-            )
+            LinkedReferenceSheet { reader in
+                DictionaryArticleSheet(root: .browse(dictionary), translationID: reader)
+            }
         }
     }
 }
@@ -264,7 +325,7 @@ private struct DictionaryArticleBrowseView: View {
     let text: LampToolText
     let onOpen: (DictionaryArticlePlace) -> Void
 
-    @State private var list = DictionaryArticleList()
+    @State private var list = LampDictionaryArticleList()
 
     var body: some View {
         List {
