@@ -1512,7 +1512,9 @@ final class XcodeProjectSourcesTests: XCTestCase {
             ],
             "ModuleSyncManager.swift": [
                 "SELECT max(rowid) FROM commentary_units", "DELETE FROM commentary_series",
-                #"FROM \(dbAlias).series_meta"#, #"FROM \(dbAlias).commentary_books"#
+                #"FROM \(dbAlias).series_meta"#, #"FROM \(dbAlias).commentary_books"#,
+                // Names the module from the attached import file, by the same rule as a claimed read.
+                "CommentaryRows.moduleName("
             ],
             "ModuleSearch.swift": [
                 "SELECT id, name FROM modules WHERE type = 'commentary' ORDER BY name",
