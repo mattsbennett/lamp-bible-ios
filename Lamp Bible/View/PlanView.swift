@@ -18,6 +18,19 @@ private struct PlanMetaDataInputs: Equatable {
     let date: Date
 }
 
+/// Only this observer needs to redraw as the visible verse changes.
+private struct PassageObserver: View {
+    @SceneStorage("readerCurrentVerseId") private var readerVerseID = 1_001_001
+    @Environment(AppNavigator.self) private var navigator
+    let passage: AppNavigator.Passage
+
+    var body: some View {
+        Color.clear.onChange(of: readerVerseID, initial: passage.verseID == nil) {
+            navigator.updatePassage(at: readerVerseID)
+        }
+    }
+}
+
 struct PlanView: View {
     @State private var userSettings: UserSettings?
     @State private var planViewRefreshId = UUID()
@@ -41,7 +54,6 @@ struct PlanView: View {
     @State private var keepError: String?
     @State private var settingsGeneration = 0
     @Environment(AppNavigator.self) private var navigator
-    @SceneStorage("readerCurrentVerseId") private var readerVerseID = 1_001_001
     @State private var deckImportError: String?
     @Environment(\.colorScheme) var colorScheme
 
@@ -162,6 +174,12 @@ struct PlanView: View {
                         Text(deckImportError ?? "")
                     }
             }
+            .fullScreenCover(item: $navigator.visibleCover, onDismiss: { recentRevision &+= 1 }) { cover in
+                switch cover {
+                case .book(let id): BookModuleView(moduleId: id)
+                case .deck(let deck): DeckViewerView(entry: deck)
+                }
+            }
             .sheet(isPresented: $navigator.showingLibrary, onDismiss: navigator.libraryDidDismiss) {
                 LibrarySheet(current: .today, strip: strip(inLibrary: true)) { action in
                     navigator.open(.modules(action))
@@ -184,9 +202,7 @@ struct PlanView: View {
                 initialToolbarMode: passage.planMode ? .plan : nil,
                 initialPlanId: passage.planID?.string
             )
-            .onChange(of: readerVerseID, initial: true) {
-                navigator.updatePassage(at: readerVerseID)
-            }
+            .background { PassageObserver(passage: passage) }
         case .search:
             SearchView()
         case .books:
@@ -373,15 +389,14 @@ struct PlanView: View {
             if let settings = userSettings, !settings.planInAppBible {
                 openOutsideLamp(reading, appName: settings.planExternalBible)
             } else {
-                navigator.open(.passage(.init(verseID: reading.sv, planMode: true, planID: LampExactID(planID))))
+                navigator.open(ReadingsView.reader(at: reading, planID: planID))
             }
         case .book(let id):
-            let place = BookPlaceLink(moduleID: id, sectionID: nil, blockID: nil)
-            navigator.present(.book(BookLinkedBook(moduleID: id, place: place)))
+            navigator.openCover(.book(id))
         case .writing(let id):
             navigator.openWriting(id: id)
         case .deck(let deck):
-            navigator.present(.deck(deck, slide: 0))
+            navigator.openCover(.deck(deck))
         }
     }
 

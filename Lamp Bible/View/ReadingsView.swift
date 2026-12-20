@@ -271,7 +271,7 @@ struct ReadingsView: View {
         let allRead = firstUnread == nil
         let started = readings.contains(where: isRead)
         if userSettings.planInAppBible {
-            NavigationLink(value: reader(at: next)) {
+            NavigationLink(value: Self.reader(at: next, planID: planMetaData.id)) {
                 HeroButtonLabel(
                     title: allRead ? "Read Again" : started ? "Continue Reading" : "Start Reading",
                     systemImage: "book.fill",
@@ -294,8 +294,8 @@ struct ReadingsView: View {
         }
     }
 
-    private func reader(at reading: ReadingMetaData?) -> AppNavigator.Screen {
-        .passage(.init(verseID: reading?.sv, planMode: true, planID: LampExactID(planMetaData.id)))
+    static func reader(at reading: ReadingMetaData?, planID: String) -> AppNavigator.Screen {
+        .passage(.init(verseID: reading?.sv, planMode: true, planID: LampExactID(planID)))
     }
 
     // MARK: - Up Next
@@ -511,7 +511,7 @@ struct ReadingsView: View {
     @ViewBuilder
     private func opener<Label: View>(for reading: ReadingMetaData, @ViewBuilder label: () -> Label) -> some View {
         if userSettings.planInAppBible {
-            NavigationLink(value: reader(at: reading)) {
+            NavigationLink(value: Self.reader(at: reading, planID: planMetaData.id)) {
                 label()
             }
             .buttonStyle(.plain)

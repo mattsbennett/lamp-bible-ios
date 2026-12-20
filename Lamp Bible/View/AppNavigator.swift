@@ -21,25 +21,30 @@ final class AppNavigator {
         case modules(ModuleManagerView.Action?)
     }
 
+    /// Continue opens books and decks full screen. A link can arrive over either.
+    enum Cover: Identifiable {
+        case book(String)
+        case deck(PresentationDeckEntry)
+
+        var id: String {
+            switch self {
+            case .book(let id): ContinueTarget.book(id).id
+            case .deck(let entry): ContinueTarget.deck(entry).id
+            }
+        }
+    }
+
     enum Item {
-        case book(BookLinkedBook)
-        case deck(PresentationDeckEntry, slide: Int)
         case writing(LinkedWriting)
         case article(DictionaryArticlePlace)
         case commentary(CommentaryLinkPage)
         case readerChat(DeepLinkManager.PendingReaderChat)
         case importedDecks
-
-        var fullScreen: Bool {
-            switch self {
-            case .book, .deck: true
-            default: false
-            }
-        }
     }
 
     struct Presentation: Identifiable {
         let id = UUID()
+        let host: UUID?
         let item: Item
         let onClose: () -> Void
     }
@@ -47,6 +52,14 @@ final class AppNavigator {
     enum BackStep: Hashable {
         case today
         case passage(String)
+
+        private var isToday: Bool {
+            if case .today = self { return true }
+            return false
+        }
+
+        static func == (lhs: Self, rhs: Self) -> Bool { lhs.isToday == rhs.isToday }
+        func hash(into hasher: inout Hasher) { hasher.combine(isToday) }
 
         var displayName: String {
             switch self {
@@ -57,10 +70,13 @@ final class AppNavigator {
     }
 
     private(set) var path: [Screen] = []
-    private(set) var presented: Presentation? {
-        // Two links may arrive before SwiftUI draws either presentation.
-        didSet { oldValue?.onClose() }
-    }
+    private(set) var cover: Cover?
+    // A book or deck can itself open from a linked sheet. Leave that sheet
+    // mounted underneath it. Each presenter owns at most one sheet.
+    private var coverHosts: [UUID] = []
+    private var sheets: [Presentation] = []
+    var presented: Presentation? { sheets.last }
+
     // An outside link can arrive while the Library is up. Wait for the
     // sheet to close before presenting the item or handling a queued import.
     private enum LibraryState { case closed, showing, closing }
@@ -85,6 +101,7 @@ final class AppNavigator {
         set {
             guard newValue != path else { return }
             if path.starts(with: newValue) {
+                writingLoad?.cancel()
                 path = newValue
             } else if let screen = newValue.last {
                 open(screen)
@@ -95,7 +112,8 @@ final class AppNavigator {
     func open(_ screen: Screen) {
         showingLibrary = false
         writingLoad?.cancel()
-        presented = nil
+        closeSheets()
+        cover = nil
         if case .passage(let passage) = screen {
             path = [screen]
             chapterName = "Reader"
@@ -107,28 +125,69 @@ final class AppNavigator {
     }
 
     func openWriting(id: String, opensAssistant: Bool = false) {
-        writingLoad?.cancel()
-        writingLoad = Task { [weak self] in
-            guard let linked = await LinkedWriting.load(id: id, opensAssistant: opensAssistant),
-                  !Task.isCancelled else { return }
-            self?.present(.writing(linked))
-        }
+        openWriting { await LinkedWriting.load(id: id, opensAssistant: opensAssistant) }
     }
 
-    /// A dismissal from an outgoing sheet must not close its replacement.
-    func presentation(fullScreen: Bool) -> Binding<Presentation?> {
-        let current = !libraryIsUp && presented?.item.fullScreen == fullScreen ? presented?.id : nil
-        return Binding(
-            get: { !self.libraryIsUp && self.presented?.item.fullScreen == fullScreen ? self.presented : nil },
-            set: { if $0 == nil, let current, self.presented?.id == current { self.presented = nil } }
+    @discardableResult
+    func openWriting(load: @escaping @MainActor () async -> LinkedWriting?) -> Task<Void, Never> {
+        writingLoad?.cancel()
+        let task = Task { [weak self] in
+            guard let linked = await load(), !Task.isCancelled else { return }
+            self?.present(.writing(linked))
+        }
+        writingLoad = task
+        return task
+    }
+
+    func openCover(_ target: Cover) {
+        showingLibrary = false
+        writingLoad?.cancel()
+        closeSheets()
+        cover = target
+    }
+
+    var visibleCover: Cover? {
+        get { libraryIsUp ? nil : cover }
+        set { cover = newValue }
+    }
+
+    func coverAppeared(_ id: UUID) {
+        coverHosts.removeAll { $0 == id }
+        coverHosts.append(id)
+    }
+
+    func coverDisappeared(_ id: UUID) {
+        coverHosts.removeAll { $0 == id }
+    }
+
+    /// The scene hosts links when no full-screen reader is in front.
+    func sheet(on host: UUID? = nil) -> Presentation? {
+        libraryIsUp ? nil : sheets.last { $0.host == host }
+    }
+
+    /// The outgoing sheet can finish dismissing after a new link arrives.
+    func isPresented(_ id: UUID) -> Binding<Bool> {
+        Binding(
+            get: { !self.libraryIsUp && self.sheets.contains { $0.id == id } },
+            set: { if !$0, self.presented?.id == id { self.closeSheet() } }
         )
     }
 
     func present(_ item: Item, onClose: @escaping () -> Void = {}) {
         showingLibrary = false
         writingLoad?.cancel()
-        removeItem()
-        presented = Presentation(item: item, onClose: onClose)
+        // In compact height a sheet can hide its own presenter.
+        let host = coverHosts.last ?? presented?.host
+        if let current = presented, current.host == host { closeSheet() }
+        sheets.append(Presentation(host: host, item: item, onClose: onClose))
+    }
+
+    private func closeSheet() {
+        sheets.popLast()?.onClose()
+    }
+
+    private func closeSheets() {
+        while !sheets.isEmpty { closeSheet() }
     }
 
     private func removeItem() {
@@ -138,26 +197,32 @@ final class AppNavigator {
 
     func updatePassage(at verse: Int) {
         let place = LampBibleReferenceFormatter.components(of: verse)
-        chapterName = "\(LampBibleReferenceFormatter.bookName(place.book)) \(place.chapter)"
+        let name = "\(LampBibleReferenceFormatter.bookName(place.book)) \(place.chapter)"
+        if name != chapterName { chapterName = name }
     }
 
     /// Nearest first, excluding the current screen.
     var backList: [BackStep] {
-        guard !path.isEmpty || presented != nil else { return [] }
-        if case .passage = path.first, path.count == 2 || presented != nil {
+        let hasPresentation = presented != nil || cover != nil
+        guard !path.isEmpty || hasPresentation else { return [] }
+        if case .passage = path.first, path.count == 2 || hasPresentation {
             return [.passage(chapterName), .today]
         }
         return [.today]
     }
 
     func pop() {
-        if presented != nil { presented = nil }
+        writingLoad?.cancel()
+        if presented != nil { closeSheet() }
+        else if cover != nil { cover = nil }
         else if !path.isEmpty { path.removeLast() }
     }
 
     func pop(to step: BackStep) {
+        writingLoad?.cancel()
         guard backList.contains(step) else { return }
-        presented = nil
+        closeSheets()
+        cover = nil
         if step == .today { path.removeAll() }
         else { removeItem() }
     }

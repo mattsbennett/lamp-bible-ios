@@ -9,6 +9,77 @@ import SwiftUI
 import LampCore
 import LampModuleKit
 
+/// A full-screen book or deck covers the scene's presenter. Host links
+/// on the visible view so opening one leaves that cover in place.
+struct LinkedSheetHost: View {
+    @Environment(AppNavigator.self) private var navigator: AppNavigator?
+    @State private var id = UUID()
+    var isRoot = false
+
+    var body: some View {
+        Color.clear
+            .onAppear { if !isRoot { navigator?.coverAppeared(id) } }
+            .onDisappear { if !isRoot { navigator?.coverDisappeared(id) } }
+            .background {
+                if let navigator, let sheet = navigator.sheet(on: isRoot ? nil : id) {
+                    // Keep the binding with its own presenter throughout dismissal.
+                    Color.clear
+                        .sheet(isPresented: navigator.isPresented(sheet.id)) {
+                            linkedContent(sheet)
+                        }
+                        .id(sheet.id)
+                }
+            }
+    }
+
+    @ViewBuilder
+    private func linkedContent(_ presentation: AppNavigator.Presentation) -> some View {
+        switch presentation.item {
+        case .writing(let linked):
+            LinkedWritingSheet(linked: linked)
+        case .readerChat:
+            ReaderChatSheet()
+        case .importedDecks:
+            DeckLibraryView().presentationDetents([.large])
+        case .commentary(let page):
+            LinkedReferenceSheet { reader in
+                CommentaryLinkSheet(
+                    root: page, translationID: reader, readerTranslationID: reader,
+                    onNavigateToVerse: { DeepLinkManager.shared.openReader(at: $0, translationID: reader) }
+                )
+            }
+        case .article(let place):
+            LinkedReferenceSheet { reader in
+                DictionaryArticleSheet(
+                    root: .article(place), translationID: reader, readerTranslationID: reader,
+                    onNavigateToVerse: { DeepLinkManager.shared.openReader(at: $0, translationID: reader) }
+                )
+            }
+        }
+    }
+}
+
+/// Use the scene's last translation. A scene without one needs the saved default.
+private struct LinkedReferenceSheet<Content: View>: View {
+    @SceneStorage("readerTranslationId") private var sceneTranslation = ""
+    @State private var savedTranslation: String?
+    let content: (String) -> Content
+
+    var body: some View {
+        if !sceneTranslation.isEmpty {
+            content(sceneTranslation)
+        } else if let savedTranslation {
+            content(savedTranslation)
+        } else {
+            ProgressView().task {
+                let translation = await Task.detached { UserDatabase.shared.getSettings().readerTranslation }.value
+                guard !Task.isCancelled else { return }
+                savedTranslation = translation
+            }
+        }
+    }
+}
+
 struct ContentView: View {
     @State private var showingPicker = false
     @State private var date = Date.now
@@ -28,13 +99,9 @@ struct ContentView: View {
     @State private var dropFolderImport: PendingWritingImport?
     @State private var navigator = AppNavigator()
     @Environment(\.scenePhase) private var scenePhase
-    /// The translation this scene's reader last showed: a commentary link
-    /// from outside opens the reader in it.
-    @SceneStorage("readerTranslationId") private var sceneReaderTranslationID: String = ""
 
-    /// The translation a reader opened from the link sheet shows.
-    private var linkReaderTranslationID: String {
-        sceneReaderTranslationID.isEmpty ? UserDatabase.shared.getSettings().readerTranslation : sceneReaderTranslationID
+    static func reader(verseID: Int, translationID: String?, planMode: Bool) -> AppNavigator.Screen {
+        .passage(.init(verseID: verseID, translationID: translationID.map(LampExactID.init), planMode: planMode))
     }
 
     var body: some View {
@@ -77,11 +144,11 @@ struct ContentView: View {
             }
             .onChange(of: deepLinkManager.pendingVerseId, initial: true) { _, verse in
                 guard let verse else { return }
-                navigator.open(.passage(.init(
+                navigator.open(Self.reader(
                     verseID: verse,
-                    translationID: deepLinkManager.pendingTranslationId.map(LampExactID.init),
+                    translationID: deepLinkManager.pendingTranslationId,
                     planMode: deepLinkManager.pendingPlanMode
-                )))
+                ))
                 deepLinkManager.clearPending()
             }
             .onChange(of: deepLinkManager.pendingWritingID, initial: true) { _, id in
@@ -113,8 +180,7 @@ struct ContentView: View {
                 }
             }
             .bookPlaceAlert($deepLinkManager.pendingCommentaryAlert)
-            .sheet(item: navigator.presentation(fullScreen: false), content: linkedContent)
-            .fullScreenCover(item: navigator.presentation(fullScreen: true), content: linkedContent)
+            .background { LinkedSheetHost(isRoot: true) }
             .environment(navigator)
             .task { await offerDropFolderImport() }
             .onChange(of: scenePhase) { _, phase in
@@ -165,38 +231,11 @@ struct ContentView: View {
             .environment(unstored)
     }
 
-    @ViewBuilder
-    private func linkedContent(_ presentation: AppNavigator.Presentation) -> some View {
-        switch presentation.item {
-        case .book(let book):
-            BookModuleView(moduleId: book.moduleID, initialPlace: book.place)
-        case .deck(let deck, let slide):
-            DeckViewerView(entry: deck, startingAt: slide)
-        case .writing(let linked):
-            LinkedWritingSheet(linked: linked)
-        case .readerChat:
-            ReaderChatSheet()
-        case .importedDecks:
-            DeckLibraryView().presentationDetents([.large])
-        case .commentary(let page):
-            let reader = linkReaderTranslationID
-            CommentaryLinkSheet(
-                root: page, translationID: reader, readerTranslationID: reader,
-                onNavigateToVerse: { deepLinkManager.openReader(at: $0, translationID: reader) }
-            )
-        case .article(let place):
-            let reader = linkReaderTranslationID
-            DictionaryArticleSheet(
-                root: .article(place), translationID: reader, readerTranslationID: reader,
-                onNavigateToVerse: { deepLinkManager.openReader(at: $0, translationID: reader) }
-            )
-        }
-    }
-
     // MARK: - Files opened from outside Lamp
 
     private var anotherPresentation: Bool {
-        showingImportAlert || dropFolderImport != nil || navigator.libraryIsUp || navigator.presented != nil
+        showingImportAlert || dropFolderImport != nil || navigator.libraryIsUp
+            || navigator.cover != nil || navigator.presented != nil
             || deepLinkManager.pendingReaderChat != nil || deepLinkManager.pendingCommentaryPage != nil
             || deepLinkManager.pendingCommentaryAlert != nil || deepLinkManager.pendingArticle != nil
     }

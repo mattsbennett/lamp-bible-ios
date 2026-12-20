@@ -15,22 +15,161 @@ final class AppNavigatorTests: XCTestCase {
         nav.open(.decks)
         nav.stack.append(.books)
         XCTAssertEqual(nav.path, [reader, .books])
-        var closed = false
-        nav.present(.importedDecks) { closed = true }
-        XCTAssertEqual(nav.path, [reader])
-        let sheet = nav.presentation(fullScreen: false)
-        XCTAssertNotNil(sheet.wrappedValue)
-        nav.present(.book(BookLinkedBook(
-            moduleID: "book", place: BookPlaceLink(moduleID: "book", sectionID: "one", blockID: nil)
-        )))
-        XCTAssertTrue(closed)
-        sheet.wrappedValue = nil
-        nav.presentation(fullScreen: false).wrappedValue = nil
-        XCTAssertNotNil(nav.presentation(fullScreen: true).wrappedValue)
-        XCTAssertEqual(nav.path, [reader])
+    }
+
+    func testOpeningAPassageReplacesTheWholePath() {
+        let nav = AppNavigator()
+        let first = AppNavigator.Screen.passage(.init(verseID: 43_010_001))
+        let next = AppNavigator.Screen.passage(.init(verseID: 43_011_001))
+        nav.open(first)
+        nav.open(.books)
+        nav.open(next)
+        XCTAssertEqual(nav.path, [next])
+        nav.pop(to: .today)
+        nav.open(.books)
+        XCTAssertEqual(nav.path, [.books])
+        nav.open(next)
+        XCTAssertEqual(nav.path, [next])
+    }
+
+    func testOpeningTheSameVerseAgainIsANewDestination() {
+        let first = AppNavigator.Screen.passage(.init(verseID: 43_011_035))
+        XCTAssertNotEqual(first, .passage(.init(verseID: 43_011_035)))
+    }
+
+    func testReadingCardOpensItsPlanAtTheFirstVerse() {
+        let reading = ReadingMetaData(id: "reading", index: 0, readingTime: 1, description: "John 11",
+                                      genre: "", sv: 43_011_001, ev: 43_011_057, chapterVerseCounts: [57])
+        guard case .passage(let passage) = ReadingsView.reader(at: reading, planID: "plan") else {
+            return XCTFail("Expected a passage")
+        }
+        XCTAssertEqual(passage.verseID, reading.sv)
+        XCTAssertTrue(passage.planMode)
+        XCTAssertEqual(passage.planID, LampExactID("plan"))
+    }
+
+    func testDeepLinksCarryTheVerseTranslationAndPlanMode() {
+        let verse = ContentView.reader(verseID: 43_011_035, translationID: "KJV", planMode: false)
+        let reading = ContentView.reader(verseID: 43_010_001, translationID: nil, planMode: true)
+        guard case .passage(let linked) = verse, case .passage(let planned) = reading else {
+            return XCTFail("Expected passages")
+        }
+        XCTAssertEqual(linked.verseID, 43_011_035)
+        XCTAssertEqual(linked.translationID, LampExactID("KJV"))
+        XCTAssertFalse(linked.planMode)
+        XCTAssertEqual(planned.verseID, 43_010_001)
+        XCTAssertNil(planned.translationID)
+        XCTAssertTrue(planned.planMode)
+        XCTAssertNil(planned.planID)
+    }
+
+    func testNotificationAndImportLeaveTheScreenUnderneath() {
+        let reader = AppNavigator.Screen.passage(.init(verseID: 43_011_001))
+        for screen in [AppNavigator.Screen.search, .books, .settings] {
+            for path in [[screen], [reader, screen]] {
+                let nav = AppNavigator()
+                for step in path { nav.open(step) }
+                for item in [AppNavigator.Item.readerChat(.init(id: "chat")), .importedDecks] {
+                    nav.present(item)
+                    XCTAssertNotNil(nav.sheet())
+                    XCTAssertEqual(nav.path, path)
+                    XCTAssertEqual(nav.backList.map(\.displayName), path.count == 1 ? ["Today"] : ["John 11", "Today"])
+                    nav.pop()
+                    XCTAssertNil(nav.presented)
+                    XCTAssertEqual(nav.path, path)
+                }
+            }
+        }
+    }
+
+    func testSheetLeavesTheContinueBookOpen() {
+        let nav = AppNavigator()
+        nav.openCover(.book("book"))
+        nav.present(.importedDecks)
+        XCTAssertNotNil(nav.sheet())
+        nav.pop()
+        guard case .book("book") = nav.visibleCover else { return XCTFail("Book was closed") }
+        nav.pop()
+        XCTAssertNil(nav.visibleCover)
+    }
+
+    func testChatOverAnImportedDeckLeavesItsLibraryMounted() throws {
+        let nav = AppNavigator()
+        nav.present(.importedDecks)
+        let library = try XCTUnwrap(nav.sheet())
+        let deck = UUID()
+        nav.coverAppeared(deck)
+        nav.present(.readerChat(.init(id: "chat")))
+        let chat = try XCTUnwrap(nav.sheet(on: deck))
+        XCTAssertEqual(nav.sheet()?.id, library.id)
+        XCTAssertTrue(nav.isPresented(library.id).wrappedValue)
+        // A compact-height sheet can cover the deck itself.
+        nav.coverDisappeared(deck)
+        nav.present(.readerChat(.init(id: "second")))
+        let second = try XCTUnwrap(nav.sheet(on: deck))
+        XCTAssertNotEqual(second.id, chat.id)
+        nav.isPresented(second.id).wrappedValue = false
+        XCTAssertEqual(nav.presented?.id, library.id)
+        nav.coverAppeared(deck)
+        nav.coverDisappeared(deck)
+        nav.present(.readerChat(.init(id: "next")))
+        XCTAssertNil(nav.sheet(on: deck))
+        XCTAssertNotEqual(try XCTUnwrap(nav.sheet()).id, library.id)
+    }
+
+    func testLateDismissalNamesOnlyItsOwnSheet() throws {
+        let nav = AppNavigator()
+        var closed: [String] = []
+        nav.present(.readerChat(.init(id: "first"))) { closed.append("first") }
+        let first = try XCTUnwrap(nav.sheet())
+        nav.present(.readerChat(.init(id: "second"))) { closed.append("second") }
+        let second = try XCTUnwrap(nav.sheet())
+        XCTAssertEqual(closed, ["first"])
+        // SwiftUI can write back after drawing the replacement.
+        XCTAssertFalse(nav.isPresented(first.id).wrappedValue)
+        nav.isPresented(first.id).wrappedValue = false
+        XCTAssertEqual(nav.sheet()?.id, second.id)
+        XCTAssertTrue(nav.isPresented(second.id).wrappedValue)
+        nav.isPresented(second.id).wrappedValue = false
+        XCTAssertNil(nav.presented)
+        XCTAssertEqual(closed, ["first", "second"])
+
+        nav.present(.importedDecks)
         nav.open(.search)
         XCTAssertNil(nav.presented)
-        XCTAssertEqual(nav.path, [reader, .search])
+        XCTAssertEqual(nav.path, [.search])
+    }
+
+    func testBackCancelsPendingWritingOnEveryPath() {
+        let nav = AppNavigator()
+        nav.open(.books)
+        let back = nav.openWriting { nil }
+        nav.pop()
+        XCTAssertTrue(back.isCancelled)
+
+        nav.open(.books)
+        let menu = nav.openWriting { nil }
+        nav.pop(to: .today)
+        XCTAssertTrue(menu.isCancelled)
+
+        nav.open(.books)
+        let swipe = nav.openWriting { nil }
+        nav.stack = []
+        XCTAssertTrue(swipe.isCancelled)
+    }
+
+    func testPassageStepStillWorksAfterTheChapterChanges() throws {
+        let nav = AppNavigator()
+        let reader = AppNavigator.Screen.passage(.init(verseID: 43_011_001))
+        nav.open(reader)
+        nav.open(.books)
+        let step = try XCTUnwrap(nav.backList.first)
+        XCTAssertEqual(step.displayName, "John 11")
+        nav.updatePassage(at: 43_012_001)
+        XCTAssertEqual(nav.backList.first?.displayName, "John 12")
+        XCTAssertEqual(Set([step, .passage("John 12"), .today]).count, 2)
+        nav.pop(to: step)
+        XCTAssertEqual(nav.path, [reader])
     }
 
     func testBackListNamesTheCurrentChapterThenToday() {

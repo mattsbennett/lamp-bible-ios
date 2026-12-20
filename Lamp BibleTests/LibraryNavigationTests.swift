@@ -112,10 +112,10 @@ final class LibraryNavigationTests: XCTestCase {
         navigator.present(.importedDecks)
         XCTAssertFalse(navigator.showingLibrary)
         XCTAssertTrue(navigator.libraryIsUp)
-        XCTAssertNil(navigator.presentation(fullScreen: false).wrappedValue)
+        XCTAssertNil(navigator.sheet())
         navigator.libraryDidDismiss()
         XCTAssertFalse(navigator.libraryIsUp)
-        XCTAssertNotNil(navigator.presentation(fullScreen: false).wrappedValue)
+        XCTAssertNotNil(navigator.sheet())
     }
 
     @MainActor

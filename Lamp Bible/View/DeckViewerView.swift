@@ -151,6 +151,7 @@ struct DeckViewerView: View {
         .environment(\.colorScheme, .dark)
         .statusBarHidden(true)
         .persistentSystemOverlays(showsChrome ? .automatic : .hidden)
+        .background { LinkedSheetHost() }
         .sheet(isPresented: $showsNotes) { notesSheet }
         .sheet(isPresented: $showsSlideList, onDismiss: { slideListCovers = false }) { slideListSheet }
         .onChange(of: showsSlideList) { _, shows in

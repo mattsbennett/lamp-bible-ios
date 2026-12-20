@@ -904,6 +904,7 @@ struct BookModuleView: View {
                 namedByLamp: true
             )
         }
+        .background { LinkedSheetHost() }
         .task(id: LampExactID(moduleId)) { await loadBook() }
         .onReceive(NotificationCenter.default.publisher(for: .translationsDidChange)) { _ in
             referenceGeneration &+= 1
