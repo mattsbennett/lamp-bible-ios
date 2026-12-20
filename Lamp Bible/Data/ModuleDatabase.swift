@@ -411,18 +411,11 @@ class ModuleDatabase {
         writingsDeletedHere.withLock { $0[LampExactID(id)].map { second <= $0 } ?? false }
     }
 
-    @discardableResult
-    func noteWritingDeletedHere(_ id: String, second: Int) -> Int? {
+    func noteWritingDeletedHere(_ id: String, second: Int) {
         writingsDeletedHere.withLock { notes in
             let key = LampExactID(id)
-            let previous = notes[key]
-            notes[key] = max(previous ?? .min, second)
-            return previous
+            notes[key] = max(notes[key] ?? .min, second)
         }
-    }
-
-    func takeBackWritingDeletion(_ id: String, previous: Int?) {
-        writingsDeletedHere.withLock { $0[LampExactID(id)] = previous }
     }
 
     /// Which database this is. Changed whenever the file behind it is made

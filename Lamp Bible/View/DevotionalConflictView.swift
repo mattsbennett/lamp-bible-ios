@@ -36,6 +36,10 @@ struct DevotionalConflictView: View {
                             .foregroundStyle(.secondary)
                     }
 
+                    if let error = syncManager.writingConflictError {
+                        Section { Text(error) }
+                    }
+
                     // Bulk actions
                     Section {
                         Button {
@@ -55,7 +59,7 @@ struct DevotionalConflictView: View {
 
                     // Individual conflicts
                     Section {
-                        ForEach(syncManager.pendingDevotionalConflicts) { conflict in
+                        ForEach(syncManager.pendingDevotionalConflicts, id: \.listID) { conflict in
                             DevotionalConflictRowView(conflict: conflict)
                         }
                     } header: {
@@ -223,6 +227,19 @@ struct DevotionalConflictDetailView: View {
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                             .frame(maxWidth: .infinity)
+                        if conflict.libraryID != nil {
+                            Divider().padding(.vertical, 8)
+                            Button("Dismiss Conflict") {
+                                syncManager.resolveDevotionalConflict(conflict, resolution: .dismiss)
+                                dismiss()
+                            }
+                            .frame(maxWidth: .infinity)
+                            Text("Clear this conflict without changing this writing. A later sync may bring the conflict back.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                                .frame(maxWidth: .infinity)
+                        }
                     }
                     .padding(.horizontal)
                 }

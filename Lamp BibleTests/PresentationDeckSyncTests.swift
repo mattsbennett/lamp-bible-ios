@@ -108,7 +108,7 @@ final class PresentationDeckSyncTests: XCTestCase {
         try decks.importedStore.save(imported)
 
         XCTAssertEqual(
-            Set(decks.listedEntries(writingIDs: ["ABC-1"]).map(\.id)),
+            Set(decks.listedEntries { $0.uppercased() == "ABC-1" }.map(\.id)),
             ["linked", "written", "named", "imported"]
         )
         XCTAssertEqual(decks.entries().count, 6, "nothing is removed")

@@ -52,13 +52,7 @@ enum WritingImporter {
         withExtendedLifetime(pending.access) {}
         // Each writing is saved as it goes, so what went in before a later
         // file failed is published too.
-        for id in store.touchedModuleIDs.sorted() {
-            do {
-                try await WritingStore.shared.publish(moduleId: id)
-            } catch {
-                print("[WritingImport] Export of \(id) failed: \(error)")
-            }
-        }
+        await store.publishChanges()
         return try outcome.get()
     }
 
@@ -230,6 +224,13 @@ final class PhoneWritingImportStore: LampWritingImportStore {
     /// what this import itself stores, so core's second save of a writing,
     /// as when it puts back a link to one that failed, goes ahead too.
     private var planned: [String: Data]?
+    // Only files this import added and has not yet attached to a saved row.
+    private enum PendingMedia {
+        case copied(URL)
+        // Apply requests cleanup even after a refusal. Neither path is safe to delete.
+        case collision
+    }
+    private var pendingMedia: [LampExactID: [String: PendingMedia]] = [:]
     private let fileManager = FileManager.default
 
     init(store: WritingStore, newWritingModuleID: String, planned: [String: Data]? = nil) throws {
@@ -273,7 +274,11 @@ final class PhoneWritingImportStore: LampWritingImportStore {
     func writingRefusal(id: String) throws -> String? {
         guard let existing = try database.getDevotionalEntry(id: id),
               !Self.isImportable(existing, names: try editableModuleNames()) else { return nil }
-        return "“\(existing.title)” belongs to a subscription or a collection you can’t edit, so an import can’t change it."
+        return Self.refusal(title: existing.title)
+    }
+
+    static func refusal(title: String) -> String {
+        "“\(title)” belongs to a subscription or a collection you can’t edit, so an import can’t change it."
     }
 
     /// Written only over the copy the import compared with, in the same
@@ -317,6 +322,7 @@ final class PhoneWritingImportStore: LampWritingImportStore {
             return (moduleID, Self.writing(of: stored, names: names), Self.snapshot(stored))
         }
         guard let saved else { return nil }
+        pendingMedia[LampExactID(writing.id)] = nil
         touchedModuleIDs.insert(saved.moduleID)
         if planned != nil { planned?[writing.id] = saved.row }
         return saved.stored
@@ -350,16 +356,57 @@ final class PhoneWritingImportStore: LampWritingImportStore {
             throw LampLibraryError.unsafeModuleIdentifier(writingID)
         }
         let moduleID = try moduleID(of: writingID)
-        try store.ensureMediaFolder(writingId: writingID, moduleId: moduleID)
+        let folder = try store.mediaFolder(writingId: writingID, moduleId: moduleID)
+        try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
         let base = url.deletingPathExtension().lastPathComponent
             .replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "-", options: .regularExpression)
         let filename = "\(base.isEmpty ? "attachment" : base)-\(UUID().uuidString.prefix(8))"
             + (url.pathExtension.isEmpty ? "" : ".\(url.pathExtension.lowercased())")
-        try fileManager.copyItem(
-            at: url,
-            to: store.mediaFolder(writingId: writingID, moduleId: moduleID).appendingPathComponent(filename)
-        )
+        let file = folder.appendingPathComponent(filename)
+        try fileManager.copyItem(at: url, to: file)
+        pendingMedia[LampExactID(writingID), default: [:]][filename] = .copied(file)
         return filename
+    }
+
+    /// A claim can land after copying an attachment but before saving its
+    /// row. Move only those new files. Previously saved media went through
+    /// conversion and must stay in the old store.
+    func movePendingMedia(writingID: String) throws -> Bool {
+        let key = LampExactID(writingID)
+        guard let files = pendingMedia[key], !files.isEmpty else { return true }
+        let folder = try store.mediaFolder(writingId: writingID, moduleId: newWritingModuleID)
+        try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
+        for (name, pending) in files {
+            guard case .copied(let source) = pending else { return false }
+            let target = folder.appendingPathComponent(name)
+            if source.standardizedFileURL.path != target.standardizedFileURL.path {
+                do {
+                    try fileManager.moveItem(at: source, to: target)
+                } catch CocoaError.fileWriteFileExists {
+                    // Conversion may already have copied this attachment.
+                    if fileManager.contentsEqual(atPath: source.path, andPath: target.path) {
+                        try fileManager.removeItem(at: source)
+                    } else {
+                        // Case or Unicode twins can share this directory.
+                        pendingMedia[key]?[name] = .collision
+                        return false
+                    }
+                }
+            }
+            // From here core owns cleanup if the save is refused.
+            pendingMedia[key]?[name] = nil
+        }
+        return true
+    }
+
+    func removePendingMedia(writingID: String, filename: String) throws -> Bool {
+        let key = LampExactID(writingID)
+        guard let pending = pendingMedia[key]?[filename] else { return false }
+        if case .copied(let file) = pending, fileManager.fileExists(atPath: file.path) {
+            try fileManager.removeItem(at: file)
+        }
+        pendingMedia[key]?[filename] = nil
+        return true
     }
 
     func removeImportedMedia(writingID: String, filename: String) throws {

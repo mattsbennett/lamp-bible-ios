@@ -18008,7 +18008,8 @@ final class WritingConditionalSaveTests: XCTestCase {
             title: "Imported", content: "From a file.",
             lastModified: Date(timeIntervalSince1970: Double(stamp) / 1_000)
         )
-        XCTAssertNotNil(try store.saveImportedWriting(writing, expecting: nil))
+        let imported = try await store.saveImportedWriting(writing, expecting: nil)
+        XCTAssertNotNil(imported)
         XCTAssertEqual(try ledgerEntry(id)?.presentSince, stamp)
         try assertRecordedAsItself(id, second: Int(stamp / 1_000))
     }
@@ -18024,7 +18025,8 @@ final class WritingConditionalSaveTests: XCTestCase {
             title: "Imported", content: "From a file.",
             lastModified: Date(timeIntervalSince1970: 100_000_000_000_000_000)
         )
-        XCTAssertNotNil(try store.saveImportedWriting(writing, expecting: nil))
+        let imported = try await store.saveImportedWriting(writing, expecting: nil)
+        XCTAssertNotNil(imported)
         XCTAssertEqual(try ledgerEntry(id)?.presentSince, 9_000_000_000_000_000_000)
     }
 

@@ -370,10 +370,10 @@ struct DeckLibraryView: View {
 
     @concurrent nonisolated static func listing(
         _ decks: PresentationDeckStorage, store: WritingStore
-    ) async -> (entries: [PresentationDeckEntry], titles: [String: String]?) {
+    ) async -> (entries: [PresentationDeckEntry], titles: WritingStore.Titles?) {
         let titles = try? await store.titles()
         // Unable to read the writings, list every deck rather than hide one.
-        let entries = titles.map { decks.listedEntries(writingIDs: Set($0.keys)) } ?? decks.entries()
+        let entries = titles.map { names in decks.listedEntries { names[$0] != nil } } ?? decks.entries()
         return (entries, titles)
     }
 
@@ -389,7 +389,7 @@ struct DeckLibraryView: View {
             // Dated by the file date the listing already read.
             let shelf = LampPresentationShelf(decks: entries.map { entry in
                 LampPresentationShelf.Deck(entry.deck, modified: entry.modifiedAt ?? .distantPast) {
-                    titles?[$0.uppercased()]
+                    titles?[$0]
                 }
             })
             // Which synced decks have videos or clips, whether they're asked

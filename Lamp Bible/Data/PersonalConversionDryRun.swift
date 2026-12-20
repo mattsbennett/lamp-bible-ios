@@ -34,7 +34,7 @@ struct PersonalConversionDryRun {
         // Count writings once per transformation, even if several fields trim.
         var trimmed = 0
         var unwrapped = 0
-        // Core would show these twice, as a preamble and a numbered list.
+        // Definitions kept in Markdown alone.
         var markdownFootnotes = 0
         var flattenedFootnotes = 0
         var richSummary = 0
@@ -47,7 +47,7 @@ struct PersonalConversionDryRun {
             if count > 0 { differences[difference, default: 0] += count }
         }
 
-        var losses: Int { flattenedFootnotes + richSummary + markdownFootnotes }
+        var losses: Int { flattenedFootnotes + richSummary }
 
         // Only names from the local archive schemas, never their values.
         var columns: String {
@@ -76,7 +76,7 @@ struct PersonalConversionDryRun {
         mutating func refuseLosses() {
             add(.notKept, losses)
             if richSummary > 0 { differingColumns.insert("summary_json") }
-            if flattenedFootnotes + markdownFootnotes > 0 { differingColumns.insert("footnotes_json") }
+            if flattenedFootnotes > 0 { differingColumns.insert("footnotes_json") }
         }
 
         func fields(for kind: ModuleType) -> String {
@@ -612,6 +612,40 @@ struct PersonalConversion {
         }
     }
 
+    // Conflict copies bypass the writer that clears redundant fields.
+    // Keep the backup and comparison rows untouched.
+    private func writingFileForImport(_ file: URL, unpacked: URL) throws -> URL {
+        let ids = try readOnly(unpacked) { db in
+            let rows = try Row.fetchCursor(db, sql: """
+                SELECT id, content_json, footnotes_json FROM devotional_entries WHERE footnotes_json IS NOT NULL
+                """)
+            var ids: [String] = []
+            while let row = try rows.next() {
+                try Task.checkCancellation()
+                if LampPersonalWritingFile.Row.footnotesRepeatBody(row["footnotes_json"], content: row["content_json"]) {
+                    ids.append(row["id"])
+                }
+            }
+            return ids
+        }
+        guard !ids.isEmpty else { return file }
+        let scratch = unpacked.appendingPathExtension("projected")
+        let archive = scratch.appendingPathExtension("lamp")
+        try FileManager.default.copyItem(at: unpacked, to: scratch)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let queue = try DatabaseQueue(path: scratch.path)
+        try queue.write { db in
+            let clear = try db.makeStatement(sql: "UPDATE devotional_entries SET footnotes_json = NULL WHERE id = ?")
+            for id in ids {
+                try Task.checkCancellation()
+                try clear.execute(arguments: [id])
+            }
+        }
+        try queue.close()
+        try LampZlib.compress(fileAt: scratch, to: archive)
+        return archive
+    }
+
     private func stage(_ export: inout Export, in library: LampLibrary, history: ImportHistory) async throws {
         let module = export.module
         for picture in export.pictures {
@@ -645,7 +679,9 @@ struct PersonalConversion {
         }
         if let cloud = export.cloud {
             try Task.checkCancellation()
-            let answer = try await library.setAsideSyncConflicts(from: cloud.file)
+            let other = module.type == .devotional
+                ? try writingFileForImport(cloud.file, unpacked: cloud.before) : cloud.file
+            let answer = try await library.setAsideSyncConflicts(from: other)
             export.cloud?.setAside = Set(answer.setAside.map(LampExactID.init))
             export.result.add(.notHeld, answer.notHeld.count)
             export.result.add(.alreadyMatching, answer.alreadyMatching.count)
@@ -1066,23 +1102,6 @@ extension PersonalConversion {
         }
     }
 
-    // Saving Markdown rebuilds the array. Require the same IDs, order,
-    // words and formatting, not just matching plain text.
-    static func markdownRebuildsFootnotes(_ stored: String, from content: String) -> Bool {
-        guard !LampPortableDevotionalContent.isStructured(content),
-              let notes = MarkdownDevotionalConverter.parseFootnotes(from: content),
-              let rebuilt = StoredJSON.string(notes), let expected = canonicalJSON(rebuilt),
-              expected == canonicalJSON(stored) else { return false }
-
-        // Core reads stricter definitions and numbers them in reference order.
-        let numbered = LampDevotionalFootnotes.numbered(content: content, footnotes: nil).footnotes
-        guard numbered.count == notes.count else { return false }
-        var byLabel = Dictionary(uniqueKeysWithValues: numbered.map { (LampExactID($0.label), $0.content) })
-        return notes.allSatisfy {
-            LampExactID.same(byLabel.removeValue(forKey: LampExactID($0.id)), $0.plainText)
-        }
-    }
-
     // Only project the columns whose encodings differ. A full round trip
     // through LampDevotional would also erase the very losses we look for.
     private static func writingValues(_ old: Row, result: inout Result) throws -> [String: DatabaseValue] {
@@ -1113,6 +1132,7 @@ extension PersonalConversion {
             "tags": tags.databaseValue,
             "key_scriptures_json": (row.keyScripturesJSON ?? "[]").databaseValue
         ]
+        let repeated = row.footnotesRepeatBody
         // Only a single unannotated paragraph is a Markdown wrapper.
         if let text = LampPortableDevotionalMedia.plainMarkdown(from: row.contentJSON) {
             result.unwrapped += 1
@@ -1126,12 +1146,26 @@ extension PersonalConversion {
             guard let json else { return nil }
             return try? JSONSerialization.jsonObject(with: Data(json.utf8), options: .fragmentsAllowed)
         }
+        func hasMarkup(_ value: Any?) -> Bool {
+            guard let object = value as? [String: Any] else { return false }
+            return ["annotations", "footnote_refs"].contains {
+                (object[$0] as? [Any])?.isEmpty == false
+            }
+        }
+        var flattenedFootnotes = false
+        if repeated {
+            // Core can rebuild the words, but not spans or references on them.
+            flattenedFootnotes = (decoded(row.footnotesJSON) as? [Any])?.contains { note in
+                hasMarkup((note as? [String: Any])?["content"] ?? note)
+            } == true
+            row.footnotesJSON = nil
+            if !flattenedFootnotes { result.markdownFootnotes += 1 }
+        }
         let summary = decoded(row.summaryJSON)
         let footnotes = decoded(row.footnotesJSON)
         let structuredSummary = summary as? [String: Any]
         let definitions = footnotes as? [Any]
         var richSummary = false
-        var flattenedFootnotes = false
         if let text = summary as? String { row.summaryJSON = try LampPersonalFile.jsonFragment(trimmed(text)) }
         if let text = footnotes as? String { row.footnotesJSON = try LampPersonalFile.jsonFragment(trimmed(text)) }
         if structuredSummary != nil || definitions != nil {
@@ -1140,27 +1174,21 @@ extension PersonalConversion {
             let writing = LampPersonalWritingFile.writing(from: row)
             if let object = structuredSummary {
                 _ = trimmed(object["text"] as? String)
-                richSummary = ["annotations", "footnote_refs"].contains {
-                    (object[$0] as? [Any])?.isEmpty == false
-                }
+                richSummary = hasMarkup(object)
                 if richSummary { result.richSummary += 1 }
                 row.summaryJSON = try LampPersonalFile.jsonFragment(writing.summary)
             }
-            if let definitions, !definitions.isEmpty, let stored = row.footnotesJSON {
+            if let definitions, !definitions.isEmpty {
                 for note in definitions {
                     if didTrim { break }
                     let content = (note as? [String: Any])?["content"] ?? note
                     _ = trimmed(content as? String ?? (content as? [String: Any])?["text"] as? String)
                 }
-                if markdownRebuildsFootnotes(stored, from: row.contentJSON) {
-                    result.markdownFootnotes += 1
-                } else {
-                    flattenedFootnotes = true
-                    result.flattenedFootnotes += 1
-                }
+                flattenedFootnotes = true
             }
             if definitions != nil { row.footnotesJSON = try LampPersonalFile.jsonFragment(writing.footnotes) }
         }
+        if flattenedFootnotes { result.flattenedFootnotes += 1 }
         if didTrim { result.trimmed += 1 }
         values["summary_json"] = row.summaryJSON.databaseValue
         values["footnotes_json"] = row.footnotesJSON.databaseValue
@@ -1168,7 +1196,7 @@ extension PersonalConversion {
         // Compare the full rebuild, but count only search changes due to
         // lost structure, even when the same writing also lost a wrapper.
         guard didTrim || row.title != entry.title || values["content_json"] != nil
-            || structuredSummary != nil || definitions != nil
+            || structuredSummary != nil || definitions != nil || repeated
         else { return values }
         let search = DevotionalEntry(row: row).searchText
         values["search_text"] = search.databaseValue
@@ -1235,14 +1263,50 @@ extension PersonalConversion {
                     if !markdown, let left = canonicalJSON(a), let right = canonicalJSON(b), left == right { continue }
                 }
             } else if lhs == rhs { continue }
+            if writing, name == "footnotes_json", try sameFootnotes(old, new, projected: lhs) { continue }
             result.add(name.hasSuffix("_json") ? .json : .column)
             result.differingColumns.insert(name)
         }
+    }
+
+    // The writer respects blocks. Comparison ignores them, since either
+    // copy may omit formatting while retaining the same definitions.
+    private static func sameFootnotes(_ old: Row, _ new: Row, projected: DatabaseValue) throws -> Bool {
+        func copy(_ row: Row) throws -> LampDevotional {
+            let entry = try DevotionalEntry(row: row)
+            return LampPersonalWritingFile.writing(from: entry.writingFileRow(moduleID: entry.moduleId))
+        }
+        func emptyOrRepeated(_ writing: LampDevotional) -> Bool {
+            writing.footnotes?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
+                || LampDevotionalFootnotes.fieldRepeatsBody(
+                    footnotes: writing.footnotes, content: writing.content, contentJSON: nil
+                )
+        }
+        let left = try copy(old), right = try copy(new)
+        // A malformed field that failed to decode is still a conversion loss.
+        if left.footnotes == nil && projected != .null { return false }
+        if right.footnotes == nil && (new["footnotes_json"] as String?) != nil { return false }
+        return LampExactID.same(left.footnotes, right.footnotes) || (emptyOrRepeated(left) && emptyOrRepeated(right))
     }
 
     private static func canonicalJSON(_ text: String) -> Data? {
         guard let value = try? JSONSerialization.jsonObject(with: Data(text.utf8), options: .fragmentsAllowed)
         else { return nil }
         return try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed, .sortedKeys])
+    }
+}
+
+extension LampPersonalWritingFile.Row {
+    var footnotesRepeatBody: Bool {
+        Self.footnotesRepeatBody(footnotesJSON, content: contentJSON)
+    }
+
+    static func footnotesRepeatBody(_ field: String?, content: String) -> Bool {
+        guard let field else { return false }
+        let body = LampPortableDevotionalContent.plainText(from: content) ?? content
+        return LampDevotionalFootnotes.fieldRepeatsBody(
+            footnotesJSON: field, content: body,
+            contentJSON: LampPortableDevotionalContent.isStructured(content) ? content : nil
+        )
     }
 }

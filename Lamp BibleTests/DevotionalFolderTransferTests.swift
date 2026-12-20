@@ -83,7 +83,10 @@ final class DevotionalFolderTransferTests: XCTestCase {
         XCTAssertEqual(result.imported.map(\.kind), [.writing])
         XCTAssertTrue(result.undo.decks.isEmpty)
         XCTAssertEqual(try storedEntries().map(\.title), ["Watch"])
-        XCTAssertThrowsError(try store.saveImportedDeck(deck, assets: [:], expecting: nil)) { error in
+        do {
+            _ = try await store.saveImportedDeck(deck, assets: [:], expecting: nil)
+            XCTFail("The phone imported a deck")
+        } catch {
             XCTAssertEqual(error.localizedDescription, "Decks are imported on the Mac.")
         }
     }

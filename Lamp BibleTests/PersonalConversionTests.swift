@@ -13,7 +13,7 @@ final class PersonalConversionTests: XCTestCase {
 
     private func personal() throws -> ModuleDatabase {
         let (store, _) = try UserModulesFixture.personal(in: self)
-        // The real move refuses even a plain footnote array until writing can keep it.
+        // The fixture has a footnote array without matching body definitions.
         try store.write { try $0.execute(sql: "UPDATE devotional_entries SET footnotes_json = NULL") }
         return store
     }
@@ -290,9 +290,11 @@ final class PersonalConversionTests: XCTestCase {
         for (id, path) in files {
             let module = Module(id: id, type: .devotional, name: id, filePath: id + ".lamp", isEditable: true)
             try store.saveModule(module)
-            _ = try store.saveNewDevotionalEntry(DevotionalEntry(
-                id: "entry-" + id, moduleId: id, title: "Evening", content: "Read John."
-            ))
+            var entry = DevotionalEntry(
+                id: "entry-" + id, moduleId: id, title: "Evening", content: "Read.[^a]\n[^a]: First"
+            )
+            entry.footnotesJson = #"[{"id":"1","content":"First"}]"#
+            _ = try store.saveNewDevotionalEntry(entry)
             let digest = try LibrarySyncPass.digest(exporter.exportDevotionalModuleToSQLite(module))
             try store.write { db in
                 try SyncFileRecord(source: UserModulesFixture.otherSource, path: path, uploadedDigest: digest,
@@ -363,15 +365,142 @@ final class PersonalConversionTests: XCTestCase {
         try await verify(reopened, kind: .notes)
     }
 
+    private func repeatedFootnotes(_ store: ModuleDatabase) throws {
+        try store.write {
+            try $0.execute(sql: """
+                UPDATE devotional_entries SET content_json = 'Read.[^a][^b]' || char(10) ||
+                    '[^a]: First' || char(10) || '[^b]: Second',
+                    footnotes_json = '[{"id":"1","content":"First"},{"id":"2","content":"Second"}]'
+                WHERE id = 'evening'
+                """)
+        }
+    }
+
+    func testEditableWritingWithRepeatedFootnotesKeepsUploadedAgreement() async throws {
+        for matches in [true, false] {
+            let store = try UserModulesFixture.empty(in: self)
+            let module = Module(id: "journal", type: .devotional, name: "Journal", filePath: "journal.lamp", isEditable: true)
+            try store.saveModule(module)
+            let ids = ["wrapped", "plain", "Café", "Cafe\u{301}"]
+            for id in ids {
+                var entry = DevotionalEntry(id: id, moduleId: module.id, title: id, content: "Read John.")
+                if id == "wrapped" || id == "plain" {
+                    let body = "Read.[^a]\n[^a]: First"
+                    entry.contentJson = id == "plain" ? body : #"[{"type":"paragraph","content":{"text":"Read.[^a]\n[^a]: First"}}]"#
+                    entry.footnotesJson = #"[{"id":"a","content":"First"}]"#
+                }
+                _ = try store.saveNewDevotionalEntry(entry)
+            }
+            let bytes = try ModuleSyncManager.forPass(in: store).exportDevotionalModuleToSQLite(module)
+            let digest = LibrarySyncPass.digest(bytes)
+            try store.write {
+                try SyncFileRecord(source: UserModulesFixture.source, path: "Writing/journal.lamp",
+                                   uploadedDigest: matches ? digest : "different", updatedAt: 1).save($0)
+            }
+            await job(store, .devotional).run(nil)
+            XCTAssertTrue(store.isClaimed(.devotional))
+            let library = store.phone.library
+            let agreed = try await library.agreedItems(moduleID: module.id)
+            if matches {
+                XCTAssertEqual(agreed?.digest, digest)
+                for id in ids { XCTAssertNotNil(agreed?.seconds[LampExactID(id)], id) }
+            } else {
+                XCTAssertNil(agreed)
+            }
+            for id in ["wrapped", "plain"] {
+                let writing = try await library.heldWriting(id: id)
+                XCTAssertNil(try XCTUnwrap(writing).footnotes)
+            }
+        }
+    }
+
+    func testBodyFootnotesStageOnceForWritingAndConflictAndStayInBackup() async throws {
+        let store = try personal()
+        try repeatedFootnotes(store)
+        try store.write {
+            try $0.execute(sql: """
+                UPDATE devotional_entries SET content_json = json_array(json_object(
+                    'type', 'paragraph', 'content', json_object('text', content_json))) WHERE id = 'evening'
+                """)
+        }
+        try writingConflict(store) { $0.markdownContent = "Other.[^a][^b]\n[^a]: First\n[^b]: Second" }
+        let library = store.phone.library
+        let move = PersonalConversion(database: store, library: library)
+        var conversion = job(store, .devotional)
+        var scratch: URL?
+        conversion.copyBackup = { source, target in
+            scratch = source.deletingLastPathComponent()
+            try self.fm.copyItem(at: source, to: target)
+        }
+        func fields(_ directory: URL) throws -> [Bool] {
+            let files = try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            return try files.filter { $0.pathExtension == "lamp" }.compactMap { file in
+                let db = store.documentsURL.appendingPathComponent(UUID().uuidString)
+                try LampZlib.decompress(fileAt: file, to: db, maximumBytes: LampZlib.largestModule)
+                defer { try? fm.removeItem(at: db) }
+                return try move.readOnly(db) {
+                    try Bool.fetchOne($0, sql: "SELECT footnotes_json IS NULL FROM devotional_entries WHERE id = 'evening'")
+                }
+            }
+        }
+        conversion.hook = { step in
+            if step == .personalStaged {
+                // Only the conflict copy bypasses core's writer.
+                XCTAssertEqual(try fields(XCTUnwrap(scratch)), [true])
+            }
+        }
+        await conversion.run(nil)
+        XCTAssertTrue(store.isClaimed(.devotional))
+        XCTAssertEqual(try fields(XCTUnwrap(backups(store, .devotional).first)), [false, false])
+        let pairs = try await library.pendingSyncConflictPairs(kind: .devotional)
+        guard case let .devotional(here, other) = pairs.first?.copies else { return XCTFail("Missing conflict") }
+        for writing in [here, other] {
+            XCTAssertNil(writing.footnotes)
+            let read = try XCTUnwrap(WritingStore.entry(writing).toDevotional())
+            XCTAssertEqual(read.footnotes?.map(\.plainText), ["First", "Second"])
+            XCTAssertEqual(read.footnotes?.map(\.id), ["a", "b"])
+        }
+    }
+
+    func testCompareProjectsOnlyMatchingBodyFootnotes() async throws {
+        let store = try personal()
+        try repeatedFootnotes(store)
+        let reader = try ModuleDatabase(readOnlyAt: store.fileURL)
+        let reports = try PersonalConversionPreflight.read(reader, source: nil).filter { $0.kind == .devotional }
+        var dry = PersonalConversionDryRun(database: reader, reports: reports, temporaryDirectory: store.documentsURL)
+        let equal = await dry.run { _ in }
+        XCTAssertEqual(equal.first?.total.differences, [:])
+        XCTAssertEqual(equal.first?.total.markdownFootnotes, 1)
+        dry.afterStage = { _, root in
+            let db = try DatabaseQueue(path: root.appendingPathComponent("UserData.sqlite").path)
+            try await db.write {
+                try $0.execute(sql: "UPDATE personal_devotionals SET footnotes = 'Changed' WHERE id = 'evening'")
+            }
+            try db.close()
+        }
+        let changed = await dry.run { _ in }
+        XCTAssertTrue(changed.first?.total.differingColumns.contains("footnotes_json") == true)
+    }
+
+    func testUnmatchedFootnoteWordsOrderAndCountBlockWriting() async throws {
+        for field in ["First|Changed", "Second|First", "First"] {
+            let store = try personal()
+            try repeatedFootnotes(store)
+            let notes = field.split(separator: "|").enumerated().map { ["id": String($0.offset), "content": String($0.element)] }
+            let json = try XCTUnwrap(StoredJSON.string(notes))
+            try store.write {
+                try $0.execute(sql: "UPDATE devotional_entries SET footnotes_json = ? WHERE id = 'evening'", arguments: [json])
+            }
+            try await refusal(store, .devotional, fields: ["flattenedFootnotes=1", "notKept=1", "columns=footnotes_json"])
+        }
+    }
+
     func testWritingLossBlocksOnlyTheRealMove() async throws {
         let annotated = #"{"text":"Read.","annotations":[{"type":"italic","start":0,"end":4}]}"#
         let cases = [
             ("flattenedFootnotes", "footnotes_json = '[{\"id\":\"1\",\"content\":\(annotated)}]'"),
-            ("richSummary", "summary_json = '\(annotated)'"),
-            ("markdownFootnotes", """
-                content_json = 'Read.[^1]' || char(10) || '[^1]: See John 1.',
-                footnotes_json = '[{"id":"1","content":"See John 1."}]'
-                """)
+            ("flattenedFootnotes", "content_json = '[^1]: Read.', footnotes_json = '[{\"id\":\"1\",\"content\":\(annotated)}]'"),
+            ("richSummary", "summary_json = '\(annotated)'")
         ]
         for (field, assignment) in cases {
             let store = try personal()
@@ -517,11 +646,7 @@ final class PersonalConversionTests: XCTestCase {
         let cases: [(String, String, (inout Devotional) -> Void)] = [
             ("richSummary", "summary_json", { $0.summary = .annotated(rich) }),
             ("flattenedFootnotes", "footnotes_json", { $0.footnotes = [.init(id: "1", content: .plain("Read."))] }),
-            ("flattenedFootnotes", "footnotes_json", { $0.footnotes = [.init(id: "1", content: .annotated(rich))] }),
-            ("markdownFootnotes", "footnotes_json", {
-                $0.markdownContent = "Read.[^1]\n[^1]: See John 1."
-                $0.footnotes = [.init(id: "1", content: .plain("See John 1."))]
-            })
+            ("flattenedFootnotes", "footnotes_json", { $0.footnotes = [.init(id: "1", content: .annotated(rich))] })
         ]
         func journal(_ store: ModuleDatabase) async throws -> PersonalConversionDryRun.Result {
             let reader = try ModuleDatabase(readOnlyAt: store.fileURL)

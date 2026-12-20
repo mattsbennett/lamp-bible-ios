@@ -100,7 +100,8 @@ final class PersonalWriteClaimTests: XCTestCase {
         let (store, _) = try UserModulesFixture.personal(in: self)
         let manager = ModuleSyncManager(database: store)
         await manager.initialConflictLoad?.value
-        let importer = try await WritingStore(database: store, manager: manager).importStore(newWritingsInto: "journal")
+        let adapter = try await WritingStore(database: store, manager: manager).importStore(newWritingsInto: "journal")
+        let importer = try XCTUnwrap(adapter.legacy)
         let writing = try XCTUnwrap(importer.importableWritings().first { $0.id == "evening" })
         var entry = try XCTUnwrap(store.getDevotionalEntry(id: "evening"))
         let second = try XCTUnwrap(entry.lastModified)

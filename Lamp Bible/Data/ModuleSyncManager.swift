@@ -195,6 +195,14 @@ class ModuleSyncManager: ObservableObject {
     /// Module ID for pending note conflicts
     @Published var conflictModuleId: String? = nil
 
+    var writingConflictError: String? {
+        let messages = pendingDevotionalConflicts.compactMap { pair -> String? in
+            guard let refusal = pair.refusal else { return nil }
+            return pendingDevotionalConflicts.count == 1 ? refusal : "“\(pair.title)” — \(refusal)"
+        }
+        return messages.isEmpty ? nil : messages.joined(separator: "\n")
+    }
+
     /// Pending devotional conflicts that need user resolution
     @Published var pendingDevotionalConflicts: [DevotionalConflict] = []
 
@@ -290,7 +298,19 @@ class ModuleSyncManager: ObservableObject {
             if case .success(let list) = devotionals {
                 self.devotionalConflictModuleId = list?.moduleId
                 let hidden = list.flatMap { resolvingWritings[LampExactID($0.moduleId)] }
-                self.pendingDevotionalConflicts = list?.conflicts.filter { hidden?.contains(LampExactID($0.id)) != true } ?? []
+                var visible = list?.conflicts.filter { hidden?.contains(LampExactID($0.id)) != true } ?? []
+                // Each queued choice reloads the list. Retain refusals only
+                // for the same pair, never for a replacement under its ID.
+                var refused: [LampExactID: DevotionalConflict] = [:]
+                for pair in self.pendingDevotionalConflicts where pair.refusal != nil {
+                    if let id = pair.libraryID { refused[LampExactID(id)] = pair }
+                }
+                for index in visible.indices {
+                    guard let id = visible[index].libraryID, let prior = refused[LampExactID(id)],
+                          prior.libraryCopies == visible[index].libraryCopies else { continue }
+                    visible[index].refusal = prior.refusal
+                }
+                self.pendingDevotionalConflicts = visible
             }
             if !restoredConflicts { restoredConflicts = true }
         }
@@ -2315,7 +2335,8 @@ class ModuleSyncManager: ObservableObject {
     func resolveOldWritingConflict(
         _ conflict: DevotionalConflict, in moduleId: String, keeping choice: DevotionalConflictResolution
     ) throws -> Bool {
-        try database.writePersonal(.devotional) { db in
+        guard choice != .dismiss else { return false }
+        return try database.writePersonal(.devotional) { db in
             guard let payload = try Data.fetchOne(db, sql: """
                 SELECT payload FROM sync_pending_module_conflicts
                 WHERE module_id = ? AND type = ? AND entry_key = ?
@@ -2347,9 +2368,15 @@ class ModuleSyncManager: ObservableObject {
 
         enqueueConflictWork { [self] in
             var last: Bool?
+            var refusal: String?
             do {
-                last = try await writingStore.resolve(conflict, in: moduleId, keeping: resolution)
+                // Resolve All hides queued choices before writing any of them.
+                let lastShown = pendingDevotionalConflicts.isEmpty && resolvingWritings[module]?.count == 1
+                last = try await writingStore.resolve(
+                    conflict, in: moduleId, keeping: resolution, lastShown: lastShown
+                )
             } catch {
+                if conflict.libraryID != nil { refusal = error.localizedDescription }
                 print("[DevotionalSync] Failed to resolve conflict: \(error)")
             }
             resolvingWritings[module]?.remove(key)
@@ -2366,6 +2393,11 @@ class ModuleSyncManager: ObservableObject {
                     pendingDevotionalConflicts.insert(conflict, at: place ?? pendingDevotionalConflicts.endIndex)
                 }
                 print("[DevotionalSync] Failed to reload conflicts: \(error)")
+            }
+            if let refusal, let index = pendingDevotionalConflicts.firstIndex(where: {
+                LampExactID.same($0.libraryID, conflict.libraryID) && $0.libraryCopies == conflict.libraryCopies
+            }) {
+                pendingDevotionalConflicts[index].refusal = refusal
             }
             if last == true {
                 do { try await writingStore.publish(moduleId: moduleId) }
@@ -2393,6 +2425,8 @@ class ModuleSyncManager: ObservableObject {
         let bothCopies = [conflict.localEntry.meta.lastModified, conflict.cloudEntry.meta.lastModified]
             .compactMap { $0 }.max()
         switch resolution {
+        case .dismiss:
+            return
         case .keepLocal:
             guard let entry = try DevotionalEntry.fetchOne(db, key: conflict.id) else {
                 throw ModuleSyncError.moduleNotFound(conflict.id)

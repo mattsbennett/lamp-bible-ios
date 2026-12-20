@@ -1029,6 +1029,20 @@ struct DevotionalConflict: Codable, Identifiable {
     let id: String
     let localEntry: Devotional
     let cloudEntry: Devotional
+    var libraryID: String?
+    var libraryCopies: LampSyncConflictCopies?
+    var refusal: String?
+
+    // The old sheet uses the entry ID. A library list can include two
+    // byte-distinct IDs that Swift would treat as the same row.
+    var listID: AnyHashable {
+        if let libraryID { return LampExactID(libraryID) }
+        return id
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, localEntry, cloudEntry
+    }
 
     var localDate: Date? {
         guard let ts = localEntry.meta.lastModified else { return nil }
@@ -1057,6 +1071,7 @@ struct DevotionalSyncMergeResult {
 // MARK: - Conflict Resolution
 
 enum DevotionalConflictResolution {
+    case dismiss
     case keepLocal
     case keepCloud
     case keepBoth

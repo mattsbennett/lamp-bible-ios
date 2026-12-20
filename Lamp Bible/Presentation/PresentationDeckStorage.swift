@@ -38,10 +38,10 @@ struct PresentationDeckEntry: Identifiable, Sendable {
     /// that has gone, or a starter nobody wrote in. A Mac keeps both until
     /// someone deletes them there. A deck kept on this device is the user's
     /// own, whatever it links to.
-    func isLeftover(writingIDs: Set<String>) -> Bool {
+    func isLeftover(hasWriting: (String) -> Bool) -> Bool {
         guard origin == .synced else { return false }
         if let linkedWritingID {
-            return !writingIDs.contains(linkedWritingID.uppercased())
+            return !hasWriting(linkedWritingID)
         }
         return deck.isUnwrittenStarter
     }
@@ -125,11 +125,11 @@ struct PresentationDeckStorage: Sendable {
         }
     }
 
-    /// The decks to list, given the capitalised ID of every writing held here:
+    /// The decks to list, given the writings held here, include
     /// all but the leftovers. Those stay stored, since this device can't remove
     /// a published deck and the next pull would bring it back.
-    func listedEntries(writingIDs: Set<String>) -> [PresentationDeckEntry] {
-        entries().filter { !$0.isLeftover(writingIDs: writingIDs) }
+    func listedEntries(hasWriting: (String) -> Bool) -> [PresentationDeckEntry] {
+        entries().filter { !$0.isLeftover(hasWriting: hasWriting) }
     }
 
     /// The decks made from one writing, so the writing can offer them.

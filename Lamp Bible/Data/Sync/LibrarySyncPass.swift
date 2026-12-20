@@ -1558,7 +1558,9 @@ actor PhonePassLibrary: LampSyncPassLibrary {
                 for: library.personalDevotionals(), remoteModuleID: id,
                 inLibraryAt: library.rootURL, members: members
             )
-            pictures.candidates += try await installedWritingPictures(members)
+            pictures.candidates += try await side.installedWritingPictures(
+                claimedBy: members, installed: library.installedModules(), collections: collections
+            )
         } else {
             pictures = try await LampSyncLocalFiles.noteMedia(
                 for: library.personalNotesWithMedia(), remoteModuleID: id,
@@ -1622,30 +1624,6 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         }
         heldModules[path] = (type, id)
         gathered.local += archives.files + described.files + media.files
-    }
-
-    // W7: mirror LampSyncLibraryPass until core exposes this on the side.
-    // Installed modules share the editable folders. Only answer for existing
-    // server members, and never for an ID shadowed by an editable module.
-    private func installedWritingPictures(_ members: Set<String>) async throws -> [LampSyncLocalFiles.Candidate] {
-        let library = database.phone.library
-        let installed = Set(try await library.installedModules().filter { $0.kind == .devotional }.map { LampExactID($0.id) })
-        guard !installed.isEmpty else { return [] }
-        let editable = Set(try await library.editableModules().map { LampBookMediaFiles.fileSystemKey($0.id) })
-        let owners = Set(members.compactMap { path -> LampExactID? in
-            guard LampSyncFolderLayout.kind(of: path) == .devotionalMedia,
-                  let id = LampSyncFolderLayout.remoteModuleID(of: path),
-                  !LampExactID.same(id, LampSyncLocalDeletion.writingCollectionID),
-                  installed.contains(LampExactID(id)), !editable.contains(LampBookMediaFiles.fileSystemKey(id))
-            else { return nil }
-            return LampExactID(id)
-        })
-        return try owners.sorted().flatMap { owner -> [LampSyncLocalFiles.Candidate] in
-            try Task.checkCancellation()
-            return LampSyncDevotionalMedia.filesOnDisk(
-                scope: .devotional, moduleID: owner.string, satisfying: members, in: library.rootURL
-            ).map { .init(path: $0.remotePath, kind: .devotionalMedia, url: $0.localURL) }
-        }
     }
 
     private(set) var personalWorkFailed = false

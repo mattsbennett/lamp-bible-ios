@@ -293,20 +293,36 @@ final class PersonalConversionDryRunTests: XCTestCase {
         let total = try XCTUnwrap(reports.first?.total)
         XCTAssertEqual(total.differences, [:])
         XCTAssertEqual(total.trimmed, 1)
-        XCTAssertEqual(total.markdownFootnotes, 1)
-        XCTAssertEqual(total.flattenedFootnotes, 1)
+        XCTAssertEqual(total.markdownFootnotes, 2)
+        XCTAssertEqual(total.flattenedFootnotes, 0)
         XCTAssertEqual(total.richSummary, 1)
         XCTAssertEqual(total.searchTextChanged, 1)
-        XCTAssertTrue(lines.first?.publicText.contains(" markdownFootnotes=1 ") == true)
+        XCTAssertTrue(lines.first?.publicText.contains(" markdownFootnotes=2 ") == true)
     }
 
-    func testMarkdownFootnotesMustMatchBothReadersExactly() async throws {
+    func testRepeatedFootnoteWordsCannotRecoverAnnotations() async throws {
+        let store = try settled()
+        try store.write { db in
+            try db.execute(sql: """
+                UPDATE devotional_entries SET content_json = '[^1]: See John 1.',
+                    footnotes_json = '[{"id":"1","content":{"text":"See John 1.","annotations":[{"type":"italic","start":0,"end":3}]}}]'
+                WHERE id = 'Café'
+                """)
+        }
+        let reports = await (try diagnostic(store, kind: .devotional)).run { _ in }
+        let total = try XCTUnwrap(reports.first?.total)
+        XCTAssertEqual(total.differences, [:])
+        XCTAssertEqual(total.flattenedFootnotes, 1)
+        XCTAssertEqual(total.losses, 1)
+    }
+
+    func testMarkdownFootnotesNeedDefinitionsWithMatchingWords() async throws {
         let store = try settled()
         let cases = [
             ("[^two words]: Note", "two words", "Note"),
             ("Prose [^1]: Note", "1", "Note"),
             ("[^1]:\nNote", "1", "Note"),
-            ("[^1]: Note", "1", " Note ")
+            ("[^1]: Note", "1", "Other")
         ]
         for (body, id, text) in cases {
             let stored = try XCTUnwrap(StoredJSON.string([["id": id, "content": text]]))
@@ -398,6 +414,34 @@ final class PersonalConversionDryRunTests: XCTestCase {
         try await check([.column: 1, .json: 1], kind: .devotional, sql: """
             UPDATE personal_devotionals SET tags_json = '[]', key_scriptures_json = '[]' WHERE id = 'Café'
             """)
+    }
+
+    func testFootnotesCompareAgainstEachCopysPlainText() async throws {
+        for (field, differs) in [("First", false), ("Second", false), ("Other", true)] {
+            let store = try settled()
+            try store.write { db in
+                try db.execute(sql: """
+                    UPDATE devotional_entries SET content_json = '[{"type":"heading","text":"[^a]: First"}]',
+                        footnotes_json = '"First"' WHERE id = 'Café'
+                    """)
+            }
+            var run = try diagnostic(store, kind: .devotional)
+            run.afterStage = { _, root in
+                let queue = try DatabaseQueue(path: root.appendingPathComponent("UserData.sqlite").path)
+                try await queue.write { db in
+                    try db.execute(sql: """
+                        UPDATE personal_devotionals SET content = '[^a]: Second',
+                            content_json = '[{"type":"heading","text":"[^a]: Second"}]', footnotes = ?
+                        WHERE id = 'Café'
+                        """, arguments: [field])
+                }
+                try queue.close()
+            }
+            let reports = await run.run { _ in }
+            let columns = try XCTUnwrap(reports.first?.total.differingColumns)
+            XCTAssertTrue(columns.contains("content_json"))
+            XCTAssertEqual(columns.contains("footnotes_json"), differs, field)
+        }
     }
 
     func testChangedWritingTextStillMatters() async throws {

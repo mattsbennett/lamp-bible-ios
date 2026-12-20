@@ -161,6 +161,20 @@ final class XcodeProjectSourcesTests: XCTestCase {
         }
     }
 
+    // Loading whole rows gives the same values on a small fixture. Pin
+    // the narrow reads too, so that regression cannot hide behind them.
+    func testWritingRevisionUsesOnlyTheHeldSecond() throws {
+        let file = repositoryRoot.appendingPathComponent("Lamp Bible/Data/WritingStore.swift")
+        let code = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
+        XCTAssertEqual(try capture(#"library\.heldWritingSavedAt\s*\("#, in: code).count, 1)
+    }
+
+    func testWritingTitlesUseTheHeldPairs() throws {
+        let file = repositoryRoot.appendingPathComponent("Lamp Bible/Data/WritingStore.swift")
+        let code = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
+        XCTAssertEqual(try capture(#"library\.heldWritingTitles\s*\("#, in: code).count, 1)
+    }
+
     func testOnlyWritingStoreBuildsTheImportStore() throws {
         for file in try swiftFiles(under: "Lamp Bible") + swiftFiles(under: "Shared") {
             let code = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
@@ -411,6 +425,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
             "WritingImporter": ["saveImportedWriting": 2, "importableWritings": 1,
                                 "writingRefusal": 1, "deleteImportedWriting": 1, "moduleID": 1],
             "PersonalConversionPreflight": ["writings": 1, "conflicts": 1],
+            "PersonalConversionDryRun": ["writingFileForImport": 1],
         ])
     }
 
@@ -1117,6 +1132,19 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 ").save(db", "CompletedReading.deleteAll(db", "settings.save(db"
             ])
         }
+        if file == "PersonalConversionDryRun.swift" {
+            // The conversion edits only a scratch copy of an unpacked
+            // archive. Pin both the connection and its single statement.
+            let scratch = """
+                    let queue = try DatabaseQueue(path: scratch.path)
+                    try queue.write { db in
+                        let clear = try db.makeStatement(sql: "UPDATE devotional_entries SET footnotes_json = NULL WHERE id = ?")
+            """
+            if source.contains(scratch) {
+                try allow("private func writingFileForImport", ["UPDATE devotional_entries"],
+                          after: "let queue = try DatabaseQueue(path: scratch.path)")
+            }
+        }
         if file == "PersonalConversionPreflight.swift" {
             // The preflight only reads one ledger entry.
             remaining.removeAll { code.substring(with: $0) == "LampPersonalLedgerStore.entry(db, .note" }
@@ -1348,6 +1376,14 @@ final class XcodeProjectSourcesTests: XCTestCase {
         XCTAssertEqual(try personalWriteBypasses(original, "ModuleDatabase.swift"), [])
         let swapped = original.replacingOccurrences(of: "plan.save(db)", with: "entry.insert(db)")
         XCTAssertEqual(try personalWriteBypasses(swapped, "ModuleDatabase.swift"), ["entry.insert(db"])
+
+        let file = repositoryRoot.appendingPathComponent("Lamp Bible/Data/PersonalConversionDryRun.swift")
+        let staging = try strippingTrivia(String(contentsOf: file, encoding: .utf8), keepingStrings: true)
+        for (old, new) in [("path: scratch.path", "path: database.fileURL.path"),
+                           ("SET footnotes_json = NULL", "SET media_json = NULL")] {
+            let changed = staging.replacingOccurrences(of: old, with: new)
+            XCTAssertEqual(try personalWriteBypasses(changed, file.lastPathComponent), ["UPDATE devotional_entries"])
+        }
     }
 
     func testPersonalWriteGuardChecksSharedTablesBeforeEachWrite() throws {
