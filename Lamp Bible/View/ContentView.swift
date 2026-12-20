@@ -13,24 +13,14 @@ import LampModuleKit
 /// on the visible view so opening one leaves that cover in place.
 struct LinkedSheetHost: View {
     @Environment(AppNavigator.self) private var navigator: AppNavigator?
-    @State private var host = Host()
+    @State private var host = AppNavigator.CoverHost()
     var isRoot = false
-
-    private final class Host {
-        let id = UUID()
-        weak var navigator: AppNavigator?
-
-        deinit {
-            Task { @MainActor [weak navigator, id] in navigator?.coverRemoved(id) }
-        }
-    }
 
     var body: some View {
         Color.clear
             .onAppear {
                 guard !isRoot else { return }
-                host.navigator = navigator
-                navigator?.coverAppeared(host.id)
+                navigator?.coverAppeared(host)
             }
             .onDisappear { if !isRoot { navigator?.coverDisappeared(host.id) } }
             .background {

@@ -2,22 +2,6 @@ import LampCore
 import LampModuleKit
 import SwiftUI
 
-extension UserSettings {
-    var keptIDs: [String] {
-        (continueKeeps ?? "").split(separator: ",").map(String.init)
-    }
-
-    mutating func setKept(_ kept: Bool, id: String) {
-        var ids = keptIDs
-        if kept {
-            if !ids.contains(id) { ids.append(id) }
-        } else {
-            ids.removeAll { $0 == id }
-        }
-        continueKeeps = ids.joined(separator: ",")
-    }
-}
-
 enum ContinueTarget {
     case place(LampLibraryPlace)
     case reading(ReadingMetaData, planID: String)

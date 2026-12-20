@@ -97,23 +97,23 @@ final class AppNavigatorTests: XCTestCase {
         let nav = AppNavigator()
         nav.present(.importedDecks)
         let library = try XCTUnwrap(nav.sheet())
-        let deck = UUID()
+        let deck = AppNavigator.CoverHost()
         nav.coverAppeared(deck)
         nav.present(.readerChat(.init(id: "chat")))
-        let chat = try XCTUnwrap(nav.sheet(on: deck))
+        let chat = try XCTUnwrap(nav.sheet(on: deck.id))
         XCTAssertEqual(nav.sheet()?.id, library.id)
         XCTAssertTrue(nav.isPresented(library.id).wrappedValue)
         // A compact-height sheet can cover the deck itself.
-        nav.coverDisappeared(deck)
+        nav.coverDisappeared(deck.id)
         nav.present(.readerChat(.init(id: "second")))
-        let second = try XCTUnwrap(nav.sheet(on: deck))
+        let second = try XCTUnwrap(nav.sheet(on: deck.id))
         XCTAssertNotEqual(second.id, chat.id)
         nav.isPresented(second.id).wrappedValue = false
         XCTAssertEqual(nav.presented?.id, library.id)
         nav.coverAppeared(deck)
-        nav.coverDisappeared(deck)
+        nav.coverDisappeared(deck.id)
         nav.present(.readerChat(.init(id: "next")))
-        XCTAssertNil(nav.sheet(on: deck))
+        XCTAssertNil(nav.sheet(on: deck.id))
         XCTAssertNotEqual(try XCTUnwrap(nav.sheet()).id, library.id)
     }
 
@@ -121,19 +121,48 @@ final class AppNavigatorTests: XCTestCase {
         let nav = AppNavigator()
         nav.present(.importedDecks)
         let root = try XCTUnwrap(nav.sheet())
-        let deck = UUID()
+        let deck = AppNavigator.CoverHost()
         nav.coverAppeared(deck)
         var closed = 0
         nav.present(.readerChat(.init(id: "chat"))) { closed += 1 }
-        nav.coverDisappeared(deck)
-        XCTAssertNotNil(nav.sheet(on: deck))
-        nav.coverRemoved(deck)
-        nav.coverRemoved(deck)
+        nav.coverDisappeared(deck.id)
+        XCTAssertNotNil(nav.sheet(on: deck.id))
+        nav.coverRemoved(deck.id)
+        nav.coverRemoved(deck.id)
         XCTAssertEqual(closed, 1)
         XCTAssertEqual(nav.presented?.id, root.id)
         nav.present(.readerChat(.init(id: "next")))
-        XCTAssertNil(nav.sheet(on: deck))
+        XCTAssertNil(nav.sheet(on: deck.id))
         XCTAssertNotEqual(try XCTUnwrap(nav.sheet()).id, root.id)
+    }
+
+    func testLinkBetweenHostDeinitAndRemovalGoesToTheNextLivePresenter() throws {
+        for hasUnderlyingCover in [false, true] {
+            let nav = AppNavigator()
+            let underlying = AppNavigator.CoverHost()
+            if hasUnderlyingCover { nav.coverAppeared(underlying) }
+            nav.present(.importedDecks)
+            var deck: AppNavigator.CoverHost? = .init()
+            let id = try XCTUnwrap(deck?.id)
+            nav.coverAppeared(try XCTUnwrap(deck))
+            var closed: [String] = []
+            nav.present(.readerChat(.init(id: "old"))) { closed.append("old") }
+            nav.coverDisappeared(id)
+            weak let released = deck
+            deck = nil
+            XCTAssertNil(released)
+
+            // Still in the same main actor turn, ahead of deinit's Task.
+            nav.present(.readerChat(.init(id: "new"))) { closed.append("new") }
+            let link = try XCTUnwrap(nav.presented)
+            nav.coverRemoved(id)
+            XCTAssertEqual(closed, ["old"])
+            XCTAssertNil(nav.sheet(on: id))
+            XCTAssertEqual(nav.sheet(on: hasUnderlyingCover ? underlying.id : nil)?.id, link.id)
+            nav.pop()
+            XCTAssertEqual(closed, ["old", "new"])
+            XCTAssertNil(nav.presented)
+        }
     }
 
     func testLateDismissalNamesOnlyItsOwnSheet() throws {

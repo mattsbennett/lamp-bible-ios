@@ -1127,9 +1127,11 @@ final class Lamp_BibleTests: XCTestCase {
     @MainActor
     func testSettingsPlanKeepsBothDevicesEditsToDifferentSettings() throws {
         var baseSettings = UserSettings()
+        baseSettings.continueKeeps = "decks"
         baseSettings.updatedAt = Date(timeIntervalSince1970: 100)
         var localSettings = baseSettings
         localSettings.readerFontSize = 22
+        localSettings.continueKeeps = "books"
         localSettings.updatedAt = Date(timeIntervalSince1970: 300)
         var remoteSettings = baseSettings
         remoteSettings.selectedPlanIds = "the_bible_companion"
@@ -1148,6 +1150,7 @@ final class Lamp_BibleTests: XCTestCase {
         )
         let merged = try XCTUnwrap(plan.settings)
         XCTAssertEqual(merged.readerFontSize, 22)
+        XCTAssertEqual(merged.continueKeeps, "books")
         XCTAssertEqual(merged.selectedPlanIds, "the_bible_companion")
         XCTAssertEqual(merged.updatedAt, localSettings.updatedAt)
         XCTAssertTrue(plan.needsPublish)
@@ -1155,7 +1158,7 @@ final class Lamp_BibleTests: XCTestCase {
         // The merge names every setting; one added since must join it, or a
         // change to it made on two devices at once keeps only the remote's.
         XCTAssertEqual(
-            Mirror(reflecting: UserSettings()).children.count, 28,
+            Mirror(reflecting: UserSettings()).children.count, 29,
             "A new setting needs a line in UserSettingsSyncManager.mergingFields"
         )
     }

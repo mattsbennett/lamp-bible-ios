@@ -73,34 +73,61 @@ final class AppNavigator {
     private(set) var cover: Cover?
     // A book or deck can itself open from a linked sheet. Leave that sheet
     // mounted underneath it. Each presenter owns at most one sheet.
-    private var coverHosts: [UUID] = []
+    final class CoverHost {
+        let id = UUID()
+        weak var navigator: AppNavigator?
+
+        deinit {
+            Task { @MainActor [weak navigator, id] in navigator?.coverRemoved(id) }
+        }
+    }
+
+    private struct CoverRegistration {
+        let id: UUID
+        weak var host: CoverHost?
+        var visible = true
+    }
+
+    private var coverHosts: [CoverRegistration] = []
     private var sheets: [Presentation] = []
     var presented: Presentation? { sheets.last }
 
     // An outside link can arrive while the Library is up. Wait for the
     // sheet to close before presenting the item or handling a queued import.
-    private enum LibraryState { case closed, requested, showing, closing }
+    private enum LibraryState { case closed, requested, dismissOnAppearance, showing, closing }
     private var libraryState = LibraryState.closed
     var libraryIsUp: Bool { libraryState != .closed }
     var showingLibrary: Bool {
-        get { libraryState == .requested || libraryState == .showing }
+        get { libraryState == .requested || libraryState == .dismissOnAppearance || libraryState == .showing }
         set {
             switch (libraryState, newValue) {
             case (.closed, true): libraryState = .requested
-            // A sheet SwiftUI never presented won't send onDismiss.
-            case (.requested, false): libraryState = .closed
+            // Keep the request alive until onAppear. Retracting it early
+            // can cancel presentation without ever sending onDismiss.
+            case (.requested, false): libraryState = .dismissOnAppearance
             case (.showing, false): libraryState = .closing
             default: break
             }
         }
     }
 
+    func libraryTapped() {
+        // The button is still reachable if SwiftUI refused the presentation.
+        // A second tap resets the binding so the next request can fire.
+        switch libraryState {
+        case .closed: showingLibrary = true
+        case .requested, .dismissOnAppearance: libraryState = .closed
+        case .showing, .closing: break
+        }
+    }
+
     func libraryDidAppear() {
         if libraryState == .requested { libraryState = .showing }
+        if libraryState == .dismissOnAppearance { libraryState = .closing }
     }
 
     func libraryDidDismiss() {
-        if libraryState == .closing || libraryState == .showing { libraryState = .closed }
+        libraryState = .closed
     }
 
     private var writingLoad: Task<Void, Never>?
@@ -162,19 +189,22 @@ final class AppNavigator {
         set { cover = newValue }
     }
 
-    func coverAppeared(_ id: UUID) {
-        coverHosts.removeAll { $0 == id }
-        coverHosts.append(id)
+    func coverAppeared(_ host: CoverHost) {
+        host.navigator = self
+        coverHosts.removeAll { $0.id == host.id }
+        coverHosts.append(CoverRegistration(id: host.id, host: host))
     }
 
     func coverDisappeared(_ id: UUID) {
-        coverHosts.removeAll { $0 == id }
+        if let index = coverHosts.firstIndex(where: { $0.id == id }) {
+            coverHosts[index].visible = false
+        }
     }
 
     /// A compact-height sheet can hide its host. Only release the sheet
     /// when SwiftUI actually discards the host's state.
     func coverRemoved(_ id: UUID) {
-        coverDisappeared(id)
+        coverHosts.removeAll { $0.id == id }
         if let index = sheets.firstIndex(where: { $0.host == id }) {
             sheets.remove(at: index).onClose()
         }
@@ -196,8 +226,13 @@ final class AppNavigator {
     func present(_ item: Item, onClose: @escaping () -> Void = {}) {
         showingLibrary = false
         writingLoad?.cancel()
-        // In compact height a sheet can hide its own presenter.
-        let host = coverHosts.last ?? presented?.host
+        // A host's weak reference goes nil before its deinit task can run.
+        // Retire that generation now, including any compact-height sheet
+        // that would otherwise route the new link back to its dead host.
+        for registration in coverHosts where registration.host == nil {
+            coverRemoved(registration.id)
+        }
+        let host = coverHosts.last(where: { $0.visible })?.id ?? presented?.host
         if let current = presented, current.host == host { closeSheet() }
         sheets.append(Presentation(host: host, item: item, onClose: onClose))
     }

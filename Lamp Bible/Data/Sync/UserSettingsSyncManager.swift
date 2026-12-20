@@ -128,7 +128,7 @@ class UserSettingsSyncManager {
 
     /// A new installation's settings, the base of a merge with no shared
     /// history. Nil only if the migrations fail, as they would at launch.
-    private lazy var factorySettings: UserSettings? = {
+    private nonisolated static let factorySettings: UserSettings? = {
         do { return try UserDatabase.shared.factorySettings() } catch {
             print("[UserSettingsSync] No factory settings: \(error)")
             return nil
@@ -299,21 +299,28 @@ class UserSettingsSyncManager {
     }
 
     struct MergeResult {
+        let remoteSettings: UserSettings
         let needsPublish: Bool
         let readingIDs: [String]
     }
 
-    private func comparableSettings(_ settings: UserSettings) -> UserSettings {
+    private nonisolated func comparableSettings(_ settings: UserSettings) -> UserSettings {
         var value = settings
         value.updatedAt = .distantPast
         return value
+    }
+
+    /// A local edit can run after the merge but before the portable copy.
+    /// Only remember that copy as agreed if it matches the file or we send it.
+    func shouldPublish(_ settings: UserSettings, after merge: MergeResult?) -> Bool {
+        guard let merge else { return true }
+        return merge.needsPublish || comparableSettings(settings) != comparableSettings(merge.remoteSettings)
     }
 
     struct SettingsMergePlan {
         /// The settings this device takes: the other device's, or both
         /// devices' edits merged. Nil when its own stand.
         let settings: UserSettings?
-        let settlesKeepsSeed: Bool
         let readings: [CompletedReading]
         var readingIDs: [String] { readings.map(\.id) }
         let needsPublish: Bool
@@ -323,7 +330,7 @@ class UserSettingsSyncManager {
     /// changed goes to the later edit, judged by the row's time since no
     /// setting keeps its own, and to the remote's on a tie, as this device
     /// is the one arriving.
-    static func mergingFields(
+    nonisolated static func mergingFields(
         base: UserSettings, local: UserSettings, remote: UserSettings
     ) -> UserSettings {
         let localIsLater = local.updatedAt > remote.updatedAt
@@ -372,45 +379,39 @@ class UserSettingsSyncManager {
         return merged
     }
 
-    func planSettingsMerge(
+    nonisolated func planSettingsMerge(
         localSettings: UserSettings,
         localReadings: [CompletedReading],
         remoteSettings: UserSettings,
         remoteReadings: [CompletedReading],
-        base: SettingsSyncBase?,
-        keepsAreSeeded: Bool = false
+        base: SettingsSyncBase?
     ) throws -> SettingsMergePlan {
         // Settings changed on both devices since they last agreed are merged
         // setting by setting. Refused, as they were, they failed the whole
         // library pass, and every pass after, as nothing moved the base. The
         // merge is then this device's edit to the row the remote holds.
         var merged: UserSettings?
-        // A pre-upgrade base has no keeps. The upgrade's three places
-        // would look like a later edit even if only a font changed here.
-        let settlesKeepsSeed = keepsAreSeeded && remoteSettings.continueKeeps != nil
-        var local = localSettings
-        if settlesKeepsSeed { local.continueKeeps = nil }
         // With no shared history, this device is joining a library. A
         // setting it holds as installed is nobody's choice, so it never
         // stands against one the library holds: taking the newer row whole
         // let a fresh install, its row stamped at install, reset every
         // other device's settings. Each setting is merged against the
         // installed value instead, and one both changed goes to the later.
-        if base == nil, let factorySettings {
+        if base == nil, let factorySettings = Self.factorySettings {
             merged = Self.mergingFields(
-                base: factorySettings, local: local, remote: remoteSettings
+                base: factorySettings, local: localSettings, remote: remoteSettings
             )
         }
         // An older build can drop the column even when only its row
         // changed. Restore the choice and publish it back in that case too.
-        let missingKeeps = (local.continueKeeps == nil) != (remoteSettings.continueKeeps == nil)
+        let missingKeeps = (localSettings.continueKeeps == nil) != (remoteSettings.continueKeeps == nil)
         if let base, missingKeeps || LampSyncThreeWayValue.decide(
             base: comparableSettings(base.settings),
             local: comparableSettings(localSettings),
             remote: comparableSettings(remoteSettings)
         ) == .conflict {
             merged = Self.mergingFields(
-                base: base.settings, local: local, remote: remoteSettings
+                base: base.settings, local: localSettings, remote: remoteSettings
             )
         }
         let remoteRows = CompletedReading.indexed(remoteReadings)
@@ -458,7 +459,6 @@ class UserSettingsSyncManager {
         } ?? false
         return SettingsMergePlan(
             settings: settings,
-            settlesKeepsSeed: settlesKeepsSeed,
             readings: corePlan.readingIDs.sorted().compactMap { corePlan.readings[$0] },
             needsPublish: corePlan.needsPublish || keepsLocalSettings
         )
@@ -498,39 +498,14 @@ class UserSettingsSyncManager {
         _ remoteSettings: UserSettings, readings remoteReadings: [CompletedReading],
         base: SettingsSyncBase?, into database: UserDatabase
     ) throws -> MergeResult {
-        let local = try database.syncSnapshot()
-        let plan = try planSettingsMerge(
-            localSettings: local.settings,
-            localReadings: local.readings,
-            remoteSettings: remoteSettings,
-            remoteReadings: remoteReadings,
-            base: base,
-            keepsAreSeeded: local.keepsAreSeeded
-        )
-
-        // Merge settings FIRST — before readings sync, which bumps updated_at
-        // and would make the local always look newer than remote.
-        let settingsUpdated: Bool
-        if plan.settings != nil || plan.settlesKeepsSeed {
-            // The plan has already chosen field by field; a merge keeps the
-            // later row's time, which need not be newer than this device's.
-            settingsUpdated = try database.mergeSettings(
-                from: plan.settings, force: true, settlingKeepsSeed: plan.settlesKeepsSeed
+        let plan = try database.mergeSettings { local, readings in
+            try self.planSettingsMerge(
+                localSettings: local, localReadings: readings,
+                remoteSettings: remoteSettings, remoteReadings: remoteReadings, base: base
             )
-        } else {
-            settingsUpdated = false
         }
-
-        let readingsChanged = try database.syncCompletedReadings(
-            with: plan.readings
-        )
-
-        if readingsChanged || settingsUpdated {
-            print("[UserSettingsSync] Merged: readings \(readingsChanged ? "changed" : "unchanged"), settings \(settingsUpdated ? "updated" : "unchanged")")
-            database.notifySyncChange()
-        }
-
         return MergeResult(
+            remoteSettings: remoteSettings,
             needsPublish: plan.needsPublish,
             readingIDs: plan.readingIDs
         )
@@ -829,8 +804,7 @@ extension UserSettingsSyncManager {
         )
         try UserDatabase.shared.checkpointForSync()
         let portable = try portableSettingsData(from: UserDatabase.shared.databaseURL)
-        let publishes = remote == nil || merged?.needsPublish == true || !versions.isEmpty
-            || planChanged
+        let publishes = shouldPublish(portable.settings, after: merged) || !versions.isEmpty || planChanged
         let settings = BundleSettingsParticipant(
             source: source,
             mergedAgainst: remote,

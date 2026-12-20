@@ -95,9 +95,6 @@ class UserDatabase {
             try Self.migrator(upgrading: upgrading).migrate(queue)
             dbQueue = queue
             if upgrading && announceUpgrade {
-                // The seed still needs exporting. Keep the row’s original
-                // time so an upgrade does not look like a new user edit.
-                UserDefaults.standard.removeObject(forKey: Self.lastExportedAtKey)
                 UserDefaults.standard.set(true, forKey: Self.libraryNoteKey)
             }
             print("[UserDB] Database initialized at: \(dbURL.path)")
@@ -389,8 +386,7 @@ class UserDatabase {
             }
             try db.execute(sql: "CREATE TABLE local_flags (name TEXT PRIMARY KEY NOT NULL)")
             if upgrading {
-                try db.execute(sql: "UPDATE user_settings SET continue_keeps = 'books,writing,decks' WHERE id = 1")
-                try db.execute(sql: "INSERT INTO local_flags VALUES ('continue_keeps_seeded')")
+                try db.execute(sql: "INSERT INTO local_flags VALUES ('continue_upgraded')")
             }
         }
 
@@ -399,17 +395,17 @@ class UserDatabase {
 
     // MARK: - User Settings Access
 
-    private static func keepsAreSeeded(in db: Database) throws -> Bool {
+    private static func hasContinueUpgrade(in db: Database) throws -> Bool {
         // A database restored from a portable copy has no local flags.
         guard try db.tableExists("local_flags") else { return false }
         return try Bool.fetchOne(db, sql: """
-            SELECT EXISTS(SELECT 1 FROM local_flags WHERE name = 'continue_keeps_seeded')
+            SELECT EXISTS(SELECT 1 FROM local_flags WHERE name = 'continue_upgraded')
             """) == true
     }
 
-    private static func clearKeepsSeed(in db: Database) throws {
+    private static func clearContinueUpgrade(in db: Database) throws {
         if try db.tableExists("local_flags") {
-            try db.execute(sql: "DELETE FROM local_flags WHERE name = 'continue_keeps_seeded'")
+            try db.execute(sql: "DELETE FROM local_flags WHERE name = 'continue_upgraded'")
         }
     }
 
@@ -441,8 +437,47 @@ class UserDatabase {
         }
     }
 
+    /// Read the choice and this device's fallback together. The fallback
+    /// never enters a settings row, even temporarily during an export.
+    func settingsForToday() -> (settings: UserSettings, keptIDs: [String]) {
+        do {
+            if let dbQueue {
+                return try dbQueue.read { db in
+                    let settings = try UserSettings.fetchOne(db, key: 1) ?? UserSettings()
+                    return (settings, try Self.keptIDs(for: settings, in: db))
+                }
+            }
+        } catch {
+            print("[UserDB] Failed to fetch Today settings: \(error)")
+        }
+        return (UserSettings(), [])
+    }
+
+    private static func keptIDs(for settings: UserSettings, in db: Database) throws -> [String] {
+        if let choice = settings.continueKeeps {
+            return choice.split(separator: ",").map(String.init)
+        }
+        return try hasContinueUpgrade(in: db) ? ["books", "writing", "decks"] : []
+    }
+
+    func setKept(_ kept: Bool, id: String) throws {
+        try updateSettings { settings, db in
+            var ids = try Self.keptIDs(for: settings, in: db)
+            if kept {
+                if !ids.contains(id) { ids.append(id) }
+            } else {
+                ids.removeAll { $0 == id }
+            }
+            settings.continueKeeps = ids.joined(separator: ",")
+        }
+    }
+
     /// Update user settings with a closure
     func updateSettings(_ update: (inout UserSettings) -> Void) throws {
+        try updateSettings { settings, _ in update(&settings) }
+    }
+
+    private func updateSettings(_ update: (inout UserSettings, Database) throws -> Void) throws {
         guard let dbQueue = dbQueue else {
             throw DatabaseError(message: "Database not initialized")
         }
@@ -451,8 +486,8 @@ class UserDatabase {
             var settings = try UserSettings.fetchOne(db, key: 1) ?? UserSettings()
             let chosen = settings.planIds
             let previousKeeps = settings.continueKeeps
-            update(&settings)
-            if settings.continueKeeps != previousKeeps { try Self.clearKeepsSeed(in: db) }
+            try update(&settings, db)
+            if settings.continueKeeps != previousKeeps { try Self.clearContinueUpgrade(in: db) }
             settings.updatedAt = Date()
             try settings.save(db)
             try Self.recordPlanChoices(from: chosen, to: settings.planIds, in: db)
@@ -588,13 +623,13 @@ class UserDatabase {
         return settings
     }
 
-    func syncSnapshot() throws -> (settings: UserSettings, readings: [CompletedReading], keepsAreSeeded: Bool) {
+    func syncSnapshot() throws -> (settings: UserSettings, readings: [CompletedReading]) {
         guard let dbQueue else { throw DatabaseError(message: "Database not initialized") }
         return try dbQueue.read { db in
             guard let settings = try UserSettings.fetchOne(db, key: 1) else {
                 throw DatabaseError(message: "User settings are missing")
             }
-            return (settings, try CompletedReading.fetchAll(db), try Self.keepsAreSeeded(in: db))
+            return (settings, try CompletedReading.fetchAll(db))
         }
     }
 
@@ -688,32 +723,20 @@ class UserDatabase {
         return true
     }
 
-    /// Apply remote settings, optionally bypassing the legacy timestamp rule
-    /// after a three-way comparison has chosen the remote value.
-    /// Preserves local sync_settings_json so device credentials are not overwritten.
-    /// Returns true if local settings were updated.
+    /// A keep can change on a background task. Plan and apply under one
+    /// write so a later edit can't land between the snapshot and the merge.
     @discardableResult
     func mergeSettings(
-        from remote: UserSettings?, force: Bool = false, settlingKeepsSeed: Bool = false
-    ) throws -> Bool {
+        _ makePlan: @Sendable (UserSettings, [CompletedReading]) throws -> UserSettingsSyncManager.SettingsMergePlan
+    ) throws -> UserSettingsSyncManager.SettingsMergePlan {
         guard let dbQueue else { throw DatabaseError(message: "Database not initialized") }
 
-        defer { invalidateSettingsCache() }
-
-        return try dbQueue.write { db in
-                if settlingKeepsSeed {
-                    // A keep edit since the snapshot needs a fresh merge.
-                    guard try Self.keepsAreSeeded(in: db) else { throw SyncError.conflictDetected }
-                    try Self.clearKeepsSeed(in: db)
-                }
-                guard let remote else { return false }
-                guard let local = try UserSettings.fetchOne(db, key: 1) else { return false }
-                guard force || remote.updatedAt > local.updatedAt else {
-                    print("[UserDB] mergeSettings skipped: remote \(remote.updatedAt) not newer than local \(local.updatedAt)")
-                    return false
-                }
-                print("[UserDB] mergeSettings applying: remote \(remote.updatedAt) > local \(local.updatedAt)")
-
+        let (plan, readingsChanged) = try dbQueue.write { db in
+            guard let local = try UserSettings.fetchOne(db, key: 1) else {
+                throw DatabaseError(message: "User settings are missing")
+            }
+            let plan = try makePlan(local, CompletedReading.fetchAll(db))
+            if let remote = plan.settings {
                 // Overwrite all fields except sync_settings_json and id
                 try db.execute(sql: """
                     UPDATE user_settings SET
@@ -778,11 +801,16 @@ class UserDatabase {
                         remote.continueKeeps,
                         remote.updatedAt
                     ])
+                if remote.continueKeeps != nil { try Self.clearContinueUpgrade(in: db) }
                 // Plans chosen on a phone without plan progress reach the
                 // ledger this way.
                 try Self.recordPlanChoices(from: local.planIds, to: remote.planIds, in: db)
-                return true
+            }
+            // Apply readings last, since a change bumps the settings time.
+            return (plan, try Self.syncCompletedReadings(with: plan.readings, in: db))
         }
+        if readingsChanged || plan.settings != nil { notifySyncChange() }
+        return plan
     }
 
     // MARK: - Plan Progress

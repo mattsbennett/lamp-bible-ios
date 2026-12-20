@@ -46,6 +46,7 @@ struct PlanView: View {
     @State private var buildingMetaDataInputs: PlanMetaDataInputs?
     @State private var metaDataRetryCount = 0
     @ObservedObject private var aiFeatures = AIFeatures.shared
+    @State private var keptIDs: [String] = []
     @State private var recent: [ContinueCard] = []
     @State private var recentRevision = 0
     @State private var completed: Set<LampExactID> = []
@@ -76,8 +77,8 @@ struct PlanView: View {
             NavigationStack(path: $navigator.stack) {
                 mainContent(geometry: geometry)
                     .task(id: recentRevision) {
-                        guard let userSettings else { return }
-                        let loaded = await ContinueCard.recent(keeps: Set(userSettings.keptIDs))
+                        guard userSettings != nil else { return }
+                        let loaded = await ContinueCard.recent(keeps: Set(keptIDs))
                         guard !Task.isCancelled else { return }
                         recent = loaded
                     }
@@ -232,16 +233,17 @@ struct PlanView: View {
         settingsGeneration &+= 1
         let generation = settingsGeneration
         Task {
-            let (settings, ids) = await Task.detached(priority: .userInitiated) {
+            let (today, ids) = await Task.detached(priority: .userInitiated) {
                 let database = UserDatabase.shared
-                return (database.getSettings(), Set(database.getCompletedReadings().map { LampExactID($0.id) }))
+                return (database.settingsForToday(), Set(database.getCompletedReadings().map { LampExactID($0.id) }))
             }.value
             guard generation == settingsGeneration else { return }
-            if userSettings == nil || userSettings?.continueKeeps != settings.continueKeeps {
+            if userSettings == nil || keptIDs != today.keptIDs {
+                keptIDs = today.keptIDs
                 recentRevision &+= 1
             }
             completed = ids
-            refreshMetaData(using: settings)
+            refreshMetaData(using: today.settings)
         }
     }
 
@@ -309,7 +311,7 @@ struct PlanView: View {
         HStack(spacing: 0) {
             bottomBarButton("Read", systemImage: "book.fill") { navigator.open(.passage(.init())) }
             bottomBarButton(LampLibraryPlaces.title, systemImage: LampLibraryPlaces.systemImage) {
-                navigator.showingLibrary = true
+                navigator.libraryTapped()
             }
             bottomBarButton("Search", systemImage: LampLibraryPlace.search.systemImage) { navigator.open(.search) }
         }
@@ -357,13 +359,12 @@ struct PlanView: View {
     }
 
     private func strip(inLibrary: Bool) -> ContinueStrip {
-        let ids = userSettings?.keptIDs ?? []
         let today = Calendar.current.isDateInToday(date) && plansMetaData.date == date
             ? ContinueCard.reading(in: plansMetaData.planMetaData.filter { userSettings?.isPlanSelected($0.id) == true },
                                    completed: completed) : nil
         return ContinueStrip(
-            cards: ContinueCard.ordered(today: today, keeps: ids, recent: recent, aiEnabled: aiFeatures.isEnabled),
-            keeps: Set(ids),
+            cards: ContinueCard.ordered(today: today, keeps: keptIDs, recent: recent, aiEnabled: aiFeatures.isEnabled),
+            keeps: Set(keptIDs),
             open: { target in
                 if inLibrary { navigator.showingLibrary = false }
                 open(target)
@@ -372,7 +373,7 @@ struct PlanView: View {
                 Task {
                     do {
                         try await Task.detached {
-                            try UserDatabase.shared.updateSettings { $0.setKept(kept, id: id) }
+                            try UserDatabase.shared.setKept(kept, id: id)
                         }.value
                     } catch {
                         keepError = error.localizedDescription
