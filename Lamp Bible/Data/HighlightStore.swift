@@ -119,8 +119,8 @@ struct HighlightStore {
                     .first(where: { $0.key == entry.key }) else { return false }
             if try writeHere(.remove(current)) != nil { return true }
         }
-        guard let key = entry.libraryKey else { return false }
-        return try await library.deleteVerseHighlight(key: key)
+        guard entry.libraryKey != nil else { return false }
+        return try await !writeLibrary(.remove(entry)).missedRemoval
     }
 
     @concurrent func count(setID: String) async throws -> Int {
@@ -205,6 +205,7 @@ struct HighlightStore {
             do {
                 guard let set = try database.getHighlightSet(id: id) else { return nil }
                 try database.deleteModule(id: set.moduleId)
+                database.personalMarksDidChange()
                 return Deletion(set: set, foldedModuleIDs: [])
             } catch ModuleDatabase.PersonalWriteError.claimed(.highlights) {}
         }
@@ -231,6 +232,7 @@ struct HighlightStore {
             keepingSetElsewhere = true
         }
         let folded = try await library.deleteHighlightSet(id: set.id, keepingSetElsewhere: keepingSetElsewhere)
+        database.personalMarksDidChange()
         // A changed file can now name a different set. The fold row
         // remembers its old path, not who owns that path today.
         var recordedAndUnowned: [String] = []
@@ -374,6 +376,7 @@ struct HighlightStore {
         if !claimed {
             do {
                 try database.deleteModule(id: id)
+                database.personalMarksDidChange()
                 return [id]
             } catch ModuleDatabase.PersonalWriteError.claimed(.highlights) {}
         }
@@ -400,6 +403,7 @@ struct HighlightStore {
         }
         let free = try !database.registry.contains(id: moduleID)
         _ = try await library.importPersonalStudyData(from: url, forSync: false)
+        defer { database.personalMarksDidChange() }
         guard free, let id else { return }
         let sets = try await library.highlightSets()
         guard !sets.contains(where: { LampExactID.same($0.moduleID, moduleID) }),
@@ -467,6 +471,7 @@ struct HighlightStore {
                 return result
             }
         } catch ModuleDatabase.PersonalWriteError.claimed(.highlights) { return nil }
+        defer { database.personalMarksDidChange() }
         do { try database.updateHighlightSetModified(id: edit.setID) }
         catch ModuleDatabase.PersonalWriteError.claimed(.highlights) {}
         return result
@@ -474,6 +479,7 @@ struct HighlightStore {
 
     @discardableResult
     @concurrent func writeLibrary(_ edit: Edit) async throws -> Written {
+        var result = Written()
         switch edit {
         case .add(let entry):
             guard let key = entry.libraryKey else { throw HighlightError.highlightNotFound }
@@ -482,10 +488,10 @@ struct HighlightStore {
                 return Written(saved: HighlightEntry(existing))
             }
             let saved = try await library.saveVerseHighlight(inExistingSet: key)
-            return Written(saved: HighlightEntry(saved))
+            result.saved = HighlightEntry(saved)
         case .remove(let entry):
             guard let key = entry.libraryKey else { return Written() }
-            return try await Written(missedRemoval: !library.deleteVerseHighlight(key: key))
+            guard try await library.deleteVerseHighlight(key: key) else { return Written(missedRemoval: true) }
         case .move(var entry, let sc, let ec):
             guard entry.sc != sc || entry.ec != ec else { return Written() }
             guard let source = entry.libraryKey else { throw HighlightError.highlightNotFound }
@@ -507,8 +513,10 @@ struct HighlightStore {
                     name: theme.name, description: theme.themeDescription
                 ))
             }
+            return result
         }
-        return Written()
+        database.personalMarksDidChange()
+        return result
     }
 }
 

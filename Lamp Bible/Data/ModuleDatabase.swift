@@ -231,6 +231,18 @@ struct ModuleRegistry {
     }
 }
 
+extension Notification.Name {
+    static let personalMarksChanged = Notification.Name("lamp.personalMarksChanged")
+}
+
+extension ModuleDatabase {
+    func personalMarksDidChange() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            NotificationCenter.default.post(name: .personalMarksChanged, object: self)
+        }
+    }
+}
+
 class ModuleDatabase {
     var registry: ModuleRegistry { ModuleRegistry(database: self) }
 
@@ -3416,7 +3428,7 @@ class ModuleDatabase {
                 if note.mediaJson == nil { note.mediaJson = current.mediaJson }
                 // The panel names a note by its verses; a title another app
                 // gave it stays.
-                if let title = current.title, !Self.isVerseLabel(title) { note.title = title }
+                if let title = current.title, !LampNotesAndHighlights.isVerseLabel(title) { note.title = title }
                 // Dated after every row on the verse, since it takes the place
                 // of the newest, under one id.
                 try Self.saveNote(db, &note, datedAfter: rows.compactMap(\.lastModified).max())
@@ -3447,11 +3459,6 @@ class ModuleDatabase {
             || (current.verseRefs ?? []) != (note.verseRefs ?? [])
             || !(current.footnotes ?? []).elementsEqual(note.footnotes ?? [], by: sameFootnote)
             || (note.mediaJson != nil && !LampSyncJSONComparison.sameValue(current.mediaJson, note.mediaJson))
-    }
-
-    /// A title the notes panel made from a note's verses.
-    static func isVerseLabel(_ title: String) -> Bool {
-        title == "General Notes" || title.wholeMatch(of: #/vv?\.\d+(-\d+)?/#) != nil
     }
 
     func getNotesForChapter(moduleId: String, book: Int, chapter: Int) throws -> [NoteEntry] {

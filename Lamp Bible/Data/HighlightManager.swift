@@ -389,7 +389,6 @@ class HighlightManager: ObservableObject {
         let storage = isAppDatabase ? ModuleSyncManager.shared.getStorage() : nil
         let source = await LibrarySyncPass.activeSource(for: storage)
         guard let deletion = try await store.deleteSet(id: id, source: source) else { return }
-        NotificationCenter.default.post(name: .personalMarksChanged, object: nil)
         let set = deletion.set
         localGeneration &+= 1
         let key = Self.translationKey(set.translationId)
@@ -536,7 +535,6 @@ class HighlightManager: ObservableObject {
     private func persist(_ edit: HighlightStore.Edit) throws -> HighlightStore.Written? {
         if let written = try store.writeHere(edit) {
             if case .theme = edit { return written }
-            NotificationCenter.default.post(name: .personalMarksChanged, object: nil)
             scheduleSync(setId: edit.setID)
             return written
         }
@@ -550,8 +548,6 @@ class HighlightManager: ObservableObject {
                 #endif
                 try await writeLibrary(pending)
                 scheduleSync(setId: live(pending.setID))
-                if case .theme = pending { return }
-                NotificationCenter.default.post(name: .personalMarksChanged, object: nil)
             } catch {
                 let message = switch edit {
                 case .add: "Couldn’t save the highlight."
@@ -699,7 +695,6 @@ class HighlightManager: ObservableObject {
             edit(setId: hit.setId, ref: hit.ref) { entries in
                 if let index = entries.firstIndex(where: { $0.key == hit.key }) { entries.remove(at: index) }
             }
-            NotificationCenter.default.post(name: .personalMarksChanged, object: nil)
             scheduleSync(setId: hit.setId)
             return true
         }

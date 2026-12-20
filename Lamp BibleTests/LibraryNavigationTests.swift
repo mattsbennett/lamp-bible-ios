@@ -1,6 +1,7 @@
 import GRDB
 import LampCore
 import LampModuleKit
+import SwiftUI
 import XCTest
 @testable import Lamp_Bible
 
@@ -465,8 +466,46 @@ final class NotesAndHighlightsTests: XCTestCase {
         await load()
         list.reachedEnd(at: try XCTUnwrap(list.next))
         await load()
-        XCTAssertEqual(list.items?.map(\.reference), [1_001_001, 1_001_002])
+        XCTAssertEqual(list.items?.map(\.item.reference), [1_001_001, 1_001_002])
         XCTAssertNil(list.next)
+    }
+
+    private struct NotesProbe: View {
+        @NotesSelection var selection
+        let capture: (Binding<String>, @escaping (String) -> Void) -> Void
+
+        var body: some View {
+            let _ = capture($selection) { selection = $0 }
+            Color.clear.frame(width: 1, height: 1)
+        }
+    }
+
+    func testReaderNotesSelectionKeepsFallbackLocalUntilMenuChoice() throws {
+        let suite = TemporaryDefaults()
+        let key = "selectedNotesModuleId"
+        suite.defaults.set("journal", forKey: key)
+        var opening: String? = "study"
+        var selection: Binding<String>?
+        var choose: ((String) -> Void)?
+        let probe = NotesProbe { binding, menu in
+            selection = binding
+            choose = menu
+        }
+        .environment(\.openingNotesModule, Binding(get: { opening }, set: { opening = $0 }))
+        .defaultAppStorage(suite.defaults)
+        let renderer = ImageRenderer(content: probe)
+        XCTAssertNotNil(renderer.cgImage)
+        let module = try XCTUnwrap(selection)
+        XCTAssertEqual(module.wrappedValue, "study")
+        let picker = NotesModulePicker(rows: [("notes", "My Notes"), ("journal", "Journal")])
+        module.wrappedValue = try XCTUnwrap(picker.fallback(for: module.wrappedValue))
+        XCTAssertEqual(opening, "notes")
+        XCTAssertEqual(module.wrappedValue, "notes")
+        XCTAssertEqual(suite.defaults.string(forKey: key), "journal")
+        try XCTUnwrap(choose)("sermons")
+        XCTAssertNil(opening)
+        XCTAssertEqual(suite.defaults.string(forKey: key), "sermons")
+        XCTAssertEqual(module.wrappedValue, "sermons")
     }
 
     func testNoteRevealsToolWithoutChangingPreference() async throws {
@@ -556,6 +595,6 @@ final class NotesAndHighlightsTests: XCTestCase {
             XCTAssertEqual(list.items?.count, 2)
             return try self.read(db, query)
         }
-        XCTAssertEqual(list.items?.map(\.reference), [1_001_001])
+        XCTAssertEqual(list.items?.map(\.item.reference), [1_001_001])
     }
 }

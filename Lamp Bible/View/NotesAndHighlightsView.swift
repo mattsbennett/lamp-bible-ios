@@ -2,10 +2,6 @@ import LampCore
 import LampModuleKit
 import SwiftUI
 
-extension Notification.Name {
-    static let personalMarksChanged = Notification.Name("lamp.personalMarksChanged")
-}
-
 extension LampNotesAndHighlights.Item {
     private var chapterNote: Bool {
         kind == .note && LampBibleReferenceFormatter.components(of: reference).verse == 0
@@ -98,7 +94,23 @@ final class NotesAndHighlightsList {
         }
     }
     private(set) var request = 0
-    private(set) var items: [Query.Item]?
+    struct Row: Identifiable, Sendable {
+        let item: Query.Item
+        let prose: String
+        var id: Query.ID { item.id }
+
+        @concurrent static func prepare(_ items: [Query.Item]) async throws -> [Row] {
+            try items.map { item in
+                try Task.checkCancellation()
+                guard item.kind == .note, let markdown = try? AttributedString(
+                    markdown: item.excerpt, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+                ) else { return Row(item: item, prose: item.excerpt) }
+                return Row(item: item, prose: String(markdown.characters))
+            }
+        }
+    }
+
+    private(set) var items: [Row]?
     private(set) var displayedSearch = ""
     private(set) var next: Query.Cursor?
     private(set) var failure: String?
@@ -148,22 +160,26 @@ final class NotesAndHighlightsList {
             if appending, let next {
                 let page = try await read(query, next, limit)
                 guard !Task.isCancelled, request == ticket else { return }
+                let prepared = try await Row.prepare(page.items)
+                guard !Task.isCancelled, request == ticket else { return }
                 completed = ticket
-                items?.append(contentsOf: page.items.filter { listedIDs.insert($0.id).inserted })
+                items?.append(contentsOf: prepared.filter { listedIDs.insert($0.id).inserted })
                 self.next = page.next
                 appending = false
                 return
             }
 
             // Keep the existing rows in place until the whole visible range is fresh.
-            var rows: [Query.Item] = []
+            var rows: [Row] = []
             var cursor: Query.Cursor?
             let target = listedIDs.isEmpty ? limit : listedIDs.count
             var seen = Set<Query.ID>()
             repeat {
                 let page = try await read(query, cursor, min(500, target - rows.count))
                 guard !Task.isCancelled, request == ticket else { return }
-                rows.append(contentsOf: page.items.filter { seen.insert($0.id).inserted })
+                let fresh = page.items.filter { seen.insert($0.id).inserted }
+                rows.append(contentsOf: try await Row.prepare(fresh))
+                guard !Task.isCancelled, request == ticket else { return }
                 cursor = page.next
             } while rows.count < target && cursor != nil
             completed = ticket
@@ -208,10 +224,17 @@ struct NotesAndHighlightsView: View {
             .pickerStyle(.segmented)
             .padding(.horizontal)
             .padding(.bottom, 8)
+            if list.query.order == .dateChanged {
+                Text("Sorted by Date Changed")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .padding(.bottom, 4)
+            }
             if let hex = list.query.color {
                 Button("Clear \(HighlightColor(hex: hex).name) Filter", systemImage: "xmark.circle") {
                     list.query.color = nil
-                }.font(.subheadline)
+                }
+                .font(.caption)
+                .padding(.bottom, 4)
             }
             content.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -276,9 +299,10 @@ struct NotesAndHighlightsView: View {
                 }
             } else {
                 List {
-                    ForEach(items) { item in
+                    ForEach(items) { row in
+                        let item = row.item
                         Button { selection = item } label: {
-                            NoteOrHighlightRow(item: item, search: list.displayedSearch)
+                            NoteOrHighlightRow(item: item, prose: row.prose, search: list.displayedSearch)
                         }
                         .buttonStyle(.plain)
                         .accessibilityIdentifier(item.kind == .note ? "lamp.marks.note" : "lamp.marks.highlight")
@@ -299,6 +323,7 @@ struct NotesAndHighlightsView: View {
 
 private struct NoteOrHighlightRow: View {
     let item: LampNotesAndHighlights.Item
+    let prose: String
     let search: String
 
     var body: some View {
@@ -335,8 +360,6 @@ private struct NoteOrHighlightRow: View {
         if item.kind == .highlight {
             return Text(item.excerpt.isEmpty ? "Verse text unavailable" : item.excerpt)
         }
-        let prose = (try? AttributedString(markdown: item.excerpt,
-            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))).map { String($0.characters) } ?? item.excerpt
         let term = search.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !term.isEmpty, let range = prose.range(of: term, options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive])
         else { return Text(verbatim: prose) }

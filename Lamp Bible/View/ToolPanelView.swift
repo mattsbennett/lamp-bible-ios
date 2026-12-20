@@ -1706,7 +1706,6 @@ final class NotesPane {
                 print("[Notes] Failed to save notes: \(error)")
                 return
             }
-            NotificationCenter.default.post(name: .personalMarksChanged, object: nil)
             do {
                 try await store.publish(moduleId: scope.moduleId)
                 didSave()

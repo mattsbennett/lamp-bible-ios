@@ -35,6 +35,16 @@ final class NotesStoreTests: XCTestCase {
         return conflict
     }
 
+    func testChapterWritePostsPersonalMarksChanged() async throws {
+        let store = try fixture()
+        let changed = expectation(forNotification: .personalMarksChanged, object: store.database) { _ in
+            XCTAssertFalse(Thread.isMainThread)
+            return true
+        }
+        try await store.saveChapter([.verse(1, content: "Light")], base: [], in: scope)
+        await fulfillment(of: [changed], timeout: 3)
+    }
+
     func testChapterOnlySavesEditsAndRecordsOneDeletion() async throws {
         let store = try fixture()
         try store.database.write { db in

@@ -391,7 +391,7 @@ struct NotesStore {
                 entries = try await libraryChapter(scope)
                 if let localDeletions {
                     let titles = entries.compactMap { entry -> (Int, String)? in
-                        guard let title = entry.title, !ModuleDatabase.isVerseLabel(title) else { return nil }
+                        guard let title = entry.title, !LampNotesAndHighlights.isVerseLabel(title) else { return nil }
                         return (entry.verseId, title)
                     }
                     source = DraftSource(localDeletions: localDeletions, name: module?.name,
@@ -474,9 +474,11 @@ struct NotesStore {
         let original = convertSectionsToEntries(base, in: scope)
         if !useLibrary {
             do {
-                return try database.saveChapterNotes(
+                try database.saveChapterNotes(
                     entries, base: original, moduleId: scope.moduleId, book: scope.book, chapter: scope.chapter
                 )
+                database.personalMarksDidChange()
+                return
             } catch ModuleDatabase.PersonalWriteError.claimed(.notes) {}
         }
 
@@ -498,7 +500,7 @@ struct NotesStore {
         let stored = Dictionary(uniqueKeysWithValues: current.map { ($0.verseId, $0) })
         var operations: [LampLibrary.VerseNoteOperation] = []
         for var note in changes.saved {
-            if let title = stored[note.verseId]?.title, !ModuleDatabase.isVerseLabel(title) {
+            if let title = stored[note.verseId]?.title, !LampNotesAndHighlights.isVerseLabel(title) {
                 note.title = title
             }
             // The claim may also have landed during the pane's debounce,
@@ -562,6 +564,7 @@ struct NotesStore {
         )
         guard !changes.saved.isEmpty else { return nil }
         var recovery = Recovery()
+        defer { if recovery.saved > 0 { database.personalMarksDidChange() } }
         for var entry in changes.saved {
             #if DEBUG
             try await beforeRecovery?(entry.verseId)
@@ -583,6 +586,7 @@ struct NotesStore {
     ) async throws {
         // Core clears a deleted note's conflict rows in the same write.
         try await library.applyVerseNoteOperations(operations, moduleID: moduleID)
+        if !operations.isEmpty { database.personalMarksDidChange() }
     }
 
     private func convertSectionsToEntries(_ sections: [NoteSection], in scope: NotesScope) -> [NoteEntry] {
@@ -650,6 +654,11 @@ struct NotesStore {
         let useLibrary = claimed
         try await beforeWrite()
         var remaining = notes[...]
+        // Both the legacy importer and dated saves can commit a prefix before an error.
+        var savedInLibrary = false
+        defer {
+            if remaining.count < notes.count || savedInLibrary { database.personalMarksDidChange() }
+        }
         if !useLibrary {
             do {
                 try await importHere(&remaining, into: moduleId, named: name)
@@ -684,12 +693,14 @@ struct NotesStore {
                     mediaJSON: media,
                     lastModified: Date(timeIntervalSince1970: TimeInterval(time))
                 ), preserveLastModified: true)
+                savedInLibrary = true
             } else {
                 // Markdown has no picture list. Leave existing pictures alone.
                 operations.append(.save(reference: note.verseId, edit: note.libraryEdit))
             }
         }
-        try await applyVerseNoteOperations(operations, moduleID: owner)
+        try await library.applyVerseNoteOperations(operations, moduleID: owner)
+        if !operations.isEmpty { savedInLibrary = true }
         return count
     }
 
@@ -720,8 +731,11 @@ struct NotesStore {
         let useLibrary = claimed
         try await beforeWrite()
         if !useLibrary {
-            do { return try database.resetPersonalModule(moduleId: moduleId) }
-            catch ModuleDatabase.PersonalWriteError.claimed(.notes) {}
+            do {
+                try database.resetPersonalModule(moduleId: moduleId)
+                database.personalMarksDidChange()
+                return
+            } catch ModuleDatabase.PersonalWriteError.claimed(.notes) {}
         }
         let owner = Self.owner(moduleId)
         let notes = try await library.verseNotes(moduleID: owner)
@@ -776,8 +790,11 @@ struct NotesStore {
         let useLibrary = claimed
         try await beforeWrite()
         if !useLibrary {
-            do { return try manager.resolveOldNoteConflict(conflict, in: moduleId, keeping: choice) }
-            catch ModuleDatabase.PersonalWriteError.claimed(.notes) {}
+            do {
+                let resolved = try manager.resolveOldNoteConflict(conflict, in: moduleId, keeping: choice)
+                database.personalMarksDidChange()
+                return resolved
+            } catch ModuleDatabase.PersonalWriteError.claimed(.notes) {}
         }
         // A sheet loaded before conversion still holds the old payload.
         guard LampExactID.same(conflict.localEntry.moduleId, moduleId) else { return false }
@@ -800,6 +817,7 @@ struct NotesStore {
             guard try await library.resolveNoteConflict(id: id, matching: copies, saving: edit) != nil
             else { return false }
         }
+        database.personalMarksDidChange()
         // The manager reloads the list even after a stale choice. Only the
         // last successful choice for this module should request publication.
         for pending in try await library.pendingSyncConflicts(kind: .note) {
