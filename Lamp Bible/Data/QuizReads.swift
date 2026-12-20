@@ -97,6 +97,17 @@ enum QuizReads {
         }
     }
 
+    func questionsForDay(moduleId: String, day: Int, ageGroup: String) throws -> [QuizQuestion] {
+        try read(moduleId, missing: []) { db in
+            try QuizQuestion
+                .filter(Column("quiz_module_id") == moduleId)
+                .filter(Column("day") == day)
+                .filter(Column("age_group") == ageGroup)
+                .order(Column("sv"), Column("ev"), Column("question_index"))
+                .fetchAll(db)
+        }
+    }
+
     /// Get distinct age groups used in quiz questions for a module
     func getQuizQuestionAgeGroups(moduleId: String) throws -> [String] {
         try read(moduleId, missing: []) { db in

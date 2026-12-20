@@ -6,6 +6,38 @@ import XCTest
 @testable import Lamp_Bible
 
 final class QuizReadsTests: XCTestCase {
+    @MainActor
+    func testLibrarySortsInstalledQuizzesByNaturalName() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        try store.write { db in
+            try db.execute(sql: "UPDATE quiz_modules SET name = CASE id WHEN 'practice' THEN 'Quiz 10' ELSE 'Quiz 2' END")
+        }
+        try await convert(store, fetching: nil)
+        let rows = try await QuizLibraryItem.load(database: store, includeBundle: false)
+        XCTAssertEqual(rows.map { $0.module.id }, ["review", "practice"])
+        XCTAssertTrue(rows.allSatisfy { !$0.bundled })
+    }
+
+    func testLibraryWithoutQuizzesIsEmpty() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let rows = try await QuizLibraryItem.load(database: store, includeBundle: false)
+        XCTAssertTrue(rows.isEmpty)
+    }
+
+    func testLibraryDayIncludesEveryReadingInPassageOrder() throws {
+        let store = try UserModulesFixture.settled(in: self)
+        try store.write { db in
+            try db.execute(sql: """
+                UPDATE quiz_questions SET sv = 1001002, ev = 1001002
+                WHERE quiz_module_id = 'review' AND question_index = 0
+                """)
+        }
+        let questions = try store.quizzes.questionsForDay(moduleId: "review", day: 1, ageGroup: "adult")
+        XCTAssertEqual(questions.map(\.sv), [1001001, 1001002])
+        XCTAssertTrue(try store.quizzes.questionsForDay(moduleId: "review", day: 2, ageGroup: "adult").isEmpty)
+        XCTAssertTrue(try store.quizzes.questionsForDay(moduleId: "review", day: 1, ageGroup: "child").isEmpty)
+    }
+
     private func convert(_ store: ModuleDatabase, fetching server: LibraryServer?) async throws {
         let job = LibraryConversion(database: store, phone: store.phone,
                                     support: store.documentsURL.appendingPathComponent("Support"),
@@ -75,6 +107,7 @@ final class QuizReadsTests: XCTestCase {
             let questions = try reads.getQuizQuestionsForReading(
                 moduleId: id, day: 1, sv: 1_001_001, ev: 1_001_001, ageGroup: "adult"
             )
+            XCTAssertEqual(try reads.questionsForDay(moduleId: id, day: 1, ageGroup: "adult"), questions)
             XCTAssertEqual(questions.map(\.questionIndex), Array(0..<count))
             for var question in questions {
                 let single = try XCTUnwrap(reads.getQuizQuestion(moduleId: id, rowID: question.id, installed: installed))

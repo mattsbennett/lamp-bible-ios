@@ -848,6 +848,9 @@ struct StudyUITestLibrary {
         }
         try await install(dictionary, id: "places", kind: .dictionary)
         if let book { try await install(book, id: "guide", kind: .book) }
+        if let quiz = ProcessInfo.processInfo.environment["LAMP_TEST_QUIZ"] {
+            try await install(quiz, id: "creation", kind: .quiz)
+        }
         try await store.phone.load()
 
         let writings = WritingStore.shared
@@ -876,6 +879,8 @@ private struct StudyUITestReader: View {
         ZStack {
             if let failure {
                 Text(failure)
+            } else if ready && ProcessInfo.processInfo.arguments.contains("-lamp-study-today") {
+                PlanView()
             } else if ready {
                 @Bindable var navigator = navigator
                 NavigationStack(path: $navigator.stack) {
@@ -907,7 +912,9 @@ private struct StudyUITestReader: View {
                 let pane = PhoneStudyPane.shared
                 pane.apply(.pin(LampPinnedItem(kind: .lexiconEntry, moduleID: "strongs_greek", key: "G26", title: "ἀγάπη")))
                 pane.mode = .notes
-                if fixture.book != nil {
+                if ProcessInfo.processInfo.arguments.contains("-lamp-study-today") {
+                    ready = true
+                } else if fixture.book != nil {
                     showingBook = true
                 } else {
                     navigator.open(.passage(.init(verseID: 1_001_001)))

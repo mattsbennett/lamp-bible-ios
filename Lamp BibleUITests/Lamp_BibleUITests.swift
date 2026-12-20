@@ -70,6 +70,13 @@ final class Lamp_BibleUITests: XCTestCase {
 
     #if DEBUG && targetEnvironment(simulator)
     @MainActor
+    func testLibraryOpensInstalledQuiz() {
+        let study = StudyReaderUI()
+        study.openQuizzes()
+        study.openCreationQuiz()
+    }
+
+    @MainActor
     func testReaderWordOpensLexiconInPane() {
         let study = StudyReaderUI()
         study.launchWithWords()
@@ -470,6 +477,44 @@ struct StudyReaderUI {
         openNote(fromBook: fromBook)
     }
 
+    func openQuizzes(withQuiz: Bool = true) {
+        app.launchArguments.append("-lamp-study-today")
+        if withQuiz {
+            app.launchEnvironment["LAMP_TEST_QUIZ"] = #"""
+                {"meta":{"schemaVersion":"1.0","id":"creation","type":"quiz","planId":"start","name":"Creation",
+                  "description":"Questions about Genesis 1","ageGroups":[{"id":"adult","label":"Adult","ageRange":"18+"}]},
+                 "days":[{"day":1,"readings":[{"sv":1001001,"ev":1001001,"quizzes":{"adult":[
+                  {"question":"Who created the heavens?","answer":"God.","theme":"narrative",
+                   "christFocused":false,"references":[1001001]}]}}]}]}
+                """#
+        }
+        launch()
+        let library = app.buttons["Library"].firstMatch
+        XCTAssertTrue(library.waitForExistence(timeout: 45))
+        library.tap()
+        XCTAssertTrue(app.navigationBars["Library"].waitForExistence(timeout: 10))
+        let row = app.buttons["lamp.library.quizzes"].firstMatch
+        for _ in 0..<5 where !row.isHittable {
+            app.scrollViews.firstMatch.swipeUp(velocity: .slow)
+        }
+        XCTAssertTrue(row.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        row.tap()
+        let title = app.descendants(matching: .any)["lamp.header.title"].firstMatch
+        XCTAssertTrue(title.wait(for: \.label, toEqual: "Quizzes", timeout: 10))
+        if withQuiz { XCTAssertTrue(creation.waitForExistence(timeout: 10)) }
+    }
+
+    private var creation: XCUIElement {
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Creation'")).firstMatch
+    }
+
+    func openCreationQuiz() {
+        creation.tap()
+        XCTAssertTrue(app.buttons["Show Answer"].firstMatch.waitForExistence(timeout: 10),
+                      "Missing quiz answer button")
+        XCTAssertNotNil(hittableText("Who created the heavens?", timeout: 10))
+    }
+
     func launch(fromBook: Bool = false, ai: Bool = false, list: Bool = false) {
         if ai { app.launchArguments += ["-AgentRemoteDemo", "chat"] }
         if list { app.launchArguments.append("-lamp-open-writings") }
@@ -504,7 +549,7 @@ struct StudyReaderUI {
             XCTAssertTrue(read.waitForExistence(timeout: 15))
             read.tap()
         }
-        if !list { XCTAssertTrue(pinned.wait(for: \.label, toEqual: "ἀγάπη", timeout: 45)) }
+        if !list && !app.launchArguments.contains("-lamp-study-today") { XCTAssertTrue(pinned.wait(for: \.label, toEqual: "ἀγάπη", timeout: 45)) }
     }
 
     func openNote(fromBook: Bool = false) {

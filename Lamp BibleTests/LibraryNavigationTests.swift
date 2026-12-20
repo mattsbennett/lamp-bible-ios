@@ -382,7 +382,7 @@ final class LibraryNavigationTests: XCTestCase {
 
     @MainActor
     func testSheetOffersExactlyTheLandedPlacesAndOpensThem() {
-        let landed: Set<LampLibraryPlace> = [.today, .reader, .search, .books, .dictionaries, .plans, .writing, .decks, .modules]
+        let landed: Set<LampLibraryPlace> = [.today, .reader, .search, .books, .dictionaries, .plans, .quizzes, .writing, .decks, .modules]
         for ai in [false, true] {
             XCTAssertEqual(PhoneLibraryPlaces.groups(aiEnabled: ai), LampLibraryPlaces.groups(available: landed, aiEnabled: ai))
         }
@@ -392,7 +392,7 @@ final class LibraryNavigationTests: XCTestCase {
         let reader = navigator.path
         let screens: [(LampLibraryPlace, AppNavigator.Screen)] = [
             (.books, .books), (.dictionaries, .dictionaries), (.plans, .plans), (.search, .search), (.writing, .writings),
-            (.decks, .decks), (.modules, .modules(nil))
+            (.quizzes, .quizzes), (.decks, .decks), (.modules, .modules(nil))
         ]
         for (place, screen) in screens {
             PhoneLibraryPlaces.open(place, in: navigator)

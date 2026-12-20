@@ -4088,9 +4088,8 @@ struct ReaderView: View {
                     QuizSheetView(
                         quizModule: module,
                         day: dayNum,
-                        sv: reading.sv,
-                        ev: reading.ev,
-                        readingDescription: reading.description
+                        readingDescription: reading.description,
+                        scope: .reading(sv: reading.sv, ev: reading.ev)
                     )
                     .id(LampExactID("\(dayNum):\(reading.sv):\(reading.ev):\(module.id)"))
                 }
@@ -5214,9 +5213,14 @@ struct QuizSheetState {
 struct QuizSheetView: View {
     let quizModule: QuizModule
     let day: Int
-    let sv: Int
-    let ev: Int
     let readingDescription: String
+    enum Scope {
+        case reading(sv: Int, ev: Int)
+        case library(days: [Int], selection: Binding<Int>, bundled: Bool)
+    }
+    let scope: Scope
+    @State private var wordsPerMinute = Double(LampPreferenceDefaults.plansWordsPerMinute)
+    @State private var translationID = ""
     @State private var quiz = QuizSheetState()
     @Environment(\.dismiss) private var dismiss
     @State private var previewState: PreviewSheetState? = nil
@@ -5274,7 +5278,7 @@ struct QuizSheetView: View {
             subtitle: selectedAgeGroupLabel.map { "\(readingDescription) · \($0)" } ?? readingDescription,
             text: text,
             languageCode: quizLanguageCode,
-            wordsPerMinute: UserDatabase.shared.getSettings().planWpm
+            wordsPerMinute: wordsPerMinute
         )
     }
 
@@ -5318,6 +5322,12 @@ struct QuizSheetView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
+                if case let .library(days, selection, _) = scope {
+                    Picker("Day", selection: selection) {
+                        ForEach(days, id: \.self) { day in Text("Day \(day)").tag(day) }
+                    }
+                    .pickerStyle(.menu)
+                }
                 if quiz.isLoading {
                     ProgressView()
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -5438,7 +5448,7 @@ struct QuizSheetView: View {
             .sheet(item: $previewState) { _ in
                 PreviewSheet(
                     state: $previewState,
-                    translationId: UserDatabase.shared.getSettings().readerTranslation,
+                    translationId: translationID,
                     contextAmount: contextAmount
                 )
             }
@@ -5446,11 +5456,27 @@ struct QuizSheetView: View {
                 // Read the preference again on opening. A later picker choice
                 // cancels this task and hides the previous group's questions.
                 let group = quiz.requestedAgeGroup
-                let loaded = await Task.detached(priority: .userInitiated) { [quizModule, day, sv, ev] in
-                    let age = group ?? UserDatabase.shared.getSettings().defaultQuizAgeGroup
-                    return (age, quizModule.questionsForReading(day: day, sv: sv, ev: ev, ageGroup: age))
+                let preferences = Self.preferences
+                let loaded = await Task.detached(priority: .userInitiated) { [quizModule, day, scope] in
+                    let settings = preferences.sync { UserDatabase.shared.getSettings() }
+                    var age = group ?? settings.defaultQuizAgeGroup
+                    let questions: [QuizQuestion]
+                    switch scope {
+                    case .library(_, _, let bundled):
+                        let source: QuizReads = bundled ? .bundled : ModuleDatabase.shared.quizzes
+                        let groups = quizModule.ageGroups
+                        if !groups.contains(where: { $0.id == age }), let first = groups.first {
+                            age = first.id
+                        }
+                        questions = (try? source.questionsForDay(moduleId: quizModule.id, day: day, ageGroup: age)) ?? []
+                    case .reading(let sv, let ev):
+                        questions = quizModule.questionsForReading(day: day, sv: sv, ev: ev, ageGroup: age)
+                    }
+                    return (age, questions, settings.planWpm, settings.readerTranslation)
                 }.value
                 guard !Task.isCancelled, quiz.requestedAgeGroup == group else { return }
+                wordsPerMinute = loaded.2
+                translationID = loaded.3
                 quiz.apply(loaded.1, for: loaded.0) { speech.stop() }
             }
             // Opened full height: a question and its answer need the room, and
@@ -5794,7 +5820,7 @@ struct QuizSheetView: View {
                 return (sv, ev, label)
             }
         let questionID = question.id
-        let translationId = UserDatabase.shared.getSettings().readerTranslation
+        let translationId = translationID
         let loaded = await Task.detached(priority: .userInitiated) {
             citations.compactMap { citation -> QuizPassage? in
                 // Up to two cited verses, and the one after them as context,
@@ -6061,9 +6087,14 @@ struct QuizSheetView: View {
         quiz.currentIndex = index
     }
 
+    // A day opened immediately after a picker change reads the new choice.
+    private static let preferences = DispatchQueue(label: "lamp.quiz.preferences", qos: .userInitiated)
+
     private func saveAgeGroupPreference(_ ageGroup: String) {
-        try? UserDatabase.shared.updateSettings { settings in
-            settings.defaultQuizAgeGroup = ageGroup
+        Self.preferences.async {
+            try? UserDatabase.shared.updateSettings { settings in
+                settings.defaultQuizAgeGroup = ageGroup
+            }
         }
     }
 }

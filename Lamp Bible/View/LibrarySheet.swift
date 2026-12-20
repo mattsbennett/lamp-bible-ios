@@ -5,7 +5,7 @@ import SwiftUI
 /// labels and visibility of the rows.
 enum PhoneLibraryPlaces {
     private static let screens: [LampLibraryPlace: AppNavigator.Screen] = [
-        .search: .search, .books: .books, .dictionaries: .dictionaries, .plans: .plans,
+        .search: .search, .books: .books, .dictionaries: .dictionaries, .plans: .plans, .quizzes: .quizzes,
         .writing: .writings, .decks: .decks, .modules: .modules(nil)
     ]
 

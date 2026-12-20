@@ -145,6 +145,10 @@ struct PlanView: View {
             }
             .task(id: recentRevision) {
                 guard userSettings != nil else { return }
+                #if DEBUG && targetEnvironment(simulator)
+                // Recent decks live outside the temporary study library.
+                guard StudyUITestLibrary.current == nil else { return }
+                #endif
                 let loaded = await ContinueCard.recent(keeps: Set(keptIDs))
                 guard !Task.isCancelled else { return }
                 recent = loaded
@@ -252,6 +256,8 @@ struct PlanView: View {
             )
         case .decks:
             DeckLibraryView(inSheet: false)
+        case .quizzes:
+            QuizLibraryView()
         case .plans:
             PlanPickerView()
         case .modules(let action):
