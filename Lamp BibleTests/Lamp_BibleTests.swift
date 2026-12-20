@@ -2301,6 +2301,100 @@ final class ToolbarCollapseTrackerTests: XCTestCase {
     }
 }
 
+final class ReaderHighlightBandTests: XCTestCase {
+    private final class RecordingLayoutManager: CompactBackgroundLayoutManager {
+        var bands: [CGRect] = []
+
+        override func bandRects(for rect: CGRect, characterRange: NSRange) -> [CGRect] {
+            let result = super.bandRects(for: rect, characterRange: characterRange)
+            bands.append(contentsOf: result)
+            return result
+        }
+    }
+
+    @MainActor
+    private func passage(_ layout: RecordingLayoutManager) -> UITextView {
+        // The reader's minimum marker size makes the raised letters taller than the line.
+        let size: CGFloat = 14
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = 2
+        layout.lineSpacingTrim = style.lineSpacing + size * 0.04
+        layout.trimTopFraction = 0.25
+        let storage = NSTextStorage()
+        storage.addLayoutManager(layout)
+        let container = NSTextContainer()
+        layout.addTextContainer(container)
+        // After insets and line fragment padding, 164 points puts “mand” on a new line.
+        let view = UITextView(frame: CGRect(x: 0, y: 0, width: 206, height: 200), textContainer: container)
+        view.isEditable = false
+        view.isScrollEnabled = false
+        view.overrideUserInterfaceStyle = .dark
+        view.backgroundColor = .lampReaderBackground
+        view.textContainerInset = UIEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
+
+        let text = NSMutableAttributedString(
+            string: "Everyone who believes that kJesus is the lChrist has been born of God, " +
+                "mand everyone who loves the Father loves His child as well.",
+            attributes: [
+                .font: LampTheme.serif(size: size),
+                .paragraphStyle: style,
+                .foregroundColor: UIColor.lampReaderText,
+                .backgroundColor: UIColor.lampHighlightFill(.systemYellow)
+            ])
+        for word in ["kJesus", "lChrist", "mand"] {
+            let start = (text.string as NSString).range(of: word).location
+            text.addAttributes([
+                .font: LampTheme.serif(size: max(size * 0.64, 11), italic: true),
+                .foregroundColor: UIColor.lampCaption,
+                .baselineOffset: max(size * 0.32, 5)
+            ], range: NSRange(location: start, length: 1))
+        }
+        storage.setAttributedString(text)
+        view.layoutIfNeeded()
+        layout.ensureLayout(for: container)
+        return view
+    }
+
+    @MainActor
+    func testRaisedMarkersLeaveEqualHeightBandsWithGaps() throws {
+        let layout = RecordingLayoutManager()
+        let view = passage(layout)
+        let glyphs = layout.glyphRange(for: view.textContainer)
+        var lines: [(fragment: CGRect, glyphs: NSRange)] = []
+        layout.enumerateLineFragments(forGlyphRange: glyphs) { fragment, _, _, range, _ in
+            lines.append((fragment, range))
+        }
+        XCTAssertGreaterThanOrEqual(lines.count, 4)
+        let text = view.textStorage.string as NSString
+        for word in ["kJesus", "lChrist"] {
+            let glyph = layout.glyphIndexForCharacter(at: text.range(of: word).location)
+            XCTAssertTrue(lines.dropFirst().contains {
+                $0.glyphs.location < glyph && NSLocationInRange(glyph, $0.glyphs)
+            }, "\(word) must start mid-line")
+        }
+        let marker = layout.glyphIndexForCharacter(at: text.range(of: "mand").location)
+        XCTAssertTrue(lines.dropFirst().contains { $0.glyphs.location == marker }, "m must start a wrapped line")
+
+        let origin = CGPoint(x: view.textContainerInset.left, y: view.textContainerInset.top)
+        layout.bands.removeAll()
+        _ = UIGraphicsImageRenderer(size: view.bounds.size).image { _ in
+            layout.drawBackground(forGlyphRange: glyphs, at: origin)
+        }
+        let bands = layout.bands.sorted { $0.minY < $1.minY }
+        XCTAssertEqual(bands.count, lines.count)
+        for (above, below) in zip(bands, bands.dropFirst()) {
+            XCTAssertGreaterThan(below.minY, above.maxY)
+            XCTAssertEqual(above.height, below.height, accuracy: 0.01)
+        }
+
+        // The first line has no markers, so the original fragment trim must still fit exactly.
+        let first = try XCTUnwrap(lines.first)
+        let band = try XCTUnwrap(bands.first)
+        XCTAssertEqual(band.minY, origin.y + first.fragment.minY + layout.lineSpacingTrim * 0.25, accuracy: 0.01)
+        XCTAssertEqual(band.height, first.fragment.height - layout.lineSpacingTrim, accuracy: 0.01)
+    }
+}
+
 /// Linked scrolling reads the current verse from just under the reader's header,
 /// and brings a verse there when the panel leads. Verse positions count from
 /// the top of the reader's text, which sits below the previous-chapter button,

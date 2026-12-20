@@ -22,7 +22,7 @@ import CoreText
 /// and rounded corners to match text height rather than full line height
 class CompactBackgroundLayoutManager: NSLayoutManager {
 
-    /// Amount to trim from bottom of background rects (where line spacing is added)
+    /// Space to leave clear between consecutive highlight bands.
     var lineSpacingTrim: CGFloat = 0
 
     /// How much of the trim comes off the top rather than the bottom: the
@@ -42,18 +42,58 @@ class CompactBackgroundLayoutManager: NSLayoutManager {
         super.drawBackground(forGlyphRange: glyphsToShow, at: origin)
     }
 
-    /// The right edge of the marked text on the line a rect covers, short of
-    /// any space the line ends with: TextKit runs a highlight on to the
-    /// margin when a line wraps at a space inside it.
-    private func inkMaxX(for rect: CGRect, characterRange charRange: NSRange) -> CGFloat? {
-        guard let container = textContainers.first, let storage = textStorage else { return nil }
+    /// TextKit can coalesce several full-width lines into one background rect.
+    func bandRects(for rect: CGRect, characterRange charRange: NSRange) -> [CGRect] {
+        guard let container = textContainers.first, let storage = textStorage else { return [] }
         let local = rect.offsetBy(dx: -drawingOrigin.x, dy: -drawingOrigin.y)
-        let onLine = glyphRange(forBoundingRect: local, in: container)
         let marked = glyphRange(forCharacterRange: charRange, actualCharacterRange: nil)
-        let glyphs = NSIntersectionRange(onLine, marked)
-        guard glyphs.length > 0 else { return nil }
-        var chars = characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+        let covered = NSIntersectionRange(glyphRange(forBoundingRect: local, in: container), marked)
+        guard covered.length > 0 else { return [] }
+
         let text = storage.string as NSString
+        var bands: [CGRect] = []
+        enumerateLineFragments(forGlyphRange: covered) { [self] fragment, used, _, line, _ in
+            guard used.maxY > local.minY, used.minY < local.maxY else { return }
+            let glyphs = NSIntersectionRange(line, marked)
+            let chars = NSIntersectionRange(charRange, characterRange(forGlyphRange: glyphs, actualGlyphRange: nil))
+            guard chars.length > 0 else { return }
+
+            let left = max(local.minX, fragment.minX)
+            var right = min(local.maxX, fragment.maxX)
+            if let ink = inkMaxX(for: chars, in: container, text: text) {
+                right = min(right, ink + 2)
+            }
+            guard right > left else { return }
+
+            // A raised marker can enlarge the fragment or be its first glyph.
+            // Reconstruct the ordinary line at the body baseline before trimming.
+            var body: (font: UIFont, index: Int)?
+            storage.enumerateAttributes(in: chars) { attributes, range, _ in
+                guard (attributes[.baselineOffset] as? NSNumber)?.doubleValue ?? 0 == 0,
+                      let font = attributes[.font] as? UIFont,
+                      font.pointSize > (body?.font.pointSize ?? 0) else { return }
+                body = (font, range.location)
+            }
+            var band = CGRect(x: left, y: fragment.minY, width: right - left, height: fragment.height)
+            if let (font, character) = body {
+                let glyph = glyphIndexForCharacter(at: character)
+                let baseline = fragment.minY + location(forGlyphAt: glyph).y
+                let style = storage.attribute(.paragraphStyle, at: chars.location, effectiveRange: nil) as? NSParagraphStyle
+                band.origin.y = baseline - font.ascender
+                band.size.height = font.lineHeight + (style?.lineSpacing ?? 0)
+            }
+            if lineSpacingTrim > 0 && band.height > lineSpacingTrim {
+                band.origin.y += lineSpacingTrim * trimTopFraction
+                band.size.height -= lineSpacingTrim
+            }
+            bands.append(band.offsetBy(dx: drawingOrigin.x, dy: drawingOrigin.y))
+        }
+        return bands
+    }
+
+    /// TextKit fills to the margin when a line wraps at a marked space.
+    private func inkMaxX(for range: NSRange, in container: NSTextContainer, text: NSString) -> CGFloat? {
+        var chars = range
         while chars.length > 0,
               let scalar = Unicode.Scalar(text.character(at: chars.location + chars.length - 1)),
               CharacterSet.whitespacesAndNewlines.contains(scalar) {
@@ -61,7 +101,7 @@ class CompactBackgroundLayoutManager: NSLayoutManager {
         }
         guard chars.length > 0 else { return nil }
         let inked = glyphRange(forCharacterRange: chars, actualCharacterRange: nil)
-        return boundingRect(forGlyphRange: inked, in: container).maxX + drawingOrigin.x
+        return boundingRect(forGlyphRange: inked, in: container).maxX
     }
 
     override func fillBackgroundRectArray(_ rectArray: UnsafePointer<CGRect>, count rectCount: Int, forCharacterRange charRange: NSRange, color: UIColor) {
@@ -74,22 +114,10 @@ class CompactBackgroundLayoutManager: NSLayoutManager {
         context.setFillColor(color.cgColor)
 
         for i in 0..<rectCount {
-            var rect = rectArray[i]
-
-            // End the band where the marked words end, plus a hair of padding.
-            if let maxX = inkMaxX(for: rect, characterRange: charRange), maxX + 2 < rect.maxX {
-                rect.size.width = max(0, maxX + 2 - rect.minX)
+            for band in bandRects(for: rectArray[i], characterRange: charRange) {
+                let path = UIBezierPath(roundedRect: band, cornerRadius: min(cornerRadius, band.height / 2))
+                context.addPath(path.cgPath)
             }
-
-            // Adjust rect to trim line spacing
-            if lineSpacingTrim > 0 && rect.height > lineSpacingTrim {
-                rect.origin.y += lineSpacingTrim * trimTopFraction
-                rect.size.height -= lineSpacingTrim
-            }
-
-            // Draw with rounded corners
-            let path = UIBezierPath(roundedRect: rect, cornerRadius: min(cornerRadius, rect.height / 2))
-            context.addPath(path.cgPath)
         }
 
         context.fillPath()
@@ -507,12 +535,8 @@ struct ChapterTextView: UIViewRepresentable {
         return [.font: font, .paragraphStyle: style, .foregroundColor: UIColor.lampCaption]
     }
 
-    /// Fit highlight backgrounds to the text rather than the whole line pitch,
-    /// leaving a small gap between the bands of consecutive lines.
+    /// Leave the line spacing and a little of the font’s own leading clear.
     private func configureHighlightBands(_ layoutManager: CompactBackgroundLayoutManager) {
-        // The band covers the font's own line height; the leading under it
-        // stays clear, so a highlight over several lines reads as lines, not
-        // a slab.
         layoutManager.lineSpacingTrim = lineSpacing + fontSize * 0.04
         layoutManager.trimTopFraction = 0.25
     }
