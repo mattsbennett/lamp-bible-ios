@@ -383,7 +383,7 @@ final class LibraryNavigationTests: XCTestCase {
 
     @MainActor
     func testSheetOffersExactlyTheLandedPlacesAndOpensThem() {
-        let landed: Set<LampLibraryPlace> = [.today, .reader, .search, .books, .dictionaries, .plans, .quizzes, .notesAndHighlights, .chats, .writing, .decks, .modules]
+        let landed: Set<LampLibraryPlace> = [.today, .reader, .search, .bibles, .books, .dictionaries, .plans, .quizzes, .notesAndHighlights, .chats, .writing, .decks, .modules]
         for ai in [false, true] {
             XCTAssertEqual(PhoneLibraryPlaces.groups(aiEnabled: ai), LampLibraryPlaces.groups(available: landed, aiEnabled: ai))
         }
@@ -392,7 +392,7 @@ final class LibraryNavigationTests: XCTestCase {
         guard case .passage = navigator.path.first else { return XCTFail("Reader did not open") }
         let reader = navigator.path
         let screens: [(LampLibraryPlace, AppNavigator.Screen)] = [
-            (.books, .books), (.dictionaries, .dictionaries), (.plans, .plans), (.search, .search), (.writing, .writings),
+            (.bibles, .bibles), (.books, .books), (.dictionaries, .dictionaries), (.plans, .plans), (.search, .search), (.writing, .writings),
             (.notesAndHighlights, .notesAndHighlights), (.chats, .chats), (.quizzes, .quizzes), (.decks, .decks), (.modules, .modules(nil))
         ]
         for (place, screen) in screens {

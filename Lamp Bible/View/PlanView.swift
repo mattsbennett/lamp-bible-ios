@@ -250,6 +250,8 @@ struct PlanView: View {
             DictionariesView()
         case .dictionaryEntry(let place, let others):
             DictionariesView(place: place, others: others)
+        case .bibles:
+            BiblesView()
         case .books:
             BookLibraryView()
         case .writings:

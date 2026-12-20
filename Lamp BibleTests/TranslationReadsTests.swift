@@ -399,6 +399,65 @@ final class TranslationReadsTests: XCTestCase {
         XCTAssertEqual(try api.searchAllTranslations(query: "ברא", translationIds: ["HEB1"]).results.map(\.ref), [ref])
     }
 
+    func testBibleShelfGroupsVisibleTranslations() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        try await install(store)
+        try await store.phone.load()
+        try claim(store)
+        let database = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
+        let bibles = try await PhoneBibles.load(database: database, hidden: "SECOND")
+        let sections = bibles.shelf.sections
+        let english = try XCTUnwrap(sections.first { $0.rows.contains { $0.moduleID == "BSB" } })
+        let installed = try XCTUnwrap(english.rows.first { $0.moduleID == id })
+        XCTAssertEqual(installed.name, "Parallel")
+        XCTAssertEqual(installed.abbreviation, id)
+        XCTAssertTrue(installed.tagsStrongs)
+        XCTAssertEqual(installed.coverageLine, "1 book")
+        XCTAssertEqual(bibles.info[installed.id]?.isBundled, false)
+        XCTAssertFalse(sections.flatMap(\.rows).contains { $0.moduleID == "SECOND" })
+        XCTAssertEqual(sections.last?.title, "Biblical Languages")
+        XCTAssertEqual(sections.last?.rows.map(\.moduleID), ["TAHOT", "TAGNT", "LXX"])
+        XCTAssertEqual(sections.last?.rows.last?.coverageLine, "Old Testament only")
+    }
+
+    func testBibleOpensAtCurrentPassage() async throws {
+        try await checkBibleOpening(at: 43_003_016, expected: 43_003_016)
+    }
+
+    func testBibleOpensAtFirstBookWhenUncovered() async throws {
+        try await checkBibleOpening(at: 19_023_004, expected: 40_001_001)
+    }
+
+    private func checkBibleOpening(at verse: Int, expected: Int) async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let database = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
+        let bibles = try await PhoneBibles.load(database: database, hidden: "")
+        await MainActor.run {
+            let navigator = AppNavigator()
+            navigator.open(.bibles)
+            bibles.open(LampExactID("TAGNT"), at: verse, in: navigator)
+            guard case .passage(let passage) = navigator.path.last else { return XCTFail("Reader did not open") }
+            XCTAssertEqual(passage.translationID, LampExactID("TAGNT"))
+            XCTAssertEqual(passage.verseID, expected)
+        }
+    }
+
+    func testPickerRecognizesNehemiahWithinEzra() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        try UserModulesFixture.copy(compile(id, in: store), into: store)
+        try store.write { db in
+            for book in 2...66 where book != 16 {
+                try db.execute(sql: """
+                    INSERT INTO translation_books(id, translation_id, book_number, book_id, name, testament, chapter_count)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """, arguments: ["FIRST:\(book)", id, book, String(book), "Book \(book)",
+                                     book < 40 ? "OT" : "NT", book == 15 ? 23 : 1])
+            }
+        }
+        let database = TranslationDatabase(userDb: store, index: StrongsIndex(dbQueue: nil))
+        XCTAssertTrue(database.holdsWholeBible(translationId: id))
+    }
+
     func testMainThreadMatrixAndRemovalBypassOldCaches() async throws {
         let store = try UserModulesFixture.empty(in: self)
         try await install(store)

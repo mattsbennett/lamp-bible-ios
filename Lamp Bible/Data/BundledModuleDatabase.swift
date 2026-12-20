@@ -1425,7 +1425,7 @@ class TranslationDatabase {
     }
 
     func holdsWholeBible(translationId: String) -> Bool {
-        LampCanonicalBooks.holdsEveryBook(chapterCounts(translationId: translationId).keys)
+        LampBibleShelf.Coverage(chapterCounts(translationId: translationId)) == .wholeBible
     }
 
     func covers(_ book: Int, translationId: String) -> Bool? {

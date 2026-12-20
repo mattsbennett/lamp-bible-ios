@@ -70,6 +70,13 @@ final class Lamp_BibleUITests: XCTestCase {
 
     #if DEBUG && targetEnvironment(simulator)
     @MainActor
+    func testLibraryOpensBible() {
+        let study = StudyReaderUI()
+        study.openBibles()
+        study.chooseKingJames()
+    }
+
+    @MainActor
     func testLibraryOpensReaderChat() {
         let study = StudyReaderUI()
         study.openChats()
@@ -535,6 +542,18 @@ struct StudyReaderUI {
         row.tap()
         let heading = app.descendants(matching: .any)["lamp.header.title"].firstMatch
         XCTAssertTrue(heading.wait(for: \.label, toEqual: title, timeout: 10))
+    }
+
+    func openBibles() {
+        app.launchArguments.append("-lamp-study-today")
+        openLibraryPlace("bibles", title: "Bibles")
+        XCTAssertTrue(app.buttons["lamp.bibles.KJV"].firstMatch.waitForExistence(timeout: 15))
+    }
+
+    func chooseKingJames() {
+        tap("lamp.bibles.KJV")
+        let reader = app.buttons.matching(NSPredicate(format: "label CONTAINS 'KJV' AND label CONTAINS 'Genesis 1'")).firstMatch
+        XCTAssertTrue(reader.waitForExistence(timeout: 15), "Reader did not open KJV at Genesis 1")
     }
 
     func openChats(_ demo: String = "list") {

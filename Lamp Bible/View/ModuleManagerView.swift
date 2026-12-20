@@ -175,6 +175,22 @@ struct DisplayModule: Identifiable {
     // Reference to underlying user module (nil for bundled)
     let userModule: Module?
 
+    init(translation: TranslationModule, database: TranslationDatabase) {
+        let count = try? database.getTotalVerseCount(translationId: translation.id)
+        let id = "translation-\(translation.id)"
+        if (try? database.isTranslationBundled(id: translation.id)) ?? translation.isBundled {
+            self.init(id: id, name: translation.name, type: .translation,
+                      description: translation.translationDescription?.isEmpty == false ? translation.translationDescription : nil,
+                      version: translation.abbreviation, entryCount: count ?? 0)
+        } else {
+            let module = Module(id: id, type: .translation, name: translation.name,
+                                description: translation.translationDescription, version: translation.abbreviation,
+                                filePath: "\(translation.id).lamp", isEditable: false)
+            self.init(from: module, entryCount: count ?? 0)
+        }
+        isStrongsTagged = translation.features?.strongs == true
+    }
+
     /// Create from a user module
     init(from module: Module, entryCount: Int? = nil, series: String? = nil) {
         self.id = module.id
@@ -1334,35 +1350,7 @@ struct ModuleManagerView: View {
         // Load translations from GRDB (bundled + user-imported)
         if let translations = try? TranslationDatabase.shared.getAllTranslations() {
             for translation in translations {
-                let verseCount = (try? TranslationDatabase.shared.getTotalVerseCount(translationId: translation.id)) ?? 0
-                let isBundled = (try? TranslationDatabase.shared.isTranslationBundled(id: translation.id)) ?? true
-
-                if isBundled {
-                    var display = DisplayModule(
-                        id: "translation-\(translation.id)",
-                        name: translation.name,
-                        type: .translation,
-                        description: translation.translationDescription?.isEmpty == false ? translation.translationDescription : nil,
-                        version: translation.abbreviation,
-                        entryCount: verseCount
-                    )
-                    display.isStrongsTagged = translation.features?.strongs == true
-                    allModules.append(display)
-                } else {
-                    // User-imported translation - create a Module to use the user DisplayModule initializer
-                    let userModule = Module(
-                        id: "translation-\(translation.id)",
-                        type: .translation,
-                        name: translation.name,
-                        description: translation.translationDescription,
-                        version: translation.abbreviation,
-                        filePath: "\(translation.id).lamp",
-                        isEditable: false
-                    )
-                    var display = DisplayModule(from: userModule, entryCount: verseCount)
-                    display.isStrongsTagged = translation.features?.strongs == true
-                    allModules.append(display)
-                }
+                allModules.append(DisplayModule(translation: translation, database: .shared))
             }
         }
 

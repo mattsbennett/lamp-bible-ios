@@ -839,6 +839,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
             "ReaderPlaces.swift": ["database.getTranslation", "database.getTranslation"],
             "CommentaryLanding.swift": ["database.getTranslation"],
             "ModuleSearch.swift": ["translationDb.getAllTranslations"],
+            "BiblesView.swift": ["database.getAllTranslations"],
             "StrongsAnalysisView.swift": Array(repeating: "database.getAllTranslations", count: 4),
             // The two sides of the facade, and its old-store queries.
             "StrongsIndex.swift": ["database.getAllTranslations", "database.getTranslation"],
