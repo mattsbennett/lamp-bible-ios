@@ -21990,6 +21990,13 @@ final class ModuleShareSelectionTests: XCTestCase {
         XCTAssertFalse(selection.batch(in: original).canShare)
     }
 
+    func testSingleSeriesBatchUsesSeriesName() {
+        let series = ModuleListRow.commentaries(commentaries("Parts", ["a", "b"]))
+        let batch = ModuleShareSelection.Batch(rows: [series])
+        XCTAssertEqual(batch.requests.count, 2)
+        XCTAssertEqual(batch.name, "Parts")
+    }
+
     func testTitleCountsVisibleRowsAndShareCountsDistinctFiles() throws {
         let library = ModuleLibrarySnapshot(
             commentarySeriesGroups: [commentaries("Whole", ["one", "one", "one"]), commentaries("Parts", ["a", "b"])]
@@ -22195,6 +22202,19 @@ final class ModuleSharingTests: XCTestCase {
         let files = try contents.unpack(into: root.appendingPathComponent("unpacked"))
         XCTAssertEqual(files.map(\.lastPathComponent), ["reading.lamp", "reading-2.lamp"])
         XCTAssertEqual(try files.map { try Data(contentsOf: $0) }, [plan, quiz])
+        batch.cleanup()
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: out.path), [])
+    }
+
+    func testInvalidBundleMemberNameSharesSeparateFiles() async throws {
+        let path = "Quizzes/questions+extra.lamp"
+        let plan = try compile(.plan, id: "reading", at: planPath)
+        let quiz = try compile(.quiz, id: "questions+extra", at: path)
+        XCTAssertFalse(LampModuleBundle.isMemberName("questions+extra.lamp"))
+        let selection = [requests[0], ModuleSharing.Request(moduleID: "questions+extra", type: .quiz, name: "Quiz")]
+        let batch = try await ModuleSharing.prepare(selection, name: "2 Modules", in: library(recorded: [planPath, path]))
+        XCTAssertEqual(batch.files.map(\.lastPathComponent), ["reading.lamp", "questions+extra.lamp"])
+        XCTAssertEqual(try batch.files.map { try Data(contentsOf: $0) }, [plan, quiz])
         batch.cleanup()
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: out.path), [])
     }

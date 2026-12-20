@@ -264,7 +264,7 @@ enum ModuleSharing {
                 }
                 return Int64(size)
             }
-            guard holds(sizes) else { return batch }
+            guard holds(sizes), files.allSatisfy({ LampModuleBundle.isMemberName($0.lastPathComponent) }) else { return batch }
 
             let folder = scratchFolder(in: library.folder)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)

@@ -428,8 +428,7 @@ struct ModuleShareSelection {
         let title: String
         let deleteTitle: String
         let deleteMessage: String
-
-        var name: String { requests.count == 1 ? requests[0].name : "\(requests.count) Modules" }
+        let name: String
 
         init(rows: [ModuleListRow]) {
             let shares = rows.map(\.shareRequests)
@@ -438,6 +437,7 @@ struct ModuleShareSelection {
             canDelete = !rows.isEmpty && targets.allSatisfy { !$0.isEmpty }
             requests = ModuleSharing.Request.distinct(shares.flatMap { $0 })
             deletions = ModuleDeletion.distinct(targets.flatMap { $0 })
+            name = rows.count == 1 ? rows[0].name : "\(requests.count) Modules"
             title = rows.isEmpty ? "Select Modules" : "\(rows.count) Selected"
             deleteTitle = rows.count == 1 ? "Delete “\(rows[0].name)”?" : "Delete \(rows.count) Modules?"
             deleteMessage = rows.count == 1
