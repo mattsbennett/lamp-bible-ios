@@ -76,7 +76,9 @@ struct CommentaryReads {
         }
         guard let book = try CommentaryRows.books(in: db, module: id, first: true).first else { return nil }
         let series = try db.tableExists("series_meta", in: "main")
-        return Module(id: id, type: .commentary, name: book.title ?? "Unknown",
+        let name = try CommentaryRows.moduleName(bookTitle: book.title, seriesName: series ? book.seriesFull : nil,
+                                                 schema: "main", in: db)
+        return Module(id: id, type: .commentary, name: name,
                       description: book.seriesFull, author: book.author, filePath: "\(id).lamp",
                       seriesFull: series ? nil : book.seriesFull, seriesAbbrev: series ? nil : book.seriesAbbrev,
                       seriesId: series ? id : nil)
@@ -311,6 +313,15 @@ struct CommentaryReads {
 /// The two projections reproduce copyCompiled's keys without changing the
 /// database seen by core's resolver, outline or full-text indexes.
 enum CommentaryRows {
+    // A series may span several files. Only count books in this module's file.
+    static func moduleName(bookTitle: String?, seriesName: String?, schema: String, in db: Database) throws -> String {
+        if let seriesName,
+           let count = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM \(schema).commentary_books"), count > 1 {
+            return seriesName
+        }
+        return bookTitle ?? "Unknown"
+    }
+
     // The file owns one metadata row. The phone keys the series and its
     // books by the installed module ID even if the row has a different ID.
     static func series(in db: Database, module: String) throws -> CommentarySeries? {

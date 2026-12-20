@@ -146,11 +146,13 @@ enum UserModulesFixture {
         }
     }
 
-    static func compileSeries(in folder: URL) throws -> ModuleCompilationResult {
+    static func compileSeries(in folder: URL, includeExodus: Bool = true) throws -> ModuleCompilationResult {
         let manifest = folder.appendingPathComponent("series.json")
-        try Data(series.utf8).write(to: manifest)
+        try Data(series(includeExodus: includeExodus).utf8).write(to: manifest)
         try Data(genesis.utf8).write(to: folder.appendingPathComponent("OR_Gen.json"))
-        try Data(exodus.utf8).write(to: folder.appendingPathComponent("OR_Exod.json"))
+        if includeExodus {
+            try Data(exodus.utf8).write(to: folder.appendingPathComponent("OR_Exod.json"))
+        }
         return try LampModuleCompiler().compileSeries(seriesURL: manifest, volumesDirectory: folder)
     }
 
@@ -232,8 +234,9 @@ enum UserModulesFixture {
             let series = try Row.fetchOne(db, sql: "SELECT * FROM commentary_series WHERE id = ?", arguments: [id])
             let name: String? = isSeries ? series?["name"] : book["series_full"]
             let abbreviation: String? = isSeries ? series?["abbreviation"] : book["series_abbrev"]
+            let seriesTitle = isSeries && (result.tableCounts["commentary_books"] ?? 0) > 1 ? name : nil
             try Module(
-                id: id, type: .commentary, name: book["title"], description: name, author: book["author"],
+                id: id, type: .commentary, name: seriesTitle ?? book["title"] ?? "Unknown", description: name, author: book["author"],
                 filePath: path, fileHash: result.sha256, lastSynced: second,
                 seriesFull: isSeries ? nil : name, seriesAbbrev: isSeries ? nil : abbreviation,
                 seriesId: isSeries ? id : nil, createdAt: second, updatedAt: second
@@ -287,16 +290,18 @@ enum UserModulesFixture {
          "media":[{"id":"dawn","type":"image","filename":"dawn.png","mimeType":"image/png"}]}
         """#
 
-    private static let series = #"""
+    private static func series(includeExodus: Bool) -> String {
+        let secondVolume = includeExodus ? #",{"id":"OR_Exod","book":"Exod","bookNumber":2,"title":"Exodus","author":"J. Smith"}"# : ""
+        return #"""
         {"meta":{"schemaVersion":"1.0","id":"origins","type":"commentary-series","name":"Origins","abbreviation":"OR",
           "description":"Studies in Genesis","editor":"A. Reader","publisher":"Study Press","testament":"OT",
           "language":"en","website":"https://fixture.invalid/origins"},
          "editorPreface":"For readers.","introduction":{"text":"The beginning."},
          "abbreviations":[{"abbrev":"LXX","expansion":"Septuagint"}],
          "bibliography":[{"subsection":"General","content":{"text":"A book."}}],
-         "volumes":[{"id":"OR_Gen","book":"Gen","bookNumber":1,"title":"Genesis","author":"J. Smith"},
-                    {"id":"OR_Exod","book":"Exod","bookNumber":2,"title":"Exodus","author":"J. Smith"}]}
+         "volumes":[{"id":"OR_Gen","book":"Gen","bookNumber":1,"title":"Genesis","author":"J. Smith"}\#(secondVolume)]}
         """#
+    }
 
     // Keep the legacy unit tree and exercise the series compiler's 2.3
     // block, section and picture paths in the same file.

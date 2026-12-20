@@ -34,6 +34,39 @@ final class CommentaryReadsTests: XCTestCase {
         }
     }
 
+    func testImportedCommentaryKeepsItsSeriesNameBeforeAndAfterConversion() async throws {
+        try await checkImportedSeries(includeExodus: true, titles: ["Genesis", "Exodus"], expectedName: "Origins")
+    }
+
+    func testImportedSingleBookSeriesKeepsItsBookTitleBeforeAndAfterConversion() async throws {
+        try await checkImportedSeries(includeExodus: false, titles: ["Genesis"], expectedName: "Genesis")
+    }
+
+    private func checkImportedSeries(includeExodus: Bool, titles: [String], expectedName: String) async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let manager = ModuleSyncManager(database: store)
+        let series = try UserModulesFixture.compileSeries(
+            in: store.fileURL.deletingLastPathComponent(), includeExodus: includeExodus
+        )
+        let document = try await ModuleSyncManager.readDocument(at: series.outputURL)
+        try await manager.importDocument(document)
+
+        func checkName() async throws {
+            let books = try store.commentaries.getCommentaryBooks(moduleId: document.id)
+            XCTAssertEqual(books.map(\.title), titles)
+            let module = try XCTUnwrap(store.commentaries.getModule(id: document.id))
+            XCTAssertEqual(module.name, expectedName)
+            XCTAssertEqual(module.description, "Origins")
+            let importedName = await manager.existingModuleName(of: document)
+            XCTAssertEqual(importedName, expectedName)
+        }
+
+        XCTAssertFalse(store.isClaimed(.commentary))
+        try await checkName()
+        try await convert(store)
+        try await checkName()
+    }
+
     // Normalize only registry dates/digests and core's file-local row IDs.
     private func answers(_ store: ModuleDatabase) async throws -> [Data] {
         let reads = store.commentaries
@@ -65,6 +98,7 @@ final class CommentaryReadsTests: XCTestCase {
             let book = try XCTUnwrap(reads.getCommentaryBook(moduleId: id, bookNumber: number))
             XCTAssertEqual(try encoder.encode(book), try encoder.encode(volumes.last))
             var module = try XCTUnwrap(reads.getModule(id: id))
+            if id == "beginnings" { XCTAssertEqual(module.name, "Beginnings") }
             XCTAssertEqual(try encoder.encode(module), try encoder.encode(store.registry.getModule(id: id)))
             XCTAssertEqual(try encoder.encode(module), try encoder.encode(modules.first { $0.id == id }))
             XCTAssertTrue(try store.registry.contains(id: id))

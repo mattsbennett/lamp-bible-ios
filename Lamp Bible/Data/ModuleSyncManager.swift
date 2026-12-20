@@ -1264,7 +1264,8 @@ class ModuleSyncManager: ObservableObject {
                 // First, import or update the series metadata
                 if let seriesRow = try Row.fetchOne(db, sql: "SELECT * FROM \(dbAlias).series_meta LIMIT 1") {
                     let seriesId: String = seriesRow["id"]
-                    let seriesName: String = seriesRow["name"] ?? seriesId
+                    let metadataName: String? = seriesRow["name"]
+                    let seriesName = metadataName ?? seriesId
                     let seriesAbbrev: String? = seriesRow["abbreviation"]
 
                     // Update shared series metadata without deleting
@@ -1296,14 +1297,16 @@ class ModuleSyncManager: ObservableObject {
                     // Create module record linked to series
                     // Get book info for module name, use series name for description
                     let bookRow = try Row.fetchOne(db, sql: "SELECT title, author FROM \(dbAlias).commentary_books LIMIT 1")
-                    let bookTitle: String = bookRow?["title"] ?? "Unknown"
+                    let moduleName = try CommentaryRows.moduleName(
+                        bookTitle: bookRow?["title"], seriesName: metadataName, schema: dbAlias, in: db
+                    )
                     let bookAuthor: String? = bookRow?["author"]
 
                     try db.execute(sql: """
                         INSERT OR REPLACE INTO modules
                         (id, type, name, description, author, file_path, file_hash, last_synced, is_editable, series_id, created_at, updated_at)
                         VALUES (?, 'commentary', ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
-                        """, arguments: [fileInfo.id, bookTitle, seriesName, bookAuthor, filePath, fileInfo.fileHash, now, seriesId, now, now])
+                        """, arguments: [fileInfo.id, moduleName, seriesName, bookAuthor, filePath, fileInfo.fileHash, now, seriesId, now, now])
 
                     // Copy commentary books (standalone format - no module_id, series_full, series_abbrev columns)
                     // Use series info from series_meta instead
@@ -2552,6 +2555,11 @@ class ModuleSyncManager: ObservableObject {
         }
         guard let files = try? database.claimedModules(in: claims) else { return moduleId }
         if let file = files.first(where: { LampExactID.same($0.module.id, moduleId) }) {
+            // The file listing names even a single volume by its series.
+            if file.module.kind == .commentary {
+                let reads = CommentaryReads(store: database, claimed: true)
+                return (try? reads.getModule(id: moduleId)?.name) ?? file.module.name
+            }
             return file.module.name
         }
         if let existing = try? database.registry.oldModule(id: moduleId, excluding: claims) {
