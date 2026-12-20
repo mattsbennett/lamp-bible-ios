@@ -2301,6 +2301,22 @@ final class ToolbarCollapseTrackerTests: XCTestCase {
     }
 }
 
+final class KeyScripturesRowTests: XCTestCase {
+    /// A reference wider than the row shrinks to fit rather than widening
+    /// the header past its margin, at every text size.
+    @MainActor
+    func testKeyVersesFitTheRowAtEveryTextSize() throws {
+        let labels = ["Genesis 3:7–21", "Psalm 23:1–6", "John 3:16", "Romans 8:28",
+                      "1 Thessalonians 4:13–5:11", "Hebrews 11:1", "James 1:5", "1 John 5:1"]
+        for size in [DynamicTypeSize.large, .accessibility5] {
+            let renderer = ImageRenderer(content: KeyScripturesRow(labels: labels).dynamicTypeSize(size))
+            renderer.proposedSize = ProposedViewSize(width: 342, height: nil)
+            let image = try XCTUnwrap(renderer.uiImage)
+            XCTAssertLessThanOrEqual(image.size.width, 342, "\(size)")
+        }
+    }
+}
+
 final class ReaderHighlightBandTests: XCTestCase {
     private final class RecordingLayoutManager: CompactBackgroundLayoutManager {
         var bands: [CGRect] = []
@@ -2320,18 +2336,6 @@ final class ReaderHighlightBandTests: XCTestCase {
         style.lineSpacing = 2
         layout.lineSpacingTrim = style.lineSpacing + size * 0.04
         layout.trimTopFraction = 0.25
-        let storage = NSTextStorage()
-        storage.addLayoutManager(layout)
-        let container = NSTextContainer()
-        layout.addTextContainer(container)
-        // After insets and line fragment padding, 164 points puts “mand” on a new line.
-        let view = UITextView(frame: CGRect(x: 0, y: 0, width: 206, height: 200), textContainer: container)
-        view.isEditable = false
-        view.isScrollEnabled = false
-        view.overrideUserInterfaceStyle = .dark
-        view.backgroundColor = .lampReaderBackground
-        view.textContainerInset = UIEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
-
         let text = NSMutableAttributedString(
             string: "Everyone who believes that kJesus is the lChrist has been born of God, " +
                 "mand everyone who loves the Father loves His child as well.",
@@ -2349,6 +2353,23 @@ final class ReaderHighlightBandTests: XCTestCase {
                 .baselineOffset: max(size * 0.32, 5)
             ], range: NSRange(location: start, length: 1))
         }
+        return readerView(layout, text: text)
+    }
+
+    @MainActor
+    private func readerView(_ layout: RecordingLayoutManager, text: NSAttributedString) -> UITextView {
+        let storage = NSTextStorage()
+        storage.addLayoutManager(layout)
+        let container = NSTextContainer()
+        layout.addTextContainer(container)
+        // After insets and line fragment padding, 164 points puts “mand” on a new line.
+        let view = UITextView(frame: CGRect(x: 0, y: 0, width: 206, height: 200), textContainer: container)
+        view.isEditable = false
+        view.isScrollEnabled = false
+        view.overrideUserInterfaceStyle = .dark
+        view.backgroundColor = .lampReaderBackground
+        view.textContainerInset = UIEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
+
         storage.setAttributedString(text)
         view.layoutIfNeeded()
         layout.ensureLayout(for: container)
@@ -2392,6 +2413,105 @@ final class ReaderHighlightBandTests: XCTestCase {
         let band = try XCTUnwrap(bands.first)
         XCTAssertEqual(band.minY, origin.y + first.fragment.minY + layout.lineSpacingTrim * 0.25, accuracy: 0.01)
         XCTAssertEqual(band.height, first.fragment.height - layout.lineSpacingTrim, accuracy: 0.01)
+    }
+
+    // Force the line breaks so the marked words stay mid-line across font revisions.
+    @MainActor
+    private func verses(_ layout: RecordingLayoutManager) -> UITextView {
+        let scripture = LampTheme.Scripture(bodySize: 14, chosenLineSpacing: 2)
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = scripture.lineSpacing
+        layout.lineSpacingTrim = style.lineSpacing + scripture.bodySize * 0.04
+        layout.trimTopFraction = 0.25
+        let text = NSMutableAttributedString(
+            string: "Before the light\n    shines brightly\n   \n2\u{00A0}The light shines\nin the darkness\nand gives us hope.",
+            attributes: [.font: LampTheme.serif(size: scripture.bodySize),
+                         .foregroundColor: UIColor.lampReaderText, .paragraphStyle: style])
+        let words = text.string as NSString
+        let marked = NSUnionRange(words.range(of: "the light"), words.range(of: "gives"))
+        text.addAttribute(.backgroundColor, value: UIColor.lampHighlightFill(.systemYellow), range: marked)
+
+        let poetry = style.mutableCopy() as! NSMutableParagraphStyle
+        poetry.paragraphSpacingBefore = 12
+        poetry.firstLineHeadIndent = 24
+        poetry.headIndent = 24
+        text.addAttribute(.paragraphStyle, value: poetry,
+                          range: words.paragraphRange(for: words.range(of: "shines brightly")))
+        let number = words.range(of: "2\u{00A0}")
+        text.addAttributes([
+            .font: UIFont.systemFont(ofSize: scripture.verseNumberSize, weight: .semibold),
+            .foregroundColor: UIColor.lampVerseNumber,
+            .baselineOffset: scripture.verseNumberBaselineOffset
+        ], range: number)
+        text.addAttribute(.kern, value: scripture.bodySize * 0.07,
+                          range: NSRange(location: NSMaxRange(number) - 1, length: 1))
+        return readerView(layout, text: text)
+    }
+
+    @MainActor
+    func testMarkedWordsBoundEachBandAndBlankLinesHaveNone() {
+        let layout = RecordingLayoutManager()
+        let view = verses(layout)
+        let words = view.textStorage.string as NSString
+        let marked = NSUnionRange(words.range(of: "the light"), words.range(of: "gives"))
+        // Supply a wide rect even on the ends, where TextKit can already clip to the words.
+        let bands = layout.bandRects(for: view.bounds, characterRange: marked)
+        let lines = ["the light", "shines brightly", "2\u{00A0}The light shines", "in the darkness", "and gives"]
+        XCTAssertEqual(bands.count, lines.count, "Skip the whitespace-only paragraph")
+        for (band, line) in zip(bands, lines) {
+            let glyphs = layout.glyphRange(forCharacterRange: words.range(of: line), actualCharacterRange: nil)
+            let ink = layout.boundingRect(forGlyphRange: glyphs, in: view.textContainer)
+            XCTAssertEqual(band.minX, ink.minX - 2, accuracy: 0.01, line)
+            XCTAssertEqual(band.maxX, ink.maxX + 2, accuracy: 0.01, line)
+        }
+    }
+
+    @MainActor
+    func testMarkStartingAtWrappingSpaceOnlyPaintsTheNextLine() throws {
+        let layout = RecordingLayoutManager()
+        let view = passage(layout)
+        // The marker test above checks that “mand” starts a wrapped line.
+        let words = view.textStorage.string as NSString
+        let marked = words.range(of: " mand")
+        let bands = layout.bandRects(for: view.bounds, characterRange: marked)
+        XCTAssertEqual(bands.count, 1)
+        let glyphs = layout.glyphRange(forCharacterRange: words.range(of: "mand"), actualCharacterRange: nil)
+        let ink = layout.boundingRect(forGlyphRange: glyphs, in: view.textContainer)
+        let band = try XCTUnwrap(bands.first)
+        XCTAssertTrue(ink.contains(CGPoint(x: band.midX, y: band.midY)))
+    }
+
+    @MainActor
+    func testParagraphSpacingAndRaisedVerseNumberKeepBodyHeight() throws {
+        let layout = RecordingLayoutManager()
+        let view = verses(layout)
+        let glyphs = layout.glyphRange(for: view.textContainer)
+        let origin = CGPoint(x: view.textContainerInset.left, y: view.textContainerInset.top)
+        layout.bands.removeAll()
+        _ = UIGraphicsImageRenderer(size: view.bounds.size).image { _ in
+            layout.drawBackground(forGlyphRange: glyphs, at: origin)
+        }
+        let bands = layout.bands.sorted { $0.minY < $1.minY }
+        XCTAssertEqual(bands.count, 5)
+        guard bands.count == 5 else { return }
+        let ordinary = bands[3]
+        XCTAssertEqual(bands[1].height, ordinary.height, accuracy: 0.01)
+        XCTAssertGreaterThanOrEqual(bands[1].minY - bands[0].maxY, 12)
+        XCTAssertEqual(bands[2].height, ordinary.height, accuracy: 0.01)
+        XCTAssertGreaterThan(ordinary.minY, bands[2].maxY)
+    }
+
+    @MainActor
+    func testEqualPointSizesUseTallerFont() throws {
+        let layout = RecordingLayoutManager()
+        let fonts = [UIFont.systemFont(ofSize: 16), try XCTUnwrap(UIFont(name: "Courier", size: 16))]
+            .sorted { $0.lineHeight < $1.lineHeight }
+        XCTAssertGreaterThan(fonts[1].lineHeight, fonts[0].lineHeight)
+        let text = NSMutableAttributedString(string: "Light shines", attributes: [.font: fonts[0]])
+        text.addAttribute(.font, value: fonts[1], range: (text.string as NSString).range(of: "shines"))
+        let view = readerView(layout, text: text)
+        let bands = layout.bandRects(for: view.bounds, characterRange: NSRange(location: 0, length: text.length))
+        XCTAssertEqual(try XCTUnwrap(bands.first).height, fonts[1].lineHeight, accuracy: 0.01)
     }
 }
 

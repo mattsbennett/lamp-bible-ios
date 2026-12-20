@@ -695,7 +695,9 @@ struct KeyScripturesRow: View {
             Image(systemName: "book")
             WrappingHStack(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 4) {
                 ForEach(labels.indices, id: \.self) { index in
-                    Text(labels[index]).fixedSize()
+                    Text(labels[index])
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.5)
                 }
             }
         }

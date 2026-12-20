@@ -45,7 +45,8 @@ class CompactBackgroundLayoutManager: NSLayoutManager {
     /// TextKit can coalesce several full-width lines into one background rect.
     func bandRects(for rect: CGRect, characterRange charRange: NSRange) -> [CGRect] {
         guard let container = textContainers.first, let storage = textStorage else { return [] }
-        let local = rect.offsetBy(dx: -drawingOrigin.x, dy: -drawingOrigin.y)
+        let origin = drawingOrigin
+        let local = rect.offsetBy(dx: -origin.x, dy: -origin.y)
         let marked = glyphRange(forCharacterRange: charRange, actualCharacterRange: nil)
         let covered = NSIntersectionRange(glyphRange(forBoundingRect: local, in: container), marked)
         guard covered.length > 0 else { return [] }
@@ -55,14 +56,13 @@ class CompactBackgroundLayoutManager: NSLayoutManager {
         enumerateLineFragments(forGlyphRange: covered) { [self] fragment, used, _, line, _ in
             guard used.maxY > local.minY, used.minY < local.maxY else { return }
             let glyphs = NSIntersectionRange(line, marked)
-            let chars = NSIntersectionRange(charRange, characterRange(forGlyphRange: glyphs, actualGlyphRange: nil))
-            guard chars.length > 0 else { return }
+            let range = NSIntersectionRange(charRange, characterRange(forGlyphRange: glyphs, actualGlyphRange: nil))
+            guard let chars = inkedRange(in: range, text: text) else { return }
 
-            let left = max(local.minX, fragment.minX)
-            var right = min(local.maxX, fragment.maxX)
-            if let ink = inkMaxX(for: chars, in: container, text: text) {
-                right = min(right, ink + 2)
-            }
+            let inked = glyphRange(forCharacterRange: chars, actualCharacterRange: nil)
+            let ink = boundingRect(forGlyphRange: inked, in: container)
+            let left = max(local.minX, ink.minX - 2)
+            let right = min(local.maxX, ink.maxX + 2)
             guard right > left else { return }
 
             // A raised marker can enlarge the fragment or be its first glyph.
@@ -70,8 +70,9 @@ class CompactBackgroundLayoutManager: NSLayoutManager {
             var body: (font: UIFont, index: Int)?
             storage.enumerateAttributes(in: chars) { attributes, range, _ in
                 guard (attributes[.baselineOffset] as? NSNumber)?.doubleValue ?? 0 == 0,
-                      let font = attributes[.font] as? UIFont,
-                      font.pointSize > (body?.font.pointSize ?? 0) else { return }
+                      let font = attributes[.font] as? UIFont else { return }
+                if let current = body?.font,
+                   (font.lineHeight, font.ascender) <= (current.lineHeight, current.ascender) { return }
                 body = (font, range.location)
             }
             var band = CGRect(x: left, y: fragment.minY, width: right - left, height: fragment.height)
@@ -86,22 +87,20 @@ class CompactBackgroundLayoutManager: NSLayoutManager {
                 band.origin.y += lineSpacingTrim * trimTopFraction
                 band.size.height -= lineSpacingTrim
             }
-            bands.append(band.offsetBy(dx: drawingOrigin.x, dy: drawingOrigin.y))
+            bands.append(band.offsetBy(dx: origin.x, dy: origin.y))
         }
         return bands
     }
 
-    /// TextKit fills to the margin when a line wraps at a marked space.
-    private func inkMaxX(for range: NSRange, in container: NSTextContainer, text: NSString) -> CGFloat? {
-        var chars = range
-        while chars.length > 0,
-              let scalar = Unicode.Scalar(text.character(at: chars.location + chars.length - 1)),
-              CharacterSet.whitespacesAndNewlines.contains(scalar) {
-            chars.length -= 1
-        }
-        guard chars.length > 0 else { return nil }
-        let inked = glyphRange(forCharacterRange: chars, actualCharacterRange: nil)
-        return boundingRect(forGlyphRange: inked, in: container).maxX
+    private static let nonWhitespace = CharacterSet.whitespacesAndNewlines.inverted
+
+    /// Leave poetry indents and spaces at a line wrap unpainted.
+    private func inkedRange(in range: NSRange, text: NSString) -> NSRange? {
+        guard range.length > 0 else { return nil }
+        let first = text.rangeOfCharacter(from: Self.nonWhitespace, options: [], range: range)
+        guard first.location != NSNotFound else { return nil }
+        let last = text.rangeOfCharacter(from: Self.nonWhitespace, options: .backwards, range: range)
+        return NSUnionRange(first, last)
     }
 
     override func fillBackgroundRectArray(_ rectArray: UnsafePointer<CGRect>, count rectCount: Int, forCharacterRange charRange: NSRange, color: UIColor) {
