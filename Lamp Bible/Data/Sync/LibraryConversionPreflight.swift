@@ -250,9 +250,10 @@ enum LibraryConversionPreflight {
         }
     }
 
-    static func blockers(in db: Database, source: String?) throws -> [Blocker] {
+    static func blockers(in db: Database, source: String?, documents: URL) throws -> [Blocker] {
         var common: [Blocker] = []
-        if try Bool.fetchOne(db, sql: "SELECT EXISTS (SELECT 1 FROM sync_backend_transition)") == true {
+        if try Bool.fetchOne(db, sql: "SELECT EXISTS (SELECT 1 FROM sync_backend_transition)") == true
+            || UserDatabase.hasPendingBackendTransition(in: documents) {
             common.append(.backendTransition)
         }
         // Publications have no source column. The pass carries them to
@@ -276,7 +277,7 @@ enum LibraryConversionPreflight {
         init(_ database: ModuleDatabase, source: String?) throws {
             self.source = source
             records = try source.map { try database.libraryRecords(source: $0) }
-            var reasons = try database.read { try blockers(in: $0, source: source) }
+            var reasons = try database.read { try blockers(in: $0, source: source, documents: database.documentsURL) }
             if let source, LibrarySyncPass.hasStoredWork(librarySource: source, database: database, records: records) {
                 reasons.append(.hasStoredWork)
             }

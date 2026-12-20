@@ -451,6 +451,7 @@ class ModuleDatabase {
         migrate = nil
         var config = Configuration()
         config.readonly = readOnly
+        config.busyMode = .timeout(5)
         dbQueue = try DatabaseQueue(path: url.path, configuration: config)
         try loadLibraryClaims()
     }
@@ -1897,8 +1898,8 @@ class ModuleDatabase {
                 """)
         }
 
-        // This record is local to the module database so the wipe can remove
-        // it in the same transaction as the syncable content.
+        // Older builds journaled provider switches here. Recovery carries
+        // an interrupted switch to user.db before retiring this row.
         migrator.registerMigration("v24_backend_transition") { db in
             try db.create(table: "sync_backend_transition") { t in
                 t.column("id", .integer).primaryKey()
@@ -4286,36 +4287,22 @@ class ModuleDatabase {
 
     // MARK: - Wipe All Syncable Data
 
-    func prepareBackendTransition(previousSettings: SyncSettings) throws {
-        let json = try JSONEncoder().encode(previousSettings)
-        guard let value = String(data: json, encoding: .utf8) else {
-            throw DatabaseError(message: "Failed to encode previous sync settings")
-        }
-        try dbQueue.write { db in
-            try db.execute(
-                sql: "INSERT INTO sync_backend_transition (id, previous_settings_json) VALUES (1, ?)",
-                arguments: [value]
-            )
-        }
+    /// A fixture's settings and journal live beside its module store.
+    var userDatabase: UserDatabase {
+        isAppDatabase ? .shared : UserDatabase(directory: documentsURL.appendingPathComponent("UserData"))
     }
 
-    func pendingBackendTransition() throws -> SyncSettings? {
-        try dbQueue.read { db in
-            guard let value = try String.fetchOne(
-                db,
-                sql: "SELECT previous_settings_json FROM sync_backend_transition WHERE id = 1"
-            ) else { return nil }
-            return try JSONDecoder().decode(SyncSettings.self, from: Data(value.utf8))
-        }
+    func legacyBackendTransition() throws -> SyncSettings? {
+        try read(UserDatabase.pendingBackendTransition(in:))
     }
 
-    func clearPendingBackendTransition() throws {
-        try dbQueue.write { db in
+    func clearLegacyBackendTransition() throws {
+        try write { db in
             try db.execute(sql: "DELETE FROM sync_backend_transition WHERE id = 1")
         }
     }
 
-    enum WipeStep { case forgotRecords, erasedLibrary }
+    enum WipeStep: CaseIterable { case forgotRecords, erasedLibrary, clearedLocalRows }
 
     private static func forgetRecords(in db: Database, matching matches: (String) -> Bool) throws {
         let paths = try String.fetchAll(db, sql: "SELECT DISTINCT path FROM sync_file_records")
@@ -4391,8 +4378,12 @@ class ModuleDatabase {
                                arguments: [kind.rawValue])
             }
             try Self.forgetPersonalRecords(in: db)
-            try db.execute(sql: "DELETE FROM sync_backend_transition WHERE id = 1")
         }
+        // Last step of the switch. Until it commits, recovery restores the
+        // previous provider and the erase list still guards its next pass.
+        try await hook(.clearedLocalRows)
+        try userDatabase.clearPendingBackendTransition()
+
         // The provider wipe holds the pass gate through cleanup. No pass can
         // still publish a pre-wipe export, so once every source has forgotten
         // these records we can retire this snapshot. The transition committed

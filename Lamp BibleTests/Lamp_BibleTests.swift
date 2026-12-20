@@ -653,19 +653,24 @@ final class Lamp_BibleTests: XCTestCase {
 
             // Recreate the durable state after provider persistence but before
             // the module wipe, as if the app stopped at that point.
-            try ModuleDatabase.shared.prepareBackendTransition(previousSettings: previous)
-            try UserDatabase.shared.saveSyncSettings(attempted)
+            try await Task.detached {
+                try UserDatabase.shared.prepareBackendTransition(previousSettings: previous)
+                try UserDatabase.shared.saveSyncSettings(attempted)
+                XCTAssertTrue(try UserDatabase.hasPendingBackendTransition(in: ModuleDatabase.shared.documentsURL))
+            }.value
             await coordinator.reloadSettings()
 
             XCTAssertEqual(coordinator.settings.backend, .none)
-            XCTAssertEqual(UserDatabase.shared.getSyncSettings()?.backend, SyncBackend.none)
-            XCTAssertNil(try ModuleDatabase.shared.pendingBackendTransition())
-            XCTAssertNotNil(try ModuleDatabase.shared.getNoteEntry(id: note.id))
+            try await Task.detached {
+                XCTAssertEqual(UserDatabase.shared.getSyncSettings()?.backend, SyncBackend.none)
+                XCTAssertNil(try UserDatabase.shared.pendingBackendTransition())
+                XCTAssertNotNil(try ModuleDatabase.shared.getNoteEntry(id: note.id))
+            }.value
         } catch {
             workError = error
         }
 
-        try? ModuleDatabase.shared.clearPendingBackendTransition()
+        try? UserDatabase.shared.clearPendingBackendTransition()
         try? ModuleDatabase.shared.deleteModule(id: module.id)
         try UserDatabase.shared.saveSyncSettings(originalSettings)
         await coordinator.reloadSettings()
@@ -5371,6 +5376,105 @@ extension UserModulesFixture {
     }
 }
 
+final class BackendJournalTests: XCTestCase {
+    func testLegacyMarkerIsCarriedAndRestoredOnce() async throws {
+        try await checkRecovery(both: false)
+    }
+
+    func testTwoMarkersRecoverOnceFromNewHome() async throws {
+        try await checkRecovery(both: true)
+    }
+
+    func testProviderEditsAndReloadStillWorkDuringPass() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let user = store.userDatabase
+        try user.saveSyncSettings(.default)
+        let coordinator = await SyncCoordinator(database: store, userDatabase: user)
+        try await coordinator.withSyncOperation {
+            try await coordinator.setWebDAVSettings(url: "https://fixture.invalid", username: "first")
+            let edited = await coordinator.settings
+            XCTAssertEqual(edited.webdavUsername, "first")
+            var saved = edited
+            saved.webdavUsername = "second"
+            try user.saveSyncSettings(saved)
+            await coordinator.reloadSettings()
+            let loaded = await coordinator.settings
+            XCTAssertEqual(loaded.webdavUsername, "second")
+        }
+    }
+
+    func testFailedCarryAndFailedRetirementLeaveARecoverableMarker() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let user = store.userDatabase
+        let previous = SyncSettings(backend: .webdav, webdavUsername: "previous", backendSelectionWasExplicit: true)
+        try user.saveSyncSettings(.default)
+        try UserModulesFixture.legacySwitch(in: store, previous: previous)
+        let faults = try DatabaseQueue(path: user.databaseURL.path)
+        try await faults.write { db in
+            try db.execute(sql: """
+                CREATE TRIGGER refuse_carry BEFORE INSERT ON sync_backend_transition
+                BEGIN SELECT RAISE(ABORT, 'copy failed'); END;
+                CREATE TRIGGER refuse_clear BEFORE DELETE ON sync_backend_transition
+                BEGIN SELECT RAISE(ABORT, 'clear failed'); END;
+                """)
+        }
+        let coordinator = await SyncCoordinator(database: store, userDatabase: user)
+        await coordinator.launchTask?.value
+        let suspended = await coordinator.settings
+        XCTAssertEqual(suspended.webdavUsername, "previous")
+        let active = await coordinator.activeSession
+        XCTAssertNil(active)
+        XCTAssertEqual(try store.legacyBackendTransition()?.webdavUsername, "previous")
+        XCTAssertNil(try user.pendingBackendTransition())
+        try await faults.write { try $0.execute(sql: "DROP TRIGGER refuse_carry") }
+        await coordinator.reloadSettings()
+        XCTAssertNil(try store.legacyBackendTransition())
+        XCTAssertEqual(try user.pendingBackendTransition()?.webdavUsername, "previous")
+        // The settings write rolled back along with the refused retirement.
+        XCTAssertEqual(user.getSyncSettings()?.backend, SyncBackend.none)
+        try await faults.write { try $0.execute(sql: "DROP TRIGGER refuse_clear") }
+        await coordinator.reloadSettings()
+        XCTAssertEqual(user.getSyncSettings()?.webdavUsername, "previous")
+        XCTAssertNil(try user.pendingBackendTransition())
+    }
+
+    private func checkRecovery(both: Bool) async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let user = store.userDatabase
+        let previous = SyncSettings(backend: .webdav, webdavUsername: "previous", backendSelectionWasExplicit: true)
+        try user.saveSyncSettings(.default)
+        try UserModulesFixture.legacySwitch(in: store, previous: both ? .default : previous)
+        if both { try user.prepareBackendTransition(previousSettings: previous) }
+        let audit = try DatabaseQueue(path: user.databaseURL.path)
+        try await audit.write { db in
+            try db.execute(sql: """
+                CREATE TABLE events(action TEXT);
+                CREATE TRIGGER carried AFTER INSERT ON sync_backend_transition
+                BEGIN INSERT INTO events VALUES ('carry'); END;
+                CREATE TRIGGER restored AFTER UPDATE OF sync_settings_json ON user_settings
+                BEGIN INSERT INTO events VALUES ('restore'); END;
+                CREATE TRIGGER retired AFTER DELETE ON sync_backend_transition
+                BEGIN INSERT INTO events VALUES ('clear'); END;
+                """)
+        }
+        for _ in 0..<2 {
+            let reopened = try ModuleDatabase(at: store.fileURL)
+            let settings = reopened.userDatabase
+            let coordinator = await SyncCoordinator(database: reopened, userDatabase: settings)
+            await coordinator.launchTask?.value
+            await coordinator.reloadSettings()
+            let selected = await coordinator.settings
+            XCTAssertEqual(selected.backend, .webdav)
+            XCTAssertEqual(selected.webdavUsername, "previous")
+            XCTAssertEqual(settings.getSyncSettings()?.webdavUsername, "previous")
+            XCTAssertNil(try settings.pendingBackendTransition())
+            XCTAssertNil(try reopened.legacyBackendTransition())
+            let events = try await audit.read { try String.fetchAll($0, sql: "SELECT action FROM events ORDER BY rowid") }
+            XCTAssertEqual(events, both ? ["restore", "clear"] : ["carry", "restore", "clear"])
+        }
+    }
+}
+
 @MainActor
 final class SettledLibraryPassTests: XCTestCase {
     private func claimedHighlights() async throws -> (ModuleDatabase, LibraryServer, LibrarySyncPass) {
@@ -9222,12 +9326,80 @@ final class SettledLibraryPassTests: XCTestCase {
         }.value
         try await quiet(pass, server)
         try await quiet(pass, server)
-        try await Task.detached { try store.prepareBackendTransition(previousSettings: .default) }.value
+        try await Task.detached { try store.userDatabase.prepareBackendTransition(previousSettings: .default) }.value
         try await store.wipeAllSyncableData(defaults: defaults)
         XCTAssertNil(defaults.object(forKey: key))
     }
 
     private struct Interrupted: Error {}
+
+    func testKilledProviderWipeRestoresProviderAndServerCollectionsAtEveryStep() async throws {
+        let claimedStops = ModuleDatabase.WipeStep.allCases.map { ($0, true) }
+        for (stop, writingClaimed) in claimedStops + [(.clearedLocalRows, false)] {
+            let (store, server, original) = try await writingClaimed ? settledWriting() : settledNotes()
+            XCTAssertEqual(store.isClaimed(.devotional), writingClaimed)
+            let previous = SyncSettings(backend: .webdav, webdavURL: "https://fixture.invalid/Lamp",
+                                        webdavUsername: "reader", backendSelectionWasExplicit: true)
+            let before = await server.files.filter { LibrarySyncPass.moduleType(of: $0.key) != nil }.mapValues(\.data)
+            XCTAssertNotNil(before[myNotes])
+            XCTAssertNotNil(before[myWriting])
+            XCTAssertNotNil(before[verbs])
+            let agreements = try await Task.detached {
+                let user = store.userDatabase
+                try user.saveSyncSettings(previous)
+                try user.prepareBackendTransition(previousSettings: previous)
+                try user.saveSyncSettings(.default)
+                return try store.syncFileRecords(source: UserModulesFixture.source)
+            }.value
+            do {
+                try await store.wipeAllSyncableData { step in
+                    // Unclaimed writing has no erase queue. Restore its agreement
+                    // before the transaction that clears the old store's rows.
+                    if !writingClaimed, step == .erasedLibrary {
+                        let writing = try XCTUnwrap(agreements.first { $0.path == self.myWriting })
+                        try store.write { db in try writing.save(db) }
+                    }
+                    guard step == stop else { return }
+                    // Claimed collections rely on the erase queue surviving a kill.
+                    if writingClaimed, step != .forgotRecords {
+                        try store.write { db in
+                            for row in agreements { try row.save(db) }
+                        }
+                    }
+                    throw Interrupted()
+                }
+                XCTFail("Missed wipe hook \(stop)")
+            } catch is Interrupted {}
+            let (reopened, user) = try await Task.detached {
+                let reopened = try ModuleDatabase(at: store.fileURL)
+                let user = reopened.userDatabase
+                if !writingClaimed {
+                    XCTAssertNil(try reopened.syncFileRecord(source: UserModulesFixture.source, path: self.myWriting))
+                }
+                XCTAssertEqual(try user.pendingBackendTransition()?.backend, .webdav)
+                return (reopened, user)
+            }.value
+            let pending = try await reopened.phone.library.pendingErasure()
+            if stop != .forgotRecords { XCTAssertTrue(pending.paths.contains("Highlights/"), "\(stop)") }
+            let coordinator = SyncCoordinator(database: reopened, userDatabase: user)
+            await coordinator.launchTask?.value
+            let source = try XCTUnwrap(LibraryConversionPreflight.librarySource(for: coordinator.settings))
+            XCTAssertEqual(source, UserModulesFixture.source)
+            try await Task.detached {
+                XCTAssertNil(try user.pendingBackendTransition())
+                XCTAssertEqual(user.getSyncSettings()?.backend, .webdav)
+            }.value
+            let pass = LibrarySyncPass(storage: LibraryServerStorage(server: server), source: source,
+                                       database: reopened, defaults: original.defaults)
+            let report = try await synced(pass)
+            XCTAssertEqual(report.deletionsSent, [])
+            let after = await server.files.filter { LibrarySyncPass.moduleType(of: $0.key) != nil }.mapValues(\.data)
+            XCTAssertEqual(Set(after.keys), Set(before.keys))
+            for (path, bytes) in before { XCTAssertEqual(after[path], bytes, "\(stop): \(path)") }
+            let retired = try await reopened.phone.library.pendingErasure()
+            XCTAssertTrue(retired.paths.isEmpty)
+        }
+    }
 
     func testProviderWipeAndBothInterruptionsNeverDeleteServerHighlights() async throws {
         for level in [0, 1, 2] {
@@ -9238,7 +9410,7 @@ final class SettledLibraryPassTests: XCTestCase {
                 let before = await server.files.filter { LibrarySyncPass.moduleType(of: $0.key) != nil }.mapValues(\.data)
                 XCTAssertEqual(before.keys.filter { $0.hasPrefix("Highlights/") }.count, 4)
                 try await Task.detached {
-                    try store.prepareBackendTransition(previousSettings: .default)
+                    try store.userDatabase.prepareBackendTransition(previousSettings: .default)
                     try store.write { db in
                         try db.execute(sql: """
                             INSERT INTO sync_file_records(source,path,last_revision,updated_at)
@@ -9262,8 +9434,8 @@ final class SettledLibraryPassTests: XCTestCase {
                     XCTAssertNil(stop)
                 } catch is Interrupted { XCTAssertNotNil(stop) }
                 try await Task.detached {
-                    XCTAssertEqual(try store.pendingBackendTransition() != nil, stop != nil)
-                    if stop != nil { try store.clearPendingBackendTransition() }
+                    XCTAssertEqual(try store.userDatabase.pendingBackendTransition() != nil, stop != nil)
+                    if stop != nil { try store.userDatabase.clearPendingBackendTransition() }
                     for source in [UserModulesFixture.source, UserModulesFixture.otherSource] {
                         let files = try store.syncFileRecords(source: source)
                         XCTAssertFalse(files.contains { record in
@@ -9339,28 +9511,28 @@ final class SettledLibraryPassTests: XCTestCase {
         }
     }
 
-    private func prepareLateAgreement(in store: ModuleDatabase, path: String) async throws {
-        // Plant the agreement after the final transaction's old-store sweep,
-        // so only the post-commit forget can remove it.
+    // Simulate an agreement after the last sweep in usermodules.db.
+    // Only the post-commit forget can remove it.
+    private nonisolated func lateAgreement(in store: ModuleDatabase, path: String, at step: ModuleDatabase.WipeStep) async throws {
+        guard step == .clearedLocalRows else { return }
         try await Task.detached {
-            try store.prepareBackendTransition(previousSettings: .default)
             try store.write { db in
-                try db.execute(sql: """
-                    CREATE TRIGGER late_record AFTER DELETE ON sync_backend_transition
-                    BEGIN
-                        INSERT INTO sync_file_records(source, path, last_revision, updated_at)
-                        VALUES ('\(UserModulesFixture.otherSource)', '\(path)', 'late', 1);
-                    END
-                    """)
+                try SyncFileRecord(source: UserModulesFixture.otherSource, path: path,
+                                   lastRevision: "late", updatedAt: 1).save(db)
             }
         }.value
+    }
+
+    private func prepareSwitch(in store: ModuleDatabase) async throws {
+        try await Task.detached { try store.userDatabase.prepareBackendTransition(previousSettings: .default) }.value
     }
 
     func testCompletedWipeForgetsOtherSourceAndClearsErasure() async throws {
         let (store, _, _) = try await settledHighlights()
         let path = verbs
-        try await prepareLateAgreement(in: store, path: path)
+        try await prepareSwitch(in: store)
         try await store.wipeAllSyncableData { step in
+            try await self.lateAgreement(in: store, path: path, at: step)
             guard step == .erasedLibrary else { return }
             let pending = try await store.phone.library.pendingErasure()
             XCTAssertEqual(pending.paths, ["Highlights/"])
@@ -9383,8 +9555,10 @@ final class SettledLibraryPassTests: XCTestCase {
         let path = "Notes/group.lamp"
         let earlier = try await store.phone.library.erasePersonalData(kinds: [.notes])
         XCTAssertTrue(earlier.pathsToForget.contains(path))
-        try await prepareLateAgreement(in: store, path: path)
-        try await store.wipeAllSyncableData()
+        try await prepareSwitch(in: store)
+        try await store.wipeAllSyncableData { step in
+            try await self.lateAgreement(in: store, path: path, at: step)
+        }
         let sources = try await Task.detached { try store.syncSources(recording: path) }.value
         XCTAssertEqual(sources, [])
         let pending = try await store.phone.library.pendingErasure()
@@ -9401,7 +9575,7 @@ final class SettledLibraryPassTests: XCTestCase {
             try await LampSyncBackendTransition.run(
                 wipeLocalAfterPublish: true, pullAndMerge: {}, publish: {},
                 persistBackend: {
-                    try await self.prepareLateAgreement(in: store, path: path)
+                    try await self.prepareSwitch(in: store)
                     try await Task.detached {
                         try store.write { db in
                             try db.execute(sql: """
@@ -9413,7 +9587,9 @@ final class SettledLibraryPassTests: XCTestCase {
                     }.value
                 },
                 wipeLocal: {
-                    try await SyncCoordinator.wipePersonalData(in: store, manager: manager, schedule: {})
+                    try await SyncCoordinator.wipePersonalData(in: store, manager: manager, schedule: {}) { step in
+                        try await self.lateAgreement(in: store, path: path, at: step)
+                    }
                 },
                 rollbackBackend: { _ in rolledBack = true },
                 activateBackend: { _ in activated = true }
@@ -9426,7 +9602,7 @@ final class SettledLibraryPassTests: XCTestCase {
         let pending = try await store.phone.library.pendingErasure()
         XCTAssertEqual(pending.paths, ["Highlights/"])
         try await Task.detached {
-            XCTAssertNil(try store.pendingBackendTransition())
+            XCTAssertNil(try store.userDatabase.pendingBackendTransition())
             XCTAssertEqual(try store.syncSources(recording: path), [UserModulesFixture.otherSource])
             try store.write { try $0.execute(sql: "DROP TRIGGER refuse_forget") }
         }.value
@@ -9577,7 +9753,7 @@ final class SettledLibraryPassTests: XCTestCase {
 
     func testProviderWipeWaitsForRunningPass() async throws {
         let (store, _, _) = try await settledHighlights()
-        try await Task.detached { try store.prepareBackendTransition(previousSettings: .default) }.value
+        try await Task.detached { try store.userDatabase.prepareBackendTransition(previousSettings: .default) }.value
         let manager = ModuleSyncManager.forPass(in: store)
         LibrarySyncPass.takeGate(manager)
         var ended = false
@@ -9591,7 +9767,7 @@ final class SettledLibraryPassTests: XCTestCase {
         }
         await release.value
         XCTAssertFalse(manager.isSyncing)
-        let marker = try await Task.detached { try store.pendingBackendTransition() }.value
+        let marker = try await Task.detached { try store.userDatabase.pendingBackendTransition() }.value
         XCTAssertNil(marker)
     }
 
@@ -9599,9 +9775,10 @@ final class SettledLibraryPassTests: XCTestCase {
         let (store, server, pass) = try await settledHighlights()
         let manager = ModuleSyncManager.forPass(in: store)
         let path = verbs
-        try await prepareLateAgreement(in: store, path: path)
+        try await prepareSwitch(in: store)
         var queued = false
         try await SyncCoordinator.wipePersonalData(in: store, manager: manager, schedule: { queued = true }) { step in
+            try await self.lateAgreement(in: store, path: path, at: step)
             guard step == .erasedLibrary else { return }
             do {
                 try await LibrarySyncPass.withPassGate(manager, schedule: {}) { XCTFail("Pass entered during wipe") }
@@ -9625,7 +9802,7 @@ final class SettledLibraryPassTests: XCTestCase {
         let (store, _, _) = try await settledHighlights()
         let manager = ModuleSyncManager.forPass(in: store)
         var queued = false
-        try await Task.detached { try store.prepareBackendTransition(previousSettings: .default) }.value
+        try await Task.detached { try store.userDatabase.prepareBackendTransition(previousSettings: .default) }.value
         do {
             try await SyncCoordinator.wipePersonalData(in: store, manager: manager, schedule: { queued = true }) { step in
                 guard step == .erasedLibrary else { return }
@@ -9637,7 +9814,7 @@ final class SettledLibraryPassTests: XCTestCase {
             XCTFail("Wipe accepted a different owner")
         } catch LibraryConversion.ClaimChange.userData {}
         XCTAssertTrue(queued)
-        let marker = try await Task.detached { try store.pendingBackendTransition() }.value
+        let marker = try await Task.detached { try store.userDatabase.pendingBackendTransition() }.value
         XCTAssertNotNil(marker)
     }
 
@@ -11732,7 +11909,10 @@ final class LibrarySyncPassTests: XCTestCase {
         try settingsDatabase.write(to: url)
         let queue = try DatabaseQueue(path: url.path)
         defer { try? queue.close() }
-        return Set(try queue.read { try String.fetchAll($0, sql: "SELECT id FROM completed_readings") })
+        return try queue.read { db in
+            XCTAssertFalse(try db.tableExists("sync_backend_transition"))
+            return Set(try String.fetchAll(db, sql: "SELECT id FROM completed_readings"))
+        }
     }
 
     /// Another device's settings: these, with one more reading finished.

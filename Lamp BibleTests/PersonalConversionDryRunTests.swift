@@ -627,9 +627,7 @@ final class PersonalConversionDryRunTests: XCTestCase {
     func testLeavesDocumentsStoresAndAppLibraryAloneAndRemovesScratch() async throws {
         let store = try settled()
         let documents = store.documentsURL
-        let user = documents.appendingPathComponent("UserData/user.db")
-        try fm.createDirectory(at: user.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data("Private settings".utf8).write(to: user)
+        try store.userDatabase.saveSyncSettings(SyncSettings(backend: .webdav, webdavUsername: "Private settings"))
         _ = try await store.phone.conversionLibrary.highlightSets()
         // Take the baseline after item 1 has opened its reader. SQLite
         // registers that connection in the WAL shared-memory index.

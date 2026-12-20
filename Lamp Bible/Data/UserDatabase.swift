@@ -17,6 +17,8 @@ extension Notification.Name {
 
 /// Manages user settings and completed readings with sync support
 class UserDatabase {
+    private static let appDirectory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("UserData")
     static let shared = UserDatabase()
 
     private var dbQueue: DatabaseQueue?
@@ -50,16 +52,15 @@ class UserDatabase {
         return getSettings().updatedAt > lastExported
     }
 
-    private init() {
+    init(directory: URL? = nil) {
         // Always use local storage - sync happens via ModuleSyncManager
-        localURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-            .appendingPathComponent("UserData")
+        localURL = directory ?? Self.appDirectory
         databaseExistedAtLaunch = FileManager.default.fileExists(
             atPath: localURL.appendingPathComponent("user.db").path
         )
 
         setupDatabase()
-        startFileMonitoring()
+        if directory == nil { startFileMonitoring() }
     }
 
     deinit {
@@ -354,6 +355,13 @@ class UserDatabase {
         migrator.registerMigration("v12_review_marks") { db in
             try db.alter(table: "user_settings") { t in
                 t.add(column: "review_marks_enabled", .boolean)
+            }
+        }
+
+        migrator.registerMigration("v13_backend_transition") { db in
+            try db.create(table: "sync_backend_transition") { t in
+                t.column("id", .integer).primaryKey()
+                t.column("previous_settings_json", .text).notNull()
             }
         }
 
@@ -826,6 +834,69 @@ class UserDatabase {
         }
         if changed { notifyDatabaseChange() }
         return changed
+    }
+
+    // MARK: - Local provider switch
+
+    func prepareBackendTransition(previousSettings: SyncSettings) throws {
+        guard let dbQueue else { throw DatabaseError(message: "Database not initialized") }
+        let value = String(decoding: try JSONEncoder().encode(previousSettings), as: UTF8.self)
+        try dbQueue.write { db in
+            try db.execute(sql: "INSERT INTO sync_backend_transition (id, previous_settings_json) VALUES (1, ?)",
+                           arguments: [value])
+        }
+        markLocalWrite()
+    }
+
+    /// Conversion checks the local journal without creating or migrating
+    /// user.db. An older settings store may not have a journal yet.
+    static func hasPendingBackendTransition(in documents: URL) throws -> Bool {
+        let directory = documents.appendingPathComponent("UserData")
+        // Use the already open queue in the app. A second reader can
+        // make a simultaneous settings commit fail with SQLITE_BUSY.
+        if directory.standardizedFileURL.path == appDirectory.standardizedFileURL.path {
+            return try shared.pendingBackendTransition() != nil
+        }
+        let file = directory.appendingPathComponent("user.db")
+        guard FileManager.default.fileExists(atPath: file.path) else { return false }
+        var config = Configuration()
+        config.readonly = true
+        config.busyMode = .timeout(5)
+        let user = try DatabaseQueue(path: file.path, configuration: config)
+        return try user.read { db in
+            try db.tableExists("sync_backend_transition")
+                && Bool.fetchOne(db, sql: "SELECT EXISTS (SELECT 1 FROM sync_backend_transition)") == true
+        }
+    }
+
+    func pendingBackendTransition() throws -> SyncSettings? {
+        guard let dbQueue else { throw DatabaseError(message: "Database not initialized") }
+        return try dbQueue.read(Self.pendingBackendTransition(in:))
+    }
+
+    static func pendingBackendTransition(in db: Database) throws -> SyncSettings? {
+        guard let value = try String.fetchOne(db, sql: "SELECT previous_settings_json FROM sync_backend_transition WHERE id = 1")
+        else { return nil }
+        return try JSONDecoder().decode(SyncSettings.self, from: Data(value.utf8))
+    }
+
+    /// Restoration and retirement commit together. A launch interrupted
+    /// during recovery can never replay an already committed restoration.
+    func clearPendingBackendTransition(restoring: Bool = false) throws {
+        guard let dbQueue else { throw DatabaseError(message: "Database not initialized") }
+        try dbQueue.write { db in
+            if restoring {
+                try db.execute(sql: """
+                    UPDATE user_settings SET sync_settings_json = (
+                        SELECT previous_settings_json FROM sync_backend_transition WHERE id = 1
+                    ) WHERE id = 1 AND EXISTS (SELECT 1 FROM sync_backend_transition WHERE id = 1)
+                    """)
+                guard db.changesCount == 1 else { throw DatabaseError(message: "Missing provider switch or settings") }
+            }
+            try db.execute(sql: "DELETE FROM sync_backend_transition WHERE id = 1")
+        }
+        if restoring { invalidateSettingsCache() }
+        markLocalWrite()
     }
 
     // MARK: - Sync Settings

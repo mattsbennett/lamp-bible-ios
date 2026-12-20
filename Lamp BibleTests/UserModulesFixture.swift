@@ -15,6 +15,13 @@ enum UserModulesFixture {
     private static let second = 1_730_000_000
     private static let digest = String(repeating: "ab", count: 32)
 
+    static func legacySwitch(in store: ModuleDatabase, previous: SyncSettings) throws {
+        let json = String(decoding: try JSONEncoder().encode(previous), as: UTF8.self)
+        try store.write { db in
+            try db.execute(sql: "INSERT INTO sync_backend_transition VALUES (1, ?)", arguments: [json])
+        }
+    }
+
     static func empty(in test: XCTestCase, probe: (@Sendable (String) throws -> Bool)? = nil) throws -> ModuleDatabase {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
@@ -586,7 +593,7 @@ enum UserModulesFixture {
         )
         try store.markPendingModulePublication(moduleId: LampSyncLocalDeletion.notesCollectionID, type: .notes)
         try store.markPendingModulePublication(moduleId: WritingCollection.id, type: .devotional)
-        try store.prepareBackendTransition(previousSettings: .default)
+        try legacySwitch(in: store, previous: .default)
     }
 }
 

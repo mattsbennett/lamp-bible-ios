@@ -43,6 +43,7 @@ struct LibraryConversion {
                 LibrarySyncPass.schedule(on: storage, after: 0)
             }
         }
+        LibraryRecordsMove.schedule()
     }
 
     @MainActor func runAtLaunch(manager: ModuleSyncManager, schedule: () -> Void) async {
@@ -1049,7 +1050,7 @@ struct LibraryConversion {
             try db.inTransaction(.immediate) {
                 if kind == .translation || PersonalConversionPreflight.kinds.contains(kind) { start = clock() }
                 guard database.generation == generation else { throw Failure.changed }
-                let blockers = try LibraryConversionPreflight.blockers(in: db, source: source)
+                let blockers = try LibraryConversionPreflight.blockers(in: db, source: source, documents: database.documentsURL)
                 if recovering {
                     // Only this kind must be empty. Other kinds can have work
                     // that only the pass about to start can settle.

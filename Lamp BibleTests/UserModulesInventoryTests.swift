@@ -110,9 +110,9 @@ enum UserModulesInventory {
                 "entry_key": "Core keys by id, the module's note ID or the writing ID.",
                 "payload": "The cloud copy becomes payload_json. Core reads the local copy live."
             ]),
-            "sync_backend_transition": .undecided("""
-                SyncCoordinator restores the previous provider from this journal.
-                Where will it recover an interrupted switch after the old store retires?
+            "sync_backend_transition": .stays("""
+                Older builds recorded an interrupted provider switch here. SyncCoordinator
+                carries it to the local user.db journal before restoring the provider.
                 """)
         ]
 

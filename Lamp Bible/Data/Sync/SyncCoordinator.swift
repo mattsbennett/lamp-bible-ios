@@ -21,7 +21,7 @@ import LampModuleKit
 class SyncCoordinator: ObservableObject {
     // MARK: - Singleton
 
-    static let shared = SyncCoordinator()
+    static let shared = SyncCoordinator(database: .shared, userDatabase: .shared)
 
     // MARK: - Published State
 
@@ -84,30 +84,31 @@ class SyncCoordinator: ObservableObject {
 
     // MARK: - Dependencies
 
-    private let userDatabase = UserDatabase.shared
+    private let database: ModuleDatabase
+    private let userDatabase: UserDatabase
+    private var checkedLegacyJournal = false
+    private(set) var launchTask: Task<Void, Never>?
 
     // MARK: - Initialization
 
-    private init() {
-        var storedSettings = userDatabase.getSyncSettings()
-        var pendingPreviousSettings: SyncSettings?
-        var recoveryError: Error?
+    init(database: ModuleDatabase, userDatabase: UserDatabase) {
+        self.database = database
+        self.userDatabase = userDatabase
+        settings = .default
+        launchTask = Task { await loadProvider() }
+    }
+
+    private func loadProvider() async {
+        let storedSettings: SyncSettings?
         do {
-            pendingPreviousSettings = try ModuleDatabase.shared.pendingBackendTransition()
-            // Before the switch's record is cleared, which says whether
-            // documents it set aside go back or go.
-            try Self.settleSetAsideDocuments(restoring: pendingPreviousSettings != nil)
-            if let pendingPreviousSettings {
-                try userDatabase.saveSyncSettings(pendingPreviousSettings)
-                try ModuleDatabase.shared.clearPendingBackendTransition()
-                storedSettings = pendingPreviousSettings
+            if let restored = try await restoreIfNeeded() {
+                storedSettings = restored
+            } else {
+                storedSettings = await Task.detached { [userDatabase] in userDatabase.getSyncSettings() }.value
             }
         } catch {
-            recoveryError = error
-            // A pending wipe did not commit. Keep the old provider selected in
-            // memory and suspend sync until its durable choice is restored.
-            storedSettings = pendingPreviousSettings ?? .default
             print("[SyncCoordinator] Backend recovery pending: \(error)")
+            return
         }
         let shouldInspectICloud = LegacySyncBackendResolver.requiresICloudInspection(
             storedSettings: storedSettings,
@@ -121,12 +122,11 @@ class SyncCoordinator: ObservableObject {
             isExistingInstallation: userDatabase.databaseExistedAtLaunch
         )
         self.settings = resolvedSettings
-        self.backendRecoveryError = recoveryError
 
         // Persist the one-time resolution so future launches never reinterpret it.
-        if recoveryError == nil && !(storedSettings?.backendSelectionWasExplicit ?? false) {
+        if !(storedSettings?.backendSelectionWasExplicit ?? false) {
             do {
-                try userDatabase.saveSyncSettings(resolvedSettings)
+                try await Task.detached { [userDatabase] in try userDatabase.saveSyncSettings(resolvedSettings) }.value
                 print("[SyncCoordinator] Resolved legacy backend: \(resolvedSettings.backend)")
             } catch {
                 print("[SyncCoordinator] Failed to persist resolved backend: \(error)")
@@ -212,29 +212,69 @@ class SyncCoordinator: ObservableObject {
         try fileManager.removeItem(at: setAside)
     }
 
-    private func recoverPendingBackendTransition() throws {
+    /// The new row wins if a kill left both. Keep the decoded choice
+    /// available for display even if the carry fails. Retire the old row
+    /// before restoring so it can never trigger a second recovery.
+    private func restoreIfNeeded() async throws -> SyncSettings? {
+        var pending: SyncSettings?
         do {
-            let pending = try ModuleDatabase.shared.pendingBackendTransition()
-            try Self.settleSetAsideDocuments(restoring: pending != nil)
-            if let previous = pending {
-                try userDatabase.saveSyncSettings(previous)
-                try ModuleDatabase.shared.clearPendingBackendTransition()
-                settings = previous
-                backendRecoveryError = nil
-                configureStorage()
-            } else if let backendRecoveryError {
-                guard let saved = userDatabase.getSyncSettings() else {
-                    throw backendRecoveryError
+            pending = try await Task.detached { [userDatabase] in try userDatabase.pendingBackendTransition() }.value
+            if !checkedLegacyJournal {
+                if pending == nil {
+                    pending = try await Task.detached { [database] in try database.legacyBackendTransition() }.value
+                    if let pending {
+                        try await Task.detached { [userDatabase] in
+                            try userDatabase.prepareBackendTransition(previousSettings: pending)
+                        }.value
+                    }
                 }
-                settings = saved
-                self.backendRecoveryError = nil
-                configureStorage()
+                if pending != nil {
+                    try await Task.detached { [database] in try database.clearLegacyBackendTransition() }.value
+                }
             }
+            checkedLegacyJournal = true
+            if database.isAppDatabase { try Self.settleSetAsideDocuments(restoring: pending != nil) }
+            if pending != nil {
+                try await Task.detached { [userDatabase] in
+                    try userDatabase.clearPendingBackendTransition(restoring: true)
+                }.value
+            }
+            return pending
         } catch {
+            // A persisted target is never usable until recovery succeeds
+            // (`pendingMarkerSuspendsNewBackend`).
+            if let pending { settings = pending }
             backendRecoveryError = error
             storage = nil
             throw error
         }
+    }
+
+    // A settings edit can arrive during a pass. Serialize only the local
+    // provider operations across their awaits, never the network pass.
+    private var providerWork: Task<Void, Error>?
+
+    private func withRecoveredProvider(_ work: @escaping @MainActor () async throws -> Void = {}) async throws {
+        let previous = providerWork
+        let next = Task {
+            if let previous { _ = await previous.result }
+            try await recoverPendingBackendTransition()
+            try await work()
+        }
+        providerWork = next
+        try await next.value
+    }
+
+    private func recoverPendingBackendTransition() async throws {
+        if let previous = try await restoreIfNeeded() {
+            settings = previous
+        } else if let backendRecoveryError {
+            let saved = await Task.detached { [userDatabase] in userDatabase.getSyncSettings() }.value
+            guard let saved else { throw backendRecoveryError }
+            settings = saved
+        } else { return }
+        backendRecoveryError = nil
+        configureStorage()
     }
 
     static func wipePersonalData(
@@ -268,22 +308,18 @@ class SyncCoordinator: ObservableObject {
     ///   - migrateData: If true, migrate existing data to new backend. If false, wipe local data.
     /// - Note: The UI should confirm with the user before calling with migrateData=false
     func switchBackend(to backend: SyncBackend, migrateData: Bool) async throws {
+        await launchTask?.value
         guard !backendTransitionInProgress && !syncOperationInProgress else {
             throw SyncError.backendTransitionInProgress
         }
-        try recoverPendingBackendTransition()
-        let previousBackend = settings.backend
-
-        // No change needed
-        if previousBackend == backend {
-            return
-        }
-
         backendTransitionInProgress = true
         defer {
             backendTransitionInProgress = false
             configureStorage()
         }
+
+        try await withRecoveredProvider()
+        guard settings.backend != backend else { return }
 
         do {
             // Nothing is copied between providers: this device holds its
@@ -311,9 +347,13 @@ class SyncCoordinator: ObservableObject {
                     selectedSettings.backendSelectionWasExplicit = true
                     selectedSettings.legacyICloudReconciliationPending = nil
                     if !migrateData {
-                        try ModuleDatabase.shared.prepareBackendTransition(
-                            previousSettings: previousSettings
-                        )
+                        // Serialize with the conversion's final marker check
+                        // under BEGIN IMMEDIATE in the old store.
+                        try await Task.detached { [database = self.database, user = self.userDatabase] in
+                            try database.write { _ in
+                                try user.prepareBackendTransition(previousSettings: previousSettings)
+                            }
+                        }.value
                     }
                     // Keep the recovery record if persistence reports an
                     // error; the next attempt can restore the old choice even
@@ -322,17 +362,24 @@ class SyncCoordinator: ObservableObject {
                     return (previous: previousSettings, selected: selectedSettings)
                 },
                 wipeLocal: {
-                    try await Self.wipePersonalData(in: .shared, manager: .shared, schedule: {
-                        Task { await ModuleSyncManager.shared.scheduleLibraryPass() }
+                    let manager = ModuleSyncManager.forPass(in: self.database)
+                    try await Self.wipePersonalData(in: self.database, manager: manager, schedule: {
+                        Task { await manager.scheduleLibraryPass() }
                     })
-                    try await ModuleSyncManager.shared.reloadPendingModuleConflicts()
+                    try await manager.reloadPendingModuleConflicts()
                 },
                 rollbackBackend: { selection in
-                    try self.userDatabase.saveSyncSettings(selection.previous)
                     // Documents set aside go back before the switch's record
                     // goes; where they can't, it stays, and recovery tries again.
-                    try Self.settleSetAsideDocuments(restoring: true)
-                    try ModuleDatabase.shared.clearPendingBackendTransition()
+                    if self.database.isAppDatabase { try Self.settleSetAsideDocuments(restoring: true) }
+                    try await Task.detached { [userDatabase = self.userDatabase] in
+                        if try userDatabase.pendingBackendTransition() != nil {
+                            try userDatabase.clearPendingBackendTransition(restoring: true)
+                        } else {
+                            // Refreshing conflicts can fail after the wipe committed.
+                            try userDatabase.saveSyncSettings(selection.previous)
+                        }
+                    }.value
                 },
                 activateBackend: { selection in
                     self.settings = selection.selected
@@ -340,10 +387,13 @@ class SyncCoordinator: ObservableObject {
                 }
             )
         } catch {
-            // A remaining record means the wipe never committed. A failed
-            // rollback must not expose the newly persisted provider to sync.
+            // A remaining record means the wipe never committed, or it
+            // committed and clearing the marker failed. The rollback covers
+            // both. A failed rollback must not expose the newly persisted
+            // provider to sync.
             do {
-                if let previous = try ModuleDatabase.shared.pendingBackendTransition() {
+                let pending = try await Task.detached { [userDatabase] in try userDatabase.pendingBackendTransition() }.value
+                if let previous = pending {
                     settings = previous
                     backendRecoveryError = error
                     storage = nil
@@ -383,37 +433,32 @@ class SyncCoordinator: ObservableObject {
 
     /// Update WebDAV settings
     func setWebDAVSettings(url: String?, username: String?) async throws {
-        guard !backendTransitionInProgress else {
-            throw SyncError.backendTransitionInProgress
-        }
-        try recoverPendingBackendTransition()
-        var updatedSettings = settings
-        updatedSettings.webdavURL = url
-        updatedSettings.webdavUsername = username
-
-        // Persist settings
-        try userDatabase.saveSyncSettings(updatedSettings)
-        settings = updatedSettings
-
-        // Reconfigure if WebDAV is active
-        if settings.backend == .webdav {
-            configureStorage()
+        await launchTask?.value
+        guard !backendTransitionInProgress else { throw SyncError.backendTransitionInProgress }
+        try await withRecoveredProvider {
+            var updated = self.settings
+            updated.webdavURL = url
+            updated.webdavUsername = username
+            try self.userDatabase.saveSyncSettings(updated)
+            self.settings = updated
+            if updated.backend == .webdav { self.configureStorage() }
         }
     }
 
-    /// Reload settings from database (useful if settings were persisted before SyncCoordinator initialized)
+    /// Reload settings saved elsewhere, including before coordinator startup.
     func reloadSettings() async {
+        await launchTask?.value
         guard !backendTransitionInProgress else { return }
         do {
-            try recoverPendingBackendTransition()
+            try await withRecoveredProvider {
+                let saved = await Task.detached { [userDatabase = self.userDatabase] in userDatabase.getSyncSettings() }.value
+                if let saved {
+                    self.settings = saved
+                    self.configureStorage()
+                }
+            }
         } catch {
             print("[SyncCoordinator] Cannot reload settings during backend recovery: \(error)")
-            return
-        }
-        if let savedSettings = userDatabase.getSyncSettings() {
-            settings = savedSettings
-            configureStorage()
-            print("[SyncCoordinator] Reloaded settings: backend=\(settings.backend)")
         }
     }
 
@@ -422,6 +467,11 @@ class SyncCoordinator: ObservableObject {
     /// Perform a full sync of all content
     /// Delegates to ModuleSyncManager with the configured storage provider
     func syncAll() async throws {
+        try await withSyncOperation(runPass)
+    }
+
+    func withSyncOperation(_ pass: () async throws -> Void) async throws {
+        await launchTask?.value
         guard !backendTransitionInProgress && !syncOperationInProgress else {
             throw SyncError.backendTransitionInProgress
         }
@@ -433,7 +483,11 @@ class SyncCoordinator: ObservableObject {
                 Task { try? await self.syncAll() }
             }
         }
-        try recoverPendingBackendTransition()
+        try await withRecoveredProvider()
+        try await pass()
+    }
+
+    private func runPass() async throws {
         guard settings.backend != .none else { return }
         guard let session = activeSession else {
             libraryUnreachable(storage: nil)

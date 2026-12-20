@@ -1,3 +1,4 @@
+import SQLite3
 import Foundation
 import GRDB
 import LampCore
@@ -65,7 +66,7 @@ final class PersonalConversionPreflightTests: XCTestCase {
 
     func testBackendTransition() throws {
         let store = try clean()
-        try store.prepareBackendTransition(previousSettings: .default)
+        try store.userDatabase.prepareBackendTransition(previousSettings: .default)
         try check(store, "backendTransition")
     }
 
@@ -445,5 +446,151 @@ final class PersonalConversionPreflightTests: XCTestCase {
         XCTAssertEqual(printed, logged.filter { $0.moduleID == nil }.map(\.publicText))
         XCTAssertEqual(printed.map { String($0.split(separator: " ").dropFirst(2).first ?? "") },
                        ["quiz", "plan", "dictionary", "book", "commentary", "translation", "highlights", "notes", "devotional"])
+    }
+}
+
+final class LibraryRecordsMoveTests: XCTestCase {
+    private func fixture() throws -> ModuleDatabase {
+        let store = try UserModulesFixture.empty(in: self)
+        let root = store.phone.library.rootURL
+        let documents = store.documentsURL
+        var removed = LampSyncRemovedModules()
+        removed.record("Notes/old.lamp", at: 42)
+        try removed.save(toLibraryAt: root)
+        let library = try DatabaseQueue(path: root.appendingPathComponent("UserData.sqlite").path)
+        try library.write { db in
+            try db.execute(sql: """
+                CREATE TABLE rescued_items(kind TEXT, item_key TEXT, new_key TEXT);
+                INSERT INTO rescued_items VALUES ('devotional', 'old', 'copy'), ('notes', 'lost', 'other');
+                CREATE TABLE personal_devotionals(id TEXT, last_modified INTEGER);
+                INSERT INTO personal_devotionals VALUES ('held', 1);
+                CREATE TABLE personal_sync_ledger(kind TEXT, item_key TEXT, present_since INTEGER, deleted_at INTEGER);
+                INSERT INTO personal_sync_ledger VALUES (?, 'lost', 1, 2), (?, 'old', 3, 2);
+                CREATE TABLE highlight_sets(id TEXT, module_id TEXT);
+                INSERT INTO highlight_sets VALUES ('one', NULL), ('two', 'named');
+                """, arguments: [LampPersonalItemKind.devotional.rawValue, LampPersonalItemKind.devotional.rawValue])
+        }
+        for kind: ModuleType in [.book, .commentary, .dictionary] {
+            try store.saveModule(Module(id: kind.rawValue, type: kind, name: "Test", filePath: "\(kind.rawValue).lamp"))
+        }
+        try store.write { db in
+            try db.execute(sql: """
+                INSERT INTO library_claims VALUES ('devotional', 1), ('highlights', 1);
+                INSERT INTO sync_file_records(source, path, offered, updated_at) VALUES
+                    ('a', 'one', NULL, 1), ('a', 'two', CAST('{"a":"b"}' AS BLOB), 2),
+                    ('b', 'one', CAST('{"a":1}' AS BLOB), 1);
+                INSERT INTO sync_pending_manifest_changes(source, path, change, at) VALUES
+                    ('a', 'one', 'write', 1), ('a', 'two', 'delete', 2), ('b', 'one', 'delete', 3),
+                    ('b', 'two', 'delete', 4), ('c', 'three', 'write', 5), ('c', 'four', 'future', 6);
+                """)
+        }
+        func put(_ url: URL) throws {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("fixture".utf8).write(to: url)
+        }
+        let reviews = LampWritingReviewStore(rootURL: documents)
+        try put(reviews.url(writingID: "held"))
+        try put(reviews.url(writingID: "old", document: "Draft.md"))
+        for id in ["held", "old", "lost"] {
+            try put(LibrarySyncPass.documentStore(in: documents).folderURL(writingID: id).appendingPathComponent("letter.md"))
+        }
+        for path in ["ModuleMediaCache/book/image.png", "ModuleMediaCache/book/maps/image.png",
+                     "CommentaryMediaCache/commentary/image.png", "CommentaryMediaCache/commentary/sub/invalid.png",
+                     "DictionaryMediaCache/dictionary/image.png"] {
+            try put(documents.appendingPathComponent(path))
+        }
+        return store
+    }
+
+    func testLaunchRunsAtUtilityPriority() async throws {
+        let store = try fixture()
+        let emitted = expectation(description: "Scheduled preflight finished")
+        LibraryRecordsMove.schedule(database: store) { _ in
+            XCTAssertEqual(Task.currentPriority, .utility)
+            emitted.fulfill()
+        }
+        await fulfillment(of: [emitted], timeout: 10)
+    }
+
+    func testPicturesUnknownUntilListingLoads() async throws {
+        let store = try fixture()
+        try store.write { try $0.execute(sql: "INSERT INTO library_claims VALUES ('book', 1)") }
+        XCTAssertNil(store.phone.installedModuleFiles)
+        var line = ""
+        await LibraryRecordsMove.preflight(database: store, emit: { line = $0 })
+        XCTAssertTrue(line.contains(" pictures=unknown "), line)
+        XCTAssertFalse(line.contains("unplaceable="), line)
+    }
+
+    func testCountsEverySourceAndFileClass() async throws {
+        let store = try fixture()
+        try await store.phone.load(files: { [] })
+        var logs: [LibraryConversionPreflight.LogLine] = []
+        var lines: [String] = []
+        await LibraryRecordsMove.preflight(database: store, activeSource: "a",
+            rejected: ["a": ["one": "x", "two": "y"], "b": ["one": "z"]], capacity: { _ in 987 },
+            emit: { lines.append($0) }, log: { logs.append($0) })
+        XCTAssertEqual(logs, lines.map { .init(publicText: $0) })
+        XCTAssertEqual(lines, ["LIBRARY PREFLIGHT sync claimed=devotional,highlights"
+            + " active[records=2 badOffers=0 writes=1 deletes=1] source2[records=1 badOffers=1 writes=0 deletes=2]"
+            + " source3[records=0 badOffers=0 writes=1 deletes=0 unknown=1]"
+            + " marks=2 documents=3 rescuedOldWorkspaces=1 orphanWorkspaces=1 sweepable=1"
+            + " bookPictures=2 commentaryPictures=1 dictionaryPictures=1 unplaceable=1"
+            + " removals=1 setsWithoutModuleID=1 rejectedHighlights=3 availableBytes=987"])
+    }
+
+    func testBothStoresAndDocumentsStayReadOnly() async throws {
+        let store = try fixture()
+        func snapshot() throws -> [String: Data] {
+            let fm = FileManager.default
+            let root = store.documentsURL
+            var files: [String: Data] = [:]
+            for path in try fm.subpathsOfDirectory(atPath: root.path) {
+                let url = root.appendingPathComponent(path)
+                files[path] = try url.hasDirectoryPath ? Data() : Data(contentsOf: url)
+            }
+            return files
+        }
+        // Establish SQLite's WAL read mark for the fixture's final commit
+        // before comparing every file, including the shared memory index.
+        _ = try ModuleDatabase(readOnlyAt: store.fileURL)
+        let before = try snapshot()
+        var connections = 0
+        await LibraryRecordsMove.preflight(database: store, probe: { db in
+            connections += 1
+            XCTAssertEqual(try? Int.fetchOne(db, sql: "PRAGMA busy_timeout"), 5000, "Connection \(connections)")
+            XCTAssertEqual(sqlite3_db_readonly(db.sqliteConnection, "main"), 1)
+        })
+        XCTAssertEqual(connections, 2)
+        XCTAssertEqual(try snapshot(), before)
+    }
+
+    func testRescueLinkProtectsUnheldFolderFromOrphanCount() async throws {
+        let store = try fixture()
+        let docs = store.documentsURL
+        try FileManager.default.removeItem(at: LampWritingReviewStore(rootURL: docs).directoryURL)
+        try FileManager.default.removeItem(at: LibrarySyncPass.documentStore(in: docs).folderURL(writingID: "lost"))
+        var line = ""
+        await LibraryRecordsMove.preflight(database: store, emit: { line = $0 })
+        XCTAssertTrue(line.contains("rescuedOldWorkspaces=1 orphanWorkspaces=0 sweepable=0"), line)
+    }
+
+    @MainActor func testReadsLeaveMain() async throws {
+        let store = try await Task.detached { try self.fixture() }.value
+        var probes = 0
+        await LibraryRecordsMove.preflight(database: store, capacity: { _ in
+            XCTAssertFalse(Thread.isMainThread)
+            probes += 1
+            return nil
+        }, probe: { _ in
+            XCTAssertFalse(Thread.isMainThread)
+            probes += 1
+        })
+        XCTAssertEqual(probes, 3)
+        // Swift 5 can also hop executors implicitly. Pin the guarantee.
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Lamp Bible/Data/Sync/LibraryRecordsMove.swift")
+        let source = try String(contentsOf: file, encoding: .utf8)
+        XCTAssertNotNil(source.range(of: #"@concurrent\s+static func preflight\("#, options: .regularExpression))
     }
 }

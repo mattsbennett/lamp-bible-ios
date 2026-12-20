@@ -195,6 +195,9 @@ final class XcodeProjectSourcesTests: XCTestCase {
             if allowed.contains(path) { continue }
             var code = try strippingTrivia(String(contentsOf: file, encoding: .utf8), keepingStrings: true)
             switch path {
+            case "Lamp Bible/Data/Sync/LibraryRecordsMove.swift":
+                // The diagnostic reads only IDs, and only from the owning store.
+                code = code.replacingOccurrences(of: "SELECT id FROM devotional_entries", with: "")
             case "Lamp Bible/Data/WritingStore.swift":
                 XCTAssertEqual(try capture(#"LampSync"#, in: code).count, 0)
                 continue
@@ -411,6 +414,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
         }
         XCTAssertEqual(readers, [
             "LibrarySyncPass": ["gather": 1, "savedAt": 1],
+            "LibraryRecordsMove": ["inventory": 1],
             "ModuleSearch": ["getAllDevotionalTags": 1, "devotionalResults": 1],
             "WritingStore": ["writing": 1, "held": 1, "titles": 1, "list": 2, "all": 1, "usedCategories": 1],
             "DevotionalStorage": ["getAllWritingIDs": 1, "getAllWritingTitles": 1, "deleteAllDevotionals": 1,

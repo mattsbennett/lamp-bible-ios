@@ -532,6 +532,8 @@ class UserSettingsSyncManager {
             let queue = try DatabaseQueue(path: copyURL.path)
             _ = try queue.writeWithoutTransaction { db in
                 try db.execute(sql: "UPDATE user_settings SET sync_settings_json = NULL WHERE id = 1")
+                // A switch and the provider it can restore belong to this device.
+                try db.execute(sql: "DROP TABLE IF EXISTS sync_backend_transition")
                 // The plan ledger travels in the bundle's own part.
                 try db.execute(sql: "DROP TABLE IF EXISTS plan_progress")
                 try db.checkpoint(.truncate)
