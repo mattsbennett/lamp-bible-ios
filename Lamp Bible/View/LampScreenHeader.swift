@@ -60,6 +60,8 @@ struct LampScreenHeader<Title: View, Actions: View>: View {
     var compact = false
     /// A picker or preview presented over a screen leaves its host in place.
     var close: (() -> Void)? = nil
+    /// A view destination sits above the navigator's value path.
+    var backTo: String? = nil
     @ViewBuilder let title: () -> Title
     @ViewBuilder let actions: () -> Actions
 
@@ -103,18 +105,22 @@ struct LampScreenHeader<Title: View, Actions: View>: View {
             let history = LampHeaderHistory(navigator)
             HStack(spacing: 0) {
                 Menu {
+                    if let backTo {
+                        Button(backTo) { dismiss() }
+                    }
                     ForEach(history.steps, id: \.self) { step in
                         Button(step.displayName) { navigator.pop(to: step) }
                     }
                 } label: {
                     LampHeaderIcon("chevron.backward")
                 } primaryAction: {
-                    if let step = history.steps.first { navigator.pop(to: step) }
+                    if backTo != nil { dismiss() }
+                    else if let step = history.steps.first { navigator.pop(to: step) }
                 }
                 .menuStyle(.button)
                 .menuIndicator(.hidden)
                 .frame(width: 44, height: 44)
-                .accessibilityLabel(history.backLabel)
+                .accessibilityLabel(backTo.map { "Back to \($0)" } ?? history.backLabel)
                 .accessibilityIdentifier("lamp.header.back")
                 Rectangle().fill(.secondary.opacity(0.3)).frame(width: 1, height: 24)
                 Button(action: navigator.libraryTapped) { LampHeaderIcon(LampLibraryPlaces.systemImage) }

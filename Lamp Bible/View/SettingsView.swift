@@ -33,10 +33,12 @@ struct SettingsView: View {
     }
 
     @Environment(AppNavigator.self) private var navigator: AppNavigator?
-    @State private var userSettings: UserSettings = UserDatabase.shared.getSettings()
+    @State private var userSettings = UserSettings()
+    @State private var settingsRevision = 0
+    @State private var settingsReady = false
     private let settingsChanged = NotificationCenter.default.publisher(for: .userDatabaseDidChange)
     @Binding var planViewRefreshID: UUID
-    @State var planWpm: Double
+    @State private var editingRate = false
     @State var notificationTime: Date = Date.now
     @State var showingNotificationAlert = false
     @State var showingDatabaseResetAlert = false
@@ -86,11 +88,8 @@ struct SettingsView: View {
         externalApps: [ExternalBibleApp],
         planViewRefreshId: Binding<UUID>
     ) {
-        let settings = UserDatabase.shared.getSettings()
-        _userSettings = State(initialValue: settings)
         self.externalApps = externalApps
         _planViewRefreshID = planViewRefreshId
-        _planWpm = State(initialValue: settings.planWpm)
     }
 
     @ViewBuilder
@@ -186,8 +185,23 @@ struct SettingsView: View {
     }
 
     var body: some View {
-        // Always pushed onto a stack. A NavigationStack of its own here
-        // would take Today's pushed screen away as it appeared.
+        ZStack {
+            if settingsReady { settingsForm }
+            else { ProgressView() }
+        }
+        .task(id: settingsRevision) { [settingsRevision] in
+            var settings = await Task.detached(priority: .userInitiated) {
+                UserDatabase.shared.getSettings()
+            }.value
+            guard !Task.isCancelled, settingsRevision == self.settingsRevision else { return }
+            if editingRate { settings.planWpm = userSettings.planWpm }
+            userSettings = settings
+            settingsReady = true
+        }
+        .onReceive(settingsChanged) { _ in settingsRevision &+= 1 }
+    }
+
+    private var settingsForm: some View {
         Group {
             Form {
                 let generator = UINotificationFeedbackGenerator()
@@ -518,8 +532,8 @@ struct SettingsView: View {
                     Toggle(isOn: Binding(
                         get: { userSettings.planInAppBible },
                         set: { newValue in
+                            userSettings.planInAppBible = newValue
                             try? UserDatabase.shared.updateSettings { $0.planInAppBible = newValue }
-                            userSettings = UserDatabase.shared.getSettings()
                         }
                     )) {
                         Label {
@@ -534,8 +548,8 @@ struct SettingsView: View {
                     Stepper(value: Binding(
                         get: { userSettings.planReaderCount },
                         set: { newValue in
+                            userSettings.planReaderCount = newValue
                             try? UserDatabase.shared.updateSettings { $0.planReaderCount = newValue }
-                            userSettings = UserDatabase.shared.getSettings()
                         }
                     ), in: 1...20) {
                         Label {
@@ -568,8 +582,8 @@ struct SettingsView: View {
                         let chosen = userSettings.planExternalBible == app.name
                             || (userSettings.planExternalBible == nil && app.name == "None")
                         Button {
+                            userSettings.planExternalBible = app.name
                             try? UserDatabase.shared.updateSettings { $0.planExternalBible = app.name }
-                            userSettings = UserDatabase.shared.getSettings()
                             generator.notificationOccurred(.success)
                         } label: {
                             HStack {
@@ -614,22 +628,22 @@ struct SettingsView: View {
                             LampIconTile(systemName: "gauge.with.dots.needle.67percent", color: .orange)
                         }
                         Spacer()
-                        Text("\(Int(planWpm)) words a minute")
+                        Text("\(Int(userSettings.planWpm)) words a minute")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(.secondary)
                             .monospacedDigit()
                     }
                     .accessibilityElement(children: .combine)
-                    Slider(value: $planWpm, in: 70...400, step: 1) {
+                    Slider(value: $userSettings.planWpm, in: 70...400, step: 1) {
                         Text("Reading Rate")
                     } minimumValueLabel: {
                         Image(systemName: "tortoise.fill").foregroundStyle(.secondary)
                     } maximumValueLabel: {
                         Image(systemName: "hare.fill").foregroundStyle(.secondary)
                     } onEditingChanged: { editing in
+                        editingRate = editing
                         if !editing {
-                            try? UserDatabase.shared.updateSettings { $0.planWpm = planWpm }
-                            userSettings = UserDatabase.shared.getSettings()
+                            try? UserDatabase.shared.updateSettings { $0.planWpm = userSettings.planWpm }
                             planViewRefreshID = UUID()
                         }
                     }
@@ -664,8 +678,8 @@ struct SettingsView: View {
                         get: { userSettings.planNotification },
                         set: { newValue in
                             let oldValue = userSettings.planNotification
+                            userSettings.planNotification = newValue
                             try? UserDatabase.shared.updateSettings { $0.planNotification = newValue }
-                            userSettings = UserDatabase.shared.getSettings()
                             handleNotificationToggle(oldValue: oldValue, newValue: newValue)
                         }
                     )) {
@@ -678,8 +692,8 @@ struct SettingsView: View {
                     DatePicker("Reminder time", selection: Binding(
                         get: { userSettings.planNotificationDate },
                         set: { newValue in
+                            userSettings.planNotificationDate = newValue
                             try? UserDatabase.shared.updateSettings { $0.planNotificationDate = newValue }
-                            userSettings = UserDatabase.shared.getSettings()
                             unscheduleRecurringNotification()
                             scheduleRecurringNotification(at: newValue)
                         }
@@ -894,10 +908,6 @@ struct SettingsView: View {
                     }
                 )
             }
-            // Refresh settings when remote sync merges new data
-            .onReceive(settingsChanged) { _ in
-                userSettings = UserDatabase.shared.getSettings()
-            }
             // WebDAV configuration sheet (for editing existing config)
             .sheet(isPresented: $showingWebDAVConfig) {
                 WebDAVConfigSheet(
@@ -938,11 +948,10 @@ struct SettingsView: View {
     }
 
     private func wpmPreset(_ title: String, wpm: Double, generator: UINotificationFeedbackGenerator) -> some View {
-        let isCurrent = Int(planWpm) == Int(wpm)
+        let isCurrent = Int(userSettings.planWpm) == Int(wpm)
         return Button {
-            planWpm = wpm
+            userSettings.planWpm = wpm
             try? UserDatabase.shared.updateSettings { $0.planWpm = wpm }
-            userSettings = UserDatabase.shared.getSettings()
             planViewRefreshID = UUID()
             generator.notificationOccurred(.success)
         } label: {

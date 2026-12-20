@@ -63,10 +63,14 @@ struct DictionariesView: View {
                 }
             } actions: {
                 if place != nil {
-                    Button("A–Z") { navigator.open(.dictionaries) }
-                        .font(.headline).frame(width: 44, height: 44)
-                        .accessibilityLabel("Browse Entries")
-                        .accessibilityIdentifier("lamp.dictionary.browse")
+                    Button { navigator.open(.dictionaries) } label: {
+                        Text("A–Z").font(.headline)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Circle())
+                    }
+                    .modifier(HeaderGlass(shape: Circle()))
+                    .accessibilityLabel("Browse Entries")
+                    .accessibilityIdentifier("lamp.dictionary.browse")
                 }
             }
         }
@@ -84,7 +88,13 @@ struct DictionariesView: View {
                 if !Task.isCancelled { failed = true }
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { _ in refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { notice in
+            if Self.shouldRefresh(for: notice) { refresh() }
+        }
+    }
+
+    nonisolated static func shouldRefresh(for notice: Notification) -> Bool {
+        LibraryModulesChange.types(in: notice).contains(.dictionary)
     }
 
     private func refresh() {
@@ -99,7 +109,10 @@ struct DictionariesView: View {
         let choices = catalog.choices
         let label = choices.first { $0.id == scope }?.title ?? "Dictionaries & Lexicons"
         return Menu {
-            ForEach(choices.filter { $0.kind == nil }) { sourceButton($0, scope: scope) }
+            ForEach(choices.filter { $0.kind == nil }) {
+                sourceButton($0, scope: scope)
+                    .accessibilityIdentifier("lamp.dictionary.source.all")
+            }
             if !catalog.shelf.dictionaries.isEmpty {
                 Section("Bible Dictionaries") {
                     ForEach(choices.filter { $0.kind == .dictionary }) { sourceButton($0, scope: scope) }
@@ -133,7 +146,6 @@ struct DictionariesView: View {
             if item.id == scope { Label(item.title, systemImage: "checkmark") }
             else { Text(item.title) }
         }
-        .accessibilityIdentifier("lamp.dictionary.source.\(item.id.stored.isEmpty ? "all" : item.id.stored)")
     }
 }
 
@@ -250,8 +262,6 @@ private struct DictionaryIndexView: View {
         .task(id: query) { [query] in
             guard let listing, query == self.query, !Task.isCancelled else { return }
             failed = false
-            topGroup = nil
-            groups = nil
             results = nil
             do {
                 if query.submitted {
@@ -355,6 +365,7 @@ private struct DictionaryIndexView: View {
                         .padding(.horizontal, 12).padding(.vertical, 6)
                         .background(LampTheme.tileFill, in: Capsule())
                     }
+                    .tint(.primary)
                     .accessibilityLabel("Number range, \(block.title)")
                 }
                 HStack(spacing: 0) {
@@ -374,6 +385,12 @@ private struct DictionaryIndexView: View {
                     }
                     .onAppear {
                         if let resume { proxy.scrollTo(resume, anchor: .center) }
+                    }
+                    // The rows stay while a new filter is worked out, so the
+                    // list starts again from its top as the filter changes:
+                    // left where it was, a narrowed list opened partway down.
+                    .onChange(of: query.filter.string) {
+                        if let first = groups.first { proxy.scrollTo(first.id, anchor: .top) }
                     }
                     .scrollDismissesKeyboard(.immediately)
                     .onScrollTargetVisibilityChange(idType: Target.self, threshold: 0.01) { visible in

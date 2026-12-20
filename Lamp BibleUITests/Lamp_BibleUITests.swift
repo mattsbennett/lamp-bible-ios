@@ -33,8 +33,14 @@ final class Lamp_BibleUITests: XCTestCase {
         app.buttons["Settings"].tap()
         XCTAssertTrue(app.staticTexts["Settings"].waitForExistence(timeout: 5))
         keepScreenshot("settings")
-        app.buttons["Manager"].tap()
-        XCTAssertTrue(app.staticTexts["Modules"].waitForExistence(timeout: 10))
+        let manager = app.buttons["Manager"]
+        XCTAssertTrue(manager.waitForExistence(timeout: 5))
+        manager.tap()
+        let title = app.descendants(matching: .any)["lamp.header.title"].firstMatch
+        XCTAssertTrue(title.wait(for: \.label, toEqual: "Modules", timeout: 10))
+        Thread.sleep(forTimeInterval: 0.5)
+        XCTAssertEqual(title.label, "Modules")
+        XCTAssertFalse(manager.exists, "Settings is still in front")
         keepScreenshot("module-manager")
     }
 

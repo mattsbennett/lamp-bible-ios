@@ -11,7 +11,6 @@ import GRDB
 
 struct ModuleSettingsView: View {
     @Binding var userSettings: UserSettings
-    @Environment(\.dismiss) var dismiss
 
     private let generator = UINotificationFeedbackGenerator()
 
@@ -175,8 +174,11 @@ struct ModuleSettingsView: View {
                 Text("Drag to reorder. Swipe to hide.")
             }
         }
-        .navigationTitle("Module Settings")
-        .navigationBarTitleDisplayMode(.inline)
+        .lampScreenBar {
+            LampScreenHeader(backTo: "Settings") {
+                LampHeaderTitle("Translations & Lexicons")
+            } actions: { EmptyView() }
+        }
         .task { await loadModules() }
         .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { notification in
             if LibraryModulesChange.types(in: notification).contains(.commentary) { Task { await loadModules() } }
@@ -530,7 +532,7 @@ struct LexiconOrderListWithHiding: View {
 
 #Preview {
     struct PreviewWrapper: View {
-        @State var settings = UserDatabase.shared.getSettings()
+        @State var settings = UserSettings()
         var body: some View {
             NavigationStack {
                 ModuleSettingsView(userSettings: $settings)

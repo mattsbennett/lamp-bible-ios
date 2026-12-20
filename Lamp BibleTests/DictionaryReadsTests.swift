@@ -7,6 +7,19 @@ import XCTest
 @testable import Lamp_Bible
 
 final class DictionaryReadsTests: XCTestCase {
+    func testDictionaryRefreshFiltersLibraryChanges() {
+        func refreshes(_ types: Set<ModuleType>) -> Bool {
+            DictionariesView.shouldRefresh(for: Notification(
+                name: .libraryModulesDidChange, userInfo: [LibraryModulesChange.typesKey: types]
+            ))
+        }
+        XCTAssertFalse(refreshes([.devotional]))
+        XCTAssertFalse(refreshes([.notes]))
+        XCTAssertTrue(refreshes([.dictionary]))
+        XCTAssertTrue(refreshes([.dictionary, .devotional]))
+        XCTAssertTrue(DictionariesView.shouldRefresh(for: Notification(name: .libraryModulesDidChange)))
+    }
+
     private func conversion(_ store: ModuleDatabase) -> LibraryConversion {
         LibraryConversion(database: store, phone: store.phone,
                           support: store.documentsURL.appendingPathComponent("Support"),
