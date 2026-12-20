@@ -1,5 +1,6 @@
 import LampCore
 import LampModuleKit
+import SwiftUI
 import XCTest
 @testable import Lamp_Bible
 
@@ -114,6 +115,87 @@ final class PhoneStudyPaneTests: XCTestCase {
         XCTAssertEqual(restored.mode, .lexicon)
         XCTAssertFalse(restored.mode.linksScroll)
         XCTAssertNil(defaults.object(forKey: "toolPanelMode"))
+    }
+
+    func testLookupClosesChatAndSavesLexicon() throws {
+        let pane = PhoneStudyPane(defaults: defaults, aiEnabled: true)
+        pane.mode = .notes
+        pane.showChat()
+        XCTAssertTrue(pane.study.isChatOpen)
+        pane.lookUp(.strongs("H430"))
+        XCTAssertFalse(pane.study.isChatOpen)
+        XCTAssertEqual(pane.study.showing, .tool(.lexicon))
+        let data = try XCTUnwrap(defaults.data(forKey: PhoneStudyPane.key))
+        XCTAssertEqual(try JSONDecoder().decode(LampStudyPane.self, from: data), pane.study)
+    }
+
+    func testSheetStrongsLinkDismissesBeforeShowingWord() {
+        let pane = PhoneStudyPane(defaults: defaults, aiEnabled: false)
+        pane.mode = .notes
+        let route = PhoneLexiconRoute(pane: pane, visible: true)
+        var dismissed = false
+        let exit = StudySheetExit {
+            XCTAssertEqual(pane.mode, .notes)
+            dismissed = true
+        }
+        route.open(.strongs("G26", translationID: "KJV"), leaving: exit) { XCTFail("Unexpected sheet") }
+        XCTAssertTrue(dismissed)
+        XCTAssertEqual(pane.mode, .lexicon)
+        guard case .word(let shown) = pane.lexicon else { return XCTFail("Missing word") }
+        XCTAssertEqual(shown.word.strongs, ["G26"])
+        XCTAssertEqual(shown.sourceTranslationID, "KJV")
+    }
+
+    private struct SheetProbe: View {
+        @Environment(\.readerLexicon) var lexicon
+        @Environment(\.leaveStudySheet) var exit
+        let capture: (PhoneLexiconRoute, StudySheetExit?) -> Void
+
+        var body: some View {
+            let _ = capture(lexicon, exit)
+            Color.clear.frame(width: 1, height: 1)
+        }
+    }
+
+    func testLocalDictionaryExitLeavesBookOpen() throws {
+        let pane = PhoneStudyPane(defaults: defaults, aiEnabled: false)
+        let local = AppNavigator()
+        local.open(.dictionaryEntry(village.articlePlace))
+        var bookOpen = true
+        var route: PhoneLexiconRoute?
+        var exit: StudySheetExit?
+        let sheet = SheetProbe { lexicon, leave in
+            route = lexicon
+            exit = leave
+        }
+            .localStudySheet(local, lexicon: PhoneLexiconRoute(pane: pane, visible: true))
+            .environment(\.readerLexicon, PhoneLexiconRoute())
+            .environment(\.leaveStudySheet, StudySheetExit { bookOpen = false })
+        XCTAssertNotNil(ImageRenderer(content: sheet).cgImage)
+        XCTAssertFalse(local.path.isEmpty)
+        try XCTUnwrap(exit).dismiss()
+        try XCTUnwrap(route).open(.strongs("G26")) { XCTFail("Unexpected sheet") }
+        XCTAssertTrue(local.path.isEmpty)
+        XCTAssertTrue(bookOpen)
+        XCTAssertEqual(pane.mode, .lexicon)
+    }
+
+    func testPaneLexiconExitReleasesSearchAndAnalysis() {
+        let view = PhoneWordLookup.strongs("G26").view(translationID: "BSB", inPane: true)
+        var search: StrongsSearchItem? = StrongsSearchItem(strongsNum: "G26")
+        var analysis: StrongsAnalysisItem? = StrongsAnalysisItem(key: "G26")
+        view.sheetExit(for: Binding(get: { search }, set: { search = $0 }))?.dismiss()
+        XCTAssertNil(search)
+        XCTAssertNotNil(analysis)
+        view.sheetExit(for: Binding(get: { analysis }, set: { analysis = $0 }))?.dismiss()
+        XCTAssertNil(analysis)
+    }
+
+    func testLexiconLemmaUsesReaderTextOutsideGreekAndHebrew() {
+        XCTAssertEqual(LexiconEntryView.lemmaColor("agape"), LampTheme.readerText)
+        XCTAssertEqual(LexiconEntryView.lemmaColor("ἀγάπη"), .lampOriginalLanguage)
+        XCTAssertEqual(LexiconEntryView.lemmaColor("אֵל"), .lampOriginalLanguage)
+        XCTAssertEqual(PhoneVerseTool.wordColor("love"), .primary)
     }
 
     func testReaderWordSelectsLexiconWithoutReplacingPin() {

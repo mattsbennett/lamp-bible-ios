@@ -2156,6 +2156,10 @@ struct LexiconEntry: Identifiable {
 // MARK: - Lexicon Entry Display
 
 struct LexiconEntryView: View {
+    static func lemmaColor(_ lemma: String) -> Color {
+        PhoneVerseTool.wordColor(lemma, fallback: LampTheme.readerText)
+    }
+
     let entry: LexiconEntry
     // Pre-parsed senses passed from parent (BDB and user dictionaries use same format)
     let senses: [DictionarySense]
@@ -2242,7 +2246,7 @@ struct LexiconEntryView: View {
                 HStack(alignment: .lastTextBaseline, spacing: 4) {
                     Text(entry.lemma)
                         .font(lemmaFont)
-                        .foregroundStyle(PhoneVerseTool.wordColor(entry.lemma))
+                        .foregroundStyle(Self.lemmaColor(entry.lemma))
                         .textSelection(.enabled)
                     if let homographNum = LexiconLookup.homographLabel(entry.homograph) {
                         Text(homographNum)
@@ -3947,6 +3951,7 @@ struct LexiconSheetView: View {
     var restrictToLexicon: String? = nil  // If set, only show this specific lexicon (no pagination)
     var searchQuery: String? = nil  // If set, highlight search terms and scroll to first match
     var inPane = false
+    @Environment(\.leaveStudySheet) private var leaveStudySheet
     @Environment(\.dismiss) private var dismiss
     @State private var currentPage: Int = 0
     @State private var settledPage: Int = 0  // Debounced - only updates when swipe finishes
@@ -3982,6 +3987,10 @@ struct LexiconSheetView: View {
     private var searchTerms: [String] {
         guard let query = searchQuery?.trimmingCharacters(in: .whitespaces), !query.isEmpty else { return [] }
         return [query]
+    }
+
+    func sheetExit<Item>(for item: Binding<Item?>) -> StudySheetExit? {
+        inPane ? StudySheetExit { item.wrappedValue = nil } : leaveStudySheet
     }
 
     /// Opens search sheet for the given Strong's number
@@ -4135,6 +4144,7 @@ struct LexiconSheetView: View {
                     onNavigateToVerse: handleNavigateToVerse,
                     readerTranslationId: readerTranslationId
                 )
+                .environment(\.leaveStudySheet, sheetExit(for: $searchItem))
             }
             .sheet(item: $analysisItem) { item in
                 StrongsAnalysisSheet(
@@ -4144,6 +4154,7 @@ struct LexiconSheetView: View {
                         translationID: readerTranslationId ?? translationId, open: handleNavigateToVerse
                     )
                 )
+                .environment(\.leaveStudySheet, sheetExit(for: $analysisItem))
             }
         }
     }

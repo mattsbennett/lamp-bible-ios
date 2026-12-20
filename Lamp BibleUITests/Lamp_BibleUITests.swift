@@ -398,7 +398,7 @@ struct StudyReaderUI {
         XCTAssertTrue(tools.waitForExistence(timeout: 10), "Missing lexicon pane for \(key)")
         XCTAssertTrue(app.staticTexts["lamp.lexicon.key.\(key)"].firstMatch.wait(for: \.isHittable, toEqual: true, timeout: 12),
                       "Missing lexicon pane for \(key)")
-        XCTAssertEqual(tools.value as? String, "Lexicon")
+        XCTAssertEqual(tools.value as? String, "Lexicon", "Missing lexicon pane for \(key)")
         XCTAssertFalse(app.buttons["lamp.lexicon.close"].exists)
         XCTAssertTrue(pinned.isHittable)
         XCTAssertEqual(pinned.label, "ἀγάπη")

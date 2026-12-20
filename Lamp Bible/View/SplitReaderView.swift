@@ -9,6 +9,15 @@ import Foundation
 import SwiftUI
 import GRDB
 
+extension View {
+    @MainActor
+    func localStudySheet(_ navigator: AppNavigator, lexicon: PhoneLexiconRoute) -> some View {
+        environment(navigator)
+            .environment(\.readerLexicon, lexicon)
+            .environment(\.leaveStudySheet, StudySheetExit { navigator.pop(to: .today) })
+    }
+}
+
 /// Tracks who initiated the most recent scroll to prevent feedback loops
 /// Used by ReaderView for legacy compatibility
 enum ScrollOrigin: Equatable {
@@ -168,9 +177,10 @@ struct SplitReaderView: View {
         // reader itself: its scroll position, chapter and plan reading. Two
         // layouts, one with the panel and one without, made a new reader at
         // each change, which reloaded the chapter at its top.
+        let lexicon = PhoneLexiconRoute(pane: pane, visible: notesPanelVisible)
         splitView
         .environment(\.studyNavigator, navigator ?? localStudy)
-        .environment(\.readerLexicon, PhoneLexiconRoute(pane: pane, visible: notesPanelVisible))
+        .environment(\.readerLexicon, lexicon)
         .onChange(of: notesPanelVisible && pane.mode == .lexicon && !pane.study.isChatOpen) { _, showing in
             if !showing { NotificationCenter.default.post(name: .lampLookedUpWordDismissed, object: nil) }
         }
@@ -189,7 +199,7 @@ struct SplitReaderView: View {
                     localDictionaries
                 }
             }
-            .environment(localStudy)
+            .localStudySheet(localStudy, lexicon: lexicon)
         }
         .onChange(of: localStudy.path) {
             if case .passage(let passage) = localStudy.path.last {

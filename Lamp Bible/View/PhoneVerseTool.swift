@@ -230,8 +230,8 @@ struct PhoneVerseTool: View {
             .accessibilityAddTraits(.isHeader)
     }
 
-    static func wordColor(_ words: String) -> Color {
-        words.contains(/[\p{Greek}\p{Hebrew}]/) ? .lampOriginalLanguage : .primary
+    static func wordColor(_ words: String, fallback: Color = .primary) -> Color {
+        words.contains(/[\p{Greek}\p{Hebrew}]/) ? .lampOriginalLanguage : fallback
     }
 
     private func wordRow(_ annotation: LampVerseAnnotation) -> some View {
