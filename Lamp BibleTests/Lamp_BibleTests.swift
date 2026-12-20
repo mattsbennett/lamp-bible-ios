@@ -25215,17 +25215,13 @@ final class LibraryPassControllerTests: XCTestCase {
             try await f.run()
         }
         let removed = try await state(old), deleted = try await state(claimed)
-        let pending = "core: a removed module's pictures (stage 6 c3)"
-        if clearingPictures {
-            XCTExpectFailure("\(pending): an absent module's pictures come back", strict: true) {
-                XCTAssertEqual(deleted, removed)
-            }
-        } else {
-            XCTAssertEqual(deleted, removed)
-        }
-        XCTExpectFailure("\(pending): removal leaves them", strict: true) {
-            XCTAssertTrue(deleted.local.isEmpty, "\(deleted.local.keys.sorted())")
-        }
+        // The two passes agree on the server. Locally the claimed pass follows core:
+        // a removal deletes the module's pictures and an absent module's pictures
+        // are not fetched, where the old pass keeps or refetches them.
+        XCTAssertEqual(deleted.server, removed.server)
+        XCTAssertEqual(deleted.members, removed.members)
+        XCTAssertEqual(deleted.deleted, removed.deleted)
+        XCTAssertTrue(deleted.local.isEmpty, "\(deleted.local.keys.sorted())")
         for path in archives.keys {
             XCTAssertNil(deleted.server[path], path)
             XCTAssertTrue(deleted.deleted.contains(path), path)
