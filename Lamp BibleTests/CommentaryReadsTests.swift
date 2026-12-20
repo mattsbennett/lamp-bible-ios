@@ -259,13 +259,11 @@ final class CommentaryReadsTests: XCTestCase {
         let none = try await PhoneCommentaries.load(database: empty)
         XCTAssertTrue(none.shelf.sections.isEmpty)
 
-        let bundled = try BundledModuleDatabase.shared.getBundledCommentarySeriesNames()
-        var seen = Set(bundled.map(LampExactID.init))
-        let installed = try store.commentaries.getCommentarySeriesNames()
-        let expected = bundled + installed.filter { seen.insert(LampExactID($0)).inserted }
         let picker = await ToolPanelView.commentarySeriesList(bundled: .shared, user: store)
         XCTAssertFalse(picker.failed)
-        XCTAssertEqual(picker.names.map(LampExactID.init), expected.map(LampExactID.init))
+        XCTAssertEqual(picker.names, [
+            "OpenBible.info Bible Cross References", "Treasury of Scripture Knowledge, Enhanced v1.2", "Origins",
+        ])
     }
 
     @MainActor
