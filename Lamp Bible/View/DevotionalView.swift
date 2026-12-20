@@ -678,11 +678,6 @@ struct LinkedWritingSheet: View {
                 // sheet: closed first, so the reader is what's seen.
                 closeHost: { dismiss() }
             )
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Done") { dismiss() }
-                }
-            }
         }
     }
 }
@@ -816,10 +811,6 @@ struct DevotionalView: View {
     /// which is a choice, not a failure.
     @State private var syncIsOff: Bool = false
 
-    /// The title header has scrolled up under the bar, so the bar shows the
-    /// title instead.
-    @State private var headerScrolledAway: Bool = false
-
     // Preview sheet navigation (for scripture/strongs references)
     @State private var previewState: PreviewSheetState? = nil
     /// Another writing a link in this one opened.
@@ -895,9 +886,6 @@ struct DevotionalView: View {
         _preservesRichContentJSON = State(initialValue:
             MarkdownDevotionalConverter.shouldRetainContentJSON(devotional)
         )
-        // Load present mode font multiplier from settings
-        let settings = UserDatabase.shared.getSettings()
-        _presentFontMultiplier = State(initialValue: CGFloat(settings.devotionalPresentFontMultiplier))
     }
 
 
@@ -987,12 +975,6 @@ struct DevotionalView: View {
         }) { saveLine.moduleName = name }
     }
 
-    private var barTitle: String {
-        if mode == .present { return "" }
-        if showsDocumentHeader && !headerScrolledAway { return "" }
-        return devotional.meta.title
-    }
-
     private var editorWithSheets: some View {
         VStack(spacing: 0) {
             accessMessage
@@ -1047,54 +1029,10 @@ struct DevotionalView: View {
             panelMenu?.withdraw(by: panelMenuOwner)
             claimKeyboardSpace(false)
         }
-        .navigationTitle(barTitle)
-        .navigationBarTitleDisplayMode(.inline)
-        .navigationBarBackButtonHidden(mode == .present)
-        .toolbarBackground(.hidden, for: .navigationBar)
-        .toolbar {
-            // In the tool panel the top bar's controls are rows in a More
-            // menu instead.
-            if mode == .present && panelMenu == nil {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button(action: {
-                        withAnimation {
-                            mode = .read
-                        }
-                    }) {
-                        Image(systemName: "xmark")
-                            .font(.body.weight(.semibold))
-                            .foregroundColor(.primary)
-                    }
-                }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    HStack(spacing: 16) {
-                        if showsFilesButton {
-                            filesButton
-                                .foregroundColor(.primary)
-                        }
-                        Button(action: {
-                            setPresentFontMultiplier(presentFontMultiplier - 0.25)
-                        }) {
-                            Image(systemName: "textformat.size.smaller")
-                                .font(.body.weight(.semibold))
-                                .foregroundColor(.primary)
-                        }
-                        .disabled(presentFontMultiplier <= 1.0)
-
-                        Button(action: {
-                            setPresentFontMultiplier(presentFontMultiplier + 0.25)
-                        }) {
-                            Image(systemName: "textformat.size.larger")
-                                .font(.body.weight(.semibold))
-                                .foregroundColor(.primary)
-                        }
-                        .disabled(presentFontMultiplier >= 4.0)
-                    }
-                }
-            } else if mode != .present {
-                toolbarContent
-            }
+        .if(panelMenu == nil) { editor in
+            editor.lampScreenBar { writingHeader }
         }
+        .toolbar { toolbarContent }
         .alert(
             "Can’t Restore Original Wording",
             isPresented: Binding(
@@ -1289,6 +1227,11 @@ struct DevotionalView: View {
             await reviewSession.follow(writingID: devotional.meta.id, text: markdownContent, isShown: showMarks)
         }
         .onChange(of: markdownContent) { _, text in reviewSession.textChanged(text) }
+        .task {
+            let multiplier = await Task.detached { UserDatabase.shared.getSettings().devotionalPresentFontMultiplier }.value
+            guard !Task.isCancelled else { return }
+            presentFontMultiplier = CGFloat(multiplier)
+        }
         .task(id: AccessRequest(module: LampExactID(moduleId), attempt: accessAttempt)) {
             await checkEditorAccess()
         }
@@ -1553,9 +1496,6 @@ struct DevotionalView: View {
                 header: readModeHeader,
                 showsHeader: showsDocumentHeader,
                 pageBackground: panelMenu != nil ? .lampPanelBackground : Self.pageUIColor,
-                onHeaderScrolledAway: { away in
-                    if headerScrolledAway != away { headerScrolledAway = away }
-                },
                 onCoordinatorReady: { coordinator in
                     tiptapCoordinator = coordinator
                     connectReviewMarks(to: coordinator)
@@ -2165,72 +2105,72 @@ struct DevotionalView: View {
 
     // MARK: - Toolbar
 
-    @ToolbarContentBuilder
-    private var toolbarContent: some ToolbarContent {
-        // The writing's own actions at the top; the way between reading,
-        // presenting and editing at the bottom, on its own. In the tool panel
-        // all of them are in a More menu instead.
-        if panelMenu == nil {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                // Font size (read mode only)
-                if mode == .read {
-                    Menu {
-                        Button(action: { fontSize = max(12, fontSize - 2) }) {
-                            Label("Smaller", systemImage: "textformat.size.smaller")
-                        }
-                        Button(action: { fontSize = min(32, fontSize + 2) }) {
-                            Label("Larger", systemImage: "textformat.size.larger")
-                        }
-                    } label: {
-                        Image(systemName: "textformat.size")
-                    }
-                    .accessibilityLabel("Text Size")
-                }
-
-                // Sync status, while writing, when there is a sync to report on.
-                // Sync that is off by choice is said in the menu, not flagged here.
-                if mode == .edit && !syncIsOff {
-                    Button {
-                        showingSyncStatusPopover = true
-                    } label: {
-                        switch syncStatus {
-                        case .synced:
-                            Image(systemName: "checkmark.icloud")
-                                .foregroundStyle(.green)
-                        case .syncing:
-                            Image(systemName: "arrow.triangle.2.circlepath.icloud")
-                                .foregroundStyle(.secondary)
-                        case .notSynced:
-                            Image(systemName: "exclamationmark.icloud")
-                                .foregroundStyle(.orange)
-                        case .notAvailable:
-                            Image(systemName: "xmark.icloud")
-                                .foregroundStyle(.red)
-                        }
-                    }
-                    .accessibilityLabel(syncAccessibilityLabel)
-                    .popover(isPresented: $showingSyncStatusPopover) {
-                        syncStatusPopoverContent
-                    }
-                }
-
-                if !linkedDecks.isEmpty {
-                    slidesButton
-                }
-
-                // Share
-                Menu {
-                    Button(action: shareDevotional) {
-                        Label("Share Writing File", systemImage: "doc")
-                    }
-                    ShareLink("Share as Markdown", item: markdownContent)
+    private var writingHeader: some View {
+        LampScreenHeader(close: closeHost) {
+            LampHeaderTitle(devotional.meta.title.isEmpty ? "Writing" : devotional.meta.title)
+        } actions: {
+            // Sync status, while writing, when there is a sync to report on.
+            // Sync that is off by choice is said in the menu, not flagged here.
+            if mode == .edit && !syncIsOff {
+                Button {
+                    showingSyncStatusPopover = true
                 } label: {
-                    Image(systemName: "square.and.arrow.up")
+                    switch syncStatus {
+                    case .synced:
+                        Image(systemName: "checkmark.icloud")
+                            .foregroundStyle(.green)
+                    case .syncing:
+                        Image(systemName: "arrow.triangle.2.circlepath.icloud")
+                            .foregroundStyle(.secondary)
+                    case .notSynced:
+                        Image(systemName: "exclamationmark.icloud")
+                            .foregroundStyle(.orange)
+                    case .notAvailable:
+                        Image(systemName: "xmark.icloud")
+                            .foregroundStyle(.red)
+                    }
                 }
-                .accessibilityLabel("Share")
+                .frame(width: 44, height: 44)
+                .modifier(HeaderGlass(shape: Circle()))
+                .accessibilityLabel(syncAccessibilityLabel)
+                .popover(isPresented: $showingSyncStatusPopover) {
+                    syncStatusPopoverContent
+                }
+            }
+
+            if mode == .present {
+                Button { withAnimation { mode = .read } } label: { LampHeaderIcon("xmark") }
+                    .accessibilityLabel("End Presentation")
+                    .modifier(HeaderGlass(shape: Circle()))
+            }
+            LampHeaderMore {
+                if mode == .present {
+                    if showsFilesButton {
+                        Button("Files", systemImage: "doc.on.doc") { showingFiles = true }
+                    }
+                    Button("Smaller", systemImage: "textformat.size.smaller") {
+                        setPresentFontMultiplier(presentFontMultiplier - 0.25)
+                    }
+                    .disabled(presentFontMultiplier <= 1)
+                    Button("Larger", systemImage: "textformat.size.larger") {
+                        setPresentFontMultiplier(presentFontMultiplier + 0.25)
+                    }
+                    .disabled(presentFontMultiplier >= 4)
+                } else {
+                    if mode == .read {
+                        Button("Smaller", systemImage: "textformat.size.smaller") { fontSize = max(12, fontSize - 2) }
+                        Button("Larger", systemImage: "textformat.size.larger") { fontSize = min(32, fontSize + 2) }
+                    }
+                    if !linkedDecks.isEmpty { slidesButton }
+                    Button("Share Writing File", systemImage: "doc", action: shareDevotional)
+                    ShareLink("Share as Markdown", item: markdownContent)
+                }
             }
         }
+    }
 
+    @ToolbarContentBuilder
+    private var toolbarContent: some ToolbarContent {
         // Bottom toolbar with single mode button (hidden in present mode).
         // In the tool panel these are in the reader's More menu instead.
         if mode != .present && panelMenu == nil {
@@ -2524,7 +2464,7 @@ struct DevotionalView: View {
     private var slidesButton: some View {
         if linkedDecks.count == 1, let entry = linkedDecks.first {
             Button { openDeck = entry } label: {
-                Image(systemName: "rectangle.on.rectangle")
+                Label("Slides", systemImage: "rectangle.on.rectangle")
             }
             .accessibilityLabel("Slides")
         } else {
@@ -2533,7 +2473,7 @@ struct DevotionalView: View {
                     Button(entry.title) { openDeck = entry }
                 }
             } label: {
-                Image(systemName: "rectangle.on.rectangle")
+                Label("Slides", systemImage: "rectangle.on.rectangle")
             }
             .accessibilityLabel("Slides")
         }

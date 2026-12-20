@@ -1129,7 +1129,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
         }
         try allow(#"[^\n]*?\btry (?:\w+\.)?writePersonal\((\.notes|\.devotional|\.highlights|type|module\.type)\) \{ db in[ \t]*\n"#)
         if file == "UserDatabase.swift" {
-            try allow("func updateSettings", ["settings.save(db"])
+            try allow("private func updateSettings", ["settings.save(db"])
             try allow("func addCompletedReading", ["reading.insert(db"])
             try allow("func removeCompletedReading", ["CompletedReading.deleteOne(db"])
             try allow("func applyPlanProgress", [

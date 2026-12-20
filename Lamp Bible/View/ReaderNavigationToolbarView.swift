@@ -7,16 +7,14 @@
 
 import SwiftUI
 import UIKit
+import LampCore
 import LampModuleKit
 
 struct ReaderNavigationToolbarView: View {
-    @Environment(\.dismiss) var dismiss
     @Environment(\.colorScheme) private var colorScheme
     /// The More menu is showing its view settings page.
     @State private var showingViewOptions = false
-    /// Room the window's own controls take at the bar's ends, in an iPad
-    /// window that has them.
-    @State private var windowControls = WindowControlsInsets()
+    @State private var titleNames: (id: LampExactID, names: [Int: String])?
     @Binding var userSettings: UserSettings
     @Binding var readingMetaData: [ReadingMetaData]?
     @Binding var translationId: String
@@ -35,7 +33,6 @@ struct ReaderNavigationToolbarView: View {
     /// Cross-reference markers in the text: shown until turned off.
     @AppStorage(ReaderMarkerSettings.showsCrossReferencesKey)
     private var showsCrossReferenceMarkers = ReaderMarkerSettings.showsCrossReferencesByDefault
-    let readerDismiss: DismissAction
     var onHideToolbars: (() -> Void)? = nil
 
     /// The toolbars are collapsed: the bar keeps only the title, shrunk to one
@@ -66,9 +63,6 @@ struct ReaderNavigationToolbarView: View {
     var commentarySeries: [String] = []
     var devotionalsModules: [Module] = []
 
-    /// Read aloud stop action, offered only while something is being read. Play and
-    /// pause live on their own toolbar button; stop is rare enough to sit in here.
-
     /// In plan reading mode, the plan and the day's readings. The title then
     /// says the mode, as the Mac's plan bar does, since it is the one control
     /// still there once the toolbars hide, and opens the day's readings and
@@ -90,7 +84,6 @@ struct ReaderNavigationToolbarView: View {
         currentVerseId: Binding<Int>,
         showingBookPicker: Binding<Bool>,
         showingOptionsMenu: Binding<Bool>,
-        readerDismiss: DismissAction,
         onHideToolbars: (() -> Void)? = nil,
         isCompact: Bool = false,
         onExpand: (() -> Void)? = nil,
@@ -115,7 +108,6 @@ struct ReaderNavigationToolbarView: View {
         _currentVerseId = currentVerseId
         _showingBookPicker = showingBookPicker
         _showingOptionsMenu = showingOptionsMenu
-        self.readerDismiss = readerDismiss
         self.onHideToolbars = onHideToolbars
         self.isCompact = isCompact
         self.onExpand = onExpand
@@ -137,59 +129,11 @@ struct ReaderNavigationToolbarView: View {
     /// A system navigation bar can't get any shorter, so the reader draws its
     /// own. Collapsed it is one slim line, and it changes shape in place between
     /// the two rather than one header leaving and another arriving.
-    static let expandedHeight: CGFloat = 54
-    static let compactHeight: CGFloat = 38
+    static let expandedHeight = LampHeaderGeometry.expandedHeight
+    static let compactHeight = LampHeaderGeometry.compactHeight
 
     var body: some View {
-        if #available(iOS 26.0, *) {
-            // One container, so the controls' glass morphs as the bar collapses
-            // and expands rather than each piece appearing on its own.
-            GlassEffectContainer(spacing: 8) { bar }
-        } else {
-            bar
-        }
-    }
-
-    private var bar: some View {
-        ZStack {
-            HStack(spacing: 8) {
-                if !isCompact {
-                    Button {
-                        readerDismiss()
-                    } label: {
-                        headerIcon("arrow.backward")
-                    }
-                    .buttonStyle(.plain)
-                    .modifier(HeaderGlass(shape: Circle()))
-                }
-                Spacer(minLength: 0)
-                if !isCompact {
-                    if let trailingAccessory {
-                        trailingAccessory
-                            .buttonStyle(.plain)
-                            .frame(width: 44, height: 44)
-                            .modifier(HeaderGlass(shape: Circle()))
-                    }
-                    Button {
-                        showingOptionsMenu = true
-                    } label: {
-                        headerIcon("ellipsis")
-                    }
-                    .buttonStyle(.plain)
-                    .modifier(HeaderGlass(shape: Circle()))
-                    .popover(isPresented: $showingOptionsMenu) {
-                        // Carried in explicitly: a popover left open across a
-                        // switch to dark kept drawing itself light.
-                        optionsMenuContent
-                            .environment(\.colorScheme, colorScheme)
-                            .preferredColorScheme(colorScheme)
-                    }
-                }
-            }
-            // The back button, first in the bar, sat under the window's
-            // close, minimise and resize buttons; they keep their corner.
-            .padding(.leading, windowControls.leading)
-            .padding(.trailing, windowControls.trailing)
+        LampScreenHeader(compact: isCompact) {
             title
                 .sheet(isPresented: $showingPlanMenu, onDismiss: runPlanSheetFollowUp) {
                     if let planContext {
@@ -199,36 +143,48 @@ struct ReaderNavigationToolbarView: View {
                         }
                     }
                 }
-                .padding(.horizontal, titleInset)
+        } actions: {
+            if let trailingAccessory {
+                trailingAccessory
+                    .frame(width: 44, height: 44)
+                    .modifier(HeaderGlass(shape: Circle()))
+            }
+            Button { showingOptionsMenu = true } label: { LampHeaderIcon("ellipsis") }
+                .accessibilityLabel("More")
+                .modifier(HeaderGlass(shape: Circle()))
+                .popover(isPresented: $showingOptionsMenu) {
+                    optionsMenuContent
+                        .environment(\.colorScheme, colorScheme)
+                        .preferredColorScheme(colorScheme)
+                }
         }
-        .padding(.horizontal, 16)
-        .frame(height: isCompact ? Self.compactHeight : Self.expandedHeight)
-        .background(WindowControlsInsetReader(insets: $windowControls))
-    }
-
-    /// How far the title keeps from each side: clear of the buttons on that
-    /// side and of the window's controls there, by the same both sides so it
-    /// stays centred. Each side is counted for what is on it: counting the
-    /// plan's two buttons and the controls on both sides left a narrow
-    /// window's plan title almost no room.
-    private var titleInset: CGFloat {
-        let leading: CGFloat = isCompact ? 0 : 52
-        let trailing: CGFloat = isCompact ? 0 : (trailingAccessory == nil ? 52 : 104)
-        return max(leading + windowControls.leading, trailing + windowControls.trailing)
-    }
-
-    private func headerIcon(_ systemName: String) -> some View {
-        Image(systemName: systemName)
-            .font(.system(size: 17, weight: .medium))
-            .foregroundStyle(Color.primary)
-            .frame(width: 44, height: 44)
-            .contentShape(Circle())
+        .task(id: LampExactID(translationId)) {
+            let id = translationId
+            let names = await Task.detached {
+                TranslationDatabase.shared.ownBookNames(translationId: id)
+            }.value
+            guard !Task.isCancelled else { return }
+            titleNames = (LampExactID(id), names)
+        }
     }
 
     @ViewBuilder
     private var title: some View {
         let (_, currentChapter, currentBook) = splitVerseId(currentVerseId)
-        let place = (TranslationDatabase.shared.bookName(currentBook, translationId: translationId) ?? "") + " \(currentChapter)"
+        let name = titleNames?.id == LampExactID(translationId) ? titleNames?.names[currentBook] : nil
+        let english = LampBibleReferenceFormatter.bookName(currentBook)
+        let place = "\(name ?? english) \(currentChapter)"
+        let short = name == nil || name == english
+            ? "\(LampBibleReferenceFormatter.bookAbbreviation(currentBook)) \(currentChapter)" : place
+
+        let expandedTitle = VStack(spacing: 0) {
+            planAbbreviation
+            ViewThatFits(in: .horizontal) {
+                Text(placeLine(place))
+                Text(placeLine(short))
+            }
+            .font(.caption2)
+        }
 
         if isHorizontalSplit && !isCompact {
             // The passage and the tool, in one capsule. The passage opens the
@@ -242,20 +198,17 @@ struct ReaderNavigationToolbarView: View {
                         showingBookPicker = true
                     }
                 } label: {
-                    VStack(spacing: 0) {
-                        planAbbreviation
-                        Text(placeLine(place)).font(.caption2)
-                    }
-                    .foregroundStyle(Color.primary)
-                    .lineLimit(1)
-                    .padding(.leading, 16)
-                    .padding(.trailing, 8)
-                    .frame(height: 44)
-                    .contentShape(Rectangle())
+                    expandedTitle
+                        .foregroundStyle(Color.primary)
+                        .lineLimit(1)
+                        .padding(.leading, 16)
+                        .padding(.trailing, 8)
+                        .frame(height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 // A reading plan's passage is set by the plan.
-                .disabled(readingMetaData != nil)
+                .disabled(readingMetaData != nil && planContext == nil)
                 .accessibilityLabel(planAccessibilityLabel(place) ?? "\(translationAbbreviation), \(place)")
 
                 Rectangle()
@@ -278,7 +231,6 @@ struct ReaderNavigationToolbarView: View {
                 .menuStyle(.button)
                 .buttonStyle(.plain)
             }
-            .modifier(HeaderGlass(shape: Capsule()))
         } else {
             // Translation + Book - opens the book picker. Collapsed, the same
             // button shrinks to one line and brings the toolbars back; staying
@@ -309,10 +261,7 @@ struct ReaderNavigationToolbarView: View {
                         }
                         .font(.caption)
                     } else {
-                        VStack(spacing: 0) {
-                            planAbbreviation
-                            Text(placeLine(place)).font(.caption2)
-                        }
+                        expandedTitle
                     }
                 }
                 .foregroundStyle(Color.primary)
@@ -323,7 +272,6 @@ struct ReaderNavigationToolbarView: View {
             }
             .buttonStyle(.plain)
             .disabled(!isCompact && readingMetaData != nil && planContext == nil)
-            .modifier(HeaderGlass(shape: Capsule()))
             .accessibilityLabel(planAccessibilityLabel(place) ?? "\(translationAbbreviation), \(place)")
             .accessibilityHint(isCompact ? "Shows the toolbars" : (planContext != nil ? "Shows the day's readings" : ""))
         }

@@ -12,6 +12,8 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct DevotionalPickerView: View {
+    @Environment(AppNavigator.self) private var navigator: AppNavigator?
+
     // Configuration
     var isFullScreen: Bool = false
     var showNewProminent: Bool = false
@@ -147,17 +149,83 @@ struct DevotionalPickerView: View {
         return result
     }
 
+    @ViewBuilder private var writingActions: some View {
+        if onSelect == nil {
+            Menu {
+                moduleButtons
+            } label: {
+                Label("Module", systemImage: "books.vertical")
+            }
+        }
+
+        Menu {
+            ForEach(DevotionalSortOption.allCases, id: \.self) { option in
+                Button(action: { sortOption = option }) {
+                    HStack {
+                        Text(option.rawValue)
+                        if sortOption == option {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+            }
+        } label: {
+            Label("Sort", systemImage: "arrow.up.arrow.down")
+        }
+
+        Button(action: { showingFilterSheet = true }) {
+            Label("Filter", systemImage: "line.3.horizontal.decrease.circle")
+        }
+
+        Divider()
+
+        Menu {
+            Button(action: { exportAll() }) {
+                Label("Export All", systemImage: "square.and.arrow.up")
+            }
+            Button(action: { exportToSingleFile() }) {
+                Label("Export to Single File", systemImage: "doc.text")
+            }
+        } label: {
+            Label("Export", systemImage: "square.and.arrow.up")
+        }
+
+        Button(action: { showingFileImporter = true }) {
+            Label("Import Writing", systemImage: "doc.badge.plus")
+        }
+
+        Divider()
+
+        // Every deck, including those not made from a writing and
+        // those opened from Files.
+        Button {
+            if inPanel { showingDeckLibrary = true } else { navigator?.open(.decks) }
+        } label: {
+            Label("Slide Decks", systemImage: "rectangle.on.rectangle")
+        }
+    }
+
     var body: some View {
         devotionalList
         // In the tool panel, the panel's own ground: a grouped screen's black
         // there set the list off from the panel's header above it.
         .background((inPanel ? LampTheme.panelBackground : LampTheme.groupedBackground).ignoresSafeArea())
-        // Standalone, the list is the writing's home: its module as a large
-        // title, switched from the title's own menu.
-        .navigationTitle(Self.displayName(of: selectedModule))
-        .navigationBarTitleDisplayMode(onSelect == nil ? .large : .inline)
-        .toolbarTitleMenu {
-            moduleButtons
+        .if(!inPanel) { list in
+            list.lampScreenBar {
+                LampScreenHeader {
+                    Menu { moduleButtons } label: {
+                        HStack(spacing: 4) {
+                            Text(Self.displayName(of: selectedModule)).font(.headline)
+                            Image(systemName: "chevron.down").font(.caption)
+                        }
+                        .padding(.horizontal, 16)
+                        .frame(height: 44)
+                    }
+                    .menuIndicator(.hidden)
+                } actions: {
+                    LampHeaderMore { writingActions }
+                }
+            }
         }
         .toolbar {
             if let onBack = onBack {
@@ -168,78 +236,17 @@ struct DevotionalPickerView: View {
                 }
             }
 
-            if onSelect != nil {
-            ToolbarItem(placement: .principal) {
-                Menu {
-                    moduleButtons
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(Self.displayName(of: selectedModule))
-                            .fontWeight(.semibold)
-                        Image(systemName: "chevron.down")
-                            .font(.caption)
+            if inPanel {
+                ToolbarItem(placement: .principal) {
+                    Menu { moduleButtons } label: {
+                        HStack(spacing: 4) {
+                            Text(Self.displayName(of: selectedModule)).fontWeight(.semibold)
+                            Image(systemName: "chevron.down").font(.caption)
+                        }
                     }
                 }
-            }
-            }
-
-            ToolbarItem(placement: .navigationBarTrailing) {
-                Menu {
-                    // Also on the large title's own menu; here too, where it
-                    // is in plain sight.
-                    if onSelect == nil {
-                        Menu {
-                            moduleButtons
-                        } label: {
-                            Label("Module", systemImage: "books.vertical")
-                        }
-                    }
-
-                    Menu {
-                        ForEach(DevotionalSortOption.allCases, id: \.self) { option in
-                            Button(action: { sortOption = option }) {
-                                HStack {
-                                    Text(option.rawValue)
-                                    if sortOption == option {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                        }
-                    } label: {
-                        Label("Sort", systemImage: "arrow.up.arrow.down")
-                    }
-
-                    Button(action: { showingFilterSheet = true }) {
-                        Label("Filter", systemImage: "line.3.horizontal.decrease.circle")
-                    }
-
-                    Divider()
-
-                    Menu {
-                        Button(action: { exportAll() }) {
-                            Label("Export All", systemImage: "square.and.arrow.up")
-                        }
-                        Button(action: { exportToSingleFile() }) {
-                            Label("Export to Single File", systemImage: "doc.text")
-                        }
-                    } label: {
-                        Label("Export", systemImage: "square.and.arrow.up")
-                    }
-
-                    Button(action: { showingFileImporter = true }) {
-                        Label("Import Writing", systemImage: "doc.badge.plus")
-                    }
-
-                    Divider()
-
-                    // Every deck, including those not made from a writing and
-                    // those opened from Files.
-                    Button(action: { showingDeckLibrary = true }) {
-                        Label("Slide Decks", systemImage: "rectangle.on.rectangle")
-                    }
-                } label: {
-                    Image(systemName: "ellipsis")
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Menu { writingActions } label: { Image(systemName: "ellipsis") }
                 }
             }
 
@@ -722,38 +729,26 @@ struct DevotionalPickerView: View {
 
             if !isLoading {
                 ForEach(filteredDevotionals, id: \.meta.id) { devotional in
-                    Group {
-                        if let onSelect = onSelect {
-                            // When used with onSelect callback (e.g., in ToolPanel)
-                            Button {
-                                opening?.cancel()
-                                let moduleId = selectedModuleId
-                                opening = Task {
-                                    await Self.open(devotional, in: moduleId, missing: writingMissing,
-                                                    failed: { openError = $0.localizedDescription }, show: onSelect)
+                    Button {
+                        opening?.cancel()
+                        let moduleId = selectedModuleId
+                        opening = Task {
+                            await Self.open(devotional, in: moduleId, missing: writingMissing,
+                                            failed: { openError = $0.localizedDescription }) { whole in
+                                if let onSelect {
+                                    onSelect(whole)
+                                } else {
+                                    let linked = LinkedWriting(devotional: whole, moduleId: moduleId)
+                                    navigator?.open(.writing(.init(linked: linked)))
                                 }
-                            } label: {
-                                DevotionalListRow(devotional: devotional, hasSlides: hasSlides(devotional))
-                            }
-                            .buttonStyle(.plain)
-                        } else {
-                            // When used standalone - navigate to DevotionalView.
-                            // The link sits behind the card, so the card draws
-                            // its own disclosure mark in its own colour.
-                            ZStack {
-                                NavigationLink {
-                                    WritingDestination(row: devotional, moduleId: selectedModuleId, missing: writingMissing) {
-                                        loadDevotionals()
-                                    }
-                                    .id(devotional.meta.id)
-                                } label: {
-                                    EmptyView()
-                                }
-                                .opacity(0)
-                                DevotionalListRow(devotional: devotional, hasSlides: hasSlides(devotional), showsDisclosure: true)
                             }
                         }
+                    } label: {
+                        DevotionalListRow(devotional: devotional, hasSlides: hasSlides(devotional),
+                                          showsDisclosure: !inPanel)
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("lamp.writing.item")
                     .listRowInsets(EdgeInsets(top: 6, leading: 32, bottom: 6, trailing: 28))
                     .listRowSeparator(.hidden)
                     .listRowBackground(cardBackground)
@@ -1432,39 +1427,13 @@ struct DevotionalCategoryField: View {
     DevotionalPickerView(isFullScreen: true)
 }
 
-/// Build the editor only after the read completes. Saving a list row
-/// while the read is in flight would drop its summary, footnotes and media.
-private struct WritingDestination: View {
-    let row: Devotional
-    let moduleId: String
-    let missing: () -> Void
-    let onBack: () -> Void
-    @Environment(\.dismiss) private var dismiss
-    @State private var openError: String?
-    @State private var whole: Devotional?
-
-    var body: some View {
-        if let whole {
-            DevotionalView(devotional: whole, moduleId: moduleId, initialMode: .read, onBack: onBack)
-        } else {
-            ProgressView().task {
-                await DevotionalPickerView.open(row, in: moduleId, missing: {
-                    dismiss()
-                    missing()
-                }, failed: { openError = $0.localizedDescription }) { whole = $0 }
-            }
-            .writingOpenAlert($openError) { dismiss() }
-        }
-    }
-}
-
 private extension View {
-    func writingOpenAlert(_ message: Binding<String?>, onClose: @escaping () -> Void = {}) -> some View {
+    func writingOpenAlert(_ message: Binding<String?>) -> some View {
         alert("Open Error", isPresented: Binding(
             get: { message.wrappedValue != nil },
             set: { if !$0 { message.wrappedValue = nil } }
         )) {
-            Button("OK") { onClose() }
+            Button("OK") {}
         } message: {
             Text(message.wrappedValue ?? "")
         }

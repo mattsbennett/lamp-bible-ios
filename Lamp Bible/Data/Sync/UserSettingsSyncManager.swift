@@ -312,9 +312,10 @@ class UserSettingsSyncManager {
 
     /// A local edit can run after the merge but before the portable copy.
     /// Only remember that copy as agreed if it matches the file or we send it.
-    func shouldPublish(_ settings: UserSettings, after merge: MergeResult?) -> Bool {
+    func shouldPublish(_ settings: UserSettings, readingIDs: [String], after merge: MergeResult?) -> Bool {
         guard let merge else { return true }
         return merge.needsPublish || comparableSettings(settings) != comparableSettings(merge.remoteSettings)
+            || Set(readingIDs.map(LampExactID.init)) != Set(merge.readingIDs.map(LampExactID.init))
     }
 
     struct SettingsMergePlan {
@@ -804,7 +805,8 @@ extension UserSettingsSyncManager {
         )
         try UserDatabase.shared.checkpointForSync()
         let portable = try portableSettingsData(from: UserDatabase.shared.databaseURL)
-        let publishes = shouldPublish(portable.settings, after: merged) || !versions.isEmpty || planChanged
+        let publishes = shouldPublish(portable.settings, readingIDs: portable.readingIDs, after: merged)
+            || !versions.isEmpty || planChanged
         let settings = BundleSettingsParticipant(
             source: source,
             mergedAgainst: remote,

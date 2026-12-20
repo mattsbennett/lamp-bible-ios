@@ -109,6 +109,8 @@ class SearchStateManager: ObservableObject {
     /// Where the verses came from when the translation searched had none:
     /// the translation with the most matches. Nil for its own.
     @Published var bibleScripture: SearchScripture? = nil
+    /// A normal hit has no fallback scripture to name its translation.
+    var bibleTranslationID: String?
     @Published var bibleSearchFailed = false
     @Published var bibleUnsearched: [String] = []
     @Published var bibleResultsVisible: Bool = false
@@ -140,7 +142,27 @@ class SearchStateManager: ObservableObject {
     /// verses and highlights among the modules, as the Mac narrows them.
     @Published var bookRange: ClosedRange<Int>? = nil
 
+    /// A standalone search can resume a different translation. A sheet
+    /// searches the translation its host supplies.
+    func resumeTranslation(host: String?, installed: [String]) -> String? {
+        guard bibleResultsVisible, let id = bibleTranslationID else { return nil }
+        guard installed.contains(where: { LampExactID.same($0, id) }),
+              host == nil || LampExactID.same(host, id) else {
+            clearBibleResults()
+            return nil
+        }
+        return id
+    }
+
+    func cancelPendingSearch() {
+        guard isSearching else { return }
+        isSearching = false
+        bibleResultsVisible = false
+        moduleResultsVisible = false
+    }
+
     func clearBibleResults() {
+        bibleTranslationID = nil
         bibleSearchResults = []
         bibleTotalResultCount = 0
         bibleScripture = nil
@@ -318,27 +340,28 @@ struct SearchView: View {
 
     @Environment(\.dismiss) private var dismiss
 
-    // Computed translation ID for GRDB
+    @Environment(AppNavigator.self) private var navigator: AppNavigator?
+    @State private var settings: UserSettings?
+    @State private var translations: [TranslationModule] = []
+    @State private var aliases: [String: String] = [:]
+    @State private var names: (id: LampExactID, books: [Int: String])?
+
     private var translationId: String {
-        if let provided = providedTranslationId {
-            return provided
-        }
-        // Use selected translation if set (GRDB String ID)
-        if let selectedId = selectedTranslationIdString {
-            return selectedId
-        }
-        // Fetch from user's readerTranslationId or use default
-        return UserDatabase.shared.getSettings().readerTranslation
+        providedTranslationId ?? selectedTranslationIdString ?? settings.map { heldTranslation($0.readerTranslationId) } ?? ""
     }
 
-    // GRDB translation module for display purposes
-    private var translationModule: TranslationModule? {
-        try? TranslationDatabase.shared.getTranslation(id: translationId)
+    private func heldTranslation(_ id: String) -> String {
+        aliases[id] ?? id
+    }
+
+    private func translation(for id: String) -> TranslationModule? {
+        let held = heldTranslation(id)
+        return translations.first { LampExactID.same($0.id, held) }
     }
 
     // Translation abbreviation for display
     private var translationAbbreviation: String {
-        translationModule?.abbreviation ?? translationId
+        translation(for: translationId)?.abbreviation ?? translationId
     }
 
     // Convenience initializer for sheet presentation (GRDB version)
@@ -381,18 +404,10 @@ struct SearchView: View {
 
     @State private var searchTask: Task<Void, Never>?
     @State private var selectedTranslationIdString: String? = nil  // For standalone mode translation selection (GRDB String ID)
-    @State private var navigateToVerseId: Int? = nil  // For standalone mode navigation to reader
-    @State private var readerDate: Date = Date.now  // Date binding for reader
     @AppStorage("searchContextAmount") private var contextAmount: SearchContextAmount = .oneVerse
     @AppStorage(SearchHistoryStore.key) private var searchHistoryData: Data = Data()
     @AppStorage("searchMode") private var searchMode: SearchMode = .text
     @AppStorage("searchScope") private var searchScope: SearchScope = .bible
-    @State private var userSettings = UserDatabase.shared.getSettings()
-
-    private var hiddenTranslations: String {
-        userSettings.hiddenTranslations
-    }
-
     // Convenience accessors for current scope's state
     private var bibleSearchText: String {
         get { stateManager.bibleSearchText }
@@ -478,7 +493,8 @@ struct SearchView: View {
 
     // All available translations for picker (excluding hidden)
     private var availableTranslations: [TranslationModule] {
-        visibleTranslations(hiddenString: hiddenTranslations).sorted { $0.name < $1.name }
+        LampModuleSelection.visible(translations, hiddenIDs: parseHiddenTranslationIds(settings?.hiddenTranslations ?? ""),
+                                    preferredIDs: [], id: \.id).sorted { $0.name < $1.name }
     }
 
     // Module search
@@ -531,7 +547,7 @@ struct SearchView: View {
     /// Whether the current translation carries Strong's tags, as its features
     /// say: read, not searched for, since `"strongs": false` names the word too.
     private var translationHasStrongsAnnotations: Bool? {
-        guard let translation = try? TranslationDatabase.shared.getTranslation(id: translationId) else {
+        guard let translation = translation(for: translationId) else {
             return nil
         }
         return translation.features?.strongs == true
@@ -617,7 +633,7 @@ struct SearchView: View {
             searchScope = .bible
             if isStandaloneMode, let translationId = entry.translationID {
                 // Remembered as it was then: as installed now.
-                selectedTranslationIdString = TranslationDatabase.shared.held(translationId)
+                selectedTranslationIdString = heldTranslation(translationId)
             }
             searchMode = entry.strongsKey == nil ? .text : .strongs
             bibleSearchText = entry.strongsKey ?? entry.query
@@ -628,7 +644,7 @@ struct SearchView: View {
                 selectedSearchColors = entry.highlightColors ?? []
                 selectedSearchStyles = entry.highlightStyles ?? []
                 selectedSearchThemes = entry.highlightThemes ?? []
-                colorSearchTranslationId = entry.translationID.map(TranslationDatabase.shared.held)
+                colorSearchTranslationId = entry.translationID.map(heldTranslation)
                 moduleSearchText = entry.query
             } else if let key = entry.strongsKey {
                 moduleSearchMode = .strongsKey
@@ -645,7 +661,7 @@ struct SearchView: View {
         // the one installed now. Set before the mode's own handler trims the
         // filter to what's installed, so nothing it keeps is lost.
         func resolved(_ ids: Set<String>, known: Set<String>) -> Set<String> {
-            Set(ids.map { known.contains($0) ? $0 : TranslationDatabase.shared.held($0) })
+            Set(ids.map { known.contains($0) ? $0 : heldTranslation($0) })
         }
         guard !SearchHistoryStore.isBibleSearch(entry) else {
             DispatchQueue.main.async { submitSearch() }
@@ -684,7 +700,7 @@ struct SearchView: View {
         var parts: [String] = []
         if SearchHistoryStore.isBibleSearch(entry) {
             if let id = entry.translationID,
-               let translation = try? TranslationDatabase.shared.getTranslation(id: id) {
+               let translation = translation(for: id) {
                 parts.append(translation.abbreviation)
             }
             if entry.strongsKey != nil { parts.append("Strong's") }
@@ -742,330 +758,348 @@ struct SearchView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                textSearchBar
-                if isHighlightsScope {
-                    highlightMarksBar
-                }
+        ZStack {
+            if settings != nil {
+                searchContent
+            } else {
+                ProgressView()
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .lampScreenBar { searchHeader }
+        .task {
+            let loaded = await Task.detached {
+                let translations = (try? TranslationDatabase.shared.getAllTranslations()) ?? []
+                let renamed = Set(LampTranslationID.renamed.keys).union(LampTranslationID.renamed.values)
+                let aliases = Dictionary(uniqueKeysWithValues: renamed.map { ($0, TranslationDatabase.shared.held($0)) })
+                return (UserDatabase.shared.getSettings(), translations, aliases)
+            }.value
+            guard !Task.isCancelled else { return }
+            translations = loaded.1
+            aliases = loaded.2
+            selectedTranslationIdString = stateManager.resumeTranslation(
+                host: providedTranslationId, installed: loaded.1.map(\.id)
+            )
+            settings = loaded.0
+        }
+        .task(id: LampExactID(translationId)) {
+            let id = translationId
+            guard !id.isEmpty else { return }
+            let books = await Task.detached {
+                TranslationDatabase.shared.ownBookNames(translationId: id)
+            }.value
+            guard !Task.isCancelled else { return }
+            names = (LampExactID(id), books)
+        }
+    }
 
-                // Module search filters
-                if searchScope == .modules && showModuleFilters {
-                    moduleFilterSection
-                }
+    private var searchContent: some View {
+        VStack(spacing: 0) {
+            textSearchBar
+            if isHighlightsScope {
+                highlightMarksBar
+            }
 
-                Divider()
+            // Module search filters
+            if searchScope == .modules && showModuleFilters {
+                moduleFilterSection
+            }
 
-                searchOffers
+            Divider()
 
-                // Content - frame ensures consistent sizing during state transitions
-                Group {
-                    // Something to search for: words, or Highlights, which
-                    // lists every highlight with nothing typed
-                    let hasValidInput = !currentSearchText.isEmpty || isHighlightsScope
-                    if !hasValidInput {
-                        emptySearchState
-                    } else if isSearching {
-                        loadingState
-                    } else if !resultsVisible {
-                        // Prompt to submit search
-                        readyToSearchState
-                    } else if searchScope == .modules ? stateManager.moduleSearchFailed : stateManager.bibleSearchFailed {
-                        ContentUnavailableView("Search Failed", systemImage: "exclamationmark.triangle",
-                                               description: Text("Lamp couldn’t finish the search. Please try again."))
-                    } else if searchScope == .modules {
-                        if moduleSearchResults.isEmpty {
-                            moduleNoResultsState
-                        } else {
-                            moduleResultsList
-                        }
-                    } else if searchResults.isEmpty {
-                        noResultsState
+            searchOffers
+
+            // Content - frame ensures consistent sizing during state transitions
+            Group {
+                // Something to search for: words, or Highlights, which
+                // lists every highlight with nothing typed
+                let hasValidInput = !currentSearchText.isEmpty || isHighlightsScope
+                if !hasValidInput {
+                    emptySearchState
+                } else if isSearching {
+                    loadingState
+                } else if !resultsVisible {
+                    // Prompt to submit search
+                    readyToSearchState
+                } else if searchScope == .modules ? stateManager.moduleSearchFailed : stateManager.bibleSearchFailed {
+                    ContentUnavailableView("Search Failed", systemImage: "exclamationmark.triangle",
+                                           description: Text("Lamp couldn’t finish the search. Please try again."))
+                } else if searchScope == .modules {
+                    if moduleSearchResults.isEmpty {
+                        moduleNoResultsState
                     } else {
-                        resultsList
+                        moduleResultsList
                     }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                // Here rather than on a list: the offer above the results
-                // opens it when there are none.
-                .sheet(item: $analysisItem) { item in
-                    StrongsAnalysisSheet(
-                        key: item.key,
-                        translationId: translationId,
-                        bookRange: bookRange,
-                        reader: analysisReader
-                    )
+                } else if searchResults.isEmpty {
+                    noResultsState
+                } else {
+                    resultsList
                 }
             }
-            .navigationTitle("Search")
-            .navigationBarTitleDisplayMode(.inline)
-            .navigationBarBackButtonHidden(isPresentedBinding == nil)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button {
-                        dismissView()
-                    } label: {
-                        // Show X for sheet, back arrow for navigation
-                        Image(systemName: isPresentedBinding != nil ? "xmark" : "arrow.backward")
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // Here rather than on a list: the offer above the results
+            // opens it when there are none.
+            .sheet(item: $analysisItem) { item in
+                StrongsAnalysisSheet(
+                    key: item.key,
+                    translationId: translationId,
+                    bookRange: bookRange,
+                    reader: analysisReader
+                )
+            }
+        }
+        .onChange(of: bibleSearchText) {
+            guard searchScope == .bible else { return }
+            resultsVisible = false
+            leaveStrongsModeIfNoKey()
+        }
+        .onChange(of: stateManager.bookRange) {
+            if !currentSearchText.isEmpty && resultsVisible {
+                submitSearch()
+            }
+        }
+        .onChange(of: moduleSearchText) {
+            guard searchScope == .modules else { return }
+            resultsVisible = false
+            showEveryModuleType()
+            // Without words, Highlights lists them all again.
+            if isHighlightsScope && moduleSearchText.isEmpty {
+                submitSearch()
+            }
+        }
+        .onChange(of: searchMode) {
+            // Clear results and auto-submit when switching modes with text
+            searchResults = []
+            totalResultCount = 0
+            if !currentSearchText.isEmpty {
+                submitSearch()
+            } else {
+                resultsVisible = false
+            }
+        }
+        .onChange(of: moduleSearchMode) {
+            // Clear module filter if selected modules aren't valid for new mode
+            if let selectedIds = filterModuleIds {
+                let validIds = Set(filteredAvailableModules.map { $0.id })
+                let filteredSelection = selectedIds.intersection(validIds)
+                filterModuleIds = filteredSelection.isEmpty ? nil : filteredSelection
+            }
+            // Clear results when switching module search modes
+            moduleSearchResults = []
+            totalResultCount = 0
+            resultsVisible = false
+            showEveryModuleType()
+            if isHighlightsScope { submitSearch() }
+        }
+        .onChange(of: searchScope) {
+            // Clear results when switching scope - don't auto-search, let user see their previous text
+            searchResults = []
+            moduleSearchResults = []
+            totalResultCount = 0
+            resultsVisible = false
+            showEveryModuleType()
+            if isHighlightsScope { submitSearch() }
+        }
+        .onAppear {
+            SearchHistoryStore.migrateLegacy()
+
+            // Load available modules, tags, and colors for filters
+            loadFilterOptions()
+
+            // Override scope if specified (e.g., from lexicon Strong's search)
+            if let scope = initialSearchScope {
+                searchScope = scope
+            }
+            if stateManager.showsAllHighlights {
+                stateManager.showsAllHighlights = false
+                // All of them: nothing an earlier search narrowed by
+                moduleSearchText = ""
+                bookRange = nil
+                colorSearchTranslationId = nil
+                selectedSearchColors = []
+                selectedSearchStyles = []
+                selectedSearchThemes = []
+                showHighlights()
+            }
+
+            // Use initial search text if provided - submit immediately
+            if !initialSearchText.isEmpty {
+                searchText.wrappedValue = initialSearchText
+                // Use provided mode if specified, otherwise auto-detect
+                if let mode = initialSearchMode {
+                    searchMode = mode
+                } else {
+                    detectInitialStrongsSearch()
+                }
+                // Auto-detect key search for module scope (Strong's/BDB IDs)
+                if searchScope == .modules {
+                    autoDetectInitialKeySearch()
+                }
+                // Use async to ensure submitSearch runs after state updates
+                DispatchQueue.main.async {
+                    submitSearch()
+                }
+            }
+            // Otherwise, previous results are already preserved in stateManager
+        }
+        .onDisappear {
+            searchTask?.cancel()
+            stateManager.cancelPendingSearch()
+            // A restore still reading the modules stands down too.
+            restoreGeneration += 1
+        }
+    }
+
+    private var scopeMenu: some View {
+        Menu {
+            // Scope selection
+            ForEach(SearchScope.allCases, id: \.self) { scope in
+                Button {
+                    if scope == .modules && isHighlightsScope {
+                        moduleSearchMode = .text
+                    }
+                    searchScope = scope
+                } label: {
+                    if scope == searchScope && !isHighlightsScope {
+                        Label(scope.rawValue, systemImage: "checkmark")
+                    } else {
+                        Label(scope.rawValue, systemImage: scope.icon)
                     }
                 }
-                ToolbarItem(placement: .principal) {
-                    // Scope menu in toolbar
-                    Menu {
-                        // Scope selection
-                        ForEach(SearchScope.allCases, id: \.self) { scope in
+            }
+            // Highlights is the Modules scope's list of them,
+            // offered as a scope of its own as the Mac has it.
+            Button {
+                showHighlights()
+            } label: {
+                Label(ModuleSearchMode.highlightColor.displayName,
+                      systemImage: isHighlightsScope ? "checkmark" : ModuleSearchMode.highlightColor.icon)
+            }
+
+            // Translation selection (only in standalone mode for Bible scope)
+            if isStandaloneMode && searchScope == .bible {
+                Divider()
+                Menu {
+                    TranslationLanguageSections(translations: availableTranslations) { items in
+                        ForEach(items, id: \.id) { trans in
                             Button {
-                                if scope == .modules && isHighlightsScope {
-                                    moduleSearchMode = .text
-                                }
-                                searchScope = scope
+                                selectedTranslationIdString = trans.id
+                                // Clear results when changing translation
+                                searchResults = []
+                                resultsVisible = false
                             } label: {
-                                if scope == searchScope && !isHighlightsScope {
-                                    Label(scope.rawValue, systemImage: "checkmark")
+                                if trans.id == translationId {
+                                    Label(trans.name, systemImage: "checkmark")
                                 } else {
-                                    Label(scope.rawValue, systemImage: scope.icon)
+                                    Text(trans.name)
                                 }
                             }
                         }
-                        // Highlights is the Modules scope's list of them,
-                        // offered as a scope of its own as the Mac has it.
-                        Button {
-                            showHighlights()
-                        } label: {
-                            Label(ModuleSearchMode.highlightColor.displayName,
-                                  systemImage: isHighlightsScope ? "checkmark" : ModuleSearchMode.highlightColor.icon)
-                        }
+                    }
+                } label: {
+                    Label("Translation: \(translationAbbreviation)", systemImage: "book.closed")
+                }
+            }
 
-                        // Translation selection (only in standalone mode for Bible scope)
-                        if isStandaloneMode && searchScope == .bible {
-                            Divider()
-                            Menu {
-                                TranslationLanguageSections(translations: availableTranslations) { items in
-                                    ForEach(items, id: \.id) { trans in
-                                        Button {
-                                            selectedTranslationIdString = trans.id
-                                            // Clear results when changing translation
-                                            searchResults = []
-                                            resultsVisible = false
-                                        } label: {
-                                            if trans.id == translationId {
-                                                Label(trans.name, systemImage: "checkmark")
-                                            } else {
-                                                Text(trans.name)
-                                            }
-                                        }
-                                    }
-                                }
+            Divider()
+            bookRangeMenu
+        } label: {
+            VStack(spacing: 0) {
+                Text("Search").font(.system(size: 14, weight: .bold))
+                HStack(spacing: 4) {
+                    Image(systemName: isHighlightsScope ? ModuleSearchMode.highlightColor.icon : searchScope.icon)
+                    Text(isHighlightsScope ? ModuleSearchMode.highlightColor.displayName
+                         : searchScope == .bible ? translationAbbreviation : searchScope.rawValue)
+                    if let books = SearchBookRange.shortName(of: bookRange) {
+                        Text("· \(books)").foregroundStyle(.secondary)
+                    }
+                    Image(systemName: "chevron.down").foregroundStyle(.secondary)
+                }
+                .font(.caption2)
+            }
+            .padding(.horizontal, 16)
+            .frame(height: 44)
+        }
+        .menuIndicator(.hidden)
+    }
+
+    private var searchHeader: some View {
+        LampScreenHeader(close: isStandaloneMode ? nil : dismissView) {
+            scopeMenu
+        } actions: {
+            // Filter button with badge (modules only)
+            if searchScope == .modules {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showModuleFilters.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 0) {
+                        Image(systemName: showModuleFilters ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                        if moduleFilterCount > 0 {
+                            Text("\(moduleFilterCount)")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundColor(.white)
+                                .frame(minWidth: 14, minHeight: 14)
+                                .background(Color.accentColor)
+                                .clipShape(Circle())
+                                .offset(x: -6, y: -8)
+                        }
+                    }
+                }
+                .frame(width: 44, height: 44)
+                .accessibilityLabel("Module Filters")
+                .accessibilityValue(String(moduleFilterCount))
+                .modifier(HeaderGlass(shape: Circle()))
+            }
+            LampHeaderMore {
+                // Context amount setting (only for Bible scope)
+                if searchScope == .bible {
+                    Menu {
+                        Picker("Context", selection: $contextAmount) {
+                            ForEach(SearchContextAmount.allCases, id: \.self) { amount in
+                                Text(amount.label).tag(amount)
+                            }
+                        }
+                    } label: {
+                        Label("Preview Context", systemImage: "rectangle.expand.vertical")
+                    }
+
+                    Divider()
+                }
+
+                // One history for both scopes; choosing an entry
+                // returns to the scope it ran in.
+                if !searchHistory.entries.isEmpty {
+                    Menu {
+                        ForEach(searchHistory.entries) { entry in
+                            Button {
+                                restore(entry)
                             } label: {
-                                Label("Translation: \(translationAbbreviation)", systemImage: "book.closed")
+                                Label {
+                                    Text(entry.strongsKey ?? entry.query)
+                                    Text(historySummary(entry))
+                                } icon: {
+                                    Image(systemName: SearchHistoryStore.isBibleSearch(entry)
+                                        ? SearchScope.bible.icon : SearchScope.modules.icon)
+                                }
                             }
                         }
 
                         Divider()
-                        bookRangeMenu
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: isHighlightsScope ? ModuleSearchMode.highlightColor.icon : searchScope.icon)
-                            Text(isHighlightsScope ? ModuleSearchMode.highlightColor.displayName
-                                 : searchScope == .bible ? translationAbbreviation : searchScope.rawValue)
-                            if let books = SearchBookRange.shortName(of: bookRange) {
-                                Text("· \(books)")
-                                    .lineLimit(1)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Image(systemName: "chevron.down")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                        .font(.headline)
-                    }
-                }
-                ToolbarItem(placement: .primaryAction) {
-                    HStack(spacing: 12) {
-                        // Filter button with badge (modules only)
-                        if searchScope == .modules {
-                            Button {
-                                withAnimation(.easeInOut(duration: 0.2)) {
-                                    showModuleFilters.toggle()
-                                }
-                            } label: {
-                                HStack(spacing: 0) {
-                                    Image(systemName: showModuleFilters ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
-                                    if moduleFilterCount > 0 {
-                                        Text("\(moduleFilterCount)")
-                                            .font(.system(size: 10, weight: .bold))
-                                            .foregroundColor(.white)
-                                            .frame(minWidth: 14, minHeight: 14)
-                                            .background(Color.accentColor)
-                                            .clipShape(Circle())
-                                            .offset(x: -6, y: -8)
-                                    }
-                                }
-                            }
-                        }
 
-                        Menu {
-                            // Context amount setting (only for Bible scope)
-                            if searchScope == .bible {
-                                Menu {
-                                    Picker("Context", selection: $contextAmount) {
-                                        ForEach(SearchContextAmount.allCases, id: \.self) { amount in
-                                            Text(amount.label).tag(amount)
-                                        }
-                                    }
-                                } label: {
-                                    Label("Preview Context", systemImage: "rectangle.expand.vertical")
-                                }
-
-                                Divider()
-                            }
-
-                            // One history for both scopes; choosing an entry
-                            // returns to the scope it ran in.
-                            if !searchHistory.entries.isEmpty {
-                                Menu {
-                                    ForEach(searchHistory.entries) { entry in
-                                        Button {
-                                            restore(entry)
-                                        } label: {
-                                            Label {
-                                                Text(entry.strongsKey ?? entry.query)
-                                                Text(historySummary(entry))
-                                            } icon: {
-                                                Image(systemName: SearchHistoryStore.isBibleSearch(entry)
-                                                    ? SearchScope.bible.icon : SearchScope.modules.icon)
-                                            }
-                                        }
-                                    }
-
-                                    Divider()
-
-                                    Button(role: .destructive) {
-                                        searchHistoryData = LampSearchHistory().encoded()
-                                    } label: {
-                                        Label("Clear History", systemImage: "trash")
-                                    }
-                                } label: {
-                                    Label("Recent Searches", systemImage: "clock.arrow.circlepath")
-                                }
-                            } else {
-                                Label("No Recent Searches", systemImage: "clock.arrow.circlepath")
-                                    .foregroundStyle(.secondary)
-                            }
+                        Button(role: .destructive) {
+                            searchHistoryData = LampSearchHistory().encoded()
                         } label: {
-                            Image(systemName: "ellipsis")
+                            Label("Clear History", systemImage: "trash")
                         }
+                    } label: {
+                        Label("Recent Searches", systemImage: "clock.arrow.circlepath")
                     }
-                }
-            }
-            .onChange(of: bibleSearchText) {
-                guard searchScope == .bible else { return }
-                resultsVisible = false
-                leaveStrongsModeIfNoKey()
-            }
-            .onChange(of: stateManager.bookRange) {
-                if !currentSearchText.isEmpty && resultsVisible {
-                    submitSearch()
-                }
-            }
-            .onChange(of: moduleSearchText) {
-                guard searchScope == .modules else { return }
-                resultsVisible = false
-                showEveryModuleType()
-                // Without words, Highlights lists them all again.
-                if isHighlightsScope && moduleSearchText.isEmpty {
-                    submitSearch()
-                }
-            }
-            .onChange(of: searchMode) {
-                // Clear results and auto-submit when switching modes with text
-                searchResults = []
-                totalResultCount = 0
-                if !currentSearchText.isEmpty {
-                    submitSearch()
                 } else {
-                    resultsVisible = false
+                    Label("No Recent Searches", systemImage: "clock.arrow.circlepath")
+                        .foregroundStyle(.secondary)
                 }
-            }
-            .onChange(of: moduleSearchMode) {
-                // Clear module filter if selected modules aren't valid for new mode
-                if let selectedIds = filterModuleIds {
-                    let validIds = Set(filteredAvailableModules.map { $0.id })
-                    let filteredSelection = selectedIds.intersection(validIds)
-                    filterModuleIds = filteredSelection.isEmpty ? nil : filteredSelection
-                }
-                // Clear results when switching module search modes
-                moduleSearchResults = []
-                totalResultCount = 0
-                resultsVisible = false
-                showEveryModuleType()
-                if isHighlightsScope { submitSearch() }
-            }
-            .onChange(of: searchScope) {
-                // Clear results when switching scope - don't auto-search, let user see their previous text
-                searchResults = []
-                moduleSearchResults = []
-                totalResultCount = 0
-                resultsVisible = false
-                showEveryModuleType()
-                if isHighlightsScope { submitSearch() }
-            }
-            .onAppear {
-                // Reload settings in case they changed
-                userSettings = UserDatabase.shared.getSettings()
-                SearchHistoryStore.migrateLegacy()
-
-                // Load available modules, tags, and colors for filters
-                loadFilterOptions()
-
-                // Override scope if specified (e.g., from lexicon Strong's search)
-                if let scope = initialSearchScope {
-                    searchScope = scope
-                }
-                if stateManager.showsAllHighlights {
-                    stateManager.showsAllHighlights = false
-                    // All of them: nothing an earlier search narrowed by
-                    moduleSearchText = ""
-                    bookRange = nil
-                    colorSearchTranslationId = nil
-                    selectedSearchColors = []
-                    selectedSearchStyles = []
-                    selectedSearchThemes = []
-                    showHighlights()
-                }
-
-                // Use initial search text if provided - submit immediately
-                if !initialSearchText.isEmpty {
-                    searchText.wrappedValue = initialSearchText
-                    // Use provided mode if specified, otherwise auto-detect
-                    if let mode = initialSearchMode {
-                        searchMode = mode
-                    } else {
-                        detectInitialStrongsSearch()
-                    }
-                    // Auto-detect key search for module scope (Strong's/BDB IDs)
-                    if searchScope == .modules {
-                        autoDetectInitialKeySearch()
-                    }
-                    // Use async to ensure submitSearch runs after state updates
-                    DispatchQueue.main.async {
-                        submitSearch()
-                    }
-                }
-                // Otherwise, previous results are already preserved in stateManager
-            }
-            .onDisappear {
-                searchTask?.cancel()
-                // A restore still reading the modules stands down too.
-                restoreGeneration += 1
-            }
-            .navigationDestination(item: $navigateToVerseId) { verseId in
-                // Navigate to reader with the selected verse and translation
-                SplitReaderView(
-                    date: $readerDate,
-                    initialVerseId: verseId,
-                    initialTranslationId: translationId
-                )
             }
         }
     }
@@ -1758,7 +1792,11 @@ struct SearchView: View {
                 selectedCommentary = result
             }
         case .book:
-            selectedBookSection = result
+            if isStandaloneMode {
+                navigator?.open(.book(LampExactID(result.moduleId), section: LampExactID(result.id)))
+            } else {
+                selectedBookSection = result
+            }
         case .plan:
             selectedPlan = result
         case .highlights:
@@ -1851,7 +1889,7 @@ struct SearchView: View {
         // The translation's own book names are read ahead of the English
         // ones, so "Juan 3:16" opens John 3:16 in the RV1909, and the offer
         // names the passage as that translation does.
-        let bookNames = TranslationDatabase.shared.ownBookNames(translationId: translationId)
+        let bookNames = names?.id == LampExactID(translationId) ? names?.books ?? [:] : [:]
         let reference = LampSearchQuery(query).reference(bookNames: bookNames)
         let strongsKey = searchScope == .bible && searchMode == .text && translationHasStrongsAnnotations == true
             ? LampStrongsKey.typedKey(query) : nil
@@ -1896,7 +1934,10 @@ struct SearchView: View {
         searchTask?.cancel()
         resultsVisible = true
 
-        searchTask = Task { await performSearchAsync() }
+        searchTask = Task {
+            guard !Task.isCancelled else { return }
+            await performSearchAsync()
+        }
         // Note: Search state is automatically preserved in stateManager
     }
 
@@ -1950,6 +1991,7 @@ struct SearchView: View {
             resultsVisible = false
             return
         }
+        stateManager.bibleTranslationID = translationId
         switch outcome {
         case .success(let found):
             totalResultCount = found.total
@@ -2249,7 +2291,7 @@ struct SearchView: View {
     /// Navigate to a highlighted verse by verseId
     private func navigateToHighlightedVerse(_ verseId: Int) {
         if isStandaloneMode {
-            navigateToVerseId = verseId
+            navigator?.open(.passage(.init(verseID: verseId, translationID: LampExactID(translationId))))
         } else {
             if let scrollBinding = requestScrollToVerseIdBinding,
                let animatedBinding = requestScrollAnimatedBinding {
@@ -2262,9 +2304,7 @@ struct SearchView: View {
 
     private func navigateToVerse(_ verseId: Int, translationId: String) {
         if isStandaloneMode {
-            // Set translation and navigate
-            selectedTranslationIdString = translationId
-            navigateToVerseId = verseId
+            navigator?.open(.passage(.init(verseID: verseId, translationID: LampExactID(translationId))))
         } else {
             // In sheet mode, just scroll to the verse (can't change translation from here)
             if let scrollBinding = requestScrollToVerseIdBinding,

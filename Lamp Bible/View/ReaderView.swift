@@ -450,6 +450,7 @@ struct ChapterTextView: UIViewRepresentable {
     /// A marker tapped: true when its note opened, which marks the marker
     /// until `.lampLookedUpWordDismissed`.
     var onShowNote: ((LampReaderNoteLink) -> Bool)? = nil
+    var onPlainTap: (() -> Void)? = nil
 
     // Debug/perf toggle: render as simplified plain text to isolate TextKit/interaction overhead.
     // Enable by setting: UserDefaults.standard.set(true, forKey: "readerSimplifiedText")
@@ -1512,7 +1513,11 @@ struct ChapterTextView: UIViewRepresentable {
                 return
             }
 
-            guard characterIndex < textView.attributedText.length else { return }
+            guard adjustedPoint.x >= 0, point.x < textView.bounds.width - textView.textContainerInset.right,
+                  characterIndex < textView.attributedText.length else {
+                parent.onPlainTap?()
+                return
+            }
 
             var wordRange = NSRange(location: NSNotFound, length: 0)
             let attributes = textView.attributedText.attributes(at: characterIndex, effectiveRange: &wordRange)
@@ -1555,7 +1560,9 @@ struct ChapterTextView: UIViewRepresentable {
                         showVerseMenu(for: verse, at: rect, in: textView)
                     }
                 }
+                return
             }
+            parent.onPlainTap?()
         }
 
         /// Overlapping tags split a word into distinct tap targets. Map the
@@ -2068,10 +2075,21 @@ private let LOADING_TRANSLATION = "translation"
 private let LOADING_READING = "reading"
 private let LOADING_HISTORY = "history"
 
+/// A retained reader resumes exactly what Back names. Only a new reader
+/// consumes opening arguments. Changing the day refreshes its plan instead.
+enum ReaderAppearance {
+    case opening, resume, changedDay
+
+    static func action(openedFor: Date?, date: Date) -> Self {
+        guard let openedFor else { return .opening }
+        return openedFor == date ? .resume : .changedDay
+    }
+}
+
 struct ReaderView: View {
     /// A new scene starts with the saved ID. A restored scene only needs a
     /// write when the catalog has established a different installed spelling.
-    static func sceneTranslationUpdate(
+    nonisolated static func sceneTranslationUpdate(
         restored: String, preferred: String, database: TranslationDatabase
     ) -> String? {
         let held = database.held(restored.isEmpty ? preferred : restored)
@@ -2085,7 +2103,7 @@ struct ReaderView: View {
     @AppStorage(ReaderMarkerSettings.showsCrossReferencesKey)
     private var showsCrossReferenceMarkers = ReaderMarkerSettings.showsCrossReferencesByDefault
     @Environment(\.dismiss) var dismiss
-    @State private var userSettings: UserSettings = UserDatabase.shared.getSettings()
+    @State private var userSettings = UserSettings()
     @ObservedObject private var highlightManager = HighlightManager.shared
 
     private var showStrongsHints: Bool { userSettings.showStrongsHints }
@@ -2142,8 +2160,7 @@ struct ReaderView: View {
     /// Where "keep reading" goes from the end of the day's last reading, and
     /// what it says; nil at the end of the Bible.
     @State private var planContinuation: (label: String, verseId: Int)? = nil
-    @State private var requestedToolbarMode: BottomToolbarMode? = nil  // Mode to switch to on appear
-    @State private var hasAppliedInitialMode: Bool = false
+    private let requestedToolbarMode: BottomToolbarMode?
 
     // Quiz state for plan mode
     @State private var quizModule: QuizModule? = nil
@@ -2175,9 +2192,7 @@ struct ReaderView: View {
     /// The plan and reading the quiz shown is for, so moving to another
     /// reading clears it at once rather than when the new one is read.
     @State private var quizReadingKey: String?
-    /// Opening is waiting on the day's plan readings. Whichever load of them
-    /// wins, the first or one a date change starts, finishes it.
-    @State private var isAppearancePending = false
+    @State private var openedFor: Date?
     /// The day's plan readings are being read. The ones held are the last
     /// day's until then, so moving among them waits: a reading opened is
     /// marked read.
@@ -2194,13 +2209,11 @@ struct ReaderView: View {
 
     // Initial verse to scroll to on load (handled internally with proper timing)
     private let initialVerseId: Int?
-    @State private var hasAppliedInitialVerseId: Bool = false
     /// The plan to look for `initialVerseId` in first, in plan mode.
     private let initialPlanId: String?
 
     // Initial translation to use on load (overrides SceneStorage)
     private let initialTranslationId: String?
-    @State private var hasAppliedInitialTranslationId: Bool = false
 
     // Horizontal split toolbar integration
     private let isHorizontalSplit: Bool
@@ -2274,23 +2287,7 @@ struct ReaderView: View {
         self.initialTranslationId = translationId
         _date = date
         _readingMetaData = State(initialValue: readingMetaData)
-        _requestedToolbarMode = State(initialValue: initialToolbarMode)
-        _hasAppliedInitialMode = State(initialValue: false)
-
-        // Load user settings
-        let settings = UserDatabase.shared.getSettings()
-        _userSettings = State(initialValue: settings)
-
-        // Load translation metadata (will be updated in onAppear if needed)
-        let metadataId = translationId ?? settings.readerTranslation
-        if let translation = try? TranslationDatabase.shared.getTranslation(id: metadataId) {
-            _translationAbbreviation = State(initialValue: translation.abbreviation)
-            _translationName = State(initialValue: translation.name)
-        } else {
-            _translationAbbreviation = State(initialValue: metadataId)
-            _translationName = State(initialValue: metadataId)
-        }
-
+        requestedToolbarMode = initialToolbarMode
         _visibleVerseId = visibleVerseId
         _scrollOrigin = scrollOrigin
         self.onVerseAction = onVerseAction
@@ -2424,6 +2421,10 @@ struct ReaderView: View {
         toolbarsHidden || toolbarsCollapsed
     }
 
+    private func hideToolbars() {
+        withAnimation(.easeInOut(duration: 0.2)) { toolbarsHidden = true }
+    }
+
     private var readerHeader: some View {
         ReaderNavigationToolbarView(
             userSettings: $userSettings,
@@ -2433,12 +2434,7 @@ struct ReaderView: View {
             currentVerseId: $currentVerseId,
             showingBookPicker: $showingBookPicker,
             showingOptionsMenu: $showingOptionsMenu,
-            readerDismiss: dismiss,
-            onHideToolbars: {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    toolbarsHidden = true
-                }
-            },
+            onHideToolbars: hideToolbars,
             isCompact: isNavigationBarCompact,
             onExpand: {
                 withAnimation(.easeInOut(duration: 0.2)) {
@@ -3356,7 +3352,7 @@ struct ReaderView: View {
     /// type-checker's limit — inlining even this much tips it over.
     @ViewBuilder
     private var floatingSpeechButton: some View {
-        if isPlanSpeechActive {
+        if isPlanSpeechActive && !toolbarsHidden {
             GeometryReader { proxy in
                 SpeechFloatingButton(
                     controller: planSpeech,
@@ -3522,7 +3518,10 @@ struct ReaderView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        // Always inside the screen that pushed it: Today's stack or a
+        // book's. A NavigationStack of its own here would take that pushed
+        // screen away as it appeared.
+        Group {
             GeometryReader { geometry in
                 ScrollViewReader { proxy in
                     ScrollView {
@@ -3637,7 +3636,8 @@ struct ReaderView: View {
                                 onShowNote: { [generation = loadState.contentGeneration] id in
                                     loadState.showNote(id, generation: generation, translationId: translationId,
                                                        showsCrossReferences: showsCrossReferenceMarkers)
-                                }
+                                },
+                                onPlainTap: hideToolbars
                             )
                             .id("chapter_\(chapterNumber)_\(translationId)")
                             .opacity(loadState.isNavigating ? 0 : 1)
@@ -3738,23 +3738,6 @@ struct ReaderView: View {
                     // A firm edge under the header: with the soft one, the
                     // chapter's title showed ghosted through the controls.
                     .lampHardTopEdge()
-                    .task(id: scrollContainerId) {
-                        isProgrammaticScroll = true
-                        scrollDebouncer.cancel()
-                        proxy.scrollTo("top", anchor: .top)
-
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                            proxy.scrollTo("top", anchor: .top)
-                            if let scrollView = ScrollSyncCoordinator.shared.readerScrollView {
-                                let topOffset = -scrollView.adjustedContentInset.top
-                                scrollView.setContentOffset(CGPoint(x: 0, y: topOffset), animated: false)
-                            }
-
-                            if loadState.pendingScrollVerseId == nil && !loadState.isNavigating {
-                                isProgrammaticScroll = false
-                            }
-                        }
-                    }
                 }
                 .id(scrollContainerId)
                 .onPreferenceChange(BottomButtonMinYKey.self) { minY in
@@ -3791,7 +3774,9 @@ struct ReaderView: View {
                         isProgrammaticScroll = false
                     }
                 }
-                .onChange(of: isLoading) {
+                // Only a finished load resets the scroll position. Back can
+                // reveal the same container without loading any new text.
+                .onChange(of: isLoading, initial: true) {
                     if isLoading {
                         // Block scroll detection during chapter load
                         isProgrammaticScroll = true
@@ -3804,7 +3789,9 @@ struct ReaderView: View {
                         // SwiftUI can preserve the previous relative offset while the new
                         // content tree lays out. Force a second reset on the underlying
                         // UIScrollView after layout settles.
+                        let container = scrollContainerId
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                            guard container == scrollContainerId else { return }
                             proxy.scrollTo("top", anchor: .top)
                             if let scrollView = ScrollSyncCoordinator.shared.readerScrollView {
                                 let topOffset = -scrollView.adjustedContentInset.top
@@ -4132,31 +4119,45 @@ struct ReaderView: View {
                 Task { await highlightManager.reloadAfterExternalChange() }
             }
         }
-        .onAppear {
-            // Validate currentVerseId - reset to Genesis 1:1 if invalid
-            // Valid verse IDs are >= 1001001 (book 1, chapter 1, verse 1)
-            if currentVerseId < 1001001 {
-                currentVerseId = 1001001
+        .task(id: date) {
+            let action = ReaderAppearance.action(openedFor: openedFor, date: date)
+            if action == .resume {
+                if toolbarMode == .plan { loadQuizForCurrentReading() }
+                return
             }
-
-            if let update = Self.sceneTranslationUpdate(
-                restored: translationId, preferred: userSettings.readerTranslationId, database: .shared
-            ) {
-                translationId = update
+            if action == .opening {
+                if currentVerseId < 1_001_001 { currentVerseId = 1_001_001 }
+                let restored = translationId
+                let initial = initialTranslationId
+                let (id, translation, settings) = await Task.detached {
+                    let settings = UserDatabase.shared.getSettings()
+                    let id = initial ?? Self.sceneTranslationUpdate(
+                        restored: restored, preferred: settings.readerTranslationId, database: .shared
+                    ) ?? restored
+                    return (id, try? TranslationDatabase.shared.getTranslation(id: id), settings)
+                }.value
+                guard !Task.isCancelled else { return }
+                userSettings = settings
+                translationId = id
+                translationAbbreviation = translation?.abbreviation ?? id
+                translationName = translation?.name ?? id
+            } else {
+                planSpeech.stop()
+                quizGeneration &+= 1
+                quizModule = nil
+                quizQuestions = []
+                quizReadingKey = nil
             }
-            // Always update the display metadata to match the current translationId
-            if let translation = try? TranslationDatabase.shared.getTranslation(id: translationId) {
-                translationAbbreviation = translation.abbreviation
-                translationName = translation.name
-            }
-
-            // Load plan readings for plan mode, off the main actor; the rest
-            // of opening waits for them, since it picks the mode by them.
-            isAppearancePending = true
-            Task {
-                guard await loadPlanReadings(), isAppearancePending else { return }
-                isAppearancePending = false
+            guard await loadPlanReadings() else { return }
+            openedFor = date
+            if action == .opening {
                 finishAppearing()
+            } else if toolbarMode == .plan {
+                if plansWithReadings.isEmpty {
+                    toolbarMode = .search
+                } else {
+                    loadPlanReading(at: 0)
+                }
             }
         }
         .onChange(of: toolbarMode) { _, newMode in
@@ -4176,31 +4177,6 @@ struct ReaderView: View {
                 loadVerses(loadingCase: LOADING_HISTORY, targetVerseId: currentVerseId)
             }
         }
-        .onChange(of: date) { _, _ in
-            planSpeech.stop()
-            // The last day's quiz goes with its readings.
-            quizGeneration &+= 1
-            quizModule = nil
-            quizQuestions = []
-            quizReadingKey = nil
-            // Reload plan readings when date changes
-            Task {
-                guard await loadPlanReadings() else { return }
-                if isAppearancePending {
-                    isAppearancePending = false
-                    finishAppearing()
-                    return
-                }
-                if toolbarMode == .plan {
-                    if !plansWithReadings.isEmpty {
-                        loadPlanReading(at: 0)
-                    } else {
-                        // No readings for this date, switch back to search
-                        toolbarMode = .search
-                    }
-                }
-            }
-        }
         .onChange(of: planSpeechInputs, initial: true) { _, inputs in
             rebuildPlanSpeechRequest(for: inputs)
         }
@@ -4213,10 +4189,9 @@ struct ReaderView: View {
             planSpeech.stop()
             // A load of the day's readings or of a quiz still out would land
             // on a reader no longer shown, and opening a reading marks it
-            // read. Appearing again reads them afresh.
+            // read. An interrupted opening retries when the reader returns.
             planReadingsGeneration &+= 1
             quizGeneration &+= 1
-            isAppearancePending = false
             isPlanReadingsPending = false
         }
     }
@@ -4226,30 +4201,17 @@ struct ReaderView: View {
     /// to show first.
     private func finishAppearing() {
             // Apply initial toolbar mode if provided (must be after loadPlanReadings)
-            if !hasAppliedInitialMode, let mode = requestedToolbarMode {
+            if let mode = requestedToolbarMode {
                 // Only apply plan mode if there are readings
                 if mode == .plan && plansWithReadings.isEmpty {
                     toolbarMode = .search  // Fall back to search if no plan readings
                 } else {
                     toolbarMode = mode
                 }
-                hasAppliedInitialMode = true
-            }
-
-            // Handle initial translation (from deep links)
-            if let initTranslation = initialTranslationId, !hasAppliedInitialTranslationId {
-                hasAppliedInitialTranslationId = true
-                translationId = initTranslation
-                if let translation = try? TranslationDatabase.shared.getTranslation(id: initTranslation) {
-                    translationAbbreviation = translation.abbreviation
-                    translationName = translation.name
-                }
             }
 
             // Handle initial verse navigation (from deep links)
-            if let verseId = initialVerseId, !hasAppliedInitialVerseId {
-                hasAppliedInitialVerseId = true
-
+            if let verseId = initialVerseId {
                 // If in plan mode, find and load the matching reading: in the
                 // plan it was chosen from first, since plans can share one.
                 if toolbarMode == .plan, !plansWithReadings.isEmpty {
@@ -4272,9 +4234,6 @@ struct ReaderView: View {
                 return
             }
 
-            // Determine which content to load based on mode
-            let effectiveMode = (plansWithReadings.isEmpty && requestedToolbarMode == .plan) ? .search : (requestedToolbarMode ?? toolbarMode)
-
             if readingMetaData != nil {
                 initialScrollItem = "top"
                 currentReadingIndex = 0
@@ -4285,7 +4244,7 @@ struct ReaderView: View {
                         try? UserDatabase.shared.addCompletedReading(readingId)
                     }
                 }
-            } else if effectiveMode == .plan && !plansWithReadings.isEmpty {
+            } else if toolbarMode == .plan && !plansWithReadings.isEmpty {
                 // Start in plan mode with first reading
                 loadPlanReading(at: 0)
             } else {
@@ -4377,16 +4336,15 @@ struct ReaderView: View {
         isPlanReadingsPending = true
         let date = self.date
         let selection = userSettings
-        // The settings PlanView builds with, so the cache keys match.
-        let settings = UserDatabase.shared.getSettings()
         let (built, read) = await Task.detached(priority: .userInitiated) {
+            let settings = UserDatabase.shared.getSettings()
             let built = Self.plansWithReadings(date: date, selection: selection, settings: settings)
             let read = Set(built.flatMap(\.readings).map(\.id).filter {
                 UserDatabase.shared.isReadingCompleted($0)
             })
             return (built, read)
         }.value
-        guard generation == planReadingsGeneration else { return false }
+        guard !Task.isCancelled, generation == planReadingsGeneration else { return false }
 
         isPlanReadingsPending = false
         plansWithReadings = built

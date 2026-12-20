@@ -1,4 +1,5 @@
 import XCTest
+import LampCore
 import LampModuleKit
 @testable import Lamp_Bible
 
@@ -82,13 +83,15 @@ final class AppNavigatorTests: XCTestCase {
         }
     }
 
-    func testSheetLeavesTheContinueBookOpen() {
+    func testSheetLeavesTheContinueDeckOpen() {
         let nav = AppNavigator()
-        nav.openCover(.book("book"))
+        let deck = PresentationDeckEntry(deck: .starter(), origin: .imported, modifiedAt: nil)
+        nav.openCover(.deck(deck))
         nav.present(.importedDecks)
         XCTAssertNotNil(nav.sheet())
         nav.pop()
-        guard case .book("book") = nav.visibleCover else { return XCTFail("Book was closed") }
+        guard case .deck(let entry) = nav.visibleCover else { return XCTFail("Deck was closed") }
+        XCTAssertEqual(entry.id, deck.id)
         nav.pop()
         XCTAssertNil(nav.visibleCover)
     }

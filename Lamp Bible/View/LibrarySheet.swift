@@ -114,6 +114,7 @@ struct LibrarySheet: View {
                                 in: RoundedRectangle(cornerRadius: LampTheme.Radius.tile))
                 }
                 .buttonStyle(.plain)
+                .accessibilityIdentifier("lamp.library.\(place.rawValue)")
                 .accessibilityAddTraits(current == place ? .isSelected : [])
             }
         }
@@ -143,6 +144,7 @@ struct LibrarySheet: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier("lamp.library.\(place.rawValue)")
         .contextMenu { strip.keepButton(place.rawValue) }
     }
 

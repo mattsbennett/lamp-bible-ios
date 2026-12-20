@@ -11,7 +11,6 @@ import LampModuleKit
 /// Which plans are followed, and the user's own plans made, kept and
 /// deleted: Lamp's plans in one group, the user's in another.
 struct PlanPickerView: View {
-    @Environment(\.dismiss) var dismiss
     @State private var userSettings = UserSettings()
     @State private var bundledPlans: [Plan] = []
     @State private var userPlans: [Plan] = []
@@ -83,20 +82,11 @@ struct PlanPickerView: View {
         } message: {
             Text(deleteError ?? "")
         }
-        .navigationBarBackButtonHidden(true)
-        .navigationTitle("Reading Plans")
-        .navigationBarTitleDisplayMode(.large)
-        .toolbar {
-            ToolbarItem(placement: .cancellationAction) {
-                Button { dismiss() } label: {
-                    Image(systemName: "arrow.backward")
-                }
-            }
+        .lampScreenHeader("Reading Plans") {
+            Button("New Plan", systemImage: "plus") { showsNewPlan = true }
             if !userPlans.isEmpty {
-                ToolbarItem(placement: .primaryAction) {
-                    Button(editMode.isEditing ? "Done" : "Edit") {
-                        withAnimation { editMode = editMode.isEditing ? .inactive : .active }
-                    }
+                Button(editMode.isEditing ? "Done" : "Edit", systemImage: "pencil") {
+                    withAnimation { editMode = editMode.isEditing ? .inactive : .active }
                 }
             }
         }

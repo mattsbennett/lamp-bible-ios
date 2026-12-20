@@ -76,56 +76,11 @@ struct PlanView: View {
         GeometryReader { geometry in
             NavigationStack(path: $navigator.stack) {
                 mainContent(geometry: geometry)
-                    .task(id: recentRevision) {
-                        guard userSettings != nil else { return }
-                        let loaded = await ContinueCard.recent(keeps: Set(keptIDs))
-                        guard !Task.isCancelled else { return }
-                        recent = loaded
-                    }
-                    .onReceive(NotificationCenter.default.publisher(for: .bookReadingDidChange)) { _ in
-                        recentRevision &+= 1
-                    }
-                    .onReceive(NotificationCenter.default.publisher(for: .writingsDidChange)) { _ in
-                        recentRevision &+= 1
-                    }
-                    .onReceive(NotificationCenter.default.publisher(for: .presentationDecksDidChange)) { _ in
-                        recentRevision &+= 1
-                    }
-                    .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { _ in
-                        recentRevision &+= 1
-                    }
-                    .onChange(of: navigator.presented?.id) {
-                        if navigator.presented == nil { recentRevision &+= 1 }
-                    }
+                    .simultaneousGesture(TapGesture().onEnded { navigator.resetPendingLibrary() },
+                                         isEnabled: navigator.libraryIsUp)
                     .alert("Couldn’t Update Continue", isPresented: keepAlert(inLibrary: false)) {
                         Button("OK", role: .cancel) {}
                     } message: { Text(keepError ?? "") }
-                    .task(id: planViewRefreshId) {
-                        let loaded = await Task.detached(priority: .userInitiated) {
-                            ReadingPlanLibrary.allPlans()
-                        }.value
-                        guard !Task.isCancelled else { return }
-                        plans = loaded
-                        refreshMetaData()
-                    }
-                    .onReceive(NotificationCenter.default.publisher(for: .userDatabaseDidChange)) { _ in
-                        refreshMetaData()
-                    }
-                    .onChange(of: date) {
-                        refreshMetaData()
-                    }
-                    // The counts come from the reader's translation, which can
-                    // arrive after the plan was built, or change under the
-                    // same id; the inputs alone can't see either.
-                    .onReceive(NotificationCenter.default.publisher(for: .translationsDidChange)) { _ in
-                        metaDataInputs = nil
-                        buildingMetaDataInputs = nil
-                        metaDataRetryCount = 0
-                        refreshMetaData()
-                    }
-                    .onReceive(NotificationCenter.default.publisher(for: Notification.Name.NSCalendarDayChanged)) { _ in
-                        date = Date()
-                    }
                     .frame(maxWidth: .infinity)
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
@@ -175,20 +130,75 @@ struct PlanView: View {
                         Text(deckImportError ?? "")
                     }
             }
+            .task(id: recentRevision) {
+                guard userSettings != nil else { return }
+                let loaded = await ContinueCard.recent(keeps: Set(keptIDs))
+                guard !Task.isCancelled else { return }
+                recent = loaded
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .bookReadingDidChange)) { _ in
+                recentRevision &+= 1
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .writingsDidChange)) { _ in
+                recentRevision &+= 1
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .presentationDecksDidChange)) { _ in
+                recentRevision &+= 1
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { _ in
+                recentRevision &+= 1
+            }
+            .onChange(of: navigator.presented?.id) {
+                if navigator.presented == nil { recentRevision &+= 1 }
+            }
+            .task(id: planViewRefreshId) {
+                let loaded = await Task.detached(priority: .userInitiated) {
+                    ReadingPlanLibrary.allPlans()
+                }.value
+                guard !Task.isCancelled else { return }
+                plans = loaded
+                refreshMetaData()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .userDatabaseDidChange)) { _ in
+                refreshMetaData()
+            }
+            .onChange(of: date) {
+                refreshMetaData()
+            }
+            // The counts come from the reader's translation, which can
+            // arrive after the plan was built, or change under the
+            // same id; the inputs alone can't see either.
+            .onReceive(NotificationCenter.default.publisher(for: .translationsDidChange)) { _ in
+                metaDataInputs = nil
+                buildingMetaDataInputs = nil
+                metaDataRetryCount = 0
+                refreshMetaData()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: Notification.Name.NSCalendarDayChanged)) { _ in
+                date = Date()
+            }
             .fullScreenCover(item: $navigator.visibleCover, onDismiss: { recentRevision &+= 1 }) { cover in
                 switch cover {
-                case .book(let id): BookModuleView(moduleId: id)
                 case .deck(let deck): DeckViewerView(entry: deck)
                 }
             }
-            .sheet(isPresented: $navigator.showingLibrary, onDismiss: navigator.libraryDidDismiss) {
-                LibrarySheet(current: .today, strip: strip(inLibrary: true)) { action in
-                    navigator.open(.modules(action))
-                }
-                .onAppear(perform: navigator.libraryDidAppear)
-                .alert("Couldn’t Update Continue", isPresented: keepAlert(inLibrary: true)) {
-                    Button("OK", role: .cancel) {}
-                } message: { Text(keepError ?? "") }
+            .background {
+                let presenter = navigator.libraryPresenter
+                Color.clear
+                    .sheet(isPresented: navigator.libraryBinding(for: presenter), onDismiss: {
+                        if navigator.libraryPresenter == presenter { navigator.libraryDidDismiss() }
+                    }) {
+                        LibrarySheet(current: navigator.currentPlace, strip: strip(inLibrary: true)) { action in
+                            navigator.open(.modules(action))
+                        }
+                        .onAppear {
+                            if navigator.libraryPresenter == presenter { navigator.libraryDidAppear() }
+                        }
+                        .alert("Couldn’t Update Continue", isPresented: keepAlert(inLibrary: true)) {
+                            Button("OK", role: .cancel) {}
+                        } message: { Text(keepError ?? "") }
+                    }
+                    .id(presenter)
             }
         }
     }
@@ -207,6 +217,11 @@ struct PlanView: View {
             .background { PassageObserver(passage: passage) }
         case .search:
             SearchView()
+        case .book(let id, let section, let place):
+            BookModuleView(moduleId: id.string, initialSectionId: section?.string, initialPlace: place,
+                           screenNavigator: navigator)
+        case .writing(let writing):
+            DevotionalView(devotional: writing.linked.devotional, moduleId: writing.linked.moduleId)
         case .books:
             BookLibraryView()
         case .writings:
@@ -233,9 +248,11 @@ struct PlanView: View {
         settingsGeneration &+= 1
         let generation = settingsGeneration
         Task {
-            let (today, ids) = await Task.detached(priority: .userInitiated) {
+            let (today, ids, translation) = await Task.detached(priority: .userInitiated) {
                 let database = UserDatabase.shared
-                return (database.settingsForToday(), Set(database.getCompletedReadings().map { LampExactID($0.id) }))
+                let today = database.settingsForToday()
+                return (today, Set(database.getCompletedReadings().map { LampExactID($0.id) }),
+                        today.settings.readerTranslation)
             }.value
             guard generation == settingsGeneration else { return }
             if userSettings == nil || keptIDs != today.keptIDs {
@@ -243,11 +260,11 @@ struct PlanView: View {
                 recentRevision &+= 1
             }
             completed = ids
-            refreshMetaData(using: today.settings)
+            refreshMetaData(using: today.settings, translation: translation)
         }
     }
 
-    private func refreshMetaData(using settings: UserSettings) {
+    private func refreshMetaData(using settings: UserSettings, translation: String) {
         userSettings = settings
 
         // Metadata is only ever displayed for selected plans, so don't build the
@@ -255,7 +272,7 @@ struct PlanView: View {
         let selectedPlans = plans.filter { settings.isPlanSelected($0.id) }
         let inputs = PlanMetaDataInputs(
             planIds: selectedPlans.map(\.exactID),
-            translationId: settings.readerTranslation,
+            translationId: translation,
             wpm: settings.planWpm,
             date: date
         )
@@ -394,9 +411,9 @@ struct PlanView: View {
                 navigator.open(ReadingsView.reader(at: reading, planID: planID))
             }
         case .book(let id):
-            navigator.openCover(.book(id))
+            navigator.open(.book(LampExactID(id)))
         case .writing(let id):
-            navigator.openWriting(id: id)
+            navigator.openWriting(asScreen: true) { await LinkedWriting.load(id: id) }
         case .deck(let deck):
             navigator.openCover(.deck(deck))
         }

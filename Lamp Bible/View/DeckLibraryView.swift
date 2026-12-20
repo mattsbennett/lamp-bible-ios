@@ -9,8 +9,6 @@ import UniformTypeIdentifiers
 /// published decks onto the device, and a `.lampdeck` opened from Files, Mail,
 /// or AirDrop is kept alongside them.
 struct DeckLibraryView: View {
-    /// Shown over what opened it, with its own way to close; otherwise pushed
-    /// from the home screen's bar, whose stack gives it a back button.
     var inSheet = true
 
     @Environment(\.dismiss) private var dismiss
@@ -54,56 +52,22 @@ struct DeckLibraryView: View {
                     .refreshableBySync { await reload() }
             } else {
                 deckList
-                    .searchable(
-                        text: $query,
-                        placement: .navigationBarDrawer(displayMode: .always),
-                        prompt: "Decks and writings"
-                    )
             }
         }
-        .navigationTitle("Slide Decks")
-        .navigationBarTitleDisplayMode(.large)
-        .toolbar {
-            if inSheet {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Close", systemImage: "xmark") { dismiss() }
-                        .labelStyle(.iconOnly)
-                }
-            }
-            // The remote for a Mac presenting, with the decks it presents,
-            // whether or not this device holds the one shown.
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    showingRemote = true
-                } label: {
-                    // A remote, not a play key: beside the decks' own play
-                    // buttons, a play glyph read as "play this deck".
-                    Image(systemName: "av.remote")
-                }
-                .accessibilityLabel("Presentation Remote")
-            }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if !entries.isEmpty { LampShelfSearch(text: $query, prompt: "Decks and writings") }
+        }
+        .lampScreenHeader("Decks", close: inSheet ? { dismiss() } : nil) {
+            Button("Presentation Remote", systemImage: "av.remote") { showingRemote = true }
             if entries.count > 1 {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        Picker("Sort By", selection: $sort) {
-                            ForEach(LampPresentationShelf.Sort.allCases) { sort in
-                                Text(sort.rawValue).tag(sort)
-                            }
-                        }
-                    } label: {
-                        Label("Sort", systemImage: "arrow.up.arrow.down")
+                Picker("Sort By", selection: $sort) {
+                    ForEach(LampPresentationShelf.Sort.allCases) { sort in
+                        Text(sort.rawValue).tag(sort)
                     }
-                    .accessibilityValue(sort.rawValue)
                 }
+                .pickerStyle(.menu)
             }
-            ToolbarItem(placement: .topBarTrailing) {
-                // An icon like its neighbours: a word among icons read as the
-                // remote's label. The footer's button still says it in words.
-                Button("Import Deck", systemImage: "square.and.arrow.down") {
-                    isImporting = true
-                }
-                .labelStyle(.iconOnly)
-            }
+            Button("Import Deck", systemImage: "square.and.arrow.down") { isImporting = true }
         }
         .background(LampTheme.groupedBackground.ignoresSafeArea())
         // Full screen: the remote is the one thing in use while presenting.

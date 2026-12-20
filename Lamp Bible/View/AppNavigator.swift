@@ -15,22 +15,45 @@ final class AppNavigator {
         private let opening = UUID()
     }
 
+    /// The editor starts from a complete copy. Comparing routes never
+    /// compares its text, attachments or metadata.
+    struct Writing: Hashable {
+        let linked: LinkedWriting
+        private let opening = UUID()
+
+        static func == (lhs: Self, rhs: Self) -> Bool { lhs.opening == rhs.opening }
+        func hash(into hasher: inout Hasher) { hasher.combine(opening) }
+    }
+
     enum Screen: Hashable {
+        case book(LampExactID, section: LampExactID? = nil, place: BookPlaceLink? = nil)
+        indirect case writing(Writing)
         case passage(Passage)
         case search, books, writings, decks, plans, settings
         case modules(ModuleManagerView.Action?)
     }
 
-    /// Continue opens books and decks full screen. A link can arrive over either.
+    /// Decks take over the screen for playback. Links can arrive over them.
     enum Cover: Identifiable {
-        case book(String)
         case deck(PresentationDeckEntry)
 
         var id: String {
             switch self {
-            case .book(let id): ContinueTarget.book(id).id
             case .deck(let entry): ContinueTarget.deck(entry).id
             }
+        }
+    }
+
+    var currentPlace: LampLibraryPlace {
+        switch path.last {
+        case .passage: .reader
+        case .books, .book: .books
+        case .writings, .writing: .writing
+        case .decks: .decks
+        case .plans: .plans
+        case .modules: .modules
+        case .search: .search
+        case .settings, nil: .today
         }
     }
 
@@ -96,6 +119,7 @@ final class AppNavigator {
     // sheet to close before presenting the item or handling a queued import.
     private enum LibraryState { case closed, requested, dismissOnAppearance, showing, closing }
     private var libraryState = LibraryState.closed
+    private(set) var libraryPresenter = UUID()
     var libraryIsUp: Bool { libraryState != .closed }
     var showingLibrary: Bool {
         get { libraryState == .requested || libraryState == .dismissOnAppearance || libraryState == .showing }
@@ -112,13 +136,26 @@ final class AppNavigator {
     }
 
     func libraryTapped() {
-        // The button is still reachable if SwiftUI refused the presentation.
-        // A second tap resets the binding so the next request can fire.
         switch libraryState {
         case .closed: showingLibrary = true
-        case .requested, .dismissOnAppearance: libraryState = .closed
+        case .requested, .dismissOnAppearance: resetPendingLibrary()
         case .showing, .closing: break
         }
+    }
+
+    /// A tap on the uncovered page can release a request SwiftUI refused.
+    /// Retire its presenter so late callbacks cannot close a later sheet.
+    func resetPendingLibrary() {
+        guard libraryState == .requested || libraryState == .dismissOnAppearance else { return }
+        libraryState = .closed
+        libraryPresenter = UUID()
+    }
+
+    func libraryBinding(for presenter: UUID) -> Binding<Bool> {
+        Binding(
+            get: { self.libraryPresenter == presenter && self.showingLibrary },
+            set: { if self.libraryPresenter == presenter { self.showingLibrary = $0 } }
+        )
     }
 
     func libraryDidAppear() {
@@ -167,11 +204,15 @@ final class AppNavigator {
     }
 
     @discardableResult
-    func openWriting(load: @escaping @MainActor () async -> LinkedWriting?) -> Task<Void, Never> {
+    func openWriting(asScreen: Bool = false, load: @escaping @MainActor () async -> LinkedWriting?) -> Task<Void, Never> {
         writingLoad?.cancel()
         let task = Task { [weak self] in
             guard let linked = await load(), !Task.isCancelled else { return }
-            self?.present(.writing(linked))
+            if asScreen {
+                self?.open(.writing(Writing(linked: linked)))
+            } else {
+                self?.present(.writing(linked))
+            }
         }
         writingLoad = task
         return task

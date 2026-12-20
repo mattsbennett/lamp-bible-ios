@@ -33,6 +33,7 @@ struct SettingsView: View {
     }
 
     @Environment(\.dismiss) var dismiss
+    @Environment(AppNavigator.self) private var navigator: AppNavigator?
     @State private var userSettings: UserSettings = UserDatabase.shared.getSettings()
     private let settingsChanged = NotificationCenter.default.publisher(for: .userDatabaseDidChange)
     @Binding var planViewRefreshID: UUID
@@ -186,7 +187,9 @@ struct SettingsView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        // Always pushed onto a stack. A NavigationStack of its own here
+        // would take Today's pushed screen away as it appeared.
+        Group {
             Form {
                 let generator = UINotificationFeedbackGenerator()
 
@@ -689,11 +692,7 @@ struct SettingsView: View {
                     Text("Daily Plan Reminder").lampSectionHeader()
                 }
                 .alert("No reading plans", isPresented: $showingNotificationAlert) {
-                    NavigationLink(destination: PlanPickerView()) {
-                        Button("Go to plans") {
-                            showingNotificationAlert = false
-                        }
-                    }
+                    Button("Go to plans") { navigator?.open(.plans) }
                     Button("Close") {
                         showingNotificationAlert = false
                     }

@@ -61,6 +61,7 @@
 		D7A1C0A62F0B000000000001 /* NewPlanView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7A1C0A52F0B000000000001 /* NewPlanView.swift */; };
 		B82DA2272B450DED00E8AC49 /* PlanInfoSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B82DA2262B450DED00E8AC49 /* PlanInfoSheet.swift */; };
 		CB1AD18222BB4F29A439F228 /* AppNavigator.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB1AD18122BB4F29A439F228 /* AppNavigator.swift */; };
+		CB8CD18222BB4F29A439F228 /* LampScreenHeader.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB8CD18122BB4F29A439F228 /* LampScreenHeader.swift */; };
 		CB1AD18822BB4F29A439F228 /* ContinueStrip.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB1AD18722BB4F29A439F228 /* ContinueStrip.swift */; };
 		CB1AD18622BB4F29A439F228 /* LibrarySheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB1AD18522BB4F29A439F228 /* LibrarySheet.swift */; };
 		B84968D42AF72D5F00955089 /* PlanView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B84968D32AF72D5F00955089 /* PlanView.swift */; };
@@ -195,6 +196,7 @@
 		C1A1000B2FE1000000000001 /* PresentationDeckSyncTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A100182FE1000000000001 /* PresentationDeckSyncTests.swift */; };
 		C1A1000C2FE1000000000002 /* SearchQueryGrammarTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A100192FE1000000000002 /* SearchQueryGrammarTests.swift */; };
 		CB1AD18422BB4F29A439F228 /* AppNavigatorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB1AD18322BB4F29A439F228 /* AppNavigatorTests.swift */; };
+		CB8CD18422BB4F29A439F228 /* LampScreenHeaderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB8CD18322BB4F29A439F228 /* LampScreenHeaderTests.swift */; };
 		CB1AD18A22BB4F29A439F228 /* LibraryNavigationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB1AD18922BB4F29A439F228 /* LibraryNavigationTests.swift */; };
 		C1A1000D2FE1000000000003 /* XcodeProjectSourcesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A1001A2FE1000000000003 /* XcodeProjectSourcesTests.swift */; };
 		C1A1000E2FE1000000000003 /* DevotionalAuthoredMarkdownTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A1001B2FE1000000000003 /* DevotionalAuthoredMarkdownTests.swift */; };
@@ -332,6 +334,7 @@
 		D7A1C0A52F0B000000000001 /* NewPlanView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NewPlanView.swift; sourceTree = "<group>"; };
 		B82DA2262B450DED00E8AC49 /* PlanInfoSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlanInfoSheet.swift; sourceTree = "<group>"; };
 		CB1AD18122BB4F29A439F228 /* AppNavigator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppNavigator.swift; sourceTree = "<group>"; };
+		CB8CD18122BB4F29A439F228 /* LampScreenHeader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LampScreenHeader.swift; sourceTree = "<group>"; };
 		CB1AD18722BB4F29A439F228 /* ContinueStrip.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContinueStrip.swift; sourceTree = "<group>"; };
 		CB1AD18522BB4F29A439F228 /* LibrarySheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibrarySheet.swift; sourceTree = "<group>"; };
 		B84968D32AF72D5F00955089 /* PlanView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlanView.swift; sourceTree = "<group>"; };
@@ -470,6 +473,7 @@
 		C1A100182FE1000000000001 /* PresentationDeckSyncTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PresentationDeckSyncTests.swift; sourceTree = "<group>"; };
 		C1A100192FE1000000000002 /* SearchQueryGrammarTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SearchQueryGrammarTests.swift; sourceTree = "<group>"; };
 		CB1AD18322BB4F29A439F228 /* AppNavigatorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppNavigatorTests.swift; sourceTree = "<group>"; };
+		CB8CD18322BB4F29A439F228 /* LampScreenHeaderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LampScreenHeaderTests.swift; sourceTree = "<group>"; };
 		CB1AD18922BB4F29A439F228 /* LibraryNavigationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryNavigationTests.swift; sourceTree = "<group>"; };
 		C1A1001A2FE1000000000003 /* XcodeProjectSourcesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = XcodeProjectSourcesTests.swift; sourceTree = "<group>"; };
 		C1A1001B2FE1000000000003 /* DevotionalAuthoredMarkdownTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevotionalAuthoredMarkdownTests.swift; sourceTree = "<group>"; };
@@ -714,6 +718,7 @@
 				B82DA2242B450C3200E8AC49 /* PlanPickerView.swift */,
 				D7A1C0A52F0B000000000001 /* NewPlanView.swift */,
 				CB1AD18122BB4F29A439F228 /* AppNavigator.swift */,
+				CB8CD18122BB4F29A439F228 /* LampScreenHeader.swift */,
 				CB1AD18722BB4F29A439F228 /* ContinueStrip.swift */,
 				CB1AD18522BB4F29A439F228 /* LibrarySheet.swift */,
 				B84968D32AF72D5F00955089 /* PlanView.swift */,
@@ -853,6 +858,7 @@
 				C1A100192FE1000000000002 /* SearchQueryGrammarTests.swift */,
 				B0B067A32FE0000000000001 /* BookTableFramesTests.swift */,
 				CB1AD18322BB4F29A439F228 /* AppNavigatorTests.swift */,
+				CB8CD18322BB4F29A439F228 /* LampScreenHeaderTests.swift */,
 				CB1AD18922BB4F29A439F228 /* LibraryNavigationTests.swift */,
 				C1A1001A2FE1000000000003 /* XcodeProjectSourcesTests.swift */,
 				5B7E00032FE5000000000001 /* BookTextStylerTests.swift */,
@@ -1178,6 +1184,7 @@
 				B89229572F05FE2100A58F81 /* ModuleManagerView.swift in Sources */,
 				80795CED3EF8DE8F3904D038 /* TranslationImportView.swift in Sources */,
 				CB1AD18222BB4F29A439F228 /* AppNavigator.swift in Sources */,
+				CB8CD18222BB4F29A439F228 /* LampScreenHeader.swift in Sources */,
 				CB1AD18822BB4F29A439F228 /* ContinueStrip.swift in Sources */,
 				CB1AD18622BB4F29A439F228 /* LibrarySheet.swift in Sources */,
 				B84968D42AF72D5F00955089 /* PlanView.swift in Sources */,
@@ -1266,6 +1273,7 @@
 				C1A1000C2FE1000000000002 /* SearchQueryGrammarTests.swift in Sources */,
 				B0B067A42FE0000000000001 /* BookTableFramesTests.swift in Sources */,
 				CB1AD18422BB4F29A439F228 /* AppNavigatorTests.swift in Sources */,
+				CB8CD18422BB4F29A439F228 /* LampScreenHeaderTests.swift in Sources */,
 				CB1AD18A22BB4F29A439F228 /* LibraryNavigationTests.swift in Sources */,
 				C1A1000D2FE1000000000003 /* XcodeProjectSourcesTests.swift in Sources */,
 				5B7E00042FE5000000000001 /* BookTextStylerTests.swift in Sources */,

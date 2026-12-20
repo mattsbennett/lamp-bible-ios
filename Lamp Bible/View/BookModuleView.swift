@@ -15,7 +15,7 @@ struct BookLibraryView: View {
     @AppStorage("books.grouping") private var grouping: Grouping = .genre
     @State private var positions: [LampExactID: LampBookReadingPosition] = [:]
     @State private var sectionTitles: [LampExactID: String] = [:]
-    @State private var selectedBook: BookLibraryItem?
+    @Environment(AppNavigator.self) private var navigator
     @State private var searchText = ""
     @State private var showingImporter = false
     @State private var isImporting = false
@@ -83,7 +83,7 @@ struct BookLibraryView: View {
                         positions: positions,
                         sectionTitles: sectionTitles,
                         isImporting: isImporting,
-                        onSelect: { selectedBook = $0 },
+                        onSelect: { navigator.open(.book(LampExactID($0.book.id))) },
                         onImport: { showingImporter = true }
                     )
                     .equatable()
@@ -94,27 +94,18 @@ struct BookLibraryView: View {
                 .refreshableBySync { await loadBooks() }
             }
         }
-        .navigationTitle("Books")
-        .navigationBarTitleDisplayMode(.large)
-        .searchable(text: $searchText, prompt: "Title, author, or tag")
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Menu {
-                    Picker("Group By", selection: $grouping) {
-                        Text("Genre").tag(Grouping.genre)
-                        Text("None").tag(Grouping.none)
-                    }
-                } label: {
-                    Label("Group By", systemImage: "rectangle.3.group")
-                }
-                .disabled(books.isEmpty)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            LampShelfSearch(text: $searchText, prompt: "Title, author, or tag")
+        }
+        .lampScreenHeader("Books") {
+            Picker("Group By", selection: $grouping) {
+                Text("Genre").tag(Grouping.genre)
+                Text("None").tag(Grouping.none)
             }
-            ToolbarItem(placement: .topBarTrailing) {
-                Button("Import Book", systemImage: "square.and.arrow.down") {
-                    showingImporter = true
-                }
+            .pickerStyle(.menu)
+            .disabled(books.isEmpty)
+            Button("Import Book", systemImage: "square.and.arrow.down") { showingImporter = true }
                 .disabled(isImporting)
-            }
         }
         .overlay {
             if isImporting {
@@ -122,11 +113,6 @@ struct BookLibraryView: View {
                     .padding()
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
             }
-        }
-        // Full screen rather than a sheet: at the top of a section, a sheet
-        // takes pulling the text down as a request to close the book.
-        .fullScreenCover(item: $selectedBook, onDismiss: { Task { await loadPositions() } }) { item in
-            BookModuleView(moduleId: item.book.id)
         }
         .fileImporter(
             isPresented: $showingImporter,
@@ -483,6 +469,7 @@ private struct BookShelves: View, Equatable {
         } label: {
             BookLibraryRow(item: item, position: positions[item.id], sectionTitle: sectionTitles[item.id])
         }
+        .accessibilityIdentifier("lamp.books.item")
         .buttonStyle(BookCoverButtonStyle())
     }
 }
@@ -727,6 +714,8 @@ struct BookModuleView: View {
     /// A place a link in another book opened this one at: a section by its
     /// declared ID, and a block in it by its block id.
     var initialPlace: BookPlaceLink? = nil
+    /// A book opened inside a preview keeps that preview's own stack.
+    var screenNavigator: AppNavigator? = nil
 
     @Environment(\.dismiss) private var dismiss
     @AppStorage(BookTextStyle.fontSizeKey) private var fontSize = LampTextScale.bookText.defaultValue
@@ -806,33 +795,25 @@ struct BookModuleView: View {
     @State private var referenceGeneration = 0
     private var translationID: String { references.held(references.preferred) }
 
-    var body: some View {
-        NavigationStack(path: $navigationPath) {
-            Group {
-                if let loadError {
-                    ContentUnavailableView(
-                        "Unable to Open Book",
-                        systemImage: "book.closed",
-                        description: Text(loadError)
+    @ViewBuilder private var bookStack: some View {
+        if screenNavigator != nil {
+            page
+        } else {
+            NavigationStack(path: $navigationPath) {
+                page.navigationDestination(for: BookScriptureDestination.self) { destination in
+                    SplitReaderView(
+                        date: $readerDate,
+                        initialVerseId: destination.reference,
+                        initialTranslationId: destination.translationID.map(references.held)
                     )
-                } else if let book, LampExactID.same(book.id, moduleId), let section = selectedSection,
-                          let document, LampExactID.same(document.sectionID, section.id) {
-                    reader(book: book, section: section, document: document)
-                } else {
-                    ProgressView()
+                    .environment(nil as AppNavigator?)
                 }
             }
-            .navigationTitle(book?.title ?? "Book")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { readerToolbar }
-            .navigationDestination(for: BookScriptureDestination.self) { destination in
-                SplitReaderView(
-                    date: $readerDate,
-                    initialVerseId: destination.reference,
-                    initialTranslationId: destination.translationID.map(references.held)
-                )
-            }
         }
+    }
+
+    var body: some View {
+        bookStack
         .sheet(isPresented: $showingContents) {
             if let book {
                 BookContentsView(
@@ -881,7 +862,6 @@ struct BookModuleView: View {
         .sheet(item: $linkPage) { page in
             CommentaryLinkSheet(root: page, translationID: translationID) { openReader(at: $0) }
         }
-        // As the library opens a book, so closing it comes back here.
         .fullScreenCover(item: $linkedBook) { linked in
             BookModuleView(moduleId: linked.moduleID, initialPlace: linked.place)
         }
@@ -904,7 +884,7 @@ struct BookModuleView: View {
                 namedByLamp: true
             )
         }
-        .background { LinkedSheetHost() }
+        .background { if screenNavigator == nil { LinkedSheetHost() } }
         .task(id: LampExactID(moduleId)) { await loadBook() }
         .onReceive(NotificationCenter.default.publisher(for: .translationsDidChange)) { _ in
             referenceGeneration &+= 1
@@ -1035,47 +1015,43 @@ struct BookModuleView: View {
         }
     }
 
-    @ToolbarContentBuilder
-    private var readerToolbar: some ToolbarContent {
-        // The book's name is the page's running head, so the bar carries
-        // only its buttons rather than a title squeezed between them.
-        ToolbarItem(placement: .principal) {
-            Color.clear
-                .frame(width: 1, height: 1)
-                .accessibilityHidden(true)
-        }
-        ToolbarItem(placement: .cancellationAction) {
-            // A glyph, as the verse preview's is: with three buttons beside
-            // it, a worded one left the book's title cut short.
-            Button("Close", systemImage: "xmark") { dismiss() }
-                .labelStyle(.iconOnly)
-        }
-        ToolbarItemGroup(placement: .topBarTrailing) {
-            Button("Text Settings", systemImage: "textformat.size") {
-                showingTextSettings = true
-            }
-            .labelStyle(.iconOnly)
-            .popover(isPresented: $showingTextSettings) {
-                BookTextSettingsView(
-                    fontSize: $fontSize,
-                    lineSpacing: $lineSpacing,
-                    typeface: $typeface
+    private var page: some View {
+        Group {
+            if let loadError {
+                ContentUnavailableView(
+                    "Unable to Open Book",
+                    systemImage: "book.closed",
+                    description: Text(loadError)
                 )
-                .presentationCompactAdaptation(.popover)
+            } else if let book, LampExactID.same(book.id, moduleId), let section = selectedSection,
+                      let document, LampExactID.same(document.sectionID, section.id) {
+                reader(book: book, section: section, document: document)
+            } else {
+                ProgressView()
             }
-            Button(
-                isBookmarked ? "Remove Bookmark" : "Bookmark Section",
-                systemImage: isBookmarked ? "bookmark.fill" : "bookmark"
-            ) {
-                guard let selectedSectionId else { return }
-                BookReadingState.store().toggleBookmark(sectionID: selectedSectionId, for: moduleId)
-                bookmarkIDs = BookReadingState.store().bookmarkIDs(for: moduleId)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .lampScreenBar {
+            LampScreenHeader(close: screenNavigator == nil ? { dismiss() } : nil) {
+                LampHeaderTitle(book?.title ?? "Book")
+            } actions: {
+                LampHeaderMore {
+                    Button("Text Settings", systemImage: "textformat.size") { showingTextSettings = true }
+                    Button(isBookmarked ? "Remove Bookmark" : "Bookmark Section",
+                           systemImage: isBookmarked ? "bookmark.fill" : "bookmark") {
+                        guard let selectedSectionId else { return }
+                        BookReadingState.store().toggleBookmark(sectionID: selectedSectionId, for: moduleId)
+                        bookmarkIDs = BookReadingState.store().bookmarkIDs(for: moduleId)
+                    }
+                    .disabled(selectedSectionId == nil)
+                    Button("Contents", systemImage: "list.bullet") { showingContents = true }
+                        .disabled(book == nil)
+                }
+                .popover(isPresented: $showingTextSettings) {
+                    BookTextSettingsView(fontSize: $fontSize, lineSpacing: $lineSpacing, typeface: $typeface)
+                        .presentationCompactAdaptation(.popover)
+                }
             }
-            .labelStyle(.iconOnly)
-            .disabled(selectedSectionId == nil)
-            Button("Contents", systemImage: "list.bullet") { showingContents = true }
-                .labelStyle(.iconOnly)
-                .disabled(book == nil)
         }
     }
 
@@ -1173,7 +1149,11 @@ struct BookModuleView: View {
     }
 
     private func openReader(at verseID: Int) {
-        navigationPath.append(BookScriptureDestination(reference: verseID, translationID: nil))
+        if let screenNavigator {
+            screenNavigator.open(.passage(.init(verseID: verseID)))
+        } else {
+            navigationPath.append(BookScriptureDestination(reference: verseID, translationID: nil))
+        }
     }
 
     // MARK: Links
@@ -1198,8 +1178,7 @@ struct BookModuleView: View {
         case .strongs(let key):
             selectedStrongs = BookStrongsDestination(key: key)
         case .writing, .nothing:
-            // A book can't name one reader's own writing; and the app's sheet
-            // couldn't show over the book anyway.
+            // A book can't name one reader's own writing.
             break
         case .web:
             return .systemAction
@@ -1209,13 +1188,18 @@ struct BookModuleView: View {
 
     /// Opens a place a link names: a section of this book, at a block if it
     /// names one (at the section's top if the block isn't there), or another
-    /// book, over this one. A book or section that isn't here is said to be
+    /// book. A book or section that isn't here is said to be
     /// missing, rather than the link opening somewhere else or nothing.
     private func openPlace(_ place: BookPlaceLink) {
         if BookPlaces.otherBook(of: place, from: moduleId) != nil {
             places.books.open(place) { opening in
                 switch opening {
-                case .book(let linked): linkedBook = linked
+                case .book(let linked):
+                    if let screenNavigator {
+                        screenNavigator.open(.book(LampExactID(linked.moduleID), place: linked.place))
+                    } else {
+                        linkedBook = linked
+                    }
                 case .alert(let alert): placeAlert = alert
                 }
             }

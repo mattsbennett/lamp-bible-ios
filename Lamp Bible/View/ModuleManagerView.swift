@@ -675,7 +675,9 @@ struct ModuleManagerView: View {
     var body: some View {
         let sections = library.sections(type: selectedType, source: selectedSource)
         let batch = selection?.batch(in: sections)
-        NavigationStack {
+        // Always pushed onto a stack. A NavigationStack of its own here
+        // would take the pushed screen away as it appeared.
+        Group {
             VStack(spacing: 0) {
                 // Filter controls in one row: where from (a menu), then what kind.
                 VStack(spacing: 10) {

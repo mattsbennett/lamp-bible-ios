@@ -171,6 +171,19 @@ final class LibraryNavigationTests: XCTestCase {
     }
 
     @MainActor
+    func testReadingChangedBetweenMergeAndExportMustBePublished() {
+        let settings = UserSettings()
+        let sync = UserSettingsSyncManager.shared
+        let merge = UserSettingsSyncManager.MergeResult(
+            remoteSettings: settings, needsPublish: false, readingIDs: ["a", "b"]
+        )
+        XCTAssertFalse(sync.shouldPublish(settings, readingIDs: ["b", "a"], after: merge))
+        XCTAssertTrue(sync.shouldPublish(settings, readingIDs: ["a", "b", "c"], after: merge))
+        XCTAssertTrue(sync.shouldPublish(settings, readingIDs: ["b"], after: merge))
+        XCTAssertTrue(sync.shouldPublish(settings, readingIDs: ["a", "c"], after: merge))
+    }
+
+    @MainActor
     func testKeepEditBetweenMergeAndExportMustBePublished() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -183,11 +196,11 @@ final class LibraryNavigationTests: XCTestCase {
         let merge = try sync.mergeRemoteRows(
             remote, readings: [], base: .init(source: "test", token: nil, readingIDs: [], settings: old), into: db
         )
-        XCTAssertFalse(sync.shouldPublish(try db.syncSnapshot().settings, after: merge))
+        XCTAssertFalse(sync.shouldPublish(try db.syncSnapshot().settings, readingIDs: [], after: merge))
         try db.setKept(true, id: "decks")
         let outgoing = try db.syncSnapshot().settings
         XCTAssertEqual(outgoing.continueKeeps, "books,decks")
-        XCTAssertTrue(sync.shouldPublish(outgoing, after: merge))
+        XCTAssertTrue(sync.shouldPublish(outgoing, readingIDs: [], after: merge))
     }
 
     @MainActor
@@ -285,6 +298,25 @@ final class LibraryNavigationTests: XCTestCase {
     }
 
     @MainActor
+    func testTodayTapRetiresOnlyAPendingLibraryRequest() {
+        let nav = AppNavigator()
+        nav.libraryTapped()
+        let refused = nav.libraryPresenter
+        let old = nav.libraryBinding(for: refused)
+        XCTAssertTrue(old.wrappedValue)
+        nav.resetPendingLibrary()
+        XCTAssertFalse(nav.libraryIsUp)
+        XCTAssertNotEqual(nav.libraryPresenter, refused)
+        nav.libraryTapped()
+        XCTAssertFalse(old.wrappedValue)
+        old.wrappedValue = false
+        XCTAssertTrue(nav.showingLibrary)
+        nav.libraryDidAppear()
+        nav.resetPendingLibrary()
+        XCTAssertTrue(nav.showingLibrary)
+    }
+
+    @MainActor
     func testSecondLibraryTapResetsARefusedRequest() {
         let navigator = AppNavigator()
         navigator.libraryTapped()
@@ -294,7 +326,8 @@ final class LibraryNavigationTests: XCTestCase {
         navigator.libraryTapped()
         XCTAssertTrue(navigator.showingLibrary)
         navigator.libraryDidAppear()
-        navigator.openCover(.book("book"))
+        let deck = PresentationDeckEntry(deck: .starter(), origin: .imported, modifiedAt: nil)
+        navigator.openCover(.deck(deck))
         XCTAssertNil(navigator.visibleCover)
         navigator.libraryDidDismiss()
         XCTAssertNotNil(navigator.visibleCover)
