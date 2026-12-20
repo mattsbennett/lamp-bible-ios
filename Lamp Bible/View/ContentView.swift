@@ -193,6 +193,7 @@ struct ContentView: View {
                 askToReplace(question)
                 return
             case .finished(let summary):
+                deepLinkManager.moduleImportsFinished.send()
                 announceImport(summary)
                 await offerDropFolderImport()
                 return
@@ -201,6 +202,15 @@ struct ContentView: View {
     }
 
     private func readImport(_ url: URL) async -> ModuleImportQueue<HeldModuleImport>.Outcome {
+        if LampModuleBundle.isBundle(url) {
+            do {
+                let bundle = try await ModuleBundleImport.unpack(url)
+                return .unpacked(bundle.members, keeping: bundle, note: bundle.note)
+            } catch {
+                return .failed(error.localizedDescription)
+            }
+        }
+
         let accessing = url.startAccessingSecurityScopedResource()
         var shouldReleaseAccess = accessing
         defer { if shouldReleaseAccess { url.stopAccessingSecurityScopedResource() } }
@@ -422,6 +432,7 @@ struct ModuleImportQueue<Held> {
     }
 
     enum Outcome {
+        case unpacked([URL], keeping: AnyObject, note: String?)
         case imported(String?, type: String, media: LampModuleMediaReport)
         case replaced(String, type: String, media: LampModuleMediaReport)
         case duplicate(String, Held)
@@ -433,6 +444,9 @@ struct ModuleImportQueue<Held> {
 
     private var files: [(url: URL, ready: Bool)] = []
     private var cursor = 0
+    // Drain the current bundle without shifting any reserved file index.
+    private var members: ArraySlice<URL> = []
+    private var keepers: [AnyObject] = []
     private var inFlight: URL?
     private var writing: URL?
     private var duplicates: [(url: URL, name: String, file: Held)] = []
@@ -469,6 +483,10 @@ struct ModuleImportQueue<Held> {
             inFlight = duplicate.url
             return .replace(duplicate.file, name: duplicate.name)
         }
+        if let member = members.popFirst() {
+            inFlight = member
+            return .read(member)
+        }
         if cursor < files.count {
             let file = files[cursor]
             guard file.ready else { return nil }
@@ -499,6 +517,10 @@ struct ModuleImportQueue<Held> {
     mutating func record(_ outcome: Outcome) {
         guard let url = inFlight else { return }
         switch outcome {
+        case .unpacked(let urls, let keeper, let note):
+            members = urls[...]
+            keepers.append(keeper)
+            if let note { summary.note(note) }
         case .imported(let name, let type, let media):
             summary.add(name: name, type: type, replaced: false, media: media)
         case .replaced(let name, let type, let media):
@@ -539,7 +561,7 @@ struct ModuleImportSummary {
     private var updated = 0
     private var writings = 0
     private var destination: String?
-    private var failures: [String] = []
+    private var issues: [String] = []
     private(set) var media = ImportMediaTotals()
     private var singleTitle = ""
     private var singleMessage = ""
@@ -560,11 +582,14 @@ struct ModuleImportSummary {
     }
 
     mutating func fail(file: URL, reason: String) {
-        let line = "Couldn't import “\(file.lastPathComponent)”: \(reason)"
-        failures.append(line.split(whereSeparator: \.isNewline).joined(separator: " "))
+        note("Couldn't import “\(file.lastPathComponent)”: \(reason)")
     }
 
-    var failureMessage: String? { failures.isEmpty ? nil : failures.joined(separator: "\n") }
+    mutating func note(_ line: String) {
+        issues.append(line.split(whereSeparator: \.isNewline).joined(separator: " "))
+    }
+
+    var failureMessage: String? { issues.isEmpty ? nil : issues.joined(separator: "\n") }
 
     var confirmation: (title: String, message: String?)? {
         let writing = writings == 1 ? "Writing imported" : "\(writings) writings imported"

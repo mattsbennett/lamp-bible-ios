@@ -5,7 +5,9 @@
 //  Created by Matthew Bennett on 2023-10-14.
 //
 
+import Combine
 import LampCore
+import LampModuleKit
 import os
 import SwiftUI
 import UserNotifications
@@ -36,6 +38,7 @@ class DeepLinkManager: ObservableObject {
     // wake the view. The import itself drives the queue until it must wait.
     var moduleImports = ModuleImportQueue<HeldModuleImport>()
     @Published private(set) var moduleFileDelivery = 0
+    let moduleImportsFinished = PassthroughSubject<Void, Never>()
     @Published var pendingDeckImportURL: URL? = nil
     /// A writing a lampbible://writing link asked for.
     @Published var pendingWritingID: String? = nil
@@ -93,8 +96,8 @@ class DeepLinkManager: ObservableObject {
         catch { return id }
     }
 
-    private static func isModuleFile(_ url: URL) -> Bool {
-        url.isFileURL && ["lamp", "json"].contains(url.pathExtension.lowercased())
+    static func isModuleFile(_ url: URL) -> Bool {
+        LampModuleBundle.isBundle(url) || (url.isFileURL && ["lamp", "json"].contains(url.pathExtension.lowercased()))
     }
 
     /// Reserve the file's place before the staggered callbacks start. A

@@ -1008,4 +1008,8 @@ extension UTType {
     static var lampFile: UTType {
         UTType(exportedAs: "com.neus.lamp-bible.lamp", conformingTo: .data)
     }
+
+    static var lampBundle: UTType {
+        UTType(exportedAs: LampModuleBundle.typeIdentifier, conformingTo: .data)
+    }
 }

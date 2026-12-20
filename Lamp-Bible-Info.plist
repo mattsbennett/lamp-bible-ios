@@ -54,6 +54,18 @@
 		</dict>
 		<dict>
 			<key>CFBundleTypeName</key>
+			<string>Lamp Module Bundle</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.neus.lamp-bible.lampbundle</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
 			<string>Lamp Presentation Deck</string>
 			<key>CFBundleTypeRole</key>
 			<string>Viewer</string>
@@ -101,6 +113,26 @@
 				</array>
 				<key>public.mime-type</key>
 				<string>application/x-lamp-bible</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+				<string>public.content</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Lamp Module Bundle</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.neus.lamp-bible.lampbundle</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>lampbundle</string>
+				</array>
+				<key>public.mime-type</key>
+				<string>application/vnd.lamp-bible.bundle</string>
 			</dict>
 		</dict>
 		<dict>

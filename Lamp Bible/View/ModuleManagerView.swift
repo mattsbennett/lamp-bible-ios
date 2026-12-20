@@ -744,6 +744,9 @@ struct ModuleManagerView: View {
             .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { _ in
                 Task { await loadModules() }
             }
+            .onReceive(DeepLinkManager.shared.moduleImportsFinished) {
+                Task { await loadModules() }
+            }
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase == .active {
                     // Refresh modules when app becomes active (catches external imports)
@@ -824,7 +827,7 @@ struct ModuleManagerView: View {
             // of books; the importer says what it can't read.
             .fileImporter(
                 isPresented: $showingLampImporter,
-                allowedContentTypes: importingBible ? [.folder, .data] : [.lampFile, .json],
+                allowedContentTypes: importingBible ? [.folder, .data] : [.lampFile, .lampBundle, .json],
                 allowsMultipleSelection: false
             ) { result in
                 if importingBible {
@@ -975,6 +978,10 @@ struct ModuleManagerView: View {
         switch result {
         case .success(let urls):
             guard let url = urls.first else { return }
+            if LampModuleBundle.isBundle(url) {
+                DeepLinkManager.shared.handleURL(url)
+                return
+            }
 
             Task {
                 do {
@@ -3389,7 +3396,7 @@ struct ImportModuleSheet: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Import .lamp Module")
                                     .foregroundStyle(.primary)
-                                Text("Import a Lamp Bible module package")
+                                Text("Import a .lamp file or a .lampbundle of modules")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }

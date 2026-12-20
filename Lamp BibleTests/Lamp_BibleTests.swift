@@ -7,6 +7,7 @@
 
 import XCTest
 import SwiftUI
+import UniformTypeIdentifiers
 import WebKit
 import Security
 import CryptoKit
@@ -22805,10 +22806,118 @@ final class NoteSaveStampTests: XCTestCase {
     }
 }
 
+final class ModuleBundleImportTests: XCTestCase {
+    private let root = URL(fileURLWithPath: "/tmp", isDirectory: true)
+        .appendingPathComponent(UUID().uuidString, isDirectory: true)
+    private var bundleURL: URL { root.appendingPathComponent("Books.lampbundle") }
+
+    override func setUpWithError() throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        addTeardownBlock { [root] in try FileManager.default.removeItem(at: root) }
+    }
+
+    func testMembersInstallByContentsAndLeaveWithTheirKeeper() async throws {
+        let modules: [(kind: ModuleType, id: String, title: String)] = [
+            (.book, "guide", "B"), (.dictionary, "words", "D")
+        ]
+        let members = try modules.map { module in
+            let source = try XCTUnwrap(CompiledModuleLandingTests.minimalSource(module.kind, id: module.id))
+            let file = root.appendingPathComponent("\(module.id).lamp")
+            _ = try LampModuleCompiler().compile(
+                data: Data(source.utf8), sourceFilename: "\(module.id).json", destinationURL: file
+            )
+            return (file: file, name: "renamed-\(module.id).lamp")
+        }
+        try LampModuleBundle.write(members, to: bundleURL)
+
+        // A private database never publishes an import.
+        let database = try ModuleDatabase(at: root.appendingPathComponent("usermodules.db"))
+        guard !database.isAppDatabase else { return XCTFail("Expected a private library") }
+        let manager = ModuleSyncManager(database: database)
+        await manager.initialConflictLoad?.value
+        var keeper: ModuleBundleImport? = try await ModuleBundleImport.unpack(bundleURL, in: root)
+        let files = try XCTUnwrap(keeper?.members)
+        XCTAssertEqual(files.map(\.lastPathComponent), members.map(\.name))
+        let folder = try XCTUnwrap(files.first).deletingLastPathComponent().deletingLastPathComponent()
+        XCTAssertTrue(folder.lastPathComponent.hasPrefix("lamp-bundle-"))
+        XCTAssertTrue(TemporaryFileSweeper.isLeftover(named: folder.lastPathComponent))
+        for (file, module) in zip(files, modules) {
+            let document = try await ModuleSyncManager.readDocument(at: file)
+            XCTAssertEqual(document.id, module.id)
+            XCTAssertEqual(document.type, module.kind)
+            try await manager.importDocument(document)
+            let installed = await manager.existingModuleName(of: document)
+            XCTAssertEqual(installed, module.title)
+        }
+        XCTAssertNil(keeper?.note)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.path))
+        keeper = nil
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+    }
+
+    func testTruncatedBundleUsesCoreErrorAndLeavesNothing() async throws {
+        let file = root.appendingPathComponent("one.lamp")
+        try Data([1]).write(to: file)
+        try LampModuleBundle.write([(file, "one.lamp")], to: bundleURL)
+        let bytes = try Data(contentsOf: bundleURL)
+        try bytes.dropLast().write(to: bundleURL)
+        do {
+            _ = try await ModuleBundleImport.unpack(bundleURL, in: root)
+            XCTFail("Opened a truncated bundle")
+        } catch {
+            XCTAssertEqual(error as? LampModuleBundle.ReadError, .damaged)
+            XCTAssertEqual(error.localizedDescription, LampModuleBundle.ReadError.damaged.localizedDescription)
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path).sorted(),
+                       ["Books.lampbundle", "one.lamp"])
+    }
+
+    func testUnknownEntryIsSkippedAndReported() async throws {
+        let file = root.appendingPathComponent("one.lamp")
+        try Data([1]).write(to: file)
+        try LampModuleBundle.write([(file, "one.lamp"), (file, "two.lamp")], to: bundleURL)
+        // Rename both headers without changing their lengths.
+        var bytes = try Data(contentsOf: bundleURL)
+        while let range = bytes.range(of: Data("two.lamp".utf8)) {
+            bytes.replaceSubrange(range, with: "two.json".utf8)
+        }
+        try bytes.write(to: bundleURL)
+        let bundle = try await ModuleBundleImport.unpack(bundleURL, in: root)
+        XCTAssertEqual(bundle.members.map(\.lastPathComponent), ["one.lamp"])
+        XCTAssertEqual(bundle.note, "1 item needs a newer Lamp")
+    }
+
+    @MainActor func testBundleIsAnIncomingModuleFile() throws {
+        XCTAssertTrue(DeepLinkManager.isModuleFile(bundleURL))
+        XCTAssertTrue(DeepLinkManager.isModuleFile(root.appendingPathComponent("Books.LAMPBUNDLE")))
+        XCTAssertFalse(DeepLinkManager.isModuleFile(try XCTUnwrap(URL(string: "https://example.org/Books.lampbundle"))))
+    }
+
+    func testAppExportsBundleAsContentAndOpensItAsViewer() throws {
+        let info = try XCTUnwrap(Bundle.main.infoDictionary)
+        let identifier = LampModuleBundle.typeIdentifier
+        XCTAssertEqual(UTType.lampBundle.identifier, identifier)
+        let exports = try XCTUnwrap(info["UTExportedTypeDeclarations"] as? [[String: Any]])
+        let type = try XCTUnwrap(exports.first { $0["UTTypeIdentifier"] as? String == identifier })
+        let parents = try XCTUnwrap(type["UTTypeConformsTo"] as? [String])
+        XCTAssertEqual(Set(parents), ["public.data", "public.content"])
+        let tags = try XCTUnwrap(type["UTTypeTagSpecification"] as? [String: Any])
+        XCTAssertEqual(tags["public.filename-extension"] as? [String], [LampModuleBundle.filenameExtension])
+        XCTAssertEqual(tags["public.mime-type"] as? String, "application/vnd.lamp-bible.bundle")
+        let documents = try XCTUnwrap(info["CFBundleDocumentTypes"] as? [[String: Any]])
+        let document = try XCTUnwrap(documents.first {
+            ($0["LSItemContentTypes"] as? [String])?.contains(identifier) == true
+        })
+        XCTAssertEqual(document["CFBundleTypeRole"] as? String, "Viewer")
+        XCTAssertEqual(document["LSHandlerRank"] as? String, "Owner")
+    }
+}
+
 /// The held payload is just a token. No file, installed library or sync
 /// service participates in these tests.
 final class ModuleImportQueueTests: XCTestCase {
     private typealias Queue = ModuleImportQueue<Int>
+    private let bundle = URL(fileURLWithPath: "/Books.lampbundle")
     private let a = URL(fileURLWithPath: "/A.lamp")
     private let b = URL(fileURLWithPath: "/B.json")
     private let c = URL(fileURLWithPath: "/C.lamp")
@@ -22845,6 +22954,150 @@ final class ModuleImportQueueTests: XCTestCase {
         guard case .finished(let result) = queue.next() else { throw MissingAction.expectedSummary }
         XCTAssertNil(queue.next(), "Report the batch just once")
         return result
+    }
+
+    func testMembersTakeTheBundlesPlaceInOrder() throws {
+        queue.enqueue(bundle)
+        queue.enqueue(b)
+        read(bundle)
+        queue.record(.unpacked([c, a], keeping: NSObject(), note: nil))
+        read(c)
+        queue.record(.imported("C", type: "Book", media: .init()))
+        read(a)
+        queue.record(.imported("A", type: "Book", media: .init()))
+        read(b)
+        queue.record(.imported("B", type: "Book", media: .init()))
+        let summary = try finish()
+        XCTAssertEqual(summary.confirmation?.title, "Imported 3 Modules")
+        XCTAssertEqual(summary.confirmation?.message, "C, A, B")
+        XCTAssertNil(summary.failureMessage)
+    }
+
+    func testArrivalDuringUnpackWaitsForEveryMember() throws {
+        queue.enqueue(bundle)
+        read(bundle)
+        queue.enqueue(b)
+        XCTAssertNil(queue.next())
+        queue.record(.unpacked([a, c], keeping: NSObject(), note: nil))
+        read(a)
+        queue.record(.imported("A", type: "Book", media: .init()))
+        read(c)
+        queue.record(.imported("C", type: "Book", media: .init()))
+        read(b)
+        queue.record(.imported("B", type: "Book", media: .init()))
+        XCTAssertEqual(try finish().confirmation?.message, "A, C, B")
+    }
+
+    func testOutOfOrderDeliveriesKeepTheirSlotsAcrossUnpack() throws {
+        let first = queue.reserve(bundle)
+        let second = queue.reserve(b)
+        let third = queue.reserve(a)
+        queue.deliver(first)
+        read(bundle)
+        queue.record(.unpacked([c, a], keeping: NSObject(), note: nil))
+        queue.deliver(third)
+        read(c)
+        queue.record(.imported("C", type: "Book", media: .init()))
+        read(a)
+        queue.record(.imported("A", type: "Book", media: .init()))
+        XCTAssertNil(queue.next())
+        queue.deliver(second)
+        read(b)
+        queue.record(.imported("B", type: "Book", media: .init()))
+        read(a)
+        queue.record(.duplicate("A", 1))
+        XCTAssertEqual(try question().names, ["A"])
+        queue.answer(.keep)
+        XCTAssertEqual(try finish().confirmation?.message, "C, A, B")
+    }
+
+    func testMemberAndFileDuplicatesShareOneQuestion() throws {
+        queue.enqueue(bundle)
+        queue.enqueue(b)
+        read(bundle)
+        queue.record(.unpacked([a, c], keeping: NSObject(), note: nil))
+        read(a)
+        queue.record(.duplicate("A", 1))
+        read(c)
+        queue.record(.duplicate("C", 2))
+        read(b)
+        queue.record(.duplicate("B", 3))
+        XCTAssertEqual(try question().names, ["A", "C", "B"])
+        queue.answer(.replace)
+        for (token, name) in [(1, "A"), (2, "C"), (3, "B")] {
+            replace(token, name)
+            queue.record(.replaced(name, type: "Book", media: .init()))
+        }
+        XCTAssertEqual(try finish().confirmation?.title, "Updated 3 Modules")
+    }
+
+    func testBundleFailureIsOneLineBesideAnImportedMember() throws {
+        queue.enqueue(bundle)
+        queue.enqueue(URL(fileURLWithPath: "/Broken.lampbundle"))
+        read(bundle)
+        queue.record(.unpacked([a], keeping: NSObject(), note: nil))
+        read(a)
+        queue.record(.imported("A", type: "Book", media: .init()))
+        read(URL(fileURLWithPath: "/Broken.lampbundle"))
+        queue.record(.failed(LampModuleBundle.ReadError.damaged.localizedDescription))
+        let summary = try finish()
+        XCTAssertEqual(summary.failureMessage,
+                       "Couldn't import “Broken.lampbundle”: This module bundle is damaged and can't be opened.")
+        XCTAssertEqual(summary.confirmation?.title, "Imported “A”")
+    }
+
+    func testBundleKeepersLiveThroughReplacementAndLeaveAtFinish() throws {
+        final class Keeper {}
+        weak var first: Keeper?
+        weak var second: Keeper?
+        queue.enqueue(bundle)
+        queue.enqueue(bundle)
+        read(bundle)
+        do {
+            let keeper = Keeper()
+            first = keeper
+            queue.record(.unpacked([a], keeping: keeper, note: nil))
+        }
+        read(a)
+        queue.record(.duplicate("A", 1))
+        read(bundle)
+        do {
+            let keeper = Keeper()
+            second = keeper
+            queue.record(.unpacked([c], keeping: keeper, note: nil))
+        }
+        read(c)
+        queue.record(.imported("C", type: "Book", media: .init()))
+        _ = try question()
+        queue.answer(.replace)
+        replace(1, "A")
+        queue.record(.replaced("A", type: "Book", media: .init()))
+        XCTAssertNotNil(first)
+        XCTAssertNotNil(second)
+        let summary = try finish()
+        XCTAssertNil(first)
+        XCTAssertNil(second)
+        XCTAssertEqual(summary.confirmation?.title, "Imported 1, updated 1")
+    }
+
+    func testBundleNoteAppearsOnceEvenWhenAllMembersAreKept() throws {
+        let note = "2 items need a newer Lamp"
+        queue.enqueue(bundle)
+        read(bundle)
+        queue.record(.unpacked([a, c], keeping: NSObject(), note: note))
+        read(a)
+        queue.record(.duplicate("A", 1))
+        read(c)
+        queue.record(.duplicate("C", 2))
+        _ = try question()
+        queue.answer(.keep)
+        let summary = try finish()
+        XCTAssertNil(summary.confirmation)
+        XCTAssertEqual(summary.failureMessage, note)
+        queue.enqueue(b)
+        read(b)
+        queue.record(.imported("B", type: "Book", media: .init()))
+        XCTAssertNil(try finish().failureMessage)
     }
 
     func testFIFOIncludesMidReadArrivalsAndRepeatedURLs() throws {
