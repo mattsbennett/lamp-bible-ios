@@ -48,6 +48,9 @@ final class Lamp_BibleUITests: XCTestCase {
         let chooseEntry = app.buttons["Choose…"].firstMatch
         XCTAssertTrue(chooseEntry.waitForExistence(timeout: 5))
         chooseEntry.tap()
+        let dictionaries = app.buttons["Dictionaries & Lexicons"].firstMatch
+        XCTAssertTrue(dictionaries.waitForExistence(timeout: 5))
+        dictionaries.tap()
         choose("Strong's Greek", in: app)
         let entry = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@",
                                                       "lamp.dictionary.entry.strongs_greek.")).firstMatch
@@ -66,6 +69,65 @@ final class Lamp_BibleUITests: XCTestCase {
     }
 
     #if DEBUG && targetEnvironment(simulator)
+    @MainActor
+    func testMoreOmitsChatWithAIOff() {
+        let study = StudyReaderUI()
+        study.launch()
+        study.openMore()
+        XCTAssertFalse(study.app.buttons["Chat"].exists)
+        study.tap("Study Tools")
+        let notes = study.app.buttons.matching(NSPredicate(format: "label ENDSWITH %@", "Notes")).firstMatch
+        XCTAssertTrue(notes.waitForExistence(timeout: 5))
+        XCTAssertFalse(study.app.buttons["Chat"].exists)
+        XCTAssertFalse(study.app.buttons["My Writing"].exists)
+        XCTAssertFalse(study.app.buttons["Writing"].exists)
+    }
+
+    @MainActor
+    func testMoreChatCoversAndReturnsToScrolledPin() {
+        let study = StudyReaderUI()
+        study.launch(ai: true)
+        study.openNote()
+        study.pinEden()
+        study.scrollPinToEnd()
+        let link = study.app.links["Explore the rivers"].firstMatch
+        XCTAssertTrue(link.wait(for: \.isHittable, toEqual: true, timeout: 8))
+        let before = link.frame.midY
+        study.openMore()
+        study.tap("Chat")
+        let back = study.app.buttons["lamp.study.chatBack"].firstMatch
+        XCTAssertTrue(back.wait(for: \.label, toEqual: "Back to Eden", timeout: 8))
+        XCTAssertFalse(link.exists && link.isHittable)
+        back.tap()
+        XCTAssertTrue(link.wait(for: \.isHittable, toEqual: true, timeout: 10))
+        XCTAssertEqual(link.frame.midY, before, accuracy: 3)
+    }
+
+    @MainActor
+    func testChooseWritingAndOpenItsOnlyEditor() {
+        let study = StudyReaderUI()
+        study.launch()
+        study.chooseWriting()
+        study.tap("lamp.study.pinMenu")
+        study.tap("Open in Writing")
+        XCTAssertTrue(study.app.buttons["Mode: Read"].firstMatch.waitForExistence(timeout: 12))
+        study.tap("More")
+        study.tap("lamp.writing.pin")
+        study.checkWriting()
+        XCTAssertFalse(study.app.buttons["Mode: Read"].exists)
+    }
+
+    @MainActor
+    func testPinFromWritingListReturnsToReader() {
+        let study = StudyReaderUI()
+        study.launch(list: true)
+        let row = study.app.buttons["lamp.writing.item"].firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 45))
+        row.press(forDuration: 1)
+        study.tap("lamp.writing.pin")
+        study.checkWriting()
+    }
+
     @MainActor
     func testNotePeekReplacesTheReadersPin() {
         let study = StudyReaderUI()
@@ -266,7 +328,43 @@ struct StudyReaderUI {
         element.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.5)).tap()
     }
 
+    func tap(_ name: String, file: StaticString = #filePath, line: UInt = #line) {
+        let button = app.buttons[name].firstMatch
+        XCTAssertTrue(button.wait(for: \.isHittable, toEqual: true, timeout: 12), name, file: file, line: line)
+        button.tap()
+    }
+
+    func openMore() {
+        tap("lamp.study.options")
+        XCTAssertTrue(app.buttons["Study Tools"].firstMatch.waitForExistence(timeout: 6))
+    }
+
+    func chooseWriting() {
+        tap("lamp.study.pinMenu")
+        tap("Choose…")
+        tap("Writing")
+        tap("lamp.writing.item")
+        let alert = app.alerts.firstMatch
+        XCTAssertTrue(alert.waitForExistence(timeout: 8))
+        XCTAssertTrue(alert.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Replaces ἀγάπη")).firstMatch.exists)
+        alert.buttons["Pin Beside Reader"].firstMatch.tap()
+        checkWriting()
+    }
+
+    func checkWriting() {
+        XCTAssertTrue(pinned.wait(for: \.label, toEqual: "In the garden", timeout: 15))
+        XCTAssertTrue(app.staticTexts["Writing · Read Only"].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertNotNil(hittableText("God planted a garden in Eden.", timeout: 15))
+    }
+
     func openPeek(fromBook: Bool = false) {
+        launch(fromBook: fromBook)
+        openNote(fromBook: fromBook)
+    }
+
+    func launch(fromBook: Bool = false, ai: Bool = false, list: Bool = false) {
+        if ai { app.launchArguments += ["-AgentRemoteDemo", "chat"] }
+        if list { app.launchArguments.append("-lamp-open-writings") }
         app.launchArguments += ["-lamp-study-ui-test", "-AppleLanguages", "(en)", "-toolPanelScrollLinked", "NO"]
         app.launchEnvironment["LAMP_TEST_DICTIONARY"] = #"""
             {"meta":{"schemaVersion":"3.1","id":"places","type":"dictionary","name":"Places in Genesis",
@@ -298,7 +396,10 @@ struct StudyReaderUI {
             XCTAssertTrue(read.waitForExistence(timeout: 15))
             read.tap()
         }
-        XCTAssertTrue(pinned.wait(for: \.label, toEqual: "ἀγάπη", timeout: 45))
+        if !list { XCTAssertTrue(pinned.wait(for: \.label, toEqual: "ἀγάπη", timeout: 45)) }
+    }
+
+    func openNote(fromBook: Bool = false) {
         if fromBook {
             app.buttons["lamp.study.options"].firstMatch.tap()
             let maximize = app.buttons["Maximize"].firstMatch

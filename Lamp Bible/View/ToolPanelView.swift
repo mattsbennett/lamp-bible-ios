@@ -2084,17 +2084,7 @@ struct NoteSectionCell: View {
 }
 
 enum ToolPanelMode {
-    case notes, commentary, devotionals, chat, pinned
-
-    var displayName: String {
-        switch self {
-        case .notes: "Notes"
-        case .commentary: "Commentary"
-        case .devotionals: "Writing"
-        case .chat: "Chat"
-        case .pinned: "Pin"
-        }
-    }
+    case notes, commentary, pinned
 }
 
 enum FootnoteInsertMode: String, CaseIterable {
@@ -2213,9 +2203,6 @@ struct ToolPanelView: View {
     /// The header bar's height, for the UIKit lists that run on beneath it.
     @State private var headerBarHeight: CGFloat = 0
     @State private var showingOptionsMenu: Bool = false
-    /// Where a writing shown here puts the controls it keeps in the bottom
-    /// bar elsewhere: the reader's More menu.
-    var panelWritingMenu: PanelWritingMenu? = nil
     @AppStorage("toolFontSize") private var toolFontSize: Int = 16
     @AppStorage(LampTextScale.toolTypefaceKey) private var toolTypeface = LampProseTypeface.serif.rawValue
     @AppStorage(LampTextScale.toolLineSpacingKey) private var toolLineSpacing = LampTextScale.toolLineSpacing.defaultValue
@@ -2252,7 +2239,6 @@ struct ToolPanelView: View {
     @State private var seriesGeneration = 0
     @State private var seriesFailed = false
     @State private var failedCommentaryRequest: CommentaryPanelRequest?
-    @State private var writingPickerGeneration = 0
     @AppStorage("selectedCommentarySeries") private var selectedCommentarySeries: String = ""
     @State private var commentaryStrongsKey: String? = nil
     @State private var commentaryPreviewState: PreviewSheetState? = nil
@@ -2293,11 +2279,6 @@ struct ToolPanelView: View {
     /// Each reference in `allCommentaryItems` by where it sits, for a tap.
     @State private var commentaryItemByOccurrence: [CommentaryItemOccurrence: PreviewItem] = [:]
 
-    // Devotionals state
-    @State private var selectedDevotional: LinkedWriting?
-    @State private var devotionalsModules: [(id: String, name: String)] = []
-    @AppStorage("selectedDevotionalsModuleId") private var devotionalsModuleId: String = WritingCollection.id
-
     var bookName: String {
         canonicalBookName(book) ?? "Unknown"
     }
@@ -2322,16 +2303,11 @@ struct ToolPanelView: View {
 
     /// Display name for current panel mode - shows module/series name
     private var currentPanelModeDisplayName: String {
-        if panelMode == .pinned { return pane.study.pinned?.title ?? "Pin" }
-        if panelMode == .commentary {
-            return selectedCommentarySeries.isEmpty ? "Commentary" : selectedCommentarySeries
-        } else if panelMode == .notes {
-            return notesModules.first(where: { LampExactID.same($0.id, notesModuleId) })?.name ?? "Notes"
-        } else if panelMode == .devotionals {
-            return devotionalsModules.first(where: { LampExactID.same($0.id, devotionalsModuleId) })
-                .map { DevotionalPickerView.displayName(ofModuleNamed: $0.name) } ?? "Writing"
+        switch panelMode {
+        case .pinned: pane.study.pinned?.title ?? "Pin"
+        case .commentary: selectedCommentarySeries.isEmpty ? "Commentary" : selectedCommentarySeries
+        case .notes: notesModules.first(where: { LampExactID.same($0.id, notesModuleId) })?.name ?? "Notes"
         }
-        return panelMode.displayName
     }
 
     /// The chapter's verse count in the reader's translation, for the note
@@ -2383,9 +2359,6 @@ struct ToolPanelView: View {
             .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { notification in
                 let changed = LibraryModulesChange.types(in: notification)
                 if changed.contains(.commentary) { commentaryRevision &+= 1 }
-                if changed.contains(.devotional), moduleDatabase.isClaimed(.devotional) {
-                    Task { await loadDevotionalsModules() }
-                }
                 guard changed.contains(.notes) else { return }
                 // The module in use may be the one deleted: the picker moves
                 // to one still here, and that module's notes load.
@@ -2410,10 +2383,12 @@ struct ToolPanelView: View {
             ),
             referenceLabel: "\(bookName) \(chapter):\(max(currentVerse, 1))",
             toolText: toolText,
-            topObstruction: hideHeader ? sharedHeaderHeight + windowSafeArea.top : 0,
             bottomObstruction: chatBottomObscured,
-            besideReader: hideHeader
+            besideReader: hideHeader,
+            backLabel: pane.chatBackLabel,
+            back: { pane.apply(.closeChat) }
         )
+        .padding(.top, hideHeader ? sharedHeaderHeight + windowSafeArea.top : 0)
     }
 
     private var windowSafeArea: UIEdgeInsets {
@@ -2438,16 +2413,28 @@ struct ToolPanelView: View {
                         .lineLimit(1)
                 }
                 Spacer(minLength: 0)
-                Text("Doesn’t follow the passage").font(.caption).foregroundStyle(.secondary)
+                if item.kind == .writing {
+                    Label("Writing · Read Only", systemImage: "pencil.line")
+                        .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                } else {
+                    Text("Doesn’t follow the passage").font(.caption).foregroundStyle(.secondary)
+                }
             }
             .font(.subheadline)
             .padding(.horizontal, 20)
             .padding(.vertical, 4)
-            DictionaryArticleSheet(
-                root: .article(pane.landing ?? item.articlePlace),
-                translationID: panelTranslation, readerTranslationID: readerTranslationId,
-                onNavigateToVerse: onNavigateToVerse, pinned: item, text: toolText
-            )
+            Group {
+                if item.kind == .writing {
+                    PhonePinnedWriting(item: item, pane: pane, text: toolText,
+                                       translationID: panelTranslation, onNavigateToVerse: onNavigateToVerse)
+                } else {
+                    DictionaryArticleSheet(
+                        root: .article(pane.landing ?? item.articlePlace),
+                        translationID: panelTranslation, readerTranslationID: readerTranslationId,
+                        onNavigateToVerse: onNavigateToVerse, pinned: item, text: toolText
+                    )
+                }
+            }
             .id(item.id)
             .contentMargins(.top, 0, for: .scrollContent)
             // Keep the scroll view’s hit area above the reader’s floating bar.
@@ -2457,7 +2444,7 @@ struct ToolPanelView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
-    private var panelBody: some View {
+    private var coveredPanel: some View {
         ZStack(alignment: .top) {
             // Content layer
             VStack(spacing: 0) {
@@ -2467,10 +2454,6 @@ struct ToolPanelView: View {
                     notesContent
                         .dictionaryArticleSheet($noteArticle, translationID: panelTranslation,
                                                 readerTranslationID: readerTranslationId, onNavigateToVerse: onNavigateToVerse)
-                } else if panelMode == .devotionals {
-                    devotionalsContent
-                } else if panelMode == .chat {
-                    chatContent
                 } else {
                     commentaryContent
                 }
@@ -2514,29 +2497,8 @@ struct ToolPanelView: View {
                     .padding(.vertical, 4)
                 } else {
                 HStack {
-                    // An open writing goes back to the list from here.
-                    if panelMode == .devotionals && selectedDevotional != nil {
-                        Button {
-                            if let leave = panelWritingMenu?.leave {
-                                leave()
-                            } else {
-                                selectedDevotional = nil
-                            }
-                        } label: {
-                            Image(systemName: "chevron.left")
-                                .frame(width: 22, height: 22)
-                                .contentShape(Circle())
-                        }
-                        .buttonBorderShape(.circle)
-                        .modifier(ConditionalGlassButtonStyle())
-                        .accessibilityLabel("All Writing")
-                    }
-
                     StudyHeader(pane: pane, toolName: currentPanelModeDisplayName, notes: notesModules,
-                                commentary: commentarySeries, writings: devotionalsModules) {
-                        if let leave = panelWritingMenu?.leave { leave() }
-                        else { selectedDevotional = nil }
-                    }
+                                commentary: commentarySeries)
 
                 if panelMode == .notes {
                     notesStatusIndicator
@@ -2553,12 +2515,11 @@ struct ToolPanelView: View {
                         .frame(width: 22, height: 22)
                         .contentShape(Circle())
                 }
+                .accessibilityLabel("More")
                 .accessibilityIdentifier("lamp.study.options")
                 .buttonBorderShape(.circle)
                 .modifier(ConditionalGlassButtonStyle())
                 .popover(isPresented: $showingOptionsMenu) {
-                    // Scrolls only when it can't fit, as with a writing's
-                    // controls in a short panel or over the keyboard.
                     ViewThatFits(in: .vertical) {
                         panelOptionsMenu
                         ScrollView { panelOptionsMenu }
@@ -2585,9 +2546,24 @@ struct ToolPanelView: View {
             }
             } // end if !hideHeader
             }
+            // Keep the mounted tool or pin and its scroll position under Chat.
+            .opacity(pane.study.isChatOpen ? 0 : 1)
+            .allowsHitTesting(!pane.study.isChatOpen)
+            .accessibilityHidden(pane.study.isChatOpen)
+            .onChange(of: pane.study.isChatOpen) { _, covered in
+                if covered, editingNoteSectionId != nil { noteEditor.dismissKeyboard() }
+            }
+
+            if pane.study.isChatOpen {
+                chatContent
+            }
         }
         // In horizontal split mode, extend to top of screen so content scrolls under the shared toolbar
         .ignoresSafeArea(edges: hideHeader ? .top : [])
+    }
+
+    private var panelWithSheets: some View {
+        coveredPanel
         // The commentary's away, settled whichever tool shows: a reader
         // that leaves its chapter while Notes or Chat is up, and comes back,
         // has still left it (found by Codex). One handler for every input,
@@ -2667,9 +2643,11 @@ struct ToolPanelView: View {
         } message: {
             Text("Its footnotes go with it.")
         }
-        .task {
-            await loadNote()
-        }
+    }
+
+    private var panelBody: some View {
+        panelWithSheets
+        .task { await loadNote() }
         .onChange(of: scenePhase) { _, phase in
             // Notes edited a moment ago are saved as the app leaves the
             // foreground, not after the pause: one closed from the switcher
@@ -2741,7 +2719,7 @@ struct ToolPanelView: View {
             }
         }
         .onChange(of: moduleSyncManager.noteConflictState) { previous, current in
-            if current.shouldPresent(after: previous) && panelMode == .notes {
+            if current.shouldPresent(after: previous) && panelMode == .notes && !pane.study.isChatOpen {
                 showingConflictSheet = true
             }
         }
@@ -2781,17 +2759,12 @@ struct ToolPanelView: View {
             scrollCoordinator.isPaused = false
         }
         .task {
-            // Load notes modules, devotionals modules, and commentary series early for picker
             await loadNotesModules()
-            await loadDevotionalsModules()
         }
         .task(id: commentaryRevision) {
             await loadCommentarySeriesOnly()
         }
-        .onChange(of: panelMode) { previous, _ in
-            // The editor withdraws its Back action when another tool takes
-            // the pane. The next Writing choice opens its own collection.
-            if previous == .devotionals { selectedDevotional = nil }
+        .onChange(of: panelMode) {
             // Reset scroll state when switching modes
             lastReportedVerse = 0
             scrollPosition = nil
@@ -3699,35 +3672,6 @@ struct ToolPanelView: View {
         await notesPane.loadModules(from: moduleDatabase, selection: $notesModuleId)
     }
 
-    /// Load devotionals modules for the picker
-    private func loadDevotionalsModules() async {
-        do {
-            writingPickerGeneration &+= 1
-            let generation = writingPickerGeneration
-            let store = WritingStore(database: moduleDatabase, manager: .shared)
-            let modules = try await store.modules()
-            guard generation == writingPickerGeneration else { return }
-            devotionalsModules = modules.map { ($0.id, $0.name) }
-
-            // If no modules exist yet, the default will be created on first use
-            // If current selection is not in list, select first available
-            if !modules.isEmpty {
-                let choice = DevotionalPickerView.selection(devotionalsModuleId, in: modules)
-                if !LampExactID.same(choice, devotionalsModuleId) { devotionalsModuleId = choice }
-            }
-
-            // If still empty, try to create default module
-            if devotionalsModules.isEmpty {
-                try await store.ensureMyWriting()
-                let updatedModules = try await store.modules()
-                guard generation == writingPickerGeneration else { return }
-                devotionalsModules = updatedModules.map { ($0.id, $0.name) }
-            }
-        } catch {
-            print("Failed to load devotionals modules: \(error)")
-        }
-    }
-
     struct SeriesList: Sendable {
         let names: [String]
         let failed: Bool
@@ -4404,44 +4348,16 @@ struct ToolPanelView: View {
         }
     }
 
-    // MARK: - Devotionals Content
-
-    @ViewBuilder
-    private var devotionalsContent: some View {
-        devotionalsPage
-            // The list's top clear of the reader's bar side by side, the
-            // status bar included: a SwiftUI list here, unlike the notes'
-            // UIKit one, isn't given the inset the panel ignores.
-            .contentMargins(.top, hideHeader ? sharedHeaderHeight + windowSafeArea.top : 0, for: .scrollContent)
-    }
-
-    @ViewBuilder
-    private var devotionalsPage: some View {
-        if let selectedDevotional {
-            DevotionalView(
-                devotional: selectedDevotional.devotional,
-                moduleId: selectedDevotional.moduleId,
-                onBack: { self.selectedDevotional = nil },
-                onNavigateToVerse: onNavigateToVerse,
-                panelMenu: panelWritingMenu
-            )
-        } else {
-            DevotionalPickerView(
-                isFullScreen: false,
-                showNewProminent: false,
-                initialModuleId: devotionalsModuleId,
-                onSelect: { selectedDevotional = $0 },
-                onBack: { panelMode = .commentary }
-            )
-            .id(LampExactID(devotionalsModuleId))
-        }
-    }
-
     /// The panel's own More menu.
     private var panelOptionsMenu: some View {
         VStack(alignment: .leading, spacing: 8) {
             // Panel options (combined container)
             VStack(alignment: .leading, spacing: 0) {
+                StudyMoreActions(pane: pane, notes: notesModules, commentary: commentarySeries) {
+                    showingOptionsMenu = false
+                }
+                Divider()
+
                 // Maximize (notes mode only)
                 if panelMode == .notes {
                     Button {
@@ -4517,25 +4433,9 @@ struct ToolPanelView: View {
             .background(Color(UIColor.secondarySystemGroupedBackground))
             .cornerRadius(14)
 
-            // A writing's controls, which its own bars hold when it has the
-            // screen to itself.
-            if panelMode == .devotionals, let writing = panelWritingMenu, !writing.sections.isEmpty {
-                PanelWritingMenuSections(
-                    sections: writing.sections,
-                    card: Color(UIColor.secondarySystemGroupedBackground),
-                    cornerRadius: 14,
-                    caption: .secondary,
-                    dismiss: { showingOptionsMenu = false }
-                )
-            } else {
-                // How the panel's text is set: its typeface and size, then
-                // its line spacing, as the reader's menu has them. A writing
-                // keeps a text size of its own, in its section above, and
-                // these don't reach it.
-                ToolTextSettingsCard(toolFontSize: $toolFontSize)
-                    .background(Color(UIColor.secondarySystemGroupedBackground))
-                    .cornerRadius(14)
-            }
+            ToolTextSettingsCard(toolFontSize: $toolFontSize)
+                .background(Color(UIColor.secondarySystemGroupedBackground))
+                .cornerRadius(14)
         }
     }
 

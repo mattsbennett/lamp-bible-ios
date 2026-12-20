@@ -884,6 +884,27 @@ final class WritingStoreTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: fresh.appendingPathComponent("two.jpg")), Data([2]))
     }
 
+    @MainActor
+    func testEditorSaveRefreshesOnlyTheMatchingWritingPin() async throws {
+        let store = try fixture()
+        let id = UUID().uuidString
+        try insert(id, in: store)
+        let writing = draft(id: id)
+        let item = writing.writingPin(moduleID: "journal")
+        let line = WritingSaveLine(moduleId: "journal", store: store)
+        let changes = OSAllocatedUnfairLock(initialState: [LampPinnedItem.ID]())
+        let observer = NotificationCenter.default.addObserver(forName: .writingPageSaved, object: nil, queue: nil) { note in
+            guard let saved = note.object as? LampPinnedItem.ID, saved.key == item.id.key else { return }
+            changes.withLock { $0.append(saved) }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        let edit = WritingSaveLine.Edit(writing: writing, markdown: "Text of Edited")
+        _ = try await line.saveHeld(edit, moduleId: "journal", over: 42, snapshot: line.takeSnapshot(), store: store)
+        XCTAssertEqual(changes.withLock { $0 }, [item.id])
+        let saved = await item.loadWriting(store: store)
+        XCTAssertEqual(saved?.devotional.meta.title, "Edited")
+    }
+
     func testHeldSaveOverItsBaseANewerCopyAndBothKindsOfDeletion() async throws {
         let store = try fixture()
         try insert("abc", in: store)

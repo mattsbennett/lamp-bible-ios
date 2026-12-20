@@ -51,7 +51,6 @@ struct DevotionalPickerView: View {
     @State private var lastLoadedModuleId: String = ""
     /// Writings a slide deck was made from, so their rows can say so.
     @State private var writingIDsWithSlides: Set<String> = []
-    @State private var showingDeckLibrary: Bool = false
     /// Writings changed here and on another device since they last agreed.
     /// Until each is settled their module can't upload, so they're offered
     /// here, where the writing is.
@@ -177,40 +176,40 @@ struct DevotionalPickerView: View {
             Label("Filter", systemImage: "line.3.horizontal.decrease.circle")
         }
 
-        Divider()
+        if !choosingPin {
+            Divider()
 
-        Menu {
-            Button(action: { exportAll() }) {
-                Label("Export All", systemImage: "square.and.arrow.up")
+            Menu {
+                Button(action: { exportAll() }) {
+                    Label("Export All", systemImage: "square.and.arrow.up")
+                }
+                Button(action: { exportToSingleFile() }) {
+                    Label("Export to Single File", systemImage: "doc.text")
+                }
+            } label: {
+                Label("Export", systemImage: "square.and.arrow.up")
             }
-            Button(action: { exportToSingleFile() }) {
-                Label("Export to Single File", systemImage: "doc.text")
+
+            Button(action: { showingFileImporter = true }) {
+                Label("Import Writing", systemImage: "doc.badge.plus")
             }
-        } label: {
-            Label("Export", systemImage: "square.and.arrow.up")
-        }
 
-        Button(action: { showingFileImporter = true }) {
-            Label("Import Writing", systemImage: "doc.badge.plus")
-        }
+            Divider()
 
-        Divider()
-
-        // Every deck, including those not made from a writing and
-        // those opened from Files.
-        Button {
-            if inPanel { showingDeckLibrary = true } else { navigator?.open(.decks) }
-        } label: {
-            Label("Decks", systemImage: "rectangle.on.rectangle")
+            // Every deck, including those not made from a writing and
+            // those opened from Files.
+            Button {
+                navigator?.open(.decks)
+            } label: {
+                Label("Decks", systemImage: "rectangle.on.rectangle")
+            }
         }
     }
 
     var body: some View {
         devotionalList
-        // In the tool panel, the panel's own ground: a grouped screen's black
-        // there set the list off from the panel's header above it.
-        .background((inPanel ? LampTheme.panelBackground : LampTheme.groupedBackground).ignoresSafeArea())
-        .if(!inPanel) { list in
+        .background((choosingPin ? LampTheme.panelBackground : LampTheme.groupedBackground).ignoresSafeArea())
+        .if(!choosingPin) { list in
             list.lampScreenBar {
                 LampScreenHeader {
                     Menu { moduleButtons } label: {
@@ -230,13 +229,11 @@ struct DevotionalPickerView: View {
         .toolbar {
             if let onBack = onBack {
                 ToolbarItem(placement: .navigationBarLeading) {
-                    Button(action: onBack) {
-                        Image(systemName: "chevron.left")
-                    }
+                    Button("Cancel", action: onBack)
                 }
             }
 
-            if inPanel {
+            if choosingPin {
                 ToolbarItem(placement: .principal) {
                     Menu { moduleButtons } label: {
                         HStack(spacing: 4) {
@@ -250,9 +247,6 @@ struct DevotionalPickerView: View {
                 }
             }
 
-            // Bottom toolbar with new devotional button. Not in the tool
-            // panel, where the bar is the reader's and the button made it
-            // wider than the phone; there it's beside the search field.
             if onSelect == nil && !isLoading && !filteredDevotionals.isEmpty {
                 ToolbarItem(placement: .bottomBar) {
                     Spacer()
@@ -269,15 +263,11 @@ struct DevotionalPickerView: View {
                 loadDevotionals()
             }
         }
-        .sheet(isPresented: $showingDeckLibrary) {
-            DeckLibraryView()
-                .presentationDetents([.large])
-        }
         .sheet(isPresented: $showingConflicts, onDismiss: loadDevotionals) {
             DevotionalConflictView()
         }
         .onChange(of: moduleSyncManager.devotionalConflictState) { previous, current in
-            if current.shouldPresent(after: previous) {
+            if !choosingPin && current.shouldPresent(after: previous) {
                 showingConflicts = true
             }
         }
@@ -494,40 +484,18 @@ struct DevotionalPickerView: View {
 
     // MARK: - Subviews
 
-    /// Shown in the tool panel, which picks a writing for itself.
-    private var inPanel: Bool { onSelect != nil }
+    private var choosingPin: Bool { onSelect != nil }
 
-    /// The cards', the search field's and New Writing's fill: on the panel's
-    /// ground, a menu card's, as an ordinary card's is a shade darker than
-    /// that ground in dark and would not show.
     private var fieldFill: Color {
-        inPanel ? LampTheme.menuCard : LampTheme.card
+        choosingPin ? LampTheme.menuCard : LampTheme.card
     }
 
-    /// The search field, and in the tool panel a new writing beside it.
     private var searchBar: some View {
-        HStack(spacing: 10) {
-            searchField
-            if onSelect != nil {
-                Button(action: { showingNewDevotional = true }) {
-                    Image(systemName: "plus")
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .frame(width: 44, height: 44)
-                        .background(fieldFill, in: Circle())
-                        .contentShape(Circle())
-                }
-                .tint(.primary)
-                // Not before the collection it would go in is known.
-                .disabled(isLoading || selectedModuleId.isEmpty)
-                .accessibilityLabel("New Writing")
-            }
-        }
-        // Each its own target, not the row's.
-        .buttonStyle(.borderless)
-        .padding(.horizontal, 20)
-        .padding(.top, 12)
-        .padding(.bottom, 4)
+        searchField
+            .buttonStyle(.borderless)
+            .padding(.horizontal, 20)
+            .padding(.top, 12)
+            .padding(.bottom, 4)
     }
 
     private var searchField: some View {
@@ -590,7 +558,7 @@ struct DevotionalPickerView: View {
                     .foregroundColor(.secondary)
             }
             .padding()
-            // On a grouped screen's ground, opaque: over the tool panel's
+            // On a grouped screen's ground, opaque: over the chooser’s
             // lighter one, the tint alone took Resolve under 4.5:1.
             .background(Color.orange.opacity(0.15))
             .background(LampTheme.groupedBackground)
@@ -654,16 +622,22 @@ struct DevotionalPickerView: View {
             } else {
                 Text("No Writing Yet")
                     .font(.headline)
-                Text("Start your first piece: a study, a reflection, a prayer.")
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
+                if choosingPin {
+                    Text("Choose another collection or start a piece in Writing.")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                } else {
+                    Text("Start your first piece: a study, a reflection, a prayer.")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
 
-                Button(action: { showingNewDevotional = true }) {
-                    Label("New Writing", systemImage: "plus")
+                    Button(action: { showingNewDevotional = true }) {
+                        Label("New Writing", systemImage: "plus")
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.primary)
+                    .padding(.top, 8)
                 }
-                .buttonStyle(.bordered)
-                .tint(.primary)
-                .padding(.top, 8)
             }
         }
         .frame(maxWidth: .infinity)
@@ -690,9 +664,7 @@ struct DevotionalPickerView: View {
         }
     }
 
-    /// Each piece its own card, under the search field and the count, which
-    /// scroll away with it: kept in place above it, they took most of the
-    /// tool panel's short pane.
+    /// The search field and count scroll with the writing cards.
     private var devotionalList: some View {
         List {
             Group {
@@ -703,7 +675,7 @@ struct DevotionalPickerView: View {
                         .buttonStyle(.borderless)
                 }
 
-                if !moduleSyncManager.pendingDevotionalConflicts.isEmpty {
+                if !choosingPin && !moduleSyncManager.pendingDevotionalConflicts.isEmpty {
                     conflictBanner
                 }
 
@@ -745,21 +717,28 @@ struct DevotionalPickerView: View {
                         }
                     } label: {
                         DevotionalListRow(devotional: devotional, hasSlides: hasSlides(devotional),
-                                          showsDisclosure: !inPanel)
+                                          showsDisclosure: !choosingPin)
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("lamp.writing.item")
+                    .contextMenu {
+                        if onSelect == nil, let navigator {
+                            let item = devotional.writingPin(moduleID: lastLoadedModuleId)
+                            WritingPinButton(item: item) {
+                                opening?.cancel()
+                                PhoneStudyPane.shared.pinBesideReader(item, in: navigator)
+                            }
+                        }
+                    }
                     .listRowInsets(EdgeInsets(top: 6, leading: 32, bottom: 6, trailing: 28))
                     .listRowSeparator(.hidden)
                     .listRowBackground(cardBackground)
                 }
-                .onDelete(perform: deleteDevotionals)
+                .onDelete(perform: choosingPin ? nil : deleteDevotionals)
             }
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
-        // No top margin of its own: side by side on iPad, the panel's margin
-        // for the reader's bar over it would be replaced by it.
         // Pulling asks the library for what other devices changed first,
         // with or without writing in it yet.
         .refreshableBySync { loadDevotionals() }
@@ -1141,7 +1120,7 @@ struct DevotionalFilterChip: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
-        // On a grouped screen's ground, opaque: over the tool panel's
+        // On a grouped screen's ground, opaque: over the chooser’s
         // lighter one, the tint alone took the label under 4.5:1.
         .background(Color.accentColor.opacity(0.1))
         .background(LampTheme.groupedBackground)

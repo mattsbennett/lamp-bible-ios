@@ -3,19 +3,17 @@ import LampCore
 import LampModuleKit
 import SwiftUI
 
-/// All phone readers share one pane. The writing picker is transient because
-/// a collection has no article or writing ID to save as a pin.
+/// All phone readers share one pane.
 @MainActor @Observable
 final class PhoneStudyPane {
     static let key = "study.pane"
     static let shared: PhoneStudyPane = {
+        var defaults = UserDefaults.standard
         #if DEBUG && targetEnvironment(simulator)
-        if StudyUITestLibrary.current != nil {
-            return PhoneStudyPane(defaults: StudyUITestLibrary.preferences, aiEnabled: false)
-        }
+        if StudyUITestLibrary.current != nil { defaults = StudyUITestLibrary.preferences }
         #endif
         let features = AIFeatures.shared
-        let pane = PhoneStudyPane(defaults: .standard, aiEnabled: features.isEnabled)
+        let pane = PhoneStudyPane(defaults: defaults, aiEnabled: features.isEnabled)
         pane.aiChanges = features.$isEnabled.sink { [weak pane] enabled in
             pane?.setAIEnabled(enabled)
         }
@@ -27,7 +25,6 @@ final class PhoneStudyPane {
     private(set) var study: LampStudyPane
     private(set) var aiEnabled: Bool
     private var aiChanges: AnyCancellable?
-    private var writing = false
     private(set) var landing: DictionaryArticlePlace?
     private(set) var reveal = 0
 
@@ -39,6 +36,7 @@ final class PhoneStudyPane {
         study = saved?.gated(aiEnabled: aiEnabled)
             ?? LampStudyPane(phoneMode: defaults.string(forKey: "toolPanelMode"), aiEnabled: aiEnabled)
         if saved != study { save() }
+        if saved == nil && study.isChatOpen { revealPanel() }
         defaults.removeObject(forKey: "toolPanelMode")
     }
 
@@ -51,10 +49,28 @@ final class PhoneStudyPane {
         if !enabled && study.isChatOpen { apply(.closeChat) }
     }
 
+    /// Chat covers this selection without changing the identity of its scroll view.
+    var chatBackLabel: String {
+        switch study.showing {
+        case .tool(.notes): "Back to Notes"
+        case .tool: "Back to Commentary"
+        case .pinned(let item): "Back to \(item.title)"
+        }
+    }
+
+    func showChat() {
+        guard aiEnabled else { return }
+        apply(.openChat)
+        revealPanel()
+    }
+
+    private func revealPanel() {
+        defaults.set(true, forKey: "notesPanelVisible")
+        reveal &+= 1
+    }
+
     var mode: ToolPanelMode {
         get {
-            if study.isChatOpen { return .chat }
-            if writing { return .devotionals }
             switch study.showing {
             case .pinned: return .pinned
             case .tool(.notes): return .notes
@@ -65,11 +81,7 @@ final class PhoneStudyPane {
             switch newValue {
             case .notes: apply(.showTool(.notes))
             case .commentary: apply(.showTool(.commentary))
-            case .chat: if aiEnabled { apply(.openChat) }
             case .pinned: apply(.showPinned)
-            case .devotionals:
-                apply(.showTool(study.tool))
-                writing = true
             }
         }
     }
@@ -77,10 +89,9 @@ final class PhoneStudyPane {
     func apply(_ action: LampStudyPane.Action, landing place: DictionaryArticlePlace? = nil) {
         let removing: Bool
         if case .unpin = action { removing = true } else { removing = false }
-        // Removing an inactive pin leaves the open editor or chat in front.
+        // Removing a pin leaves any covering chat in front.
         let covered = removing && study.isChatOpen
         let change = (covered ? study.applying(.closeChat).pane : study).applying(action)
-        if !removing { writing = false }
         if study.pinned?.id != change.pane.pinned?.id { landing = nil }
         if let place, let item = change.pane.pinned {
             landing = DictionaryArticlePlace(.dictionaryEntry(moduleID: item.moduleID, key: item.key, anchor: place.anchor?.string))
@@ -88,6 +99,17 @@ final class PhoneStudyPane {
         study = (covered ? change.pane.applying(.openChat).pane : change.pane).gated(aiEnabled: aiEnabled)
         save()
         recent.record(change.toRecord)
+    }
+
+    /// A fresh page can carry a renamed writing. A late read must not
+    /// select the pin again or dismiss the chat above it.
+    func refreshWritingTitle(_ item: LampPinnedItem) {
+        guard case .pinned(let current) = study.showing, item.kind == .writing,
+              current.id == item.id, current.title != item.title else { return }
+        let renamed = study.applying(.pin(item)).pane
+        study = study.isChatOpen ? renamed.applying(.openChat).pane : renamed
+        save()
+        recent.record([item])
     }
 
     func replacementLine(for item: LampPinnedItem) -> String? {
@@ -100,30 +122,51 @@ final class PhoneStudyPane {
     func perform(_ action: ArticleAction, item: LampPinnedItem, place: DictionaryArticlePlace, in navigator: AppNavigator) {
         switch action {
         case .pin:
-            apply(.pin(item), landing: place)
-            defaults.set(true, forKey: "notesPanelVisible")
-            reveal &+= 1
-            PhoneLibraryPlaces.open(.reader, in: navigator)
+            pinBesideReader(item, landing: place, in: navigator)
         case .open:
             navigator.open(.dictionaryEntry(place))
+        }
+    }
+
+    func pinBesideReader(_ item: LampPinnedItem, landing: DictionaryArticlePlace? = nil, in navigator: AppNavigator) {
+        apply(.pin(item), landing: landing)
+        revealPanel()
+        PhoneLibraryPlaces.open(.reader, in: navigator)
+    }
+
+    @discardableResult
+    func openWriting(_ item: LampPinnedItem, in navigator: AppNavigator, store: WritingStore = .shared) -> Task<Void, Never> {
+        navigator.openWriting(asScreen: true) {
+            guard let linked = await item.loadWriting(store: store),
+                  self.study.pinned?.id == item.id else { return nil }
+            return linked
         }
     }
 
     /// A lexicon link keeps its own sheet even when tapped in the pin.
     func follow(_ item: LampPinnedItem, at place: DictionaryArticlePlace, from origin: LampPinnedItem.ID,
                 showLexicon: (DictionaryArticlePlace) -> Void) {
-        guard mode == .pinned, study.pinned?.id == origin else { return }
+        guard !study.isChatOpen, mode == .pinned, study.pinned?.id == origin else { return }
         if item.kind == .lexiconEntry { showLexicon(place) }
         else { apply(.follow(item), landing: place) }
     }
 }
 
 extension LampPinnedItem {
+    @concurrent nonisolated func loadWriting(store: WritingStore = .shared) async -> LinkedWriting? {
+        guard kind == .writing,
+              let entry = try? await store.writing(id: key, in: moduleID),
+              LampExactID.same(entry.moduleId, moduleID), LampExactID.same(entry.id, key),
+              let whole = entry.toDevotional() else { return nil }
+        return LinkedWriting(devotional: whole, moduleId: entry.moduleId)
+    }
+
     var articlePlace: DictionaryArticlePlace {
         DictionaryArticlePlace(moduleID: moduleID, key: key)
     }
 
     func menuTitle(in sources: [LampDictionarySource]) -> String {
+        if kind == .writing { return "\(title) — Writing" }
         guard let name = sources.first(where: { $0.id == id.moduleID })?.name, !name.isEmpty else { return title }
         return "\(title) — \(name)"
     }
@@ -135,10 +178,8 @@ struct StudyHeader: View {
     let toolName: String
     let notes: [(id: String, name: String)]
     let commentary: [String]
-    let writings: [(id: String, name: String)]
-    var showWritingList: (() -> Void)?
-    @AppStorage("selectedNotesModuleId") private var notesID = "notes"
-    @AppStorage("selectedCommentarySeries") private var series = ""
+    @State private var choosingWriting = false
+    @State private var candidate: LinkedWriting?
     @AppStorage("selectedDevotionalsModuleId") private var writingID = WritingCollection.id
     @Environment(\.studyNavigator) private var navigator
     @State private var recent: [LampPinnedItem] = []
@@ -149,7 +190,7 @@ struct StudyHeader: View {
     var body: some View {
         HStack(spacing: 0) {
             Menu {
-                Section("Reader Tools") { tools }
+                Section("Reader Tools") { StudyToolChoices(pane: pane, notes: notes, commentary: commentary) }
             } label: {
                 HStack(spacing: 4) {
                     VStack(spacing: 0) {
@@ -220,54 +261,25 @@ struct StudyHeader: View {
         .onReceive(NotificationCenter.default.publisher(for: LampRecentPins.didChange)) { _ in
             recent = pane.recent.entries
         }
-    }
-
-    @ViewBuilder private var tools: some View {
-        if notes.isEmpty {
-            choice("Notes", selected: pane.mode == .notes) { pane.mode = .notes }
-        }
-        ForEach(notes, id: \.id) { module in
-            choice(module.name, selected: pane.mode == .notes && LampExactID.same(notesID, module.id)) {
-                notesID = module.id
-                pane.mode = .notes
+        .sheet(isPresented: $choosingWriting, onDismiss: { candidate = nil }) {
+            NavigationStack {
+                DevotionalPickerView(initialModuleId: writingID, onSelect: { candidate = $0 },
+                                     onBack: { choosingWriting = false })
+                    .navigationBarTitleDisplayMode(.inline)
+                    .alert("Pin Beside Reader", isPresented: Binding(
+                        get: { candidate != nil }, set: { if !$0 { candidate = nil } }
+                    ), presenting: candidate) { linked in
+                        Button("Pin Beside Reader") {
+                            guard let navigator else { return }
+                            writingID = linked.moduleId
+                            choosingWriting = false
+                            pane.pinBesideReader(linked.pin, in: navigator)
+                        }
+                        Button("Cancel", role: .cancel) {}
+                    } message: { linked in
+                        Text([linked.pin.title, pane.replacementLine(for: linked.pin)].compactMap { $0 }.joined(separator: "\n"))
+                    }
             }
-        }
-        Divider()
-        if commentary.isEmpty {
-            choice("Commentary", selected: pane.mode == .commentary) { pane.mode = .commentary }
-        }
-        ForEach(commentary, id: \.self) { name in
-            choice(name, selected: pane.mode == .commentary && series == name) {
-                series = name
-                pane.mode = .commentary
-            }
-        }
-        Divider()
-        if writings.isEmpty {
-            choice("Writing", selected: pane.mode == .devotionals) { selectWriting() }
-        }
-        ForEach(writings, id: \.id) { module in
-            choice(DevotionalPickerView.displayName(ofModuleNamed: module.name),
-                   selected: pane.mode == .devotionals && LampExactID.same(writingID, module.id)) {
-                writingID = module.id
-                selectWriting()
-            }
-        }
-        if pane.aiEnabled {
-            Divider()
-            choice("Chat", selected: pane.mode == .chat) { pane.mode = .chat }
-        }
-    }
-
-    private func selectWriting() {
-        pane.mode = .devotionals
-        showWritingList?()
-    }
-
-    private func choice(_ name: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            if selected { Label(name, systemImage: "checkmark") }
-            else { Text(name) }
         }
     }
 
@@ -290,11 +302,20 @@ struct StudyHeader: View {
                 }
             }
         }
-        Button("Choose…", systemImage: "character.book.closed") { navigator?.open(.dictionaries) }
+        Menu("Choose…", systemImage: "pin") {
+            Button("Dictionaries & Lexicons", systemImage: "character.book.closed") { navigator?.open(.dictionaries) }
+            Button("Writing", systemImage: "pencil.line") { choosingWriting = true }
+        }
         if let item = pane.study.pinned {
             Divider()
-            Button("Open in Dictionaries", systemImage: "arrow.up.forward.square") {
-                navigator?.open(.dictionaryEntry(pane.landing ?? item.articlePlace))
+            if item.kind == .writing {
+                Button("Open in Writing", systemImage: "arrow.up.forward.square") {
+                    if let navigator { pane.openWriting(item, in: navigator) }
+                }
+            } else {
+                Button("Open in Dictionaries", systemImage: "arrow.up.forward.square") {
+                    navigator?.open(.dictionaryEntry(pane.landing ?? item.articlePlace))
+                }
             }
             Button("Unpin", systemImage: "pin.slash") {
                 pane.apply(.unpin)
@@ -317,5 +338,256 @@ private struct StudyHalf: ViewModifier {
                 }
             }
             .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+private struct StudyToolChoices: View {
+    let pane: PhoneStudyPane
+    let notes: [(id: String, name: String)]
+    let commentary: [String]
+    var selectedTool: () -> Void = {}
+    @AppStorage("selectedNotesModuleId") private var notesID = "notes"
+    @AppStorage("selectedCommentarySeries") private var series = ""
+
+    var body: some View {
+        if notes.isEmpty {
+            choice("Notes", selected: pane.mode == .notes) { pane.mode = .notes }
+        }
+        ForEach(notes, id: \.id) { module in
+            choice(module.name, selected: pane.mode == .notes && LampExactID.same(notesID, module.id)) {
+                notesID = module.id
+                pane.mode = .notes
+            }
+        }
+        Divider()
+        if commentary.isEmpty {
+            choice("Commentary", selected: pane.mode == .commentary) { pane.mode = .commentary }
+        }
+        ForEach(commentary, id: \.self) { name in
+            choice(name, selected: pane.mode == .commentary && series == name) {
+                series = name
+                pane.mode = .commentary
+            }
+        }
+    }
+
+    private func choice(_ name: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button {
+            action()
+            selectedTool()
+        } label: {
+            if selected { Label(name, systemImage: "checkmark") }
+            else { Text(name) }
+        }
+    }
+}
+
+/// Both More popovers use the same picker and the same AI switch.
+struct StudyMoreActions: View {
+    let pane: PhoneStudyPane
+    let notes: [(id: String, name: String)]
+    let commentary: [String]
+    let dismiss: () -> Void
+    @AppStorage("notesPanelVisible") private var visible = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Menu {
+                StudyToolChoices(pane: pane, notes: notes, commentary: commentary) {
+                    visible = true
+                    dismiss()
+                }
+            } label: {
+                row("Study Tools", icon: "books.vertical")
+            }
+            if pane.aiEnabled {
+                Divider()
+                Button {
+                    dismiss()
+                    pane.showChat()
+                } label: {
+                    row("Chat", icon: "bubble.left.and.bubble.right")
+                }
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func row(_ name: LocalizedStringKey, icon: String) -> some View {
+        Label(name, systemImage: icon)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .contentShape(Rectangle())
+    }
+}
+
+extension Notification.Name {
+    static let writingPageSaved = Notification.Name("writingPageSaved")
+}
+
+extension Devotional {
+    func writingPin(moduleID: String) -> LampPinnedItem {
+        let title = meta.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return LampPinnedItem(kind: .writing, moduleID: moduleID, key: meta.id,
+                              title: title.isEmpty ? "Untitled" : title)
+    }
+}
+
+extension LinkedWriting {
+    var pin: LampPinnedItem { devotional.writingPin(moduleID: moduleId) }
+
+    /// The pin reads the saved page. Only the Writing screen owns an edit session.
+    @MainActor
+    func readingPage(size: CGFloat, image: @escaping (String) -> Void, audio: @escaping (String) -> Void,
+                     follow: @escaping (URL) -> Void) -> TipTapEditorView<EmptyView> {
+        let markdown = devotional.markdownContent ?? MarkdownDevotionalConverter.contentToMarkdown(devotional)
+        return TipTapEditorView<EmptyView>(
+            markdownContent: .constant(markdown), fontSize: size, editMode: .visual, viewMode: .read,
+            mediaRefs: devotional.media, devotionalId: id, moduleId: moduleId,
+            header: nil, showsHeader: false, pageBackground: .lampPanelBackground,
+            onCoordinatorReady: { coordinator in
+                // This page has no overlaid header to reserve space for.
+                coordinator.setReadPadding(top: 8)
+                coordinator.onImageTapped = image
+                coordinator.onAudioBlockTapped = audio
+                coordinator.onFootnoteTapped = { [weak coordinator] in coordinator?.scrollToFootnote($0) }
+                coordinator.onLinkTapped = { if let url = URL(string: $0) { follow(url) } }
+            }
+        )
+    }
+}
+
+struct WritingPinButton: View {
+    let item: LampPinnedItem
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Label {
+                Text("Pin Beside Reader")
+                if let line = PhoneStudyPane.shared.replacementLine(for: item) { Text(line) }
+            } icon: { Image(systemName: "pin") }
+        }
+        .accessibilityIdentifier("lamp.writing.pin")
+    }
+}
+
+struct PhonePinnedWriting: View {
+    let item: LampPinnedItem
+    let pane: PhoneStudyPane
+    let text: LampToolText
+    let translationID: String
+    var onNavigateToVerse: ((Int) -> Void)?
+    @Environment(\.openURL) private var openURL
+    @State private var loaded: LinkedWriting?
+    @State private var missing = false
+    @State private var revision = 0
+    @State private var page = UUID()
+    @State private var places = ModulePlaceOpener()
+    @State private var lexicon: DictionaryArticlePlace?
+    @State private var preview: PreviewSheetState?
+    @State private var image: FullScreenImageItem?
+    @StateObject private var audio = AudioPlayer()
+    @State private var followTask: Task<Void, Never>?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let loaded, loaded.pin.id == item.id {
+                Text(loaded.pin.title).font(text.font(weight: .bold)).lineLimit(1)
+                    .padding(.horizontal, 20)
+                loaded.readingPage(size: text.size, image: showImage, audio: playAudio, follow: follow)
+                    .id(page)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if missing {
+                Text("This writing is unavailable.").foregroundStyle(.secondary).padding()
+            } else {
+                ProgressView().padding()
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .fullScreenCover(item: $image) { picture in
+            FullScreenImageView(image: picture.image, caption: picture.caption,
+                                isPresented: Binding(get: { image != nil }, set: { if !$0 { image = nil } }))
+        }
+        .sheet(item: $preview) { state in
+            PreviewSheet(state: $preview, translationId: state.currentItem.translationId ?? translationID,
+                         onNavigateToVerse: onNavigateToVerse, namedByLamp: true)
+        }
+        .dictionaryArticleSheet($lexicon, translationID: translationID, onNavigateToVerse: onNavigateToVerse)
+        .onReceive(NotificationCenter.default.publisher(for: .writingPageSaved)) { notice in
+            if notice.object as? LampPinnedItem.ID == item.id { revision &+= 1 }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .writingsDidChange)) { _ in revision &+= 1 }
+        .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { notice in
+            if LibraryModulesChange.types(in: notice).contains(.devotional) { revision &+= 1 }
+        }
+        .task(id: revision) {
+            let request = revision
+            let writing = await item.loadWriting()
+            guard !Task.isCancelled, request == revision, item.id == pane.study.pinned?.id else { return }
+            if writing?.devotional != loaded?.devotional { page = UUID() }
+            if let writing { pane.refreshWritingTitle(writing.pin) }
+            loaded = writing
+            missing = writing == nil
+        }
+        .onDisappear {
+            followTask?.cancel()
+            places.cancel()
+            audio.stop()
+        }
+    }
+
+    private func mediaURL(_ id: String) -> URL? {
+        guard let ref = loaded?.devotional.media?.first(where: { LampExactID.same($0.id, id) }) else { return nil }
+        return try? WritingStore.shared.mediaURL(for: ref, writingId: item.key, moduleId: item.moduleID)
+    }
+
+    private func playAudio(_ id: String) {
+        guard let url = mediaURL(id) else { return }
+        audio.load(url: url)
+        audio.togglePlayback()
+    }
+
+    private func showImage(_ id: String) {
+        guard let url = mediaURL(id), let picture = UIImage(contentsOfFile: url.path) else { return }
+        let block = loaded?.devotional.contentBlocks.first { $0.type == .image && $0.mediaId == id }
+        image = FullScreenImageItem(image: picture, caption: block?.caption)
+    }
+
+    static func previewItem(for link: ModuleTextLink) -> PreviewItem? {
+        switch link {
+        case .strongs(let key):
+            return .strongs(index: 0, key: key, displayText: key)
+        case .passage(let verse, let end, let translation):
+            let label = LampBibleReferenceFormatter.describeRange(from: verse, to: end ?? verse)
+            return .verse(index: 0, verseId: verse, endVerseId: end, displayText: label, translationId: translation)
+        default:
+            return nil
+        }
+    }
+
+    private func follow(_ url: URL) {
+        followTask?.cancel()
+        places.cancel()
+        let link = ModuleTextLink(url)
+        if let entry = Self.previewItem(for: link) {
+            preview = PreviewSheetState(currentItem: entry, allItems: [entry])
+            return
+        }
+        switch link {
+        case .writing(let id):
+            followTask = Task {
+                guard let next = await LinkedWriting.load(id: id), !Task.isCancelled,
+                      pane.study.pinned?.id == item.id else { return }
+                pane.apply(.follow(next.pin))
+            }
+        case .dictionaryPlace(let link):
+            places.openDictionary(link, url: url, user: .shared, follow: { next, place in
+                pane.follow(next, at: place, from: item.id) { lexicon = $0 }
+            }, local: { lexicon = $0 }, web: { openURL($0) })
+        default:
+            openURL(url)
+        }
     }
 }

@@ -22709,30 +22709,6 @@ final class WritingSaveLineTests: XCTestCase {
     }
 }
 
-/// A writing's controls in the reader's More menu, beside a tool panel.
-@MainActor
-final class PanelWritingMenuTests: XCTestCase {
-    /// Switching writings, the old view goes after the new one has put its
-    /// controls up: its going mustn't take the new one's with it.
-    func testAWritingGoingAwayLeavesTheNextOnesControls() {
-        let menu = PanelWritingMenu()
-        let first = UUID(), second = UUID()
-        var left: [String] = []
-        menu.publish([.init(id: "first", items: [])], leave: { left.append("first") }, by: first)
-        menu.publish([.init(id: "second", items: [])], leave: { left.append("second") }, by: second)
-
-        menu.withdraw(by: first)
-        XCTAssertEqual(menu.sections.map(\.id), ["second"])
-        // The panel's back button leaves the writing in front.
-        menu.leave?()
-        XCTAssertEqual(left, ["second"])
-
-        menu.withdraw(by: second)
-        XCTAssertTrue(menu.sections.isEmpty)
-        XCTAssertNil(menu.leave)
-    }
-}
-
 /// A note saved, deleted or chosen on the phone is dated by core's stamp,
 /// as on the Mac: after the copy and any deletion it follows, and recorded
 /// in the deletion ledger as itself. A note dated ten minutes ahead of the

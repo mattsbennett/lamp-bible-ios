@@ -9,78 +9,6 @@ import LampCore
 import LampModuleKit
 import SwiftUI
 
-// MARK: - In the tool panel
-
-/// The controls of a writing shown in the tool panel, for a More menu. In
-/// the panel the writing shares the reader's toolbar: the items it put in the
-/// bottom bar there joined the reader's own bar, and its top bar's weren't
-/// shown at all, so all of them are rows here instead.
-@MainActor @Observable
-final class PanelWritingMenu {
-    struct Item: Identifiable {
-        let id: String
-        let title: String
-        let systemImage: String
-        var isChecked = false
-        /// Shows a sheet, a screen or an alert of its own: done once the menu
-        /// has gone, since the menu's popover would be in its way.
-        var opensSomething = false
-        let action: () -> Void
-    }
-
-    /// A line said above a section's rows, such as how the writing's sync
-    /// stands.
-    struct Note {
-        let text: String
-        var systemImage: String? = nil
-        var tint: Color = .secondary
-    }
-
-    /// Two buttons on one row that change something the page shows, such as
-    /// its text size. The menu stays open, so they can be pressed again.
-    struct Stepper {
-        let id: String
-        let title: String
-        let systemImage: String
-        let decreaseLabel: String
-        let increaseLabel: String
-        var canDecrease = true
-        var canIncrease = true
-        let decrease: () -> Void
-        let increase: () -> Void
-    }
-
-    struct Section: Identifiable {
-        let id: String
-        var note: Note? = nil
-        var steppers: [Stepper] = []
-        var items: [Item] = []
-    }
-
-    private(set) var sections: [Section] = []
-    /// Back to the list, from the panel's own back button too: the writing
-    /// takes what was typed in the last moment along first.
-    private(set) var leave: (() -> Void)?
-    /// The writing view that published them, so one going away doesn't take
-    /// the next one's with it.
-    private var owner: UUID?
-
-    func publish(_ sections: [Section], leave: (() -> Void)? = nil, by owner: UUID) {
-        self.sections = sections
-        self.leave = leave
-        self.owner = owner
-    }
-
-    func isOwned(by owner: UUID) -> Bool { self.owner == owner }
-
-    func withdraw(by owner: UUID) {
-        guard self.owner == owner else { return }
-        sections = []
-        leave = nil
-        self.owner = nil
-    }
-}
-
 /// A writing's saves, one after another, the write made as the view goes
 /// among them. One asked for while another ran used to be dropped, and with
 /// it the edits made after the running save took its text: typing on after
@@ -385,7 +313,9 @@ final class WritingSaveLine {
             result = .saved(Int(saved.writing.lastModified!.timeIntervalSince1970))
         }
         switch result {
-        case .saved(let second), .putBack(let second): stored(snapshot, as: second)
+        case .saved(let second), .putBack(let second):
+            stored(snapshot, as: second)
+            NotificationCenter.default.post(name: .writingPageSaved, object: current.writing.writingPin(moduleID: owner).id)
         case .newer, .notStored: break
         }
         return result
@@ -478,134 +408,6 @@ enum KeyboardFrame {
             .flatMap(\.windows)
             .first(where: \.isKeyWindow) else { return frame }
         return window.convert(frame, from: window.screen.coordinateSpace)
-    }
-}
-
-/// A writing's controls in a More menu: the reader's beside a tool panel,
-/// or the panel's own when it has a header of its own.
-struct PanelWritingMenuSections: View {
-    let sections: [PanelWritingMenu.Section]
-    let card: Color
-    let cornerRadius: CGFloat
-    let caption: Color
-    /// Closes the menu the rows are in.
-    let dismiss: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Writing")
-                .font(.footnote.weight(.semibold))
-                .foregroundStyle(caption)
-                .padding(.horizontal, 6)
-                .accessibilityAddTraits(.isHeader)
-            ForEach(sections) { section in
-                if let note = section.note {
-                    noteLine(note)
-                }
-                if !section.items.isEmpty || !section.steppers.isEmpty {
-                    VStack(spacing: 0) {
-                        ForEach(Array(section.steppers.enumerated()), id: \.element.id) { index, stepper in
-                            if index > 0 { Divider().padding(.leading, 52) }
-                            stepperRow(stepper)
-                        }
-                        ForEach(Array(section.items.enumerated()), id: \.element.id) { index, item in
-                            if index > 0 || !section.steppers.isEmpty { Divider().padding(.leading, 52) }
-                            row(item)
-                        }
-                    }
-                    .background(card, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-                }
-            }
-        }
-    }
-
-    private func noteLine(_ note: PanelWritingMenu.Note) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            if let systemImage = note.systemImage {
-                Image(systemName: systemImage)
-                    .foregroundStyle(note.tint)
-                    .accessibilityHidden(true)
-            }
-            Text(note.text)
-                .foregroundStyle(caption)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .font(.footnote)
-        .padding(.horizontal, 6)
-        .accessibilityElement(children: .combine)
-    }
-
-    /// Stays open when pressed: the change shows on the page beside it.
-    private func stepperRow(_ stepper: PanelWritingMenu.Stepper) -> some View {
-        HStack(spacing: 14) {
-            Image(systemName: stepper.systemImage)
-                .font(.system(size: 17))
-                .frame(width: 24)
-                .foregroundStyle(Color.primary)
-                .accessibilityHidden(true)
-            Text(stepper.title)
-                .accessibilityHidden(true)
-            Spacer(minLength: 8)
-            HStack(spacing: 8) {
-                stepButton("textformat.size.smaller", label: stepper.decreaseLabel,
-                           enabled: stepper.canDecrease, action: stepper.decrease)
-                stepButton("textformat.size.larger", label: stepper.increaseLabel,
-                           enabled: stepper.canIncrease, action: stepper.increase)
-            }
-        }
-        .padding(.leading, 14)
-        .padding(.trailing, 8)
-        .padding(.vertical, 6)
-    }
-
-    private func stepButton(_ systemImage: String, label: String, enabled: Bool,
-                            action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: systemImage)
-                .font(.system(size: 17, weight: .medium))
-                .frame(width: 44, height: 36)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(enabled ? Color.primary : Color.secondary.opacity(0.5))
-        .background(Color.primary.opacity(0.06), in: Capsule())
-        .disabled(!enabled)
-        .accessibilityLabel(label)
-    }
-
-    /// One control. One that opens a sheet or a screen does so once the
-    /// menu has gone: its popover would be in the way.
-    private func row(_ item: PanelWritingMenu.Item) -> some View {
-        Button {
-            dismiss()
-            if item.opensSomething {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { item.action() }
-            } else {
-                item.action()
-            }
-        } label: {
-            HStack(spacing: 14) {
-                Image(systemName: item.systemImage)
-                    .font(.system(size: 17))
-                    .frame(width: 24)
-                    .foregroundStyle(Color.primary)
-                Text(item.title)
-                Spacer(minLength: 0)
-                if item.isChecked {
-                    // In the text's colour: a mode choice stays neutral.
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(Color.primary)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .accessibilityLabel(item.title)
-        .accessibilityAddTraits(item.isChecked ? .isSelected : [])
     }
 }
 
@@ -709,6 +511,17 @@ struct KeyScripturesRow: View {
     }
 }
 
+/// Present from the editor's own window, including when the writing is in a sheet.
+private struct MarkdownShareSheet: UIViewControllerRepresentable {
+    let markdown: String
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [markdown], applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+}
+
 struct DevotionalView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
@@ -721,11 +534,8 @@ struct DevotionalView: View {
     var onBack: (() -> Void)?
     var onNavigateToVerse: ((Int) -> Void)?
     let initialMode: DevotionalViewMode
-    /// In the tool panel: the controls the bottom bar holds elsewhere go in
-    /// the reader's More menu, through this.
-    let panelMenu: PanelWritingMenu?
-    @State private var panelMenuOwner = UUID()
-    @State private var leavingForList = false
+    @Environment(AppNavigator.self) private var navigator: AppNavigator?
+    @State private var pinTask: Task<Void, Never>?
     /// Said when a save put this writing back after another device deleted it.
     @State private var putBackToast: LampToast?
     /// Asks the assistant as it opens, as a tapped turn notification does.
@@ -743,6 +553,7 @@ struct DevotionalView: View {
     @State private var markdownContent: String = ""
     @State private var preservesRichContentJSON = false
     @State private var showingMetadataEditor: Bool = false
+    @State private var sharingMarkdown = false
     /// Asking the writing assistant about this writing, with the words chosen
     /// in it when asked.
     @State private var askingAssistant: AgentRemoteWriting?
@@ -784,8 +595,8 @@ struct DevotionalView: View {
     @State private var keptCopies = 0
     /// Said once edits were kept as a copy beside a newer version.
     @State private var keptEditsNotice: String?
-    /// Leaving editing to ask the assistant, which saves on its own terms.
-    @State private var handingToAssistant = false
+    /// Leaving editing for an action that needs the last keystroke saved first.
+    @State private var preparingSavedPage = false
     /// The writing's module takes changes: one that came in a module
     /// doesn't, so the assistant isn't offered for it.
     private var writingIsEditable: Bool { saveLine.access.canEdit }
@@ -875,9 +686,8 @@ struct DevotionalView: View {
     /// Closes the sheet the writing is in, where it is in one.
     var closeHost: (() -> Void)? = nil
 
-    init(devotional: Devotional, moduleId: String, initialMode: DevotionalViewMode = .read, onBack: (() -> Void)? = nil, onNavigateToVerse: ((Int) -> Void)? = nil, opensAssistant: Bool = false, closeHost: (() -> Void)? = nil, panelMenu: PanelWritingMenu? = nil) {
+    init(devotional: Devotional, moduleId: String, initialMode: DevotionalViewMode = .read, onBack: (() -> Void)? = nil, onNavigateToVerse: ((Int) -> Void)? = nil, opensAssistant: Bool = false, closeHost: (() -> Void)? = nil) {
         self.closeHost = closeHost
-        self.panelMenu = panelMenu
         self.opensAssistant = opensAssistant
         self.initialDevotional = devotional
         _moduleId = State(initialValue: moduleId)
@@ -910,12 +720,6 @@ struct DevotionalView: View {
     }
     static let pageColor = Color(uiColor: pageUIColor)
 
-    /// In the tool panel the page is the panel's ground, as the panel's other
-    /// contents are; on its own, the writing's page.
-    private var pageGround: Color {
-        panelMenu != nil ? LampTheme.panelBackground : Self.pageColor
-    }
-
     /// The text has the caret. The formatting tools show only then, over the
     /// keyboard, as a writing app's do; the page above stays clear.
     @State private var editorFocused = false
@@ -923,34 +727,6 @@ struct DevotionalView: View {
 
     private var showsFormattingBar: Bool {
         mode == .edit && editMode == .visual && editorFocused
-    }
-
-    /// In the tool panel, where the reader's split runs on under the
-    /// keyboard: where the keyboard is, and where this view is, so the page
-    /// and its formatting tools can stop above it.
-    @State private var keyboardFrame: CGRect?
-    @State private var frameInWindow: CGRect = .zero
-    /// This view said its text had the keyboard, so a panel below the
-    /// reader takes the space above it, as a note being typed does.
-    @State private var claimedKeyboardSpace = false
-
-    /// How far the keyboard reaches up into this view: none when it's
-    /// beside it, as a floating keyboard over the reader is.
-    private var keyboardOverlap: CGFloat {
-        guard panelMenu != nil, let keyboardFrame, frameInWindow.height > 0,
-              keyboardFrame.intersects(frameInWindow) else { return 0 }
-        // From the keyboard's foot, the window's, at most: a layout pushed
-        // down any way mustn't ask for more room than the keyboard takes.
-        let foot = min(frameInWindow.maxY, keyboardFrame.maxY)
-        return min(max(0, foot - keyboardFrame.minY), frameInWindow.height)
-    }
-
-    /// Typing in the panel, the split is told, as a note being typed tells
-    /// it: a panel below the reader then takes the space above the keyboard.
-    private func claimKeyboardSpace(_ claim: Bool) {
-        guard panelMenu != nil, claim != claimedKeyboardSpace else { return }
-        claimedKeyboardSpace = claim
-        NoteEditorFocus.shared.isEditing = claim
     }
 
     /// The title is drawn at the top of the page in reading and in visual
@@ -995,33 +771,8 @@ struct DevotionalView: View {
             }
         }
         .animation(.easeOut(duration: 0.2), value: showsFormattingBar)
-        // Above the keyboard, which the reader's split doesn't make room
-        // for beside a panel; measured outside the room made, so making it
-        // doesn't move what it's measured from.
-        .padding(.bottom, keyboardOverlap)
-        // Whatever the page inside asks for, the panel's height is the
-        // panel's: the room made otherwise made the writing taller than the
-        // panel, and the whole screen sat a hundred points low to fit it.
         .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
-        // The page shortened under the caret: brought back round to it as
-        // the keyboard rises, or grows.
-        .onChange(of: keyboardOverlap) { before, now in
-            guard now > before, editorFocused else { return }
-            tiptapCoordinator?.revealCaret()
-        }
-        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frameInWindow = $0 }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
-            guard panelMenu != nil, let frame = KeyboardFrame.inWindow(note) else { return }
-            let duration = note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double ?? 0.25
-            withAnimation(.easeOut(duration: duration)) { keyboardFrame = frame }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { note in
-            let duration = note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double ?? 0.25
-            withAnimation(.easeOut(duration: duration)) { keyboardFrame = nil }
-        }
-        .onChange(of: editorFocused, initial: true) { _, focused in claimKeyboardSpace(focused) }
-        .background(pageGround.ignoresSafeArea())
-        .onChange(of: panelMenuState, initial: true) { publishPanelMenu() }
+        .background(Self.pageColor.ignoresSafeArea())
         .lampToast($putBackToast)
         .onReceive(NotificationCenter.default.publisher(for: .writingPutBack)) { note in
             guard let title = note.userInfo?["title"] as? String,
@@ -1033,13 +784,8 @@ struct DevotionalView: View {
             countOpen(LampExactID(devotional.id))
             unstored?.remove(.init(writing: devotional, markdown: markdownContent))
         }
-        .onDisappear {
-            panelMenu?.withdraw(by: panelMenuOwner)
-            claimKeyboardSpace(false)
-        }
-        .if(panelMenu == nil) { editor in
-            editor.lampScreenBar { writingHeader }
-        }
+        .onDisappear { pinTask?.cancel() }
+        .lampScreenBar { writingHeader }
         .toolbar { toolbarContent }
         .alert(
             "Can’t Restore Original Wording",
@@ -1064,6 +810,9 @@ struct DevotionalView: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(keptEditsNotice ?? "")
+        }
+        .sheet(isPresented: $sharingMarkdown) {
+            MarkdownShareSheet(markdown: markdownContent)
         }
         .sheet(isPresented: $showingMetadataEditor) {
             MetadataEditorSheet(devotional: $devotional) {
@@ -1258,8 +1007,7 @@ struct DevotionalView: View {
         }
         .onDisappear {
             syncPollingTask?.cancel()
-            // A full-screen cover leaves the editor open. In the panel,
-            // calling onBack here would remove it from behind the cover.
+            // A full-screen cover leaves the editor open.
             if WritingStore.shared.usesLibrary && (fullScreenImageItem != nil || openDeck != nil) { return }
             saveTask?.cancel()
             let departure = WritingSaveLine.Departure(.init(writing: devotional, markdown: markdownContent))
@@ -1294,9 +1042,8 @@ struct DevotionalView: View {
                 syncPollingTask?.cancel()
                 syncPollingTask = nil
 
-                // Asking the assistant reads the page and saves, waiting for
-                // the save, itself.
-                guard !handingToAssistant else { return }
+                // Pinning and asking the assistant each wait for the save themselves.
+                guard !preparingSavedPage else { return }
                 // The page is read first, for typing the editor hadn't
                 // reported yet; then what it shows is saved, and waited for
                 // (a save finding a newer copy keeps the edits beside it);
@@ -1503,7 +1250,7 @@ struct DevotionalView: View {
                 moduleId: moduleId,
                 header: readModeHeader,
                 showsHeader: showsDocumentHeader,
-                pageBackground: panelMenu != nil ? .lampPanelBackground : Self.pageUIColor,
+                pageBackground: Self.pageUIColor,
                 onCoordinatorReady: { coordinator in
                     tiptapCoordinator = coordinator
                     connectReviewMarks(to: coordinator)
@@ -1576,15 +1323,12 @@ struct DevotionalView: View {
         }
         // Under the bars at both ends while reading; above the formatting
         // tools while they show, so the caret is never kept beneath them.
-        // In the tool panel, below its header: the page pads its top by the
-        // web view's own safe area, which a SwiftUI bar like the panel's
-        // header isn't part of, so the title went under its controls.
         .ignoresSafeArea(.container, edges: pageIgnoredEdges)
     }
 
     private var pageIgnoredEdges: Edge.Set {
         var edges: Edge.Set = showsFormattingBar ? [] : [.bottom]
-        if panelMenu == nil && accessNotice == nil { edges.insert(.top) }
+        if accessNotice == nil { edges.insert(.top) }
         return edges
     }
 
@@ -1804,9 +1548,8 @@ struct DevotionalView: View {
     /// version is shown whatever this copy is dated, since an immediate save
     /// dates it before knowing whether it wrote.
     private func takeInNewerStoredCopy(regardless: Bool = false) async {
-        // Not while the writing is handed to the assistant, which reads the
-        // editor and saves what it shows itself.
-        guard regardless || !handingToAssistant else { return }
+        // Keep the page stable while taking its last edits for a pin or the assistant.
+        guard regardless || !preparingSavedPage else { return }
         let stored = await saveLine.load(id: devotional.meta.id, moduleId: moduleId)
         // Read or presented only, with nothing here waiting to be saved: while
         // editing, typing the editor hasn't reported yet can't be ruled out,
@@ -1814,75 +1557,82 @@ struct DevotionalView: View {
         // Not before the editor is there to take it: it would load the copy it
         // began with, and this one would be passed over as already shown.
         guard let stored, regardless || (stored.meta.lastModified ?? 0) > (devotional.meta.lastModified ?? 0),
-              mode != .edit, !hasUnsavedChanges, !isSaving, saveTask == nil, regardless || !handingToAssistant,
+              mode != .edit, !hasUnsavedChanges, !isSaving, saveTask == nil, regardless || !preparingSavedPage,
               tiptapCoordinator != nil else { return }
         replace(with: stored)
     }
 
-    /// Opens the writing's chat with the assistant, taking along whatever is
-    /// chosen in the writing.
-    private func askAssistant() {
-        Task { @MainActor in
-            // The assistant changes the writing on the Mac: editing it here at
-            // the same time would be two hands on one page. So everything
-            // typed, reported or not, is saved first, no save is left queued
-            // to land over the assistant's change, and the writing is read
-            // while asking, taking the change in when it comes.
-            let editing = mode == .edit
-            handingToAssistant = true
-            defer { handingToAssistant = false }
-            // A save already under way finishes first, so what's read from
-            // the editor next isn't marked saved by it.
-            for _ in 0..<100 where isSaving {
-                try? await Task.sleep(for: .milliseconds(50))
-            }
-            var live: String?
-            var chosen = ""
-            let generation = documentGeneration
-            if let coordinator = tiptapCoordinator {
-                // Taken before leaving editing clears them.
+    private func pinBesideReader(in navigator: AppNavigator) {
+        guard !preparingSavedPage else { return }
+        pinTask?.cancel()
+        pinTask = Task {
+            guard await prepareSavedPage(includeSelection: false) != nil, !Task.isCancelled else { return }
+            closeHost?()
+            PhoneStudyPane.shared.pinBesideReader(devotional.writingPin(moduleID: moduleId), in: navigator)
+        }
+    }
+
+    /// Finish the editor's pending changes before another view reads the saved writing.
+    private func prepareSavedPage(includeSelection: Bool) async -> (chosen: String, saving: Bool)? {
+        guard !preparingSavedPage else { return nil }
+        let editing = mode == .edit
+        preparingSavedPage = true
+        defer { preparingSavedPage = false }
+        // A save already under way finishes first, so what's read from
+        // the editor next isn't marked saved by it.
+        for _ in 0..<100 where isSaving {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        var live: String?
+        var chosen = ""
+        let generation = documentGeneration
+        if let coordinator = tiptapCoordinator {
+            if includeSelection {
                 chosen = await withCheckedContinuation { continuation in
                     coordinator.getChosenWords { continuation.resume(returning: $0) }
                 }
-                if editing {
-                    live = await Self.readPage(coordinator, leaving: { withAnimation { mode = .read } }, visual: editMode == .visual)
-                }
             }
-            saveTask?.cancel()
-            saveTask = nil
-            // Every write already started finishes first: an immediate save's
-            // detached one, and one in progress.
-            if await inFlightWrite?.value == .keptCopy { return }
-            for _ in 0..<100 where isSaving {
-                try? await Task.sleep(for: .milliseconds(50))
+            if editing {
+                live = await Self.readPage(coordinator, leaving: { withAnimation { mode = .read } }, visual: editMode == .visual)
             }
-            // A stored copy put in the editor's place meanwhile: what was
-            // read is the text it replaced, and nothing is asked.
-            guard generation == documentGeneration else { return }
-            // Edits are saved for the assistant: those reported, and typing
-            // read from the page while editing that wasn't yet. Nothing else
-            // is: the page's own Markdown for an unedited writing can differ
-            // from what's stored (a fourth-level heading, a comment) and
-            // would lose it.
-            var saving = hasUnsavedChanges
-            if let live, live != markdownContent, isTyped(live) {
-                takingInStoredCopy = true
-                markdownContent = saveLine.pageText(live)
-                saving = true
-            }
-            if saving {
-                let shown = markdownContent
-                let copiesBefore = keptCopies
-                hasUnsavedChanges = true
-                await saveNow()
-                // Kept beside a newer version: that's the one to ask about,
-                // once it's shown.
-                guard keptCopies == copiesBefore else { return }
-                // Not saved here: nothing goes to the assistant from text the
-                // library doesn't have. The save's own error shows.
-                guard !hasUnsavedChanges, saveState != .error, persistedMarkdown == shown else { return }
-            }
-            if editing && mode == .edit { withAnimation { mode = .read } }
+        }
+        saveTask?.cancel()
+        saveTask = nil
+        // Every write already started finishes first: an immediate save's
+        // detached one, and one in progress.
+        if await inFlightWrite?.value == .keptCopy { return nil }
+        for _ in 0..<100 where isSaving {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        // A stored copy put in the editor's place meanwhile: what was
+        // read is the text it replaced, and nothing is asked.
+        guard generation == documentGeneration else { return nil }
+        // Save edits already reported and typing
+        // read from the page while editing that wasn't yet. Nothing else
+        // is: the page's own Markdown for an unedited writing can differ
+        // from what's stored (a fourth-level heading, a comment) and
+        // would lose it.
+        var saving = hasUnsavedChanges
+        if let live, live != markdownContent, isTyped(live) {
+            takingInStoredCopy = true
+            markdownContent = saveLine.pageText(live)
+            saving = true
+        }
+        if saving {
+            let shown = markdownContent
+            let copiesBefore = keptCopies
+            hasUnsavedChanges = true
+            await saveNow()
+            guard keptCopies == copiesBefore else { return nil }
+            guard !hasUnsavedChanges, saveState != .error, persistedMarkdown == shown else { return nil }
+        }
+        if editing && mode == .edit { withAnimation { mode = .read } }
+        return (chosen, saving)
+    }
+
+    private func askAssistant() {
+        Task { @MainActor in
+            guard let (chosen, saving) = await prepareSavedPage(includeSelection: true) else { return }
             var asked = AgentRemoteWriting(id: devotional.meta.id, moduleID: moduleId, title: devotional.meta.title)
             let words = chosen.trimmingCharacters(in: .whitespacesAndNewlines)
             asked.selection = words.isEmpty ? nil : words
@@ -1894,6 +1644,7 @@ struct DevotionalView: View {
             // without checking, and checks while it waits.
             asked.savedHere = saving
             asked.syncFirst = saving ? true : await asked.isWaitingToGoUp()
+            guard aiFeatures.isEnabled else { return }
             askingAssistant = asked
         }
     }
@@ -2191,7 +1942,18 @@ struct DevotionalView: View {
                 }
                 if !linkedDecks.isEmpty { slidesButton }
                 Button("Share Writing File", systemImage: "doc", action: shareDevotional)
-                ShareLink("Share as Markdown", item: markdownContent)
+                // Resolve the share payload in the sheet so the open menu
+                // doesn't depend on the editor's Markdown.
+                Button("Share as Markdown", systemImage: "square.and.arrow.up") {
+                    sharingMarkdown = true
+                }
+                if let navigator {
+                    Divider()
+                    WritingPinButton(item: devotional.writingPin(moduleID: moduleId)) {
+                        pinBesideReader(in: navigator)
+                    }
+                    .disabled(preparingSavedPage)
+                }
             }
         }
     }
@@ -2199,10 +1961,7 @@ struct DevotionalView: View {
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
         // Bottom toolbar with single mode button (hidden in present mode).
-        // In the tool panel these are in the reader's More menu instead.
-        if mode != .present && panelMenu == nil {
-            // The writing assistant, on the Mac, while the AI features are on,
-            // for a writing it may change.
+        if mode != .present {
             if aiFeatures.isEnabled && writingIsEditable {
                 ToolbarItem(placement: .bottomBar) {
                     Button(action: askAssistant) {
@@ -2256,187 +2015,6 @@ struct DevotionalView: View {
                 }
                 .accessibilityLabel("Mode: \(modeLabel)")
             }
-        }
-    }
-
-    /// What the panel's menu rows depend on.
-    private struct PanelMenuState: Equatable {
-        var mode: DevotionalViewMode
-        var editMode: DevotionalEditMode
-        var editable: Bool
-        var canType: Bool
-        var assistant: Bool
-        var files: Bool
-        var syncIsOff: Bool
-        var review: Int
-        var unshown: Int
-        var canRestore: Bool
-        var fontSize: CGFloat
-        var presentFontMultiplier: CGFloat
-        var syncStatus: ModuleSyncStatus
-        var decks: [String]
-    }
-
-    private var panelMenuState: PanelMenuState {
-        PanelMenuState(
-            mode: mode, editMode: editMode, editable: writingIsEditable, canType: canType,
-            assistant: aiFeatures.isEnabled, files: showsFilesButton, syncIsOff: syncIsOff,
-            review: Self.showsReviewMarks(mode: mode, marksReviewable: marksReviewable) ? reviewSession.count : 0,
-            unshown: reviewSession.unshownMarks, canRestore: reviewSession.canRestore,
-            fontSize: fontSize, presentFontMultiplier: presentFontMultiplier,
-            syncStatus: syncStatus, decks: linkedDecks.map { "\($0.id)\u{1F}\($0.title)" }
-        )
-    }
-
-    /// The writing's bar controls, as rows for a More menu: the modes, the
-    /// text size, the writing's own actions under how its sync stands, and
-    /// what's left to review.
-    private func publishPanelMenu() {
-        guard let panelMenu else { return }
-        typealias Item = PanelWritingMenu.Item
-        var sections: [PanelWritingMenu.Section] = []
-        // Back to the list, here too for where the panel has no header of
-        // its own (side by side on iPad).
-        sections.append(.init(id: "list", items: [
-            Item(id: "all-writing", title: "All Writing", systemImage: "list.bullet") { leaveForList() },
-        ]))
-        var modes = [
-            Item(id: "present", title: "Present", systemImage: "rectangle.expand.vertical",
-                 isChecked: mode == .present) { withAnimation { mode = .present } },
-            Item(id: "read", title: "Read", systemImage: "book",
-                 isChecked: mode == .read) { withAnimation { mode = .read } },
-        ]
-        if canType {
-            modes.append(Item(id: "markdown", title: "Markdown Edit", systemImage: "chevron.left.forwardslash.chevron.right",
-                              isChecked: mode == .edit && editMode == .markdown) { switchToMarkdownEdit() })
-            modes.append(Item(id: "visual", title: "Visual Edit", systemImage: "pencil",
-                              isChecked: mode == .edit && editMode == .visual) { switchToVisualEdit() })
-        }
-        sections.append(.init(id: "modes", items: modes))
-        if mode == .read {
-            sections.append(.init(id: "text-size", steppers: [
-                .init(id: "font", title: "Text Size", systemImage: "textformat.size",
-                      decreaseLabel: "Smaller Text", increaseLabel: "Larger Text",
-                      canDecrease: fontSize > 12, canIncrease: fontSize < 32,
-                      decrease: { fontSize = max(12, fontSize - 2) },
-                      increase: { fontSize = min(32, fontSize + 2) }),
-            ]))
-        } else if mode == .present {
-            sections.append(.init(id: "text-size", steppers: [
-                .init(id: "present-font", title: "Text Size", systemImage: "textformat.size",
-                      decreaseLabel: "Smaller Text", increaseLabel: "Larger Text",
-                      canDecrease: presentFontMultiplier > 1.0, canIncrease: presentFontMultiplier < 4.0,
-                      decrease: { setPresentFontMultiplier(presentFontMultiplier - 0.25) },
-                      increase: { setPresentFontMultiplier(presentFontMultiplier + 0.25) }),
-            ]))
-        }
-        var actions: [Item] = []
-        if showsFilesButton {
-            actions.append(Item(id: "files", title: "Files", systemImage: "doc.on.doc",
-                                opensSomething: true) { showingFiles = true })
-        }
-        if mode != .present {
-            for entry in linkedDecks {
-                let title = linkedDecks.count == 1 ? "Slides" : "Slides: \(entry.title)"
-                let deckID = entry.id
-                // The deck as it is when tapped: a sync can bring a newer
-                // copy under the same name without the rows changing.
-                actions.append(Item(id: "deck-\(deckID)", title: title, systemImage: "rectangle.on.rectangle",
-                                    opensSomething: true) {
-                    if let current = linkedDecks.first(where: { $0.id == deckID }) { openDeck = current }
-                })
-            }
-            actions.append(Item(id: "share-file", title: "Share Writing File", systemImage: "square.and.arrow.up",
-                                opensSomething: true) { shareDevotional() })
-            actions.append(Item(id: "share-markdown", title: "Share as Markdown", systemImage: "doc.plaintext",
-                                opensSomething: true) {
-                DevotionalSharingManager.shared.shareMarkdown(markdownContent)
-            })
-        }
-        if canType {
-            actions.append(Item(id: "metadata", title: "Edit Metadata", systemImage: "info",
-                                opensSomething: true) { showingMetadataEditor = true })
-        }
-        if aiFeatures.isEnabled && writingIsEditable {
-            actions.append(Item(id: "assistant", title: "Ask the Assistant",
-                                systemImage: "bubble.left.and.text.bubble.right",
-                                opensSomething: true) { askAssistant() })
-        }
-        sections.append(.init(
-            id: "actions",
-            note: mode == .edit ? syncNote : nil,
-            items: actions
-        ))
-        if Self.showsReviewMarks(mode: mode, marksReviewable: marksReviewable) && reviewSession.count > 0 {
-            var review: [Item] = []
-            if mode == .edit && editMode == .markdown {
-                review.append(Item(id: "review-visual", title: "Visual Edit", systemImage: "pencil") {
-                    switchToVisualEdit()
-                })
-            } else {
-                review.append(Item(id: "review-next", title: "Next Change", systemImage: "chevron.down") {
-                    tiptapCoordinator?.goToReviewMark(forward: true)
-                })
-                review.append(Item(id: "review-previous", title: "Previous Change", systemImage: "chevron.up") {
-                    tiptapCoordinator?.goToReviewMark(forward: false)
-                })
-                if editing {
-                    // Both can answer with an alert.
-                    review.append(Item(id: "review-selection", title: "Mark Selection as Reviewed",
-                                       systemImage: "text.badge.checkmark", opensSomething: true) { markSelectionAsReviewed() })
-                    if reviewSession.canRestore {
-                        review.append(Item(id: "review-restore", title: "Restore Original Wording",
-                                           systemImage: "arrow.uturn.backward", opensSomething: true) { restoreSelection() })
-                    }
-                }
-            }
-            if editing {
-                review.append(Item(id: "review-all", title: "Mark All as Reviewed", systemImage: "checkmark.circle") {
-                    markAllAsReviewed()
-                })
-            }
-            let count = reviewSession.count == 1 ? "1 to Review" : "\(reviewSession.count) to Review"
-            let title: String
-            if mode == .edit && editMode == .markdown {
-                title = "\(count). Changes are marked in Visual."
-            } else if reviewSession.unshownMarks > 0 {
-                title = "\(count). \(unshownReviewMessage)"
-            } else {
-                title = count
-            }
-            sections.append(.init(id: "review", note: .init(text: title), items: review))
-        }
-        panelMenu.publish(sections, leave: { leaveForList() }, by: panelMenuOwner)
-    }
-
-    /// Back to the panel's list, with what was typed in the last moment,
-    /// which the editor reports only after a pause: leaving at once, the
-    /// save as the view goes saved only what it had reported. As leaving
-    /// editing does, the page's Markdown is taken only if it holds typing,
-    /// not only the page's own way of writing what it was given (a
-    /// fourth-level heading, a comment). Saved then as the view goes, as
-    /// every way out of a writing is, without waiting on the save.
-    private func leaveForList() {
-        guard !leavingForList else { return }
-        guard mode == .edit, let coordinator = tiptapCoordinator else {
-            onBack?()
-            return
-        }
-        leavingForList = true
-        let owner = panelMenuOwner
-        let generation = documentGeneration
-        Task { @MainActor in
-            defer { leavingForList = false }
-            let live = await Self.readPage(coordinator, within: 1)
-            if let live, live != markdownContent, isTyped(live), generation == documentGeneration {
-                takingInStoredCopy = true
-                markdownContent = saveLine.pageText(live)
-                hasUnsavedChanges = true
-            }
-            // Only while this writing is still the panel's: one left another
-            // way meanwhile, and another opened, isn't closed by it.
-            guard panelMenu?.isOwned(by: owner) == true else { return }
-            onBack?()
         }
     }
 
@@ -3856,9 +3434,13 @@ struct DevotionalView: View {
         .presentationCompactAdaptation(.popover)
     }
 
-    /// How this writing's sync stands, for the sync button's popover and
-    /// the panel's More menu.
-    private var syncNote: PanelWritingMenu.Note {
+    private struct SyncNote {
+        let text: String
+        var systemImage: String?
+        var tint: Color = .secondary
+    }
+
+    private var syncNote: SyncNote {
         switch syncStatus {
         case .synced:
             let backendName = SyncCoordinator.shared.settings.backend.displayName

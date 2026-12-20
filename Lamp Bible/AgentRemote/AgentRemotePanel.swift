@@ -51,6 +51,8 @@ struct AskAssistantSheet: View {
     /// Why sending waits, while the writing's sync is waited on.
     @State private var syncHeld: String?
 
+    @ObservedObject private var aiFeatures = AIFeatures.shared
+
     var body: some View {
         NavigationStack {
             AgentRemotePanel(
@@ -74,6 +76,9 @@ struct AskAssistantSheet: View {
                         .accessibilityLabel("Close")
                 }
             }
+        }
+        .onChange(of: aiFeatures.isEnabled, initial: true) { _, enabled in
+            if !enabled { dismiss() }
         }
         .presentationDetents([.medium, .large])
     }
@@ -145,6 +150,8 @@ struct ReaderChatSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var client = AgentRemoteClient.shared
 
+    @ObservedObject private var aiFeatures = AIFeatures.shared
+
     var body: some View {
         NavigationStack {
             AgentRemotePanel(reading: LampAgentRemoteReading(), referenceLabel: "Reader Chat", toolText: .current)
@@ -156,6 +163,9 @@ struct ReaderChatSheet: View {
                             .accessibilityLabel("Close")
                     }
                 }
+        }
+        .onChange(of: aiFeatures.isEnabled, initial: true) { _, enabled in
+            if !enabled { dismiss() }
         }
         .presentationDetents([.medium, .large])
     }
@@ -171,15 +181,14 @@ struct AgentRemotePanel: View {
     let referenceLabel: String
     /// The panel's text as set, for the conversation.
     let toolText: LampToolText
-    /// What covers the panel's top: the reader's header, in the side-by-side
-    /// split, where the panel runs up under it.
-    var topObstruction: CGFloat = 0
     /// What covers the panel's bottom: the reader's bottom bar, and the home
     /// indicator.
     var bottomObstruction: CGFloat = 0
     /// Beside the reader, where nothing lifts the panel for the keyboard:
     /// the composer makes room for it itself.
     var besideReader = false
+    var backLabel: String?
+    var back: (() -> Void)?
     /// The writing this panel asks about, when it's the writing's own chat.
     var writing: AgentRemoteWriting?
     /// Why nothing can be sent yet, said above the composer.
@@ -215,45 +224,60 @@ struct AgentRemotePanel: View {
     private var keyboardUp: Bool { keyboardHeight > 100 }
 
     var body: some View {
-        content
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { panelHeight = $0 }
-            .onAppear {
-                if writing != nil { selection = writing?.selection }
-                // Another chat left open isn't this writing's: its draft and
-                // composer would be that chat's.
-                if writing != nil, client.openChatID != nil, !showsWritingChat { client.closeChat() }
-                client.panelAppeared()
-                openWritingChat()
+        VStack(spacing: 0) {
+            if let backLabel, let back {
+                HStack {
+                    Button(backLabel, systemImage: "chevron.backward", action: back)
+                        .lineLimit(1)
+                        .accessibilityIdentifier("lamp.study.chatBack")
+                    Spacer(minLength: 8)
+                    Label("Chat", systemImage: "bubble.left.and.bubble.right").fixedSize()
+                }
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 16)
+                .frame(minHeight: 44)
+                Divider()
             }
-            // The writing's chat, once the Mac's list says it has one, or
-            // once connected with a list kept from before.
-            .onChange(of: client.chats) { openWritingChat() }
-            .onChange(of: client.phase) { _, phase in
-                // Connected again, perhaps to another Mac: its copy of the
-                // writing's chat is looked for afresh.
-                if case .connected = phase {} else { openedWritingChat = false }
-                openWritingChat()
-            }
-            .onDisappear {
-                if writing == nil, composerFocused || codeFocused { NoteEditorFocus.shared.isEditing = false }
-                client.panelDisappeared()
-            }
-            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
-                guard let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
-                let screen = UIScreen.main.bounds
-                keyboardHeight = frame.minY >= screen.maxY ? 0 : max(0, screen.maxY - frame.minY)
-            }
-            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
-                keyboardHeight = 0
-            }
-            // Typing here, the panel takes the space above the keyboard, as a
-            // note being typed does: the reader lays the split out around it.
-            .onChange(of: composerFocused || codeFocused) { _, focused in
-                // In the reader only: a sheet makes room for the keyboard itself.
-                if writing == nil { NoteEditorFocus.shared.isEditing = focused }
-            }
-            .sheet(isPresented: $showingScanner) { scannerSheet }
+            content
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { panelHeight = $0 }
+        }
+        .onAppear {
+            if writing != nil { selection = writing?.selection }
+            // Another chat left open isn't this writing's: its draft and
+            // composer would be that chat's.
+            if writing != nil, client.openChatID != nil, !showsWritingChat { client.closeChat() }
+            client.panelAppeared()
+            openWritingChat()
+        }
+        // The writing's chat, once the Mac's list says it has one, or
+        // once connected with a list kept from before.
+        .onChange(of: client.chats) { openWritingChat() }
+        .onChange(of: client.phase) { _, phase in
+            // Connected again, perhaps to another Mac: its copy of the
+            // writing's chat is looked for afresh.
+            if case .connected = phase {} else { openedWritingChat = false }
+            openWritingChat()
+        }
+        .onDisappear {
+            if writing == nil, composerFocused || codeFocused { NoteEditorFocus.shared.isEditing = false }
+            client.panelDisappeared()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
+            guard let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
+            let screen = UIScreen.main.bounds
+            keyboardHeight = frame.minY >= screen.maxY ? 0 : max(0, screen.maxY - frame.minY)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            keyboardHeight = 0
+        }
+        // Typing here, the panel takes the space above the keyboard, as a
+        // note being typed does: the reader lays the split out around it.
+        .onChange(of: composerFocused || codeFocused) { _, focused in
+            // In the reader only: a sheet makes room for the keyboard itself.
+            if writing == nil { NoteEditorFocus.shared.isEditing = focused }
+        }
+        .sheet(isPresented: $showingScanner) { scannerSheet }
     }
 
     @ViewBuilder
@@ -744,7 +768,6 @@ struct AgentRemotePanel: View {
                 chatHeader(chat)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 8)
-                    .padding(.top, topObstruction)
                     .background(.bar)
             })
             .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -975,7 +998,7 @@ struct AgentRemotePanel: View {
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.top, 16 + topObstruction)
+            .padding(.top, 16)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {

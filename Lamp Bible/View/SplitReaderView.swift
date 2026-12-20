@@ -48,12 +48,8 @@ struct SplitReaderView: View {
     @AppStorage("toolFontSize") private var toolFontSize: Int = 16
     @AppStorage("selectedNotesModuleId") private var notesModuleId: String = "notes"
     @AppStorage("selectedCommentarySeries") private var selectedCommentarySeries: String = ""
-    @AppStorage("selectedDevotionalsModuleId") private var devotionalsModuleId: String = WritingCollection.id
     @State private var hasUserScrolled: Bool = false
     @State private var toolbarsHidden: Bool = false
-    /// A writing in the panel puts its controls here, for the reader's More
-    /// menu to show.
-    @State private var panelWritingMenu = PanelWritingMenu()
     /// Shared by both panes so a scroll in either collapses both headers.
     @State private var toolbarsCollapsed: Bool = false
     @State private var pendingAddNoteVerse: Int? = nil  // Trigger add note sheet in tool panel
@@ -63,7 +59,6 @@ struct SplitReaderView: View {
     @State private var notesModules: [Module] = []
     @State private var commentarySeries: [String] = []
     @State private var toolRevision = 0
-    @State private var devotionalsModules: [Module] = []
 
     // Derived from currentVerseId - always in sync
     private var currentBook: Int {
@@ -157,10 +152,6 @@ struct SplitReaderView: View {
             return "Notes"
         case .commentary:
             return selectedCommentarySeries.isEmpty ? "Commentary" : selectedCommentarySeries
-        case .devotionals:
-            return "Writing"
-        case .chat:
-            return "Chat"
         }
     }
 
@@ -178,13 +169,18 @@ struct SplitReaderView: View {
         .environment(\.studyNavigator, navigator ?? localStudy)
         .environment(\.leaveStudySheet, nil)
         // A passage pushed inside a full-screen book owns its own stack.
-        // Keep Dictionaries local there so Back returns to this passage.
+        // Keep the pin’s destinations local there so Back returns to this passage.
         .sheet(isPresented: Binding(
-            get: { localStudy.currentPlace == .dictionaries },
+            get: { localStudy.currentPlace == .dictionaries || localStudy.currentPlace == .writing },
             set: { if !$0 { localStudy.pop(to: .today) } }
         )) {
             NavigationStack {
-                localDictionaries
+                if case .writing(let writing) = localStudy.path.last {
+                    DevotionalView(devotional: writing.linked.devotional, moduleId: writing.linked.moduleId,
+                                   closeHost: { localStudy.pop(to: .today) })
+                } else {
+                    localDictionaries
+                }
             }
             .environment(localStudy)
         }
@@ -220,8 +216,7 @@ struct SplitReaderView: View {
         .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { notification in
             let changed = LibraryModulesChange.types(in: notification)
             if changed.contains(.commentary) { commentarySeries = [] }
-            if changed.contains(.commentary) || (changed.contains(.notes) && ModuleDatabase.shared.isClaimed(.notes))
-                || (changed.contains(.devotional) && ModuleDatabase.shared.isClaimed(.devotional)) {
+            if changed.contains(.commentary) || (changed.contains(.notes) && ModuleDatabase.shared.isClaimed(.notes)) {
                 toolRevision &+= 1
             }
         }
@@ -253,15 +248,11 @@ struct SplitReaderView: View {
                 series = await ToolPanelView.commentarySeriesList(bundled: .shared, user: user)
                 if series.failed { print("Couldn’t load all split reader commentary series after retry") }
             }
-            let devotionals: [Module]?
-            do { devotionals = try await WritingStore.shared.modules() }
-            catch { devotionals = user.isClaimed(.devotional) ? nil : [] }
-            return (notes: notes, series: series.names, devotionals: devotionals)
+            return (notes: notes, series: series.names)
         }.value
         guard !Task.isCancelled, revision == toolRevision else { return }
         notesModules = loaded.notes
         commentarySeries = loaded.series
-        if let modules = loaded.devotionals { devotionalsModules = modules }
     }
 
     @ViewBuilder
@@ -559,11 +550,7 @@ struct SplitReaderView: View {
             },
             notesModules: notesModules,
             commentarySeries: commentarySeries,
-            devotionalsModules: devotionalsModules,
-            trailingPanelWidth: isHorizontalSplit ? rightPanelWidth + 12 : 0,
-            // Side by side the panel has no header, so its writing's
-            // controls are in the reader's menu; below, in the panel's own.
-            panelWritingMenu: showsRightPanel ? panelWritingMenu : nil
+            trailingPanelWidth: isHorizontalSplit ? rightPanelWidth + 12 : 0
         )
         .onAppear {
             // Enable scroll linking after initial load completes
@@ -591,8 +578,7 @@ struct SplitReaderView: View {
             toolbarsCollapsed: $toolbarsCollapsed,
             hideHeader: isHorizontalSplit,
             sharedHeaderHeight: isHorizontalSplit ? readerHeaderHeight : 0,
-            requestAddNoteForVerse: $pendingAddNoteVerse,
-            panelWritingMenu: panelWritingMenu
+            requestAddNoteForVerse: $pendingAddNoteVerse
         )
         // Fades while letting go of the divider would close it.
         .opacity(panelDragWouldClose ? 0.4 : 1)

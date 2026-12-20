@@ -46,16 +46,24 @@ final class PhoneStudyPaneTests: XCTestCase {
     func testMigrationOfEveryStoredModeWithAndWithoutAI() {
         let modes: [(String?, LampStudyPane.Tool)] = [
             (nil, .commentary), ("Unknown", .commentary), ("Commentary", .commentary),
-            ("Devotionals", .commentary), ("Notes", .notes), ("Chat", .commentary)
+            ("Devotionals", .commentary), ("Writing", .commentary), ("Notes", .notes), ("Chat", .commentary)
         ]
         for enabled in [false, true] {
             for (value, tool) in modes {
                 defaults.removeObject(forKey: PhoneStudyPane.key)
+                defaults.removeObject(forKey: "notesPanelVisible")
                 defaults.set(value, forKey: "toolPanelMode")
                 let pane = PhoneStudyPane(defaults: defaults, aiEnabled: enabled)
                 let chat = value == "Chat" && enabled
                 XCTAssertEqual(pane.study, LampStudyPane(tool: tool, isChatOpen: chat), "\(value ?? "nil"), AI \(enabled)")
-                XCTAssertEqual(pane.mode, chat ? .chat : tool == .notes ? .notes : .commentary)
+                XCTAssertEqual(pane.mode, tool == .notes ? .notes : .commentary)
+                XCTAssertNil(pane.study.pinned)
+                XCTAssertEqual(defaults.bool(forKey: "notesPanelVisible"), chat)
+                if chat {
+                    XCTAssertEqual(pane.chatBackLabel, "Back to Commentary")
+                    pane.apply(.closeChat)
+                    XCTAssertEqual(pane.study, LampStudyPane())
+                }
                 XCTAssertNil(defaults.object(forKey: "toolPanelMode"))
             }
         }
@@ -66,22 +74,25 @@ final class PhoneStudyPaneTests: XCTestCase {
         pane.mode = .notes
         pane.apply(.pin(village))
         pane.apply(.pin(person))
-        pane.mode = .chat
+        pane.apply(.openChat)
         XCTAssertEqual(Set(defaults.persistentDomain(forName: suite.name)?.keys.map { $0 } ?? []),
                        [PhoneStudyPane.key, LampRecentPins.key])
         let data = try XCTUnwrap(defaults.data(forKey: PhoneStudyPane.key))
         XCTAssertEqual(try JSONDecoder().decode(LampStudyPane.self, from: data), pane.study)
         let restored = PhoneStudyPane(defaults: try XCTUnwrap(UserDefaults(suiteName: suite.name)), aiEnabled: true)
-        XCTAssertEqual(restored.mode, .chat)
+        XCTAssertTrue(restored.study.isChatOpen)
+        XCTAssertEqual(restored.mode, .pinned)
         XCTAssertEqual(restored.study.showing, .pinned(person))
         XCTAssertEqual(restored.study.backSteps, [village])
         XCTAssertEqual(restored.study.tool, .notes)
         let disabled = PhoneStudyPane(defaults: defaults, aiEnabled: false)
         XCTAssertEqual(disabled.mode, .pinned)
         XCTAssertEqual(disabled.study.pinned, person)
-        disabled.mode = .chat
+        disabled.showChat()
+        XCTAssertFalse(disabled.study.isChatOpen)
         XCTAssertEqual(disabled.mode, .pinned)
         restored.setAIEnabled(false)
+        XCTAssertFalse(restored.study.isChatOpen)
         XCTAssertEqual(restored.mode, .pinned)
         restored.mode = .notes
         let notes = PhoneStudyPane(defaults: defaults, aiEnabled: true)
@@ -151,15 +162,146 @@ final class PhoneStudyPaneTests: XCTestCase {
         XCTAssertEqual(pane.study.showing, .pinned(village))
     }
 
-    func testUnpinKeepsTheActiveChatOrWriting() {
+    func testUnpinKeepsChatOverTheFollowingTool() {
         let pane = PhoneStudyPane(defaults: defaults, aiEnabled: true)
-        for mode in [ToolPanelMode.chat, .devotionals] {
-            pane.apply(.pin(village))
-            pane.mode = mode
-            pane.apply(.unpin)
-            XCTAssertNil(pane.study.pinned)
-            XCTAssertEqual(pane.mode, mode)
+        pane.apply(.pin(village))
+        pane.showChat()
+        pane.apply(.unpin)
+        XCTAssertNil(pane.study.pinned)
+        XCTAssertTrue(pane.study.isChatOpen)
+        XCTAssertEqual(pane.chatBackLabel, "Back to Commentary")
+    }
+
+    func testAIOffBlocksChatAndTurningItOffGivesBackThePane() {
+        let pane = PhoneStudyPane(defaults: defaults, aiEnabled: false)
+        pane.mode = .notes
+        pane.showChat()
+        XCTAssertFalse(pane.study.isChatOpen)
+        XCTAssertFalse(defaults.bool(forKey: "notesPanelVisible"))
+        pane.setAIEnabled(true)
+        pane.showChat()
+        XCTAssertTrue(defaults.bool(forKey: "notesPanelVisible"))
+        XCTAssertTrue(pane.study.isChatOpen)
+        XCTAssertEqual(pane.mode, .notes)
+        XCTAssertEqual(pane.chatBackLabel, "Back to Notes")
+        pane.setAIEnabled(false)
+        XCTAssertEqual(pane.study, LampStudyPane(tool: .notes))
+        XCTAssertEqual(PhoneStudyPane(defaults: defaults, aiEnabled: true).study, pane.study)
+    }
+
+    func testChatKeepsThePinAnchorAndHistoryUntilBack() throws {
+        let pane = PhoneStudyPane(defaults: defaults, aiEnabled: true)
+        let place = try XCTUnwrap(DictionaryArticlePlace(.dictionaryEntry(moduleID: "places", key: "v", anchor: "map")))
+        pane.apply(.pin(person))
+        pane.apply(.pin(village), landing: place)
+        let before = pane.study
+        pane.showChat()
+        XCTAssertTrue(pane.study.isChatOpen)
+        XCTAssertEqual(pane.mode, .pinned)
+        XCTAssertEqual(pane.chatBackLabel, "Back to Bethany")
+        pane.apply(.closeChat)
+        XCTAssertEqual(pane.study, before)
+        XCTAssertEqual(pane.landing, place)
+        XCTAssertEqual(pane.recent.entries, [village, person])
+    }
+
+    func testWritingPinFromListOrEditorReturnsToReaderWithOnePin() {
+        let pane = PhoneStudyPane(defaults: defaults, aiEnabled: true)
+        let linked = LinkedWriting(devotional: Devotional(meta: .init(id: "a", title: "  Dawn  ")), moduleId: "journal")
+        let item = LampPinnedItem(kind: .writing, moduleID: "journal", key: "a", title: "Dawn")
+        XCTAssertEqual(linked.pin, item)
+        XCTAssertEqual(item.menuTitle(in: []), "Dawn — Writing")
+        let nav = AppNavigator()
+        let reader = AppNavigator.Screen.passage(.init(verseID: 1_001_001))
+        nav.open(reader)
+        for screen in [AppNavigator.Screen.writings, .writing(.init(linked: linked))] {
+            pane.apply(.pin(village), landing: village.articlePlace)
+            pane.apply(.openChat)
+            nav.open(screen)
+            XCTAssertEqual(pane.replacementLine(for: item), "Replaces Bethany, which stays in Recent.")
+            pane.pinBesideReader(linked.pin, in: nav)
+            XCTAssertEqual(nav.path, [reader])
+            XCTAssertEqual(pane.study.showing, .pinned(item))
+            XCTAssertFalse(pane.study.isChatOpen)
+            XCTAssertNil(pane.landing)
+            XCTAssertEqual(pane.study.backSteps.first, village)
+            XCTAssertEqual(pane.recent.entries, [item, village])
+            XCTAssertTrue(defaults.bool(forKey: "notesPanelVisible"))
+            pane.apply(.back)
+            XCTAssertEqual(pane.study.showing, .pinned(village))
         }
+    }
+
+    func testRenamingACoveredWritingKeepsChatAndBack() {
+        let pane = PhoneStudyPane(defaults: defaults, aiEnabled: true)
+        let original = LampPinnedItem(kind: .writing, moduleID: "writing", key: "id", title: "Morning")
+        let renamed = LampPinnedItem(kind: .writing, moduleID: "writing", key: "id", title: "Dawn")
+        pane.apply(.pin(village))
+        pane.apply(.pin(original))
+        pane.showChat()
+        pane.refreshWritingTitle(renamed)
+        XCTAssertTrue(pane.study.isChatOpen)
+        XCTAssertEqual(pane.chatBackLabel, "Back to Dawn")
+        XCTAssertEqual(pane.study.backSteps, [village])
+        XCTAssertEqual(pane.recent.entries, [renamed, village])
+        XCTAssertEqual(PhoneStudyPane(defaults: defaults, aiEnabled: true).study, pane.study)
+        pane.mode = .notes
+        pane.refreshWritingTitle(original)
+        XCTAssertEqual(pane.mode, .notes)
+        XCTAssertEqual(pane.study.pinned, renamed)
+    }
+
+    func testWritingPinIsReadOnlyAlongsideTheEditor() {
+        let linked = LinkedWriting(devotional: Devotional(meta: .init(title: " "), markdownContent: "Saved"),
+                                   moduleId: "journal")
+        let nav = AppNavigator()
+        nav.open(.writing(.init(linked: linked)))
+        let pane = PhoneStudyPane(defaults: defaults, aiEnabled: true)
+        pane.apply(.pin(linked.pin))
+        let page = linked.readingPage(size: 16, image: { _ in }, audio: { _ in }) { _ in }
+        XCTAssertEqual(page.viewMode, .read)
+        XCTAssertEqual(page.devotionalId, linked.id)
+        XCTAssertEqual(page.moduleId, linked.moduleId)
+        page.markdownContent = "Attempted change"
+        XCTAssertEqual(page.markdownContent, "Saved")
+        pane.showChat()
+        XCTAssertEqual(pane.chatBackLabel, "Back to Untitled")
+        XCTAssertEqual(nav.currentPlace, .writing)
+    }
+
+    func testPinnedWritingPreviewsStrongsAndNamedPassages() throws {
+        let url = try XCTUnwrap(URL(string: "lampbible://strongs/G26"))
+        XCTAssertEqual(PhonePinnedWriting.previewItem(for: ModuleTextLink(url)),
+                       .strongs(index: 0, key: "G26", displayText: "G26"))
+        let passage = ModuleTextLink.passage(reference: 43_011_001, endReference: 43_011_003, translationID: "BSB")
+        let entry = try XCTUnwrap(PhonePinnedWriting.previewItem(for: passage))
+        XCTAssertEqual(entry.translationId, "BSB")
+        XCTAssertNil(PhonePinnedWriting.previewItem(for: .writing(id: "second")))
+    }
+
+    func testOpenInWritingLoadsTheExactModuleAndCompleteSavedPage() async throws {
+        let db = try UserModulesFixture.empty(in: self)
+        let manager = ModuleSyncManager(database: db)
+        addTeardownBlock { [load = manager.initialConflictLoad] in await load?.value }
+        let store = WritingStore(database: db, manager: manager)
+        let module = "café"
+        try db.saveModule(Module(id: module, type: .devotional, name: "Journal", filePath: "journal.lamp", isEditable: true))
+        let writing = Devotional(meta: .init(title: "Dawn"), markdownContent: "Saved text")
+        try await store.saveNew(writing, moduleId: module, publishing: false)
+        let pane = PhoneStudyPane(defaults: defaults, aiEnabled: false)
+        let nav = AppNavigator()
+        nav.open(.passage(.init()))
+        let wrong = writing.writingPin(moduleID: "cafe\u{301}")
+        pane.apply(.pin(wrong))
+        await pane.openWriting(wrong, in: nav, store: store).value
+        XCTAssertEqual(nav.currentPlace, .reader)
+        let item = writing.writingPin(moduleID: module)
+        pane.apply(.pin(item))
+        await pane.openWriting(item, in: nav, store: store).value
+        guard case .writing(let screen) = nav.path.last else { return XCTFail("Missing editor") }
+        XCTAssertEqual(screen.linked.pin.id, item.id)
+        XCTAssertEqual(screen.linked.devotional.markdownContent, "Saved text")
+        XCTAssertEqual(pane.study.showing, .pinned(item))
     }
 
     func testPinUsesStoredSpellingAndKeepsAnchor() throws {

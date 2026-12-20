@@ -55,16 +55,12 @@ struct ReaderNavigationToolbarView: View {
     // Available modules (passed from parent)
     var notesModules: [Module] = []
     var commentarySeries: [String] = []
-    var devotionalsModules: [Module] = []
 
     /// In plan reading mode, the plan and the day's readings. The title then
     /// says the mode, as the Mac's plan bar does, since it is the one control
     /// still there once the toolbars hide, and opens the day's readings and
     /// the way out of the mode.
     var planContext: PlanHeaderContext? = nil
-    /// A writing's controls, while one shows in the tool panel: in the panel
-    /// it shares this toolbar, so they are offered here.
-    var panelWritingMenu: PanelWritingMenu? = nil
     @State private var showingPlanMenu = false
     /// What the plan sheet asked for that needs another sheet, done once it
     /// has gone.
@@ -90,9 +86,7 @@ struct ReaderNavigationToolbarView: View {
         onToggleSplitOrientation: (() -> Void)? = nil,
         notesModules: [Module] = [],
         commentarySeries: [String] = [],
-        devotionalsModules: [Module] = [],
-        planContext: PlanHeaderContext? = nil,
-        panelWritingMenu: PanelWritingMenu? = nil
+        planContext: PlanHeaderContext? = nil
     ) {
         _userSettings = userSettings
         _readingMetaData = readingMetaData
@@ -113,9 +107,7 @@ struct ReaderNavigationToolbarView: View {
         self.onToggleSplitOrientation = onToggleSplitOrientation
         self.notesModules = notesModules
         self.commentarySeries = commentarySeries
-        self.devotionalsModules = devotionalsModules
         self.planContext = planContext
-        self.panelWritingMenu = panelWritingMenu
     }
 
     /// A system navigation bar can't get any shorter, so the reader draws its
@@ -178,7 +170,7 @@ struct ReaderNavigationToolbarView: View {
             .font(.caption2)
         }
 
-        if isHorizontalSplit && !isCompact {
+        if isHorizontalSplit && !isCompact && !pane.study.isChatOpen {
             // The passage and the tool, in one capsule. The passage opens the
             // book picker straight away, as it does in one column; the tool
             // is the menu of tools.
@@ -208,9 +200,7 @@ struct ReaderNavigationToolbarView: View {
                     .frame(width: 1, height: 24)
 
                 StudyHeader(pane: pane, toolName: toolDisplayName,
-                            notes: notesModules.map { ($0.id, $0.name) }, commentary: commentarySeries,
-                            writings: devotionalsModules.map { ($0.id, $0.name) },
-                            showWritingList: panelWritingMenu?.leave)
+                            notes: notesModules.map { ($0.id, $0.name) }, commentary: commentarySeries)
                     .frame(idealWidth: 280, maxWidth: 300)
                     .padding(.horizontal, 4)
             }
@@ -297,8 +287,6 @@ struct ReaderNavigationToolbarView: View {
     /// reader's view settings are a page of their own behind one row, so the
     /// menu covers less of the passage and doesn't mix the two.
     private var optionsMenuContent: some View {
-        // Scrolls only when it can't fit: under the keyboard, or with a
-        // writing's controls added beside the tool panel.
         ViewThatFits(in: .vertical) {
             optionsMenuPage
             ScrollView { optionsMenuPage }
@@ -328,16 +316,12 @@ struct ReaderNavigationToolbarView: View {
             menuCaption("Highlights")
             highlightsSectionContent
 
-            if let writing = panelWritingMenu, !writing.sections.isEmpty {
-                PanelWritingMenuSections(
-                    sections: writing.sections,
-                    card: LampTheme.menuCard,
-                    cornerRadius: LampTheme.Radius.card,
-                    caption: LampTheme.caption,
-                    dismiss: { showingOptionsMenu = false }
-                )
-                .padding(.top, 6)
+            StudyMoreActions(pane: pane, notes: notesModules.map { ($0.id, $0.name) },
+                             commentary: commentarySeries) {
+                showingOptionsMenu = false
             }
+            .background(LampTheme.menuCard, in: RoundedRectangle(cornerRadius: LampTheme.Radius.card))
+            .padding(.top, 6)
 
             // Showing the tools and hiding the toolbars on the first page,
             // one tap away: behind View Options they were hard to find.
@@ -447,7 +431,7 @@ struct ReaderNavigationToolbarView: View {
                     .padding(.top, 6)
 
                 VStack(alignment: .leading, spacing: 0) {
-                    if pane.mode != .pinned {
+                    if pane.mode != .pinned && !pane.study.isChatOpen {
                         // Scroll link toggle
                         menuRow(
                             isScrollLinked ? "Unlink Scroll" : "Link Scroll",

@@ -777,6 +777,12 @@ struct StudyUITestLibrary {
         if let book { try await install(book, id: "guide", kind: .book) }
         try await store.phone.load()
 
+        let writings = WritingStore.shared
+        try await writings.ensureMyWriting()
+        let writing = Devotional(meta: DevotionalMeta(title: "In the garden"),
+                                 markdownContent: "God planted a garden in Eden.")
+        try await writings.saveNew(writing, moduleId: WritingCollection.id, publishing: false)
+
         let scope = NotesScope(moduleId: "notes", book: 1, chapter: 1)
         let notes = NotesStore.shared
         let base = try await notes.chapter(scope, creatingMyNotes: true)
@@ -798,8 +804,18 @@ private struct StudyUITestReader: View {
             if let failure {
                 Text(failure)
             } else if ready {
-                NavigationStack {
-                    SplitReaderView(date: $date, initialVerseId: 1_001_001, initialTranslationId: "BSB")
+                @Bindable var navigator = navigator
+                NavigationStack(path: $navigator.stack) {
+                    Color.clear
+                        .navigationDestination(for: AppNavigator.Screen.self) { screen in
+                            if case .passage = screen {
+                                SplitReaderView(date: $date, initialVerseId: 1_001_001, initialTranslationId: "BSB")
+                            } else if case .writings = screen {
+                                DevotionalPickerView(showNewProminent: true)
+                            } else if case .writing(let writing) = screen {
+                                DevotionalView(devotional: writing.linked.devotional, moduleId: writing.linked.moduleId)
+                            }
+                        }
                 }
             } else {
                 ProgressView()
@@ -822,6 +838,9 @@ private struct StudyUITestReader: View {
                     showingBook = true
                 } else {
                     navigator.open(.passage(.init(verseID: 1_001_001)))
+                    if ProcessInfo.processInfo.arguments.contains("-lamp-open-writings") {
+                        navigator.open(.writings)
+                    }
                     ready = true
                 }
             } catch {

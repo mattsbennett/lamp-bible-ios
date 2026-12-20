@@ -2224,13 +2224,9 @@ struct ReaderView: View {
     private let onToggleSplitOrientation: (() -> Void)?
     private let notesModules: [Module]
     private let commentarySeries: [String]
-    private let devotionalsModules: [Module]
     /// The width of a tool panel laid beside the reader, over its trailing
     /// side: the passage keeps clear of it, and the header spans both.
     private let trailingPanelWidth: CGFloat
-    /// A writing's controls, while one shows in the tool panel, for the More
-    /// menu.
-    private let panelWritingMenu: PanelWritingMenu?
     /// Beside a panel, the bar is the reader's own and the split ignores the
     /// keyboard, so it rises over the keyboard itself while its search has it.
     @State private var bottomSearchFocused = false
@@ -2263,13 +2259,10 @@ struct ReaderView: View {
         onToggleSplitOrientation: (() -> Void)? = nil,
         notesModules: [Module] = [],
         commentarySeries: [String] = [],
-        devotionalsModules: [Module] = [],
-        trailingPanelWidth: CGFloat = 0,
-        panelWritingMenu: PanelWritingMenu? = nil
+        trailingPanelWidth: CGFloat = 0
     ) {
         self.isHorizontalSplit = isHorizontalSplit
         self.trailingPanelWidth = trailingPanelWidth
-        self.panelWritingMenu = panelWritingMenu
         self.toolDisplayName = toolDisplayName
         _isScrollLinked = isScrollLinked
         _toolFontSize = toolFontSize
@@ -2277,7 +2270,6 @@ struct ReaderView: View {
         self.onToggleSplitOrientation = onToggleSplitOrientation
         self.notesModules = notesModules
         self.commentarySeries = commentarySeries
-        self.devotionalsModules = devotionalsModules
 
         self.initialVerseId = initialVerseId
         self.initialPlanId = initialPlanId
@@ -2460,9 +2452,7 @@ struct ReaderView: View {
             onToggleSplitOrientation: onToggleSplitOrientation,
             notesModules: notesModules,
             commentarySeries: commentarySeries,
-            devotionalsModules: devotionalsModules,
-            planContext: planHeaderContext,
-            panelWritingMenu: panelWritingMenu
+            planContext: planHeaderContext
         )
     }
 
