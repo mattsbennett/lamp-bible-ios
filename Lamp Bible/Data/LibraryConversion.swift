@@ -1080,7 +1080,9 @@ struct LibraryConversion {
                 } else {
                     guard blockers.isEmpty else { throw ClaimChange.settlement }
                     try requireExactRecords(paths, in: db)
-                    let records = try source.map { try ModuleDatabase.libraryRecords(source: $0, in: db) }
+                    let records = try source.map {
+                        try database.isSyncClaimed ? database.fileRecords() : ModuleDatabase.libraryRecords(source: $0, in: db)
+                    }
                     if let source, let records {
                         guard !LibrarySyncPass.hasUnsentDocuments(source: source, database: database, records: records),
                               !LibrarySyncPass.hasUnsentReviews(source: source, database: database, records: records)

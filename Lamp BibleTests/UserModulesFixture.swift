@@ -281,7 +281,7 @@ enum UserModulesFixture {
           "senses":[{"id":"1","partOfSpeech":"verb","definition":"to create"}]}]}
         """#
 
-    private static let terms = #"""
+    static let terms = #"""
         {"meta":{"schemaVersion":"3.1","id":"terms","type":"dictionary","name":"Themes","keyType":"headword","language":"english"},
          "entries":[{"key":"creation","lemma":"Creation","division":"C",
           "blocks":[{"type":"paragraph","content":{"text":"Making the world."}}]},
@@ -328,7 +328,7 @@ enum UserModulesFixture {
               "footnotes":[{"id":"1","content":{"text":"Compare John."}}]}]}]}]}]}]}
         """#
 
-    private static let volume = #"""
+    static let volume = #"""
         {"meta":{"schemaVersion":"2.3","id":"beginnings","type":"commentary","title":"Beginnings",
           "description":"A guide to Genesis.","seriesFull":"First things","seriesAbbrev":"FT"},
          "book":"Gen","bookNumber":1,"media":[{"id":"map","type":"image","filename":"map.png","mimeType":"image/png"}],
@@ -338,7 +338,7 @@ enum UserModulesFixture {
           "blocks":[{"type":"paragraph","content":{"text":"Compare John 1."}}]}]}]}
         """#
 
-    private static let book = #"""
+    static let book = #"""
         {"meta":{"schemaVersion":"1.0","id":"guide","type":"book","title":"Study guide","subtitle":"Beginnings",
           "description":"Reading Genesis","author":"J. Smith","editor":"A. Reader","publisher":"Study Press","year":2024,
           "edition":"First","isbn":"9780306406157","language":"he","textDirection":"rtl","isEditable":true,

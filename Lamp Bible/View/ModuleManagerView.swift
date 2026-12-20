@@ -553,7 +553,7 @@ struct ModuleDeletion: Sendable {
                 #endif
                 if let editable = try await phone.library.editableModule(id: moduleID) {
                     guard editable.kind == type else { throw ModuleSyncError.moduleNotEditable(moduleID) }
-                    stamp = try await phone.library.deleteEditableModule(id: moduleID, recordingRemoval: false)
+                    stamp = try await phone.library.deleteEditableModule(id: moduleID, recordingRemoval: database.isSyncClaimed)
                 } else {
                     try await phone.remove(moduleID: moduleID, kind: type)
                     stamp = nil

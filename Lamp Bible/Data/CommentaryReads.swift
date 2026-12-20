@@ -229,7 +229,7 @@ struct CommentaryReads {
     }
 
     private func folders(_ id: String, among ids: [String]) -> LampBookMediaFiles.Folders {
-        ModuleMediaStorage(documentsURL: store.documentsURL).commentaryFolders(for: id, among: ids)
+        ModuleMediaStorage(database: store).commentaryFolders(for: id, among: ids)
     }
 
     func commentaryPanelPages(seriesFull: String, bookNumber: Int, chapters: CommentaryPanelChapters) throws -> CommentaryPanelContent? {

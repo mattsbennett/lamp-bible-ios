@@ -145,14 +145,14 @@ class ModuleSyncManager: ObservableObject {
                 """, arguments: [LampModuleKind.devotional.rawValue, copies])
         }
         guard !originals.isEmpty else { return nil }
-        let documents = LibrarySyncPass.documentStore(in: database.documentsURL)
+        let documents = database.roots.documentStore
         for id in originals {
             var folder: ObjCBool = false
             if FileManager.default.fileExists(atPath: documents.folderURL(writingID: id).path,
                                               isDirectory: &folder), folder.boolValue { return notice.id }
         }
         let ids = Set(originals.map(LampExactID.init))
-        let reviews = LampWritingReviewStore(rootURL: database.documentsURL)
+        let reviews = database.roots.reviewStore
         for (id, key) in try reviews.reviewed() where ids.contains(LampExactID(id)) {
             if let review = try? reviews.review(writingID: id, documentKey: key), !review.isEmpty { return notice.id }
         }
@@ -239,7 +239,7 @@ class ModuleSyncManager: ObservableObject {
     init(database source: ModuleDatabase, now: @escaping @Sendable () -> Date = { Date() }) {
         self.now = now
         database = source
-        moduleMedia = ModuleMediaStorage(documentsURL: source.documentsURL)
+        moduleMedia = ModuleMediaStorage(database: source)
         // The read-only launch diagnostic needs only the exporters.
         guard !source.readOnly else { return }
         initialConflictLoad = Task.detached { [weak self] in

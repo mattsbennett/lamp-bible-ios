@@ -50,11 +50,12 @@ class UserDatabase {
 
     /// True when local changes have been made that haven't been exported yet
     var hasUnsyncedChanges: Bool {
-        guard let lastExported = UserDefaults.standard.object(forKey: Self.lastExportedAtKey) as? Date else {
-            // Never exported — check if there's any data worth exporting
-            return getSettings().updatedAt > Date.distantPast
-        }
-        return getSettings().updatedAt > lastExported
+        Self.hasUnsyncedChanges(in: getSettings())
+    }
+
+    static func hasUnsyncedChanges(in settings: UserSettings) -> Bool {
+        let lastExported = UserDefaults.standard.object(forKey: lastExportedAtKey) as? Date ?? .distantPast
+        return settings.updatedAt > lastExported
     }
 
     init(directory: URL? = nil) {
@@ -206,8 +207,8 @@ class UserDatabase {
     }
 
     /// Mark that local changes have been exported
-    func clearUnsyncedChanges(through exportedAt: Date = Date()) {
-        UserDefaults.standard.set(exportedAt, forKey: Self.lastExportedAtKey)
+    func clearUnsyncedChanges(through exportedAt: Date = Date(), defaults: UserDefaults = .standard) {
+        defaults.set(exportedAt, forKey: Self.lastExportedAtKey)
     }
 
     /// Close the database connection and stop file monitoring.
@@ -481,16 +482,26 @@ class UserDatabase {
         try updateSettings { settings, _ in update(&settings) }
     }
 
-    private func updateSettings(_ update: (inout UserSettings, Database) throws -> Void) throws {
+    /// A preference commit checks for intervening edits inside the write.
+    /// A quiet pass must not advance updatedAt or schedule another sync.
+    func updateSettingsIfChanged(_ update: (inout UserSettings) -> Void) throws {
+        try updateSettings(onlyIfChanged: true) { settings, _ in update(&settings) }
+    }
+
+    private func updateSettings(
+        onlyIfChanged: Bool = false, _ update: (inout UserSettings, Database) throws -> Void
+    ) throws {
         guard let dbQueue = dbQueue else {
             throw DatabaseError(message: "Database not initialized")
         }
 
-        let updated = try dbQueue.write { db -> UserSettings in
+        let updated = try dbQueue.write { db -> UserSettings? in
             var settings = try UserSettings.fetchOne(db, key: 1) ?? UserSettings()
+            let original = settings
             let chosen = settings.planIds
             let previousKeeps = settings.continueKeeps
             try update(&settings, db)
+            if onlyIfChanged, settings == original { return nil }
             if settings.continueKeeps != previousKeeps { try Self.clearContinueUpgrade(in: db) }
             settings.updatedAt = Date()
             try settings.save(db)
@@ -498,6 +509,7 @@ class UserDatabase {
             return settings
         }
 
+        guard let updated else { return }
         cacheLock.lock()
         cachedSettings = updated
         cacheLock.unlock()
@@ -618,7 +630,9 @@ class UserDatabase {
 
     /// The settings row a new installation starts with, as the migrations
     /// write it: what a device holds before anyone changes a setting on it.
-    func factorySettings() throws -> UserSettings {
+    func factorySettings() throws -> UserSettings { try Self.factorySettings() }
+
+    static func factorySettings() throws -> UserSettings {
         let queue = try DatabaseQueue()
         try Self.migrator.migrate(queue)
         guard let settings = try queue.read({ try UserSettings.fetchOne($0, key: 1) }) else {

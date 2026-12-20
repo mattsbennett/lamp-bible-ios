@@ -615,7 +615,8 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 .contains(where: text.contains)
             else { continue }
             let code = try strippingTrivia(text)
-            XCTAssertTrue(try capture(#"\bLampSyncLibraryPass\s*(?:\.\s*init\s*)?\("#, in: code).isEmpty, file.path)
+            let passes = try capture(#"\bLampSyncLibraryPass\s*(?:\.\s*init\s*)?\("#, in: code)
+            XCTAssertEqual(passes.count, file.lastPathComponent == "LibraryPassController.swift" ? 1 : 0, file.path)
             XCTAssertTrue(try capture(#"\bLampSyncBundleLedgers\s*\.\s*apply\s*\("#, in: code).isEmpty, file.path)
             if file.lastPathComponent == "LibrarySyncPass.swift" {
                 let sides = try capture(#"\bLampSyncLibrarySide\s*(?:\.\s*init\s*)?\("#, in: code)

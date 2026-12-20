@@ -110,6 +110,9 @@ extension ModuleDatabase {
     }
 
     @concurrent func notesOutsidePass(importing path: LampExactID? = nil, kind: ModuleType = .notes) async throws -> NotesSyncSnapshot {
+        // The library owns adoption and cancellation together. It reads
+        // every source, its pending erasure and the queue under its lock.
+        if isSyncClaimed { return NotesSyncSnapshot() }
         let pending = try await phone.library.pendingErasure()
         try forgetErasedRecords(pending.paths, claims: claimedKinds)
         return try await notesSnapshot(importing: path, kinds: [kind]).notes
@@ -131,6 +134,14 @@ extension ModuleDatabase {
     @concurrent func finishModuleImport(
         _ path: LampExactID, kind: ModuleType, snapshot: NotesSyncSnapshot, source: String
     ) async {
+        if isSyncClaimed {
+            do { try await adoptInstalledModules(snapshot, kinds: [kind], source: source) }
+            catch {
+                Logger(subsystem: "com.neus.Lamp-Bible", category: "NotesStore")
+                    .warning("Module installed but adoption failed: \(PhoneLibrary.errorCase(error), privacy: .public)")
+            }
+            return
+        }
         var snapshot = snapshot
         let logger = Logger(subsystem: "com.neus.Lamp-Bible", category: "NotesStore")
         do {
@@ -163,6 +174,14 @@ extension ModuleDatabase {
         #if DEBUG
         try Self.beforeNotesAdoption?()
         #endif
+        if isSyncClaimed {
+            let results = try await phone.library.makeInstalledModulesEditable(kinds: kinds)
+            let adopted = results.contains { $0.verdict.madeEditable }
+            if adopted { await phone.refreshAfterChange() }
+            if kinds.contains(.notes) { await refreshNotesList() }
+            if kinds.contains(.devotional) { await refreshWritingList() }
+            return adopted
+        }
         let results = try await phone.library.makeInstalledModulesEditable(
             kinds: kinds, records: snapshot.records, source: source,
             removedHere: Dictionary(snapshot.removedHere.map { ($0.key.string, $0.value) }, uniquingKeysWith: max)
@@ -220,6 +239,12 @@ extension ModuleDatabase {
     @concurrent func creatingPersonalModule(
         kind: ModuleType = .notes, _ create: () async throws -> LampEditableModule
     ) async throws -> String {
+        if isSyncClaimed {
+            let created = try await create()
+            if kind == .devotional { await refreshWritingList() }
+            if kind == .notes { await refreshNotesList() }
+            return created.id
+        }
         let pending = try read { try Self.pendingModuleRemovals(in: $0, kind: kind) }
         let created = try await create()
         let path = try LampExactID(LampSyncFolderLayout.modulePath(kind: .init(kind), moduleID: created.id))

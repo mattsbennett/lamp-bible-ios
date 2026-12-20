@@ -299,9 +299,23 @@ class ModuleDatabase {
     private struct Ownership {
         var generation = UUID()
         var claims: Set<ModuleType> = []
+        var syncClaimed = false
+        var resolvedRoots: PhoneRoots?
         var moduleDeletions: [LampExactID: ModuleDeletions] = [:]
     }
     private let ownership = OSAllocatedUnfairLock(initialState: Ownership())
+
+    var isSyncClaimed: Bool { ownership.withLock { $0.syncClaimed } }
+
+    // Reset and recovery replace ownership, including the old file's roots.
+    var roots: PhoneRoots {
+        ownership.withLock { state in
+            if let roots = state.resolvedRoots { return roots }
+            let roots = PhoneRoots(documents: documentsURL, library: state.syncClaimed ? phone.library.rootURL : nil)
+            state.resolvedRoots = roots
+            return roots
+        }
+    }
 
     var claimedKinds: Set<ModuleType> { ownership.withLock { $0.claims } }
 
@@ -531,13 +545,35 @@ class ModuleDatabase {
         }
     }
 
-    private func loadLibraryClaims() throws {
+    func loadLibraryClaims() throws {
         let kinds = try dbQueue.read { db -> [String] in
             if readOnly, try !db.tableExists("library_claims") { return [] }
             return try String.fetchAll(db, sql: "SELECT kind FROM library_claims")
         }
         let claims = Set(kinds.compactMap(ModuleType.init(rawValue:)))
-        ownership.withLock { $0.claims = claims }
+        ownership.withLock {
+            $0.claims = claims
+            $0.syncClaimed = kinds.contains("sync")
+            $0.resolvedRoots = nil
+        }
+        // Connection-local guards also cover raw SQL, cascades and GRDB
+        // saves. Check the durable claim inside the writer's transaction,
+        // even before its commit has reached the in-memory snapshot.
+        if !readOnly {
+            // TEMP DDL needs no write lock on the main database.
+            try dbQueue.writeWithoutTransaction { db in
+                for table in ["sync_file_records", "sync_pending_manifest_changes", "sync_pending_module_publications"] {
+                    for operation in ["INSERT", "UPDATE", "DELETE"] {
+                        try db.execute(sql: """
+                            CREATE TEMP TRIGGER IF NOT EXISTS freeze_\(table)_\(operation)
+                            BEFORE \(operation) ON main.\(table)
+                            WHEN EXISTS (SELECT 1 FROM library_claims WHERE kind = 'sync')
+                            BEGIN SELECT RAISE(ABORT, 'Sync records have moved to the library'); END
+                            """)
+                    }
+                }
+            }
+        }
         if claims.contains(.notes), !readOnly {
             Task { await refreshNotesList() }
         }
@@ -624,6 +660,7 @@ class ModuleDatabase {
         print("[ModuleDatabase] Set aside database at \(folder.path)")
         try openDatabase()
         try migrateDatabase()
+        if migrate == nil { try loadLibraryClaims() }
     }
 
     func setAsideParent() throws -> URL {
@@ -730,6 +767,7 @@ class ModuleDatabase {
         setAsideFolder = nil
         try openDatabase()
         try migrateDatabase()
+        if migrate == nil { try loadLibraryClaims() }
 
         observeLegacyTranslationsIfNeeded()
         lastCorruptionError = nil
@@ -4347,7 +4385,7 @@ class ModuleDatabase {
     func wipeAllSyncableData(defaults: UserDefaults? = nil, hook: (WipeStep) async throws -> Void = { _ in }) async throws {
         let generation = self.generation
         let claims = try write { db in
-            try Self.forgetPersonalRecords(in: db)
+            if !isSyncClaimed { try Self.forgetPersonalRecords(in: db) }
             return try Self.personalClaims(in: db)
         }
         let passDefaults = defaults ?? (isAppDatabase ? UserDefaults.standard : nil)
@@ -4370,8 +4408,10 @@ class ModuleDatabase {
             let placeholders = frozen.map { _ in "?" }.joined(separator: ",")
             try db.execute(sql: "DELETE FROM sync_pending_module_conflicts WHERE type NOT IN (\(placeholders))",
                            arguments: StatementArguments(frozen))
-            try db.execute(sql: "DELETE FROM sync_pending_module_publications WHERE type NOT IN (\(placeholders))",
-                           arguments: StatementArguments(frozen))
+            if !isSyncClaimed {
+                try db.execute(sql: "DELETE FROM sync_pending_module_publications WHERE type NOT IN (\(placeholders))",
+                               arguments: StatementArguments(frozen))
+            }
             if !claims.contains(.notes) { try db.execute(sql: "DELETE FROM note_entries") }
             if !claims.contains(.devotional) { try db.execute(sql: "DELETE FROM devotional_entries") }
             if !claims.contains(.highlights) {
@@ -4383,7 +4423,7 @@ class ModuleDatabase {
                 try db.execute(sql: "UPDATE modules SET file_hash = NULL, last_synced = NULL WHERE type = ?",
                                arguments: [kind.rawValue])
             }
-            try Self.forgetPersonalRecords(in: db)
+            if !isSyncClaimed { try Self.forgetPersonalRecords(in: db) }
         }
         // Last step of the switch. Until it commits, recovery restores the
         // previous provider and the erase list still guards its next pass.
@@ -4394,7 +4434,8 @@ class ModuleDatabase {
         // still publish a pre-wipe export, so once every source has forgotten
         // these records we can retire this snapshot. The transition committed
         // above. Leave failed cleanup for the next pass without rolling it back.
-        guard !claims.isEmpty else { return }
+        // Core consumes the erase list only after saving its records.
+        guard !claims.isEmpty, !isSyncClaimed else { return }
         var step = "pendingErasure"
         do {
             let pending = try await phone.library.pendingErasure()
@@ -4484,11 +4525,23 @@ struct SyncPendingManifestChange: Codable, Equatable, FetchableRecord, Persistab
 
 extension ModuleDatabase {
     func syncFileRecord(source: String, path: String) throws -> SyncFileRecord? {
-        try read { try SyncFileRecord.fetchOne($0, key: ["source": source, "path": path]) }
+        if isSyncClaimed {
+            return try syncFileRecords(source: source).first { LampExactID.same($0.path, path) }
+        }
+        return try read { try SyncFileRecord.fetchOne($0, key: ["source": source, "path": path]) }
     }
 
     func syncFileRecords(source: String) throws -> [SyncFileRecord] {
-        try read {
+        if isSyncClaimed {
+            let files = try fileRecords().sources[source]?.files ?? [:]
+            return try files.map { path, record in
+                SyncFileRecord(source: source, path: path, lastRevision: record.installedRevision,
+                               uploadedDigest: record.uploadedDigest, updatedAt: 0,
+                               pendingRevision: record.pendingRevision,
+                               offered: try record.offered.map(Self.makeOfferEncoder().encode))
+            }.sorted { LampExactID($0.path) < LampExactID($1.path) }
+        }
+        return try read {
             try SyncFileRecord.filter(Column("source") == source).order(Column("path")).fetchAll($0)
         }
     }
@@ -4544,7 +4597,12 @@ extension ModuleDatabase {
     /// The endpoints this device has a record of a file at: where it was
     /// sent or taken.
     func syncSources(recording path: String) throws -> [String] {
-        try read { db in
+        if isSyncClaimed {
+            return try fileRecords().sources.compactMap { source, entry in
+                entry.files.keys.contains { LampExactID.same($0, path) } ? source : nil
+            }
+        }
+        return try read { db in
             try String.fetchAll(
                 db, sql: "SELECT DISTINCT source FROM sync_file_records WHERE path = ?", arguments: [path]
             )
@@ -4668,7 +4726,12 @@ extension ModuleDatabase {
 
     /// This endpoint's records as core's pass engine keeps them.
     func libraryRecords(source: String) throws -> LampSyncFileRecords {
-        try read { try Self.libraryRecords(source: source, in: $0) }
+        if isSyncClaimed { return try fileRecords() }
+        return try read { try Self.libraryRecords(source: source, in: $0) }
+    }
+
+    func fileRecords() throws -> LampSyncFileRecords {
+        try LampSyncFileRecords.readIfPresent(fromLibraryAt: phone.library.rootURL) ?? LampSyncFileRecords()
     }
 
     static func libraryRecords(source: String, in db: Database) throws -> LampSyncFileRecords {

@@ -93,6 +93,7 @@
 		AFBCFCDCAFBCADC6742A5A4C /* LibrarySyncPass.swift in Sources */ = {isa = PBXBuildFile; fileRef = C6C803C49379DDECF99FDBEE /* LibrarySyncPass.swift */; };
 		DB97B0CA54BF407D926ACBE2 /* LibraryConversionPreflight.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A581213E882434FB3F97065 /* LibraryConversionPreflight.swift */; };
 		BCEF1408EC024AD89690E1CA /* LibraryRecordsMove.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7348D283888D4DB499D0A3AE /* LibraryRecordsMove.swift */; };
+		EF320A77BB0514CA121AB3C3 /* LibraryPassController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB202A13046734A42148EACC /* LibraryPassController.swift */; };
 		B101C0D16D424795BC6F106E /* PersonalConversionPreflight.swift in Sources */ = {isa = PBXBuildFile; fileRef = EDAD6A8819314703AC826A04 /* PersonalConversionPreflight.swift */; };
 		B85B899C2F1C73D7004B4F61 /* SyncableEntry.swift in Sources */ = {isa = PBXBuildFile; fileRef = B85B89912F1C73D7004B4F61 /* SyncableEntry.swift */; };
 		B85B899D2F1C73D7004B4F61 /* SyncCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = B85B89922F1C73D7004B4F61 /* SyncCoordinator.swift */; };
@@ -372,6 +373,7 @@
 		C6C803C49379DDECF99FDBEE /* LibrarySyncPass.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibrarySyncPass.swift; sourceTree = "<group>"; };
 		7A581213E882434FB3F97065 /* LibraryConversionPreflight.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryConversionPreflight.swift; sourceTree = "<group>"; };
 		7348D283888D4DB499D0A3AE /* LibraryRecordsMove.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryRecordsMove.swift; sourceTree = "<group>"; };
+		AB202A13046734A42148EACC /* LibraryPassController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryPassController.swift; sourceTree = "<group>"; };
 		EDAD6A8819314703AC826A04 /* PersonalConversionPreflight.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PersonalConversionPreflight.swift; sourceTree = "<group>"; };
 		B85B89A02F1F11CC004B4F61 /* ImageBlockView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageBlockView.swift; sourceTree = "<group>"; };
 		B85B89A12F1F11CC004B4F61 /* ImagePickerSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImagePickerSheet.swift; sourceTree = "<group>"; };
@@ -768,6 +770,7 @@
 				C6C803C49379DDECF99FDBEE /* LibrarySyncPass.swift */,
 				7A581213E882434FB3F97065 /* LibraryConversionPreflight.swift */,
 				7348D283888D4DB499D0A3AE /* LibraryRecordsMove.swift */,
+				AB202A13046734A42148EACC /* LibraryPassController.swift */,
 				EDAD6A8819314703AC826A04 /* PersonalConversionPreflight.swift */,
 				B85B89CE2F1C73D7004B4F61 /* UserSettingsSyncManager.swift */,
 			);
@@ -1239,6 +1242,7 @@
 				AFBCFCDCAFBCADC6742A5A4C /* LibrarySyncPass.swift in Sources */,
 				DB97B0CA54BF407D926ACBE2 /* LibraryConversionPreflight.swift in Sources */,
 				BCEF1408EC024AD89690E1CA /* LibraryRecordsMove.swift in Sources */,
+				EF320A77BB0514CA121AB3C3 /* LibraryPassController.swift in Sources */,
 				B101C0D16D424795BC6F106E /* PersonalConversionPreflight.swift in Sources */,
 				B85B899C2F1C73D7004B4F61 /* SyncableEntry.swift in Sources */,
 				B85B899D2F1C73D7004B4F61 /* SyncCoordinator.swift in Sources */,

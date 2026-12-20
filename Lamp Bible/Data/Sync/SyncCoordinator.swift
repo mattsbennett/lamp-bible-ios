@@ -49,19 +49,17 @@ class SyncCoordinator: ObservableObject {
     /// `LampSyncFilePlan.missing`). The Module Manager marks them; nothing
     /// deletes them, since absence is no evidence of a deletion. Kept across
     /// launches, and replaced by each pass that reaches the library.
-    @Published private(set) var missingModules: [String: [String: MissingModule.Cause]] = SyncCoordinator.storedMissingModules()
+    @Published private(set) var missingModules: [String: [String: MissingModule.Cause]] = [:]
     /// The module each missing path is held as here, by source and path,
     /// where the pass knew it.
-    private(set) var missingModuleIDs: [String: [String: String]] =
-        UserDefaults.standard.dictionary(forKey: SyncCoordinator.missingModuleIDsKey) as? [String: [String: String]] ?? [:]
+    private(set) var missingModuleIDs: [String: [String: String]] = [:]
     /// The libraries, by source, whose last sync never got as far as
     /// checking their files (not connected, signed out, the server down),
     /// with why. A sync that checked them and then failed over one file
     /// leaves its library out: its report of what is missing is fresh. Kept
     /// across launches with the reports, so a stale report never reads as
     /// confirmed.
-    @Published private(set) var uncheckedLibraries: [String: String] =
-        UserDefaults.standard.dictionary(forKey: SyncCoordinator.uncheckedLibrariesKey) as? [String: String] ?? [:]
+    @Published private(set) var uncheckedLibraries: [String: String] = [:]
     /// Libraries a pass now running has checked the files of.
     private var checkedThisPass: Set<String> = []
     @Published private(set) var settings: SyncSettings
@@ -84,6 +82,7 @@ class SyncCoordinator: ObservableObject {
 
     // MARK: - Dependencies
 
+    private let checkDefaults: UserDefaults
     private let database: ModuleDatabase
     private let userDatabase: UserDatabase
     private var checkedLegacyJournal = false
@@ -91,7 +90,11 @@ class SyncCoordinator: ObservableObject {
 
     // MARK: - Initialization
 
-    init(database: ModuleDatabase, userDatabase: UserDatabase) {
+    init(database: ModuleDatabase, userDatabase: UserDatabase, defaults: UserDefaults = .standard) {
+        checkDefaults = defaults
+        missingModules = Self.storedMissingModules(defaults)
+        missingModuleIDs = defaults.dictionary(forKey: Self.missingModuleIDsKey) as? [String: [String: String]] ?? [:]
+        uncheckedLibraries = defaults.dictionary(forKey: Self.uncheckedLibrariesKey) as? [String: String] ?? [:]
         self.database = database
         self.userDatabase = userDatabase
         settings = .default
@@ -169,8 +172,8 @@ class SyncCoordinator: ObservableObject {
     /// The writings' documents, set aside while a switch that discards them
     /// commits: put back if it didn't, removed once it did. Never gathered
     /// by a pass, so none goes up to the new endpoint meanwhile.
-    private static var setAsideDocumentsURL: URL {
-        LibrarySyncPass.documentStore.rootURL.deletingLastPathComponent()
+    private static func setAsideDocumentsURL(_ database: ModuleDatabase) -> URL {
+        database.roots.documentStore.rootURL.deletingLastPathComponent()
             .appendingPathComponent("WritingWorkspaces-discarding", isDirectory: true)
     }
 
@@ -178,15 +181,15 @@ class SyncCoordinator: ObservableObject {
     /// is being undone, gone when it committed. Throws where they can't all
     /// be put back, leaving them set aside, so the switch's record, which
     /// says to put them back, is kept until they are.
-    private static func settleSetAsideDocuments(restoring: Bool) throws {
+    private static func settleSetAsideDocuments(_ database: ModuleDatabase, restoring: Bool) throws {
         let fileManager = FileManager.default
-        let setAside = setAsideDocumentsURL
+        let setAside = setAsideDocumentsURL(database)
         guard fileManager.fileExists(atPath: setAside.path) else { return }
         guard restoring else {
             try? fileManager.removeItem(at: setAside)
             return
         }
-        let documents = LibrarySyncPass.documentStore.rootURL
+        let documents = database.roots.documentStore.rootURL
         guard fileManager.fileExists(atPath: documents.path) else {
             try fileManager.moveItem(at: setAside, to: documents)
             return
@@ -233,7 +236,7 @@ class SyncCoordinator: ObservableObject {
                 }
             }
             checkedLegacyJournal = true
-            if database.isAppDatabase { try Self.settleSetAsideDocuments(restoring: pending != nil) }
+            if database.isAppDatabase || database.isSyncClaimed { try Self.settleSetAsideDocuments(database, restoring: pending != nil) }
             if pending != nil {
                 try await Task.detached { [userDatabase] in
                     try userDatabase.clearPendingBackendTransition(restoring: true)
@@ -283,10 +286,10 @@ class SyncCoordinator: ObservableObject {
     ) async throws {
         try await LibrarySyncPass.withPassGate(manager, waiting: true, schedule: schedule) {
             // A running pass can still read or install writing documents.
-            if database.isAppDatabase {
+            if database.isAppDatabase || database.isSyncClaimed {
                 let fileManager = FileManager.default
-                let documents = LibrarySyncPass.documentStore.rootURL
-                let setAside = Self.setAsideDocumentsURL
+                let documents = database.roots.documentStore.rootURL
+                let setAside = Self.setAsideDocumentsURL(database)
                 if fileManager.fileExists(atPath: setAside.path) { try fileManager.removeItem(at: setAside) }
                 if fileManager.fileExists(atPath: documents.path) {
                     try fileManager.moveItem(at: documents, to: setAside)
@@ -295,10 +298,10 @@ class SyncCoordinator: ObservableObject {
             do {
                 try await database.wipeAllSyncableData(hook: hook)
             } catch {
-                if database.isAppDatabase { try? Self.settleSetAsideDocuments(restoring: true) }
+                if database.isAppDatabase || database.isSyncClaimed { try? Self.settleSetAsideDocuments(database, restoring: true) }
                 throw error
             }
-            if database.isAppDatabase { try? Self.settleSetAsideDocuments(restoring: false) }
+            if database.isAppDatabase || database.isSyncClaimed { try? Self.settleSetAsideDocuments(database, restoring: false) }
         }
     }
 
@@ -371,7 +374,9 @@ class SyncCoordinator: ObservableObject {
                 rollbackBackend: { selection in
                     // Documents set aside go back before the switch's record
                     // goes; where they can't, it stays, and recovery tries again.
-                    if self.database.isAppDatabase { try Self.settleSetAsideDocuments(restoring: true) }
+                    if self.database.isAppDatabase || self.database.isSyncClaimed {
+                        try Self.settleSetAsideDocuments(self.database, restoring: true)
+                    }
                     try await Task.detached { [userDatabase = self.userDatabase] in
                         if try userDatabase.pendingBackendTransition() != nil {
                             try userDatabase.clearPendingBackendTransition(restoring: true)
@@ -639,7 +644,7 @@ class SyncCoordinator: ObservableObject {
     func libraryCheckFailed(source: String, reason: String) {
         guard !checkedThisPass.contains(source) else { return }
         uncheckedLibraries[source] = reason
-        UserDefaults.standard.set(uncheckedLibraries, forKey: Self.uncheckedLibrariesKey)
+        checkDefaults.set(uncheckedLibraries, forKey: Self.uncheckedLibrariesKey)
     }
 
     /// A sync or a poll couldn't reach the library to try a pass at all.
@@ -669,22 +674,22 @@ class SyncCoordinator: ObservableObject {
     ) {
         checkedThisPass.insert(source)
         if uncheckedLibraries.removeValue(forKey: source) != nil {
-            UserDefaults.standard.set(uncheckedLibraries, forKey: Self.uncheckedLibrariesKey)
+            checkDefaults.set(uncheckedLibraries, forKey: Self.uncheckedLibrariesKey)
         }
         if missingModuleIDs[source] ?? [:] != moduleIDs {
             missingModuleIDs[source] = moduleIDs.isEmpty ? nil : moduleIDs
-            UserDefaults.standard.set(missingModuleIDs, forKey: Self.missingModuleIDsKey)
+            checkDefaults.set(missingModuleIDs, forKey: Self.missingModuleIDsKey)
         }
         guard missingModules[source] ?? [:] != missing else { return }
         missingModules[source] = missing.isEmpty ? nil : missing
         let stored = missingModules.mapValues { paths in
             paths.mapValues(\.rawValue)
         }
-        UserDefaults.standard.set(stored, forKey: Self.missingModulesKey)
+        checkDefaults.set(stored, forKey: Self.missingModulesKey)
     }
 
-    private static func storedMissingModules() -> [String: [String: MissingModule.Cause]] {
-        let stored = UserDefaults.standard.dictionary(forKey: missingModulesKey) as? [String: [String: String]] ?? [:]
+    private static func storedMissingModules(_ defaults: UserDefaults) -> [String: [String: MissingModule.Cause]] {
+        let stored = defaults.dictionary(forKey: missingModulesKey) as? [String: [String: String]] ?? [:]
         return stored.mapValues { paths in
             paths.compactMapValues(MissingModule.Cause.init(rawValue:))
         }

@@ -5450,7 +5450,14 @@ actor LibraryServer {
     /// it changes: modelled as the next reads of each written path.
     private var weakReadsAfterWrite = 0
     private var weakReadsLeft: [String: Int] = [:]
-    func behaveLikeASynology(lagging: Bool, weakReadsAfterWrite: Int = 0) {
+    // A HEAD can see the new revision while GET still serves old bytes.
+    private var freshHead = false
+    func revision(_ path: String) -> String? {
+        freshHead ? files[path]?.revision : visible(path)?.revision
+    }
+
+    func behaveLikeASynology(lagging: Bool, weakReadsAfterWrite: Int = 0, freshHead: Bool = false) {
+        self.freshHead = freshHead
         withholdsRevisions = true
         self.lagging = lagging
         self.weakReadsAfterWrite = weakReadsAfterWrite
@@ -5583,7 +5590,7 @@ struct LibraryServerStorage: LibraryEndpoint {
     func read(path: String) async throws -> LampSyncRemoteFile? { await server.fetch(path) }
     func revision(path: String) async throws -> String? {
         try await server.answerRevision(path)
-        return await server.visible(path)?.revision
+        return await server.revision(path)
     }
     func write(_ data: Data, to path: String, condition: LampSyncWriteCondition) async throws -> String? {
         try await server.write(data, to: path, condition: condition)
@@ -23916,5 +23923,817 @@ final class LibraryConversionPreflightTests: XCTestCase {
 private extension NotesImportExportManager {
     init(database: ModuleDatabase) {
         self.init(store: NotesStore(database: database, manager: ModuleSyncManager(database: database)))
+    }
+}
+
+// Both sides start with all nine collections in the library. Only the
+// records, picture folders and writing workspaces change ownership.
+@MainActor
+final class LibraryPassControllerTests: XCTestCase {
+    private let source = UserModulesFixture.source
+    private let bundlePath = LampSyncSettingsStore.path
+    private let notes = "Notes/notes.lamp"
+    private let documentName = "outline.md"
+    private let draft = Data("Draft".utf8)
+
+    @MainActor private struct Fixture {
+        let store: ModuleDatabase
+        let server: LibraryServer
+        let suite: TemporaryDefaults
+        var pass: LibrarySyncPass
+        var library: LampLibrary { store.phone.library }
+        var root: URL { library.rootURL }
+        var conversion: LibraryConversion {
+            LibraryConversion(database: store, phone: store.phone,
+                              support: store.documentsURL.appendingPathComponent("Support"), kinds: ModuleType.allCases)
+        }
+
+        @discardableResult
+        func run() async throws -> LibrarySyncPass.Report {
+            guard case .synced(let revision, let report) = try await pass.runIfMigrated(conversion: conversion) else {
+                throw LibrarySyncError.incomplete(["Expected a migrated server"])
+            }
+            XCTAssertEqual(LibrarySyncPass.bundleRevision(for: pass.source, defaults: suite.defaults), revision)
+            return report
+        }
+
+        func bundle() async throws -> LampSyncSettingsBundle {
+            let file = await server.file(LampSyncSettingsStore.path)
+            return try LampSyncSettingsBundle.decode(XCTUnwrap(file).data)
+        }
+
+        func put(_ path: String, _ data: Data, at: Int64 = ModuleDatabase.nowMilliseconds()) async throws {
+            let previous = await server.file(path)?.revision
+            let revision = await server.seed(path, data)
+            _ = try await LampSyncSettingsStore.update(in: pass.storage) {
+                $0.manifest = try $0.manifest.recordingWrite(path, revision: revision, replacing: previous, at: at)
+            }
+            await server.resetLog()
+        }
+
+        func quiet(file: StaticString = #filePath, line: UInt = #line) async throws {
+            await server.resetLog()
+            let report = try await run()
+            let requests = await server.fetches.filter { $0 != LampSyncSettingsStore.path }
+                + server.attempts + server.deleteAttempts
+            XCTAssertEqual(requests, [], file: file, line: line)
+            XCTAssertEqual(report.line, "nothing to do", file: file, line: line)
+        }
+    }
+
+    private func fixture(core: Bool = true, carrying old: Fixture? = nil) async throws -> Fixture {
+        let previous = old?.store
+        let store = try await Task.detached { [self] in
+            let database = try previous ?? UserModulesFixture.empty(in: self)
+            if previous == nil {
+                try database.write { db in
+                    for kind in ModuleType.allCases { try database.recordClaim(kind, in: db) }
+                }
+            }
+            guard core else { return database }
+            var records = LampSyncFileRecords()
+            let sources = try database.read { try String.fetchAll($0, sql: "SELECT DISTINCT source FROM sync_file_records") }
+            for source in sources {
+                records.sources[source] = try database.libraryRecords(source: source).sources[source]
+            }
+            try records.save(toLibraryAt: database.phone.library.rootURL)
+            try database.write { db in
+                try db.execute(sql: "INSERT INTO library_claims VALUES ('sync', 1)")
+            }
+            return try ModuleDatabase(at: database.fileURL)
+        }.value
+        XCTAssertEqual(store.isSyncClaimed, core)
+        XCTAssertEqual(store.claimedKinds, Set(ModuleType.allCases))
+        try await store.phone.load()
+        let server = old?.server ?? LibraryServer()
+        let suite = old?.suite ?? TemporaryDefaults()
+        var pass = LibrarySyncPass(storage: LibraryServerStorage(server: server), source: source,
+                                   database: store, defaults: suite.defaults)
+        pass.patience = .immediate
+        return Fixture(store: store, server: server, suite: suite, pass: pass)
+    }
+
+    private func checkedFixture() async throws -> Fixture {
+        var f = try await fixture()
+        let store = f.store
+        let user = await Task.detached { store.userDatabase }.value
+        let checks = SyncCoordinator(database: store, userDatabase: user, defaults: f.suite.defaults)
+        await checks.launchTask?.value
+        f.pass.coordinator = checks
+        return f
+    }
+
+    func testQuietTwice() async throws {
+        let f = try await fixture()
+        let store = f.store
+        let user = await Task.detached { store.userDatabase }.value
+        let part = PhoneSettingsPart(source: source, defaults: f.suite.defaults, database: user,
+                                     reading: BookReadingState.store(defaults: f.suite.defaults))
+        var empty = LampSyncSettingsBundle()
+        XCTAssertThrowsError(try part.contribute(&empty)) { XCTAssertTrue($0 is LampSyncBundlePass.PrepareAgain) }
+        try await f.run()
+        // A deck in the library must never participate in a phone file plan.
+        let decks = LampPresentationDeckStore(rootURL: f.root)
+        _ = try decks.save(.starter(title: "Local"))
+        try await f.quiet()
+        try await f.quiet()
+        let pending = await f.pass.hasLocalWork()
+        XCTAssertFalse(pending)
+        XCTAssertTrue(try f.store.roots.documentStore.write(draft, writingID: "w", name: documentName, replacing: nil))
+        let changed = await f.pass.hasLocalWork()
+        XCTAssertTrue(changed)
+    }
+
+    func testConfirmsByReading() async throws {
+        let f = try await fixture()
+        try await f.run()
+        let store = f.store
+        let source = source, path = notes
+        let before = try await Task.detached { try store.syncFileRecord(source: source, path: path) }.value
+        try await f.library.setPersonalVerseNote(reference: 1_001_001, content: "A new note")
+        await f.server.resetLog()
+        await f.server.behaveLikeASynology(lagging: true, freshHead: true)
+        do {
+            try await f.run()
+            XCTFail("The stale body cannot confirm the edit")
+        } catch { }
+        let after = try await Task.detached { try store.syncFileRecord(source: source, path: path) }.value
+        XCTAssertNotNil(before)
+        XCTAssertEqual(before, after)
+        let writes = await f.server.writes
+        XCTAssertTrue(writes.contains(path))
+        let reads = await f.server.fetches
+        XCTAssertTrue(reads.contains(path))
+        await f.server.catchUp()
+        try await f.run()
+        try await f.quiet()
+    }
+
+    func testPhoneSettingsAndVersions() async throws {
+        let f = try await fixture()
+        let mac = Data("Mac settings".utf8)
+        var bundle = LampSyncSettingsBundle()
+        bundle.macSettings = mac
+        bundle.preferences = .init(fields: ["reader.fontSize": .init(value: .number(21), modifiedAt: 1)])
+        await f.server.seed(bundlePath, try bundle.encoded())
+        try await f.library.setPlanSelected(moduleID: "never", selected: false)
+        try await f.run()
+        var current = try await f.bundle()
+        XCTAssertEqual(current.macSettings, mac)
+        XCTAssertNotNil(current.userSettings)
+        XCTAssertNil(LampSyncBundleLedgers.planProgress(in: current)?.selections["never"])
+        let store = f.store
+        let user = await Task.detached { store.userDatabase }.value
+        let defaults = f.suite.defaults
+        let part = PhoneSettingsPart(source: "bundle:" + source, defaults: defaults, database: user,
+                                     reading: BookReadingState.store(defaults: defaults))
+        var version = LampSyncSettingsBundle()
+        version.preferences = .init(fields: ["devotional.fontSize": .init(value: .number(23), modifiedAt: 2)])
+        var progress = LampSyncPlanProgress()
+        progress.recordSelection("chosen", at: 100)
+        version.planProgress = try progress.encoded()
+        try await part.receive(.init(bundle: current, revision: "base", versions: [.init(bundle: version, revision: "v")]))
+        var retry = current
+        try part.contribute(&current)
+        try part.contribute(&retry)
+        XCTAssertEqual(retry, current)
+        XCTAssertEqual(current.macSettings, mac)
+        XCTAssertEqual(current.preferences.fields["reader.fontSize"]?.value, .number(21))
+        XCTAssertEqual(current.preferences.fields["devotional.fontSize"]?.value, .number(23))
+        XCTAssertEqual(LampSyncBundleLedgers.planProgress(in: current)?.selectedPlanIDs, ["chosen"])
+        try part.committed(.init(bundle: current, revision: "saved"))
+        try await part.finish()
+        let settings = await Task.detached { user.getSettings() }.value
+        XCTAssertEqual(settings.devotionalFontSize, 23)
+    }
+
+    func testPreferenceEditedDuringBundleWriteTravelsNextPass() async throws {
+        let f = try await fixture()
+        let store = f.store
+        let user = try await Task.detached {
+            let user = store.userDatabase
+            try user.updateSettings { $0.readerFontSize = 21 }
+            return user
+        }.value
+        await f.server.seed(bundlePath, try LampSyncSettingsBundle().encoded())
+        await f.server.whileWriting(bundlePath) {
+            do { try user.updateSettings { $0.readerFontSize = 27 } }
+            catch { XCTFail("\(error)") }
+        }
+        try await f.run()
+        let first = try await f.bundle()
+        XCTAssertEqual(first.preferences.fields["reader.fontSize"]?.value, .number(21))
+        let local = try await Task.detached { try user.syncSnapshot().settings }.value
+        XCTAssertEqual(local.readerFontSize, 27)
+        let base = LampSyncPreferenceState.cached(for: "bundle:" + source, in: f.suite.defaults,
+                                                  key: "SharedPreferenceArchiveSync.bases.v1")
+        XCTAssertNil(base?.fields["reader.fontSize"])
+        try await f.run()
+        let second = try await f.bundle()
+        XCTAssertEqual(second.preferences.fields["reader.fontSize"]?.value, .number(27))
+        try await f.quiet()
+    }
+
+    func testEraseThenMerge() async throws {
+        let f = try await fixture()
+        try await f.library.setPersonalVerseNote(reference: 1_001_001, content: "Keep this")
+        try await f.run()
+        let before = await f.server.file(notes)
+        XCTAssertNotNil(before)
+        let store = f.store
+        XCTAssertTrue(try store.roots.documentStore.write(draft, writingID: "w", name: documentName, replacing: nil))
+        try await Task.detached { try store.userDatabase.prepareBackendTransition(previousSettings: .default) }.value
+        try await SyncCoordinator.wipePersonalData(in: store, manager: .forPass(in: store), schedule: {})
+        let erased = try await f.library.verseNotes()
+        XCTAssertTrue(erased.isEmpty)
+        XCTAssertTrue(try store.roots.documentStore.documents(writingID: "w").isEmpty)
+        let queue = try await f.library.pendingErasure()
+        XCTAssertTrue(queue.paths.contains(notes))
+        await f.server.resetLog()
+        try await f.run()
+        let after = await f.server.file(notes)
+        XCTAssertEqual(after?.data, before?.data)
+        // Core may re-offer the merged bytes under a fresh revision.
+        let retired = try await f.library.pendingErasure()
+        XCTAssertTrue(retired.paths.isEmpty)
+        let restored = try await f.library.verseNotes()
+        XCTAssertEqual(restored.map(\.content), ["Keep this"])
+    }
+
+    func testLocalRemovalsTravelOnce() async throws {
+        let f = try await fixture()
+        let store = f.store
+        try await f.library.createEditableModule(kind: .notes, name: "Study", id: "study", renamedAt: 100)
+        let doc = try LampWritingWorkspaceLayout.documentPath(writingID: "w", name: documentName)
+        let marks = try LampSyncFolderLayout.writingReviewPath(writingID: "w", document: documentName)
+        XCTAssertTrue(try store.roots.documentStore.write(draft, writingID: "w", name: documentName, replacing: nil))
+        try store.roots.reviewStore.save(LampWritingReview(writingID: "w", document: documentName)
+            .markingAssistantChange(from: "Draft", to: "Draft two"))
+        try await f.run()
+        let manager = ModuleSyncManager.forPass(in: store)
+        let target = ModuleDeletion(type: .notes, moduleID: "study", name: "Study")
+        try await target.perform(in: store, removedID: { id, stamp in
+            await manager.removeFromLibrary(type: .notes, moduleId: id, storage: nil, removalStamp: stamp)
+        })
+        _ = try await Task.detached { [documentName, draft, source] in
+            try LibrarySyncPass.deleteDocument(writingID: "w", name: documentName, seen: draft, source: source,
+                                               device: "Phone", database: store)
+        }.value
+        let paths = [doc, marks, "Notes/study.lamp"].sorted()
+        XCTAssertEqual(LampSyncRemovedModules.load(fromLibraryAt: f.root).removedAt.keys.sorted(), paths)
+        await f.server.resetLog()
+        let report = try await f.run()
+        XCTAssertEqual(report.deletionsSent, paths)
+        let deleted = await f.server.deletes.sorted()
+        XCTAssertEqual(deleted, paths)
+        try await f.quiet()
+    }
+
+    func testHandImportPublishedByPassOnly() async throws {
+        let f = try await fixture()
+        try await f.run()
+        let manager = ModuleSyncManager.forPass(in: f.store)
+        let url = f.store.documentsURL.appendingPathComponent("study.lamp")
+        let data = try await Task.detached { try UserModulesFixture.readOnlyNotes(id: "study") }.value
+        try data.write(to: url)
+        await f.server.resetLog()
+        try await manager.importModuleFromFile(url: url, moduleType: .notes)
+        // Fixtures never consult the app's active storage. Supply the endpoint
+        // explicitly to the same publication step a live import reaches.
+        try await manager.publishImportedFile(type: .notes, moduleId: "study", fileName: "study.lamp",
+                                               to: LibraryServerStorage(server: f.server)) {
+            XCTFail("Already held in the library")
+            return data
+        }
+        let early = await f.server.writes
+        XCTAssertTrue(early.isEmpty)
+        let report = try await f.run()
+        XCTAssertEqual(report.sent, ["Notes/study.lamp"])
+        let uploaded = await f.server.file("Notes/study.lamp")
+        XCTAssertEqual(uploaded?.data, data)
+        try await f.quiet()
+    }
+
+    func testClaimGuardsInstallWhileAnotherConnectionWrites() async throws {
+        let store = try await fixture().store
+        try await Task.detached {
+            try store.writeWithoutTransaction {
+                try $0.execute(sql: "DROP TRIGGER temp.freeze_sync_file_records_DELETE")
+            }
+            let writer = try DatabaseQueue(path: store.fileURL.path)
+            try writer.writeWithoutTransaction { db in
+                try db.inTransaction(.immediate) {
+                    do { try store.loadLibraryClaims() }
+                    catch { XCTFail("Loading claims: \(error)") }
+                    let reader = try ModuleDatabase(readOnlyAt: store.fileURL)
+                    XCTAssertTrue(reader.isSyncClaimed)
+                    XCTAssertEqual(try reader.read {
+                        try Int.fetchOne($0, sql: "SELECT count(*) FROM sqlite_temp_master WHERE type='trigger'")
+                    }, 0)
+                    return .rollback
+                }
+            }
+            XCTAssertEqual(try store.read {
+                try Int.fetchOne($0, sql: "SELECT count(*) FROM sqlite_temp_master WHERE name LIKE 'freeze_%'")
+            }, 9)
+        }.value
+    }
+
+    func testReplacingDatabaseResetsRootsAndReinstallsGuards() async throws {
+        for recovery in [false, true] {
+            let store = try await fixture().store
+            try await Task.detached {
+                XCTAssertEqual(store.roots.library, store.phone.library.rootURL)
+                let before = store.generation
+                if recovery {
+                    // Make integrity_check report a violation without damaging the SQLite file.
+                    try store.write { db in
+                        try db.execute(sql: """
+                            CREATE TABLE broken (n INTEGER CHECK(n > 0));
+                            PRAGMA ignore_check_constraints = ON;
+                            INSERT INTO broken VALUES (0);
+                            PRAGMA ignore_check_constraints = OFF;
+                            """)
+                    }
+                    XCTAssertTrue(store.ensureDatabaseHealthy())
+                } else {
+                    try store.forceResetDatabase()
+                }
+                XCTAssertNotEqual(before, store.generation)
+                XCTAssertFalse(store.isSyncClaimed)
+                XCTAssertTrue(store.claimedKinds.isEmpty)
+                XCTAssertNil(store.roots.library, "recovery = \(recovery)")
+                try store.recordSyncUpload(source: "test", path: "Notes/file.lamp", digest: "a",
+                                           revision: "1", replacing: nil)
+                try store.write { try $0.execute(sql: "INSERT INTO library_claims VALUES ('sync', 1)") }
+                XCTAssertThrowsError(try store.write { try $0.execute(sql: "DELETE FROM sync_file_records") }) {
+                    XCTAssertTrue(String(describing: $0).contains("Sync records have moved"))
+                }
+            }.value
+        }
+    }
+
+    func testThreeTablesStayFrozen() async throws {
+        let old = try await fixture(core: false)
+        let db = old.store
+        try await Task.detached {
+            try db.recordSyncUpload(source: "inactive", path: "Notes/past.lamp", digest: "digest",
+                                    revision: "agreed", replacing: nil)
+            try db.write { try $0.execute(sql: "INSERT INTO sync_pending_module_publications VALUES ('past','notes')") }
+        }.value
+        let f = try await fixture(carrying: old)
+        let store = f.store
+        @Sendable func rows() async throws -> [[[DatabaseValue]]] {
+            try await Task.detached {
+                try store.read { db in
+                    try ["sync_file_records", "sync_pending_manifest_changes", "sync_pending_module_publications"]
+                        .map { table in
+                            try Row.fetchAll(db, sql: "SELECT * FROM \(table) ORDER BY rowid").map { Array($0.databaseValues) }
+                        }
+                }
+            }.value
+        }
+        let before = try await rows()
+        try await Task.detached {
+            for (table, insert, update) in [
+                ("sync_file_records", "(source,path,updated_at) VALUES ('new','Notes/new.lamp',1)", "updated_at = 2"),
+                ("sync_pending_manifest_changes", "(source,path,change,at) VALUES ('new','Notes/new.lamp','write',1)", "at = 2"),
+                ("sync_pending_module_publications", "VALUES ('new','notes')", "type = 'book'")
+            ] {
+                for sql in ["INSERT INTO \(table) \(insert)", "UPDATE \(table) SET \(update)", "DELETE FROM \(table)"] {
+                    XCTAssertThrowsError(try store.write { try $0.execute(sql: sql) }, sql) {
+                        XCTAssertTrue(String(describing: $0).contains("Sync records have moved"), "\($0)")
+                    }
+                }
+            }
+        }.value
+        try await f.run()
+        let after = try await rows()
+        XCTAssertEqual(after, before)
+    }
+
+    func testUnreadableRecordsStopBeforeServerAndFlagLibrary() async throws {
+        let f = try await checkedFixture()
+        let url = LampSyncFileRecords.url(inLibraryAt: f.root)
+        try Data("corrupt".utf8).write(to: url)
+        do {
+            try await f.run()
+            XCTFail("A pass started with unreadable records")
+        } catch { }
+        let requests = await f.server.fetches + f.server.listings + f.server.attempts + f.server.revisionLookups
+        XCTAssertEqual(requests, [])
+        XCTAssertNotNil(f.pass.coordinator?.uncheckedLibraries[source])
+        let bytes = try await Task.detached { try Data(contentsOf: url) }.value
+        XCTAssertEqual(bytes, Data("corrupt".utf8))
+    }
+
+    func testMigrationGateRefreshMirrorAndMissing() async throws {
+        let f = try await checkedFixture()
+        let phone = try LampSyncSettingsArchive.replacingData(Data("phone".utf8), in: nil, observedLegacy: nil)
+        await f.server.seed(bundlePath, try phone.compressedData())
+        let offer = try await f.pass.runIfMigrated(conversion: f.conversion)
+        XCTAssertEqual(offer, .phoneLibrary)
+        let mac = try phone.replacingEntry(at: "Modules/Translations/KJV.lamp", with: Data("module".utf8))
+        let revision = await f.server.seed(bundlePath, try mac.compressedData())
+        let waiting = try await f.pass.runIfMigrated(conversion: f.conversion, knownArchiveRevision: revision)
+        XCTAssertEqual(waiting, .notMigrated(archiveRevision: revision))
+        let writes = await f.server.attempts
+        XCTAssertTrue(writes.isEmpty)
+        await f.server.seed(bundlePath, try LampSyncSettingsBundle().encoded())
+        try await f.library.setPersonalVerseNote(reference: 1_001_001, content: "Held")
+        try await f.run()
+        try await f.server.delete(notes, condition: .unconditional)
+        let decks = PresentationDeckStorage(documentsURL: f.store.documentsURL, defaults: f.suite.defaults)
+        let deck = LampPresentationDeck.starter(title: "Mirrored")
+        let path = "\(LampPresentationDeckPortableLayout.directoryPath)/\(deck.id).lampdeck"
+        await f.server.seed(path, try decks.syncedStore.encoded(deck))
+        let manager = ModuleSyncManager.forPass(in: f.store)
+        let before = LibrarySyncPass.passesEnded
+        LibrarySyncPass.takeGate(manager)
+        var follow: Task<Void, Error>?
+        await SyncCoordinator.passForRefresh(run: {
+            try await LibrarySyncPass.withPassGate(manager, schedule: {}) { XCTFail("Occupied") }
+        }, queueAnother: {
+            LibrarySyncPass.releaseGate(manager) {
+                follow = Task {
+                    try await LibrarySyncPass.withPassGate(manager, schedule: {}) { _ = try await f.run() }
+                }
+            }
+        }, isRunning: { manager.isSyncing }, passesEnded: { LibrarySyncPass.passesEnded },
+           limit: .seconds(10), poll: .milliseconds(1))
+        XCTAssertEqual(LibrarySyncPass.passesEnded, before + 2)
+        try await follow?.value
+        XCTAssertTrue(decks.entries().contains { $0.id == deck.id })
+        XCTAssertNotNil(f.pass.coordinator?.missingModules[source]?[notes])
+    }
+
+    func testRejectedHighlightsCarryAcrossClaimUntilRevisionChanges() async throws {
+        let old = try await fixture(core: false)
+        try await old.run()
+        let path = "Highlights/gone.lamp"
+        let deleted: Int64 = 1_730_000_002_000
+        var ledger = LampPersonalDeletionLedger()
+        ledger.recordDeletion(.highlightSet, "dead", at: deleted)
+        try await old.library.mergePersonalDeletionLedger(ledger)
+        @Sendable func archive(_ ref: Int) async throws -> Data {
+            try await Task.detached {
+                try ModuleSyncManager.highlightsArchive(
+                    HighlightSet(id: "dead", moduleId: "gone", name: "Elsewhere", translationId: "HEB1",
+                                 created: 1_730_000_000, lastModified: 1_730_000_001),
+                    moduleID: "gone", highlights: [HighlightEntry(setId: "dead", ref: ref, sc: 0, ec: 5)], themes: [])
+            }.value
+        }
+        try await old.put(path, archive(1_001_006), at: deleted + 1)
+        try await old.run()
+        let rejected = old.suite.defaults.dictionary(forKey: LibrarySyncPass.rejectedHighlightsKey)
+        XCTAssertNotNil((rejected?[source] as? [String: String])?[path])
+        let f = try await fixture(carrying: old)
+        await f.server.resetLog()
+        try await f.run()
+        try await f.run()
+        let gets = await f.server.fetches.filter { $0 == path }
+        XCTAssertEqual(gets, [])
+        try await f.put(path, archive(1_001_007), at: deleted + 2)
+        try await f.run()
+        try await f.run()
+        let changed = await f.server.fetches.filter { $0 == path }
+        XCTAssertEqual(changed, [path])
+        let live = try await f.library.highlightSets()
+        XCTAssertTrue(live.isEmpty)
+    }
+
+    func testRecordsAndSettingsReadOffMain() async throws {
+        let f = try await fixture()
+        let reads = OSAllocatedUnfairLock(initialState: [Bool]())
+        try await LibrarySyncPass.$readingRecords.withValue({
+            reads.withLock { $0.append(Thread.isMainThread) }
+        }) { _ = try await f.run() }
+        let probes = reads.withLock { $0 }
+        XCTAssertGreaterThanOrEqual(probes.count, 2)
+        XCTAssertFalse(probes.contains(true))
+
+        let manager = ModuleSyncManager.forPass(in: f.store)
+        reads.withLock { $0.removeAll() }
+        await LibrarySyncPass.$readingRecords.withValue({
+            reads.withLock { $0.append(Thread.isMainThread) }
+        }) { @MainActor in
+            XCTAssertTrue(Thread.isMainThread)
+            await manager.removeFromLibrary(type: .book, moduleId: "guide", storage: nil)
+        }
+        XCTAssertEqual(reads.withLock { $0 }, [false])
+    }
+
+    func testClaimedPictureRootsAndBundleImport() async throws {
+        let f = try await fixture()
+        let media = ModuleMediaStorage(database: f.store)
+        let id = "guide"
+        for kind in LampBookMediaFiles.Kind.allCases {
+            XCTAssertEqual(f.store.roots.pictures(id, kind: kind, among: [id]),
+                           LampBookMediaFiles.libraryFolders(libraryRootURL: f.root, moduleID: id, kind: kind, otherModulesOfKind: [id]))
+        }
+        let folder = f.root.appendingPathComponent("Media/Books/guide")
+        let cache = f.store.documentsURL.appendingPathComponent("ModuleMediaCache")
+        let source = f.store.documentsURL.appendingPathComponent("Bundle")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        let ref = MediaReference(type: .image, filename: "map.png", mimeType: "image/png")
+        // With no source picture there should be no eager directory creation at either root.
+        try media.importMediaFromBundle(bundleMediaDir: source, mediaRefs: [ref], moduleId: id)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cache.path))
+        try draft.write(to: source.appendingPathComponent(ref.filename))
+        try media.importMediaFromBundle(bundleMediaDir: source, mediaRefs: [ref], moduleId: id)
+        let picture = folder.appendingPathComponent(ref.filename)
+        XCTAssertThrowsError(try media.deleteAllMedia(for: ".."))
+        XCTAssertEqual(try Data(contentsOf: picture), draft)
+        XCTAssertEqual(media.getMediaURL(for: ref, moduleId: id)?.path, picture.path)
+        XCTAssertEqual(media.mediaDirectory(for: id).path, folder.path)
+        try media.deleteMedia(ref, moduleId: id)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: picture.path))
+        try media.deleteAllMedia(for: id)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+        try media.ensureMediaDirectory(for: id)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cache.path))
+    }
+
+    func testDifferentialInstalledModulesAndPictures() async throws {
+        try await compareInstalledModules(clearingPictures: false)
+    }
+
+    func testDifferentialRemovedModulesWithoutLocalPictures() async throws {
+        try await compareInstalledModules(clearingPictures: true)
+    }
+
+    private func compareInstalledModules(clearingPictures: Bool) async throws {
+        let old = try await fixture(core: false)
+        let claimed = try await fixture()
+        let modules: [(type: ModuleType, id: String, json: String, picture: String)] = [
+            (.book, "guide", UserModulesFixture.book.replacingOccurrences(of: #""isEditable":true"#, with: #""isEditable":false"#),
+             "BookMedia/guide/map.png"),
+            (.commentary, "beginnings", UserModulesFixture.volume, "CommentaryMedia/beginnings/map.png"),
+            (.dictionary, "terms", UserModulesFixture.terms, "DictionaryMedia/terms/dawn.png")
+        ]
+        let directory = old.store.documentsURL
+        let archives = try await Task.detached {
+            try Dictionary(uniqueKeysWithValues: modules.map { type, id, json, _ in
+                let file = try LampModuleCompiler().compile(
+                    data: Data(json.utf8), sourceFilename: "\(id).json",
+                    destinationURL: directory.appendingPathComponent("\(id).lamp")
+                )
+                return ("\(type.libraryFolder)/\(id).lamp", try Data(contentsOf: file.outputURL))
+            })
+        }.value
+        let pictures = Dictionary(uniqueKeysWithValues: modules.map { ($0.picture, Data($0.id.utf8)) })
+        let files = archives.merging(pictures) { first, _ in first }
+
+        struct State: Equatable {
+            let local: [String: Data]
+            let server: [String: Data]
+            let members: Set<String>
+            let deleted: Set<String>
+        }
+        func localPictures(_ f: Fixture) -> [String: URL] {
+            let media = ModuleMediaStorage(database: f.store)
+            var pictures: [String: URL] = [:]
+            for (type, id, _, path) in modules {
+                let folders: LampBookMediaFiles.Folders
+                switch type {
+                case .book: folders = media.bookFolders(for: id)
+                case .commentary: folders = media.commentaryFolders(for: id, among: [id])
+                default: folders = media.dictionaryFolders(for: id, among: [id])
+                }
+                let name = (path as NSString).lastPathComponent
+                pictures[path] = LampBookMediaFiles.url(for: name, in: folders)
+            }
+            return pictures
+        }
+        func state(_ f: Fixture) async throws -> State {
+            var local = try localPictures(f).mapValues { try Data(contentsOf: $0) }
+            for file in try await f.library.installedModuleFiles() {
+                local[try file.syncPath()] = try Data(contentsOf: file.fileURL)
+            }
+            let bundle = try await f.bundle()
+            let manifest = bundle.manifest
+            let remote = await f.server.files.filter { $0.key != bundlePath }.mapValues(\.data)
+            return State(local: local, server: remote, members: Set(manifest.members.map(\.path)),
+                         deleted: manifest.paths.filter { manifest.entry(at: $0)?.deletedAt != nil })
+        }
+
+        for f in [old, claimed] {
+            try await f.run()
+            for (path, data) in files.sorted(by: { $0.key < $1.key }) {
+                try await f.put(path, data, at: 1_730_000_000_000)
+            }
+            try await f.run()
+            try await f.run()
+        }
+        let installed = try await state(old), received = try await state(claimed)
+        XCTAssertEqual(received, installed)
+        XCTAssertEqual(received.local, files)
+        for (path, data) in files {
+            XCTAssertEqual(received.server[path], data, path)
+            XCTAssertTrue(received.members.contains(path), path)
+        }
+
+        for f in [old, claimed] {
+            let store = f.store
+            let manager = ModuleSyncManager.forPass(in: store)
+            for (type, id, _, _) in modules {
+                try await ModuleDeletion(type: type, moduleID: id, name: id).perform(in: store, removedID: { id, stamp in
+                    if store.isSyncClaimed {
+                        await manager.removeFromLibrary(type: type, moduleId: id, storage: nil, removalStamp: stamp)
+                    } else {
+                        // The live endpoint branch uses .shared. Give its recorder the fixture instead.
+                        await Task.detached { [source] in
+                            ModuleSyncManager.recordModuleRemoval(type: type, moduleId: id, source: source, database: store)
+                        }.value
+                    }
+                })
+            }
+            if clearingPictures {
+                // Same starting state even if the removal itself left pictures.
+                // A pass must not undo a successful local cleanup.
+                for url in localPictures(f).values { try FileManager.default.removeItem(at: url) }
+                XCTAssertTrue(localPictures(f).isEmpty)
+            }
+            try await f.run()
+            try await f.run()
+        }
+        let removed = try await state(old), deleted = try await state(claimed)
+        let pending = "core: a removed module's pictures (stage 6 c3)"
+        if clearingPictures {
+            XCTExpectFailure("\(pending): an absent module's pictures come back", strict: true) {
+                XCTAssertEqual(deleted, removed)
+            }
+        } else {
+            XCTAssertEqual(deleted, removed)
+        }
+        XCTExpectFailure("\(pending): removal leaves them", strict: true) {
+            XCTAssertTrue(deleted.local.isEmpty, "\(deleted.local.keys.sorted())")
+        }
+        for path in archives.keys {
+            XCTAssertNil(deleted.server[path], path)
+            XCTAssertTrue(deleted.deleted.contains(path), path)
+        }
+    }
+
+    func testDifferentialAdoptionAndWorkspace() async throws {
+        let old = try await fixture(core: false)
+        let core = try await fixture()
+        let peer = LampLibrary(rootURL: old.store.documentsURL.appendingPathComponent("Peer"))
+        try await peer.createEditableModule(kind: .notes, name: "Study", id: "study", renamedAt: 1000)
+        try await peer.setPersonalVerseNote(reference: 1_001_001, moduleID: "study", content: "Study note")
+        let data = try await peer.editableModuleArchive(id: "study")
+        let path = try LampWritingWorkspaceLayout.documentPath(writingID: "w", name: documentName)
+        let review = LampWritingReview(writingID: "w").markingAssistantChange(from: "One", to: "One more")
+        for f in [old, core] {
+            try await f.run()
+            let url = f.store.documentsURL.appendingPathComponent("study.lamp")
+            try data.write(to: url)
+            try await f.library.install(from: url)
+            XCTAssertTrue(try f.store.roots.documentStore.write(draft, writingID: "w", name: documentName, replacing: nil))
+            try f.store.roots.reviewStore.save(review)
+            try await f.run()
+            let module = try await f.library.editableModule(id: "study")
+            XCTAssertNotNil(module)
+            try await f.put(path, Data("Edited".utf8))
+            try await f.run()
+            try await f.quiet()
+        }
+        let left = await old.server.files, right = await core.server.files
+        XCTAssertEqual(Set(left.keys), Set(right.keys))
+        for key in left.keys where key != bundlePath {
+            XCTAssertEqual(left[key]?.data, right[key]?.data, key)
+        }
+        let a = try await old.bundle(), b = try await core.bundle()
+        XCTAssertEqual(Set(a.manifest.paths), Set(b.manifest.paths))
+        XCTAssertEqual(try old.store.roots.documentStore.documents(writingID: "w").map(\.text),
+                       try core.store.roots.documentStore.documents(writingID: "w").map(\.text))
+        let oldNotes = try await old.library.verseNotes(moduleID: "study")
+        let newNotes = try await core.library.verseNotes(moduleID: "study")
+        XCTAssertEqual(oldNotes.map(\.content), newNotes.map(\.content))
+    }
+
+    // Exercise identical interleavings at each store. Keep copy names
+    // out of the comparison because they include the device and time.
+    func testDifferentialDocumentEditsRemovalsAndMarks() async throws {
+        struct State: Equatable {
+            let local: [String]
+            let server: [String]
+            let member: Bool
+            let marked: Bool
+            let publishedMarks: Bool
+        }
+        enum Change: String, CaseIterable {
+            case bothEdit, remoteDeletion, remoteDeletionAfterEdit, retryRemoval
+            case deleteDuringUpload, replaceDuringUpload, replaceBeforePass, replaceAfterDeletion
+            case sameBytesAndRemoteEdit, remoteRewriteKeepingMarks, remoteRewriteNewMarks
+            case deleteWhileDownloading, deleteAgainWhileDownloading, deleteWriting, removeRemoteMarks
+        }
+        func exercise(_ change: Change, core: Bool) async throws -> State {
+            let f = try await fixture(core: core)
+            let store = f.store
+            let docs = store.roots.documentStore, reviews = store.roots.reviewStore
+            let id = "writer", name = documentName, source = source, draft = draft
+            let doc = try LampWritingWorkspaceLayout.documentPath(writingID: id, name: name)
+            let mark = try LampSyncFolderLayout.writingReviewPath(writingID: id, document: name)
+            let local = Data("My edit".utf8), remote = Data("Their edit".utf8)
+            let delete: @Sendable (Data) throws -> Void = { seen in
+                try LibrarySyncPass.deleteDocument(writingID: id, name: name, seen: seen, source: source,
+                                                   device: "Phone", database: store)
+            }
+            let write: @Sendable (Data, Data?) throws -> Void = { body, replacing in
+                XCTAssertTrue(try docs.write(body, writingID: id, name: name, replacing: replacing))
+            }
+            let review = LampWritingReview(writingID: id, document: name)
+                .markingAssistantChange(from: "First", to: "Draft")
+            try write(draft, nil)
+            if [.remoteRewriteKeepingMarks, .remoteRewriteNewMarks, .deleteWriting, .removeRemoteMarks].contains(change) {
+                try reviews.save(review)
+            }
+            if [.deleteDuringUpload, .replaceDuringUpload, .sameBytesAndRemoteEdit, .deleteAgainWhileDownloading].contains(change) {
+                await f.server.whileWriting(doc) {
+                    do {
+                        try delete(draft)
+                        if change == .replaceDuringUpload { try write(local, nil) }
+                    } catch { XCTFail("\(error)") }
+                }
+            }
+            try await f.run()
+            switch change {
+            case .bothEdit:
+                try write(local, draft)
+                try await f.put(doc, remote)
+            case .remoteDeletion, .remoteDeletionAfterEdit, .removeRemoteMarks:
+                if change == .remoteDeletionAfterEdit { try write(local, draft) }
+                let path = change == .removeRemoteMarks ? mark : doc
+                let revision = await f.server.file(path)?.revision
+                _ = try await LampSyncSettingsStore.update(in: f.pass.storage) {
+                    $0.manifest = try $0.manifest.removing(path, at: 4_000_000_000_000, revision: revision)
+                }
+            case .retryRemoval, .replaceBeforePass, .replaceAfterDeletion, .remoteRewriteKeepingMarks, .remoteRewriteNewMarks:
+                try await Task.detached { try delete(draft) }.value
+                if change == .retryRemoval {
+                    await f.server.failNextDelete(of: doc)
+                    _ = try? await f.run()
+                } else if change == .replaceBeforePass || change == .replaceAfterDeletion {
+                    if change == .replaceAfterDeletion { try await f.run() }
+                    try write(local, nil)
+                    let manifest = try await f.bundle().manifest
+                    let deletion = manifest.entry(at: doc)?.deletedAt ?? ModuleDatabase.nowMilliseconds()
+                    let later = Date(timeIntervalSince1970: Double(deletion) / 1000 + 1)
+                    try FileManager.default.setAttributes([.modificationDate: later],
+                                                          ofItemAtPath: docs.url(writingID: id, name: name).path)
+                } else {
+                    try await f.put(doc, remote, at: 4_000_000_000_000)
+                    if change == .remoteRewriteNewMarks {
+                        let newer = LampWritingReview(writingID: id, document: name)
+                            .markingAssistantChange(from: "Draft", to: "Their edit")
+                        try await f.put(mark, newer.encoded(), at: 4_000_000_000_001)
+                    }
+                }
+            case .deleteDuringUpload, .replaceDuringUpload: break
+            case .sameBytesAndRemoteEdit, .deleteWhileDownloading, .deleteAgainWhileDownloading:
+                if change != .deleteWhileDownloading {
+                    try write(change == .sameBytesAndRemoteEdit ? draft : local, nil)
+                    try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(1)],
+                                                          ofItemAtPath: docs.url(writingID: id, name: name).path)
+                }
+                try await f.put(doc, remote)
+                if change != .sameBytesAndRemoteEdit {
+                    await f.server.whileFetching(doc) {
+                        do { try delete(change == .deleteWhileDownloading ? draft : local) }
+                        catch { XCTFail("\(error)") }
+                    }
+                    _ = try? await f.run()
+                }
+            case .deleteWriting:
+                var ledger = LampPersonalDeletionLedger()
+                ledger.recordDeletion(.devotional, id, at: 4_000_000_000_000)
+                try await f.library.mergePersonalDeletionLedger(ledger)
+            }
+            try await f.run()
+            try await f.run()
+            let bundle = try await f.bundle()
+            let files = await f.server.files
+            let held = try docs.documents(writingID: id).compactMap(\.text).sorted()
+            let bodies = files.filter { LampWritingWorkspaceLayout.document(ofPath: $0.key) != nil }
+                .map { String(decoding: $0.value.data, as: UTF8.self) }.sorted()
+            return State(local: held, server: bodies, member: bundle.manifest.entry(at: doc)?.isMember == true,
+                         marked: try !reviews.review(writingID: id, document: name).isEmpty,
+                         publishedMarks: bundle.manifest.entry(at: mark)?.isMember == true)
+        }
+        for change in Change.allCases {
+            let old = try await exercise(change, core: false)
+            let claimed = try await exercise(change, core: true)
+            switch change {
+            case .sameBytesAndRemoteEdit, .replaceAfterDeletion:
+                XCTExpectFailure("core W9: re-created document semantics (stage 6 c3) — \(change.rawValue)", strict: true) {
+                    XCTAssertEqual(claimed, old, change.rawValue)
+                }
+            default:
+                XCTAssertEqual(claimed, old, change.rawValue)
+            }
+        }
     }
 }

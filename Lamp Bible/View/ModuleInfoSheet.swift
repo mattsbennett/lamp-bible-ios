@@ -207,7 +207,7 @@ struct ModuleInfo {
                     Row(label: "Server Revision", value: record.lastRevision),
                     Row(label: "Uploaded SHA-256", value: record.uploadedDigest),
                     Row(label: "Revision Not Yet in Manifest", value: record.pendingRevision),
-                    Row(label: "Record Updated", value: date(record.updatedAt)),
+                    Row(label: "Record Updated", value: date(database.isSyncClaimed ? nil : record.updatedAt)),
                 ]
             }
         }

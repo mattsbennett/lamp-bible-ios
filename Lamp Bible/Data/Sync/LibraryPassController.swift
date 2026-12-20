@@ -1,0 +1,623 @@
+import Foundation
+import LampCore
+import LampModuleKit
+import os
+
+/// Resolved on first use per database generation. Fixtures have their own
+/// database and roots, so they never touch the app's files.
+struct PhoneRoots {
+    let documents: URL
+    let library: URL?
+
+    var documentStore: LampWritingDocumentStore {
+        if let library {
+            return LampWritingDocumentStore(rootURL: LampWritingWorkspace.root(libraryRootURL: library))
+        }
+        return LibrarySyncPass.documentStore(in: documents)
+    }
+
+    var reviewStore: LampWritingReviewStore { LampWritingReviewStore(rootURL: library ?? documents) }
+
+    func pictures(_ id: String, kind: LampBookMediaFiles.Kind, among ids: [String]) -> LampBookMediaFiles.Folders {
+        if let library {
+            return LampBookMediaFiles.libraryFolders(
+                libraryRootURL: library, moduleID: id, kind: kind, otherModulesOfKind: ids
+            )
+        }
+        return LampBookMediaFiles.cacheFolders(
+            cacheRootURL: documents.appendingPathComponent("ModuleMediaCache"),
+            moduleID: id, kind: kind, otherModulesOfKind: ids
+        )
+    }
+}
+
+// MARK: - Running it
+
+extension LibrarySyncPass {
+    private static let revisionsKey = "LibrarySync.bundleRevisions.v1"
+    private static var scheduled: Task<Void, Never>?
+    /// A pass was asked for while one ran, which may have read before the
+    /// change it's for: another follows it, however either was started.
+    private static var passAgain = false
+
+    #if DEBUG
+    static func resetPassAgainForTesting() { passAgain = false }
+    #endif
+
+    /// Passes ended since launch, however they ended, and whether the one
+    /// running has saved its records and cleared the changes it carried:
+    /// what a wait on it watches. The records say what's unsent from there,
+    /// before the pass's slower work after them; and a follow-up can start
+    /// the moment one ends, `isSyncing` never seen false between them.
+    private(set) static var passesEnded = 0
+    private(set) static var runningPassSettled = false
+
+    static func markPassSettled() { runningPassSettled = true }
+
+    static func takeGate(_ modules: ModuleSyncManager) {
+        modules.isSyncing = true
+        runningPassSettled = false
+    }
+
+    /// Another pass once the one running ends.
+    static func passAgainAfterThisOne() {
+        passAgain = true
+    }
+
+    // A refresh that found the gate occupied waits for two completions,
+    // including the launch conversion if that was holding it.
+    static func releaseGate(_ modules: ModuleSyncManager, schedule: () -> Void) {
+        modules.isSyncing = false
+        let waiting = gateWaiters.removeValue(forKey: ObjectIdentifier(modules)) ?? []
+        for waiter in waiting { waiter.resume() }
+        passesEnded += 1
+        guard passAgain else { return }
+        passAgain = false
+        schedule()
+    }
+
+    /// The bundle revision this device last read or wrote at an endpoint, or
+    /// nil while the endpoint still holds the archive.
+    static func bundleRevision(for source: String, defaults: UserDefaults = .standard) -> String? {
+        (defaults.dictionary(forKey: revisionsKey) as? [String: String])?[source]
+    }
+
+    static func remember(_ revision: String?, for source: String, defaults: UserDefaults = .standard) {
+        var revisions = (defaults.dictionary(forKey: revisionsKey) as? [String: String]) ?? [:]
+        revisions[source] = revision
+        defaults.set(revisions, forKey: revisionsKey)
+    }
+
+    @concurrent nonisolated static func activeSource(for storage: ModuleStorage?) async -> String? {
+        guard let endpoint = libraryEndpoint(for: storage), await isInUse(at: endpoint) else { return nil }
+        return endpoint.librarySource
+    }
+
+    static func isInUse(at storage: any LibraryEndpoint) -> Bool {
+        bundleRevision(for: storage.librarySource) != nil
+    }
+
+    /// The revision of the archive this device last imported, so that until
+    /// the Mac migrates, finding out costs one HEAD rather than the library.
+    private static func knownArchiveRevision() -> String? {
+        guard let data = UserDefaults.standard.data(forKey: ModuleSyncManager.portableArchiveImportStateKey),
+              let state = try? JSONDecoder().decode(
+                ModuleSyncManager.PortableArchiveImportState.self, from: data
+              ) else { return nil }
+        return state.revision
+    }
+
+    /// The whole pass, once the server holds the settings bundle. While it
+    /// still holds the archive this answers `.notMigrated`, touching nothing,
+    /// and the archive pass runs as before.
+    @discardableResult
+    static func runIfMigrated(storage: any LibraryEndpoint) async throws -> Outcome {
+        // A one-time search index rebuild may be running on its own
+        // connection, and this pass writes the content it indexes.
+        await SearchIndexMaintenance.waitUntilFinished()
+        return try await withPassGate(ModuleSyncManager.shared, schedule: { schedule(on: storage, after: 0) }) {
+            var pass = LibrarySyncPass(storage: storage, source: storage.librarySource)
+            pass.makeParticipants = { bundle, versions in
+                try UserSettingsSyncManager.shared.bundleParticipants(
+                    for: bundle, versions: versions.map(\.bundle), storage: storage
+                )
+            }
+            // Only WebDAV ever held the archive; a folder library has none.
+            let archiveRevision = storage is WebDAVModuleStorage && !isInUse(at: storage)
+                ? knownArchiveRevision() : nil
+            return try await pass.runIfMigrated(conversion: .live, knownArchiveRevision: archiveRevision)
+        }
+    }
+
+    // A provider wipe waits for the pass and its conversion. Ordinary
+    // refreshes still coalesce into a single scheduled follow-up.
+    private static var gateWaiters: [ObjectIdentifier: [CheckedContinuation<Void, Never>]] = [:]
+
+    static func withPassGate<Result>(
+        _ modules: ModuleSyncManager, waiting: Bool = false, schedule: () -> Void, run: () async throws -> Result
+    ) async throws -> Result {
+        while waiting && modules.isSyncing {
+            await withCheckedContinuation { gateWaiters[ObjectIdentifier(modules), default: []].append($0) }
+            try Task.checkCancellation()
+        }
+        guard !modules.isSyncing else {
+            passAgain = true
+            throw SyncError.alreadyRunning
+        }
+        takeGate(modules)
+        defer { releaseGate(modules, schedule: schedule) }
+        return try await run()
+    }
+
+    // Keep the same pass and conversion wiring for a fixture with its own
+    // database, defaults, library and enabled kinds.
+    func runIfMigrated(conversion: LibraryConversion, knownArchiveRevision: String? = nil) async throws -> Outcome {
+        precondition(conversion.database === database)
+        // Scheduled and polled passes also refresh the missing-module marks.
+        checks?.libraryCheckStarted(source: source)
+        var pass = self
+        var settledManifest: LampSyncLibraryManifest?
+        let outcome: Outcome
+        do {
+            let canConvert = try await conversion.recoverPersonalClaims(source: source)
+            let claims = database.claimedKinds
+            if canConvert, !Set(conversion.kinds).isSubset(of: claims) {
+                pass.onSettled = { settledManifest = $0 }
+            }
+            outcome = try await pass.run(knownArchiveRevision: knownArchiveRevision, claims: claims)
+        } catch {
+            checks?.libraryCheckFailed(source: source, reason: error.localizedDescription)
+            throw error
+        }
+        // What it installed or changed is in the indexes, not yet their lists.
+        if database.isAppDatabase { SearchIndexMaintenance.refreshWordLists() }
+        switch outcome {
+        case .synced(let revision, _):
+            Self.remember(revision, for: source, defaults: defaults)
+            if let manifest = settledManifest {
+                await conversion.synced(source: source, storage: storage, manifest: manifest)
+            }
+        case .notMigrated, .phoneLibrary: Self.remember(nil, for: source, defaults: defaults)
+        }
+        print("[LibrarySync] \(outcome)")
+        return outcome
+    }
+
+    private static let archiveJudgementsKey = "LibrarySync.archiveJudgements.v1"
+
+    /// Whether a library not moved yet was kept only by this device, which
+    /// may then offer to move it. A folder is judged by its files. An archive
+    /// is judged by what is in it, by core, once for each revision: it only
+    /// changes when the device keeping it syncs, and a Mac's archive is told
+    /// apart from its first entries.
+    static func isThisDevicesOwnLibrary(
+        in storage: Store, source: String, archiveRevision: String?, defaults: UserDefaults = .standard
+    ) async throws -> Bool {
+        guard let archiveRevision else {
+            return try await LampSyncSettingsStore.earlierLibrary(in: storage) == .phone
+        }
+        let token = LampSyncConditionalWrite.token(for: archiveRevision)
+        var all = (defaults.dictionary(forKey: archiveJudgementsKey) as? [String: [String: String]]) ?? [:]
+        if let judged = all[source]?[token] { return judged == "phone" }
+        let phone = try await LampSyncSettingsStore.earlierLibrary(in: storage) == .phone
+        all[source] = [token: phone ? "phone" : "mac"]
+        defaults.set(all, forKey: archiveJudgementsKey)
+        return phone
+    }
+
+    /// Moves a library only this device kept onto the settings bundle, once
+    /// the person has agreed: claims it, then runs the pass, which adopts
+    /// every file and compares it by value. Core refuses a library the Mac
+    /// kept, writing nothing. A pass that fails after the claim throws
+    /// `MovedButNotSynced`: the library has moved, and moving it again is
+    /// not what to try. So does a claim the server took but couldn't confirm.
+    @discardableResult
+    static func movePhoneLibrary(
+        storage: any LibraryEndpoint,
+        claim: (any LibraryEndpoint) async throws -> Void = { _ = try await LampSyncSettingsStore.migratePhoneLibrary(in: $0) },
+        sync: (any LibraryEndpoint) async throws -> Outcome = { try await LibrarySyncPass.runIfMigrated(storage: $0) }
+    ) async throws -> Outcome {
+        do {
+            try await claim(storage)
+        } catch let unconfirmed as LampSyncConditionalWrite.Unconfirmed {
+            throw MovedButNotSynced(underlying: unconfirmed)
+        }
+        do {
+            return try await sync(storage)
+        } catch {
+            throw MovedButNotSynced(underlying: error)
+        }
+    }
+
+    /// A move whose bundle was written but whose first sync didn't finish.
+    struct MovedButNotSynced: LocalizedError {
+        let underlying: any Error
+
+        var errorDescription: String? {
+            "The library has moved to the new sync, but its first sync didn't finish: \(underlying.localizedDescription) Tap Sync Now in Settings to try again."
+        }
+    }
+
+    /// Whether this device holds anything the server has not seen: settings,
+    /// a module waiting to go up, or a membership change.
+    ///
+    /// The database and every writing's documents and review marks are read
+    /// off the main thread: digesting them took about 20 ms on an iPhone 16
+    /// with a small library, which the poll every 30 seconds would take out
+    /// of scrolling anywhere in the app. The settings are asked here, where
+    /// they're cached, since a read elsewhere can fill that cache with a
+    /// copy older than an edit saved meanwhile.
+    static func hasLocalWork(at storage: any LibraryEndpoint) async -> Bool {
+        let settings: UserSettings?
+        if ModuleDatabase.shared.isSyncClaimed {
+            // Read without filling the UI cache from a background task.
+            guard let snapshot = try? await Task.detached(priority: .utility, operation: {
+                try UserDatabase.shared.syncSnapshot().settings
+            }).value else { return true }
+            if UserDatabase.hasUnsyncedChanges(in: snapshot) { return true }
+            settings = snapshot
+        } else {
+            if UserDatabase.shared.hasUnsyncedChanges { return true }
+            settings = nil
+        }
+        if SharedPreferenceArchiveSync.hasLocalChanges(
+            source: UserSettingsSyncManager.shared.bundleSource(for: storage), settings: settings
+        ) { return true }
+        let librarySource = storage.librarySource
+        return await LibrarySyncPass(storage: storage, source: librarySource).hasLocalWork()
+    }
+
+    func hasLocalWork() async -> Bool {
+        if await hasPersonalWork() { return true }
+        if database.isSyncClaimed {
+            let marks = await Self.localMarks(database)
+            return (defaults.dictionary(forKey: Self.marksKey)?[source] as? [String: Int64]) != marks
+        }
+        let librarySource = source
+        let database = database
+        return await Task.detached(priority: .utility) {
+            Self.hasStoredWork(librarySource: librarySource, database: database)
+        }.value
+    }
+
+    static let personalStampsKey = "LibrarySync.personalStamps.v1"
+
+    func hasPersonalWork() async -> Bool {
+        guard !database.claimedKinds.isDisjoint(with: PersonalConversionPreflight.kinds) else { return false }
+        guard let stamp = try? await database.phone.library.personalChangeStamp() else { return true }
+        return (defaults.dictionary(forKey: Self.personalStampsKey)?[source] as? NSNumber)?.int64Value != stamp
+    }
+
+    /// A module waiting to go up, a membership change, or a writing's
+    /// document or marks unlike what was last sent.
+    nonisolated static func hasStoredWork(
+        librarySource: String, database: ModuleDatabase = .shared, records: LampSyncFileRecords? = nil
+    ) -> Bool {
+        if ModuleType.allCases.contains(where: {
+            !((try? database.pendingModulePublications(type: $0).isEmpty) ?? true)
+        }) { return true }
+        if !((try? database.pendingManifestChanges(source: librarySource).isEmpty) ?? true) { return true }
+        // Preflight already has the records. Keep the pass's lookup lazy.
+        lazy var files = records ?? (try? database.libraryRecords(source: librarySource))
+        return hasUnsentReviews(source: librarySource, database: database, records: files)
+            || hasUnsentDocuments(source: librarySource, database: database, records: files)
+    }
+
+    /// A writing's document unlike what this device last sent or took in for
+    /// it, written here or kept as a copy beside a download, or sent but not
+    /// yet in a bundle the other devices read.
+    nonisolated static func hasUnsentDocuments(source: String, database: ModuleDatabase = .shared) -> Bool {
+        hasUnsentDocuments(source: source, database: database, records: try? database.libraryRecords(source: source))
+    }
+
+    nonisolated static func hasUnsentDocuments(
+        source: String, database: ModuleDatabase, records: @autoclosure () -> LampSyncFileRecords?
+    ) -> Bool {
+        let documents = database.roots.documentStore
+        guard let held = try? documents.held(), !held.isEmpty, let records = records() else { return false }
+        return held.contains { path, url in
+            guard let digest = try? LampSyncContentRevision.digest(forFileAt: url) else { return false }
+            let record = records.record(path, in: source)
+            return record?.uploadedDigest != digest || record?.pendingRevision != nil
+        }
+    }
+
+    /// A writing's review marks unlike what this device last sent or took in
+    /// for them: a clear or a mark made here, or a merge of a download with
+    /// marks the server lacked, which goes back up.
+    nonisolated static func hasUnsentReviews(source: String, database: ModuleDatabase = .shared) -> Bool {
+        hasUnsentReviews(source: source, database: database, records: try? database.libraryRecords(source: source))
+    }
+
+    nonisolated static func hasUnsentReviews(
+        source: String, database: ModuleDatabase, records: @autoclosure () -> LampSyncFileRecords?
+    ) -> Bool {
+        let reviews = database.roots.reviewStore
+        guard let paths = try? reviews.paths(), !paths.isEmpty, let records = records() else { return false }
+        return paths.contains { path in
+            guard let digest = try? LampSyncContentRevision.digest(forFileAt: reviews.rootURL.appendingPathComponent(path))
+            else { return false }
+            return records.record(path, in: source)?.uploadedDigest != digest
+        }
+    }
+
+    /// Whether a writing isn't at the endpoint `source` names as this device
+    /// holds it: its collection, or a file kept with it, differs from what
+    /// the records say was sent there or taken from there, or was sent but
+    /// isn't yet in a bundle the other devices read. Judged at that endpoint,
+    /// so a collection sent only to an earlier server, or a picture whose
+    /// upload failed in a pass that sent the rest, still is.
+    @concurrent nonisolated static func hasUnsentWriting(
+        _ writingID: String, inModule moduleID: String, source: String,
+        database: ModuleDatabase = .shared
+    ) async -> Bool {
+        let claimed = database.isClaimed(.devotional)
+        if !claimed, (try? database.registry.getModule(id: moduleID)) == nil {
+            return false
+        }
+        guard let records = try? database.libraryRecords(source: source) else { return true }
+        let unlisted: Set<String>
+        if database.isSyncClaimed {
+            unlisted = Set(LampSyncRemovedModules.load(fromLibraryAt: database.phone.library.rootURL).removedAt.keys)
+        } else {
+            guard let queued = try? database.pendingManifestChanges(source: source) else { return true }
+            unlisted = Set(queued.map(\.path))
+        }
+        func unsent(_ path: String, digest: String) -> Bool {
+            records.changedSinceUpload(path, in: source, digest: digest)
+                || records.record(path, in: source)?.pendingRevision != nil
+                || unlisted.contains(path)
+        }
+        // An installed writing has no editable export but can have local documents.
+        func unsentDocuments() -> Bool {
+            let folder = LampWritingWorkspaceLayout.directoryName(for: writingID)
+            guard let held = try? database.roots.documentStore.documents(writingID: writingID) else { return true }
+            for document in held {
+                guard let path = try? LampWritingWorkspaceLayout.documentPath(folder: folder, name: document.name)
+                else { continue }
+                if unsent(path, digest: LampSyncContentRevision.digest(for: document.data)) { return true }
+            }
+            return unlisted.contains { LampWritingWorkspaceLayout.document(ofPath: $0)?.folder == folder }
+        }
+        let collection = "\(ModuleType.devotional.libraryFolder)/\(moduleID).lamp"
+        if claimed {
+            // The stamp covers other kinds too, and can advance even on
+            // a failed upload. Check the actual cached export against this
+            // source, and use the stamp to catch an edit during that read.
+            let library = database.phone.library
+            do {
+                let before = try await library.personalChangeStamp()
+                let data: Data
+                if LampExactID.same(moduleID, WritingCollection.id) {
+                    data = try await library.personalArchive(.writing, moduleID: moduleID)
+                } else if try await library.editableModule(id: moduleID)?.kind == .devotional {
+                    data = try await library.editableModuleArchive(id: moduleID)
+                } else {
+                    guard try await library.installedModules().contains(where: {
+                        $0.kind == .devotional && LampExactID.same($0.id, moduleID)
+                    }) else { return false }
+                    return unsentDocuments()
+                }
+                guard try await library.personalChangeStamp() == before,
+                      !unsent(collection, digest: LampSyncContentRevision.digest(for: data)) else { return true }
+            } catch { return true }
+        } else {
+            guard let exported = exportDigest(ofCollection: moduleID), !unsent(collection, digest: exported)
+            else { return true }
+        }
+        if unsentDocuments() { return true }
+        let directory = LampSyncFolderLayout.devotionalMediaDirectory
+        let own = "\(directory)/\(moduleID)/\(writingID)/"
+        if claimed {
+            // Match gather. A picture removed before its first sync can
+            // remain on disk, but no writing or endpoint names it.
+            let library = database.phone.library
+            do {
+                guard let writing = try await library.heldWriting(id: writingID) else { return false }
+                let known = records.sources[source]?.files.keys.filter { $0.utf8.starts(with: own.utf8) } ?? []
+                let media = LampSyncLocalFiles.devotionalMedia(
+                    for: [writing], remoteModuleID: moduleID, inLibraryAt: library.rootURL, members: Set(known)
+                )
+                if !media.missing.isEmpty { return true }
+                for file in media.candidates {
+                    if unsent(file.path, digest: try LampSyncContentRevision.digest(forFileAt: file.url)) { return true }
+                }
+                return false
+            } catch { return true }
+        }
+        let documents = database.documentsURL
+        return mediaFiles(in: documents, directory: directory, under: own).contains { path, url in
+            guard let digest = try? LampSyncContentRevision.digest(forFileAt: url) else { return true }
+            return unsent(path, digest: digest)
+        }
+    }
+
+    /// Each collection's export digest, with the change count it was taken
+    /// at and which database that count came from, as `collectionExports`
+    /// keeps them: asked again with nothing changed, the collection isn't
+    /// exported.
+    nonisolated private static let collectionDigests = NSLock()
+    nonisolated(unsafe) private static var collectionDigestsByID:
+        [String: (generation: UUID, changes: Int64, digest: String)] = [:]
+
+    /// A collection's export digest, as a pass would send it. The count is
+    /// read before the collection, so a change made while it's exported
+    /// counts as after it.
+    nonisolated private static func exportDigest(ofCollection moduleID: String) -> String? {
+        let database = ModuleDatabase.shared
+        guard let changes = try? database.devotionalCollectionChanges(moduleID: moduleID) else { return nil }
+        let generation = database.generation
+        collectionDigests.lock()
+        let kept = collectionDigestsByID[moduleID]
+        collectionDigests.unlock()
+        if let kept, kept.changes == changes, kept.generation == generation { return kept.digest }
+        guard let module = try? database.registry.getModule(id: moduleID),
+              let exported = try? ModuleSyncManager.shared.exportDevotionalModuleToSQLite(module)
+        else { return nil }
+        let taken = digest(exported)
+        collectionDigests.lock()
+        collectionDigestsByID[moduleID] = (generation, changes, taken)
+        collectionDigests.unlock()
+        return taken
+    }
+
+    /// A pass a few seconds from now, after a burst of edits settles.
+    static func schedule(on storage: any LibraryEndpoint, after delay: TimeInterval = 3) {
+        scheduled?.cancel()
+        scheduled = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            do {
+                try await runIfMigrated(storage: storage)
+            } catch {
+                // The poll comes round again; a pass already running has
+                // the edit in hand or the next one will.
+                print("[LibrarySync] scheduled pass did not run: \(error)")
+            }
+        }
+    }
+}
+
+// MARK: - The library's own records
+
+extension LibrarySyncPass {
+    private var checks: SyncCoordinator? { coordinator ?? (database.isAppDatabase ? .shared : nil) }
+    private static let marksKey = "LibrarySync.localMarks.v1"
+
+    #if DEBUG
+    @TaskLocal nonisolated static var readingRecords: (@Sendable () -> Void)?
+    #endif
+
+    // Core can start fresh on an unreadable file. The phone must stop
+    // before even claiming an empty server in that case.
+    @concurrent static func checkRecords(_ database: ModuleDatabase) async throws {
+        #if DEBUG
+        readingRecords?()
+        #endif
+        _ = try LampSyncFileRecords.readIfPresent(fromLibraryAt: database.phone.library.rootURL)
+    }
+
+    @concurrent private static func localMarks(_ database: ModuleDatabase) async -> [String: Int64] {
+        LampSyncLocalWork.marks(inLibraryAt: database.phone.library.rootURL, includingWorkspaceFiles: false)
+    }
+
+    @concurrent private static func settingsDatabase(_ database: ModuleDatabase) async -> UserDatabase {
+        database.userDatabase
+    }
+
+    func runCore() async throws -> Outcome {
+        let library = database.phone.library
+        let stamp = try await library.personalChangeStamp()
+        let marks = await Self.localMarks(database)
+        let reading = BookReadingState.store(defaults: defaults)
+        let preferenceSource = UserSettingsSyncManager.shared.bundleSource(for: storage)
+        let part = PhoneSettingsPart(source: preferenceSource, defaults: defaults,
+                                     database: await Self.settingsDatabase(database), reading: reading)
+        var hold: BackgroundHold?
+        let pass = LampSyncLibraryPass(
+            library: library, store: storage, source: source, preferenceSource: preferenceSource,
+            workspace: FileManager.default.temporaryDirectory, defaults: defaults, defaultsDomain: nil,
+            readingState: reading, deviceName: Self.deviceName, syncsWorkspaceFiles: false,
+            syncsDecks: false, adoptsEditableModules: true, here: Self.here,
+            settings: .client(part), confirmByReading: Self.confirmsByReading, patience: patience,
+            digests: PhonePassLibrary.digestCache(forLibraryAt: library.rootURL),
+            log: { _, message, path in
+                libraryPassLogger.info("\(message, privacy: .private) \(path ?? "", privacy: .private)")
+            },
+            holdWhileSavingRecords: .init(begin: {
+                if database.isAppDatabase {
+                    hold = BackgroundHold(name: "Save sync records")
+                }
+            }, end: {
+                hold?.end()
+                hold = nil
+                if database.isAppDatabase { Self.markPassSettled() }
+            })
+        )
+        let result: LampSyncLibraryPass.Result
+        do {
+            result = try await pass.run()
+        } catch {
+            try? await part.finish()
+            // An install, deletion or fold may already have committed.
+            await refreshAfterCorePass(nil)
+            throw error
+        }
+        await refreshAfterCorePass(result)
+        let outcome = result.outcome
+        guard let written = outcome.written else { throw LampSyncSettingsStore.StoreError.tooManyAttempts }
+        let report = Report(outcome, preferred: Set(result.keptLocal))
+        if let checks {
+            checks.recordMissingModules(report.missing, source: source)
+            if await olderDeviceIsWriting() { checks.olderDeviceSyncing = true }
+            checks.unsuppliedAttachments = result.gaps.map(\.path).filter {
+                let kind = LampSyncFolderLayout.kind(of: $0)
+                return (kind == .noteMedia || kind == .devotionalMedia) && result.manifest.entry(at: $0)?.isMember != true
+            }.sorted()
+        }
+        try await part.finish()
+        var failures = outcome.failures
+        await mirrorDecks(written, failures: &failures)
+        print("[LibrarySync] \(report.line)")
+        for failure in failures { print("[LibrarySync] \(failure)") }
+        guard failures.isEmpty else { throw LibrarySyncError.incomplete(failures) }
+        // Keep what we began with. An edit during the pass must still
+        // wake the poll, even if the pass succeeded.
+        var stamps = defaults.dictionary(forKey: Self.personalStampsKey) ?? [:]
+        stamps[source] = stamp
+        defaults.set(stamps, forKey: Self.personalStampsKey)
+        var bySource = defaults.dictionary(forKey: Self.marksKey) ?? [:]
+        bySource[source] = marks
+        defaults.set(bySource, forKey: Self.marksKey)
+        return .synced(bundleRevision: written.revision, report: report)
+    }
+
+    private func refreshAfterCorePass(_ result: LampSyncLibraryPass.Result?) async {
+        var changed = Set<ModuleType>()
+        if let result {
+            let paths = result.broughtDown + result.outcome.deletedLocally + result.outcome.changedDuringPass
+            changed.formUnion(paths.compactMap(Self.moduleType(of:)))
+            changed.formUnion(result.adoption.filter { $0.verdict.madeEditable }.map(\.kind))
+            if !result.foldedHighlightSets.isEmpty {
+                let manager = highlightManager ?? (database.isAppDatabase ? .shared : nil)
+                await manager?.applyFolds(result.foldedHighlightSets, defaults: defaults)
+                changed.insert(.highlights)
+            }
+        } else {
+            // A throw gives us no list of the changes already committed.
+            // Refresh all claimed lists so a partial pass cannot leave stale rows.
+            changed = database.claimedKinds
+        }
+        if !changed.isEmpty { await database.phone.refreshAfterChange() }
+        if (try? await database.phone.refreshEditableNotes()) == true { changed.insert(.notes) }
+        if (try? await database.phone.refreshEditableWriting()) == true { changed.insert(.devotional) }
+        if database.isAppDatabase, !changed.isEmpty {
+            NotificationCenter.default.post(name: .libraryModulesDidChange, object: nil,
+                                            userInfo: [LibraryModulesChange.typesKey: changed])
+        }
+    }
+
+    func mirrorDecks(_ written: LampSyncSettingsStore.Snapshot, failures: inout [String]) async {
+        do {
+            let manifest = written.bundle.manifest
+            let decks = try await PresentationDeckSync.pull(
+                from: storage,
+                deletions: written.bundle.deckDeletions,
+                libraryHas: { manifest.entry(at: $0)?.isMember == true },
+                into: database.isAppDatabase ? .shared : PresentationDeckStorage(
+                    documentsURL: database.documentsURL, defaults: defaults
+                ),
+                isAppDatabase: database.isAppDatabase
+            )
+            // Files a deck wanted that couldn't be fetched don't fail the
+            // pass, which would leave its revision unremembered and the poll
+            // running it again every 30 seconds: they're retried on their own.
+            if database.isAppDatabase { PresentationDeckSync.recordUnfetched(decks.unfetched) }
+            if !decks.unfetched.isEmpty {
+                print("[LibrarySync] decks: \(decks.unfetched.count) file(s) not fetched, tried again later: \(decks.unfetched.sorted().joined(separator: ", "))")
+            }
+        } catch {
+            failures.append("mirroring decks: \(error.localizedDescription)")
+        }
+    }
+}

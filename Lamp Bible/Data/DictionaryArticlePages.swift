@@ -105,7 +105,7 @@ enum DictionaryArticlePages {
         }
         // Like CommentaryMedia.read, this checks only installed IDs. On a case-insensitive
         // volume a new dictionary can show a removed one's pictures if only the ID's case differs.
-        let folders = mediaByID.isEmpty ? nil : ModuleMediaStorage(documentsURL: user.documentsURL).dictionaryFolders(
+        let folders = mediaByID.isEmpty ? nil : ModuleMediaStorage(database: user).dictionaryFolders(
             for: found.entry.moduleID, among: try reads.dictionaryIDs()
         )
         try Task.checkCancellation()
