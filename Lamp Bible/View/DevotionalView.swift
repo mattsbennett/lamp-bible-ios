@@ -617,6 +617,14 @@ enum DevotionalViewMode: String, CaseIterable {
     case edit
 }
 
+enum WritingHeader: Equatable {
+    case screen, sheet, endPresentation
+
+    init(mode: DevotionalViewMode, inSheet: Bool) {
+        self = mode == .present ? .endPresentation : (inSheet ? .sheet : .screen)
+    }
+}
+
 enum DevotionalEditMode: String, CaseIterable {
     case visual
     case markdown
@@ -2105,8 +2113,33 @@ struct DevotionalView: View {
 
     // MARK: - Toolbar
 
-    private var writingHeader: some View {
-        LampScreenHeader(close: closeHost) {
+    @ViewBuilder private var writingHeader: some View {
+        let header = WritingHeader(mode: mode, inSheet: closeHost != nil)
+        if header == .endPresentation {
+            LampScreenHeader(compact: true) {
+                Button { withAnimation { mode = .read } } label: { LampHeaderIcon("xmark") }
+                    .accessibilityLabel("End Presentation")
+                    .contextMenu {
+                        if showsFilesButton {
+                            Button("Files", systemImage: "doc.on.doc") { showingFiles = true }
+                        }
+                        Button("Smaller", systemImage: "textformat.size.smaller") {
+                            setPresentFontMultiplier(presentFontMultiplier - 0.25)
+                        }
+                        .disabled(presentFontMultiplier <= 1)
+                        Button("Larger", systemImage: "textformat.size.larger") {
+                            setPresentFontMultiplier(presentFontMultiplier + 0.25)
+                        }
+                        .disabled(presentFontMultiplier >= 4)
+                    }
+            } actions: { EmptyView() }
+        } else {
+            standardWritingHeader(close: header == .sheet ? closeHost : nil)
+        }
+    }
+
+    private func standardWritingHeader(close: (() -> Void)?) -> some View {
+        LampScreenHeader(close: close) {
             LampHeaderTitle(devotional.meta.title.isEmpty ? "Writing" : devotional.meta.title)
         } actions: {
             // Sync status, while writing, when there is a sync to report on.
@@ -2138,33 +2171,14 @@ struct DevotionalView: View {
                 }
             }
 
-            if mode == .present {
-                Button { withAnimation { mode = .read } } label: { LampHeaderIcon("xmark") }
-                    .accessibilityLabel("End Presentation")
-                    .modifier(HeaderGlass(shape: Circle()))
-            }
             LampHeaderMore {
-                if mode == .present {
-                    if showsFilesButton {
-                        Button("Files", systemImage: "doc.on.doc") { showingFiles = true }
-                    }
-                    Button("Smaller", systemImage: "textformat.size.smaller") {
-                        setPresentFontMultiplier(presentFontMultiplier - 0.25)
-                    }
-                    .disabled(presentFontMultiplier <= 1)
-                    Button("Larger", systemImage: "textformat.size.larger") {
-                        setPresentFontMultiplier(presentFontMultiplier + 0.25)
-                    }
-                    .disabled(presentFontMultiplier >= 4)
-                } else {
-                    if mode == .read {
-                        Button("Smaller", systemImage: "textformat.size.smaller") { fontSize = max(12, fontSize - 2) }
-                        Button("Larger", systemImage: "textformat.size.larger") { fontSize = min(32, fontSize + 2) }
-                    }
-                    if !linkedDecks.isEmpty { slidesButton }
-                    Button("Share Writing File", systemImage: "doc", action: shareDevotional)
-                    ShareLink("Share as Markdown", item: markdownContent)
+                if mode == .read {
+                    Button("Smaller", systemImage: "textformat.size.smaller") { fontSize = max(12, fontSize - 2) }
+                    Button("Larger", systemImage: "textformat.size.larger") { fontSize = min(32, fontSize + 2) }
                 }
+                if !linkedDecks.isEmpty { slidesButton }
+                Button("Share Writing File", systemImage: "doc", action: shareDevotional)
+                ShareLink("Share as Markdown", item: markdownContent)
             }
         }
     }

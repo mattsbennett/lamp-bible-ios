@@ -5,6 +5,36 @@ import LampModuleKit
 
 @MainActor
 final class AppNavigatorTests: XCTestCase {
+    func testContinueRefreshesWhenTodayReturnsOrLibraryAppears() {
+        var revision = 0
+        ContinueRefresh.todayVisibilityChanged(false).update(&revision)
+        XCTAssertEqual(revision, 0)
+        ContinueRefresh.libraryAppeared.update(&revision)
+        XCTAssertEqual(revision, 1)
+        ContinueRefresh.todayVisibilityChanged(true).update(&revision)
+        XCTAssertEqual(revision, 2)
+    }
+
+    func testContinueKeepsTheCurrentWritingOnlyForTheSameExactID() {
+        func writing(_ id: String) -> AppNavigator.Screen {
+            let piece = Devotional(meta: .init(id: id, title: "Writing", created: 1, lastModified: 1))
+            return .writing(.init(linked: LinkedWriting(devotional: piece, moduleId: "test")))
+        }
+
+        let nav = AppNavigator()
+        let original = writing("é")
+        nav.open(original)
+        nav.libraryTapped()
+        nav.libraryDidAppear()
+        nav.open(writing("é"))
+        XCTAssertFalse(nav.showingLibrary)
+        XCTAssertEqual(nav.path, [original])
+
+        let other = writing("e\u{301}")
+        nav.open(other)
+        XCTAssertEqual(nav.path, [other])
+    }
+
     func testOpeningReplacesTheItemWithOrWithoutAReader() {
         let nav = AppNavigator()
         nav.open(.books)

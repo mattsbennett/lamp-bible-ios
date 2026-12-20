@@ -48,6 +48,38 @@ final class Lamp_BibleUITests: XCTestCase {
         keepScreenshot("reader-from-link")
     }
 
+    func testLibraryOpensSearch() { assertLibraryPush("search") }
+    func testLibraryOpensBooks() { assertLibraryPush("books") }
+    func testLibraryOpensWriting() { assertLibraryPush("writing") }
+    func testLibraryOpensDecks() { assertLibraryPush("decks") }
+    func testLibraryOpensReadingPlans() { assertLibraryPush("plans") }
+
+    private func assertLibraryPush(_ place: String) {
+        let app = launchOnToday()
+        let library = app.buttons["Library"]
+        XCTAssertTrue(library.waitForExistence(timeout: 5))
+        library.tap()
+        let sheet = app.navigationBars["Library"]
+        XCTAssertTrue(sheet.waitForExistence(timeout: 5))
+        let row = app.buttons["lamp.library.\(place)"].firstMatch
+        let list = app.scrollViews.firstMatch
+        let top = app.buttons["lamp.library.today"].firstMatch
+        for _ in 0..<4 where !row.isHittable && !top.isHittable {
+            list.swipeDown(velocity: .slow)
+        }
+        for _ in 0..<5 where !row.isHittable {
+            list.swipeUp(velocity: .slow)
+        }
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        row.tap()
+        XCTAssertTrue(sheet.waitForNonExistence(timeout: 10))
+
+        let title = app.descendants(matching: .any)["lamp.header.title"].firstMatch
+        XCTAssertTrue(title.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["Reading Plan"].exists, "Today is still in front")
+        XCTAssertTrue(title.exists, "The Library destination disappeared")
+    }
+
     private func launchOnToday() -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments += ["-library.showUpgradeNote", "NO"]

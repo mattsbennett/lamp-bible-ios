@@ -31,6 +31,19 @@ private struct PassageObserver: View {
     }
 }
 
+/// Local progress and writing saves can change Continue without a notification.
+enum ContinueRefresh {
+    case todayVisibilityChanged(Bool)
+    case libraryAppeared
+
+    func update(_ revision: inout Int) {
+        switch self {
+        case .todayVisibilityChanged(true), .libraryAppeared: revision &+= 1
+        case .todayVisibilityChanged(false): break
+        }
+    }
+}
+
 struct PlanView: View {
     @State private var userSettings: UserSettings?
     @State private var planViewRefreshId = UUID()
@@ -148,6 +161,9 @@ struct PlanView: View {
             .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { _ in
                 recentRevision &+= 1
             }
+            .onChange(of: navigator.path.isEmpty) { _, isToday in
+                ContinueRefresh.todayVisibilityChanged(isToday).update(&recentRevision)
+            }
             .onChange(of: navigator.presented?.id) {
                 if navigator.presented == nil { recentRevision &+= 1 }
             }
@@ -192,7 +208,9 @@ struct PlanView: View {
                             navigator.open(.modules(action))
                         }
                         .onAppear {
-                            if navigator.libraryPresenter == presenter { navigator.libraryDidAppear() }
+                            guard navigator.libraryPresenter == presenter else { return }
+                            navigator.libraryDidAppear()
+                            ContinueRefresh.libraryAppeared.update(&recentRevision)
                         }
                         .alert("Couldn’t Update Continue", isPresented: keepAlert(inLibrary: true)) {
                             Button("OK", role: .cancel) {}

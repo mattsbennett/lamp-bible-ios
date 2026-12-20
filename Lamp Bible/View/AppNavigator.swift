@@ -189,6 +189,10 @@ final class AppNavigator {
         writingLoad?.cancel()
         closeSheets()
         cover = nil
+        if case .writing(let next) = screen, case .writing(let current) = path.last,
+           LampExactID(next.linked.id) == LampExactID(current.linked.id) {
+            return
+        }
         if case .passage(let passage) = screen {
             path = [screen]
             chapterName = "Reader"

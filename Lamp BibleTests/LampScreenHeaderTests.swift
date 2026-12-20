@@ -5,6 +5,15 @@ import XCTest
 
 @MainActor
 final class LampScreenHeaderTests: XCTestCase {
+    func testPresentationHeaderOnlyOffersEndPresentationEvenInASheet() {
+        for inSheet in [false, true] {
+            XCTAssertEqual(WritingHeader(mode: .present, inSheet: inSheet), .endPresentation)
+            for mode in [DevotionalViewMode.read, .edit] {
+                XCTAssertEqual(WritingHeader(mode: mode, inSheet: inSheet), inSheet ? .sheet : .screen)
+            }
+        }
+    }
+
     func testTitleStaysCentredBetweenUnequalEnds() {
         for (left, right) in [(89, 44), (44, 89), (120, 96), (0, 0)] {
             let frame = LampHeaderGeometry.titleFrame(width: 393, leading: CGFloat(left),

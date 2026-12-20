@@ -201,7 +201,7 @@ struct DevotionalPickerView: View {
         Button {
             if inPanel { showingDeckLibrary = true } else { navigator?.open(.decks) }
         } label: {
-            Label("Slide Decks", systemImage: "rectangle.on.rectangle")
+            Label("Decks", systemImage: "rectangle.on.rectangle")
         }
     }
 
