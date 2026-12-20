@@ -25381,14 +25381,7 @@ final class LibraryPassControllerTests: XCTestCase {
         for change in Change.allCases {
             let old = try await exercise(change, core: false)
             let claimed = try await exercise(change, core: true)
-            switch change {
-            case .sameBytesAndRemoteEdit, .replaceAfterDeletion:
-                XCTExpectFailure("core W9: re-created document semantics (stage 6 c3) — \(change.rawValue)", strict: true) {
-                    XCTAssertEqual(claimed, old, change.rawValue)
-                }
-            default:
-                XCTAssertEqual(claimed, old, change.rawValue)
-            }
+            XCTAssertEqual(claimed, old, change.rawValue)
         }
     }
 }
