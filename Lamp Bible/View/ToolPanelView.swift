@@ -383,6 +383,8 @@ class ReaderScrollSpyView: UIView, UIScrollViewDelegate {
     private var isUserScrolling: Bool = false // Track if user is actively scrolling
     private var isPullNavigationTriggered: Bool = false // Suppress progress after navigation triggers
 
+    weak var verseSource: PhoneVerseSource?
+
     // Optional callback for SwiftUI to observe verse changes without doing expensive geometry tracking
     var onVerseIdChange: ((Int) -> Void)?
 
@@ -459,20 +461,15 @@ class ReaderScrollSpyView: UIView, UIScrollViewDelegate {
 
         updateToolbarCollapse(scrollView: scrollView)
 
-        // Skip during initial load
-        guard isReady else { return }
-
-        // Skip if tool panel is in control
-        guard coordinator.activeScroller != .toolPanel else { return }
-
-        if let verseId = coordinator.readerVerseAtReadingLine(in: scrollView) {
-            // Use full verse ID for multi-chapter support
-            if verseId != lastReportedVerseId {
-                lastReportedVerseId = verseId
-                // Direct sync using full verse ID (handles multi-chapter readings)
-                coordinator.readerDidScrollToVerse(verseId)
-            }
+        guard let verseId = coordinator.readerVerseAtReadingLine(in: scrollView) else { return }
+        // Verse follows the reading line even when another pane drove this
+        // scroll. Only linked lists need to suppress the return trip.
+        if coordinator.readerScrollView === scrollView, versePositions[verseId] != nil {
+            verseSource?.read(verseId, linked: coordinator.activeScroller == .toolPanel)
         }
+        guard isReady, coordinator.activeScroller != .toolPanel, verseId != lastReportedVerseId else { return }
+        lastReportedVerseId = verseId
+        coordinator.readerDidScrollToVerse(verseId)
     }
 
     /// Adopt a collapse state decided elsewhere — a tap on the collapsed header,
@@ -631,6 +628,7 @@ class ReaderScrollSpyView: UIView, UIScrollViewDelegate {
 
 /// SwiftUI wrapper for the scroll spy
 struct ReaderScrollSpy: UIViewRepresentable {
+    let verseSource: PhoneVerseSource
     let versePositions: [Int: CGFloat]
     var onVerseIdChange: ((Int) -> Void)? = nil
     var onUserScrollEndedAtVerseId: ((Int) -> Void)? = nil
@@ -652,6 +650,7 @@ struct ReaderScrollSpy: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: ReaderScrollSpyView, context: Context) {
+        uiView.verseSource = verseSource
         uiView.versePositions = versePositions
         uiView.onVerseIdChange = onVerseIdChange
         uiView.onUserScrollEndedAtVerseId = onUserScrollEndedAtVerseId
@@ -2084,7 +2083,9 @@ struct NoteSectionCell: View {
 }
 
 enum ToolPanelMode {
-    case notes, commentary, pinned
+    case notes, commentary, verse, pinned
+
+    var linksScroll: Bool { self == .notes || self == .commentary }
 }
 
 enum FootnoteInsertMode: String, CaseIterable {
@@ -2093,6 +2094,7 @@ enum FootnoteInsertMode: String, CaseIterable {
 }
 
 struct ToolPanelView: View {
+    let verseSource: PhoneVerseSource
     let book: Int
     let chapter: Int
     let currentVerse: Int
@@ -2306,6 +2308,7 @@ struct ToolPanelView: View {
         switch panelMode {
         case .pinned: pane.study.pinned?.title ?? "Pin"
         case .commentary: selectedCommentarySeries.isEmpty ? "Commentary" : selectedCommentarySeries
+        case .verse: "Verse"
         case .notes: notesModules.first(where: { LampExactID.same($0.id, notesModuleId) })?.name ?? "Notes"
         }
     }
@@ -2450,6 +2453,12 @@ struct ToolPanelView: View {
             VStack(spacing: 0) {
                 if panelMode == .pinned, let item = pane.study.pinned {
                     pinnedContent(item)
+                } else if panelMode == .verse {
+                    PhoneVerseTool(
+                        source: verseSource, visible: book * 1_000_000 + chapter * 1_000 + currentVerse,
+                        text: toolText, openWord: { verseSource.word = $0 },
+                        openPassage: { verseSource.destination = $0 }
+                    )
                 } else if panelMode == .notes {
                     notesContent
                         .dictionaryArticleSheet($noteArticle, translationID: panelTranslation,
@@ -4376,7 +4385,7 @@ struct ToolPanelView: View {
                 }
 
                 // Scroll link toggle
-                if panelMode != .pinned {
+                if panelMode.linksScroll {
                     Button {
                         isScrollLinked.toggle()
                         showingOptionsMenu = false
@@ -4394,7 +4403,7 @@ struct ToolPanelView: View {
                 }
                 // Split direction toggle (iPad only)
                 if horizontalSizeClass != .compact {
-                    if panelMode != .pinned { Divider() }
+                    if panelMode.linksScroll { Divider() }
 
                     Button {
                         notesPanelOrientation = notesPanelOrientation == "right" ? "bottom" : "right"
@@ -4412,7 +4421,7 @@ struct ToolPanelView: View {
                     .padding(.vertical, 12)
                 }
 
-                if panelMode != .pinned || horizontalSizeClass != .compact { Divider() }
+                if panelMode.linksScroll || horizontalSizeClass != .compact { Divider() }
 
                 // Hide Tools
                 Button {
@@ -6324,6 +6333,7 @@ private struct StrongsSheetContent: View {
 
 #Preview {
     ToolPanelView(
+        verseSource: PhoneVerseSource(),
         book: 43,
         chapter: 3,
         currentVerse: 16,

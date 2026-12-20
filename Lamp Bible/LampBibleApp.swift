@@ -756,6 +756,18 @@ struct StudyUITestLibrary {
     let dictionary: String
     let book: String?
 
+    /// Add a passage and a note to the reader's in-memory copy only.
+    func addVerseAnnotations(to content: inout ChapterContent) {
+        guard ProcessInfo.processInfo.arguments.contains("-lamp-verse-fixture"),
+              let first = content.verses.first, first.ref == 1_001_001, first.translationId == "BSB" else { return }
+        content.verses[0].annotationsJson = #"""
+            [{"type":"strongs","start":0,"end":16,"data":{"strongs":"H7225","lemma":"בְּרֵאשִׁית","sv":43001001,"ev":43001003}},
+             {"type":"strongs","start":17,"end":20,"data":{"strongs":"H430","lemma":"אֱלֹהִים"}}]
+            """#
+        content.verses[0].footnotesJson = #"[{"id":"a","type":"translation","content":"The Hebrew word for God is Elohim."}]"#
+        content.verses[0].footnoteRefsJson = #"[{"id":"a","offset":20}]"#
+    }
+
     @concurrent func prepare() async throws {
         let store = ModuleDatabase.shared
         precondition(!store.isAppDatabase && store.documentsURL.standardizedFileURL.path == root.standardizedFileURL.path)

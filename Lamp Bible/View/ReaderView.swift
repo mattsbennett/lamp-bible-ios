@@ -450,6 +450,7 @@ struct ChapterTextView: UIViewRepresentable {
     /// A marker tapped: true when its note opened, which marks the marker
     /// until `.lampLookedUpWordDismissed`.
     var onShowNote: ((LampReaderNoteLink) -> Bool)? = nil
+    var onSelectVerse: ((Int) -> Void)? = nil
     var onPlainTap: (() -> Void)? = nil
 
     // Debug/perf toggle: render as simplified plain text to isolate TextKit/interaction overhead.
@@ -1596,6 +1597,7 @@ struct ChapterTextView: UIViewRepresentable {
         private func showVerseMenu(for verse: TranslationVerse, at rect: CGRect, in textView: UITextView) {
             // Store for the delegate callback
             currentVerse = verse
+            parent.onSelectVerse?(verse.ref)
 
             // Use UIEditMenuInteraction to show menu at the verse location
             let menuConfig = UIEditMenuConfiguration(identifier: nil, sourcePoint: CGPoint(x: rect.midX, y: rect.midY))
@@ -2149,7 +2151,7 @@ struct ReaderView: View {
     @State private var isUserDragging: Bool = false // Track active user interaction
     @State private var isScrolling: Bool = false // True during drag AND deceleration
 
-    @State private var selectedStrongsWord: AnnotatedWord? = nil  // For Strong's popover
+    @Bindable var verseSource: PhoneVerseSource
     @Binding var toolbarsHidden: Bool  // Hide/show toolbars on tap
     @State private var toolbarMode: BottomToolbarMode = .search
     @State private var plansWithReadings: [PlanWithReadings] = []  // Plans with their readings for plan mode
@@ -2237,6 +2239,7 @@ struct ReaderView: View {
     @State private var columnFrame: CGRect = .zero
 
     init(
+        verseSource: PhoneVerseSource,
         date: Binding<Date>,
         readingMetaData: [ReadingMetaData]? = nil,
         translationId: String? = nil,
@@ -2261,6 +2264,7 @@ struct ReaderView: View {
         commentarySeries: [String] = [],
         trailingPanelWidth: CGFloat = 0
     ) {
+        self.verseSource = verseSource
         self.isHorizontalSplit = isHorizontalSplit
         self.trailingPanelWidth = trailingPanelWidth
         self.toolDisplayName = toolDisplayName
@@ -2491,6 +2495,18 @@ struct ReaderView: View {
         )
     }
 
+    private func openReference(_ verseId: Int) {
+        switch ReaderNoteSheet.destination(
+            inPlanReading: isPlanReadingMode, withinReading: isWithinCurrentPlanReading(verseId)
+        ) {
+        case .leavePlan:
+            exitPlanMode(at: verseId)
+        case .scroll:
+            requestScrollAnimated = false
+            requestScrollToVerseId = verseId
+        }
+    }
+
     /// Leaves plan reading mode for the ordinary reader, at `verseId` if
     /// given, else where the reading had got to. The reader's own change of
     /// mode loads the chapter.
@@ -2524,7 +2540,10 @@ struct ReaderView: View {
         @concurrent nonisolated func run(database: TranslationDatabase = .shared) async throws -> LoadedVerses {
             switch self {
             case let .chapter(translationId, book, chapter):
-                let content = try database.getChapter(translationId: translationId, book: book, chapter: chapter)
+                var content = try database.getChapter(translationId: translationId, book: book, chapter: chapter)
+                #if DEBUG && targetEnvironment(simulator)
+                StudyUITestLibrary.current?.addVerseAnnotations(to: &content)
+                #endif
                 return try await LoadedVerses(content.verses, headings: content.headings, translationId: translationId)
             case let .range(translationId, startRef, endRef), let .planReading(translationId, startRef, endRef):
                 let verses = try database.getVerseRange(translationId: translationId, startRef: startRef, endRef: endRef)
@@ -2824,6 +2843,7 @@ struct ReaderView: View {
             return
         }
         if loadState.isNavigating { positionTracker.positions = [:] }
+        verseSource.begin(translationID: fetch.place.translationId, refreshing: navigation.isRefresh)
         highlightManager.beginTranslation(fetch.place.translationId)
         Task {
             let result = await fetch.read(refreshTranslation: refreshTranslation)
@@ -2832,6 +2852,7 @@ struct ReaderView: View {
                                      currentVerseId: currentVerseId, highlightManager: highlightManager) else { return }
             switch result {
             case .unavailable:
+                verseSource.failed()
                 uncoveredBook = nil
                 return
             case let .removed(fallback, next):
@@ -2847,7 +2868,8 @@ struct ReaderView: View {
                 translationId = fallback.id
                 load(next, navigation: landing)
                 return
-            case let .passage(_, missing, translation):
+            case let .passage(loaded, missing, translation):
+                verseSource.publish(loaded, translationID: translationId)
                 if let translation {
                     translationAbbreviation = translation.abbreviation
                     translationName = translation.name
@@ -3514,6 +3536,7 @@ struct ReaderView: View {
                         ZStack(alignment: .topLeading) {
                             // UIKit scroll spy for real-time scroll sync
                             ReaderScrollSpy(
+                            verseSource: verseSource,
                             versePositions: positionTracker.positions,
                             onVerseIdChange: { (verseId: Int) -> Void in
                                 // Avoid expensive SwiftUI scroll geometry tracking; instead update
@@ -3593,7 +3616,7 @@ struct ReaderView: View {
                                     onVerseAction?(verse.verse, .addNote)
                                 },
                                 onShowStrongs: { (annotatedWord: AnnotatedWord) -> Void in
-                                    selectedStrongsWord = annotatedWord
+                                    verseSource.word = annotatedWord
                                 },
                                 onSearchText: { (text: String) -> Void in
                                     bottomSearchText = text
@@ -3623,7 +3646,11 @@ struct ReaderView: View {
                                     loadState.showNote(id, generation: generation, translationId: translationId,
                                                        showsCrossReferences: showsCrossReferenceMarkers)
                                 },
-                                onPlainTap: hideToolbars
+                                onSelectVerse: { verseSource.selected = $0 },
+                                onPlainTap: {
+                                    verseSource.selected = nil
+                                    hideToolbars()
+                                }
                             )
                             .id("chapter_\(chapterNumber)_\(translationId)")
                             .opacity(loadState.isNavigating ? 0 : 1)
@@ -3737,6 +3764,7 @@ struct ReaderView: View {
                 .simultaneousGesture(
                     DragGesture()
                         .onChanged { (_: DragGesture.Value) -> Void in
+                            verseSource.selected = nil
                             isUserDragging = true
                             isScrolling = true
                             // Immediate claim on interaction start
@@ -3812,6 +3840,11 @@ struct ReaderView: View {
                     }
                 }
 
+                .onChange(of: verseSource.destination) {
+                    guard let target = verseSource.destination else { return }
+                    verseSource.destination = nil
+                    openReference(target)
+                }
                 .onChange(of: requestScrollToVerseId) {
                     if let verseId = requestScrollToVerseId {
                         isProgrammaticScroll = true // Ensure we flag this early
@@ -3831,7 +3864,9 @@ struct ReaderView: View {
                         } else {
                             // Same chapter, just scroll
                             var didScroll = false
+                            verseSource.selected = nil
                             if let yPos = positionTracker.positions[verseId] {
+                                verseSource.selected = verseId
                                 loadState.scrollTargetY = scrollTarget(forVerseAt: yPos)
                                 didScroll = true
                             } else {
@@ -3980,7 +4015,7 @@ struct ReaderView: View {
             .onReceive(SearchStateManager.shared.$showsAllHighlights) { asked in
                 if asked { showingSearch = true }
             }
-            .sheet(item: $selectedStrongsWord, onDismiss: {
+            .sheet(item: $verseSource.word, onDismiss: {
                 NotificationCenter.default.post(name: .lampLookedUpWordDismissed, object: nil)
             }) { word in
                 LexiconSheetView(
@@ -4009,15 +4044,7 @@ struct ReaderView: View {
                     translationId: translationId,
                     onNavigateToVerse: { verseId in
                         loadState.shownNote = nil
-                        switch ReaderNoteSheet.destination(
-                            inPlanReading: isPlanReadingMode, withinReading: isWithinCurrentPlanReading(verseId)
-                        ) {
-                        case .leavePlan:
-                            exitPlanMode(at: verseId)
-                        case .scroll:
-                            requestScrollAnimated = false
-                            requestScrollToVerseId = verseId
-                        }
+                        openReference(verseId)
                     }
                 )
                 .environment(\.leaveStudySheet, StudySheetExit { loadState.shownNote = nil })
@@ -4082,6 +4109,7 @@ struct ReaderView: View {
             }
             .statusBarHidden(toolbarsHidden)
         }
+        .onChange(of: showStrongsHints, initial: true) { verseSource.showStrongsHints = showStrongsHints }
         .onReceive(NotificationCenter.default.publisher(for: .translationsDidChange)) { notice in
             let previous = translationId
             let update = Self.sceneTranslationUpdate(
@@ -4249,6 +4277,9 @@ struct ReaderView: View {
             // The verse belongs to content that's about to be replaced; committing
             // it can kick off a spurious chapter load that cancels the real one.
             guard !loadState.isNavigating else { return }
+            // Once the reader commits its position it supersedes any
+            // reading line measured before a different reader took focus.
+            verseSource.settled()
             guard verseId != currentVerseId else { return }
 
             var transaction = Transaction()
@@ -6171,6 +6202,7 @@ struct ReaderViewPreview: View {
 
     var body: some View {
         ReaderView(
+            verseSource: PhoneVerseSource(),
             date: $date,
             toolbarsHidden: $toolbarsHidden
         )

@@ -62,6 +62,7 @@
 		B82DA2272B450DED00E8AC49 /* PlanInfoSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B82DA2262B450DED00E8AC49 /* PlanInfoSheet.swift */; };
 		CB1AD18222BB4F29A439F228 /* AppNavigator.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB1AD18122BB4F29A439F228 /* AppNavigator.swift */; };
 		CF15DA8222BB4F29A439F228 /* PhoneStudyPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = CF15DA8122BB4F29A439F228 /* PhoneStudyPane.swift */; };
+		CF19DA8222BB4F29A439F228 /* PhoneVerseTool.swift in Sources */ = {isa = PBXBuildFile; fileRef = CF19DA8122BB4F29A439F228 /* PhoneVerseTool.swift */; };
 		CB8CD18222BB4F29A439F228 /* LampScreenHeader.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB8CD18122BB4F29A439F228 /* LampScreenHeader.swift */; };
 		CB1AD18822BB4F29A439F228 /* ContinueStrip.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB1AD18722BB4F29A439F228 /* ContinueStrip.swift */; };
 		CB1AD18622BB4F29A439F228 /* LibrarySheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB1AD18522BB4F29A439F228 /* LibrarySheet.swift */; };
@@ -338,6 +339,7 @@
 		B82DA2262B450DED00E8AC49 /* PlanInfoSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlanInfoSheet.swift; sourceTree = "<group>"; };
 		CB1AD18122BB4F29A439F228 /* AppNavigator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppNavigator.swift; sourceTree = "<group>"; };
 		CF15DA8122BB4F29A439F228 /* PhoneStudyPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneStudyPane.swift; sourceTree = "<group>"; };
+		CF19DA8122BB4F29A439F228 /* PhoneVerseTool.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneVerseTool.swift; sourceTree = "<group>"; };
 		CB8CD18122BB4F29A439F228 /* LampScreenHeader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LampScreenHeader.swift; sourceTree = "<group>"; };
 		CB1AD18722BB4F29A439F228 /* ContinueStrip.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContinueStrip.swift; sourceTree = "<group>"; };
 		CB1AD18522BB4F29A439F228 /* LibrarySheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibrarySheet.swift; sourceTree = "<group>"; };
@@ -725,6 +727,7 @@
 				D7A1C0A52F0B000000000001 /* NewPlanView.swift */,
 				CB1AD18122BB4F29A439F228 /* AppNavigator.swift */,
 				CF15DA8122BB4F29A439F228 /* PhoneStudyPane.swift */,
+				CF19DA8122BB4F29A439F228 /* PhoneVerseTool.swift */,
 				CB8CD18122BB4F29A439F228 /* LampScreenHeader.swift */,
 				CB1AD18722BB4F29A439F228 /* ContinueStrip.swift */,
 				CB1AD18522BB4F29A439F228 /* LibrarySheet.swift */,
@@ -1194,6 +1197,7 @@
 				80795CED3EF8DE8F3904D038 /* TranslationImportView.swift in Sources */,
 				CB1AD18222BB4F29A439F228 /* AppNavigator.swift in Sources */,
 				CF15DA8222BB4F29A439F228 /* PhoneStudyPane.swift in Sources */,
+				CF19DA8222BB4F29A439F228 /* PhoneVerseTool.swift in Sources */,
 				CB8CD18222BB4F29A439F228 /* LampScreenHeader.swift in Sources */,
 				CB1AD18822BB4F29A439F228 /* ContinueStrip.swift in Sources */,
 				CB1AD18622BB4F29A439F228 /* LibrarySheet.swift in Sources */,

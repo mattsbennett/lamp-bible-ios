@@ -431,7 +431,7 @@ struct ReaderNavigationToolbarView: View {
                     .padding(.top, 6)
 
                 VStack(alignment: .leading, spacing: 0) {
-                    if pane.mode != .pinned && !pane.study.isChatOpen {
+                    if pane.mode.linksScroll && !pane.study.isChatOpen {
                         // Scroll link toggle
                         menuRow(
                             isScrollLinked ? "Unlink Scroll" : "Link Scroll",

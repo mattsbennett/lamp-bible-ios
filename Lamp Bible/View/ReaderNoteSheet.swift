@@ -56,24 +56,6 @@ struct ReaderNoteSheet: View {
     var onNavigateToVerse: ((Int) -> Void)?
 
     @Environment(\.dismiss) private var dismiss
-    @State private var previewState: PreviewSheetState?
-    /// The modules a footnote's links open places in that are installed,
-    /// once read, for the note it was read for; until then its links are
-    /// drawn plain.
-    @State private var installed: (note: LampReaderNoteLink, modules: Set<ReaderFootnoteText.LinkedModule>)?
-    @State private var commentaryLinks = CommentaryLinkOpener()
-    @State private var bookPlaces = BookPlaceOpener()
-    /// A commentary's note or front matter a link opened, over the sheet.
-    @State private var linkPage: CommentaryLinkPage?
-    @State private var articlePlace: DictionaryArticlePlace?
-    /// A book a link opened.
-    @State private var linkedBook: BookLinkedBook?
-    /// A link's place that isn't here.
-    @State private var placeAlert: BookPlaceAlert?
-    /// Read once: the settings can't be changed under a sheet.
-    private let toolText = LampToolText.current
-    @ScaledMetric private var bodySize: Double = 17
-
     /// Where the preview's arrow takes the reader.
     enum Destination: Equatable {
         /// Scrolled to, or its chapter loaded.
@@ -117,7 +99,8 @@ struct ReaderNoteSheet: View {
                     Text(kindTitle.uppercased())
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
-                    content
+                    ReaderNoteContent(note: note, translationId: translationId,
+                                      onNavigateToVerse: onNavigateToVerse, toolText: .current)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding()
@@ -135,6 +118,34 @@ struct ReaderNoteSheet: View {
                 }
             }
         }
+    }
+}
+
+/// Shared by the reader's sheet and the Verse tool, including the destinations
+/// of links inside a translation note.
+struct ReaderNoteContent: View {
+    let note: ReaderNoteSheet.Item
+    let translationId: String?
+    let onNavigateToVerse: ((Int) -> Void)?
+    let toolText: LampToolText
+    @State private var previewState: PreviewSheetState?
+    /// The modules a footnote's links open places in that are installed,
+    /// once read, for the note it was read for; until then its links are
+    /// drawn plain.
+    @State private var installed: (note: LampReaderNoteLink, modules: Set<ReaderFootnoteText.LinkedModule>)?
+    @State private var commentaryLinks = CommentaryLinkOpener()
+    @State private var bookPlaces = BookPlaceOpener()
+    /// A commentary's note or front matter a link opened, over the sheet.
+    @State private var linkPage: CommentaryLinkPage?
+    @State private var articlePlace: DictionaryArticlePlace?
+    /// A book a link opened.
+    @State private var linkedBook: BookLinkedBook?
+    /// A link's place that isn't here.
+    @State private var placeAlert: BookPlaceAlert?
+    @ScaledMetric private var bodySize: Double = 17
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) { content }
         .environment(\.openURL, OpenURLAction(handler: open))
         .task(id: note.id) { await loadInstalled() }
         .sheet(item: $previewState) { _ in
@@ -242,29 +253,39 @@ struct ReaderNoteSheet: View {
                     .textSelection(.enabled)
             }
             if !crossReference.references.isEmpty {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(crossReference.references.enumerated()), id: \.offset) { index, passage in
-                        if index > 0 { Divider() }
-                        Button {
-                            previewState = Self.previewState(for: crossReference.references, opening: index)
-                        } label: {
-                            HStack {
-                                Text(passage.displayDescription)
-                                    .foregroundStyle(Color.lampLink)
-                                Spacer(minLength: 8)
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(.tertiary)
-                            }
-                            .padding(.vertical, 12)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
+                ReaderPassageRows(passages: crossReference.references, previewState: $previewState)
             } else if crossReference.text?.isEmpty ?? true {
                 Text("No passages are given.")
                     .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+struct ReaderPassageRows: View {
+    let passages: [LampTranslationPassage]
+    @Binding var previewState: PreviewSheetState?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(passages.enumerated()), id: \.offset) { index, passage in
+                if index > 0 { Divider() }
+                Button {
+                    previewState = ReaderNoteSheet.previewState(for: passages, opening: index)
+                } label: {
+                    HStack {
+                        Text(passage.displayDescription)
+                            .foregroundStyle(Color.lampLink)
+                        Spacer(minLength: 8)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                            .accessibilityHidden(true)
+                    }
+                    .padding(.vertical, 12)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
         }
     }

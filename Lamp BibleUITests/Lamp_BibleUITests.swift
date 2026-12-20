@@ -70,6 +70,13 @@ final class Lamp_BibleUITests: XCTestCase {
 
     #if DEBUG && targetEnvironment(simulator)
     @MainActor
+    func testReaderToolsOpensVerseWithAIOff() {
+        let study = StudyReaderUI()
+        study.openVerseMenu()
+        study.chooseVerse()
+    }
+
+    @MainActor
     func testMoreOmitsChatWithAIOff() {
         let study = StudyReaderUI()
         study.launch()
@@ -332,6 +339,28 @@ struct StudyReaderUI {
         let button = app.buttons[name].firstMatch
         XCTAssertTrue(button.wait(for: \.isHittable, toEqual: true, timeout: 12), name, file: file, line: line)
         button.tap()
+    }
+
+    func openVerseMenu() {
+        app.launchArguments.append("-lamp-verse-fixture")
+        launch()
+        let divider = app.descendants(matching: .any)["Panel divider"].firstMatch
+        XCTAssertTrue(divider.waitForExistence(timeout: 8))
+        divider.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).press(
+            forDuration: 0.15, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25)))
+        tap("lamp.study.tools")
+        XCTAssertTrue(app.buttons["Verse"].firstMatch.waitForExistence(timeout: 6))
+    }
+
+    func chooseVerse() {
+        tap("Verse")
+        let title = app.staticTexts["lamp.verse.title"].firstMatch
+        XCTAssertTrue(title.wait(for: \.label, toEqual: "Genesis 1:1", timeout: 12))
+        XCTAssertTrue(app.staticTexts["Translation Notes"].firstMatch.waitForExistence(timeout: 6))
+        XCTAssertTrue(app.staticTexts["Original Language"].firstMatch.exists)
+        XCTAssertTrue(app.buttons["lamp.verse.word.0"].firstMatch.wait(for: \.isHittable, toEqual: true, timeout: 6))
+        XCTAssertTrue(app.staticTexts["Cross-References"].firstMatch.exists)
+        XCTAssertTrue(app.buttons["John 1:1–3"].firstMatch.wait(for: \.isHittable, toEqual: true, timeout: 6))
     }
 
     func openMore() {

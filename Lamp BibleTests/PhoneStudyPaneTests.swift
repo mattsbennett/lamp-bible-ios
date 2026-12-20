@@ -69,6 +69,33 @@ final class PhoneStudyPaneTests: XCTestCase {
         }
     }
 
+    func testVersePersistsAfterMigrationAndReturnsFromChatWithAIOff() throws {
+        defaults.set("Notes", forKey: "toolPanelMode")
+        let pane = PhoneStudyPane(defaults: defaults, aiEnabled: false)
+        XCTAssertEqual(pane.mode, .notes)
+        XCTAssertNil(defaults.object(forKey: "toolPanelMode"))
+        pane.apply(.pin(village))
+        pane.mode = .verse
+        XCTAssertEqual(pane.study.showing, .tool(.verse))
+        XCTAssertFalse(pane.mode.linksScroll)
+        pane.showChat()
+        XCTAssertFalse(pane.study.isChatOpen)
+        let data = try XCTUnwrap(defaults.data(forKey: PhoneStudyPane.key))
+        XCTAssertEqual(try JSONDecoder().decode(LampStudyPane.self, from: data).tool, .verse)
+        let enabled = PhoneStudyPane(defaults: defaults, aiEnabled: true)
+        enabled.showChat()
+        XCTAssertTrue(enabled.study.isChatOpen)
+        XCTAssertEqual(enabled.chatBackLabel, "Back to Verse")
+        defaults.set("Commentary", forKey: "toolPanelMode")
+        let restored = PhoneStudyPane(defaults: defaults, aiEnabled: false)
+        XCTAssertFalse(restored.study.isChatOpen)
+        XCTAssertEqual(restored.mode, .verse)
+        XCTAssertEqual(restored.study.pinned, village)
+        restored.mode = .pinned
+        restored.apply(.unpin)
+        XCTAssertEqual(restored.mode, .verse)
+    }
+
     func testRelaunchRestoresOnePaneIncludingChatAndBack() throws {
         let pane = PhoneStudyPane(defaults: defaults, aiEnabled: true)
         pane.mode = .notes

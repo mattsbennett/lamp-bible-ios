@@ -466,3 +466,137 @@ final class ReaderFootnoteTextTests: XCTestCase {
         XCTAssertNil(styled[try range(of: "two", in: styled)].link)
     }
 }
+
+@MainActor
+final class PhoneVerseToolTests: XCTestCase {
+    func testVerseFollowsSelectionThenReadingLineAcrossChapters() throws {
+        let source = PhoneVerseSource()
+        source.publish(.empty, translationID: "TEST")
+        let first = try XCTUnwrap(source.request(visible: 19_003_000, canonical: false))
+        XCTAssertEqual(first.reference, 19_003_000)
+        source.selected = 19_003_004
+        let chosen = try XCTUnwrap(source.request(visible: 19_003_000, canonical: false))
+        XCTAssertEqual(chosen.reference, 19_003_004)
+        XCTAssertNotEqual(chosen, first)
+        source.selected = nil
+        let next = try XCTUnwrap(source.request(visible: 19_004_004, canonical: false))
+        XCTAssertEqual(next.reference, 19_004_004)
+        XCTAssertNotEqual(chosen, next)
+        source.selected = 19_004_002
+        source.begin(translationID: "TEST", refreshing: false)
+        XCTAssertNil(source.request(visible: 19_004_001, canonical: false))
+        XCTAssertNil(source.selected)
+        source.failed()
+        guard case .unavailable = source.content else { return XCTFail("A failed read left the pane loading") }
+    }
+
+    func testVerseFollowsProgrammaticAndLinkedScrollAfterSelection() {
+        let source = PhoneVerseSource()
+        source.publish(.empty, translationID: "TEST")
+        source.selected = 1_001_019
+        source.read(1_001_017, linked: false)
+        XCTAssertEqual(source.request(visible: 1_001_001, canonical: false)?.reference, 1_001_019)
+        source.selected = nil
+        XCTAssertEqual(source.request(visible: 1_001_001, canonical: false)?.reference, 1_001_017)
+        source.selected = 1_001_019
+        source.read(1_001_003, linked: true)
+        XCTAssertEqual(source.request(visible: 1_001_001, canonical: false)?.reference, 1_001_003)
+        source.settled()
+        XCTAssertEqual(source.request(visible: 1_001_007, canonical: false)?.reference, 1_001_007)
+        source.read(1_001_008, linked: false)
+        source.begin(translationID: "TEST", refreshing: false)
+        source.publish(.empty, translationID: "TEST")
+        XCTAssertEqual(source.request(visible: 1_002_001, canonical: false)?.reference, 1_002_001)
+    }
+
+    func testVerseWordColorForSurfaceFormsAndLexiconLinks() {
+        for word in ["בְּרֵאשִׁ֖ית", "ἀρχῇ"] {
+            XCTAssertEqual(PhoneVerseTool.wordColor(word, onlyLink: false), .lampOriginalLanguage)
+        }
+        XCTAssertEqual(PhoneVerseTool.wordColor("beginning", onlyLink: false), .primary)
+        XCTAssertEqual(PhoneVerseTool.wordColor("beginning", onlyLink: true), .lampOriginalLanguage)
+    }
+
+    func testVerseRefreshAndTranslationChangeRetireOldFootnotes() throws {
+        let source = PhoneVerseSource()
+        let original = "caf\u{e9}", other = "cafe\u{301}"
+        source.publish(.empty, translationID: original)
+        source.selected = 43_001_001
+        let first = try XCTUnwrap(source.request(visible: 43_001_002, canonical: false))
+        source.begin(translationID: original, refreshing: true)
+        source.failed()
+        XCTAssertEqual(source.request(visible: 43_001_002, canonical: false), first)
+        source.publish(.empty, translationID: original)
+        XCTAssertNotEqual(source.request(visible: 43_001_002, canonical: false), first)
+        source.begin(translationID: other, refreshing: true)
+        XCTAssertNil(source.request(visible: 43_001_001, canonical: false))
+        source.publish(.empty, translationID: other)
+        let second = try XCTUnwrap(source.request(visible: 43_001_001, canonical: false))
+        XCTAssertNotEqual(first.translation, second.translation)
+    }
+
+    func testVerseGroupsMatchCoreBeforeAndAfterNotes() async throws {
+        var row = ReaderNoteSheetTests.firstVerse()
+        row.annotationsJson = #"""
+            [{"type":"scripture","start":0,"end":2,"data":{"sv":62001001}},
+             {"type":"strongs","start":7,"end":16,"data":{"strongs":"G746","lemma":"ἀρχή","sv":1001001,"ev":1001003}},
+             {"type":"word","start":21,"end":24,"data":{"gloss":"the"}}]
+            """#
+        var other = row
+        other.ref = 43_002_001
+        other.chapter = 2
+        other.footnotesJson = #"[{"id":"a","content":"Other chapter"}]"#
+        let passage = try await ReaderView.LoadedVerses([other, row], translationId: "TEST")
+        for canonical in [true, false] {
+            let request = PhoneVerseRequest(translation: LampExactID("TEST"), reference: row.ref,
+                                            revision: 1, canonical: canonical)
+            let result = await request.study(in: passage, bookName: "John")
+            let study = try XCTUnwrap(result)
+            let verse = LampVerse(id: row.ref, number: 1, text: row.text, beginsParagraph: false,
+                                  annotations: LampVerseAnnotation.decode(annotationsJSON: row.annotationsJson,
+                                                                         verseText: row.text), hasFootnotes: true)
+            let core = LampVerseStudy(bookName: "John", chapterNumber: 1, verse: verse,
+                                      canonicalCrossReferenceOrder: canonical)
+            XCTAssertEqual(study.annotationGroups, core.annotationGroups)
+            let groups = try await request.groups(study, in: passage)
+            XCTAssertEqual(groups, core.groups(footnotes: [
+                LampVerseFootnote(id: "b", content: "Or the Word"),
+                LampVerseFootnote(id: "a", content: "Greek logos")
+            ]))
+            let group = try XCTUnwrap(groups.first)
+            XCTAssertEqual(group.title, "John 1:1")
+            XCTAssertEqual(group.lexical.map(\.text), ["beginning", "the"])
+            let range = LampTranslationPassage(translationID: "TEST", startReference: 1_001_001, endReference: 1_001_003)
+            let later = LampTranslationPassage(translationID: "TEST", startReference: 62_001_001)
+            XCTAssertEqual(request.passages(group), canonical ? [range, later] : [later, range])
+        }
+    }
+
+    func testVerseOmitsEmptyGroupsAndKeepsNotesAlone() async throws {
+        var row = ReaderNoteSheetTests.firstVerse()
+        let request = PhoneVerseRequest(translation: LampExactID("TEST"), reference: row.ref, revision: 1, canonical: false)
+        for notes in [true, false] {
+            if !notes { row.footnotesJson = "[]" }
+            let passage = try await ReaderView.LoadedVerses([row], translationId: "TEST")
+            let result = await request.study(in: passage, bookName: "John")
+            let study = try XCTUnwrap(result)
+            XCTAssertTrue(study.annotationGroups.isEmpty)
+            let groups = try await request.groups(study, in: passage)
+            XCTAssertEqual(groups.count, notes ? 1 : 0)
+            if notes { XCTAssertEqual(groups.first?.footnotes.count, 2) }
+        }
+    }
+
+    func testVerseWordCarriesReaderKeysGlossAndLetteredSense() throws {
+        let tag = LampVerseAnnotation(kind: "strongs", startOffset: 0, endOffset: 7, text: "created",
+                                      strongs: "H853,H01254", morphology: "V", lemma: "בָּרָא",
+                                      gloss: "create", subKey: "H853,H1254a")
+        let word = try XCTUnwrap(PhoneVerseRequest.word(tag))
+        XCTAssertEqual(word.text, "created")
+        XCTAssertEqual(word.strongs, ["H1254"])
+        XCTAssertEqual(word.subKeys, ["H1254a"])
+        XCTAssertEqual(word.morphology, "V")
+        XCTAssertEqual(word.gloss, "create")
+        XCTAssertNil(PhoneVerseRequest.word(.init(kind: "word", startOffset: 0, endOffset: 1, gloss: "a")))
+    }
+}

@@ -53,7 +53,8 @@ final class PhoneStudyPane {
     var chatBackLabel: String {
         switch study.showing {
         case .tool(.notes): "Back to Notes"
-        case .tool: "Back to Commentary"
+        case .tool(.verse): "Back to Verse"
+        case .tool(.commentary), .tool(.lexicon): "Back to Commentary"
         case .pinned(let item): "Back to \(item.title)"
         }
     }
@@ -74,12 +75,14 @@ final class PhoneStudyPane {
             switch study.showing {
             case .pinned: return .pinned
             case .tool(.notes): return .notes
-            case .tool: return .commentary
+            case .tool(.verse): return .verse
+            case .tool(.commentary), .tool(.lexicon): return .commentary
             }
         }
         set {
             switch newValue {
             case .notes: apply(.showTool(.notes))
+            case .verse: apply(.showTool(.verse))
             case .commentary: apply(.showTool(.commentary))
             case .pinned: apply(.showPinned)
             }
@@ -350,6 +353,8 @@ private struct StudyToolChoices: View {
     @AppStorage("selectedCommentarySeries") private var series = ""
 
     var body: some View {
+        choice("Verse", selected: pane.mode == .verse) { pane.mode = .verse }
+        Divider()
         if notes.isEmpty {
             choice("Notes", selected: pane.mode == .notes) { pane.mode = .notes }
         }

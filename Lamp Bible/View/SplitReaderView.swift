@@ -43,6 +43,7 @@ struct SplitReaderView: View {
     @AppStorage("notesPanelVisible") private var notesPanelVisible: Bool = false
     @AppStorage("notesPanelOrientation") private var notesPanelOrientation: String = "bottom"
     private let pane = PhoneStudyPane.shared
+    @State private var verseSource = PhoneVerseSource()
     @Environment(AppNavigator.self) private var navigator: AppNavigator?
     @State private var localStudy = AppNavigator()
     @AppStorage("toolFontSize") private var toolFontSize: Int = 16
@@ -148,6 +149,7 @@ struct SplitReaderView: View {
     private var currentToolDisplayName: String {
         switch pane.mode {
         case .pinned: return pane.study.pinned?.title ?? "Pin"
+        case .verse: return "Verse"
         case .notes:
             return "Notes"
         case .commentary:
@@ -527,6 +529,7 @@ struct SplitReaderView: View {
     @ViewBuilder
     private var readerContent: some View {
         ReaderView(
+            verseSource: verseSource,
             date: $date,
             readingMetaData: readingMetaData,
             translationId: initialTranslationId,
@@ -563,6 +566,7 @@ struct SplitReaderView: View {
     @ViewBuilder
     private var toolPanelContent: some View {
         ToolPanelView(
+            verseSource: verseSource,
             book: currentBook,
             chapter: currentChapter,
             currentVerse: currentVerse,
