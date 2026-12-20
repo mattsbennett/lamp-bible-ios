@@ -19,9 +19,13 @@ final class PhoneVerseSource {
     var word: AnnotatedWord?
     var destination: Int?
 
+    func clearSelection() {
+        if selected != nil { selected = nil }
+    }
+
     func read(_ verse: Int, linked: Bool) {
         guard case .passage = content else { return }
-        if linked { selected = nil }
+        if linked { clearSelection() }
         if readingLine != verse { readingLine = verse }
     }
 
@@ -60,28 +64,39 @@ struct PhoneVerseRequest: Hashable, Sendable {
     let revision: Int
     let canonical: Bool
 
-    /// Decode only the verse the pane follows. The phone's text tags omit
-    /// passage ranges, so give core the stored annotations directly.
-    @concurrent nonisolated func study(
-        in passage: ReaderView.LoadedVerses, bookName: String? = nil
-    ) async -> LampVerseStudy? {
-        guard !Task.isCancelled, let row = passage.verses.first(where: { $0.ref == reference }) else { return nil }
+    struct Notes {
+        let request: PhoneVerseRequest
+        let footnotes: [LampVerseFootnote]
+    }
+
+    struct Display {
+        let groups: [LampVerseStudy.Group]
+        let noteRequest: PhoneVerseRequest?
+        var loading: Bool { groups.isEmpty && noteRequest != nil }
+    }
+
+    /// The phone's text tags omit passage ranges, so decode the stored
+    /// annotations for just the verse the pane follows.
+    func display(in passage: ReaderView.LoadedVerses, loaded: Notes?) -> Display? {
+        guard let row = passage.verses.first(where: { $0.ref == reference }) else { return nil }
         let verse = LampVerse(
             id: row.ref, number: row.verse, text: row.text, beginsParagraph: row.paragraph,
             annotations: LampVerseAnnotation.decode(annotationsJSON: row.annotationsJson, verseText: row.text),
             hasFootnotes: row.footnotesJson != nil
         )
-        let name = bookName ?? TranslationDatabase.shared.bookName(row.book, translationId: translation.string)
-            ?? LampBibleReferenceFormatter.bookName(row.book)
-        return await LampVerseStudy(bookName: name, chapterNumber: row.chapter, verses: [verse],
-                                    reference: reference, canonicalCrossReferenceOrder: canonical)
+        let study = LampVerseStudy(
+            bookName: passage.bookNames[row.book] ?? LampBibleReferenceFormatter.bookName(row.book),
+            chapterNumber: row.chapter, verse: verse, canonicalCrossReferenceOrder: canonical
+        )
+        let current = loaded?.request == self ? loaded : nil
+        let groups = study.groups(footnotes: current?.footnotes ?? [])
+        return Display(groups: groups, noteRequest: verse.hasFootnotes && current == nil ? self : nil)
     }
 
-    func groups(_ study: LampVerseStudy, in passage: ReaderView.LoadedVerses) async throws -> [LampVerseStudy.Group] {
-        try await study.groups(translationID: translation.string) { id, ref in
-            guard let data = passage.apparatus[ref], LampExactID.same(data.translationID, id) else { return [] }
-            return data.footnotes
-        }
+    func notes(in passage: ReaderView.LoadedVerses) -> Notes {
+        let data = passage.apparatus[reference]
+        let matches = data.map { LampExactID.same($0.translationID, translation.string) } ?? false
+        return Notes(request: self, footnotes: matches ? data?.footnotes ?? [] : [])
     }
 
     static func word(_ annotation: LampVerseAnnotation) -> AnnotatedWord? {
@@ -112,56 +127,42 @@ struct PhoneVerseTool: View {
     let openPassage: (Int) -> Void
     @AppStorage("reader.crossReferences.canonicalOrder") private var canonical = false
     @Environment(\.panelObscuredBottom) private var bottom
-    @State private var loaded: (request: PhoneVerseRequest, groups: [LampVerseStudy.Group], failed: Bool)?
+    @State private var loaded: PhoneVerseRequest.Notes?
     @State private var preview: PreviewSheetState?
 
     var body: some View {
         let request = source.request(visible: visible, canonical: canonical)
         ZStack {
-            if let request, let loaded, loaded.request == request {
-                if loaded.groups.isEmpty && !loaded.failed {
-                    ContentUnavailableView("No Verse Notes", systemImage: "text.book.closed",
-                        description: Text("This verse has no translation notes, original-language words or cross-references."))
-                        .centeredInVisibleSpace()
-                } else {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 14) {
-                            ForEach(loaded.groups) { group in
-                                verse(group, request: request)
-                            }
-                            if loaded.failed { unavailable }
+            if let request, case .passage(_, let passage) = source.content,
+               let display = request.display(in: passage, loaded: loaded) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        ForEach(display.groups) { group in
+                            verse(group, request: request)
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 12)
-                        .padding(.bottom, bottom)
                     }
-                    .id(request)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 12)
+                    .padding(.bottom, bottom)
                 }
-            } else if case .unavailable = source.content {
-                unavailable.centeredInVisibleSpace()
-            } else {
+                .overlay {
+                    if display.loading {
+                        ProgressView("Loading Verse…").centeredInVisibleSpace()
+                    } else if display.groups.isEmpty {
+                        ContentUnavailableView("No Verse Notes", systemImage: "text.book.closed",
+                            description: Text("This verse has no translation notes, original-language words or cross-references."))
+                            .centeredInVisibleSpace()
+                    }
+                }
+                .task(id: display.noteRequest) {
+                    guard let key = display.noteRequest, !Task.isCancelled else { return }
+                    loaded = key.notes(in: passage)
+                }
+            } else if case .loading = source.content {
                 ProgressView("Loading Verse…").centeredInVisibleSpace()
-            }
-        }
-        .task(id: request) {
-            guard let request, request == source.request(visible: visible, canonical: canonical),
-                  case .passage(_, let passage) = source.content else { return }
-            let study = await request.study(in: passage)
-            guard !Task.isCancelled else { return }
-            guard let study else {
-                loaded = (request, [], true)
-                return
-            }
-            let early = study.annotationGroups
-            if !early.isEmpty { loaded = (request, early, false) }
-            do {
-                let groups = try await request.groups(study, in: passage)
-                guard !Task.isCancelled else { return }
-                loaded = (request, groups, false)
-            } catch {
-                guard !Task.isCancelled else { return }
-                loaded = (request, early, true)
+            } else {
+                unavailable.centeredInVisibleSpace()
             }
         }
         .sheet(item: $preview) { _ in
@@ -223,20 +224,16 @@ struct PhoneVerseTool: View {
             .accessibilityAddTraits(.isHeader)
     }
 
-    /// A tagged surface form can itself be Greek or Hebrew, even when
-    /// the lemma is spelled differently. A word with no lemma or visible
-    /// number carries the lexicon link on the translated words alone.
-    static func wordColor(_ words: String, onlyLink: Bool) -> Color {
-        onlyLink || words.contains(/[\p{Greek}\p{Hebrew}]/) ? .lampOriginalLanguage : .primary
+    static func wordColor(_ words: String) -> Color {
+        words.contains(/[\p{Greek}\p{Hebrew}]/) ? .lampOriginalLanguage : .primary
     }
 
     private func wordRow(_ annotation: LampVerseAnnotation) -> some View {
         let showNumber = source.showStrongsHints || (annotation.text == nil && annotation.lemma == nil)
-        let onlyLink = annotation.strongs != nil && annotation.lemma == nil && !showNumber
         return HStack(alignment: .firstTextBaseline, spacing: 10) {
             if let words = annotation.text, words != annotation.lemma {
                 Text(words).font(text.font(weight: .medium))
-                    .foregroundStyle(Self.wordColor(words, onlyLink: onlyLink))
+                    .foregroundStyle(Self.wordColor(words))
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             VStack(alignment: .leading, spacing: 3) {

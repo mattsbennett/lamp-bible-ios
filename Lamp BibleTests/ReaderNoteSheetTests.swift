@@ -511,10 +511,9 @@ final class PhoneVerseToolTests: XCTestCase {
 
     func testVerseWordColorForSurfaceFormsAndLexiconLinks() {
         for word in ["בְּרֵאשִׁ֖ית", "ἀρχῇ"] {
-            XCTAssertEqual(PhoneVerseTool.wordColor(word, onlyLink: false), .lampOriginalLanguage)
+            XCTAssertEqual(PhoneVerseTool.wordColor(word), .lampOriginalLanguage)
         }
-        XCTAssertEqual(PhoneVerseTool.wordColor("beginning", onlyLink: false), .primary)
-        XCTAssertEqual(PhoneVerseTool.wordColor("beginning", onlyLink: true), .lampOriginalLanguage)
+        XCTAssertEqual(PhoneVerseTool.wordColor("beginning"), .primary)
     }
 
     func testVerseRefreshAndTranslationChangeRetireOldFootnotes() throws {
@@ -535,6 +534,32 @@ final class PhoneVerseToolTests: XCTestCase {
         XCTAssertNotEqual(first.translation, second.translation)
     }
 
+    func testVerseChangeShowsWordsAndPassagesWhileNotesArePending() async throws {
+        let first = ReaderNoteSheetTests.firstVerse()
+        var next = first
+        next.ref = 43_001_002
+        next.verse = 2
+        next.text = "He was with God"
+        next.annotationsJson = #"[{"type":"strongs","start":12,"end":15,"data":{"strongs":"G2316","sv":1001001}}]"#
+        let passage = try await ReaderView.LoadedVerses([first, next], translationId: "TEST", bookNames: [43: "Jean"])
+        let source = PhoneVerseSource()
+        source.publish(passage, translationID: "TEST")
+        let original = try XCTUnwrap(source.request(visible: first.ref, canonical: false))
+        let loaded = original.notes(in: passage)
+        XCTAssertFalse(loaded.footnotes.isEmpty)
+
+        source.read(next.ref, linked: false)
+        let request = try XCTUnwrap(source.request(visible: first.ref, canonical: false))
+        let display = try XCTUnwrap(request.display(in: passage, loaded: loaded))
+        XCTAssertFalse(display.loading)
+        XCTAssertEqual(display.noteRequest, request)
+        let group = try XCTUnwrap(display.groups.first)
+        XCTAssertEqual(group.title, "Jean 1:2")
+        XCTAssertEqual(group.lexical.map(\.text), ["God"])
+        XCTAssertEqual(group.scripture.map(\.startReference), [1_001_001])
+        XCTAssertTrue(group.footnotes.isEmpty)
+    }
+
     func testVerseGroupsMatchCoreBeforeAndAfterNotes() async throws {
         var row = ReaderNoteSheetTests.firstVerse()
         row.annotationsJson = #"""
@@ -546,19 +571,18 @@ final class PhoneVerseToolTests: XCTestCase {
         other.ref = 43_002_001
         other.chapter = 2
         other.footnotesJson = #"[{"id":"a","content":"Other chapter"}]"#
-        let passage = try await ReaderView.LoadedVerses([other, row], translationId: "TEST")
+        let passage = try await ReaderView.LoadedVerses([other, row], translationId: "TEST", bookNames: [43: "John"])
         for canonical in [true, false] {
             let request = PhoneVerseRequest(translation: LampExactID("TEST"), reference: row.ref,
                                             revision: 1, canonical: canonical)
-            let result = await request.study(in: passage, bookName: "John")
-            let study = try XCTUnwrap(result)
+            let initial = try XCTUnwrap(request.display(in: passage, loaded: nil))
             let verse = LampVerse(id: row.ref, number: 1, text: row.text, beginsParagraph: false,
                                   annotations: LampVerseAnnotation.decode(annotationsJSON: row.annotationsJson,
                                                                          verseText: row.text), hasFootnotes: true)
             let core = LampVerseStudy(bookName: "John", chapterNumber: 1, verse: verse,
                                       canonicalCrossReferenceOrder: canonical)
-            XCTAssertEqual(study.annotationGroups, core.annotationGroups)
-            let groups = try await request.groups(study, in: passage)
+            XCTAssertEqual(initial.groups, core.annotationGroups)
+            let groups = try XCTUnwrap(request.display(in: passage, loaded: request.notes(in: passage))).groups
             XCTAssertEqual(groups, core.groups(footnotes: [
                 LampVerseFootnote(id: "b", content: "Or the Word"),
                 LampVerseFootnote(id: "a", content: "Greek logos")
@@ -578,10 +602,9 @@ final class PhoneVerseToolTests: XCTestCase {
         for notes in [true, false] {
             if !notes { row.footnotesJson = "[]" }
             let passage = try await ReaderView.LoadedVerses([row], translationId: "TEST")
-            let result = await request.study(in: passage, bookName: "John")
-            let study = try XCTUnwrap(result)
-            XCTAssertTrue(study.annotationGroups.isEmpty)
-            let groups = try await request.groups(study, in: passage)
+            let initial = try XCTUnwrap(request.display(in: passage, loaded: nil))
+            XCTAssertTrue(initial.loading)
+            let groups = try XCTUnwrap(request.display(in: passage, loaded: request.notes(in: passage))).groups
             XCTAssertEqual(groups.count, notes ? 1 : 0)
             if notes { XCTAssertEqual(groups.first?.footnotes.count, 2) }
         }

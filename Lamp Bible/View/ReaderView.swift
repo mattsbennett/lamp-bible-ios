@@ -2292,7 +2292,7 @@ struct ReaderView: View {
 
     private var bookName: String {
         guard let firstVerse = verses.first else { return "" }
-        return TranslationDatabase.shared.bookName(firstVerse.book, translationId: translationId) ?? ""
+        return passage.bookNames[firstVerse.book] ?? ""
     }
 
     private var chapterNumber: Int {
@@ -2538,13 +2538,23 @@ struct ReaderView: View {
         }
 
         @concurrent nonisolated func run(database: TranslationDatabase = .shared) async throws -> LoadedVerses {
+            func names(for verses: [TranslationVerse], translationId: String) -> [Int: String] {
+                var names: [Int: String] = [:]
+                for book in Set(verses.map(\.book)) {
+                    names[book] = database.bookName(book, translationId: translationId)
+                }
+                return names
+            }
             switch self {
             case let .chapter(translationId, book, chapter):
                 var content = try database.getChapter(translationId: translationId, book: book, chapter: chapter)
                 #if DEBUG && targetEnvironment(simulator)
                 StudyUITestLibrary.current?.addVerseAnnotations(to: &content)
                 #endif
-                return try await LoadedVerses(content.verses, headings: content.headings, translationId: translationId)
+                return try await LoadedVerses(
+                    content.verses, headings: content.headings, translationId: translationId,
+                    bookNames: names(for: content.verses, translationId: translationId)
+                )
             case let .range(translationId, startRef, endRef), let .planReading(translationId, startRef, endRef):
                 let verses = try database.getVerseRange(translationId: translationId, startRef: startRef, endRef: endRef)
                 var headings: [TranslationHeading] = []
@@ -2557,7 +2567,10 @@ struct ReaderView: View {
                         )) ?? []
                     }
                 }
-                return try await LoadedVerses(verses, headings: headings, translationId: translationId)
+                return try await LoadedVerses(
+                    verses, headings: headings, translationId: translationId,
+                    bookNames: names(for: verses, translationId: translationId)
+                )
             }
         }
 
@@ -2654,6 +2667,7 @@ struct ReaderView: View {
     /// A single read supplies both text and apparatus on the phone. Even in
     /// a partial chapter the loader sees only rows in the requested range.
     struct LoadedVerses {
+        let bookNames: [Int: String]
         let verses: [TranslationVerse]
         let headings: [TranslationHeading]
         let apparatus: [Int: LampVerseApparatus]
@@ -2662,13 +2676,18 @@ struct ReaderView: View {
         static let empty = LoadedVerses()
 
         private init() {
+            bookNames = [:]
             verses = []
             headings = []
             apparatus = [:]
             markers = [:]
         }
 
-        init(_ verses: [TranslationVerse], headings: [TranslationHeading] = [], translationId: String) async throws {
+        init(
+            _ verses: [TranslationVerse], headings: [TranslationHeading] = [], translationId: String,
+            bookNames: [Int: String] = [:]
+        ) async throws {
+            self.bookNames = bookNames
             self.verses = verses
             self.headings = headings
             typealias Chapter = LampReaderApparatusLoader.Chapter
@@ -3764,7 +3783,7 @@ struct ReaderView: View {
                 .simultaneousGesture(
                     DragGesture()
                         .onChanged { (_: DragGesture.Value) -> Void in
-                            verseSource.selected = nil
+                            verseSource.clearSelection()
                             isUserDragging = true
                             isScrolling = true
                             // Immediate claim on interaction start
