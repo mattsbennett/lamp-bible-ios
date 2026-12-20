@@ -6,7 +6,7 @@ import SwiftUI
 enum PhoneLibraryPlaces {
     private static let screens: [LampLibraryPlace: AppNavigator.Screen] = [
         .search: .search, .books: .books, .dictionaries: .dictionaries, .plans: .plans, .quizzes: .quizzes,
-        .writing: .writings, .decks: .decks, .modules: .modules(nil)
+        .notesAndHighlights: .notesAndHighlights, .writing: .writings, .decks: .decks, .modules: .modules(nil)
     ]
 
     static func groups(aiEnabled: Bool) -> [LampLibraryPlaces.Group] {

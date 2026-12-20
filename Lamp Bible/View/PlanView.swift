@@ -231,6 +231,7 @@ struct PlanView: View {
         case .passage(let passage):
             SplitReaderView(
                 date: $date,
+                openingNotesModule: passage.notesModule?.string,
                 initialVerseId: passage.verseID,
                 initialTranslationId: passage.translationID?.string,
                 initialToolbarMode: passage.planMode ? .plan : nil,
@@ -256,6 +257,8 @@ struct PlanView: View {
             )
         case .decks:
             DeckLibraryView(inSheet: false)
+        case .notesAndHighlights:
+            NotesAndHighlightsView()
         case .quizzes:
             QuizLibraryView()
         case .plans:

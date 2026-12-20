@@ -1706,6 +1706,7 @@ final class NotesPane {
                 print("[Notes] Failed to save notes: \(error)")
                 return
             }
+            NotificationCenter.default.post(name: .personalMarksChanged, object: nil)
             do {
                 try await store.publish(moduleId: scope.moduleId)
                 didSave()
@@ -2233,7 +2234,7 @@ struct ToolPanelView: View {
     private let moduleDatabase = ModuleDatabase.shared
     private let notesStore = NotesStore.shared
     @ObservedObject private var moduleSyncManager = ModuleSyncManager.shared
-    @AppStorage("selectedNotesModuleId") private var notesModuleId: String = "notes"
+    @NotesSelection private var notesModuleId
     private var notesModules: [(id: String, name: String)] { notesPane.modules }
     @State private var showingConflictSheet: Bool = false
 

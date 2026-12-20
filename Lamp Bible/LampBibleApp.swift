@@ -859,11 +859,23 @@ struct StudyUITestLibrary {
                                  markdownContent: "God planted a garden in Eden.")
         try await writings.saveNew(writing, moduleId: WritingCollection.id, publishing: false)
 
+        let marks = ProcessInfo.processInfo.environment["LAMP_TEST_MARKS"]
+        if marks == "empty" { return }
         let scope = NotesScope(moduleId: "notes", book: 1, chapter: 1)
         let notes = NotesStore.shared
         let base = try await notes.chapter(scope, creatingMyNotes: true)
         let link = "[Read about Eden](lampbible://dictionary?module=places&entry=eden)"
-        try await notes.saveChapter([.general(content: link)], base: base, in: scope)
+        if marks == "both" {
+            try await notes.saveChapter([.verse(1, content: link)], base: base, in: scope)
+            let highlights = HighlightStore(database: store)
+            let set = try await highlights.makeSet(name: "Creation", description: nil, translationId: "BSB")
+            let mark = HighlightEntry(setId: set.id, ref: 1_001_003, sc: 0, ec: 12)
+            if try highlights.writeHere(.add(mark)) == nil {
+                try await highlights.writeLibrary(.add(mark))
+            }
+        } else {
+            try await notes.saveChapter([.general(content: link)], base: base, in: scope)
+        }
     }
 }
 
@@ -911,7 +923,12 @@ private struct StudyUITestReader: View {
                 try Task.checkCancellation()
                 let pane = PhoneStudyPane.shared
                 pane.apply(.pin(LampPinnedItem(kind: .lexiconEntry, moduleID: "strongs_greek", key: "G26", title: "ἀγάπη")))
-                pane.mode = .notes
+                if ProcessInfo.processInfo.environment["LAMP_TEST_MARKS"] != nil {
+                    pane.mode = .verse
+                    StudyUITestLibrary.preferences.set(false, forKey: "notesPanelVisible")
+                } else {
+                    pane.mode = .notes
+                }
                 if ProcessInfo.processInfo.arguments.contains("-lamp-study-today") {
                     ready = true
                 } else if fixture.book != nil {

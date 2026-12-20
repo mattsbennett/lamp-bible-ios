@@ -109,6 +109,11 @@ final class PhoneStudyPane {
         }
     }
 
+    func showNotes() {
+        mode = .notes
+        revealPanel()
+    }
+
     func showChat() {
         guard aiEnabled else { return }
         apply(.openChat)
@@ -410,7 +415,7 @@ private struct StudyToolChoices: View {
     let notes: [(id: String, name: String)]
     let commentary: [String]
     var selectedTool: () -> Void = {}
-    @AppStorage("selectedNotesModuleId") private var notesID = "notes"
+    @NotesSelection private var notesID
     @AppStorage("selectedCommentarySeries") private var series = ""
 
     var body: some View {
@@ -656,5 +661,35 @@ struct PhonePinnedWriting: View {
         default:
             openURL(url)
         }
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var openingNotesModule: Binding<String?>? = nil
+}
+
+/// A link selects a module for this reader only. An explicit choice in
+/// the tools menu resumes the shared preference.
+@propertyWrapper
+struct NotesSelection: DynamicProperty {
+    @Environment(\.openingNotesModule) private var opening
+    @AppStorage("selectedNotesModuleId") private var preferred = "notes"
+
+    var wrappedValue: String {
+        get { opening?.wrappedValue ?? preferred }
+        nonmutating set {
+            opening?.wrappedValue = nil
+            preferred = newValue
+        }
+    }
+
+    var projectedValue: Binding<String> {
+        Binding(get: { wrappedValue }, set: { value in
+            if opening?.wrappedValue != nil {
+                opening?.wrappedValue = value
+            } else {
+                preferred = value
+            }
+        })
     }
 }

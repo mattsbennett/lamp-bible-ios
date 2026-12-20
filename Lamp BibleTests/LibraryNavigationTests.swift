@@ -382,7 +382,7 @@ final class LibraryNavigationTests: XCTestCase {
 
     @MainActor
     func testSheetOffersExactlyTheLandedPlacesAndOpensThem() {
-        let landed: Set<LampLibraryPlace> = [.today, .reader, .search, .books, .dictionaries, .plans, .quizzes, .writing, .decks, .modules]
+        let landed: Set<LampLibraryPlace> = [.today, .reader, .search, .books, .dictionaries, .plans, .quizzes, .notesAndHighlights, .writing, .decks, .modules]
         for ai in [false, true] {
             XCTAssertEqual(PhoneLibraryPlaces.groups(aiEnabled: ai), LampLibraryPlaces.groups(available: landed, aiEnabled: ai))
         }
@@ -392,7 +392,7 @@ final class LibraryNavigationTests: XCTestCase {
         let reader = navigator.path
         let screens: [(LampLibraryPlace, AppNavigator.Screen)] = [
             (.books, .books), (.dictionaries, .dictionaries), (.plans, .plans), (.search, .search), (.writing, .writings),
-            (.quizzes, .quizzes), (.decks, .decks), (.modules, .modules(nil))
+            (.notesAndHighlights, .notesAndHighlights), (.quizzes, .quizzes), (.decks, .decks), (.modules, .modules(nil))
         ]
         for (place, screen) in screens {
             PhoneLibraryPlaces.open(place, in: navigator)
@@ -403,5 +403,159 @@ final class LibraryNavigationTests: XCTestCase {
         XCTAssertEqual(navigator.path, reader)
         PhoneLibraryPlaces.open(.today, in: navigator)
         XCTAssertTrue(navigator.path.isEmpty)
+    }
+}
+
+@MainActor
+final class NotesAndHighlightsTests: XCTestCase {
+    private typealias Query = LampNotesAndHighlights
+
+    // Both stores retain rows after a claim. The inactive copies deliberately
+    // disagree so reading both tables from either store is observable.
+    private func store(note: Int, mark: Int) throws -> DatabaseQueue {
+        let queue = try DatabaseQueue()
+        try queue.write { db in
+            try db.execute(sql: """
+                CREATE TABLE note_entries(id TEXT, module_id TEXT, verse_id INTEGER, content TEXT, last_modified INTEGER);
+                CREATE TABLE highlight_sets(id TEXT, name TEXT, translation_id TEXT, last_modified INTEGER);
+                CREATE TABLE highlights(id INTEGER, set_id TEXT, ref INTEGER, sc INTEGER, ec INTEGER, color TEXT);
+                INSERT INTO highlight_sets VALUES ('set', 'Creation', 'KJV', 20);
+                """)
+            try db.execute(sql: "INSERT INTO note_entries VALUES ('row', 'study', ?, 'Garden', 30)", arguments: [note])
+            try db.execute(sql: "INSERT INTO highlights VALUES (1, 'set', ?, 0, 3, NULL)", arguments: [mark])
+        }
+        return queue
+    }
+
+    private func read(_ queue: DatabaseQueue, _ query: Query = .init(), after: Query.Cursor? = nil,
+                      limit: Int = 50) throws -> Query.Page {
+        try queue.read { try query.page(in: $0, after: after, limit: limit) }
+    }
+
+    func testMixedStoresPageFromTheSameCursor() async throws {
+        let library = try store(note: 1_001_004, mark: 1_001_002)
+        let local = try store(note: 1_001_001, mark: 1_001_003)
+        for notesClaimed in [true, false] {
+            func page(_ cursor: Query.Cursor?) async throws -> Query.Page {
+                try await PhoneNotesAndHighlights.page(.init(), after: cursor, limit: 1,
+                    notesClaimed: notesClaimed, highlightsClaimed: !notesClaimed) { query, cursor, size in
+                    try self.read(library, query, after: cursor, limit: size)
+                } local: { query, cursor, size in
+                    try self.read(local, query, after: cursor, limit: size)
+                }
+            }
+            let first = try await page(nil)
+            let second = try await page(XCTUnwrap(first.next))
+            XCTAssertEqual(first.items.map(\.reference), [notesClaimed ? 1_001_003 : 1_001_001])
+            XCTAssertEqual(second.items.map(\.reference), [notesClaimed ? 1_001_004 : 1_001_002])
+            XCTAssertNil(second.next)
+        }
+    }
+
+    func testMovedRowIsNotAppendedTwice() async throws {
+        let db = try store(note: 1_001_001, mark: 1_001_002)
+        let list = NotesAndHighlightsList(limit: 1)
+        list.query.order = .dateChanged
+        func load() async {
+            await list.load { try self.read(db, $0, after: $1, limit: $2) }
+        }
+        await load()
+        list.reachedEnd(at: try XCTUnwrap(list.next))
+        try await db.write { try $0.execute(sql: "UPDATE note_entries SET last_modified = 10") }
+        await load()
+        list.reachedEnd(at: try XCTUnwrap(list.next))
+        await load()
+        XCTAssertEqual(list.items?.map(\.reference), [1_001_001, 1_001_002])
+        XCTAssertNil(list.next)
+    }
+
+    func testNoteRevealsToolWithoutChangingPreference() async throws {
+        let db = try store(note: 1_001_004, mark: 1_001_002)
+        let suite = TemporaryDefaults()
+        suite.defaults.set("journal", forKey: "selectedNotesModuleId")
+        let pane = PhoneStudyPane(defaults: suite.defaults, aiEnabled: true)
+        pane.showChat()
+        suite.defaults.set(false, forKey: "notesPanelVisible")
+        let navigator = AppNavigator()
+        try await XCTUnwrap(read(db, .init(kind: .note)).items.first).open(in: navigator, pane: pane)
+        guard case .passage(let passage) = navigator.path.last else { return XCTFail("Missing reader") }
+        XCTAssertEqual(passage.verseID, 1_001_004)
+        XCTAssertEqual(passage.notesModule?.string, "study")
+        XCTAssertNil(passage.translationID)
+        XCTAssertEqual(pane.mode, .notes)
+        XCTAssertFalse(pane.study.isChatOpen)
+        XCTAssertTrue(suite.defaults.bool(forKey: "notesPanelVisible"))
+        XCTAssertEqual(suite.defaults.string(forKey: "selectedNotesModuleId"), "journal")
+    }
+
+    func testChapterNoteOpensAtChapterStart() async throws {
+        let db = try store(note: 1_001_000, mark: 1_001_002)
+        let suite = TemporaryDefaults()
+        let pane = PhoneStudyPane(defaults: suite.defaults, aiEnabled: false)
+        let navigator = AppNavigator()
+        let note = try XCTUnwrap(read(db).items.first)
+        XCTAssertEqual(note.referenceLabel, "Genesis 1")
+        await note.open(in: navigator, pane: pane)
+        guard case .passage(let passage) = navigator.path.last else { return XCTFail("Missing reader") }
+        XCTAssertEqual(passage.verseID, 1_001_001)
+    }
+
+    func testHighlightOpensItsTranslation() async throws {
+        let db = try store(note: 1_001_004, mark: 1_001_002)
+        let suite = TemporaryDefaults()
+        let pane = PhoneStudyPane(defaults: suite.defaults, aiEnabled: false)
+        pane.mode = .verse
+        let navigator = AppNavigator()
+        let mark = try XCTUnwrap(read(db).items.first)
+        await mark.open(in: navigator, pane: pane) { id in
+            XCTAssertEqual(id, "KJV")
+            return "KJVs"
+        }
+        guard case .passage(let passage) = navigator.path.last else { return XCTFail("Missing reader") }
+        XCTAssertEqual(passage.verseID, 1_001_002)
+        XCTAssertEqual(passage.translationID?.string, "KJVs")
+        XCTAssertNil(passage.notesModule)
+        XCTAssertEqual(pane.mode, .verse)
+        await mark.open(in: navigator, pane: pane) { _ in nil }
+        guard case .passage(let fallback) = navigator.path.last else { return XCTFail("Missing reader") }
+        XCTAssertNil(fallback.translationID)
+        XCTAssertEqual(fallback.verseID, 1_001_002)
+    }
+
+    func testRevisionReloadsOnlyForNotesAndHighlights() async throws {
+        let db = try store(note: 1_001_001, mark: 1_001_002)
+        var reads = 0
+        let list = NotesAndHighlightsList()
+        func load() async {
+            await list.load { query, cursor, size in
+                reads += 1
+                return try self.read(db, query, after: cursor, limit: size)
+            }
+        }
+        await load()
+        list.changed([.quiz])
+        await load()
+        XCTAssertEqual(reads, 1)
+        list.changed([.notes])
+        await load()
+        XCTAssertEqual(reads, 2)
+        list.changed([.highlights])
+        await load()
+        XCTAssertEqual(reads, 3)
+    }
+
+    func testSearchWaitsAndKeepsRowsUntilSettled() async throws {
+        let db = try store(note: 1_001_001, mark: 1_001_002)
+        var delays = 0
+        let list = NotesAndHighlightsList { delays += 1 }
+        await list.load { query, _, _ in try self.read(db, query) }
+        list.query.text = "g"
+        list.query.text = "garden"
+        await list.load { query, _, _ in
+            XCTAssertEqual(delays, 1)
+            XCTAssertEqual(list.items?.count, 2)
+            return try self.read(db, query)
+        }
+        XCTAssertEqual(list.items?.map(\.reference), [1_001_001])
     }
 }

@@ -9,6 +9,7 @@ final class AppNavigator {
     struct Passage: Hashable {
         var verseID: Int?
         var translationID: LampExactID?
+        var notesModule: LampExactID?
         var planMode = false
         var planID: LampExactID?
         // A second link to the same verse must reopen it after scrolling.
@@ -31,7 +32,7 @@ final class AppNavigator {
         case passage(Passage)
         case dictionaries
         case dictionaryEntry(DictionaryArticlePlace, others: [DictionaryArticlePlace] = [])
-        case search, books, writings, decks, plans, quizzes, settings
+        case search, books, writings, decks, plans, quizzes, notesAndHighlights, settings
         case modules(ModuleManagerView.Action?)
     }
 
@@ -55,6 +56,7 @@ final class AppNavigator {
         case .decks: .decks
         case .plans: .plans
         case .quizzes: .quizzes
+        case .notesAndHighlights: .notesAndHighlights
         case .modules: .modules
         case .search: .search
         case .settings, nil: .today

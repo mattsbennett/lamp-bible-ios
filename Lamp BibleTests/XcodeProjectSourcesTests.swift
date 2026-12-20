@@ -809,7 +809,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
         }
         XCTAssertEqual(counts, [
             "ChapterListView.swift": 1, "DevotionalView.swift": 1, "HighlightStore.swift": 1, "LexiconView.swift": 3,
-            "ModuleSearch.swift": 3, "ReaderView.swift": 4, "ReadingsView.swift": 1, "SearchView.swift": 6,
+            "ModuleSearch.swift": 3, "NotesAndHighlightsView.swift": 1, "ReaderView.swift": 4, "ReadingsView.swift": 1, "SearchView.swift": 6,
             "StrongsAnalysisView.swift": 9, "StrongsIndex.swift": 1, "ToolPanelView.swift": 3, "ViewModel.swift": 1
         ])
         let data = repositoryRoot.appendingPathComponent("Lamp Bible/Data")

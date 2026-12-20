@@ -37,6 +37,7 @@ struct DividerPositionKey: PreferenceKey {
 struct SplitReaderView: View {
     @Binding var date: Date
     var readingMetaData: [ReadingMetaData]?
+    @State var openingNotesModule: String? = nil
     var initialVerseId: Int? = nil
     var initialTranslationId: String? = nil  // GRDB translation ID
     var initialToolbarMode: BottomToolbarMode? = nil
@@ -179,6 +180,7 @@ struct SplitReaderView: View {
         // each change, which reloaded the chapter at its top.
         let lexicon = PhoneLexiconRoute(pane: pane, visible: notesPanelVisible)
         splitView
+        .environment(\.openingNotesModule, $openingNotesModule)
         .environment(\.studyNavigator, navigator ?? localStudy)
         .environment(\.readerLexicon, lexicon)
         .onChange(of: notesPanelVisible && pane.mode == .lexicon && !pane.study.isChatOpen) { _, showing in

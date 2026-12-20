@@ -67,6 +67,7 @@
 		CB1AD18822BB4F29A439F228 /* ContinueStrip.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB1AD18722BB4F29A439F228 /* ContinueStrip.swift */; };
 		CB1AD18622BB4F29A439F228 /* LibrarySheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB1AD18522BB4F29A439F228 /* LibrarySheet.swift */; };
 		DA32F18622BB4F29A439F228 /* QuizLibraryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA32F18522BB4F29A439F228 /* QuizLibraryView.swift */; };
+		DA26F18622BB4F29A439F228 /* NotesAndHighlightsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA26F18522BB4F29A439F228 /* NotesAndHighlightsView.swift */; };
 		DA9CF13622BB4F29A439F228 /* DictionariesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA9CF13522BB4F29A439F228 /* DictionariesView.swift */; };
 		B84968D42AF72D5F00955089 /* PlanView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B84968D32AF72D5F00955089 /* PlanView.swift */; };
 		B84968DA2AF9FDEA00955089 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B84968D92AF9FDEA00955089 /* SettingsView.swift */; };
@@ -346,6 +347,7 @@
 		CB1AD18722BB4F29A439F228 /* ContinueStrip.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContinueStrip.swift; sourceTree = "<group>"; };
 		CB1AD18522BB4F29A439F228 /* LibrarySheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibrarySheet.swift; sourceTree = "<group>"; };
 		DA32F18522BB4F29A439F228 /* QuizLibraryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuizLibraryView.swift; sourceTree = "<group>"; };
+		DA26F18522BB4F29A439F228 /* NotesAndHighlightsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotesAndHighlightsView.swift; sourceTree = "<group>"; };
 		DA9CF13522BB4F29A439F228 /* DictionariesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DictionariesView.swift; sourceTree = "<group>"; };
 		B84968D32AF72D5F00955089 /* PlanView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlanView.swift; sourceTree = "<group>"; };
 		B84968D92AF9FDEA00955089 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
@@ -736,6 +738,7 @@
 				CB1AD18722BB4F29A439F228 /* ContinueStrip.swift */,
 				CB1AD18522BB4F29A439F228 /* LibrarySheet.swift */,
 				DA32F18522BB4F29A439F228 /* QuizLibraryView.swift */,
+				DA26F18522BB4F29A439F228 /* NotesAndHighlightsView.swift */,
 				DA9CF13522BB4F29A439F228 /* DictionariesView.swift */,
 				B84968D32AF72D5F00955089 /* PlanView.swift */,
 				B851FFD22B7B1BCF00C74C1D /* ReadingsView.swift */,
@@ -1208,6 +1211,7 @@
 				CB1AD18822BB4F29A439F228 /* ContinueStrip.swift in Sources */,
 				CB1AD18622BB4F29A439F228 /* LibrarySheet.swift in Sources */,
 				DA32F18622BB4F29A439F228 /* QuizLibraryView.swift in Sources */,
+				DA26F18622BB4F29A439F228 /* NotesAndHighlightsView.swift in Sources */,
 				DA9CF13622BB4F29A439F228 /* DictionariesView.swift in Sources */,
 				B84968D42AF72D5F00955089 /* PlanView.swift in Sources */,
 				B85B89852F19F216004B4F61 /* DevotionalPickerView.swift in Sources */,

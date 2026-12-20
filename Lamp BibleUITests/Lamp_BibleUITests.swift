@@ -70,6 +70,14 @@ final class Lamp_BibleUITests: XCTestCase {
 
     #if DEBUG && targetEnvironment(simulator)
     @MainActor
+    func testLibraryFiltersMarksAndOpensNote() {
+        let study = StudyReaderUI()
+        study.openMarks()
+        study.filterNotes()
+        study.openListedNote()
+    }
+
+    @MainActor
     func testLibraryOpensInstalledQuiz() {
         let study = StudyReaderUI()
         study.openQuizzes()
@@ -502,6 +510,47 @@ struct StudyReaderUI {
         openNote(fromBook: fromBook)
     }
 
+    private func openLibraryPlace(_ place: String, title: String) {
+        launch()
+        let library = app.buttons["Library"].firstMatch
+        XCTAssertTrue(library.waitForExistence(timeout: 45))
+        library.tap()
+        XCTAssertTrue(app.navigationBars["Library"].waitForExistence(timeout: 10))
+        let row = app.buttons["lamp.library.\(place)"].firstMatch
+        for _ in 0..<5 where !row.isHittable {
+            app.scrollViews.firstMatch.swipeUp(velocity: .slow)
+        }
+        XCTAssertTrue(row.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        row.tap()
+        let heading = app.descendants(matching: .any)["lamp.header.title"].firstMatch
+        XCTAssertTrue(heading.wait(for: \.label, toEqual: title, timeout: 10))
+    }
+
+    func openMarks(empty: Bool = false) {
+        app.launchArguments.append("-lamp-study-today")
+        app.launchEnvironment["LAMP_TEST_MARKS"] = empty ? "empty" : "both"
+        openLibraryPlace("notesAndHighlights", title: "Notes & Highlights")
+        if empty {
+            XCTAssertTrue(app.staticTexts["No Notes or Highlights"].firstMatch.waitForExistence(timeout: 15))
+        } else {
+            XCTAssertTrue(app.buttons["lamp.marks.note"].firstMatch.waitForExistence(timeout: 15))
+            XCTAssertTrue(app.buttons["lamp.marks.highlight"].firstMatch.waitForExistence(timeout: 10))
+        }
+    }
+
+    func filterNotes() {
+        app.segmentedControls.buttons["Notes"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["lamp.marks.highlight"].firstMatch.waitForNonExistence(timeout: 8),
+                      "Highlight remained after filtering to notes")
+        XCTAssertTrue(app.buttons["lamp.marks.note"].firstMatch.exists)
+    }
+
+    func openListedNote() {
+        tap("lamp.marks.note")
+        XCTAssertTrue(app.buttons["lamp.study.tools"].firstMatch.waitForExistence(timeout: 15))
+        XCTAssertNotNil(hittableText("Read about Eden", timeout: 15), "Missing verse note in study pane")
+    }
+
     func openQuizzes(withQuiz: Bool = true) {
         app.launchArguments.append("-lamp-study-today")
         if withQuiz {
@@ -515,19 +564,7 @@ struct StudyReaderUI {
         } else {
             app.launchArguments.append("-lamp-empty-quizzes")
         }
-        launch()
-        let library = app.buttons["Library"].firstMatch
-        XCTAssertTrue(library.waitForExistence(timeout: 45))
-        library.tap()
-        XCTAssertTrue(app.navigationBars["Library"].waitForExistence(timeout: 10))
-        let row = app.buttons["lamp.library.quizzes"].firstMatch
-        for _ in 0..<5 where !row.isHittable {
-            app.scrollViews.firstMatch.swipeUp(velocity: .slow)
-        }
-        XCTAssertTrue(row.wait(for: \.isHittable, toEqual: true, timeout: 5))
-        row.tap()
-        let title = app.descendants(matching: .any)["lamp.header.title"].firstMatch
-        XCTAssertTrue(title.wait(for: \.label, toEqual: "Quizzes", timeout: 10))
+        openLibraryPlace("quizzes", title: "Quizzes")
         if withQuiz { XCTAssertTrue(creation.waitForExistence(timeout: 10)) }
     }
 
