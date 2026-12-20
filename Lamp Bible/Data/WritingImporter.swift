@@ -491,6 +491,22 @@ final class SecurityScopedAccess: @unchecked Sendable {
 }
 
 extension DevotionalEntry {
+    /// With no listed media, the library exports exactly these four fields
+    /// for each portable body link, in reference order. Never replace metadata.
+    /// A non-empty list missing a body reference stays different to err toward a conflict.
+    var rebuiltMediaJSON: String? {
+        if let mediaJson {
+            guard let list = try? JSONSerialization.jsonObject(with: Data(mediaJson.utf8)) as? [Any],
+                  list.isEmpty else { return nil }
+        }
+        let body = LampPortableDevotionalMedia.plainMarkdown(from: contentJson) ?? contentJson
+        guard let links = try? LampPortableDevotionalMedia.references(in: body, devotionalID: id),
+              !links.isEmpty else { return nil }
+        return StoredJSON.string(links.map {
+            ["id": $0.id, "type": $0.kind.rawValue, "filename": $0.filename, "mimeType": $0.mimeType]
+        })
+    }
+
     /// The writing as a row of the writings file, losing nothing the phone
     /// keeps.
     func writingFileRow(moduleID: String) -> LampPersonalWritingFile.Row {

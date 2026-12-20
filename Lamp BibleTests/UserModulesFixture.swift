@@ -372,7 +372,7 @@ enum UserModulesFixture {
         """#
 
     // Only notes and writings mirror their sync paths under Documents.
-    private static func picture(in store: ModuleDatabase, path: String) throws -> DevotionalMediaReference {
+    static func picture(in store: ModuleDatabase, path: String) throws -> DevotionalMediaReference {
         try picture(at: store.fileURL.deletingLastPathComponent().appendingPathComponent(path))
     }
 
@@ -461,6 +461,33 @@ enum UserModulesFixture {
                 id: "morning", moduleId: "daily", title: "Morning", content: "Read Genesis.", lastModified: second
             ).insert(db)
         }
+    }
+
+    static func prepareEditableWriting(in store: ModuleDatabase) throws -> [String] {
+        // Give Daily an editable copy and omit the deliberate loss cases in My Writing.
+        try store.write { db in
+            try db.execute(sql: """
+                UPDATE modules SET is_editable = 1 WHERE id = 'daily';
+                UPDATE devotional_entries SET related_ids = NULL, series_id = series_name, footnotes_json = NULL;
+                """)
+        }
+        let path = try LampSyncFolderLayout.devotionalMediaPath(
+            moduleID: "daily", devotionalID: "evening", filename: "map.png"
+        )
+        let image = try picture(in: store, path: path)
+        let body = "Read.[^1]\n\n![Map](media/map)\n\n[^1]: First"
+        var entry = DevotionalEntry(id: "evening", moduleId: "daily", title: "Evening", content: body)
+        entry.contentJson = body
+        entry.footnotesJson = #"[{"id":"1","content":"First"}]"#
+        entry.mediaJson = StoredJSON.string([image])
+        _ = try store.saveNewDevotionalEntry(entry)
+        let documents = LampWritingDocumentStore(rootURL: store.documentsURL.appendingPathComponent("WritingWorkspaces"))
+        XCTAssertTrue(try documents.write(Data("Draft".utf8), writingID: entry.id, name: "outline.md", replacing: nil))
+        let reviews = LampWritingReviewStore(rootURL: store.documentsURL)
+        try reviews.save(LampWritingReview(writingID: entry.id).markingAssistantChange(from: "Read.", to: body))
+        return ["Writing/daily.lamp", path,
+                try LampWritingWorkspaceLayout.documentPath(writingID: entry.id, name: "outline.md"),
+                try LampSyncFolderLayout.writingReviewPath(writingID: entry.id)]
     }
 
     private static func writings(in store: ModuleDatabase) throws {

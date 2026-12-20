@@ -1132,6 +1132,7 @@ extension PersonalConversion {
             "tags": tags.databaseValue,
             "key_scriptures_json": (row.keyScripturesJSON ?? "[]").databaseValue
         ]
+        if let media = entry.rebuiltMediaJSON { values["media_json"] = media.databaseValue }
         let repeated = row.footnotesRepeatBody
         // Only a single unannotated paragraph is a Markdown wrapper.
         if let text = LampPortableDevotionalMedia.plainMarkdown(from: row.contentJSON) {

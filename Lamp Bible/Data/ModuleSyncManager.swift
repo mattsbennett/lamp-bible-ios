@@ -2149,23 +2149,100 @@ class ModuleSyncManager: ObservableObject {
         return String(decoding: data, as: UTF8.self)
     }
 
-    /// Whether two copies of a devotional say the same thing.
+    /// A peer may already have converted this writing. Compare the two
+    /// spellings here so an equal-time match keeps the exact local row.
     static func sameDevotionalContent(_ local: DevotionalEntry, _ cloud: DevotionalEntry) -> Bool {
-        local.title == cloud.title
-            && local.subtitle == cloud.subtitle
-            && local.author == cloud.author
-            && local.date == cloud.date
-            && local.tags == cloud.tags
-            && local.category == cloud.category
-            && local.seriesId == cloud.seriesId
-            && local.seriesName == cloud.seriesName
+        func storedTags(_ tags: String?) -> [String] {
+            (tags ?? "").split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        }
+        // The library has no separate series ID. It writes the name in
+        // both columns. A distinct ID on the phone still matters.
+        func independentSeriesID(_ entry: DevotionalEntry) -> String? {
+            LampExactID.same(entry.seriesId, entry.seriesName) ? nil : entry.seriesId
+        }
+        func emptyOrRepeated(_ entry: DevotionalEntry) -> Bool {
+            guard let field = entry.footnotesJson else { return true }
+            if LampSyncJSONComparison.sameValue(field, nil) { return true }
+            if let text = try? JSONDecoder().decode(String.self, from: Data(field.utf8)),
+               text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+            return LampPersonalWritingFile.Row.footnotesRepeatBody(field, content: entry.contentJson)
+        }
+        let sameSecond = (local.lastModified ?? 0) == (cloud.lastModified ?? 0)
+        func sameMedia() -> Bool {
+            if LampSyncJSONComparison.sameValue(local.mediaJson, cloud.mediaJson) { return true }
+            guard sameSecond else { return false }
+            if let rebuilt = local.rebuiltMediaJSON {
+                return LampSyncJSONComparison.sameValue(rebuilt, cloud.mediaJson)
+            }
+            if let rebuilt = cloud.rebuiltMediaJSON {
+                return LampSyncJSONComparison.sameValue(rebuilt, local.mediaJson)
+            }
+            return false
+        }
+        // Conversion supplies "Untitled" for a blank title. Only accept it
+        // at an equal second, since a real edit advances lastModified.
+        func suppliesTitle(_ original: String, _ exported: String) -> Bool {
+            exported == "Untitled" && original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        let sameTitle = sameWritingField(local.title, cloud.title)
+            || (sameSecond && (suppliesTitle(local.title, cloud.title) || suppliesTitle(cloud.title, local.title)))
+        return sameTitle
+            && sameWritingField(local.subtitle, cloud.subtitle)
+            && sameWritingField(local.author, cloud.author)
+            && sameWritingField(local.date, cloud.date)
+            && storedTags(local.tags).elementsEqual(storedTags(cloud.tags)) { LampExactID.same($0, $1) }
+            && sameWritingField(local.category, cloud.category)
+            && LampExactID.same(independentSeriesID(local), independentSeriesID(cloud))
+            && sameWritingField(local.seriesName, cloud.seriesName)
             && local.seriesOrder == cloud.seriesOrder
             && LampSyncJSONComparison.sameValue(local.keyScripturesJson, cloud.keyScripturesJson)
-            && LampSyncJSONComparison.sameValue(local.summaryJson, cloud.summaryJson)
-            && LampSyncJSONComparison.sameValue(local.contentJson, cloud.contentJson)
-            && LampSyncJSONComparison.sameValue(local.footnotesJson, cloud.footnotesJson)
-            && LampSyncJSONComparison.sameValue(local.mediaJson, cloud.mediaJson)
-            && local.relatedIds == cloud.relatedIds
+            && sameWritingSummary(local.summaryJson, cloud.summaryJson)
+            && (LampSyncJSONComparison.sameValue(local.contentJson, cloud.contentJson)
+                || LampExactID.same(LampPortableDevotionalMedia.plainMarkdown(from: local.contentJson), cloud.contentJson)
+                || LampExactID.same(LampPortableDevotionalMedia.plainMarkdown(from: cloud.contentJson), local.contentJson))
+            && (LampSyncJSONComparison.sameValue(local.footnotesJson, cloud.footnotesJson)
+                || (emptyOrRepeated(local) && emptyOrRepeated(cloud)))
+            && sameMedia()
+            && LampExactID.same(local.relatedIds ?? "", cloud.relatedIds ?? "")
+    }
+
+    /// Only accept a difference if one side is exactly what
+    /// writePersonalDevotional would store for the other.
+    private static func sameWritingField(_ a: String?, _ b: String?) -> Bool {
+        func stored(_ value: String?) -> String? {
+            guard let text = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !text.isEmpty else { return nil }
+            return text
+        }
+        return LampExactID.same(a, b) || LampExactID.same(stored(a), b) || LampExactID.same(a, stored(b))
+    }
+
+    /// A summary can arrive as a JSON string for the phone's plain text
+    /// object. Never discard annotations, references or unknown fields.
+    private static func sameWritingSummary(_ a: String?, _ b: String?) -> Bool {
+        if LampSyncJSONComparison.sameValue(a, b) { return true }
+        func exports(_ original: String?, as other: String?) -> Bool {
+            guard let original, let value = try? JSONSerialization.jsonObject(
+                with: Data(original.utf8), options: .fragmentsAllowed
+            ) else { return false }
+            let text: String
+            if let string = value as? String {
+                text = string
+            } else if let object = value as? [String: Any], let string = object["text"] as? String,
+                      object.allSatisfy({ key, value in
+                          key == "text" || (["annotations", "footnote_refs"].contains(key) && (value as? [Any])?.isEmpty == true)
+                      }) {
+                text = string
+            } else { return false }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let other else { return trimmed.isEmpty }
+            guard !trimmed.isEmpty, let plain = try? JSONDecoder().decode(String.self, from: Data(other.utf8))
+            else { return false }
+            return LampExactID.same(trimmed, plain)
+        }
+        return exports(a, as: b) || exports(b, as: a)
     }
 
     /// Conflicts stored before the comparison above knew better: both sides

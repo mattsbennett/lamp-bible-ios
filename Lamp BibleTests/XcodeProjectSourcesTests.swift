@@ -580,26 +580,26 @@ final class XcodeProjectSourcesTests: XCTestCase {
         ])
     }
 
-    func testK26CoversWritingBeforeProductionClaimsDevotionals() throws {
+    func testProductionWritingHasK26AgreementMap() throws {
         let data = repositoryRoot.appendingPathComponent("Lamp Bible/Data")
         let conversion = try String(contentsOf: data.appendingPathComponent("LibraryConversion.swift"), encoding: .utf8)
         let code = try strippingTrivia(conversion)
         let body = try XCTUnwrap(capture(#"\bfunc\s+productionKinds\b[^{]*\{([^}]*)\}"#, in: code).first?[1])
-        guard body.filter({ !$0.isWhitespace }).contains(".devotional") else { return }
+        XCTAssertTrue(body.contains(".devotional"))
 
         let notes = try String(contentsOf: data.appendingPathComponent("NotesStore.swift"), encoding: .utf8)
         let builder = try XCTUnwrap(capture(#"struct\s+NotesSyncSnapshot\b(.*?)\n\}"#,
                                             in: strippingTrivia(notes, keepingStrings: true), acrossLines: true).first?[1])
         XCTAssertTrue(builder.contains("Writing/") || builder.contains("ModuleType.devotional.libraryFolder"),
-                      "Extend the K26 agreement map to Writing/ before claiming writings")
+                      "The K26 agreement map must cover Writing/")
     }
 
-    func testProductionKindsSourceAllowsOnlyHighlightsAndNotesAsPersonal() throws {
+    func testProductionKindsSourceIncludesHighlightsNotesAndWriting() throws {
         let file = repositoryRoot.appendingPathComponent("Lamp Bible/Data/LibraryConversion.swift")
         let code = try strippingTrivia(String(contentsOf: file, encoding: .utf8), keepingStrings: true)
         let body = try XCTUnwrap(capture(#"\bfunc\s+productionKinds\b[^{]*\{([^}]*)\}"#, in: code).first?[1])
         XCTAssertEqual(body.filter { !$0.isWhitespace },
-                       #"environment["XCTestConfigurationFilePath"]==nil?[.quiz,.plan,.dictionary,.book,.commentary,.translation,.highlights,.notes]:[]"#)
+                       #"environment["XCTestConfigurationFilePath"]==nil?[.quiz,.plan,.dictionary,.book,.commentary,.translation,.highlights,.notes,.devotional]:[]"#)
         // The live job takes exactly this list.
         let enabled = try XCTUnwrap(capture(#"\bstatic\s+let\s+enabledKinds\s*=\s*([^\n]*)"#, in: code).first?[1])
         XCTAssertEqual(enabled.trimmingCharacters(in: .whitespaces), "productionKinds(in: ProcessInfo.processInfo.environment)")

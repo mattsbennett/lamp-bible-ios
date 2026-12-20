@@ -513,6 +513,36 @@ final class PersonalConversionDryRunTests: XCTestCase {
         XCTAssertEqual(reports.first?.total.differences, [.picture: 1])
     }
 
+    func testMissingPictureLinkedOnlyInWritingBodyBlocksConversion() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let id = WritingCollection.id
+        try store.saveModule(Module(id: id, type: .devotional, name: "My Writing",
+                                    filePath: "\(id).lamp", isEditable: true))
+        var writing = DevotionalEntry(id: "map", moduleId: id, title: "Map", content: "", lastModified: 125)
+        writing.contentJson = "![Map](lamp-media://map/map.png)"
+        try store.saveDevotionalEntry(writing)
+        XCTAssertNil(try XCTUnwrap(store.getDevotionalEntry(id: writing.id)).mediaJson)
+
+        let reports = await (try diagnostic(store, kind: .devotional)).run { _ in }
+        let differences = try XCTUnwrap(reports.first).total.differences
+        XCTAssertTrue((differences[.picture] ?? 0) > 0 || (differences[.refused] ?? 0) > 0)
+        var job = LibraryConversion(database: store, phone: store.phone,
+                                    support: store.documentsURL.appendingPathComponent("Support"),
+                                    kinds: [.devotional], availableBytes: { _ in .max })
+        let start = ContinuousClock.now
+        job.clock = { start }
+        await job.run(nil)
+        XCTAssertFalse(store.isClaimed(.devotional))
+
+        let path = try LampSyncFolderLayout.devotionalMediaPath(
+            moduleID: id, devotionalID: writing.id, filename: "map.png"
+        )
+        _ = try UserModulesFixture.picture(in: store, path: path)
+        job.clock = { start + .seconds(1) }
+        await job.run(nil)
+        XCTAssertTrue(store.isClaimed(.devotional))
+    }
+
     func testMissingWritingPictureDoesNotHideTheOtherModules() async throws {
         let store = try settled()
         var run = try diagnostic(store, kind: .devotional)

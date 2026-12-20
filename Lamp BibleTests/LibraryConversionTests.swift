@@ -112,21 +112,52 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertTrue(LibraryConversion.live.kinds.isEmpty)
     }
 
-    func testProductionKindsAllowOnlyHighlightsAndNotesAlongsideReadOnlyKinds() {
+    func testProductionKindsIncludeHighlightsNotesAndWritingAlongsideReadOnlyKinds() {
         XCTAssertEqual(LibraryConversion.productionKinds(in: [:]),
-                       [.quiz, .plan, .dictionary, .book, .commentary, .translation, .highlights, .notes])
+                       [.quiz, .plan, .dictionary, .book, .commentary, .translation, .highlights, .notes, .devotional])
     }
 
-    func testProductionConvertsReadOnlyKindsHighlightsAndNotesAfterSettlement() async throws {
+    func testProductionConvertsReadOnlyKindsHighlightsNotesAndWritingAfterSettlement() async throws {
         let kinds = LibraryConversion.productionKinds(in: [:])
-        let (store, server, _) = try await UserModulesFixture.agreed(in: self, editableBook: false, notes: .myNotesOnly)
+        let (store, server, _) = try await UserModulesFixture.agreed(
+            in: self, editableBook: false, notes: .myNotesOnly, editableWriting: true
+        )
         let support = store.documentsURL.appendingPathComponent("Support")
         let job = LibraryConversion(database: store, phone: store.phone, support: support, kinds: kinds,
                                     availableBytes: { _ in .max })
         let before = try answers(job)
         XCTAssertFalse(store.isClaimed(.highlights))
         XCTAssertFalse(store.isClaimed(.notes))
+        XCTAssertFalse(store.isClaimed(.devotional))
+        let original = try XCTUnwrap(store.getDevotionalEntry(id: "evening"))
+        XCTAssertNotNil(original.footnotesJson)
+        let reviews = LampWritingReviewStore(rootURL: store.documentsURL)
+        let marks = try reviews.review(writingID: original.id)
+        XCTAssertFalse(marks.isEmpty)
+        let picture = try Data(contentsOf: store.documentsURL.appendingPathComponent("WritingMedia/daily/evening/map.png"))
         try await migrated(job, server)
+        XCTAssertTrue(store.isClaimed(.devotional))
+        let library = store.phone.library
+        let morning = try await library.devotional(moduleID: "daily", id: "morning")
+        XCTAssertEqual(morning?.title, "Morning")
+        let evening = try await library.devotional(moduleID: "daily", id: "evening")
+        let writing = try XCTUnwrap(evening)
+        XCTAssertEqual(try reviews.review(writingID: writing.id), marks)
+        XCTAssertNil(writing.footnotes)
+        let read = try XCTUnwrap(WritingStore.entry(writing).toDevotional())
+        XCTAssertEqual(read.footnotes?.map(\.plainText), ["First"])
+        let folder = try XCTUnwrap(LampPortableDevotionalMedia.folderURL(
+            rootURL: library.rootURL, scope: .devotional, ownerID: writing.id
+        ))
+        XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("map.png")), picture)
+        let documents = LampWritingDocumentStore(rootURL: store.documentsURL.appendingPathComponent("WritingWorkspaces"))
+        let outline = try documents.url(writingID: writing.id, name: "outline.md")
+        XCTAssertEqual(try Data(contentsOf: outline), Data("Draft".utf8))
+        let backups = try FileManager.default.contentsOfDirectory(at: store.setAsideParent(), includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix("Before moving devotional ") && $0.lastPathComponent.hasSuffix("Z") }
+        XCTAssertEqual(backups.count, 1)
+        let files = try FileManager.default.contentsOfDirectory(at: XCTUnwrap(backups.first), includingPropertiesForKeys: nil)
+        XCTAssertEqual(files.filter { $0.pathExtension == "lamp" }.count, 2)
         XCTAssertTrue(store.isClaimed(.highlights))
         XCTAssertTrue(store.isClaimed(.notes))
         let notes = try await store.phone.library.verseNotes(reference: UserModulesFixture.verse)
@@ -135,8 +166,147 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertEqual(sets.compactMap(\.moduleID).sorted(), ["heb1-highlights-2", "personal-highlights-HEB1", "verbs"])
         XCTAssertEqual(store.claimedKinds, Set(kinds))
         XCTAssertEqual(try store.plans.getPlan(id: "start")?.name, "Beginnings")
+        // The library exports the two writing archives in its own format once.
+        let first = try await runPass(store, server)
+        XCTAssertEqual(first.sent, ["Writing/daily.lamp", "Writing/writing.lamp"])
+        let uploads = await server.attempts.filter { $0 != LampSyncSettingsStore.path }
+        XCTAssertEqual(uploads.sorted(), first.sent)
+        XCTAssertEqual(first.broughtDown, [])
+        XCTAssertEqual(first.deletedHere, [])
+        XCTAssertEqual(first.deletionsSent, [])
+        XCTAssertEqual(first.missing, [:])
+        let fetches = await server.fetches.filter { $0 != LampSyncSettingsStore.path }
+        let deletes = await server.deleteAttempts
+        XCTAssertEqual(fetches, [])
+        XCTAssertEqual(deletes, [])
         try await quiet(store, server)
         try await verify(job, server: server, expected: before)
+    }
+
+    func testLegacyWritingKeepsItsRowsWhenTheOtherDeviceConverts() async throws {
+        let phone = try UserModulesFixture.empty(in: self)
+        let tablet = try UserModulesFixture.empty(in: self)
+        let server = LibraryServer()
+        await server.seed(LampSyncSettingsStore.path, try LampSyncSettingsBundle().encoded())
+        let path = "Writing/writing.lamp"
+        let id = WritingCollection.id
+        try phone.saveModule(Module(id: id, type: .devotional, name: "My Writing",
+                                    filePath: "\(id).lamp", isEditable: true))
+        var evening = DevotionalEntry(id: "evening", moduleId: id, title: "Evening", content: "", lastModified: 123)
+        evening.contentJson = "Read.[^1]\n\n[^1]: First"
+        evening.footnotesJson = #"[{"id":"1","content":"First"}]"#
+        try phone.saveDevotionalEntry(evening)
+        var morning = DevotionalEntry(id: "morning", moduleId: id, tags: [], title: " Morning ",
+                                      content: "Read Genesis.", lastModified: 124)
+        morning.subtitle = " Dawn "
+        morning.author = ""
+        morning.date = " 2024-10-27 "
+        morning.category = " Study "
+        morning.seriesName = "Genesis"
+        morning.seriesOrder = 1
+        morning.relatedIds = ""
+        morning.summaryJson = #"{"text":" Beginning ","annotations":[],"footnote_refs":[]}"#
+        morning.keyScripturesJson = #"[{"sv":1001001,"label":"Genesis"}]"#
+        try phone.saveDevotionalEntry(morning)
+        var picture = DevotionalEntry(id: "map", moduleId: id, title: "Map", content: "", lastModified: 125)
+        picture.contentJson = "![Map](lamp-media://map/map.png)"
+        try phone.saveDevotionalEntry(picture)
+        let mediaPath = try LampSyncFolderLayout.devotionalMediaPath(
+            moduleID: id, devotionalID: picture.id, filename: "map.png"
+        )
+        _ = try UserModulesFixture.picture(in: phone, path: mediaPath)
+        // The picture already belongs to the library. The old uploader only
+        // discovers files listed in media_json, so seed its revision too.
+        let bytes = try Data(contentsOf: phone.documentsURL.appendingPathComponent(mediaPath))
+        let revision = await server.seed(mediaPath, bytes)
+        _ = try await LampSyncSettingsStore.update(in: LibraryServerStorage(server: server)) { bundle in
+            bundle.manifest = try bundle.manifest.recordingWrite(mediaPath, revision: revision, replacing: nil, at: 125_000)
+        }
+        _ = try await runPass(phone, server)
+        _ = try await runPass(tablet, server)
+        func rows() throws -> [Row] {
+            try tablet.read { try Row.fetchAll($0, sql: "SELECT * FROM devotional_entries ORDER BY id") }
+        }
+        let before = try rows()
+        XCTAssertEqual(before.count, 3)
+        let oldPicture = try XCTUnwrap(tablet.getDevotionalEntry(id: picture.id))
+        XCTAssertEqual(oldPicture.contentJson, picture.contentJson)
+        XCTAssertNil(oldPicture.mediaJson)
+        let tabletPicture = tablet.documentsURL.appendingPathComponent(mediaPath)
+        XCTAssertEqual(try Data(contentsOf: tabletPicture), bytes)
+        let oldEvening = try XCTUnwrap(tablet.getDevotionalEntry(id: evening.id))
+        XCTAssertNil(oldEvening.tags)
+        XCTAssertNil(oldEvening.keyScripturesJson)
+        XCTAssertEqual(oldEvening.footnotesJson, evening.footnotesJson)
+        let oldMorning = try XCTUnwrap(tablet.getDevotionalEntry(id: morning.id))
+        XCTAssertNil(oldMorning.seriesId)
+        XCTAssertEqual(oldMorning.relatedIds, "")
+        XCTAssertEqual(oldMorning.summaryJson, morning.summaryJson)
+        XCTAssertEqual(oldMorning.contentJson, morning.contentJson)
+        XCTAssertEqual(LampPortableDevotionalMedia.plainMarkdown(from: oldMorning.contentJson), "Read Genesis.")
+        let legacy = await server.file(path)
+        var job = conversion(phone, kind: .devotional)
+        job.logBlocker = { XCTFail($0.publicText) }
+        job.logDeferred = { XCTFail($0.publicText) }
+        try await migrated(job, server)
+        guard phone.isClaimed(.devotional) else { return XCTFail("Writing did not convert") }
+        let folder = try XCTUnwrap(LampPortableDevotionalMedia.folderURL(
+            rootURL: phone.phone.library.rootURL, scope: .devotional, ownerID: picture.id
+        ))
+        XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("map.png")), bytes)
+        let sent = try await runPass(phone, server)
+        XCTAssertEqual(sent.sent, [path])
+        let converted = await server.file(path)
+        XCTAssertNotEqual(legacy?.data, converted?.data)
+        let archive = try XCTUnwrap(converted).data
+        try await LampSyncScratchFile.with { file in
+            try LampZlib.decompress(archive, to: file)
+            let queue = try DatabaseQueue(path: file.path)
+            try await queue.read { db in
+                let first = try XCTUnwrap(DevotionalEntry.fetchOne(db, key: "evening"))
+                XCTAssertNil(first.footnotesJson)
+                XCTAssertEqual(first.tags, "")
+                XCTAssertEqual(first.keyScripturesJson, "[]")
+                let second = try XCTUnwrap(DevotionalEntry.fetchOne(db, key: "morning"))
+                XCTAssertEqual(second.title, "Morning")
+                XCTAssertEqual(second.subtitle, "Dawn")
+                XCTAssertNil(second.author)
+                XCTAssertEqual(second.date, "2024-10-27")
+                XCTAssertEqual(second.category, "Study")
+                XCTAssertEqual(second.seriesId, "Genesis")
+                XCTAssertEqual(second.seriesName, "Genesis")
+                XCTAssertEqual(second.seriesOrder, 1)
+                XCTAssertNil(second.relatedIds)
+                XCTAssertEqual(second.keyScripturesJson, #"[{"label":"Genesis","sv":1001001}]"#)
+                XCTAssertEqual(second.summaryJson, #""Beginning""#)
+                XCTAssertEqual(second.contentJson, "Read Genesis.")
+                let map = try XCTUnwrap(DevotionalEntry.fetchOne(db, key: "map"))
+                XCTAssertEqual(map.contentJson, "![Map](lamp-media://map/map.png)")
+                XCTAssertEqual(try LampPortableDevotionalMedia.filenames(in: map.mediaJson), ["map.png"])
+            }
+            try queue.close()
+        }
+
+        let arrival = try await runPass(tablet, server)
+        XCTAssertFalse(tablet.isClaimed(.devotional))
+        XCTAssertEqual(try Data(contentsOf: tabletPicture), bytes)
+        XCTAssertEqual(arrival.broughtDown, [path])
+        XCTAssertEqual(arrival.sent, [])
+        let attempts = await server.attempts
+        XCTAssertFalse(attempts.contains(path))
+        XCTAssertEqual(attempts.filter { $0.hasPrefix("WritingMedia/") }, [])
+        let mediaFetches = await server.fetches.filter { $0.hasPrefix("WritingMedia/") }
+        XCTAssertEqual(mediaFetches, [])
+        let pending = try tablet.firstPendingModuleConflicts(type: .devotional, as: DevotionalConflict.self)
+        XCTAssertNil(pending?.conflicts.map(\.id))
+        XCTAssertEqual(try tablet.pendingModulePublications(type: .devotional), [])
+        XCTAssertEqual(try rows(), before)
+        let record = try tablet.syncFileRecord(source: source, path: path)
+        XCTAssertEqual(record?.uploadedDigest, LibrarySyncPass.digest(try XCTUnwrap(legacy).data))
+        try await quiet(tablet, server)
+        XCTAssertEqual(try Data(contentsOf: tabletPicture), bytes)
+        let held = await server.file(path)
+        XCTAssertEqual(held?.revision, converted?.revision)
     }
 
     @concurrent func testProductionRequiresMatchingReadOnlyNotes() async throws {

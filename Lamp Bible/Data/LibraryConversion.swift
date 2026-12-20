@@ -20,7 +20,7 @@ struct LibraryConversion {
     // XCTest launches the app against its shared stores. Only fixtures should convert there.
     static func productionKinds(in environment: [String: String]) -> [ModuleType] {
         environment["XCTestConfigurationFilePath"] == nil
-            ? [.quiz, .plan, .dictionary, .book, .commentary, .translation, .highlights, .notes] : []
+            ? [.quiz, .plan, .dictionary, .book, .commentary, .translation, .highlights, .notes, .devotional] : []
     }
 
     static let enabledKinds = productionKinds(in: ProcessInfo.processInfo.environment)

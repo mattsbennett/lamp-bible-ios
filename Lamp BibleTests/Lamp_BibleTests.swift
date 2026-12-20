@@ -2454,6 +2454,119 @@ final class EditableEntryComparisonTests: XCTestCase {
         XCTAssertEqual(merged.incomingCount, 0)
     }
 
+    func testWritingComparisonOnlyAcceptsTheConvertedSpellings() throws {
+        let body = "Read.[^1]\n\n[^1]: First"
+        let old = try writing(mediaJson: #"[{"id":"map","filename":"a.png"}]"#,
+                              footnotesJson: #"[{"id":"1","content":"First"}]"#, body: body)
+        var converted = old
+        converted.mediaJson = #"[{"filename":"a.png","id":"map"}]"#
+        converted.footnotesJson = nil
+        XCTAssertTrue(ModuleSyncManager.sameDevotionalContent(old, converted))
+        converted.tags = ""
+        XCTAssertTrue(ModuleSyncManager.sameDevotionalContent(converted, old))
+        converted.footnotesJson = #""[^1]: First""#
+        XCTAssertTrue(ModuleSyncManager.sameDevotionalContent(old, converted))
+        for tag in [" ", ","] {
+            converted.tags = tag
+            XCTAssertTrue(ModuleSyncManager.sameDevotionalContent(old, converted), tag)
+        }
+        for tag in ["[]", "study"] {
+            converted.tags = tag
+            XCTAssertFalse(ModuleSyncManager.sameDevotionalContent(old, converted), tag)
+        }
+
+        var tagged = old
+        converted.tags = "a,b"
+        for tags in ["a, b", " a ,, b ", "a, \n ,\tb\n"] {
+            tagged.tags = tags
+            XCTAssertTrue(ModuleSyncManager.sameDevotionalContent(tagged, converted), tags)
+        }
+        tagged.tags = "a,b"
+        for tags in ["b,a", "a,c", "a,a,b", "A,b"] {
+            converted.tags = tags
+            XCTAssertFalse(ModuleSyncManager.sameDevotionalContent(tagged, converted), tags)
+        }
+
+        tagged.tags = "caf\u{e9}"
+        converted.tags = "cafe\u{301}"
+        XCTAssertFalse(ModuleSyncManager.sameDevotionalContent(tagged, converted))
+
+        var blank = old
+        var titled = old
+        for title in ["", "  \n\t"] {
+            blank.title = title
+            titled.title = "Untitled"
+            XCTAssertTrue(ModuleSyncManager.sameDevotionalContent(blank, titled))
+            XCTAssertTrue(ModuleSyncManager.sameDevotionalContent(titled, blank))
+            titled.title = " Untitled "
+            XCTAssertFalse(ModuleSyncManager.sameDevotionalContent(blank, titled))
+        }
+        titled.title = "Untitled"
+        titled.lastModified = 1756000001
+        XCTAssertFalse(ModuleSyncManager.sameDevotionalContent(blank, titled))
+
+        var markdown = old
+        markdown.contentJson = "Read."
+        var paragraph = markdown
+        paragraph.contentJson = #"[{"type":"paragraph","content":{"text":"Read.","annotations":[{"type":"italic","start":0,"end":4}]}}]"#
+        XCTAssertFalse(ModuleSyncManager.sameDevotionalContent(paragraph, markdown))
+        paragraph.contentJson = #"[{"type":"paragraph","content":{"text":"Other."}}]"#
+        XCTAssertFalse(ModuleSyncManager.sameDevotionalContent(paragraph, markdown))
+
+        var picture = try writing(mediaJson: nil, footnotesJson: nil, body: "![Map](lamp-media://beta-writing/map.png)")
+        var exported = picture
+        exported.mediaJson = #"[{"id":"lamp-media://beta-writing/map.png","type":"image","filename":"map.png","mimeType":"image/png"}]"#
+        XCTAssertTrue(ModuleSyncManager.sameDevotionalContent(picture, exported))
+        picture.mediaJson = "[]"
+        XCTAssertTrue(ModuleSyncManager.sameDevotionalContent(exported, picture))
+        var different = exported
+        different.lastModified = 1756000001
+        XCTAssertFalse(ModuleSyncManager.sameDevotionalContent(picture, different))
+        different = exported
+        different.mediaJson = exported.mediaJson?.replacingOccurrences(of: "image/png", with: "image/jpeg")
+        XCTAssertFalse(ModuleSyncManager.sameDevotionalContent(picture, different))
+        different.mediaJson = exported.mediaJson?.replacingOccurrences(of: "{", with: #"{"alt":"Map","#)
+        XCTAssertFalse(ModuleSyncManager.sameDevotionalContent(picture, different))
+
+        var plain = old
+        plain.seriesName = "Morning"
+        plain.summaryJson = #""Read.""#
+        var changed = plain
+        changed.seriesId = "different"
+        XCTAssertFalse(ModuleSyncManager.sameDevotionalContent(plain, changed))
+        changed = plain
+        changed.summaryJson = #"{"text":"Read.","annotations":[{"type":"italic","start":0,"end":4}]}"#
+        XCTAssertFalse(ModuleSyncManager.sameDevotionalContent(plain, changed))
+        changed = plain
+        changed.relatedIds = "other"
+        XCTAssertFalse(ModuleSyncManager.sameDevotionalContent(plain, changed))
+        changed = plain
+        changed.mediaJson = #"[{"filename":"b.png","id":"map"}]"#
+        XCTAssertFalse(ModuleSyncManager.sameDevotionalContent(plain, changed))
+    }
+
+    func testEditingOnlyTheSeparateFootnoteStillConflicts() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let id = WritingCollection.id
+        try store.saveModule(Module(id: id, type: .devotional, name: "My Writing",
+                                    filePath: "\(id).lamp", isEditable: true))
+        let local = try writing(mediaJson: nil, footnotesJson: #"[{"id":"1","content":"Changed"}]"#,
+                                body: "Read.[^1]\n\n[^1]: First")
+        try store.saveDevotionalEntry(local)
+        var remote = local
+        remote.footnotesJson = nil
+        let archive = try ModuleSyncManager.writingsArchive([remote], moduleID: id, name: "My Writing")
+        try await ModuleSyncManager.forPass(in: store).importRemoteModuleSnapshot(
+            fileInfo: ModuleFileInfo(id: id, type: .devotional, filePath: "\(id).lamp",
+                                     fileHash: nil, modificationDate: nil),
+            type: .devotional, snapshot: LampSyncRemoteFile(data: archive, revision: nil),
+            storage: LibraryServerStorage(server: LibraryServer())
+        )
+        let pending = try store.firstPendingModuleConflicts(type: .devotional, as: DevotionalConflict.self)
+        XCTAssertEqual(pending?.conflicts.map(\.id), [local.id])
+        XCTAssertEqual(try store.getDevotionalEntry(id: local.id)?.footnotesJson, local.footnotesJson)
+    }
+
     /// A plain-text body isn't JSON; a change in what it says is still a change.
     func testADifferentWritingBodyIsStillADifference() throws {
         let phone = try writing(mediaJson: nil, footnotesJson: nil, body: "In the beginning")
@@ -5302,7 +5415,9 @@ extension UserModulesFixture {
     /// publish the editable collections. With no app archive digest shortcut,
     /// this reinstalls every compiled module through the real importer. Use
     /// settled() or make() for tests of the rows copied by hand.
-    @concurrent static func agreed(in test: XCTestCase, editableBook: Bool = true, notes: AgreedNotes = .all) async throws -> (
+    @concurrent static func agreed(
+        in test: XCTestCase, editableBook: Bool = true, notes: AgreedNotes = .all, editableWriting: Bool = false
+    ) async throws -> (
         store: ModuleDatabase, server: LibraryServer, pass: LibrarySyncPass
     ) {
         var files: [(String, Data)] = []
@@ -5317,7 +5432,8 @@ extension UserModulesFixture {
                 try db.execute(sql: "DELETE FROM modules WHERE id IN (?, 'class')", arguments: [extraNotes])
             }
         }
-        return try await agree(store, with: files, in: test, sent: (notes == .all ? ["Notes/\(extraNotes).lamp"] : []) + [
+        let writingPaths = try editableWriting ? prepareEditableWriting(in: store) : []
+        return try await agree(store, with: files, in: test, sent: writingPaths + (notes == .all ? ["Notes/\(extraNotes).lamp"] : []) + [
             "Notes/notes.lamp", "Writing/writing.lamp",
             "Highlights/personal-highlights-HEB1.lamp", "Highlights/verbs.lamp", "Highlights/heb1-highlights-2.lamp",
             "NoteMedia/notes/1001001/map.png", "WritingMedia/writing/Café/map.png", "CommentaryMedia/beginnings/map.png",
