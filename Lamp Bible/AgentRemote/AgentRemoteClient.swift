@@ -14,8 +14,8 @@ import UserNotifications
 /// the protocol, the same machine the Mac's host is tested against; this
 /// finds the Mac, carries the bytes, and keeps what the panel shows.
 ///
-/// Network callbacks arrive in order on a serial queue. The protocol and
-/// the state shared by the panels and Library stay on the main actor.
+/// Connections run on the main queue: what passes over one is a chat, and
+/// every change to it is something the panel draws.
 @MainActor
 final class AgentRemoteClient: ObservableObject {
     static let shared = AgentRemoteClient()
@@ -42,8 +42,6 @@ final class AgentRemoteClient: ObservableObject {
 
         static func == (lhs: Host, rhs: Host) -> Bool { lhs.id == rhs.id }
     }
-
-    private let networkQueue = DispatchQueue(label: "lamp.agentRemote.network", qos: .userInitiated)
 
     @Published private(set) var phase: Phase = .stopped {
         didSet {
@@ -354,9 +352,14 @@ final class AgentRemoteClient: ObservableObject {
     // MARK: - Finding the Mac
 
     /// A Chat panel appeared.
-    func panelAppeared() {
+    func panelAppeared(connect: @MainActor (AgentRemoteClient) -> Void = { $0.start() }) {
         panelsShowing += 1
-        start()
+        connect(self)
+    }
+
+    /// Give the reader's Chat panel this turn to take over the connection.
+    func chatsDisappeared() {
+        DispatchQueue.main.async { self.panelDisappeared() }
     }
 
     /// A Chat panel went away: the connection ends with the last of them.
@@ -1010,7 +1013,7 @@ final class AgentRemoteClient: ObservableObject {
             using: parameters
         )
         browser.stateUpdateHandler = { [weak self, weak browser] state in
-            DispatchQueue.main.async { [weak self, weak browser] in
+            MainActor.assumeIsolated {
                 guard let self, let browser, self.browser === browser else { return }
                 switch state {
                 case let .failed(error):
@@ -1029,7 +1032,7 @@ final class AgentRemoteClient: ObservableObject {
             }
         }
         browser.browseResultsChangedHandler = { [weak self, weak browser] results, _ in
-            DispatchQueue.main.async { [weak self, weak browser] in
+            MainActor.assumeIsolated {
                 guard let self, let browser, self.browser === browser else { return }
                 self.bonjourHosts = results.compactMap { result -> Host? in
                     guard case let .service(name, type, domain, interface) = result.endpoint else { return nil }
@@ -1041,7 +1044,7 @@ final class AgentRemoteClient: ObservableObject {
             }
         }
         self.browser = browser
-        browser.start(queue: networkQueue)
+        browser.start(queue: .main)
         armAddressFallback()
     }
 
@@ -1258,7 +1261,7 @@ final class AgentRemoteClient: ObservableObject {
         parameters.includePeerToPeer = true
         let connection = NWConnection(to: host.endpoint, using: parameters)
         connection.stateUpdateHandler = { [weak self, weak connection] state in
-            DispatchQueue.main.async { [weak self, weak connection] in
+            MainActor.assumeIsolated {
                 guard let self, let connection, self.connection === connection else { return }
                 switch state {
                 case let .failed(error), let .waiting(error):
@@ -1271,7 +1274,7 @@ final class AgentRemoteClient: ObservableObject {
             }
         }
         self.connection = connection
-        connection.start(queue: networkQueue)
+        connection.start(queue: .main)
         receive(on: connection)
         if let expecting {
             expectedSecret = expecting
@@ -1316,7 +1319,7 @@ final class AgentRemoteClient: ObservableObject {
 
     private func receive(on connection: NWConnection) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1_024) { [weak self, weak connection] data, _, isComplete, error in
-            DispatchQueue.main.async { [weak self, weak connection] in
+            MainActor.assumeIsolated {
                 guard let self, let connection, self.connection === connection else { return }
                 if let data, !data.isEmpty {
                     self.perform(self.session?.receive(data) ?? [])

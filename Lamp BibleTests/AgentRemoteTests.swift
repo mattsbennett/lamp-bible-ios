@@ -14,7 +14,7 @@ import XCTest
 @testable import Lamp_Bible
 
 final class AgentRemoteTests: XCTestCase {
-    private final class InMemorySecrets: PresenterSecretStorage {
+    final class InMemorySecrets: PresenterSecretStorage {
         var items: [String: Data] = [:]
         func load() -> [String: Data] { items }
         func save(_ data: Data, for id: String) { items[id] = data }

@@ -652,6 +652,31 @@ final class ReaderChatListTests: XCTestCase {
         }
     }
 
+    func testOpeningChatKeepsConnection() async {
+        let client = AgentRemoteClient(memory: AgentRemoteMemory(storage: AgentRemoteTests.InMemorySecrets()),
+                                       addressBook: AgentRemoteAddressBook(defaults: suite.defaults))
+        var stops = 0
+        let observer = client.$phase.dropFirst().sink { phase in
+            if case .stopped = phase { stops += 1 }
+        }
+        defer { observer.cancel() }
+        let navigator = AppNavigator(aiEnabled: { true })
+        let pane = PhoneStudyPane(defaults: suite.defaults, aiEnabled: true)
+        navigator.open(.chats)
+        client.panelAppeared { _ in }
+        await ReaderChatList.open(first, in: navigator, pane: pane, resolve: { $0 }) { _ in true }
+        XCTAssertEqual(navigator.currentPlace, .reader)
+        XCTAssertTrue(pane.study.isChatOpen)
+        client.chatsDisappeared()
+        client.panelAppeared { _ in }
+        await withCheckedContinuation { done in
+            DispatchQueue.main.async { done.resume() }
+        }
+        XCTAssertEqual(stops, 0, "Stopped between Chats and Reader")
+        client.panelDisappeared()
+        XCTAssertEqual(stops, 1)
+    }
+
     func testOpensReadingWithSelectedChatOverTool() async {
         let navigator = AppNavigator(aiEnabled: { true })
         navigator.open(.chats)

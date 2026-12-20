@@ -117,7 +117,7 @@ struct ChatsView: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { client.refreshChats() }
         }
-        .onDisappear { client.panelDisappeared() }
+        .onDisappear { client.chatsDisappeared() }
         .task(id: selection?.id) {
             guard let selection else { return }
             defer { if self.selection?.id == selection.id && !Task.isCancelled { self.selection = nil } }
