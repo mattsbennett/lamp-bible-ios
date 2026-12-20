@@ -429,7 +429,7 @@ struct ModuleShareSelection {
         let deleteTitle: String
         let deleteMessage: String
 
-        var name: String { requests.count == 1 ? requests[0].name : "\(requests.count) modules" }
+        var name: String { requests.count == 1 ? requests[0].name : "\(requests.count) Modules" }
 
         init(rows: [ModuleListRow]) {
             let shares = rows.map(\.shareRequests)

@@ -127,8 +127,12 @@ enum ModuleSharing {
 
     struct PreparedBatch {
         var members: [(request: Request, prepared: Prepared)] = []
+        var bundle: URL?
 
-        var files: [URL] { members.map { $0.prepared.file } }
+        var files: [URL] {
+            if let bundle { return [bundle] }
+            return members.map { $0.prepared.file }
+        }
 
         var affected: [(name: String, leftOut: LeftOut)] {
             members.compactMap { request, prepared in
@@ -147,6 +151,10 @@ enum ModuleSharing {
         }
 
         func cleanup() {
+            if let bundle {
+                try? FileManager.default.removeItem(at: bundle.deletingLastPathComponent())
+                return
+            }
             for member in members {
                 try? FileManager.default.removeItem(at: member.prepared.folder)
             }
@@ -207,21 +215,23 @@ enum ModuleSharing {
         moduleID: String, type: ModuleType, name: String, in library: Library
     ) async throws -> Prepared {
         let request = Request(moduleID: moduleID, type: type, name: name)
-        let batch = try await prepare([request], in: library)
+        let batch = try await prepare([request], name: name, in: library)
         return batch.members[0].prepared
     }
 
     @concurrent nonisolated static func prepare(
-        _ requests: [Request], storage: ModuleStorage?
+        _ requests: [Request], name: String, storage: ModuleStorage?
     ) async throws -> PreparedBatch {
         try Task.checkCancellation()
-        return try await prepare(requests, in: library(for: storage))
+        return try await prepare(requests, name: name, in: library(for: storage))
     }
 
     /// Keep just one download and unpacked database in flight. A missing
     /// module fails the whole share. Missing media travel as a warning.
     @concurrent nonisolated static func prepare(
-        _ requests: [Request], in library: Library
+        _ requests: [Request], name: String, in library: Library,
+        holds: @Sendable ([Int64]) -> Bool = { LampModuleBundle.holds(byteCounts: $0) },
+        afterEach: @Sendable (Int) throws -> Void = { _ in }
     ) async throws -> PreparedBatch {
         var batch = PreparedBatch()
         for request in requests {
@@ -243,7 +253,42 @@ enum ModuleSharing {
                 throw error
             }
         }
-        return batch
+        guard batch.members.count > 1 else { return batch }
+        var bundleFolder: URL?
+        do {
+            let files = batch.files
+            let sizes = try files.map { file in
+                try Task.checkCancellation()
+                guard let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize else {
+                    throw CocoaError(.fileReadUnknown)
+                }
+                return Int64(size)
+            }
+            guard holds(sizes) else { return batch }
+
+            let folder = scratchFolder(in: library.folder)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            bundleFolder = folder
+            let bundle = folder.appendingPathComponent(LampModuleBundle.filename(titled: name))
+            try LampModuleBundle.write(files.map { ($0, $0.lastPathComponent) }, to: bundle) { index in
+                try FileManager.default.removeItem(at: batch.members[index].prepared.folder)
+                try afterEach(index)
+                try Task.checkCancellation()
+            }
+            try Task.checkCancellation()
+            batch.bundle = bundle
+            return batch
+        } catch {
+            if let bundleFolder { try? FileManager.default.removeItem(at: bundleFolder) }
+            batch.cleanup()
+            try Task.checkCancellation()
+            throw error
+        }
+    }
+
+    // TemporaryFileSweeper removes abandoned shares at launch.
+    private static func scratchFolder(in folder: URL) -> URL {
+        folder.appendingPathComponent("lamp-share-\(UUID().uuidString)", isDirectory: true)
     }
 
     /// The path sync recorded for the module this device holds as `path`:
@@ -274,9 +319,7 @@ enum ModuleSharing {
         into folder: URL
     ) async throws -> Prepared {
         let fileManager = FileManager.default
-        // Named so the launch sweep (`TemporaryFileSweeper`) removes one an
-        // app killed while sharing left.
-        let scratchURL = folder.appendingPathComponent("lamp-share-\(UUID().uuidString)", isDirectory: true)
+        let scratchURL = scratchFolder(in: folder)
         do {
             try Task.checkCancellation()
             try fileManager.createDirectory(
@@ -343,8 +386,7 @@ enum ModuleSharing {
                         return folders
                     }
                     try? fileManager.removeItem(at: downloaded)
-                    // They are in the file now; a series shared whole keeps
-                    // every volume's folder until the sheet closes.
+                    // The pictures are in the file now.
                     try? fileManager.removeItem(at: scratch.appendingPathComponent("media", isDirectory: true))
                     try Task.checkCancellation()
                     // What the export wrote, not the count before it: a file
@@ -501,7 +543,7 @@ enum ModuleSharePresenter {
                 let result: Result<ModuleSharing.PreparedBatch, Error>
                 do {
                     let storage = ModuleSyncManager.shared.getStorage()
-                    result = .success(try await ModuleSharing.prepare(requests, storage: storage))
+                    result = .success(try await ModuleSharing.prepare(requests, name: name, storage: storage))
                 } catch {
                     result = .failure(error)
                 }

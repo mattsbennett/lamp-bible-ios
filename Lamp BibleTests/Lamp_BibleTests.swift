@@ -22011,7 +22011,7 @@ final class ModuleShareSelectionTests: XCTestCase {
         let many = selection.batch(in: sections)
         XCTAssertEqual(many.title, "2 Selected")
         XCTAssertEqual(many.deleteTitle, "Delete 2 Modules?")
-        XCTAssertEqual(many.name, "3 modules")
+        XCTAssertEqual(many.name, "3 Modules")
         XCTAssertTrue(many.canShare)
         XCTAssertTrue(many.canDelete)
         XCTAssertEqual(selection.batch(in: library.sections(type: .book)).title, "Select Modules")
@@ -22164,16 +22164,82 @@ final class ModuleSharingTests: XCTestCase {
     func testOrderedBatchAndCleanup() async throws {
         try compile(.plan, id: "reading", at: planPath)
         try compile(.quiz, id: "questions", at: quizPath)
-        let batch = try await ModuleSharing.prepare(requests, in: library(recorded: [quizPath, planPath]))
-        XCTAssertEqual(batch.files.map(\.lastPathComponent), ["reading.lamp", "questions.lamp"])
-        XCTAssertEqual(Set(batch.members.map { $0.prepared.folder }).count, 2)
-        for (file, request) in zip(batch.files, requests) {
-            let identity = try LampPortableModuleInspector.inspect(compressedData: Data(contentsOf: file))
-            XCTAssertEqual(identity.id, request.moduleID)
-            XCTAssertEqual(identity.kind, request.type)
+        let library = library(recorded: [quizPath, planPath])
+        var expected: [Data] = []
+        for request in requests {
+            let single = try await ModuleSharing.prepare([request], name: request.name, in: library)
+            XCTAssertEqual(single.files.map(\.lastPathComponent), ["\(request.moduleID).lamp"])
+            expected.append(try Data(contentsOf: XCTUnwrap(single.files.first)))
+            single.cleanup()
         }
+
+        let batch = try await ModuleSharing.prepare(requests, name: "2 Modules", in: library)
+        XCTAssertEqual(batch.files.map(\.lastPathComponent), ["2 Modules.lampbundle"])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: out.path).count, 1)
+        let contents = try LampModuleBundle.Contents(fileAt: XCTUnwrap(batch.files.first))
+        let files = try contents.unpack(into: root.appendingPathComponent("unpacked"))
+        XCTAssertEqual(files.map(\.lastPathComponent), ["reading.lamp", "questions.lamp"])
+        XCTAssertEqual(try files.map { try Data(contentsOf: $0) }, expected)
         batch.cleanup()
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: out.path), [])
+    }
+
+    func testBundleKeepsPlanAndQuizWithSameID() async throws {
+        let path = "Quizzes/reading.lamp"
+        let plan = try compile(.plan, id: "reading", at: planPath)
+        let quiz = try compile(.quiz, id: "reading", at: path)
+        let selection = [requests[0], ModuleSharing.Request(moduleID: "reading", type: .quiz, name: "Quiz")]
+        let batch = try await ModuleSharing.prepare(selection, name: "Read/Review", in: library(recorded: [planPath, path]))
+        XCTAssertEqual(batch.files.map(\.lastPathComponent), ["Read-Review.lampbundle"])
+        let contents = try LampModuleBundle.Contents(fileAt: XCTUnwrap(batch.files.first))
+        let files = try contents.unpack(into: root.appendingPathComponent("unpacked"))
+        XCTAssertEqual(files.map(\.lastPathComponent), ["reading.lamp", "reading-2.lamp"])
+        XCTAssertEqual(try files.map { try Data(contentsOf: $0) }, [plan, quiz])
+        batch.cleanup()
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: out.path), [])
+    }
+
+    func testOversizedBatchSharesSeparateFiles() async throws {
+        let plan = try compile(.plan, id: "reading", at: planPath)
+        let quiz = try compile(.quiz, id: "questions", at: quizPath)
+        let library = library(recorded: [planPath, quizPath])
+        let normal = try await ModuleSharing.prepare(requests, name: "2 Modules", in: library)
+        XCTAssertEqual(normal.files.map(\.lastPathComponent), ["2 Modules.lampbundle"])
+        normal.cleanup()
+
+        let batch = try await ModuleSharing.prepare(requests, name: "2 Modules", in: library, holds: { sizes in
+            XCTAssertEqual(sizes, [Int64(plan.count), Int64(quiz.count)])
+            return sizes.count <= 1
+        })
+        XCTAssertEqual(batch.files.map(\.lastPathComponent), ["reading.lamp", "questions.lamp"])
+        XCTAssertEqual(try batch.files.map { try Data(contentsOf: $0) }, [plan, quiz])
+        batch.cleanup()
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: out.path), [])
+    }
+
+    func testFailureOrCancellationAfterFirstBundleMemberCleansUp() async throws {
+        try compile(.plan, id: "reading", at: planPath)
+        try compile(.quiz, id: "questions", at: quizPath)
+        let library = library(recorded: [planPath, quizPath])
+        let failure = LampModuleBundle.WriteError.changedWhileRead("questions.lamp")
+        for cancel in [false, true] {
+            let task = Task { [requests, out] in
+                try await ModuleSharing.prepare(requests, name: "2 Modules", in: library, afterEach: { index in
+                    XCTAssertEqual(index, 0)
+                    XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: out.path).count, 2)
+                    if cancel { withUnsafeCurrentTask { $0?.cancel() } }
+                    else { throw failure }
+                })
+            }
+            do {
+                _ = try await task.value
+                XCTFail("Shared an unfinished bundle")
+            } catch {
+                if cancel { XCTAssertTrue(error is CancellationError) }
+                else { XCTAssertEqual(error.localizedDescription, failure.localizedDescription) }
+            }
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: out.path), [])
+        }
     }
 
     func testBatchQuestion() throws {
@@ -22213,8 +22279,8 @@ final class ModuleSharingTests: XCTestCase {
             if decision != nil {
                 selection[0] = .init(moduleID: "pictures", type: .book, name: "Pictures")
             }
-            let batch = try await ModuleSharing.prepare(selection, in: library)
-            let expected = selection.map { "\($0.moduleID).lamp" }
+            let batch = try await ModuleSharing.prepare(selection, name: "Series", in: library)
+            let expected = ["Series.lampbundle"]
             var questions = 0
             var sheets = 0
             var finish: ((Bool, Error?) -> Void)?
@@ -22346,7 +22412,7 @@ final class ModuleSharingTests: XCTestCase {
         let path = "Dictionaries/present.lamp"
         try compile(.dictionary, id: "present", at: path)
         do {
-            _ = try await ModuleSharing.prepare(series.shareRequests, in: library(recorded: [path]))
+            _ = try await ModuleSharing.prepare(series.shareRequests, name: "Group", in: library(recorded: [path]))
             XCTFail("Shared only the member still in the library")
         } catch {
             XCTAssertEqual(error as? ModuleSharing.Failure, .notInLibrary("Second"))
@@ -22359,7 +22425,7 @@ final class ModuleSharingTests: XCTestCase {
         let library = library(recorded: [planPath, quizPath])
         func expectFailure(_ expected: ModuleSharing.Failure?) async throws {
             do {
-                _ = try await ModuleSharing.prepare(requests, in: library)
+                _ = try await ModuleSharing.prepare(requests, name: "2 Modules", in: library)
                 XCTFail("Shared an incomplete batch")
             } catch {
                 if let expected {
@@ -22409,7 +22475,7 @@ final class ModuleSharingTests: XCTestCase {
         try compile(.quiz, id: "questions", at: quizPath)
         let source = CancellingStore(inner: store, cancelAt: quizPath)
         let library = library(recorded: [planPath, quizPath], from: source)
-        let task = Task { [requests] in try await ModuleSharing.prepare(requests, in: library) }
+        let task = Task { [requests] in try await ModuleSharing.prepare(requests, name: "2 Modules", in: library) }
         do {
             _ = try await task.value
             XCTFail("Shared after cancellation")
