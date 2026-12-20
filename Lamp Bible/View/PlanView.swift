@@ -32,7 +32,8 @@ struct PlanView: View {
     @State private var buildingMetaDataInputs: PlanMetaDataInputs?
     @State private var metaDataRetryCount = 0
     @State private var settingsGeneration = 0
-    @State private var showingDeckLibrary = false
+    @Environment(AppNavigator.self) private var navigator
+    @SceneStorage("readerCurrentVerseId") private var readerVerseID = 1_001_001
     @State private var deckImportError: String?
     @Environment(\.colorScheme) var colorScheme
 
@@ -48,14 +49,11 @@ struct PlanView: View {
 
     // Deep link navigation
     @ObservedObject private var deepLinkManager = DeepLinkManager.shared
-    @State private var showDeepLinkReader: Bool = false
-    @State private var deepLinkVerseId: Int? = nil
-    @State private var deepLinkTranslationId: String? = nil
-    @State private var deepLinkPlanMode: Bool = false
 
     var body: some View {
+        @Bindable var navigator = navigator
         GeometryReader { geometry in
-            NavigationStack {
+            NavigationStack(path: $navigator.stack) {
                 mainContent(geometry: geometry)
                     .task(id: planViewRefreshId) {
                         let loaded = await Task.detached(priority: .userInitiated) {
@@ -96,12 +94,7 @@ struct PlanView: View {
                         // Up here so the bar below keeps to five; the remote
                         // that was here went to the decks it presents.
                         ToolbarItem(placement: .topBarTrailing) {
-                            NavigationLink {
-                                SettingsView(
-                                    externalApps: externalBibleApps,
-                                    planViewRefreshId: $planViewRefreshId
-                                )
-                            } label: {
+                            NavigationLink(value: AppNavigator.Screen.settings) {
                                 Image(systemName: "gear")
                             }
                             .accessibilityLabel("Settings")
@@ -110,37 +103,7 @@ struct PlanView: View {
                     .planBottomBar {
                         bottomBar
                     }
-                    .onChange(of: deepLinkManager.pendingVerseId) { _, newVerseId in
-                        if let verseId = newVerseId {
-                            // Dismiss any existing reader first
-                            showDeepLinkReader = false
-
-                            // Capture values and clear pending
-                            deepLinkVerseId = verseId
-                            deepLinkTranslationId = deepLinkManager.pendingTranslationId
-                            deepLinkPlanMode = deepLinkManager.pendingPlanMode
-                            deepLinkManager.clearPending()
-
-                            print("[DeepLink] verseId=\(verseId), planMode=\(deepLinkPlanMode)")
-
-                            // Trigger navigation on next run loop to allow dismiss
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                                showDeepLinkReader = true
-                            }
-                        }
-                    }
-                    .navigationDestination(isPresented: $showDeepLinkReader) {
-                        SplitReaderView(
-                            date: $date,
-                            initialVerseId: deepLinkVerseId,
-                            initialTranslationId: deepLinkTranslationId,
-                            initialToolbarMode: deepLinkPlanMode ? .plan : nil
-                        )
-                    }
-                    .sheet(isPresented: $showingDeckLibrary) {
-                        DeckLibraryView()
-                            .presentationDetents([.large])
-                    }
+                    .navigationDestination(for: AppNavigator.Screen.self, destination: destination)
                     // A .lampdeck opened from Files, Mail, or AirDrop lands in
                     // the deck library rather than the module importer.
                     .onChange(of: deepLinkManager.pendingDeckImportURL) { _, url in
@@ -152,7 +115,7 @@ struct PlanView: View {
                                 name: .presentationDecksDidChange,
                                 object: nil
                             )
-                            showingDeckLibrary = true
+                            navigator.present(.importedDecks)
                         } catch {
                             deckImportError = error.localizedDescription
                         }
@@ -169,6 +132,37 @@ struct PlanView: View {
                         Text(deckImportError ?? "")
                     }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func destination(_ screen: AppNavigator.Screen) -> some View {
+        switch screen {
+        case .passage(let passage):
+            SplitReaderView(
+                date: $date,
+                initialVerseId: passage.verseID,
+                initialTranslationId: passage.translationID?.string,
+                initialToolbarMode: passage.planMode ? .plan : nil,
+                initialPlanId: passage.planID?.string
+            )
+            .onChange(of: readerVerseID, initial: true) {
+                navigator.updatePassage(at: readerVerseID)
+            }
+        case .search:
+            SearchView()
+        case .books:
+            BookLibraryView()
+        case .writings:
+            DevotionalPickerView(
+                isFullScreen: false, showNewProminent: true, initialModuleId: WritingCollection.id
+            )
+        case .decks:
+            DeckLibraryView(inSheet: false)
+        case .plans:
+            PlanPickerView()
+        case .settings:
+            SettingsView(externalApps: externalBibleApps, planViewRefreshId: $planViewRefreshId)
         }
     }
 
@@ -249,29 +243,11 @@ struct PlanView: View {
     /// be as tall as it needs.
     private var bottomBar: some View {
         HStack(spacing: 0) {
-            bottomBarLink("Read", systemImage: "book.fill") {
-                SplitReaderView(date: $date)
-            }
-
-            bottomBarLink("Search", systemImage: "magnifyingglass") {
-                SearchView()
-            }
-
-            bottomBarLink("Books", systemImage: "books.vertical.fill") {
-                BookLibraryView()
-            }
-
-            bottomBarLink("Write", systemImage: "pencil.line") {
-                DevotionalPickerView(
-                    isFullScreen: false,
-                    showNewProminent: true,
-                    initialModuleId: WritingCollection.id
-                )
-            }
-
-            bottomBarLink("Decks", systemImage: "rectangle.on.rectangle") {
-                DeckLibraryView(inSheet: false)
-            }
+            bottomBarLink("Read", systemImage: "book.fill", destination: .passage(.init()))
+            bottomBarLink("Search", systemImage: "magnifyingglass", destination: .search)
+            bottomBarLink("Books", systemImage: "books.vertical.fill", destination: .books)
+            bottomBarLink("Write", systemImage: "pencil.line", destination: .writings)
+            bottomBarLink("Decks", systemImage: "rectangle.on.rectangle", destination: .decks)
         }
         .padding(.horizontal, 8)
         .frame(height: Self.bottomBarHeight)
@@ -280,12 +256,12 @@ struct PlanView: View {
     }
 
     /// One destination in the bottom bar, an equal share of its width.
-    private func bottomBarLink<Destination: View>(
+    private func bottomBarLink(
         _ title: String,
         systemImage: String,
-        @ViewBuilder destination: () -> Destination
+        destination: AppNavigator.Screen
     ) -> some View {
-        NavigationLink(destination: destination()) {
+        NavigationLink(value: destination) {
             VStack(spacing: 4) {
                 // Monochrome, as the bar's glass draws its items: these are
                 // destinations, none of them selected, so none takes the accent.
@@ -346,7 +322,7 @@ struct PlanView: View {
                     .foregroundStyle(LampTheme.caption)
                     .multilineTextAlignment(.center)
             }
-            NavigationLink(destination: PlanPickerView()) {
+            NavigationLink(value: AppNavigator.Screen.plans) {
                 Label("Reading Plan", systemImage: "plus")
                     .font(.headline)
                     .padding(.horizontal, 12)
@@ -395,7 +371,7 @@ struct PlanView: View {
             Spacer()
 
             // Following, making and deleting plans: more than adding one.
-            NavigationLink(destination: PlanPickerView()) {
+            NavigationLink(value: AppNavigator.Screen.plans) {
                 Label("Manage", systemImage: "slider.horizontal.3")
                     .font(.subheadline.weight(.semibold))
             }
@@ -463,14 +439,12 @@ struct PlanView: View {
     private func readingsContent(planMetaData: PlanMetaData, geometry: GeometryProxy) -> some View {
         if geometry.size.width < 600 {
             ReadingsView(
-                date: $date,
                 planMetaData: planMetaData,
                 stackHorizontally: false
             )
             .frame(maxWidth: .infinity)
         } else {
             ReadingsView(
-                date: $date,
                 planMetaData: planMetaData,
                 stackHorizontally: true
             )
@@ -504,5 +478,5 @@ private extension View {
 }
 
 #Preview {
-    PlanView()
+    PlanView().environment(AppNavigator())
 }

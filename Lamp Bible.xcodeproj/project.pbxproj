@@ -60,6 +60,7 @@
 		B82DA2252B450C3200E8AC49 /* PlanPickerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B82DA2242B450C3200E8AC49 /* PlanPickerView.swift */; };
 		D7A1C0A62F0B000000000001 /* NewPlanView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7A1C0A52F0B000000000001 /* NewPlanView.swift */; };
 		B82DA2272B450DED00E8AC49 /* PlanInfoSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B82DA2262B450DED00E8AC49 /* PlanInfoSheet.swift */; };
+		CB1AD18222BB4F29A439F228 /* AppNavigator.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB1AD18122BB4F29A439F228 /* AppNavigator.swift */; };
 		B84968D42AF72D5F00955089 /* PlanView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B84968D32AF72D5F00955089 /* PlanView.swift */; };
 		B84968DA2AF9FDEA00955089 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B84968D92AF9FDEA00955089 /* SettingsView.swift */; };
 		B84968DE2AFB3D4000955089 /* ExternalBibleApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B84968DD2AFB3D4000955089 /* ExternalBibleApp.swift */; };
@@ -191,6 +192,7 @@
 		B8922A012F062ACD00A58F82 /* DevotionalSharingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8922A002F062ACD00A58F82 /* DevotionalSharingTests.swift */; };
 		C1A1000B2FE1000000000001 /* PresentationDeckSyncTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A100182FE1000000000001 /* PresentationDeckSyncTests.swift */; };
 		C1A1000C2FE1000000000002 /* SearchQueryGrammarTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A100192FE1000000000002 /* SearchQueryGrammarTests.swift */; };
+		CB1AD18422BB4F29A439F228 /* AppNavigatorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB1AD18322BB4F29A439F228 /* AppNavigatorTests.swift */; };
 		C1A1000D2FE1000000000003 /* XcodeProjectSourcesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A1001A2FE1000000000003 /* XcodeProjectSourcesTests.swift */; };
 		C1A1000E2FE1000000000003 /* DevotionalAuthoredMarkdownTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A1001B2FE1000000000003 /* DevotionalAuthoredMarkdownTests.swift */; };
 		C1A1000F2FE1000000000004 /* DevotionalModuleRoundTripTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1A1001C2FE1000000000004 /* DevotionalModuleRoundTripTests.swift */; };
@@ -326,6 +328,7 @@
 		B82DA2242B450C3200E8AC49 /* PlanPickerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlanPickerView.swift; sourceTree = "<group>"; };
 		D7A1C0A52F0B000000000001 /* NewPlanView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NewPlanView.swift; sourceTree = "<group>"; };
 		B82DA2262B450DED00E8AC49 /* PlanInfoSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlanInfoSheet.swift; sourceTree = "<group>"; };
+		CB1AD18122BB4F29A439F228 /* AppNavigator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppNavigator.swift; sourceTree = "<group>"; };
 		B84968D32AF72D5F00955089 /* PlanView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlanView.swift; sourceTree = "<group>"; };
 		B84968D92AF9FDEA00955089 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		B84968DD2AFB3D4000955089 /* ExternalBibleApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExternalBibleApp.swift; sourceTree = "<group>"; };
@@ -461,6 +464,7 @@
 		B8922A002F062ACD00A58F82 /* DevotionalSharingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevotionalSharingTests.swift; sourceTree = "<group>"; };
 		C1A100182FE1000000000001 /* PresentationDeckSyncTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PresentationDeckSyncTests.swift; sourceTree = "<group>"; };
 		C1A100192FE1000000000002 /* SearchQueryGrammarTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SearchQueryGrammarTests.swift; sourceTree = "<group>"; };
+		CB1AD18322BB4F29A439F228 /* AppNavigatorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppNavigatorTests.swift; sourceTree = "<group>"; };
 		C1A1001A2FE1000000000003 /* XcodeProjectSourcesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = XcodeProjectSourcesTests.swift; sourceTree = "<group>"; };
 		C1A1001B2FE1000000000003 /* DevotionalAuthoredMarkdownTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevotionalAuthoredMarkdownTests.swift; sourceTree = "<group>"; };
 		C1A1001C2FE1000000000004 /* DevotionalModuleRoundTripTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevotionalModuleRoundTripTests.swift; sourceTree = "<group>"; };
@@ -703,6 +707,7 @@
 				B82DA2262B450DED00E8AC49 /* PlanInfoSheet.swift */,
 				B82DA2242B450C3200E8AC49 /* PlanPickerView.swift */,
 				D7A1C0A52F0B000000000001 /* NewPlanView.swift */,
+				CB1AD18122BB4F29A439F228 /* AppNavigator.swift */,
 				B84968D32AF72D5F00955089 /* PlanView.swift */,
 				B851FFD22B7B1BCF00C74C1D /* ReadingsView.swift */,
 				B82BBB852B4CF238002248CC /* ReaderBottomToolbarView.swift */,
@@ -839,6 +844,7 @@
 				C1A160422FE1000000000056 /* AgentRemoteTests.swift */,
 				C1A100192FE1000000000002 /* SearchQueryGrammarTests.swift */,
 				B0B067A32FE0000000000001 /* BookTableFramesTests.swift */,
+				CB1AD18322BB4F29A439F228 /* AppNavigatorTests.swift */,
 				C1A1001A2FE1000000000003 /* XcodeProjectSourcesTests.swift */,
 				5B7E00032FE5000000000001 /* BookTextStylerTests.swift */,
 				F16D00052FE6000000000001 /* BookFigurePartsTests.swift */,
@@ -1162,6 +1168,7 @@
 				B892295B2F05FE3C00A58F81 /* ICloudModuleStorage.swift in Sources */,
 				B89229572F05FE2100A58F81 /* ModuleManagerView.swift in Sources */,
 				80795CED3EF8DE8F3904D038 /* TranslationImportView.swift in Sources */,
+				CB1AD18222BB4F29A439F228 /* AppNavigator.swift in Sources */,
 				B84968D42AF72D5F00955089 /* PlanView.swift in Sources */,
 				B85B89852F19F216004B4F61 /* DevotionalPickerView.swift in Sources */,
 				B85B89862F19F216004B4F61 /* DevotionalBlockRenderer.swift in Sources */,
@@ -1247,6 +1254,7 @@
 				C1A160412FE1000000000056 /* AgentRemoteTests.swift in Sources */,
 				C1A1000C2FE1000000000002 /* SearchQueryGrammarTests.swift in Sources */,
 				B0B067A42FE0000000000001 /* BookTableFramesTests.swift in Sources */,
+				CB1AD18422BB4F29A439F228 /* AppNavigatorTests.swift in Sources */,
 				C1A1000D2FE1000000000003 /* XcodeProjectSourcesTests.swift in Sources */,
 				5B7E00042FE5000000000001 /* BookTextStylerTests.swift in Sources */,
 				F16D00062FE6000000000001 /* BookFigurePartsTests.swift in Sources */,

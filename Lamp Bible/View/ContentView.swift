@@ -26,8 +26,7 @@ struct ContentView: View {
     /// What the iCloud Import/Writing folder holds that's new, offered
     /// for review.
     @State private var dropFolderImport: PendingWritingImport?
-    /// A writing a link opened from anywhere but another writing.
-    @State private var linkedWriting: LinkedWriting?
+    @State private var navigator = AppNavigator()
     @Environment(\.scenePhase) private var scenePhase
     /// The translation this scene's reader last showed: a commentary link
     /// from outside opens the reader in it.
@@ -76,45 +75,47 @@ struct ContentView: View {
             } message: {
                 Text(importAlertMessage ?? "")
             }
-            .onChange(of: deepLinkManager.pendingWritingID) { _, id in
+            .onChange(of: deepLinkManager.pendingVerseId, initial: true) { _, verse in
+                guard let verse else { return }
+                navigator.open(.passage(.init(
+                    verseID: verse,
+                    translationID: deepLinkManager.pendingTranslationId.map(LampExactID.init),
+                    planMode: deepLinkManager.pendingPlanMode
+                )))
+                deepLinkManager.clearPending()
+            }
+            .onChange(of: deepLinkManager.pendingWritingID, initial: true) { _, id in
                 guard let id else { return }
                 deepLinkManager.pendingWritingID = nil
-                Task { linkedWriting = await LinkedWriting.load(id: id) }
+                navigator.openWriting(id: id)
             }
-            // A tapped notification of the assistant finishing: the writing,
-            // with its chat over it.
             .onChange(of: deepLinkManager.pendingAssistantWritingID, initial: true) { _, id in
                 guard let id else { return }
                 deepLinkManager.pendingAssistantWritingID = nil
-                Task { linkedWriting = await LinkedWriting.load(id: id, opensAssistant: true) }
+                navigator.openWriting(id: id, opensAssistant: true)
             }
-            .sheet(item: $deepLinkManager.pendingReaderChat) { _ in
-                ReaderChatSheet()
+            .onChange(of: deepLinkManager.pendingReaderChat, initial: true) { _, chat in
+                guard let chat else { return }
+                navigator.present(.readerChat(chat)) { [deepLinkManager] in
+                    if deepLinkManager.pendingReaderChat == chat { deepLinkManager.pendingReaderChat = nil }
+                }
             }
-            // A commentary link from outside: its note over whatever screen
-            // Lamp is on, as a reader chat is; a verse, or the note's arrow,
-            // opens a reader as a verse link does, in the scene's
-            // translation, which the sheet maps the note's passage into.
-            .sheet(item: $deepLinkManager.pendingCommentaryPage) { page in
-                let reader = linkReaderTranslationID
-                CommentaryLinkSheet(
-                    root: page,
-                    translationID: reader,
-                    readerTranslationID: reader,
-                    onNavigateToVerse: { verse in deepLinkManager.openReader(at: verse, translationID: reader) }
-                )
+            .onChange(of: deepLinkManager.pendingCommentaryPage, initial: true) { _, page in
+                guard let page else { return }
+                navigator.present(.commentary(page)) { [deepLinkManager] in
+                    if deepLinkManager.pendingCommentaryPage == page { deepLinkManager.pendingCommentaryPage = nil }
+                }
             }
-            .sheet(item: $deepLinkManager.pendingArticle) { place in
-                let reader = linkReaderTranslationID
-                DictionaryArticleSheet(
-                    root: .article(place), translationID: reader, readerTranslationID: reader,
-                    onNavigateToVerse: { deepLinkManager.openReader(at: $0, translationID: reader) }
-                )
+            .onChange(of: deepLinkManager.pendingArticle, initial: true) { _, place in
+                guard let place else { return }
+                navigator.present(.article(place)) { [deepLinkManager] in
+                    if deepLinkManager.pendingArticle == place { deepLinkManager.pendingArticle = nil }
+                }
             }
             .bookPlaceAlert($deepLinkManager.pendingCommentaryAlert)
-            .sheet(item: $linkedWriting) { linked in
-                LinkedWritingSheet(linked: linked)
-            }
+            .sheet(item: navigator.presentation(fullScreen: false), content: linkedContent)
+            .fullScreenCover(item: navigator.presentation(fullScreen: true), content: linkedContent)
+            .environment(navigator)
             .task { await offerDropFolderImport() }
             .onChange(of: scenePhase) { _, phase in
                 guard phase == .active else { return }
@@ -164,10 +165,38 @@ struct ContentView: View {
             .environment(unstored)
     }
 
+    @ViewBuilder
+    private func linkedContent(_ presentation: AppNavigator.Presentation) -> some View {
+        switch presentation.item {
+        case .book(let book):
+            BookModuleView(moduleId: book.moduleID, initialPlace: book.place)
+        case .deck(let deck, let slide):
+            DeckViewerView(entry: deck, startingAt: slide)
+        case .writing(let linked):
+            LinkedWritingSheet(linked: linked)
+        case .readerChat:
+            ReaderChatSheet()
+        case .importedDecks:
+            DeckLibraryView().presentationDetents([.large])
+        case .commentary(let page):
+            let reader = linkReaderTranslationID
+            CommentaryLinkSheet(
+                root: page, translationID: reader, readerTranslationID: reader,
+                onNavigateToVerse: { deepLinkManager.openReader(at: $0, translationID: reader) }
+            )
+        case .article(let place):
+            let reader = linkReaderTranslationID
+            DictionaryArticleSheet(
+                root: .article(place), translationID: reader, readerTranslationID: reader,
+                onNavigateToVerse: { deepLinkManager.openReader(at: $0, translationID: reader) }
+            )
+        }
+    }
+
     // MARK: - Files opened from outside Lamp
 
     private var anotherPresentation: Bool {
-        showingImportAlert || dropFolderImport != nil || linkedWriting != nil
+        showingImportAlert || dropFolderImport != nil || navigator.presented != nil
             || deepLinkManager.pendingReaderChat != nil || deepLinkManager.pendingCommentaryPage != nil
             || deepLinkManager.pendingCommentaryAlert != nil || deepLinkManager.pendingArticle != nil
     }

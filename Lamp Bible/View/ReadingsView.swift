@@ -8,6 +8,7 @@
 // A verse preview shows no text when its passage can’t be read, as in SearchView.
 
 import SwiftUI
+import LampModuleKit
 
 /// A day's readings in one plan: how much there is, a way through all of it
 /// in order, and each reading on its own.
@@ -29,7 +30,6 @@ struct ReadingsView: View {
     /// The day card folded to a band, for those who go straight to the
     /// readings below it: kept on this device, for every plan.
     @AppStorage("plans.cardCollapsed") private var isCardCollapsed = false
-    @Binding var date: Date
     let planMetaData: PlanMetaData
     let stackHorizontally: Bool
 
@@ -271,9 +271,7 @@ struct ReadingsView: View {
         let allRead = firstUnread == nil
         let started = readings.contains(where: isRead)
         if userSettings.planInAppBible {
-            NavigationLink {
-                reader(at: next)
-            } label: {
+            NavigationLink(value: reader(at: next)) {
                 HeroButtonLabel(
                     title: allRead ? "Read Again" : started ? "Continue Reading" : "Start Reading",
                     systemImage: "book.fill",
@@ -296,13 +294,8 @@ struct ReadingsView: View {
         }
     }
 
-    private func reader(at reading: ReadingMetaData?) -> some View {
-        SplitReaderView(
-            date: $date,
-            initialVerseId: reading?.sv,
-            initialToolbarMode: .plan,
-            initialPlanId: planMetaData.id
-        )
+    private func reader(at reading: ReadingMetaData?) -> AppNavigator.Screen {
+        .passage(.init(verseID: reading?.sv, planMode: true, planID: LampExactID(planMetaData.id)))
     }
 
     // MARK: - Up Next
@@ -518,9 +511,7 @@ struct ReadingsView: View {
     @ViewBuilder
     private func opener<Label: View>(for reading: ReadingMetaData, @ViewBuilder label: () -> Label) -> some View {
         if userSettings.planInAppBible {
-            NavigationLink {
-                reader(at: reading)
-            } label: {
+            NavigationLink(value: reader(at: reading)) {
                 label()
             }
             .buttonStyle(.plain)
