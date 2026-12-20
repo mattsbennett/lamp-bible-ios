@@ -96,6 +96,107 @@ final class PhoneStudyPaneTests: XCTestCase {
         XCTAssertEqual(restored.mode, .verse)
     }
 
+    func testLexiconPersistsAfterMigrationAndReturnsFromChat() throws {
+        defaults.set("Notes", forKey: "toolPanelMode")
+        let pane = PhoneStudyPane(defaults: defaults, aiEnabled: true)
+        XCTAssertEqual(pane.mode, .notes)
+        XCTAssertNil(defaults.object(forKey: "toolPanelMode"))
+        pane.mode = .lexicon
+        pane.showChat()
+        XCTAssertEqual(pane.chatBackLabel, "Back to Lexicon")
+        let data = try XCTUnwrap(defaults.data(forKey: PhoneStudyPane.key))
+        let saved = try JSONDecoder().decode(LampStudyPane.self, from: data)
+        XCTAssertEqual(saved.tool.rawValue, "dictionary")
+        XCTAssertTrue(saved.isChatOpen)
+        defaults.set("Commentary", forKey: "toolPanelMode")
+        let restored = PhoneStudyPane(defaults: defaults, aiEnabled: false)
+        XCTAssertFalse(restored.study.isChatOpen)
+        XCTAssertEqual(restored.mode, .lexicon)
+        XCTAssertFalse(restored.mode.linksScroll)
+        XCTAssertNil(defaults.object(forKey: "toolPanelMode"))
+    }
+
+    func testReaderWordSelectsLexiconWithoutReplacingPin() {
+        let pane = PhoneStudyPane(defaults: defaults, aiEnabled: false)
+        pane.apply(.pin(greek))
+        let route = PhoneLexiconRoute(pane: pane, visible: true)
+        let lookup = PhoneWordLookup.strongs("H430")
+        route.open(lookup) { XCTFail("Unexpected sheet") }
+        XCTAssertEqual(pane.mode, .lexicon)
+        guard case .word(let shown) = pane.lexicon else { return XCTFail("Missing word") }
+        XCTAssertEqual(shown.id, lookup.id)
+        XCTAssertEqual(pane.study.pinned, greek)
+        XCTAssertTrue(pane.study.backSteps.isEmpty)
+        pane.mode = .pinned
+        XCTAssertEqual(pane.study.showing, .pinned(greek))
+    }
+
+    func testCommentaryLookupKeepsBothTranslationsForAnalysis() {
+        let pane = PhoneStudyPane(defaults: defaults, aiEnabled: false)
+        pane.lookUp(.strongs("G26", translationID: "KJV"))
+        guard case .word(let lookup) = pane.lexicon else { return XCTFail("Missing commentary lookup") }
+        let view = lookup.view(translationID: "BSB", inPane: true)
+        XCTAssertEqual(view.translationId, "KJV")
+        XCTAssertEqual(view.readerTranslationId, "BSB")
+    }
+
+    func testHiddenPaneLeavesWordToSheet() {
+        let pane = PhoneStudyPane(defaults: defaults, aiEnabled: true)
+        pane.mode = .notes
+        let route = PhoneLexiconRoute(pane: pane, visible: false)
+        var presented = false
+        var left = false
+        route.open(.strongs("G26"), leaving: StudySheetExit { left = true }) { presented = true }
+        XCTAssertTrue(presented)
+        XCTAssertFalse(left)
+        XCTAssertEqual(pane.mode, .notes)
+        XCTAssertNil(pane.lexicon)
+    }
+
+    func testVerseWordReplacesPreviousLookupWithItsSenseAndGloss() throws {
+        let pane = PhoneStudyPane(defaults: defaults, aiEnabled: false)
+        pane.lookUp(.strongs("G26"))
+        pane.mode = .verse
+        let tag = LampVerseAnnotation(kind: "strongs", startOffset: 0, endOffset: 7, text: "created",
+                                      strongs: "H853,H01254", morphology: "V", gloss: "create", subKey: "H853,H1254a")
+        let word = try XCTUnwrap(PhoneVerseRequest.word(tag))
+        pane.lookUp(PhoneWordLookup(word: word))
+        XCTAssertEqual(pane.study.showing, .tool(.lexicon))
+        guard case .word(let lookup) = pane.lexicon else { return XCTFail("Missing Verse lookup") }
+        let view = lookup.view(translationID: "BSB", inPane: true)
+        XCTAssertTrue(view.inPane)
+        XCTAssertEqual(view.strongs, ["H1254"])
+        XCTAssertEqual(view.subKeys, ["H1254a"])
+        XCTAssertEqual(view.morphology, "V")
+        XCTAssertEqual(view.gloss, "create")
+    }
+
+    func testReaderSearchReleasesSheetAndKeepsLexiconAndQuery() throws {
+        let pane = PhoneStudyPane(defaults: defaults, aiEnabled: false)
+        let result = ModuleSearchResult(id: "1", moduleId: "strongs_hebrew", moduleName: "Hebrew",
+                                        moduleType: .dictionary, title: "אֱלֹהִים\u{200E} (H430)", snippet: "",
+                                        verseId: nil, rank: 0, strongsKey: "H430", bundledLexiconKey: "strongs")
+        let lookup = try XCTUnwrap(result.lexiconLookup(query: "god*"))
+        var left = false
+        PhoneLexiconRoute(pane: pane, visible: true).open(lookup, leaving: StudySheetExit { left = true }) {
+            XCTFail("Unexpected sheet")
+        }
+        XCTAssertTrue(left)
+        guard case .word(let shown) = pane.lexicon else { return XCTFail("Missing search result") }
+        let view = shown.view(translationID: "BSB", inPane: true)
+        XCTAssertEqual(view.word, "אֱלֹהִים")
+        XCTAssertEqual(view.restrictToLexicon, "strongs")
+        XCTAssertEqual(view.searchQuery, "god*")
+    }
+
+    func testNoteStrongsLinkKeepsItsKeyAndOriginalLanguageColour() {
+        let rendered = NoteContentRenderer.render("[John 1:1](lampbible://strongs/G3056)", fontSize: 16)
+        XCTAssertTrue(rendered.previewItems.isEmpty)
+        let attributes = rendered.attributedString.attributes(at: 0, effectiveRange: nil)
+        XCTAssertEqual(attributes[NoteContentRenderer.strongsKey] as? String, "G3056")
+        XCTAssertEqual(attributes[.foregroundColor] as? UIColor, .lampOriginalLanguage)
+    }
+
     func testRelaunchRestoresOnePaneIncludingChatAndBack() throws {
         let pane = PhoneStudyPane(defaults: defaults, aiEnabled: true)
         pane.mode = .notes
@@ -170,22 +271,24 @@ final class PhoneStudyPaneTests: XCTestCase {
         XCTAssertFalse(defaults.bool(forKey: "notesPanelVisible"))
     }
 
-    func testFollowInPlaceBackAndLexiconSheet() {
+    func testFollowInPlaceBackAndLexiconTool() {
         let pane = PhoneStudyPane(defaults: defaults, aiEnabled: false)
         pane.apply(.pin(village))
-        var sheet: DictionaryArticlePlace?
-        pane.follow(person, at: person.articlePlace, from: village.id) { sheet = $0 }
+        pane.follow(person, at: person.articlePlace, from: village.id)
         XCTAssertEqual(pane.study.showing, .pinned(person))
         XCTAssertEqual(pane.study.backSteps, [village])
-        XCTAssertNil(sheet)
-        pane.follow(greek, at: greek.articlePlace, from: person.id) { sheet = $0 }
-        XCTAssertEqual(sheet, greek.articlePlace)
-        XCTAssertEqual(pane.study.showing, .pinned(person))
+        pane.follow(greek, at: greek.articlePlace, from: person.id)
+        XCTAssertEqual(pane.mode, .lexicon)
+        guard case .entry(let id, let place) = pane.lexicon else { return XCTFail("Missing named entry") }
+        XCTAssertEqual(id, greek.id)
+        XCTAssertEqual(place, greek.articlePlace)
+        XCTAssertEqual(pane.study.pinned, person)
+        pane.mode = .pinned
         pane.apply(.back)
         XCTAssertEqual(pane.study.showing, .pinned(village))
         XCTAssertNil(pane.landing)
         XCTAssertTrue(pane.study.backSteps.isEmpty)
-        pane.follow(person, at: person.articlePlace, from: person.id) { _ in XCTFail("Stale link") }
+        pane.follow(person, at: person.articlePlace, from: person.id)
         XCTAssertEqual(pane.study.showing, .pinned(village))
     }
 
@@ -296,10 +399,9 @@ final class PhoneStudyPaneTests: XCTestCase {
         XCTAssertEqual(nav.currentPlace, .writing)
     }
 
-    func testPinnedWritingPreviewsStrongsAndNamedPassages() throws {
+    func testPinnedWritingPreviewsPassagesAndLeavesStrongsToLexicon() throws {
         let url = try XCTUnwrap(URL(string: "lampbible://strongs/G26"))
-        XCTAssertEqual(PhonePinnedWriting.previewItem(for: ModuleTextLink(url)),
-                       .strongs(index: 0, key: "G26", displayText: "G26"))
+        XCTAssertNil(PhonePinnedWriting.previewItem(for: ModuleTextLink(url)))
         let passage = ModuleTextLink.passage(reference: 43_011_001, endReference: 43_011_003, translationID: "BSB")
         let entry = try XCTUnwrap(PhonePinnedWriting.previewItem(for: passage))
         XCTAssertEqual(entry.translationId, "BSB")

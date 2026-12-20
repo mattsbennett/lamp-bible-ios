@@ -3,6 +3,49 @@ import LampCore
 import LampModuleKit
 import SwiftUI
 
+/// A search hit names the lexicon to stay in and the words to mark there.
+struct PhoneWordLookup: Identifiable {
+    let word: AnnotatedWord
+    var lexicon: String?
+    var query: String?
+    /// Commentary can count uses in a different translation from the reader's.
+    var sourceTranslationID: String?
+    let id = UUID()
+
+    static func strongs(_ key: String, translationID: String? = nil) -> Self {
+        Self(word: AnnotatedWord(text: "", strongs: [key], morphology: nil, isAnnotated: true),
+             sourceTranslationID: translationID)
+    }
+
+    @MainActor
+    func view(translationID: String, inPane: Bool = false, navigate: ((Int) -> Void)? = nil) -> LexiconSheetView {
+        LexiconSheetView(word: word.text, strongs: word.strongs, morphology: word.morphology,
+                         gloss: word.gloss, subKeys: word.subKeys, translationId: sourceTranslationID ?? translationID,
+                         onNavigateToVerse: navigate, readerTranslationId: sourceTranslationID == nil ? nil : translationID,
+                         restrictToLexicon: lexicon, searchQuery: query, inPane: inPane)
+    }
+}
+
+/// Only a visible reader pane takes over a lookup from its host.
+struct PhoneLexiconRoute {
+    private var pane: PhoneStudyPane?
+
+    init(pane: PhoneStudyPane? = nil, visible: Bool = false) {
+        self.pane = visible ? pane : nil
+    }
+
+    @MainActor
+    func open(_ lookup: PhoneWordLookup, leaving sheet: StudySheetExit? = nil, otherwise present: () -> Void) {
+        guard let pane else { return present() }
+        sheet?.dismiss()
+        pane.lookUp(lookup)
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var readerLexicon = PhoneLexiconRoute()
+}
+
 /// All phone readers share one pane.
 @MainActor @Observable
 final class PhoneStudyPane {
@@ -25,6 +68,12 @@ final class PhoneStudyPane {
     private(set) var study: LampStudyPane
     private(set) var aiEnabled: Bool
     private var aiChanges: AnyCancellable?
+    enum LexiconPage {
+        case word(PhoneWordLookup)
+        case entry(LampPinnedItem.ID, DictionaryArticlePlace)
+    }
+
+    private(set) var lexicon: LexiconPage?
     private(set) var landing: DictionaryArticlePlace?
     private(set) var reveal = 0
 
@@ -54,7 +103,8 @@ final class PhoneStudyPane {
         switch study.showing {
         case .tool(.notes): "Back to Notes"
         case .tool(.verse): "Back to Verse"
-        case .tool(.commentary), .tool(.lexicon): "Back to Commentary"
+        case .tool(.lexicon): "Back to Lexicon"
+        case .tool(.commentary): "Back to Commentary"
         case .pinned(let item): "Back to \(item.title)"
         }
     }
@@ -76,17 +126,25 @@ final class PhoneStudyPane {
             case .pinned: return .pinned
             case .tool(.notes): return .notes
             case .tool(.verse): return .verse
-            case .tool(.commentary), .tool(.lexicon): return .commentary
+            case .tool(.lexicon): return .lexicon
+            case .tool(.commentary): return .commentary
             }
         }
         set {
             switch newValue {
             case .notes: apply(.showTool(.notes))
             case .verse: apply(.showTool(.verse))
+            case .lexicon: apply(.showTool(.lexicon))
             case .commentary: apply(.showTool(.commentary))
             case .pinned: apply(.showPinned)
             }
         }
+    }
+
+    func lookUp(_ lookup: PhoneWordLookup) {
+        NotificationCenter.default.post(name: .lampLookedUpWordDismissed, object: nil)
+        lexicon = .word(lookup)
+        mode = .lexicon
     }
 
     func apply(_ action: LampStudyPane.Action, landing place: DictionaryArticlePlace? = nil) {
@@ -146,12 +204,15 @@ final class PhoneStudyPane {
         }
     }
 
-    /// A lexicon link keeps its own sheet even when tapped in the pin.
-    func follow(_ item: LampPinnedItem, at place: DictionaryArticlePlace, from origin: LampPinnedItem.ID,
-                showLexicon: (DictionaryArticlePlace) -> Void) {
+    /// A named lexicon entry keeps its exact address and leaves the pin's Back steps alone.
+    func follow(_ item: LampPinnedItem, at place: DictionaryArticlePlace, from origin: LampPinnedItem.ID) {
         guard !study.isChatOpen, mode == .pinned, study.pinned?.id == origin else { return }
-        if item.kind == .lexiconEntry { showLexicon(place) }
-        else { apply(.follow(item), landing: place) }
+        if item.kind == .lexiconEntry {
+            lexicon = .entry(item.id, place)
+            mode = .lexicon
+        } else {
+            apply(.follow(item), landing: place)
+        }
     }
 }
 
@@ -354,6 +415,7 @@ private struct StudyToolChoices: View {
 
     var body: some View {
         choice("Verse", selected: pane.mode == .verse) { pane.mode = .verse }
+        choice("Lexicon", selected: pane.mode == .lexicon) { pane.mode = .lexicon }
         Divider()
         if notes.isEmpty {
             choice("Notes", selected: pane.mode == .notes) { pane.mode = .notes }
@@ -562,8 +624,6 @@ struct PhonePinnedWriting: View {
 
     static func previewItem(for link: ModuleTextLink) -> PreviewItem? {
         switch link {
-        case .strongs(let key):
-            return .strongs(index: 0, key: key, displayText: key)
         case .passage(let verse, let end, let translation):
             let label = LampBibleReferenceFormatter.describeRange(from: verse, to: end ?? verse)
             return .verse(index: 0, verseId: verse, endVerseId: end, displayText: label, translationId: translation)
@@ -581,6 +641,8 @@ struct PhonePinnedWriting: View {
             return
         }
         switch link {
+        case .strongs(let key):
+            pane.lookUp(.strongs(key, translationID: translationID))
         case .writing(let id):
             followTask = Task {
                 guard let next = await LinkedWriting.load(id: id), !Task.isCancelled,
@@ -589,7 +651,7 @@ struct PhonePinnedWriting: View {
             }
         case .dictionaryPlace(let link):
             places.openDictionary(link, url: url, user: .shared, follow: { next, place in
-                pane.follow(next, at: place, from: item.id) { lexicon = $0 }
+                pane.follow(next, at: place, from: item.id)
             }, local: { lexicon = $0 }, web: { openURL($0) })
         default:
             openURL(url)

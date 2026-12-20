@@ -52,12 +52,13 @@ struct DictionaryArticleSheet: View {
     var onTitle: ((String) -> Void)?
     var opensBooksInSheet = false
     var pinned: LampPinnedItem?
+    var lexiconID: LampPinnedItem.ID?
     var text = LampToolText.current
 
     @Environment(AppNavigator.self) private var navigator: AppNavigator?
     @Environment(\.leaveStudySheet) private var leaveStudySheet
     @Environment(\.studyNavigator) private var studyNavigator
-    @State private var linkedLexicon: DictionaryArticlePlace?
+    @Environment(\.readerLexicon) private var readerLexicon
     @State private var revision = 0
 
     private struct Lookup: Identifiable {
@@ -76,7 +77,7 @@ struct DictionaryArticleSheet: View {
     @State private var commentary: CommentaryLinkPage?
     @State private var alert: BookPlaceAlert?
     @State private var places = ModulePlaceOpener()
-    private var inline: Bool { screenNavigator != nil || pinned != nil }
+    private var inline: Bool { screenNavigator != nil || pinned != nil || lexiconID != nil }
 
     var body: some View {
         ZStack {
@@ -98,14 +99,11 @@ struct DictionaryArticleSheet: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { notice in
-            if pinned != nil && DictionariesView.shouldRefresh(for: notice) {
+            if (pinned != nil || lexiconID != nil) && DictionariesView.shouldRefresh(for: notice) {
                 places.cancel()
                 revision &+= 1
             }
         }
-        .dictionaryArticleSheet($linkedLexicon, translationID: translationID,
-                                readerTranslationID: readerTranslationID, onNavigateToVerse: onNavigateToVerse)
-        .environment(\.leaveStudySheet, leaveStudySheet ?? StudySheetExit { linkedLexicon = nil })
         .sheet(item: $preview) { _ in
             PreviewSheet(
                 state: $preview, translationId: translationID,
@@ -161,7 +159,7 @@ struct DictionaryArticleSheet: View {
         DictionaryArticlePageView(
             place: place, text: text, translationID: translationID, navigate: navigate,
             onOpen: open, others: others, sources: sources, onTitle: onTitle,
-            actions: articleActions, expectedID: pinned?.id, closeSheet: inline ? nil : { dismiss() },
+            actions: articleActions, expectedID: pinned?.id ?? lexiconID, closeSheet: inline ? nil : { dismiss() },
             back: path.isEmpty ? nil : { _ = path.popLast() }
         ) { entry in
             places.cancel()
@@ -173,7 +171,7 @@ struct DictionaryArticleSheet: View {
     }
 
     private var articleActions: StudyArticleActions? {
-        guard pinned == nil else { return nil }
+        guard pinned == nil, lexiconID == nil else { return nil }
         if let screenNavigator { return StudyArticleActions(navigator: screenNavigator, exit: nil) }
         guard let target = studyNavigator ?? navigator, studyNavigator != nil || target.currentPlace == .reader else {
             return nil
@@ -187,7 +185,7 @@ struct DictionaryArticleSheet: View {
     private var follow: ((LampPinnedItem, DictionaryArticlePlace) -> Void)? {
         guard let pinned else { return nil }
         return { item, place in
-            PhoneStudyPane.shared.follow(item, at: place, from: pinned.id) { linkedLexicon = $0 }
+            PhoneStudyPane.shared.follow(item, at: place, from: pinned.id)
         }
     }
 
@@ -223,7 +221,11 @@ struct DictionaryArticleSheet: View {
                 preview = PreviewSheetState(currentItem: item, allItems: [item])
             }
         case .strongs(let key):
-            lookup = Lookup(key: key)
+            let exit = StudySheetExit {
+                if !inline { dismiss() }
+                leaveStudySheet?.dismiss()
+            }
+            readerLexicon.open(.strongs(key, translationID: translationID), leaving: exit) { lookup = Lookup(key: key) }
         case .bookPlace(let place):
             places.books.open(place) { opening in
                 guard origin == path else { return }

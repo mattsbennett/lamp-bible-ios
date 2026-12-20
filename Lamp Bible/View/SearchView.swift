@@ -320,6 +320,26 @@ enum SearchBookRange {
     }
 }
 
+extension ModuleSearchResult {
+    /// An entry found through its senses can still belong to a Bible dictionary.
+    func isLexiconHit(in modules: [SearchableModule]) -> Bool {
+        if bundledLexiconKey != nil { return true }
+        let source = modules.first { $0.type == .dictionary && !$0.isBundled && LampExactID.same($0.id, moduleId) }
+        return source.map { !$0.isHeadwordDictionary } ?? (strongsKey.flatMap(LampStrongsKey.typedKey) != nil)
+    }
+
+    func lexiconLookup(query: String) -> PhoneWordLookup? {
+        guard let strongsKey else { return nil }
+        // A Hebrew title puts a left-to-right mark before its key.
+        let word = title.replacingOccurrences(of: "\u{200E}", with: "")
+            .components(separatedBy: " (").first ?? title
+        return PhoneWordLookup(
+            word: AnnotatedWord(text: word, strongs: [strongsKey], morphology: nil, isAnnotated: true),
+            lexicon: bundledLexiconKey ?? "user-\(moduleId)", query: query
+        )
+    }
+}
+
 struct SearchView: View {
     // Optional bindings for sheet presentation mode
     var isPresentedBinding: Binding<Bool>?
@@ -524,7 +544,8 @@ struct SearchView: View {
 
     // Module result sheets
     @State private var selectedArticle: DictionaryArticlePlace?
-    @State private var selectedLexiconEntry: ModuleSearchResult? = nil
+    @Environment(\.readerLexicon) private var readerLexicon
+    @State private var selectedLexiconEntry: PhoneWordLookup?
     @State private var selectedDevotional: ModuleSearchResult? = nil
     @State private var selectedNote: ModuleSearchResult? = nil
     @State private var selectedCommentary: ModuleSearchResult? = nil
@@ -1644,20 +1665,8 @@ struct SearchView: View {
             let reader = resultsReader(shown: nil)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { reader.open(verse) }
         }
-        .sheet(item: $selectedLexiconEntry) { result in
-            if let strongsKey = result.strongsKey {
-                LexiconSheetView(
-                    // A Hebrew title puts a left-to-right mark before its key,
-                    // which would keep " (" from matching.
-                    word: result.title.replacingOccurrences(of: "\u{200E}", with: "")
-                        .components(separatedBy: " (").first ?? result.title,
-                    strongs: [strongsKey],
-                    morphology: nil,
-                    translationId: translationId,
-                    restrictToLexicon: result.bundledLexiconKey ?? "user-\(result.moduleId)",
-                    searchQuery: currentSearchText
-                )
-            }
+        .sheet(item: $selectedLexiconEntry) { lookup in
+            lookup.view(translationID: translationId)
         }
         .sheet(item: $selectedDevotional) { result in
             DevotionalEntrySheet(moduleId: result.moduleId, entryId: result.id, searchQuery: currentSearchText)
@@ -1778,8 +1787,12 @@ struct SearchView: View {
         case .dictionary:
             if let place = result.articlePlace {
                 selectedArticle = place
-            } else {
-                selectedLexiconEntry = result
+            } else if let lookup = result.lexiconLookup(query: currentSearchText) {
+                if result.isLexiconHit(in: availableModules) {
+                    readerLexicon.open(lookup, leaving: StudySheetExit(dismissView)) { selectedLexiconEntry = lookup }
+                } else {
+                    selectedLexiconEntry = lookup
+                }
             }
         case .devotional:
             selectedDevotional = result
@@ -3630,6 +3643,13 @@ struct CommentaryEntrySheet: View {
     // Sheet state for interactive references
     @State private var previewState: PreviewSheetState? = nil
     @State private var strongsKey: String? = nil
+    @Environment(\.readerLexicon) private var readerLexicon
+    @Environment(\.leaveStudySheet) private var leaveStudySheet
+
+    private func openStrongs(_ key: String) {
+        readerLexicon.open(.strongs(key, translationID: translationId), leaving: leaveStudySheet) { strongsKey = key }
+    }
+
     @State private var footnoteItem: CommentaryFootnote? = nil
 
     private let scrollCoordinateSpaceName = "commentaryScroll"
@@ -3717,9 +3737,7 @@ struct CommentaryEntrySheet: View {
                                         let item = PreviewItem.verse(index: 0, verseId: sv, endVerseId: ev, displayText: displayText)
                                         previewState = PreviewSheetState(currentItem: item, allItems: [item])
                                     },
-                                    onStrongsTap: { key in
-                                        strongsKey = key
-                                    },
+                                    onStrongsTap: openStrongs,
                                     onFootnoteTap: { _, footnote in
                                         footnoteItem = footnote
                                     },
@@ -3863,7 +3881,7 @@ struct CommentaryEntrySheet: View {
                             },
                             onStrongsTap: { key in
                                 footnoteItem = nil
-                                strongsKey = key
+                                openStrongs(key)
                             }
                         )
                     }

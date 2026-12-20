@@ -435,6 +435,19 @@ final class DictionaryReadsTests: XCTestCase {
         XCTAssertEqual(module.id, "study")
     }
 
+    func testPaneLexiconExcludesHeadwordSensesFromLookupAndSearch() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        try await convert(store)
+        let modules = ModuleSearch(database: store).getSearchableModules()
+        let result = ModuleSearchResult(id: "1", moduleId: "terms", moduleName: "Terms", moduleType: .dictionary,
+                                        title: "Light (light)", snippet: "", verseId: nil, rank: 0, strongsKey: "light")
+        XCTAssertTrue(modules.contains { $0.id == "terms" && $0.isHeadwordDictionary })
+        XCTAssertFalse(result.isLexiconHit(in: modules))
+        XCTAssertTrue(LexiconLookup.allEntries(for: "light", database: store).contains { $0.lexiconKey == "user-terms" })
+        XCTAssertFalse(LexiconLookup.allEntries(for: "light", database: store, lexiconsOnly: true)
+            .contains { $0.lexiconKey == "user-terms" })
+    }
+
     @MainActor func testLexiconAndStrongsDefinitionLoadOffMain() async throws {
         let store = try UserModulesFixture.settled(in: self)
         try await convert(store)

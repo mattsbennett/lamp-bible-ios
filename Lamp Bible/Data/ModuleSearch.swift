@@ -180,14 +180,17 @@ struct SearchableModule: Identifiable {
     let isBundled: Bool
     let seriesAbbrev: String?  // For commentaries - series abbreviation (e.g., "MHCC")
     let seriesFull: String?    // For commentaries - full series name
+    let isHeadwordDictionary: Bool
 
-    init(id: String, name: String, type: ModuleType, isBundled: Bool, seriesAbbrev: String? = nil, seriesFull: String? = nil) {
+    init(id: String, name: String, type: ModuleType, isBundled: Bool, seriesAbbrev: String? = nil,
+         seriesFull: String? = nil, isHeadwordDictionary: Bool = false) {
         self.id = id
         self.name = name
         self.type = type
         self.isBundled = isBundled
         self.seriesAbbrev = seriesAbbrev
         self.seriesFull = seriesFull
+        self.isHeadwordDictionary = isHeadwordDictionary
     }
 }
 
@@ -296,7 +299,8 @@ class ModuleSearch {
                         name: module.name,
                         type: module.type,
                         isBundled: false,
-                        seriesAbbrev: series
+                        seriesAbbrev: series,
+                        isHeadwordDictionary: LampDictionaryKeyType.isHeadword(module.keyType)
                     ))
                 } else {
                     modules.append(SearchableModule(id: module.id, name: module.name, type: module.type, isBundled: false))

@@ -16,7 +16,6 @@ final class PhoneVerseSource {
     var selected: Int?
     private var readingLine: Int?
     var showStrongsHints = false
-    var word: AnnotatedWord?
     var destination: Int?
 
     func clearSelection() {

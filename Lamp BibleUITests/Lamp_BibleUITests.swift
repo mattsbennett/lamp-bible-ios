@@ -70,6 +70,34 @@ final class Lamp_BibleUITests: XCTestCase {
 
     #if DEBUG && targetEnvironment(simulator)
     @MainActor
+    func testReaderWordOpensLexiconInPane() {
+        let study = StudyReaderUI()
+        study.launchWithWords()
+        study.tapReaderWord("H430")
+        study.checkLexiconPane("H430")
+        study.tapReaderWord("H7225")
+        study.checkLexiconPane("H7225")
+        XCTAssertTrue(study.app.staticTexts["lamp.lexicon.key.H430"].firstMatch.waitForNonExistence(timeout: 6))
+    }
+
+    @MainActor
+    func testReaderWordOpensSheetWithToolsHidden() {
+        let study = StudyReaderUI()
+        study.launchWithWords()
+        study.hideToolsAndOpenWord()
+    }
+
+    @MainActor
+    func testVerseWordOpensLexiconInPane() {
+        let study = StudyReaderUI()
+        study.openVerseMenu()
+        XCTAssertTrue(study.app.buttons["Lexicon"].firstMatch.exists)
+        study.chooseVerse()
+        study.tap("lamp.verse.word.0")
+        study.checkLexiconPane("H7225")
+    }
+
+    @MainActor
     func testReaderToolsOpensVerseWithAIOff() {
         let study = StudyReaderUI()
         study.openVerseMenu()
@@ -341,13 +369,64 @@ struct StudyReaderUI {
         button.tap()
     }
 
-    func openVerseMenu() {
-        app.launchArguments.append("-lamp-verse-fixture")
+    func launchWithWords() {
+        app.launchArguments += ["-lamp-verse-fixture", "-lamp-word-targets"]
         launch()
+        resizeTools(to: 0.48)
+    }
+
+    func tapReaderWord(_ key: String) {
+        let probe = app.descendants(matching: .any)["lamp.reader.wordFrames"].firstMatch
+        let deadline = Date().addingTimeInterval(12)
+        var previous: CGRect?
+        repeat {
+            let value = probe.exists ? probe.value as? String : nil
+            let frames = value.flatMap { try? JSONDecoder().decode([String: CGRect].self, from: Data($0.utf8)) }
+            if let frame = frames?[key], frame == previous {
+                app.coordinate(withNormalizedOffset: .zero)
+                    .withOffset(CGVector(dx: frame.midX, dy: frame.midY)).tap()
+                return
+            }
+            previous = frames?[key]
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        } while Date() < deadline
+        XCTFail("No stable visible frame for reader word \(key)")
+    }
+
+    func checkLexiconPane(_ key: String) {
+        let tools = app.buttons["lamp.study.tools"].firstMatch
+        XCTAssertTrue(tools.waitForExistence(timeout: 10), "Missing lexicon pane for \(key)")
+        XCTAssertTrue(app.staticTexts["lamp.lexicon.key.\(key)"].firstMatch.wait(for: \.isHittable, toEqual: true, timeout: 12),
+                      "Missing lexicon pane for \(key)")
+        XCTAssertEqual(tools.value as? String, "Lexicon")
+        XCTAssertFalse(app.buttons["lamp.lexicon.close"].exists)
+        XCTAssertTrue(pinned.isHittable)
+        XCTAssertEqual(pinned.label, "ἀγάπη")
+    }
+
+    func hideToolsAndOpenWord() {
+        openMore()
+        tap("Hide Tools")
+        XCTAssertTrue(pinned.waitForNonExistence(timeout: 8))
+        tapReaderWord("H430")
+        XCTAssertTrue(app.buttons["lamp.lexicon.close"].firstMatch.wait(for: \.isHittable, toEqual: true, timeout: 10),
+                      "Missing lexicon sheet for H430")
+        XCTAssertTrue(app.staticTexts["lamp.lexicon.key.H430"].firstMatch.wait(for: \.isHittable, toEqual: true, timeout: 12),
+                      "Missing lexicon sheet for H430")
+        XCTAssertFalse(app.buttons["lamp.study.tools"].exists)
+    }
+
+    private func resizeTools(to fraction: CGFloat) {
         let divider = app.descendants(matching: .any)["Panel divider"].firstMatch
         XCTAssertTrue(divider.waitForExistence(timeout: 8))
         divider.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).press(
-            forDuration: 0.15, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25)))
+            forDuration: 0.15, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: fraction)))
+    }
+
+    func openVerseMenu() {
+        app.launchArguments.append("-lamp-verse-fixture")
+        launch()
+        resizeTools(to: 0.25)
         tap("lamp.study.tools")
         XCTAssertTrue(app.buttons["Verse"].firstMatch.waitForExistence(timeout: 6))
     }

@@ -1937,6 +1937,7 @@ struct NoteSectionCell: View {
     let onNavigateToVerse: ((Int) -> Void)?
     let onNavigateToVerseId: ((Int) -> Void)?
     let onDictionary: (DictionaryArticlePlace) -> Void
+    let onStrongs: (String) -> Void
     let onEditVerseRange: ((Int) -> Void)?  // (sectionIndex)
     let onShowFootnotePicker: ((Int, Int?) -> Void)?  // (sectionIndex, cursorPosition?)
     let onEditFootnote: ((Int, UserNotesFootnote) -> Void)?  // (sectionIndex, footnote)
@@ -1987,7 +1988,7 @@ struct NoteSectionCell: View {
                     onPlainTap: onOpenEditor.map { open in
                         { point in open(CGPoint(x: point.x + Self.textInset.leading, y: point.y + Self.textInset.top)) }
                     },
-                    media: media, onDictionary: onDictionary
+                    media: media, onDictionary: onDictionary, onStrongs: onStrongs
                 )
                 .frame(maxWidth: .infinity, alignment: .topLeading)
                 .padding(Self.textInset)
@@ -2065,7 +2066,7 @@ struct NoteSectionCell: View {
                             content: footnote.content.plainText,
                             fontSize: Int(Double(fontSize) * 0.9),
                             translationId: translationId,
-                            onNavigateToVerse: onNavigateToVerse, onDictionary: onDictionary
+                            onNavigateToVerse: onNavigateToVerse, onDictionary: onDictionary, onStrongs: onStrongs
                         )
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -2083,7 +2084,7 @@ struct NoteSectionCell: View {
 }
 
 enum ToolPanelMode {
-    case notes, commentary, verse, pinned
+    case notes, commentary, verse, lexicon, pinned
 
     var linksScroll: Bool { self == .notes || self == .commentary }
 }
@@ -2118,6 +2119,7 @@ struct ToolPanelView: View {
     // Resolve the saved translation against the installed editions off main.
     @State private var savedTranslation: String?
     @State private var settingsRevision = 0
+    @State private var lexiconRevision = 0
     private var panelTranslation: String {
         savedTranslation ?? readerTranslationId ?? UserSettings().readerTranslationId
     }
@@ -2242,7 +2244,6 @@ struct ToolPanelView: View {
     @State private var seriesFailed = false
     @State private var failedCommentaryRequest: CommentaryPanelRequest?
     @AppStorage("selectedCommentarySeries") private var selectedCommentarySeries: String = ""
-    @State private var commentaryStrongsKey: String? = nil
     @State private var commentaryPreviewState: PreviewSheetState? = nil
     @State private var commentaryFootnote: CommentaryFootnote? = nil
     /// The note sheet a commentary link in the panel opened.
@@ -2309,6 +2310,7 @@ struct ToolPanelView: View {
         case .pinned: pane.study.pinned?.title ?? "Pin"
         case .commentary: selectedCommentarySeries.isEmpty ? "Commentary" : selectedCommentarySeries
         case .verse: "Verse"
+        case .lexicon: "Lexicon"
         case .notes: notesModules.first(where: { LampExactID.same($0.id, notesModuleId) })?.name ?? "Notes"
         }
     }
@@ -2362,6 +2364,7 @@ struct ToolPanelView: View {
             .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { notification in
                 let changed = LibraryModulesChange.types(in: notification)
                 if changed.contains(.commentary) { commentaryRevision &+= 1 }
+                if DictionariesView.shouldRefresh(for: notification) { lexiconRevision &+= 1 }
                 guard changed.contains(.notes) else { return }
                 // The module in use may be the one deleted: the picker moves
                 // to one still here, and that module's notes load.
@@ -2447,16 +2450,41 @@ struct ToolPanelView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
+    private var lexiconContent: some View {
+        VStack(spacing: 0) {
+            switch pane.lexicon {
+            case .word(let lookup):
+                lookup.view(translationID: readerTranslationId ?? panelTranslation, inPane: true, navigate: onNavigateToVerse)
+                    .id(lookup.id)
+                    .id(lexiconRevision)
+            case .entry(let id, let place):
+                DictionaryArticleSheet(root: .article(place), translationID: panelTranslation,
+                                       readerTranslationID: readerTranslationId, onNavigateToVerse: onNavigateToVerse,
+                                       lexiconID: id, text: toolText)
+                    .id(place)
+            case nil:
+                Text("Tap a word in the reader to see its lexicon entry.")
+                    .font(toolText.font()).foregroundStyle(.secondary).padding()
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .contentMargins(.top, 0, for: .scrollContent)
+        .padding(.top, hideHeader ? sharedHeaderHeight + windowSafeArea.top : 0)
+        .padding(.bottom, bottomObscuredHeight)
+    }
+
     private var coveredPanel: some View {
         ZStack(alignment: .top) {
             // Content layer
             VStack(spacing: 0) {
                 if panelMode == .pinned, let item = pane.study.pinned {
                     pinnedContent(item)
+                } else if panelMode == .lexicon {
+                    lexiconContent
                 } else if panelMode == .verse {
                     PhoneVerseTool(
                         source: verseSource, visible: book * 1_000_000 + chapter * 1_000 + currentVerse,
-                        text: toolText, openWord: { verseSource.word = $0 },
+                        text: toolText, openWord: { pane.lookUp(PhoneWordLookup(word: $0)) },
                         openPassage: { verseSource.destination = $0 }
                     )
                 } else if panelMode == .notes {
@@ -3162,26 +3190,6 @@ struct ToolPanelView: View {
             await loadCommentaryContent(currentCommentaryNumbering == nil ? nil : commentaryRequest)
         }
         .task(id: commentaryFrontMatterEntryRequest) { await loadCommentaryFrontMatterEntry(commentaryFrontMatterEntryRequest) }
-        .sheet(item: Binding(
-            get: { commentaryStrongsKey.map { CommentaryStrongsSheetItem(key: $0) } },
-            set: { commentaryStrongsKey = $0?.key }
-        )) { item in
-            LexiconSheetView(
-                word: "",
-                strongs: [item.key],
-                morphology: nil,
-                translationId: panelTranslation,
-                onNavigateToVerse: { verseId in
-                    commentaryStrongsKey = nil
-                    onNavigateToVerse?(verseId)
-                },
-                // An analysis's verse opens in this window's reader.
-                readerTranslationId: readerTranslationId
-            )
-            .presentationDetents([.fraction(0.325), .medium, .large])
-            .presentationDragIndicator(.visible)
-            .presentationContentInteraction(.scrolls)
-        }
         .sheet(item: $commentaryPreviewState) { _ in
             PreviewSheet(
                 state: $commentaryPreviewState,
@@ -3231,7 +3239,7 @@ struct ToolPanelView: View {
                         openCommentaryReference(sv: sv, ev: ev, at: nil)
                     },
                     onStrongsTap: { strongsKey in
-                        commentaryStrongsKey = strongsKey
+                        pane.lookUp(.strongs(strongsKey, translationID: panelTranslation))
                     },
                     onFootnoteTap: { _, footnote in
                         commentaryFootnote = footnote
@@ -3792,7 +3800,7 @@ struct ToolPanelView: View {
                         },
                         onStrongsTap: { strongsKey in
                             commentaryFootnote = nil
-                            commentaryStrongsKey = strongsKey
+                            pane.lookUp(.strongs(strongsKey, translationID: panelTranslation))
                         }
                     )
                 }
@@ -4145,6 +4153,10 @@ struct ToolPanelView: View {
             onDictionary: { place in
                 if isMaximized { maximizedArticle = place }
                 else { noteArticle = place }
+            },
+            onStrongs: { key in
+                isMaximized = false
+                pane.lookUp(.strongs(key, translationID: panelTranslation))
             },
             onEditVerseRange: { sectionIndex in
                 if sectionIndex < sections.count && !sections[sectionIndex].isGeneral {
@@ -5279,6 +5291,7 @@ private let NoteTappableIndexKey = NSAttributedString.Key("noteTappableIndex")
 /// Renders note content to NSAttributedString with tappable verse references and styled footnotes
 struct NoteContentRenderer {
     static let dictionaryKey = NSAttributedString.Key("noteDictionaryPlace")
+    static let strongsKey = NSAttributedString.Key("noteStrongs")
 
     struct RenderResult {
         let attributedString: NSAttributedString
@@ -5315,12 +5328,19 @@ struct NoteContentRenderer {
         let text = rendered.text
         let plain = text.string
         let whole = NSRange(location: 0, length: text.length)
-        var dictionaryRanges: [NSRange] = []
+        var linkRanges: [NSRange] = []
         text.enumerateAttribute(.link, in: whole) { value, range, _ in
-            guard let url = value as? URL, case .dictionaryPlace(let link) = ModuleTextLink(url),
-                  let place = DictionaryArticlePlace(link) else { return }
-            dictionaryRanges.append(range)
-            text.addAttribute(dictionaryKey, value: place, range: range)
+            guard let url = value as? URL else { return }
+            switch ModuleTextLink(url) {
+            case .dictionaryPlace(let link):
+                guard let place = DictionaryArticlePlace(link) else { return }
+                text.addAttribute(dictionaryKey, value: place, range: range)
+            case .strongs(let key):
+                text.addAttribute(strongsKey, value: key, range: range)
+                text.addAttribute(.foregroundColor, value: UIColor.lampOriginalLanguage, range: range)
+            default: return
+            }
+            linkRanges.append(range)
         }
         text.removeAttribute(.link, range: whole)
 
@@ -5331,7 +5351,7 @@ struct NoteContentRenderer {
         }
         for ref in VerseReferenceParser.shared.parse(plain) {
             let range = NSRange(ref.range, in: plain)
-            guard !dictionaryRanges.contains(where: { NSIntersectionRange($0, range).length > 0 }),
+            guard !linkRanges.contains(where: { NSIntersectionRange($0, range).length > 0 }),
                   !tappables.contains(where: { NSIntersectionRange($0.range, range).length > 0 }) else { continue }
             tappables.append(Tappable(range: range, verseId: ref.verseId, endVerseId: ref.endVerseId,
                                       displayText: ref.displayText, shown: ref.displayText))
@@ -5397,6 +5417,7 @@ struct NoteContentRenderer {
 private class TappableNoteTextView: UITextView {
     var onTappableIndexTap: ((Int) -> Void)?
     var onDictionary: ((DictionaryArticlePlace) -> Void)?
+    var onStrongs: ((String) -> Void)?
     var onPlainTap: ((CGPoint) -> Void)?
 
     // Use TextKit 1 for reliable character index calculation
@@ -5442,6 +5463,8 @@ private class TappableNoteTextView: UITextView {
         let attributes = textKit1TextStorage.attributes(at: characterIndex, effectiveRange: nil)
         if let place = attributes[NoteContentRenderer.dictionaryKey] as? DictionaryArticlePlace {
             onDictionary?(place)
+        } else if let key = attributes[NoteContentRenderer.strongsKey] as? String {
+            onStrongs?(key)
         } else if let tappableIndex = attributes[NoteTappableIndexKey] as? Int {
             onTappableIndexTap?(tappableIndex)
         } else {
@@ -5462,6 +5485,7 @@ private struct NoteContentTextViewRepresentable: UIViewRepresentable {
     let fontSize: CGFloat
     let rendered: NoteContentRenderer.RenderResult
     let onDictionary: (DictionaryArticlePlace) -> Void
+    let onStrongs: (String) -> Void
     /// Off where a tap means something to the view around it, as on a note
     /// section that opens in the editor when tapped.
     var interactive: Bool = true
@@ -5488,6 +5512,7 @@ private struct NoteContentTextViewRepresentable: UIViewRepresentable {
     func updateUIView(_ textView: TappableNoteTextView, context: Context) {
         textView.onTappableIndexTap = onTap
         textView.onDictionary = onDictionary
+        textView.onStrongs = onStrongs
         textView.onPlainTap = onPlainTap
         textView.isUserInteractionEnabled = interactive
 
@@ -5545,6 +5570,7 @@ struct InteractiveNoteContentView: View {
     /// Where the note's pictures are on this device, by id.
     var media: NotePictureMap = [:]
     let onDictionary: (DictionaryArticlePlace) -> Void
+    let onStrongs: (String) -> Void
 
     @State private var previewState: PreviewSheetState? = nil
 
@@ -5554,7 +5580,7 @@ struct InteractiveNoteContentView: View {
             content: content,
             fontSize: CGFloat(fontSize),
             rendered: rendered,
-            onDictionary: onDictionary,
+            onDictionary: onDictionary, onStrongs: onStrongs,
             interactive: interactive,
             onPlainTap: onPlainTap,
             onTap: { index in

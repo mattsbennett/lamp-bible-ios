@@ -150,6 +150,7 @@ struct SplitReaderView: View {
         switch pane.mode {
         case .pinned: return pane.study.pinned?.title ?? "Pin"
         case .verse: return "Verse"
+        case .lexicon: return "Lexicon"
         case .notes:
             return "Notes"
         case .commentary:
@@ -169,6 +170,10 @@ struct SplitReaderView: View {
         // each change, which reloaded the chapter at its top.
         splitView
         .environment(\.studyNavigator, navigator ?? localStudy)
+        .environment(\.readerLexicon, PhoneLexiconRoute(pane: pane, visible: notesPanelVisible))
+        .onChange(of: notesPanelVisible && pane.mode == .lexicon && !pane.study.isChatOpen) { _, showing in
+            if !showing { NotificationCenter.default.post(name: .lampLookedUpWordDismissed, object: nil) }
+        }
         .environment(\.leaveStudySheet, nil)
         // A passage pushed inside a full-screen book owns its own stack.
         // Keep the pin’s destinations local there so Back returns to this passage.

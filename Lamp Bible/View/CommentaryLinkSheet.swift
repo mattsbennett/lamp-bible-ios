@@ -93,6 +93,13 @@ struct CommentaryLinkSheet: View {
     @State private var path: [CommentaryLinkPage] = []
     @State private var preview: PreviewSheetState?
     @State private var strongsKey: String?
+    @Environment(\.readerLexicon) private var readerLexicon
+
+    private func openStrongs(_ key: String) {
+        let exit = leaveStudySheet ?? StudySheetExit { dismiss() }
+        readerLexicon.open(.strongs(key, translationID: translationID), leaving: exit) { strongsKey = key }
+    }
+
     @State private var footnote: CommentaryFootnote?
     @State private var places = ModulePlaceOpener()
     @State private var articlePlace: DictionaryArticlePlace?
@@ -163,7 +170,7 @@ struct CommentaryLinkSheet: View {
                 preview = CommentaryLinkOpening.passagePreview(sv, through: ev)
             } onStrongs: { key in
                 self.footnote = nil
-                strongsKey = key
+                openStrongs(key)
             }
         }
         // As the library opens a book: full screen, so pulling a section's
@@ -187,7 +194,7 @@ struct CommentaryLinkSheet: View {
                     readerTranslationID: arrowTranslationID,
                     onOpenInReader: onNavigateToVerse == nil ? nil : { openInReader(note.note, at: $0) },
                     onPreview: { preview = $0 },
-                    onStrongs: { strongsKey = $0 },
+                    onStrongs: openStrongs,
                     onFootnote: { footnote = $0 },
                     onCommentaryPlace: open,
                     onBookPlace: openBook,
@@ -200,7 +207,7 @@ struct CommentaryLinkSheet: View {
                     text: text,
                     onOpen: { path.append(.frontMatter($0)) },
                     onPreview: { preview = $0 },
-                    onStrongs: { strongsKey = $0 },
+                    onStrongs: openStrongs,
                     onCommentaryPlace: open,
                     onBookPlace: openBook,
                     dictionaryLanding: dictionaryLanding,

@@ -130,6 +130,13 @@ class CompactBackgroundLayoutManager: NSLayoutManager {
 /// The trim is computed dynamically per-rect from the paragraph style's lineSpacing so that
 /// body text (which has lineSpacing) gets trimmed while headings (which don't) keep full height.
 class CompactSelectionTextView: UITextView {
+    #if DEBUG && targetEnvironment(simulator)
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        StudyUITestLibrary.current?.exposeWords(in: self)
+    }
+    #endif
+
 
     /// Copies the words without the footnote and cross-reference markers
     /// drawn among them; a selection holding none copies as UIKit does.
@@ -1541,8 +1548,8 @@ struct ChapterTextView: UIViewRepresentable {
 
             // Check if tapped on a Strong's annotated word
             if let annotatedWord = attributes[.strongsWord] as? AnnotatedWord {
-                markLookedUpWord(wholeWord(annotatedWord, around: wordRange, in: textView.attributedText))
                 parent.onShowStrongs(annotatedWord)
+                markLookedUpWord(wholeWord(annotatedWord, around: wordRange, in: textView.attributedText))
                 return
             }
 
@@ -2027,7 +2034,7 @@ enum VerseTextOffsets {
 
 // Custom attribute keys for verse IDs and Strong's annotations
 extension Notification.Name {
-    /// The lexicon sheet for a tapped word closed: the word's mark goes.
+    /// The marked word or note is no longer showing.
     static let lampLookedUpWordDismissed = Notification.Name("LampLookedUpWordDismissed")
 }
 
@@ -2152,6 +2159,8 @@ struct ReaderView: View {
     @State private var isScrolling: Bool = false // True during drag AND deceleration
 
     @Bindable var verseSource: PhoneVerseSource
+    @Environment(\.readerLexicon) private var readerLexicon
+    @State private var sheetWord: PhoneWordLookup?
     @Binding var toolbarsHidden: Bool  // Hide/show toolbars on tap
     @State private var toolbarMode: BottomToolbarMode = .search
     @State private var plansWithReadings: [PlanWithReadings] = []  // Plans with their readings for plan mode
@@ -3635,7 +3644,8 @@ struct ReaderView: View {
                                     onVerseAction?(verse.verse, .addNote)
                                 },
                                 onShowStrongs: { (annotatedWord: AnnotatedWord) -> Void in
-                                    verseSource.word = annotatedWord
+                                    let lookup = PhoneWordLookup(word: annotatedWord)
+                                    readerLexicon.open(lookup) { sheetWord = lookup }
                                 },
                                 onSearchText: { (text: String) -> Void in
                                     bottomSearchText = text
@@ -4034,21 +4044,13 @@ struct ReaderView: View {
             .onReceive(SearchStateManager.shared.$showsAllHighlights) { asked in
                 if asked { showingSearch = true }
             }
-            .sheet(item: $verseSource.word, onDismiss: {
+            .sheet(item: $sheetWord, onDismiss: {
                 NotificationCenter.default.post(name: .lampLookedUpWordDismissed, object: nil)
-            }) { word in
-                LexiconSheetView(
-                    word: word.text,
-                    strongs: word.strongs,
-                    morphology: word.morphology,
-                    gloss: word.gloss,
-                    subKeys: word.subKeys,
-                    translationId: translationId,
-                    onNavigateToVerse: { verseId in
-                        requestScrollAnimated = false
-                        requestScrollToVerseId = verseId
-                    }
-                )
+            }) { lookup in
+                lookup.view(translationID: translationId) { verseId in
+                    requestScrollAnimated = false
+                    requestScrollToVerseId = verseId
+                }
                 .presentationDetents([.medium, .large])
                 // Opaque at every height: at medium a glass sheet let the
                 // highlighted verses behind show through the definition.

@@ -757,6 +757,66 @@ struct StudyUITestLibrary {
     let dictionary: String
     let book: String?
 
+    /// UITextView supplies its own accessibility children. Publish geometry
+    /// separately so the test still taps through the reader's recognizer.
+    @MainActor func exposeWords(in view: UITextView) {
+        guard ProcessInfo.processInfo.arguments.contains("-lamp-word-targets"),
+              let window = view.window else { return }
+        let probe = window.subviews.compactMap { $0 as? WordFrames }.first ?? WordFrames(
+            frame: CGRect(x: window.bounds.midX, y: window.bounds.midY, width: 1, height: 1)
+        )
+        if probe.superview == nil {
+            probe.isUserInteractionEnabled = false
+            probe.isAccessibilityElement = true
+            probe.accessibilityIdentifier = "lamp.reader.wordFrames"
+            probe.accessibilityLabel = "Reader word frames"
+            window.addSubview(probe)
+        }
+        probe.readers.add(view)
+    }
+
+    private final class WordFrames: UIView {
+        let readers = NSHashTable<UITextView>.weakObjects()
+
+        // Read live geometry on every snapshot, including after a pane resize
+        // or a scroll that leaves the chapter's measured size unchanged.
+        override var accessibilityValue: String? {
+            get {
+                guard let window else { return nil }
+                var frames: [String: CGRect] = [:]
+                for view in readers.allObjects where view.window === window {
+                    var visible = view.convert(view.bounds, to: window)
+                    var ancestor: UIView? = view
+                    while let parent = ancestor {
+                        if parent.isHidden || parent.alpha == 0 { visible = .null; break }
+                        if parent.clipsToBounds {
+                            visible = visible.intersection(parent.convert(parent.bounds, to: window))
+                        }
+                        ancestor = parent.superview
+                    }
+                    guard !visible.isEmpty else { continue }
+                    let text = view.textStorage
+                    let layout = view.layoutManager
+                    layout.ensureLayout(for: view.textContainer)
+                    text.enumerateAttribute(.strongsWord, in: NSRange(location: 0, length: text.length)) { value, range, _ in
+                        guard let word = value as? AnnotatedWord, let key = word.strongs.first,
+                              frames[key] == nil else { return }
+                        let glyphs = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+                        let rect = layout.boundingRect(forGlyphRange: glyphs, in: view.textContainer)
+                            .offsetBy(dx: view.textContainerInset.left, dy: view.textContainerInset.top)
+                        let frame = view.convert(rect, to: window)
+                        if !frame.isEmpty && visible.contains(CGPoint(x: frame.midX, y: frame.midY)) {
+                            frames[key] = frame
+                        }
+                    }
+                }
+                guard let data = try? JSONEncoder().encode(frames) else { return nil }
+                return String(decoding: data, as: UTF8.self)
+            }
+            set { super.accessibilityValue = newValue }
+        }
+    }
+
     /// Add a passage and a note to the reader's in-memory copy only.
     func addVerseAnnotations(to content: inout ChapterContent) {
         guard ProcessInfo.processInfo.arguments.contains("-lamp-verse-fixture"),

@@ -9,6 +9,7 @@ import SwiftUI
 import GRDB
 import LampCore
 import struct LampModuleKit.LampExactID
+import enum LampModuleKit.LampDictionaryKeyType
 
 // MARK: - First Match Scroll Offset
 
@@ -2241,7 +2242,7 @@ struct LexiconEntryView: View {
                 HStack(alignment: .lastTextBaseline, spacing: 4) {
                     Text(entry.lemma)
                         .font(lemmaFont)
-                        .foregroundStyle(LampTheme.readerText)
+                        .foregroundStyle(PhoneVerseTool.wordColor(entry.lemma))
                         .textSelection(.enabled)
                     if let homographNum = LexiconLookup.homographLabel(entry.homograph) {
                         Text(homographNum)
@@ -2278,6 +2279,8 @@ struct LexiconEntryView: View {
                     LexiconChip {
                         Text(entry.strongsId)
                             .monospacedDigit()
+                            .foregroundStyle(Color.lampOriginalLanguage)
+                            .accessibilityIdentifier("lamp.lexicon.key.\(entry.strongsId)")
                     }
                 }
 
@@ -2865,7 +2868,7 @@ struct LexiconLookup {
         return normalized
     }
 
-    static func allEntries(for key: String, database: ModuleDatabase = .shared) -> [LexiconEntry] {
+    static func allEntries(for key: String, database: ModuleDatabase = .shared, lexiconsOnly: Bool = false) -> [LexiconEntry] {
         let num = displayKey(key)
         var entries: [LexiconEntry] = []
         let bundledDb = BundledModuleDatabase.shared
@@ -2898,7 +2901,7 @@ struct LexiconLookup {
         }
 
         // Also check user dictionaries from SQLite
-        entries.append(contentsOf: userDictionaryEntries(for: key, database: database))
+        entries.append(contentsOf: userDictionaryEntries(for: key, database: database, lexiconsOnly: lexiconsOnly))
 
         return entries
     }
@@ -2951,12 +2954,13 @@ struct LexiconLookup {
     }
 
     /// Look up entries in user dictionary modules
-    static func userDictionaryEntries(for key: String, database: ModuleDatabase) -> [LexiconEntry] {
+    static func userDictionaryEntries(for key: String, database: ModuleDatabase, lexiconsOnly: Bool = false) -> [LexiconEntry] {
         let num = displayKey(key)
         var entries: [LexiconEntry] = []
 
         do {
             for (module, dictEntry) in try database.dictionaries.strongsEntries(for: key, displayKey: num) {
+                if lexiconsOnly && LampDictionaryKeyType.isHeadword(module.keyType) { continue }
                 // Always pass sensesJson to ensure references are available for annotated parsing
                 entries.append(LexiconEntry(
                     id: "\(num)-user-\(module.id)",
@@ -3622,7 +3626,8 @@ class LexiconLoader: ObservableObject {
         hiddenGreekLexicons: String = "",
         translationId: String? = nil,  // For counting hits (GRDB translation ID)
         subKeys: [String] = [],  // The word's lettered numbers, which say where each page opens
-        database: ModuleDatabase? = nil
+        database: ModuleDatabase? = nil,
+        lexiconsOnly: Bool = false
     ) {
         loadGeneration &+= 1
         let generation = loadGeneration
@@ -3635,7 +3640,7 @@ class LexiconLoader: ObservableObject {
         lexiconParsingQueue.async { [weak self] in
             // Keep each link's original spelling through the dictionary lookup.
             let entriesByNumber = Dictionary(
-                strongs.map { ($0, LexiconLookup.allEntries(for: $0, database: database ?? .shared)) },
+                strongs.map { ($0, LexiconLookup.allEntries(for: $0, database: database ?? .shared, lexiconsOnly: lexiconsOnly)) },
                 uniquingKeysWith: { first, _ in first }
             )
             let lexicons = Self.computeAvailableLexicons(
@@ -3941,6 +3946,7 @@ struct LexiconSheetView: View {
     var readerTranslationId: String? = nil
     var restrictToLexicon: String? = nil  // If set, only show this specific lexicon (no pagination)
     var searchQuery: String? = nil  // If set, highlight search terms and scroll to first match
+    var inPane = false
     @Environment(\.dismiss) private var dismiss
     @State private var currentPage: Int = 0
     @State private var settledPage: Int = 0  // Debounced - only updates when swipe finishes
@@ -3992,12 +3998,31 @@ struct LexiconSheetView: View {
     private func handleNavigateToVerse(_ verseId: Int) {
         searchItem = nil
         analysisItem = nil
-        dismiss()
+        if !inPane { dismiss() }
         onNavigateToVerse?(verseId)
     }
 
     var body: some View {
-        NavigationStack {
+        if inPane {
+            pages
+        } else {
+            NavigationStack {
+                pages
+                    .navigationTitle(word)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Close", systemImage: "xmark") { dismiss() }
+                                .labelStyle(.iconOnly)
+                                .accessibilityIdentifier("lamp.lexicon.close")
+                        }
+                    }
+            }
+        }
+    }
+
+    private var pages: some View {
+        ZStack {
             VStack(spacing: 0) {
                 if loading != request || loader.isLoading {
                     // Loading state - show immediately while data loads
@@ -4060,8 +4085,9 @@ struct LexiconSheetView: View {
                     }
                     .padding(.vertical, 12)
                 } else {
-                    // Single lexicon - no pagination needed
-                    if let lexiconKey = loader.cachedLexicons.first {
+                    if loader.cachedLexicons.isEmpty && inPane {
+                        Text("No lexicon entry found.").foregroundStyle(.secondary).padding()
+                    } else if let lexiconKey = loader.cachedLexicons.first {
                         LexiconPageView(
                             parsedEntries: loader.cachedParsedData[LampExactID(lexiconKey)] ?? [],
                             totalPopoverCount: loader.cachedTotalCounts[LampExactID(lexiconKey)] ?? 0,
@@ -4077,17 +4103,6 @@ struct LexiconSheetView: View {
                             onAnalyzeStrongs: (!translationId.isEmpty && restrictToLexicon == nil) ? openAnalysis : nil,
                             onNavigateToVerse: restrictToLexicon == nil ? handleNavigateToVerse : nil
                         )
-                    }
-                }
-            }
-            .navigationTitle(word)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button {
-                        dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
                     }
                 }
             }
@@ -4108,7 +4123,8 @@ struct LexiconSheetView: View {
                     hiddenHebrewLexicons: settings.hiddenHebrewLexicons,
                     hiddenGreekLexicons: settings.hiddenGreekLexicons,
                     translationId: translationId,
-                    subKeys: subKeys
+                    subKeys: subKeys,
+                    lexiconsOnly: inPane
                 )
             }
             .sheet(item: $searchItem) { item in
