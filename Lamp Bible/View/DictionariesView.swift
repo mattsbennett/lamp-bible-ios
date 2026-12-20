@@ -392,6 +392,10 @@ private struct DictionaryIndexView: View {
                     .onChange(of: query.filter.string) {
                         if let first = groups.first { proxy.scrollTo(first.id, anchor: .top) }
                     }
+                    // Clearing the filter finds the entry last opened again.
+                    .onChange(of: resume) {
+                        if let resume { proxy.scrollTo(resume, anchor: .center) }
+                    }
                     .scrollDismissesKeyboard(.immediately)
                     .onScrollTargetVisibilityChange(idType: Target.self, threshold: 0.01) { visible in
                         topGroup = visible.lazy.map(\.group).min()
