@@ -757,6 +757,21 @@ struct StudyUITestLibrary {
     let dictionary: String
     let book: String?
 
+    var chatSummaries: [LampAgentRemoteChatSummary] {
+        var first = LampAgentRemoteChatSummary(
+            id: "light", title: "The first day", subtitle: "Genesis 1:3", kind: LampAgentRemoteChatSummary.reader,
+            provider: "claude", providerName: "Claude", model: "opus", updatedAt: .now, acceptsMessages: true
+        )
+        first.reading = .init(verse: 1_001_003, translationID: "BSB")
+        return [
+            first,
+            .init(id: "draft", title: "Edit my draft", kind: LampAgentRemoteChatSummary.writing, writingID: "draft",
+                  provider: "codex", providerName: "Codex", acceptsMessages: true),
+            .init(id: "parables", title: "Parables of the kingdom", kind: LampAgentRemoteChatSummary.reader,
+                  provider: "codex", providerName: "Codex", updatedAt: .now.addingTimeInterval(-86400), acceptsMessages: true)
+        ]
+    }
+
     /// UITextView supplies its own accessibility children. Publish geometry
     /// separately so the test still taps through the reader's recognizer.
     @MainActor func exposeWords(in view: UITextView) {

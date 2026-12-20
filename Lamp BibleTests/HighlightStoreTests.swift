@@ -4,6 +4,7 @@ import LampCore
 import SwiftUI
 import LampModuleKit
 import XCTest
+import os
 @testable import Lamp_Bible
 
 @MainActor
@@ -49,6 +50,27 @@ final class HighlightStoreTests: XCTestCase {
         }
         try store.saveHighlight(HighlightEntry(setId: "b", ref: 1002001, sc: 1, ec: 2, color: .pink))
         return store
+    }
+
+    @concurrent nonisolated func testAddNotifiesPersonalMarksButThemeDoesNot() async throws {
+        let database = try fixture()
+        let store = HighlightStore(database: database)
+        let count = OSAllocatedUnfairLock(initialState: 0)
+        let token = NotificationCenter.default.addObserver(
+            forName: .personalMarksChanged, object: database, queue: nil
+        ) { _ in count.withLock { $0 += 1 } }
+        defer { NotificationCenter.default.removeObserver(token) }
+
+        let mark = HighlightEntry(setId: "a", ref: 1001002, sc: 0, ec: 2, color: .pink)
+        XCTAssertNotNil(try store.writeHere(.add(mark))?.saved)
+        ModuleDatabase.marksQueue.sync {}
+        XCTAssertEqual(count.withLock { $0 }, 1, "Missing highlight notice")
+
+        count.withLock { $0 = 0 }
+        let theme = HighlightTheme(setId: "a", color: .pink, style: .highlight, name: "Promise")
+        XCTAssertNotNil(try store.writeHere(.theme(theme, removing: false)))
+        ModuleDatabase.marksQueue.sync {}
+        XCTAssertEqual(count.withLock { $0 }, 0, "Theme posted a notice")
     }
 
     func testPassageUsesOneSnapshotForAllSetsMarksAndThemes() async throws {

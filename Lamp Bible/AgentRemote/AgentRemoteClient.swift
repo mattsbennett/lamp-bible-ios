@@ -14,8 +14,8 @@ import UserNotifications
 /// the protocol, the same machine the Mac's host is tested against; this
 /// finds the Mac, carries the bytes, and keeps what the panel shows.
 ///
-/// Connections run on the main queue: what passes over one is a chat, and
-/// every change to it is something the panel draws.
+/// Network callbacks arrive in order on a serial queue. The protocol and
+/// the state shared by the panels and Library stay on the main actor.
 @MainActor
 final class AgentRemoteClient: ObservableObject {
     static let shared = AgentRemoteClient()
@@ -43,7 +43,20 @@ final class AgentRemoteClient: ObservableObject {
         static func == (lhs: Host, rhs: Host) -> Bool { lhs.id == rhs.id }
     }
 
-    @Published private(set) var phase: Phase = .stopped
+    private let networkQueue = DispatchQueue(label: "lamp.agentRemote.network", qos: .userInitiated)
+
+    @Published private(set) var phase: Phase = .stopped {
+        didSet {
+            if case .connected = phase { return }
+            hasCurrentList = false
+        }
+    }
+    private(set) var hasCurrentList = false
+
+    func refreshChats() {
+        guard case .connected = phase else { return }
+        seal(.listChats())
+    }
     @Published private(set) var hosts: [Host] = []
     @Published private(set) var chats: [LampAgentRemoteChatSummary] = []
     /// The chat open, once its snapshot has come.
@@ -846,6 +859,22 @@ final class AgentRemoteClient: ObservableObject {
         guard AIFeatures.shared.isEnabled else { return }
         #if DEBUG
         if let demo = UserDefaults.standard.string(forKey: "AgentRemoteDemo") {
+            #if targetEnvironment(simulator)
+            if let fixture = StudyUITestLibrary.current, demo.hasPrefix("library-") {
+                if demo == "library-pair" {
+                    phase = .needsCode(host: "Study Mac", notice: nil)
+                    return
+                }
+                phase = .connected("Study Mac")
+                hasCurrentList = true
+                chats = fixture.chatSummaries
+                if demo == "library-stale" { phase = .unavailable("Offline") }
+                if let summary = chats.first(where: { $0.id == openChatID }) {
+                    chat = AgentRemoteChat(.init(summary: summary, messages: []))
+                }
+                return
+            }
+            #endif
             showDemo(demo)
             return
         }
@@ -981,7 +1010,7 @@ final class AgentRemoteClient: ObservableObject {
             using: parameters
         )
         browser.stateUpdateHandler = { [weak self, weak browser] state in
-            MainActor.assumeIsolated {
+            DispatchQueue.main.async { [weak self, weak browser] in
                 guard let self, let browser, self.browser === browser else { return }
                 switch state {
                 case let .failed(error):
@@ -1000,7 +1029,7 @@ final class AgentRemoteClient: ObservableObject {
             }
         }
         browser.browseResultsChangedHandler = { [weak self, weak browser] results, _ in
-            MainActor.assumeIsolated {
+            DispatchQueue.main.async { [weak self, weak browser] in
                 guard let self, let browser, self.browser === browser else { return }
                 self.bonjourHosts = results.compactMap { result -> Host? in
                     guard case let .service(name, type, domain, interface) = result.endpoint else { return nil }
@@ -1012,7 +1041,7 @@ final class AgentRemoteClient: ObservableObject {
             }
         }
         self.browser = browser
-        browser.start(queue: .main)
+        browser.start(queue: networkQueue)
         armAddressFallback()
     }
 
@@ -1229,7 +1258,7 @@ final class AgentRemoteClient: ObservableObject {
         parameters.includePeerToPeer = true
         let connection = NWConnection(to: host.endpoint, using: parameters)
         connection.stateUpdateHandler = { [weak self, weak connection] state in
-            MainActor.assumeIsolated {
+            DispatchQueue.main.async { [weak self, weak connection] in
                 guard let self, let connection, self.connection === connection else { return }
                 switch state {
                 case let .failed(error), let .waiting(error):
@@ -1242,7 +1271,7 @@ final class AgentRemoteClient: ObservableObject {
             }
         }
         self.connection = connection
-        connection.start(queue: .main)
+        connection.start(queue: networkQueue)
         receive(on: connection)
         if let expecting {
             expectedSecret = expecting
@@ -1287,7 +1316,7 @@ final class AgentRemoteClient: ObservableObject {
 
     private func receive(on connection: NWConnection) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1_024) { [weak self, weak connection] data, _, isComplete, error in
-            MainActor.assumeIsolated {
+            DispatchQueue.main.async { [weak self, weak connection] in
                 guard let self, let connection, self.connection === connection else { return }
                 if let data, !data.isEmpty {
                     self.perform(self.session?.receive(data) ?? [])
@@ -1555,6 +1584,7 @@ final class AgentRemoteClient: ObservableObject {
     private func handle(_ message: LampAgentRemoteMessage) {
         switch message.kind {
         case .chats:
+            hasCurrentList = true
             chats = message.chats ?? []
             noteWritings(chats)
             checkAwaited(against: chats)

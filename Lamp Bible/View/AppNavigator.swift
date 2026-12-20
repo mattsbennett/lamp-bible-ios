@@ -32,7 +32,7 @@ final class AppNavigator {
         case passage(Passage)
         case dictionaries
         case dictionaryEntry(DictionaryArticlePlace, others: [DictionaryArticlePlace] = [])
-        case search, books, writings, decks, plans, quizzes, notesAndHighlights, settings
+        case search, books, writings, decks, plans, quizzes, notesAndHighlights, chats, settings
         case modules(ModuleManagerView.Action?)
     }
 
@@ -57,6 +57,7 @@ final class AppNavigator {
         case .plans: .plans
         case .quizzes: .quizzes
         case .notesAndHighlights: .notesAndHighlights
+        case .chats: .chats
         case .modules: .modules
         case .search: .search
         case .settings, nil: .today
@@ -96,6 +97,16 @@ final class AppNavigator {
             case .passage(let name): name
             }
         }
+    }
+
+    private let aiEnabled: @MainActor () -> Bool
+
+    init(aiEnabled: @escaping @MainActor () -> Bool = { AIFeatures.shared.isEnabled }) {
+        self.aiEnabled = aiEnabled
+    }
+
+    func redirectDisabledChats() {
+        if path.last == .chats && !aiEnabled() { path.removeLast() }
     }
 
     private(set) var path: [Screen] = []
@@ -195,6 +206,10 @@ final class AppNavigator {
         writingLoad?.cancel()
         closeSheets()
         cover = nil
+        if screen == .chats && !aiEnabled() {
+            redirectDisabledChats()
+            return
+        }
         if case .writing(let next) = screen, case .writing(let current) = path.last,
            LampExactID(next.linked.id) == LampExactID(current.linked.id) {
             return

@@ -383,17 +383,17 @@ final class LibraryNavigationTests: XCTestCase {
 
     @MainActor
     func testSheetOffersExactlyTheLandedPlacesAndOpensThem() {
-        let landed: Set<LampLibraryPlace> = [.today, .reader, .search, .books, .dictionaries, .plans, .quizzes, .notesAndHighlights, .writing, .decks, .modules]
+        let landed: Set<LampLibraryPlace> = [.today, .reader, .search, .books, .dictionaries, .plans, .quizzes, .notesAndHighlights, .chats, .writing, .decks, .modules]
         for ai in [false, true] {
             XCTAssertEqual(PhoneLibraryPlaces.groups(aiEnabled: ai), LampLibraryPlaces.groups(available: landed, aiEnabled: ai))
         }
-        let navigator = AppNavigator()
+        let navigator = AppNavigator(aiEnabled: { true })
         PhoneLibraryPlaces.open(.reader, in: navigator)
         guard case .passage = navigator.path.first else { return XCTFail("Reader did not open") }
         let reader = navigator.path
         let screens: [(LampLibraryPlace, AppNavigator.Screen)] = [
             (.books, .books), (.dictionaries, .dictionaries), (.plans, .plans), (.search, .search), (.writing, .writings),
-            (.notesAndHighlights, .notesAndHighlights), (.quizzes, .quizzes), (.decks, .decks), (.modules, .modules(nil))
+            (.notesAndHighlights, .notesAndHighlights), (.chats, .chats), (.quizzes, .quizzes), (.decks, .decks), (.modules, .modules(nil))
         ]
         for (place, screen) in screens {
             PhoneLibraryPlaces.open(place, in: navigator)
@@ -596,5 +596,112 @@ final class NotesAndHighlightsTests: XCTestCase {
             return try self.read(db, query)
         }
         XCTAssertEqual(list.items?.map(\.item.reference), [1_001_001])
+    }
+}
+
+@MainActor
+final class ReaderChatListTests: XCTestCase {
+    private let suite = TemporaryDefaults()
+    private var first: LampAgentRemoteChatSummary {
+        var chat = LampAgentRemoteChatSummary(
+            id: "z", title: "Grâce", subtitle: "Romans 5:20", kind: LampAgentRemoteChatSummary.reader,
+            provider: "claude", providerName: "Claude", acceptsMessages: true
+        )
+        chat.reading = .init(verse: 45_005_020, chapter: 45_005_000, translationID: "bsb")
+        return chat
+    }
+
+    private func list(_ query: String = "", phase: AgentRemoteClient.Phase = .connected("Mac"),
+                      current: Bool = true) -> ReaderChatList {
+        var second = first
+        second.id = "a"
+        second.title = "A question"
+        second.subtitle = nil
+        second.updatedAt = Date(timeIntervalSince1970: 1)
+        var draft = first
+        draft.kind = LampAgentRemoteChatSummary.writing
+        draft.id = "writing"
+        var other = draft
+        other.kind = "other"
+        other.id = "unknown"
+        return ReaderChatList(chats: [first, draft, other, second], phase: phase, paired: true,
+                              current: current, search: query)
+    }
+
+    func testOnlyReadersInHostOrder() {
+        XCTAssertEqual(list().rows.map(\.id), ["z", "a"])
+    }
+
+    func testSearchTitleAndPassage() {
+        XCTAssertEqual(list("  grace ").rows.map(\.id), ["z"])
+        XCTAssertEqual(list("ROMANS 5").rows.map(\.id), ["z"])
+        XCTAssertEqual(list("question").rows.map(\.id), ["a"])
+        XCTAssertTrue(list("Claude").rows.isEmpty)
+    }
+
+    func testDisconnectKeepsLastListUntilRefresh() {
+        let stale = list(phase: .unavailable("Lost"), current: false)
+        XCTAssertEqual(stale.status, .stale)
+        XCTAssertEqual(stale.rows, list().rows)
+        XCTAssertEqual(list("nothing", phase: .searching, current: false).status, .stale)
+        XCTAssertEqual(list(current: false).status, .refreshing)
+        XCTAssertEqual(list().status, .current)
+        for paired in [false, true] {
+            let empty = ReaderChatList(chats: [], phase: .searching, paired: paired, current: false, search: "")
+            XCTAssertEqual(empty.status, paired ? .offline : .unpaired)
+        }
+    }
+
+    func testOpensReadingWithSelectedChatOverTool() async {
+        let navigator = AppNavigator(aiEnabled: { true })
+        navigator.open(.chats)
+        let pane = PhoneStudyPane(defaults: suite.defaults, aiEnabled: true)
+        pane.mode = .verse
+        var selected: String?
+        await ReaderChatList.open(first, in: navigator, pane: pane, resolve: { $0.uppercased() }) {
+            selected = $0
+            return true
+        }
+        guard case .passage(let passage) = navigator.path.last else { return XCTFail("Missing reader") }
+        XCTAssertEqual(passage.verseID, 45_005_020)
+        XCTAssertEqual(passage.translationID?.string, "BSB")
+        XCTAssertEqual(selected, "z")
+        XCTAssertTrue(pane.study.isChatOpen)
+        XCTAssertEqual(pane.mode, .verse)
+        XCTAssertTrue(suite.defaults.bool(forKey: "notesPanelVisible"))
+    }
+
+    func testChapterAndMissingReading() async {
+        let navigator = AppNavigator(aiEnabled: { true })
+        let pane = PhoneStudyPane(defaults: suite.defaults, aiEnabled: true)
+        var chat = first
+        chat.reading?.verse = nil
+        await ReaderChatList.open(chat, in: navigator, pane: pane, resolve: { _ in nil }) { _ in true }
+        guard case .passage(let chapter) = navigator.path.last else { return XCTFail("Missing reader") }
+        XCTAssertEqual(chapter.verseID, 45_005_001)
+        XCTAssertNil(chapter.translationID)
+        navigator.open(.chats)
+        chat.reading = nil
+        await ReaderChatList.open(chat, in: navigator, pane: pane) { _ in true }
+        XCTAssertEqual(navigator.path, [.passage(chapter)])
+    }
+
+    func testAIOffBlocksPushAndRemovesExistingRoute() async {
+        let pane = PhoneStudyPane(defaults: suite.defaults, aiEnabled: true)
+        let navigator = AppNavigator(aiEnabled: { pane.aiEnabled })
+        navigator.open(.chats)
+        XCTAssertEqual(navigator.currentPlace, .chats)
+        pane.setAIEnabled(false)
+        navigator.redirectDisabledChats()
+        XCTAssertEqual(navigator.currentPlace, .today)
+        navigator.stack = [.chats]
+        XCTAssertTrue(navigator.path.isEmpty)
+        await ReaderChatList.open(first, in: navigator, pane: pane, resolve: { _ in nil }) { _ in
+            XCTFail("Selected a chat with AI off")
+            return true
+        }
+        XCTAssertTrue(navigator.path.isEmpty)
+        XCTAssertFalse(pane.study.isChatOpen)
+        XCTAssertFalse(PhoneLibraryPlaces.groups(aiEnabled: false).flatMap(\.places).contains(.chats))
     }
 }

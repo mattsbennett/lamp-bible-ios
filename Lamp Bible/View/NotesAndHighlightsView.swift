@@ -2,6 +2,12 @@ import LampCore
 import LampModuleKit
 import SwiftUI
 
+extension Notification {
+    func marksChanged(in database: ModuleDatabase) -> Bool {
+        object as? ModuleDatabase === database
+    }
+}
+
 extension LampNotesAndHighlights.Item {
     private var chapterNote: Bool {
         kind == .note && LampBibleReferenceFormatter.components(of: reference).verse == 0
@@ -249,7 +255,9 @@ struct NotesAndHighlightsView: View {
         .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) {
             list.changed(LibraryModulesChange.types(in: $0))
         }
-        .onReceive(NotificationCenter.default.publisher(for: .personalMarksChanged).receive(on: RunLoop.main)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: .personalMarksChanged)
+            .filter { $0.marksChanged(in: ModuleDatabase.shared) }
+            .receive(on: RunLoop.main)) { _ in
             list.reload()
         }
         .task(id: selection?.id) {

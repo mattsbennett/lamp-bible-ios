@@ -70,6 +70,17 @@ final class Lamp_BibleUITests: XCTestCase {
 
     #if DEBUG && targetEnvironment(simulator)
     @MainActor
+    func testLibraryOpensReaderChat() {
+        let study = StudyReaderUI()
+        study.openChats()
+        XCTAssertFalse(study.app.buttons["lamp.chats.draft"].exists)
+        study.tap("lamp.chats.light")
+        XCTAssertTrue(study.app.buttons["lamp.study.chatBack"].firstMatch.waitForExistence(timeout: 15),
+                      "Chat did not cover the pane")
+        XCTAssertTrue(study.app.staticTexts["The first day"].firstMatch.waitForExistence(timeout: 10))
+    }
+
+    @MainActor
     func testLibraryFiltersMarksAndOpensNote() {
         let study = StudyReaderUI()
         study.openMarks()
@@ -524,6 +535,20 @@ struct StudyReaderUI {
         row.tap()
         let heading = app.descendants(matching: .any)["lamp.header.title"].firstMatch
         XCTAssertTrue(heading.wait(for: \.label, toEqual: title, timeout: 10))
+    }
+
+    func openChats(_ demo: String = "list") {
+        app.launchArguments += ["-lamp-study-today", "-AgentRemoteDemo", "library-" + demo]
+        openLibraryPlace("chats", title: "Chats")
+        if demo == "pair" {
+            XCTAssertTrue(app.staticTexts["Not paired with your Mac"].firstMatch.waitForExistence(timeout: 10))
+        } else {
+            XCTAssertTrue(app.buttons["lamp.chats.light"].firstMatch.waitForExistence(timeout: 10))
+            XCTAssertTrue(app.buttons["lamp.chats.parables"].firstMatch.exists)
+            if demo == "stale" {
+                XCTAssertTrue(app.staticTexts["Not connected to your Mac — showing the last list"].firstMatch.exists)
+            }
+        }
     }
 
     func openMarks(empty: Bool = false) {

@@ -37,6 +37,10 @@ final class NotesStoreTests: XCTestCase {
 
     func testChapterWritePostsPersonalMarksChanged() async throws {
         let store = try fixture()
+        let other = try UserModulesFixture.empty(in: self)
+        let note = Notification(name: .personalMarksChanged, object: store.database)
+        XCTAssertTrue(note.marksChanged(in: store.database))
+        XCTAssertFalse(note.marksChanged(in: other))
         let changed = expectation(forNotification: .personalMarksChanged, object: store.database) { _ in
             XCTAssertFalse(Thread.isMainThread)
             return true

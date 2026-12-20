@@ -236,8 +236,10 @@ extension Notification.Name {
 }
 
 extension ModuleDatabase {
+    static let marksQueue = DispatchQueue(label: "lamp.personalMarksChanged", qos: .userInitiated)
+
     func personalMarksDidChange() {
-        DispatchQueue.global(qos: .userInitiated).async {
+        Self.marksQueue.async {
             NotificationCenter.default.post(name: .personalMarksChanged, object: self)
         }
     }

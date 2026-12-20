@@ -143,6 +143,7 @@ struct PlanView: View {
                         Text(deckImportError ?? "")
                     }
             }
+            .onChange(of: aiFeatures.isEnabled, initial: true) { navigator.redirectDisabledChats() }
             .task(id: recentRevision) {
                 guard userSettings != nil else { return }
                 #if DEBUG && targetEnvironment(simulator)
@@ -257,6 +258,8 @@ struct PlanView: View {
             )
         case .decks:
             DeckLibraryView(inSheet: false)
+        case .chats:
+            if aiFeatures.isEnabled { ChatsView() }
         case .notesAndHighlights:
             NotesAndHighlightsView()
         case .quizzes:
