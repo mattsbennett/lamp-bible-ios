@@ -259,6 +259,21 @@ struct StudyArticleActions {
     func offers(_ item: LampPinnedItem) -> Bool {
         exit == nil || item.kind == .bibleDictionaryEntry
     }
+
+    @MainActor
+    func perform(_ action: PhoneStudyPane.ArticleAction, item: LampPinnedItem,
+                 place: DictionaryArticlePlace, pane: PhoneStudyPane) {
+        exit?()
+        if case .open = action, exit != nil {
+            // A book's reader presents Dictionaries in its own sheet. Give
+            // SwiftUI a turn to dismiss the peek before asking it to present.
+            DispatchQueue.main.async {
+                pane.perform(.open, item: item, place: place, in: navigator)
+            }
+        } else {
+            pane.perform(action, item: item, place: place, in: navigator)
+        }
+    }
 }
 
 private struct StudyArticleButtons: View {
@@ -285,8 +300,7 @@ private struct StudyArticleButtons: View {
     }
 
     private func perform(_ action: PhoneStudyPane.ArticleAction) {
-        actions.exit?()
-        pane.perform(action, item: item, place: place, in: actions.navigator)
+        actions.perform(action, item: item, place: place, pane: pane)
     }
 }
 
@@ -366,11 +380,26 @@ struct DictionaryArticlePageView: View {
                                          onNavigateToVerse: navigate, baseFontSize: text.size)
                             .id(-1)
                     } else {
-                        Text(verbatim: page.entry.moduleName)
+                        let source = Text(verbatim: page.entry.moduleName)
                             .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                        Text(verbatim: page.title)
+                        let title = Text(verbatim: page.title)
                             .font(style.font(1.4, weight: .bold))
+                        if expectedID != nil {
+                            ViewThatFits(in: .horizontal) {
+                                HStack(alignment: .firstTextBaseline) {
+                                    title
+                                    source
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    source
+                                    title
+                                }
+                            }
                             .id(-1)
+                        } else {
+                            source
+                            title.id(-1)
+                        }
                         if let actions, actions.offers(page.pin) {
                             StudyArticleButtons(actions: actions, item: page.pin, place: place)
                             Divider()
@@ -405,7 +434,8 @@ struct DictionaryArticlePageView: View {
                     }
                 }
                 .padding(.horizontal, 20)
-                .padding(.vertical, 16)
+                .padding(.top, expectedID == nil ? 16 : 4)
+                .padding(.bottom, 16)
                 .textSelection(.enabled)
             }
             .id(serial)

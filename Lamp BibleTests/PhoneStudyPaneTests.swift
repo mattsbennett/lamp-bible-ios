@@ -22,6 +22,27 @@ final class PhoneStudyPaneTests: XCTestCase {
     private let person = LampPinnedItem(kind: .bibleDictionaryEntry, moduleID: "names", key: "l", title: "Lazarus")
     private let greek = LampPinnedItem(kind: .lexiconEntry, moduleID: "strongs_greek", key: "G26", title: "ἀγάπη")
 
+    func testPinMenuShowsOnlyTitleUntilSourceIsKnown() {
+        let source = LampDictionarySource(moduleID: greek.moduleID, name: "Strong's Greek", isHeadword: false)
+        XCTAssertEqual(greek.menuTitle(in: []), "ἀγάπη")
+        XCTAssertEqual(village.menuTitle(in: [source]), "Bethany")
+        XCTAssertEqual(greek.menuTitle(in: [source]), "ἀγάπη — Strong's Greek")
+    }
+
+    func testPeekExitsBeforeLocalDictionariesPresents() async {
+        let pane = PhoneStudyPane(defaults: defaults, aiEnabled: false)
+        let local = AppNavigator()
+        var exited = false
+        let peek = StudyArticleActions(navigator: local) { exited = true }
+        peek.perform(.open, item: village, place: village.articlePlace, pane: pane)
+        XCTAssertTrue(exited)
+        XCTAssertTrue(local.path.isEmpty)
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        XCTAssertEqual(local.path, [.dictionaryEntry(village.articlePlace)])
+    }
+
     func testMigrationOfEveryStoredModeWithAndWithoutAI() {
         let modes: [(String?, LampStudyPane.Tool)] = [
             (nil, .commentary), ("Unknown", .commentary), ("Commentary", .commentary),

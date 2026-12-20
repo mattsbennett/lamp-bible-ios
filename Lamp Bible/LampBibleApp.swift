@@ -735,6 +735,106 @@ final class LampBibleAppDelegate: NSObject, UIApplicationDelegate {
     }
 }
 
+#if DEBUG && targetEnvironment(simulator)
+/// The UI test sends module sources, never a path to an existing library.
+struct StudyUITestLibrary {
+    static let current: Self? = {
+        let process = ProcessInfo.processInfo
+        guard process.arguments.contains("-lamp-study-ui-test"),
+              let dictionary = process.environment["LAMP_TEST_DICTIONARY"] else { return nil }
+        return Self(dictionary: dictionary, book: process.environment["LAMP_TEST_BOOK"])
+    }()
+    static let preferences: UserDefaults = {
+        let name = "LampStudyUITests"
+        let defaults = UserDefaults(suiteName: name)!
+        defaults.removePersistentDomain(forName: name)
+        defaults.set(true, forKey: "notesPanelVisible")
+        return defaults
+    }()
+
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    let dictionary: String
+    let book: String?
+
+    @concurrent func prepare() async throws {
+        let store = ModuleDatabase.shared
+        precondition(!store.isAppDatabase && store.documentsURL.standardizedFileURL.path == root.standardizedFileURL.path)
+        let user = UserDatabase.shared
+        precondition(user.databaseURL.deletingLastPathComponent().deletingLastPathComponent().standardizedFileURL.path
+                     == root.standardizedFileURL.path)
+        try user.saveSyncSettings(.default)
+        _ = BundledModuleDatabase.shared
+
+        func install(_ source: String, id: String, kind: ModuleType) async throws {
+            let module = try LampModuleCompiler().compile(
+                data: Data(source.utf8), sourceFilename: "\(id).json",
+                destinationURL: root.appendingPathComponent("\(id).lamp")
+            )
+            _ = try await store.phone.conversionLibrary.install(from: module.outputURL)
+            try store.write { try store.recordClaim(kind, in: $0) }
+        }
+        try await install(dictionary, id: "places", kind: .dictionary)
+        if let book { try await install(book, id: "guide", kind: .book) }
+        try await store.phone.load()
+
+        let scope = NotesScope(moduleId: "notes", book: 1, chapter: 1)
+        let notes = NotesStore.shared
+        let base = try await notes.chapter(scope, creatingMyNotes: true)
+        let link = "[Read about Eden](lampbible://dictionary?module=places&entry=eden)"
+        try await notes.saveChapter([.general(content: link)], base: base, in: scope)
+    }
+}
+
+private struct StudyUITestReader: View {
+    let fixture: StudyUITestLibrary
+    @State private var date = Date.now
+    @State private var navigator = AppNavigator()
+    @State private var ready = false
+    @State private var showingBook = false
+    @State private var failure: String?
+
+    var body: some View {
+        ZStack {
+            if let failure {
+                Text(failure)
+            } else if ready {
+                NavigationStack {
+                    SplitReaderView(date: $date, initialVerseId: 1_001_001, initialTranslationId: "BSB")
+                }
+            } else {
+                ProgressView()
+            }
+        }
+        .fullScreenCover(isPresented: $showingBook) { BookModuleView(moduleId: "guide") }
+        .environment(navigator)
+        .defaultAppStorage(StudyUITestLibrary.preferences)
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in
+            try? FileManager.default.removeItem(at: fixture.root)
+        }
+        .task {
+            do {
+                try await fixture.prepare()
+                try Task.checkCancellation()
+                let pane = PhoneStudyPane.shared
+                pane.apply(.pin(LampPinnedItem(kind: .lexiconEntry, moduleID: "strongs_greek", key: "G26", title: "ἀγάπη")))
+                pane.mode = .notes
+                if fixture.book != nil {
+                    showingBook = true
+                } else {
+                    navigator.open(.passage(.init(verseID: 1_001_001)))
+                    ready = true
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                let message = "Study fixture failed: \(error)"
+                print(message)
+                failure = message
+            }
+        }
+    }
+}
+#endif
+
 @main
 struct LampBibleApp: App {
     @UIApplicationDelegateAdaptor(LampBibleAppDelegate.self) private var appDelegate
@@ -743,6 +843,9 @@ struct LampBibleApp: App {
     /// Nothing here opens a database on the main thread: until the first
     /// frame is drawn, the launch screen shows (`ContentBootstrapView`).
     init() {
+        #if DEBUG && targetEnvironment(simulator)
+        if StudyUITestLibrary.current != nil { return }
+        #endif
         // Off the main thread, and only what predates this launch, so the
         // first sync can start making its own files while this runs.
         let launch = Date()
@@ -762,9 +865,20 @@ struct LampBibleApp: App {
         WindowGroup {
             // Opened links are handled by the bootstrap, which holds them
             // until the library is open.
+            #if DEBUG && targetEnvironment(simulator)
+            if let fixture = StudyUITestLibrary.current {
+                StudyUITestReader(fixture: fixture)
+            } else {
+                ContentBootstrapView()
+            }
+            #else
             ContentBootstrapView()
+            #endif
         }
         .onChange(of: scenePhase) { _, newPhase in
+            #if DEBUG && targetEnvironment(simulator)
+            if StudyUITestLibrary.current != nil { return }
+            #endif
             if newPhase == .active {
                 LibraryOpening.whenOpen(Self.cameToForeground)
             } else if newPhase == .background {

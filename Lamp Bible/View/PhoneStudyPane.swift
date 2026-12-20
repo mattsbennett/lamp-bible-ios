@@ -9,6 +9,11 @@ import SwiftUI
 final class PhoneStudyPane {
     static let key = "study.pane"
     static let shared: PhoneStudyPane = {
+        #if DEBUG && targetEnvironment(simulator)
+        if StudyUITestLibrary.current != nil {
+            return PhoneStudyPane(defaults: StudyUITestLibrary.preferences, aiEnabled: false)
+        }
+        #endif
         let features = AIFeatures.shared
         let pane = PhoneStudyPane(defaults: .standard, aiEnabled: features.isEnabled)
         pane.aiChanges = features.$isEnabled.sink { [weak pane] enabled in
@@ -116,6 +121,11 @@ final class PhoneStudyPane {
 extension LampPinnedItem {
     var articlePlace: DictionaryArticlePlace {
         DictionaryArticlePlace(moduleID: moduleID, key: key)
+    }
+
+    func menuTitle(in sources: [LampDictionarySource]) -> String {
+        guard let name = sources.first(where: { $0.id == id.moduleID })?.name, !name.isEmpty else { return title }
+        return "\(title) — \(name)"
     }
 }
 
@@ -261,13 +271,9 @@ struct StudyHeader: View {
         }
     }
 
-    private func source(_ item: LampPinnedItem) -> String {
-        sources.first { $0.id == item.id.moduleID }?.name ?? item.moduleID
-    }
-
     @ViewBuilder private var choices: some View {
         if let item = pane.study.pinned {
-            Text("\(item.title) — \(source(item))")
+            Text(verbatim: item.menuTitle(in: sources))
         }
         if let previous = pane.study.backSteps.first, pane.study.pinned != nil {
             Button("Back to \(previous.title)", systemImage: "chevron.backward") {
@@ -279,7 +285,7 @@ struct StudyHeader: View {
             let other = recent.filter { $0.id != pane.study.pinned?.id }
             if other.isEmpty { Text("No other pins") }
             ForEach(other) { item in
-                Button("\(item.title) — \(source(item))") {
+                Button(item.menuTitle(in: sources)) {
                     pane.apply(.chooseRecent(item.id, from: pane.recent.entries))
                 }
             }

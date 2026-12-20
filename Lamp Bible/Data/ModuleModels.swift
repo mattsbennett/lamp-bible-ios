@@ -503,6 +503,11 @@ enum LibraryModulesChange {
 /// devices.
 enum BookReadingState {
     static func store(defaults: UserDefaults = .standard) -> LampBookReadingStateStore {
+        #if DEBUG && targetEnvironment(simulator)
+        if StudyUITestLibrary.current != nil {
+            return LampBookReadingStateStore(defaults: StudyUITestLibrary.preferences)
+        }
+        #endif
         migrateEarlierPositions(in: defaults)
         return LampBookReadingStateStore(defaults: defaults)
     }

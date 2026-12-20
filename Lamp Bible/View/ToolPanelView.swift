@@ -2450,7 +2450,8 @@ struct ToolPanelView: View {
             )
             .id(item.id)
             .contentMargins(.top, 0, for: .scrollContent)
-            .contentMargins(.bottom, bottomObscuredHeight, for: .scrollContent)
+            // Keep the scroll view’s hit area above the reader’s floating bar.
+            .padding(.bottom, bottomObscuredHeight)
         }
         .padding(.top, hideHeader ? sharedHeaderHeight + windowSafeArea.top : 0)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -2552,6 +2553,7 @@ struct ToolPanelView: View {
                         .frame(width: 22, height: 22)
                         .contentShape(Circle())
                 }
+                .accessibilityIdentifier("lamp.study.options")
                 .buttonBorderShape(.circle)
                 .modifier(ConditionalGlassButtonStyle())
                 .popover(isPresented: $showingOptionsMenu) {
@@ -2960,6 +2962,7 @@ struct ToolPanelView: View {
                         } label: {
                             Image(systemName: "arrow.down.right.and.arrow.up.left")
                         }
+                        .accessibilityIdentifier("lamp.study.minimize")
                     }
                 }
                 .sheet(isPresented: $showingAddVerseSheet) {
@@ -6333,6 +6336,7 @@ struct PreviewSheet: View {
                                 } label: {
                                     Image(systemName: "arrow.up.right")
                                 }
+                                .accessibilityIdentifier("lamp.preview.read")
                             }
                         } else if let key = item.strongsKey, onSearchStrongs != nil {
                             Button {

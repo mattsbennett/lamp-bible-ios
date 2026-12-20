@@ -12,6 +12,11 @@ import LampCore
 /// Manages navigation history for the Bible reader, tracking visited chapters and verse positions
 class NavigationHistory: ObservableObject {
     static let shared = NavigationHistory()
+    #if DEBUG && targetEnvironment(simulator)
+    private let defaults: UserDefaults = StudyUITestLibrary.current == nil ? .standard : StudyUITestLibrary.preferences
+    #else
+    private let defaults = UserDefaults.standard
+    #endif
 
     /// Maximum number of history entries to keep
     private let maxHistorySize = 50
@@ -67,18 +72,18 @@ class NavigationHistory: ObservableObject {
     }
 
     private func saveToUserDefaults() {
-        UserDefaults.standard.set(history, forKey: historyKey)
-        UserDefaults.standard.set(currentIndex, forKey: indexKey)
+        defaults.set(history, forKey: historyKey)
+        defaults.set(currentIndex, forKey: indexKey)
     }
 
     private func loadFromUserDefaults() {
         isLoading = true
         defer { isLoading = false }
 
-        if let savedHistory = UserDefaults.standard.array(forKey: historyKey) as? [Int] {
+        if let savedHistory = defaults.array(forKey: historyKey) as? [Int] {
             history = savedHistory
         }
-        currentIndex = UserDefaults.standard.integer(forKey: indexKey)
+        currentIndex = defaults.integer(forKey: indexKey)
         // Validate currentIndex
         if currentIndex >= history.count {
             currentIndex = history.count - 1

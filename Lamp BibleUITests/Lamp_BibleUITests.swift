@@ -65,6 +65,49 @@ final class Lamp_BibleUITests: XCTestCase {
         XCTAssertTrue(pin.wait(for: \.label, toEqual: "Pin", timeout: 5))
     }
 
+    #if DEBUG && targetEnvironment(simulator)
+    @MainActor
+    func testNotePeekReplacesTheReadersPin() {
+        let study = StudyReaderUI()
+        study.openPeek()
+        study.checkReplacement()
+        study.pinEden()
+    }
+
+    @MainActor
+    func testPinnedEntryLinkShowsBackToThePreviousEntry() {
+        let study = StudyReaderUI()
+        study.openPeek()
+        study.pinEden()
+        // The pane's scroll view runs under the floating search field; its
+        // last line must not, once the article is scrolled to its end.
+        study.scrollPinToEnd()
+        let link = study.app.links["Explore the rivers"].firstMatch
+        let search = study.app.textFields.matching(NSPredicate(format: "placeholderValue == %@", "Search BSB")).firstMatch
+        XCTAssertTrue(link.waitForExistence(timeout: 10) && search.exists)
+        XCTAssertLessThanOrEqual(link.frame.maxY, search.frame.minY)
+        study.followRivers()
+        study.back.tap()
+        study.checkEden()
+    }
+
+    @MainActor
+    func testBookReaderOpensDictionariesAfterDismissingMaximizedNoteAndPeek() {
+        let study = StudyReaderUI()
+        study.openPeek(fromBook: true)
+        study.open.tap()
+        let app = study.app
+        XCTAssertTrue(app.buttons["lamp.dictionary.browse"].firstMatch.waitForExistence(timeout: 12))
+        XCTAssertTrue(study.pin.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Eden"].firstMatch.exists)
+        XCTAssertFalse(study.open.exists)
+        app.buttons["Close"].firstMatch.tap()
+        XCTAssertTrue(study.pinned.wait(for: \.label, toEqual: "ἀγάπη", timeout: 10))
+        XCTAssertNotNil(study.hittableText("Read about Eden", timeout: 10))
+        XCTAssertFalse(app.buttons["lamp.study.minimize"].exists)
+    }
+    #endif
+
     func testSettingsOpensTheModuleManager() {
         let app = launchOnToday()
         app.buttons["Settings"].tap()
@@ -190,3 +233,118 @@ final class Lamp_BibleUITests: XCTestCase {
         add(shot)
     }
 }
+
+#if DEBUG && targetEnvironment(simulator)
+@MainActor
+struct StudyReaderUI {
+    let app = XCUIApplication()
+    var pin: XCUIElement { app.buttons["lamp.study.pin"].firstMatch }
+    var open: XCUIElement { app.buttons["lamp.study.open"].firstMatch }
+    var pinned: XCUIElement { app.buttons["lamp.study.pinned"].firstMatch }
+    var back: XCUIElement { app.buttons["Back to Eden"].firstMatch }
+
+    // A maximized sheet and the pane behind it can expose the same text.
+    func hittableText(_ value: String, timeout: TimeInterval = 45) -> XCUIElement? {
+        let matches = app.descendants(matching: .any).matching(
+            NSPredicate(format: "label == %@ OR value == %@", value, value)
+        )
+        let deadline = Date().addingTimeInterval(timeout)
+        repeat {
+            if let match = matches.allElementsBoundByIndex.last(where: { $0.exists && $0.isHittable }) {
+                return match
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        } while Date() < deadline
+        return nil
+    }
+
+    // A note's UITextView can be wider than the link at the start of its line.
+    private func tapLink(_ value: String) {
+        guard let element = hittableText(value) else {
+            return XCTFail("No hittable link named \(value)")
+        }
+        element.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.5)).tap()
+    }
+
+    func openPeek(fromBook: Bool = false) {
+        app.launchArguments += ["-lamp-study-ui-test", "-AppleLanguages", "(en)", "-toolPanelScrollLinked", "NO"]
+        app.launchEnvironment["LAMP_TEST_DICTIONARY"] = #"""
+            {"meta":{"schemaVersion":"3.1","id":"places","type":"dictionary","name":"Places in Genesis",
+                     "keyType":"headword","language":"english"},
+             "entries":[{"key":"eden","lemma":"Eden","blocks":[
+                {"type":"paragraph","content":{"text":"Eden was the garden God planted in the east, where he put the man he had formed, with every tree pleasant to the sight and good for food."}},
+                {"type":"paragraph","content":{"text":"Eden was the garden God planted in the east, where he put the man he had formed, with every tree pleasant to the sight and good for food."}},
+                {"type":"paragraph","content":{"text":"Eden was the garden God planted in the east, where he put the man he had formed, with every tree pleasant to the sight and good for food."}},
+                {"type":"paragraph","content":{"text":"Eden was the garden God planted in the east, where he put the man he had formed, with every tree pleasant to the sight and good for food."}},
+                {"type":"paragraph","content":{"text":"Eden was the garden God planted in the east, where he put the man he had formed, with every tree pleasant to the sight and good for food."}},
+                {"type":"paragraph","content":{"text":"Eden was the garden God planted in the east, where he put the man he had formed, with every tree pleasant to the sight and good for food."}},
+                {"type":"paragraph","content":{"text":"Explore the rivers","annotations":[
+                    {"type":"link","start":0,"end":18,"data":{"target":{"kind":"dictionary","module":"places","entry":"rivers"}}}]}}]},
+                {"key":"rivers","lemma":"Rivers","blocks":[
+                    {"type":"paragraph","content":{"text":"A river flowed out of Eden."}}]}]}
+            """#
+        if fromBook {
+            app.launchEnvironment["LAMP_TEST_BOOK"] = #"""
+                {"meta":{"schemaVersion":"1.0","id":"guide","type":"book","title":"Study guide","language":"en"},
+                 "sections":[{"id":"first","type":"chapter","title":"Beginnings","content":[
+                    {"type":"paragraph","content":{"text":"Genesis 1:1","annotations":[
+                        {"type":"scripture","start":0,"end":11,"data":{"sv":1001001}}]}}]}]}
+                """#
+        }
+        app.launch()
+        if fromBook {
+            tapLink("Genesis 1:1")
+            let read = app.buttons["lamp.preview.read"].firstMatch
+            XCTAssertTrue(read.waitForExistence(timeout: 15))
+            read.tap()
+        }
+        XCTAssertTrue(pinned.wait(for: \.label, toEqual: "ἀγάπη", timeout: 45))
+        if fromBook {
+            app.buttons["lamp.study.options"].firstMatch.tap()
+            let maximize = app.buttons["Maximize"].firstMatch
+            XCTAssertTrue(maximize.waitForExistence(timeout: 5))
+            maximize.tap()
+            XCTAssertTrue(app.buttons["lamp.study.minimize"].firstMatch.waitForExistence(timeout: 8))
+        }
+        tapLink("Read about Eden")
+        XCTAssertTrue(pin.wait(for: \.isHittable, toEqual: true, timeout: 12))
+        XCTAssertTrue(open.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertTrue(app.staticTexts["Eden"].firstMatch.exists)
+    }
+
+    func checkReplacement() {
+        XCTAssertTrue(app.staticTexts["Replaces ἀγάπη, which stays in Recent."].firstMatch.waitForExistence(timeout: 5))
+    }
+
+    func pinEden() {
+        pin.tap()
+        XCTAssertTrue(open.waitForNonExistence(timeout: 10))
+        checkEden()
+    }
+
+    func checkEden() {
+        XCTAssertTrue(pinned.wait(for: \.label, toEqual: "Eden", timeout: 10))
+        XCTAssertTrue(app.buttons["lamp.study.tools"].firstMatch.exists)
+        XCTAssertTrue(app.staticTexts["Places in Genesis"].firstMatch.waitForExistence(timeout: 10))
+    }
+
+    /// Drags inside the pane, between its header and the search field,
+    /// until the pinned entry is at its end.
+    func scrollPinToEnd() {
+        for _ in 0..<8 {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.88)).press(
+                forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.79)),
+                withVelocity: .fast, thenHoldForDuration: 0)
+        }
+        Thread.sleep(forTimeInterval: 1)
+    }
+
+    func followRivers() {
+        scrollPinToEnd()
+        tapLink("Explore the rivers")
+        XCTAssertTrue(pinned.wait(for: \.label, toEqual: "Rivers", timeout: 10))
+        XCTAssertTrue(app.staticTexts["A river flowed out of Eden."].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertTrue(back.waitForExistence(timeout: 5))
+    }
+}
+#endif

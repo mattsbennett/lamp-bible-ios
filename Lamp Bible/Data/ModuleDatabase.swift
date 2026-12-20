@@ -238,6 +238,12 @@ class ModuleDatabase {
         .appendingPathComponent("usermodules.db")
     static let shared: ModuleDatabase = {
         do {
+            #if DEBUG && targetEnvironment(simulator)
+            if let fixture = StudyUITestLibrary.current {
+                try FileManager.default.createDirectory(at: fixture.root, withIntermediateDirectories: true)
+                return try ModuleDatabase(at: fixture.root.appendingPathComponent("usermodules.db"))
+            }
+            #endif
             return try ModuleDatabase(at: defaultURL)
         } catch {
             fatalError("Failed to setup module database: \(error)")

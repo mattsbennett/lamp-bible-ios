@@ -19,7 +19,11 @@ extension Notification.Name {
 class UserDatabase {
     private static let appDirectory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("UserData")
+    #if DEBUG && targetEnvironment(simulator)
+    static let shared = UserDatabase(directory: StudyUITestLibrary.current?.root.appendingPathComponent("UserData"))
+    #else
     static let shared = UserDatabase()
+    #endif
 
     private var dbQueue: DatabaseQueue?
     private let localURL: URL
