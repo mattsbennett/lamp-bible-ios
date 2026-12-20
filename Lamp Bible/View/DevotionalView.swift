@@ -511,17 +511,6 @@ struct KeyScripturesRow: View {
     }
 }
 
-/// Present from the editor's own window, including when the writing is in a sheet.
-private struct MarkdownShareSheet: UIViewControllerRepresentable {
-    let markdown: String
-
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: [markdown], applicationActivities: nil)
-    }
-
-    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
-}
-
 struct DevotionalView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
@@ -553,7 +542,6 @@ struct DevotionalView: View {
     @State private var markdownContent: String = ""
     @State private var preservesRichContentJSON = false
     @State private var showingMetadataEditor: Bool = false
-    @State private var sharingMarkdown = false
     /// Asking the writing assistant about this writing, with the words chosen
     /// in it when asked.
     @State private var askingAssistant: AgentRemoteWriting?
@@ -810,9 +798,6 @@ struct DevotionalView: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(keptEditsNotice ?? "")
-        }
-        .sheet(isPresented: $sharingMarkdown) {
-            MarkdownShareSheet(markdown: markdownContent)
         }
         .sheet(isPresented: $showingMetadataEditor) {
             MetadataEditorSheet(devotional: $devotional) {
@@ -1942,11 +1927,7 @@ struct DevotionalView: View {
                 }
                 if !linkedDecks.isEmpty { slidesButton }
                 Button("Share Writing File", systemImage: "doc", action: shareDevotional)
-                // Resolve the share payload in the sheet so the open menu
-                // doesn't depend on the editor's Markdown.
-                Button("Share as Markdown", systemImage: "square.and.arrow.up") {
-                    sharingMarkdown = true
-                }
+                ShareLink("Share as Markdown", item: markdownContent)
                 if let navigator {
                     Divider()
                     WritingPinButton(item: devotional.writingPin(moduleID: moduleId)) {
