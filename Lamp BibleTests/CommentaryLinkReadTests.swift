@@ -329,18 +329,18 @@ final class CommentaryLinkReadTests: XCTestCase {
         guard case .note(let note)? = try Self.read(Self.link(id, unit: "prologue", anchor: "sign-jars")) else { return XCTFail(id) }
         let series = try XCTUnwrap(note.book.seriesFull)
         let defaults = UserDefaults.standard
-        let kept = ["selectedCommentarySeries", "toolPanelMode"].map { ($0, defaults.object(forKey: $0)) }
-        defer {
-            for (key, value) in kept {
-                if let value { defaults.set(value, forKey: key) } else { defaults.removeObject(forKey: key) }
-            }
-        }
+        let kept = defaults.object(forKey: "selectedCommentarySeries")
+        defer { defaults.set(kept, forKey: "selectedCommentarySeries") }
         defaults.set(series, forKey: "selectedCommentarySeries")
-        defaults.set(ToolPanelMode.notes.rawValue, forKey: "toolPanelMode")
+        let suite = TemporaryDefaults()
+        defer { withExtendedLifetime(suite) {} }
+        let pane = PhoneStudyPane(defaults: suite.defaults, aiEnabled: false)
+        pane.mode = .notes
         // As an earlier panel would have: a hosted panel never redraws
         // after its first frame, so it must know its reader's numbering
         // there, or it waits for it.
-        _ = CommentaryReaderNumbering.read(translationID: UserDatabase.shared.getSettings().readerTranslation)
+        let translation = UserDatabase.shared.getSettings().readerTranslation
+        _ = CommentaryReaderNumbering.read(translationID: translation)
         let landings = CommentaryLandings.shared
         landings.land(note, readerStart: 43_001_001)
         let serial = try XCTUnwrap(landings.pending?.serial)
@@ -349,9 +349,9 @@ final class CommentaryLinkReadTests: XCTestCase {
         window.windowScene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
         window.windowLevel = .alert + 1
         window.rootViewController = UIHostingController(rootView: ToolPanelView(
-            book: 43, chapter: 1, currentVerse: 1,
+            book: 43, chapter: 1, currentVerse: 1, readerTranslationId: translation,
             toolbarsHidden: .constant(false), toolbarsCollapsed: .constant(false),
-            requestAddNoteForVerse: .constant(nil)
+            requestAddNoteForVerse: .constant(nil), pane: pane
         ))
         window.makeKeyAndVisible()
         defer { window.isHidden = true }

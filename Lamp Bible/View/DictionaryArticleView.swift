@@ -2,6 +2,18 @@ import LampCore
 import LampModuleKit
 import SwiftUI
 
+extension EnvironmentValues {
+    /// A peek can be several sheets above the reader. Release the outer
+    /// sheet as well when leaving for the pane or Dictionaries.
+    @Entry var leaveStudySheet: StudySheetExit?
+    @Entry var studyNavigator: AppNavigator?
+}
+
+struct StudySheetExit {
+    let dismiss: () -> Void
+    init(_ dismiss: @escaping () -> Void) { self.dismiss = dismiss }
+}
+
 extension View {
     @ViewBuilder
     func dictionaryArticleFallback(_ place: Binding<DictionaryArticlePlace?>, enabled: Bool) -> some View {
@@ -38,6 +50,15 @@ struct DictionaryArticleSheet: View {
     var others: [DictionaryArticlePlace] = []
     var sources: [LampDictionarySource] = []
     var onTitle: ((String) -> Void)?
+    var opensBooksInSheet = false
+    var pinned: LampPinnedItem?
+    var text = LampToolText.current
+
+    @Environment(AppNavigator.self) private var navigator: AppNavigator?
+    @Environment(\.leaveStudySheet) private var leaveStudySheet
+    @Environment(\.studyNavigator) private var studyNavigator
+    @State private var linkedLexicon: DictionaryArticlePlace?
+    @State private var revision = 0
 
     private struct Lookup: Identifiable {
         let key: String
@@ -55,11 +76,11 @@ struct DictionaryArticleSheet: View {
     @State private var commentary: CommentaryLinkPage?
     @State private var alert: BookPlaceAlert?
     @State private var places = ModulePlaceOpener()
-    private let text = LampToolText.current
+    private var inline: Bool { screenNavigator != nil || pinned != nil }
 
     var body: some View {
         ZStack {
-            if screenNavigator != nil, case .article(let place) = root {
+            if inline, case .article(let place) = root {
                 page(place)
             } else {
                 NavigationStack(path: $path) {
@@ -76,6 +97,15 @@ struct DictionaryArticleSheet: View {
                 }
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { notice in
+            if pinned != nil && DictionariesView.shouldRefresh(for: notice) {
+                places.cancel()
+                revision &+= 1
+            }
+        }
+        .dictionaryArticleSheet($linkedLexicon, translationID: translationID,
+                                readerTranslationID: readerTranslationID, onNavigateToVerse: onNavigateToVerse)
+        .environment(\.leaveStudySheet, leaveStudySheet ?? StudySheetExit { linkedLexicon = nil })
         .sheet(item: $preview) { _ in
             PreviewSheet(
                 state: $preview, translationId: translationID,
@@ -98,9 +128,17 @@ struct DictionaryArticleSheet: View {
             CommentaryLinkSheet(
                 root: page, translationID: translationID, readerTranslationID: readerTranslationID, onNavigateToVerse: navigate
             )
+            .environment(\.leaveStudySheet, leaveStudySheet ?? StudySheetExit {
+                commentary = nil
+                if !inline { dismiss() }
+            })
         }
         .fullScreenCover(item: $linkedBook) { book in
             BookModuleView(moduleId: book.moduleID, initialPlace: book.place)
+                .environment(\.leaveStudySheet, leaveStudySheet ?? StudySheetExit {
+                    linkedBook = nil
+                    if !inline { dismiss() }
+                })
         }
         .bookPlaceAlert($alert)
         .onChange(of: path) { places.cancel() }
@@ -113,7 +151,7 @@ struct DictionaryArticleSheet: View {
                 preview = nil
                 lookup = nil
                 commentary = nil
-                if screenNavigator == nil { dismiss() }
+                if !inline { dismiss() }
                 navigate(verse)
             }
         }
@@ -122,13 +160,35 @@ struct DictionaryArticleSheet: View {
     private func page(_ place: DictionaryArticlePlace) -> some View {
         DictionaryArticlePageView(
             place: place, text: text, translationID: translationID, navigate: navigate,
-            onOpen: open, others: others, sources: sources, onTitle: onTitle, closeSheet: screenNavigator == nil ? { dismiss() } : nil,
+            onOpen: open, others: others, sources: sources, onTitle: onTitle,
+            actions: articleActions, expectedID: pinned?.id, closeSheet: inline ? nil : { dismiss() },
             back: path.isEmpty ? nil : { _ = path.popLast() }
         ) { entry in
             places.cancel()
             lookup = Lookup(key: entry.key, lexicon: "user-\(entry.moduleID)")
         }
         .id(place)
+        .id(text.size)
+        .id(revision)
+    }
+
+    private var articleActions: StudyArticleActions? {
+        guard pinned == nil else { return nil }
+        if let screenNavigator { return StudyArticleActions(navigator: screenNavigator, exit: nil) }
+        guard let target = studyNavigator ?? navigator, studyNavigator != nil || target.currentPlace == .reader else {
+            return nil
+        }
+        return StudyArticleActions(navigator: target) {
+            dismiss()
+            leaveStudySheet?.dismiss()
+        }
+    }
+
+    private var follow: ((LampPinnedItem, DictionaryArticlePlace) -> Void)? {
+        guard let pinned else { return nil }
+        return { item, place in
+            PhoneStudyPane.shared.follow(item, at: place, from: pinned.id) { linkedLexicon = $0 }
+        }
     }
 
     private var close: some ToolbarContent {
@@ -142,7 +202,7 @@ struct DictionaryArticleSheet: View {
         let origin = path
         switch ModuleTextLink(url) {
         case .dictionaryPlace(let link):
-            places.openDictionary(link, url: url, local: { place in
+            places.openDictionary(link, url: url, follow: follow, local: { place in
                 guard origin == path else { return }
                 if let screenNavigator { screenNavigator.open(.dictionaryEntry(place)) }
                 else { path.append(place) }
@@ -169,7 +229,7 @@ struct DictionaryArticleSheet: View {
                 guard origin == path else { return }
                 switch opening {
                 case .book(let book):
-                    if let screenNavigator { screenNavigator.open(.book(LampExactID(book.moduleID), place: book.place)) }
+                    if let screenNavigator, !opensBooksInSheet { screenNavigator.open(.book(LampExactID(book.moduleID), place: book.place)) }
                     else { linkedBook = book }
                 case .alert(let missing): alert = missing
                 }
@@ -192,6 +252,44 @@ struct DictionaryArticleSheet: View {
     }
 }
 
+struct StudyArticleActions {
+    let navigator: AppNavigator
+    let exit: (() -> Void)?
+
+    func offers(_ item: LampPinnedItem) -> Bool {
+        exit == nil || item.kind == .bibleDictionaryEntry
+    }
+}
+
+private struct StudyArticleButtons: View {
+    let actions: StudyArticleActions
+    let item: LampPinnedItem
+    let place: DictionaryArticlePlace
+    private let pane = PhoneStudyPane.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button("Pin Beside Reader", systemImage: "pin") { perform(.pin) }
+                .accessibilityIdentifier("lamp.study.pin")
+            if let line = pane.replacementLine(for: item) {
+                Text(line).font(.caption).foregroundStyle(.secondary)
+            }
+            if actions.exit != nil {
+                Button("Open in Dictionaries", systemImage: "arrow.up.forward.square") { perform(.open) }
+                    .accessibilityIdentifier("lamp.study.open")
+            }
+        }
+        .buttonStyle(.bordered)
+        .buttonBorderShape(.capsule)
+        .font(.subheadline.weight(.medium))
+    }
+
+    private func perform(_ action: PhoneStudyPane.ArticleAction) {
+        actions.exit?()
+        pane.perform(action, item: item, place: place, in: actions.navigator)
+    }
+}
+
 struct DictionaryArticlePageView: View {
     let place: DictionaryArticlePlace
     let text: LampToolText
@@ -201,6 +299,8 @@ struct DictionaryArticlePageView: View {
     let others: [DictionaryArticlePlace]
     let sources: [LampDictionarySource]
     let onTitle: ((String) -> Void)?
+    let actions: StudyArticleActions?
+    let expectedID: LampPinnedItem.ID?
     let closeSheet: (() -> Void)?
     let back: (() -> Void)?
     let onSenses: (LampDictionaryResult) -> Void
@@ -234,7 +334,7 @@ struct DictionaryArticlePageView: View {
     private var content: some View {
         ZStack {
             if let loaded, loaded.place == place {
-                if let page = loaded.page {
+                if let page = loaded.page, expectedID == nil || page.pin.id == expectedID {
                     article(page, serial: loaded.serial)
                         .environment(\.openURL, OpenURLAction { onOpen($0, page.document?.references ?? []) })
                 } else {
@@ -259,6 +359,9 @@ struct DictionaryArticlePageView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: style.paragraphSpacing) {
                     if let lexicon = page.lexicon {
+                        if let actions, actions.offers(page.pin) {
+                            StudyArticleButtons(actions: actions, item: page.pin, place: place)
+                        }
                         LexiconEntryView(entry: lexicon, senses: page.senses, translationId: translationID,
                                          onNavigateToVerse: navigate, baseFontSize: text.size)
                             .id(-1)
@@ -268,6 +371,10 @@ struct DictionaryArticlePageView: View {
                         Text(verbatim: page.title)
                             .font(style.font(1.4, weight: .bold))
                             .id(-1)
+                        if let actions, actions.offers(page.pin) {
+                            StudyArticleButtons(actions: actions, item: page.pin, place: place)
+                            Divider()
+                        }
                         if !page.entry.senses.isEmpty {
                             Button { onSenses(page.entry) } label: {
                                 Label("Senses", systemImage: "list.bullet").font(style.font())

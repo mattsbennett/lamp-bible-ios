@@ -83,12 +83,12 @@ struct CommentaryLinkSheet: View {
     var onNavigateToVerse: ((Int) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.leaveStudySheet) private var leaveStudySheet
     /// The translation this window's reader shows, as the reader keeps it:
     /// where the note's arrow lands when the host doesn't say.
     @SceneStorage("readerTranslationId") private var sceneReaderTranslationID: String = ""
     // What the note's arrow sets: the panel shown, on the note's commentary.
     @AppStorage("selectedCommentarySeries") private var panelSeries: String = ""
-    @AppStorage("toolPanelMode") private var panelMode: ToolPanelMode = .commentary
     @AppStorage("notesPanelVisible") private var panelVisible: Bool = false
     @State private var path: [CommentaryLinkPage] = []
     @State private var preview: PreviewSheetState?
@@ -118,6 +118,7 @@ struct CommentaryLinkSheet: View {
                 }
             }
         )
+        .environment(\.leaveStudySheet, leaveStudySheet ?? StudySheetExit { dismiss() })
         .sheet(item: $preview) { _ in
             PreviewSheet(
                 state: $preview,
@@ -231,7 +232,7 @@ struct CommentaryLinkSheet: View {
     private func openInReader(_ note: CommentaryLinkedNote, at start: Int) {
         guard let navigate = onNavigateToVerse, let series = note.book.seriesFull else { return }
         panelSeries = series
-        panelMode = .commentary
+        PhoneStudyPane.shared.mode = .commentary
         panelVisible = true
         CommentaryLandings.shared.land(note, readerStart: start)
         dismiss()

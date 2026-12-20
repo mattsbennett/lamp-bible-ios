@@ -56,6 +56,21 @@ final class DictionaryArticlePagesTests: XCTestCase {
         XCTAssertFalse(page.senses.isEmpty)
     }
 
+    @MainActor
+    func testPinnedLinkResolvesKindAndTitleBeforeFollowing() async throws {
+        let user = try database()
+        try user.write { try insert($0, key: "alpha", title: "Alpha") }
+        let opener = ModulePlaceOpener()
+        let target = try place("alpha", anchor: "part")
+        var pin: LampPinnedItem?
+        await opener.openDictionary(target.link, url: try XCTUnwrap(target.link.placeURL), user: user,
+                                    follow: { item, place in pin = item; XCTAssertEqual(place, target) },
+                                    local: { _ in XCTFail("Opened a sheet") }, web: { _ in XCTFail("Opened the web") }).value
+        XCTAssertEqual(pin, LampPinnedItem(kind: .bibleDictionaryEntry, moduleID: "sample", key: "alpha", title: "Alpha"))
+        let page = try await DictionaryArticlePages.read(target, fontSize: 17, user: user)
+        XCTAssertEqual(pin, page?.pin)
+    }
+
     func testCatalogListsSensesWithoutArticles() async throws {
         let user = try database()
         let catalog = try await PhoneDictionaryCatalog.load(user: user)

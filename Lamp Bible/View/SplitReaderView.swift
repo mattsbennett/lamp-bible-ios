@@ -42,7 +42,9 @@ struct SplitReaderView: View {
     @AppStorage("toolPanelScrollLinked") private var isScrollLinked: Bool = true
     @AppStorage("notesPanelVisible") private var notesPanelVisible: Bool = false
     @AppStorage("notesPanelOrientation") private var notesPanelOrientation: String = "bottom"
-    @AppStorage("toolPanelMode") private var toolPanelMode: ToolPanelMode = .commentary
+    private let pane = PhoneStudyPane.shared
+    @Environment(AppNavigator.self) private var navigator: AppNavigator?
+    @State private var localStudy = AppNavigator()
     @AppStorage("toolFontSize") private var toolFontSize: Int = 16
     @AppStorage("selectedNotesModuleId") private var notesModuleId: String = "notes"
     @AppStorage("selectedCommentarySeries") private var selectedCommentarySeries: String = ""
@@ -149,7 +151,8 @@ struct SplitReaderView: View {
 
     /// Display name for current tool panel mode
     private var currentToolDisplayName: String {
-        switch toolPanelMode {
+        switch pane.mode {
+        case .pinned: return pane.study.pinned?.title ?? "Pin"
         case .notes:
             return "Notes"
         case .commentary:
@@ -172,6 +175,25 @@ struct SplitReaderView: View {
         // layouts, one with the panel and one without, made a new reader at
         // each change, which reloaded the chapter at its top.
         splitView
+        .environment(\.studyNavigator, navigator ?? localStudy)
+        .environment(\.leaveStudySheet, nil)
+        // A passage pushed inside a full-screen book owns its own stack.
+        // Keep Dictionaries local there so Back returns to this passage.
+        .sheet(isPresented: Binding(
+            get: { localStudy.currentPlace == .dictionaries },
+            set: { if !$0 { localStudy.pop(to: .today) } }
+        )) {
+            NavigationStack {
+                localDictionaries
+            }
+            .environment(localStudy)
+        }
+        .onChange(of: localStudy.path) {
+            if case .passage(let passage) = localStudy.path.last {
+                if let verse = passage.verseID { requestScrollToVerseId = verse }
+                localStudy.pop(to: .today)
+            }
+        }
         // Ensure content/background extends behind any bottom toolbar so we don't
         // see the underlying window's black background.
         .background(LampTheme.readerBackground)
@@ -190,6 +212,10 @@ struct SplitReaderView: View {
                 hasUserScrolled = true
             }
         }
+        .onChange(of: pane.reveal) {
+            toolbarsHidden = false
+            toolbarsCollapsed = false
+        }
         .task(id: toolRevision) { await loadToolModules() }
         .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { notification in
             let changed = LibraryModulesChange.types(in: notification)
@@ -200,6 +226,16 @@ struct SplitReaderView: View {
             }
         }
         // Note: Scroll sync is now handled entirely by UIKit via ReaderScrollSpy and ScrollSyncCoordinator
+    }
+
+    @ViewBuilder private var localDictionaries: some View {
+        let close = { localStudy.pop(to: .today) }
+        if case .dictionaryEntry(let place, let others) = localStudy.path.last {
+            DictionariesView(place: place, others: others, close: close)
+                .id(place)
+        } else {
+            DictionariesView(close: close)
+        }
     }
 
     /// These are all database reads. `.task` runs on the main actor, so without
@@ -514,7 +550,6 @@ struct SplitReaderView: View {
             initialToolbarMode: initialToolbarMode,
             // Horizontal split toolbar integration
             isHorizontalSplit: isHorizontalSplit,
-            toolPanelMode: $toolPanelMode,
             toolDisplayName: currentToolDisplayName,
             isScrollLinked: $isScrollLinked,
             toolFontSize: $toolFontSize,
@@ -571,7 +606,7 @@ struct SplitReaderView: View {
             if !notesPanelVisible {
                 notesPanelVisible = true
             }
-            toolPanelMode = .notes
+            pane.mode = .notes
             pendingAddNoteVerse = verse
         case .highlight:
             // Highlight the verse with the current/default color

@@ -1937,6 +1937,7 @@ struct NoteSectionCell: View {
     let onEditorContent: ((String) -> Void)?
     let onNavigateToVerse: ((Int) -> Void)?
     let onNavigateToVerseId: ((Int) -> Void)?
+    let onDictionary: (DictionaryArticlePlace) -> Void
     let onEditVerseRange: ((Int) -> Void)?  // (sectionIndex)
     let onShowFootnotePicker: ((Int, Int?) -> Void)?  // (sectionIndex, cursorPosition?)
     let onEditFootnote: ((Int, UserNotesFootnote) -> Void)?  // (sectionIndex, footnote)
@@ -1987,7 +1988,7 @@ struct NoteSectionCell: View {
                     onPlainTap: onOpenEditor.map { open in
                         { point in open(CGPoint(x: point.x + Self.textInset.leading, y: point.y + Self.textInset.top)) }
                     },
-                    media: media
+                    media: media, onDictionary: onDictionary
                 )
                 .frame(maxWidth: .infinity, alignment: .topLeading)
                 .padding(Self.textInset)
@@ -2065,7 +2066,7 @@ struct NoteSectionCell: View {
                             content: footnote.content.plainText,
                             fontSize: Int(Double(fontSize) * 0.9),
                             translationId: translationId,
-                            onNavigateToVerse: onNavigateToVerse
+                            onNavigateToVerse: onNavigateToVerse, onDictionary: onDictionary
                         )
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -2082,22 +2083,16 @@ struct NoteSectionCell: View {
     }
 }
 
-enum ToolPanelMode: String, CaseIterable {
-    case notes = "Notes"
-    case commentary = "Commentary"
-    case devotionals = "Devotionals"
-    /// The Mac's reader chats, followed and continued from here. Offered only
-    /// while the AI features are on.
-    case chat = "Chat"
+enum ToolPanelMode {
+    case notes, commentary, devotionals, chat, pinned
 
-    /// The name the panel shows. The raw values are what `toolPanelMode`
-    /// stores, so they keep the old "Devotionals" and only this says Writing.
     var displayName: String {
         switch self {
         case .notes: "Notes"
         case .commentary: "Commentary"
         case .devotionals: "Writing"
         case .chat: "Chat"
+        case .pinned: "Pin"
         }
     }
 }
@@ -2128,14 +2123,21 @@ struct ToolPanelView: View {
     var sharedHeaderHeight: CGFloat = 0
     @Binding var requestAddNoteForVerse: Int?  // External trigger to add note for a specific verse
 
-    // User settings for translation ID
-    @State private var userSettings: UserSettings = UserDatabase.shared.getSettings()
+    // Resolve the saved translation against the installed editions off main.
+    @State private var savedTranslation: String?
+    @State private var settingsRevision = 0
+    private var panelTranslation: String {
+        savedTranslation ?? readerTranslationId ?? UserSettings().readerTranslationId
+    }
 
     // Direct coordinator reference for scroll sync
     private let scrollCoordinator = ScrollSyncCoordinator.shared
 
-    @AppStorage("toolPanelMode") private var panelMode: ToolPanelMode = .commentary
-    @ObservedObject private var aiFeatures = AIFeatures.shared
+    var pane = PhoneStudyPane.shared
+    private var panelMode: ToolPanelMode {
+        get { pane.mode }
+        nonmutating set { pane.mode = newValue }
+    }
     @AppStorage("notesPanelVisible") private var notesPanelVisible: Bool = false
     @AppStorage("toolPanelScrollLinked") private var isScrollLinked: Bool = true
     @AppStorage("bottomToolbarMode") private var bottomToolbarMode: BottomToolbarMode = .navigation
@@ -2258,6 +2260,8 @@ struct ToolPanelView: View {
     /// The note sheet a commentary link in the panel opened.
     @State private var commentaryLinkPage: CommentaryLinkPage? = nil
     @State private var commentaryArticle: DictionaryArticlePlace?
+    @State private var noteArticle: DictionaryArticlePlace?
+    @State private var maximizedArticle: DictionaryArticlePlace?
     @State private var commentaryPlaces = ModulePlaceOpener()
     /// A book a commentary's link opened, over the panel.
     @State private var commentaryLinkedBook: BookLinkedBook? = nil
@@ -2290,9 +2294,7 @@ struct ToolPanelView: View {
     @State private var commentaryItemByOccurrence: [CommentaryItemOccurrence: PreviewItem] = [:]
 
     // Devotionals state
-    @State private var showingDevotionalPicker: Bool = true
-    @State private var selectedDevotional: Devotional? = nil
-    @State private var devotionalViewMode: DevotionalViewMode = .read
+    @State private var selectedDevotional: LinkedWriting?
     @State private var devotionalsModules: [(id: String, name: String)] = []
     @AppStorage("selectedDevotionalsModuleId") private var devotionalsModuleId: String = WritingCollection.id
 
@@ -2320,6 +2322,7 @@ struct ToolPanelView: View {
 
     /// Display name for current panel mode - shows module/series name
     private var currentPanelModeDisplayName: String {
+        if panelMode == .pinned { return pane.study.pinned?.title ?? "Pin" }
         if panelMode == .commentary {
             return selectedCommentarySeries.isEmpty ? "Commentary" : selectedCommentarySeries
         } else if panelMode == .notes {
@@ -2351,7 +2354,7 @@ struct ToolPanelView: View {
     }
 
     private var verseCountKey: VerseCountKey {
-        VerseCountKey(translationId: UserDatabase.shared.getSettings().readerTranslation, book: book, chapter: chapter)
+        VerseCountKey(translationId: panelTranslation, book: book, chapter: chapter)
     }
 
     private func loadVerseCount() async {
@@ -2363,12 +2366,19 @@ struct ToolPanelView: View {
         maxVerseInChapter = max(1, count)
     }
 
+    private func loadSavedTranslation() async {
+        let translation = await Task.detached { UserDatabase.shared.getSettings().readerTranslation }.value
+        guard !Task.isCancelled else { return }
+        savedTranslation = translation
+    }
+
     var body: some View {
         panelBody
+            .onReceive(NotificationCenter.default.publisher(for: .userDatabaseDidChange)) { _ in
+                settingsRevision &+= 1
+            }
+            .task(id: settingsRevision) { await loadSavedTranslation() }
             .task(id: verseCountKey) { await loadVerseCount() }
-            // The Chat panel goes with the AI features, here or on another device.
-            .onAppear { leaveChatIfAIOff() }
-            .onChange(of: aiFeatures.isEnabled) { leaveChatIfAIOff() }
             // Notes another device changed, taken in by a sync pass.
             .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { notification in
                 let changed = LibraryModulesChange.types(in: notification)
@@ -2390,17 +2400,13 @@ struct ToolPanelView: View {
             }
     }
 
-    private func leaveChatIfAIOff() {
-        if panelMode == .chat && !aiFeatures.isEnabled { panelMode = .commentary }
-    }
-
     /// The Mac's reader chats, each message sent with the verse in view.
     private var chatContent: some View {
         AgentRemotePanel(
             reading: LampAgentRemoteReading(
                 verse: book * 1_000_000 + chapter * 1_000 + max(currentVerse, 1),
                 chapter: book * 1_000_000 + chapter * 1_000,
-                translationID: readerTranslationId ?? userSettings.readerTranslation
+                translationID: readerTranslationId ?? panelTranslation
             ),
             referenceLabel: "\(bookName) \(chapter):\(max(currentVerse, 1))",
             toolText: toolText,
@@ -2423,12 +2429,43 @@ struct ToolPanelView: View {
         return windowSafeArea.bottom
     }
 
+    private func pinnedContent(_ item: LampPinnedItem) -> some View {
+        VStack(spacing: 0) {
+            HStack {
+                if let previous = pane.study.backSteps.first {
+                    Button(previous.title, systemImage: "chevron.backward") { pane.apply(.back) }
+                        .accessibilityLabel("Back to \(previous.title)")
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                Text("Doesn’t follow the passage").font(.caption).foregroundStyle(.secondary)
+            }
+            .font(.subheadline)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 4)
+            DictionaryArticleSheet(
+                root: .article(pane.landing ?? item.articlePlace),
+                translationID: panelTranslation, readerTranslationID: readerTranslationId,
+                onNavigateToVerse: onNavigateToVerse, pinned: item, text: toolText
+            )
+            .id(item.id)
+            .contentMargins(.top, 0, for: .scrollContent)
+            .contentMargins(.bottom, bottomObscuredHeight, for: .scrollContent)
+        }
+        .padding(.top, hideHeader ? sharedHeaderHeight + windowSafeArea.top : 0)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+
     private var panelBody: some View {
         ZStack(alignment: .top) {
             // Content layer
             VStack(spacing: 0) {
-                if panelMode == .notes {
+                if panelMode == .pinned, let item = pane.study.pinned {
+                    pinnedContent(item)
+                } else if panelMode == .notes {
                     notesContent
+                        .dictionaryArticleSheet($noteArticle, translationID: panelTranslation,
+                                                readerTranslationID: readerTranslationId, onNavigateToVerse: onNavigateToVerse)
                 } else if panelMode == .devotionals {
                     devotionalsContent
                 } else if panelMode == .chat {
@@ -2477,12 +2514,11 @@ struct ToolPanelView: View {
                 } else {
                 HStack {
                     // An open writing goes back to the list from here.
-                    if panelMode == .devotionals && !showingDevotionalPicker && selectedDevotional != nil {
+                    if panelMode == .devotionals && selectedDevotional != nil {
                         Button {
                             if let leave = panelWritingMenu?.leave {
                                 leave()
                             } else {
-                                showingDevotionalPicker = true
                                 selectedDevotional = nil
                             }
                         } label: {
@@ -2495,109 +2531,11 @@ struct ToolPanelView: View {
                         .accessibilityLabel("All Writing")
                     }
 
-                    Menu {
-                    // Notes modules shown by name
-                    if !notesModules.isEmpty {
-                        ForEach(notesModules, id: \.id) { module in
-                            Button {
-                                notesModuleId = module.id
-                                panelMode = .notes
-                            } label: {
-                                if panelMode == .notes && LampExactID.same(notesModuleId, module.id) {
-                                    Label(module.name, systemImage: "checkmark")
-                                } else {
-                                    Text(module.name)
-                                }
-                            }
-                        }
-                    } else {
-                        // Fallback if no modules loaded yet
-                        Button {
-                            panelMode = .notes
-                        } label: {
-                            if panelMode == .notes {
-                                Label(ToolPanelMode.notes.displayName, systemImage: "checkmark")
-                            } else {
-                                Text(ToolPanelMode.notes.displayName)
-                            }
-                        }
+                    StudyHeader(pane: pane, toolName: currentPanelModeDisplayName, notes: notesModules,
+                                commentary: commentarySeries, writings: devotionalsModules) {
+                        if let leave = panelWritingMenu?.leave { leave() }
+                        else { selectedDevotional = nil }
                     }
-
-                    // Commentary series shown by series name
-                    if !commentarySeries.isEmpty {
-                        Divider()
-                        ForEach(commentarySeries, id: \.self) { series in
-                            Button {
-                                selectedCommentarySeries = series
-                                panelMode = .commentary
-                            } label: {
-                                if panelMode == .commentary && selectedCommentarySeries == series {
-                                    Label(series, systemImage: "checkmark")
-                                } else {
-                                    Text(series)
-                                }
-                            }
-                        }
-                    }
-
-                    // Devotionals modules shown by name
-                    if !devotionalsModules.isEmpty {
-                        Divider()
-                        ForEach(devotionalsModules, id: \.id) { module in
-                            Button {
-                                devotionalsModuleId = module.id
-                                panelMode = .devotionals
-                                showingDevotionalPicker = true
-                                selectedDevotional = nil
-                            } label: {
-                                if panelMode == .devotionals && LampExactID.same(devotionalsModuleId, module.id) {
-                                    Label(DevotionalPickerView.displayName(ofModuleNamed: module.name), systemImage: "checkmark")
-                                } else {
-                                    Text(DevotionalPickerView.displayName(ofModuleNamed: module.name))
-                                }
-                            }
-                        }
-                    } else {
-                        // Fallback if no devotionals modules loaded yet
-                        Divider()
-                        Button {
-                            panelMode = .devotionals
-                            showingDevotionalPicker = true
-                            selectedDevotional = nil
-                        } label: {
-                            if panelMode == .devotionals {
-                                Label(ToolPanelMode.devotionals.displayName, systemImage: "checkmark")
-                            } else {
-                                Text(ToolPanelMode.devotionals.displayName)
-                            }
-                        }
-                    }
-
-                    // The Mac's chats, while the AI features are on
-                    if aiFeatures.isEnabled {
-                        Divider()
-                        Button {
-                            panelMode = .chat
-                        } label: {
-                            if panelMode == .chat {
-                                Label(ToolPanelMode.chat.displayName, systemImage: "checkmark")
-                            } else {
-                                Text(ToolPanelMode.chat.displayName)
-                            }
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(currentPanelModeDisplayName)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        Image(systemName: "chevron.up.chevron.down")
-                            .imageScale(.small)
-                    }
-                }
-                .modifier(ConditionalGlassButtonStyle())
-
-                Spacer()
 
                 if panelMode == .notes {
                     notesStatusIndicator
@@ -2667,9 +2605,13 @@ struct ToolPanelView: View {
         .onReceive(NotificationCenter.default.publisher(for: .translationsDidChange)) { _ in
             commentaryNumbering = nil
             commentaryNumberingGeneration += 1
+            settingsRevision &+= 1
         }
         .sheet(isPresented: $isMaximized) {
             maximizedNotesSheet
+                .dictionaryArticleSheet($maximizedArticle, translationID: panelTranslation,
+                                        readerTranslationID: readerTranslationId, onNavigateToVerse: onNavigateToVerse)
+                .environment(\.leaveStudySheet, StudySheetExit { isMaximized = false })
         }
         .sheet(isPresented: Binding(
             get: { !isMaximized && showingAddVerseSheet },
@@ -2836,9 +2778,6 @@ struct ToolPanelView: View {
             // Resume scroll sync
             scrollCoordinator.isPaused = false
         }
-        .onAppear {
-            userSettings = UserDatabase.shared.getSettings()
-        }
         .task {
             // Load notes modules, devotionals modules, and commentary series early for picker
             await loadNotesModules()
@@ -2847,7 +2786,10 @@ struct ToolPanelView: View {
         .task(id: commentaryRevision) {
             await loadCommentarySeriesOnly()
         }
-        .onChange(of: panelMode) { _, _ in
+        .onChange(of: panelMode) { previous, _ in
+            // The editor withdraws its Back action when another tool takes
+            // the pane. The next Writing choice opens its own collection.
+            if previous == .devotionals { selectedDevotional = nil }
             // Reset scroll state when switching modes
             lastReportedVerse = 0
             scrollPosition = nil
@@ -3243,7 +3185,7 @@ struct ToolPanelView: View {
                 word: "",
                 strongs: [item.key],
                 morphology: nil,
-                translationId: userSettings.readerTranslation,
+                translationId: panelTranslation,
                 onNavigateToVerse: { verseId in
                     commentaryStrongsKey = nil
                     onNavigateToVerse?(verseId)
@@ -3258,7 +3200,7 @@ struct ToolPanelView: View {
         .sheet(item: $commentaryPreviewState) { _ in
             PreviewSheet(
                 state: $commentaryPreviewState,
-                translationId: userSettings.readerTranslation,
+                translationId: panelTranslation,
                 onNavigateToVerse: onNavigateToVerse,
                 // A commentary cites in the English scheme; its arrow moves
                 // this window's reader, in the translation it shows.
@@ -3272,20 +3214,22 @@ struct ToolPanelView: View {
         .onChange(of: commentaryRequest) { commentaryPlaces.cancelDictionary() }
         .onDisappear { commentaryPlaces.cancel() }
         .dictionaryArticleSheet(
-            $commentaryArticle, translationID: userSettings.readerTranslation,
+            $commentaryArticle, translationID: panelTranslation,
             readerTranslationID: readerTranslationId, onNavigateToVerse: onNavigateToVerse
         )
         .sheet(item: $commentaryLinkPage) { page in
             CommentaryLinkSheet(
                 root: page,
-                translationID: userSettings.readerTranslation,
+                translationID: panelTranslation,
                 readerTranslationID: readerTranslationId,
                 onNavigateToVerse: onNavigateToVerse
             )
+            .environment(\.leaveStudySheet, StudySheetExit { commentaryLinkPage = nil })
         }
         // As the library opens a book.
         .fullScreenCover(item: $commentaryLinkedBook) { linked in
             BookModuleView(moduleId: linked.moduleID, initialPlace: linked.place)
+                .environment(\.leaveStudySheet, StudySheetExit { commentaryLinkedBook = nil })
         }
         .bookPlaceAlert($commentaryPlaceAlert)
     }
@@ -3429,7 +3373,7 @@ struct ToolPanelView: View {
 
     /// The translation the reader beside the panel shows.
     private var commentaryReaderTranslationID: String {
-        readerTranslationId ?? userSettings.readerTranslation
+        readerTranslationId ?? panelTranslation
     }
 
     /// The reader's numbering, once read for the translation it shows, by
@@ -3812,11 +3756,13 @@ struct ToolPanelView: View {
     private func loadCommentarySeriesOnly() async {
         seriesGeneration &+= 1
         let generation = seriesGeneration
+        let preferred = await Task.detached { UserDatabase.shared.getSettings().defaultCommentarySeries }.value
+        guard !Task.isCancelled, generation == seriesGeneration else { return }
         let list = await Self.commentarySeriesList(bundled: .shared, user: moduleDatabase)
         guard !Task.isCancelled, generation == seriesGeneration else { return }
         seriesFailed = list.failed
         commentarySeries = list.names
-        if let replacement = list.replacement(for: selectedCommentarySeries, preferred: userSettings.defaultCommentarySeries) {
+        if let replacement = list.replacement(for: selectedCommentarySeries, preferred: preferred) {
             selectedCommentarySeries = replacement
         }
     }
@@ -4218,7 +4164,7 @@ struct ToolPanelView: View {
         return NoteSectionCell(
             data: data,
             fontSize: toolFontSize,
-            translationId: userSettings.readerTranslation,
+            translationId: panelTranslation,
             editorKey: editorKey(for: sectionId),
             isEditorOpen: !readOnly && editingNoteSectionId == sectionId,
             noteEditor: noteEditor,
@@ -4239,6 +4185,10 @@ struct ToolPanelView: View {
             onNavigateToVerseId: { verseId in
                 if isMaximized { isMaximized = false }
                 onNavigateToVerse?(verseId)
+            },
+            onDictionary: { place in
+                if isMaximized { maximizedArticle = place }
+                else { noteArticle = place }
             },
             onEditVerseRange: { sectionIndex in
                 if sectionIndex < sections.count && !sections[sectionIndex].isGeneral {
@@ -4292,7 +4242,7 @@ struct ToolPanelView: View {
     private var notePassageSheet: some View {
         PreviewSheet(
             state: $passagePreview,
-            translationId: userSettings.readerTranslation,
+            translationId: panelTranslation,
             onNavigateToVerse: { verseId in
                 if isMaximized { isMaximized = false }
                 onNavigateToVerse?(verseId)
@@ -4464,47 +4414,23 @@ struct ToolPanelView: View {
 
     @ViewBuilder
     private var devotionalsPage: some View {
-        if showingDevotionalPicker {
-            DevotionalPickerView(
-                isFullScreen: false,
-                showNewProminent: false,
-                initialModuleId: devotionalsModuleId,
-                onSelect: { devotional in
-                    selectedDevotional = devotional
-                    showingDevotionalPicker = false
-                    devotionalViewMode = .read
-                },
-                onBack: {
-                    // Switch back to commentary mode when backing out of picker
-                    panelMode = .commentary
-                }
-            )
-        } else if let devotional = selectedDevotional {
+        if let selectedDevotional {
             DevotionalView(
-                devotional: devotional,
-                moduleId: devotionalsModuleId,
-                onBack: {
-                    showingDevotionalPicker = true
-                    selectedDevotional = nil
-                },
+                devotional: selectedDevotional.devotional,
+                moduleId: selectedDevotional.moduleId,
+                onBack: { self.selectedDevotional = nil },
                 onNavigateToVerse: onNavigateToVerse,
                 panelMenu: panelWritingMenu
             )
         } else {
-            // Fallback: show picker
             DevotionalPickerView(
                 isFullScreen: false,
                 showNewProminent: false,
                 initialModuleId: devotionalsModuleId,
-                onSelect: { devotional in
-                    selectedDevotional = devotional
-                    showingDevotionalPicker = false
-                    devotionalViewMode = .read
-                },
-                onBack: {
-                    panelMode = .commentary
-                }
+                onSelect: { selectedDevotional = $0 },
+                onBack: { panelMode = .commentary }
             )
+            .id(LampExactID(devotionalsModuleId))
         }
     }
 
@@ -4531,24 +4457,25 @@ struct ToolPanelView: View {
                 }
 
                 // Scroll link toggle
-                Button {
-                    isScrollLinked.toggle()
-                    showingOptionsMenu = false
-                } label: {
-                    Label(
-                        isScrollLinked ? "Unlink Scroll" : "Link Scroll",
-                        systemImage: isScrollLinked ? "link.circle.fill" : "link.circle"
-                    )
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
+                if panelMode != .pinned {
+                    Button {
+                        isScrollLinked.toggle()
+                        showingOptionsMenu = false
+                    } label: {
+                        Label(
+                            isScrollLinked ? "Unlink Scroll" : "Link Scroll",
+                            systemImage: isScrollLinked ? "link.circle.fill" : "link.circle"
+                        )
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
                 }
-                .buttonStyle(.plain)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-
                 // Split direction toggle (iPad only)
                 if horizontalSizeClass != .compact {
-                    Divider()
+                    if panelMode != .pinned { Divider() }
 
                     Button {
                         notesPanelOrientation = notesPanelOrientation == "right" ? "bottom" : "right"
@@ -4566,7 +4493,7 @@ struct ToolPanelView: View {
                     .padding(.vertical, 12)
                 }
 
-                Divider()
+                if panelMode != .pinned || horizontalSizeClass != .compact { Divider() }
 
                 // Hide Tools
                 Button {
@@ -5438,7 +5365,8 @@ class VerseReferenceParser {
 private let NoteTappableIndexKey = NSAttributedString.Key("noteTappableIndex")
 
 /// Renders note content to NSAttributedString with tappable verse references and styled footnotes
-private struct NoteContentRenderer {
+struct NoteContentRenderer {
+    static let dictionaryKey = NSAttributedString.Key("noteDictionaryPlace")
 
     struct RenderResult {
         let attributedString: NSAttributedString
@@ -5470,10 +5398,19 @@ private struct NoteContentRenderer {
         // In the panel's typeface, at its line spacing, as the rest of it is.
         let toolText = LampToolText.current
         let rendered = NoteMarkdown.render(
-            content, fontSize: fontSize, serif: toolText.isSerif, lineSpacing: toolText.lineSpacing, media: media
+            content, fontSize: fontSize, serif: toolText.isSerif, lineSpacing: toolText.lineSpacing, media: media, linksTapped: true
         )
         let text = rendered.text
         let plain = text.string
+        let whole = NSRange(location: 0, length: text.length)
+        var dictionaryRanges: [NSRange] = []
+        text.enumerateAttribute(.link, in: whole) { value, range, _ in
+            guard let url = value as? URL, case .dictionaryPlace(let link) = ModuleTextLink(url),
+                  let place = DictionaryArticlePlace(link) else { return }
+            dictionaryRanges.append(range)
+            text.addAttribute(dictionaryKey, value: place, range: range)
+        }
+        text.removeAttribute(.link, range: whole)
 
         struct Tappable { let range: NSRange; let verseId: Int; let endVerseId: Int?; let displayText: String?; let shown: String }
         var tappables = rendered.verseLinks.map {
@@ -5482,7 +5419,8 @@ private struct NoteContentRenderer {
         }
         for ref in VerseReferenceParser.shared.parse(plain) {
             let range = NSRange(ref.range, in: plain)
-            guard !tappables.contains(where: { NSIntersectionRange($0.range, range).length > 0 }) else { continue }
+            guard !dictionaryRanges.contains(where: { NSIntersectionRange($0, range).length > 0 }),
+                  !tappables.contains(where: { NSIntersectionRange($0.range, range).length > 0 }) else { continue }
             tappables.append(Tappable(range: range, verseId: ref.verseId, endVerseId: ref.endVerseId,
                                       displayText: ref.displayText, shown: ref.displayText))
         }
@@ -5546,6 +5484,7 @@ private struct NoteContentRenderer {
 /// Custom UITextView that uses tap gestures for note content
 private class TappableNoteTextView: UITextView {
     var onTappableIndexTap: ((Int) -> Void)?
+    var onDictionary: ((DictionaryArticlePlace) -> Void)?
     var onPlainTap: ((CGPoint) -> Void)?
 
     // Use TextKit 1 for reliable character index calculation
@@ -5589,7 +5528,9 @@ private class TappableNoteTextView: UITextView {
         }
 
         let attributes = textKit1TextStorage.attributes(at: characterIndex, effectiveRange: nil)
-        if let tappableIndex = attributes[NoteTappableIndexKey] as? Int {
+        if let place = attributes[NoteContentRenderer.dictionaryKey] as? DictionaryArticlePlace {
+            onDictionary?(place)
+        } else if let tappableIndex = attributes[NoteTappableIndexKey] as? Int {
             onTappableIndexTap?(tappableIndex)
         } else {
             onPlainTap?(location)
@@ -5608,6 +5549,7 @@ private struct NoteContentTextViewRepresentable: UIViewRepresentable {
     let content: String
     let fontSize: CGFloat
     let rendered: NoteContentRenderer.RenderResult
+    let onDictionary: (DictionaryArticlePlace) -> Void
     /// Off where a tap means something to the view around it, as on a note
     /// section that opens in the editor when tapped.
     var interactive: Bool = true
@@ -5633,6 +5575,7 @@ private struct NoteContentTextViewRepresentable: UIViewRepresentable {
 
     func updateUIView(_ textView: TappableNoteTextView, context: Context) {
         textView.onTappableIndexTap = onTap
+        textView.onDictionary = onDictionary
         textView.onPlainTap = onPlainTap
         textView.isUserInteractionEnabled = interactive
 
@@ -5689,6 +5632,7 @@ struct InteractiveNoteContentView: View {
     var onPlainTap: ((CGPoint) -> Void)? = nil
     /// Where the note's pictures are on this device, by id.
     var media: NotePictureMap = [:]
+    let onDictionary: (DictionaryArticlePlace) -> Void
 
     @State private var previewState: PreviewSheetState? = nil
 
@@ -5698,6 +5642,7 @@ struct InteractiveNoteContentView: View {
             content: content,
             fontSize: CGFloat(fontSize),
             rendered: rendered,
+            onDictionary: onDictionary,
             interactive: interactive,
             onPlainTap: onPlainTap,
             onTap: { index in

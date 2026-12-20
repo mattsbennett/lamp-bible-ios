@@ -6,6 +6,7 @@ struct DictionariesView: View {
     typealias Scope = LampDictionaryShelf.Scope
     var place: DictionaryArticlePlace?
     var others: [DictionaryArticlePlace] = []
+    var close: (() -> Void)?
     @Environment(AppNavigator.self) private var navigator
     @AppStorage("dictionaries.scope") private var stored: String?
     @AppStorage("dictionaries.article") private var lastArticle = ""
@@ -33,7 +34,7 @@ struct DictionariesView: View {
                         root: .article(place), translationID: reader, readerTranslationID: reader,
                         onNavigateToVerse: { navigator.open(.passage(.init(verseID: $0, translationID: LampExactID(reader)))) },
                         screenNavigator: navigator, others: others, sources: catalog?.shelf.dictionaries ?? [],
-                        onTitle: { title = $0 }
+                        onTitle: { title = $0 }, opensBooksInSheet: close != nil
                     )
                 }
                 .id(revision)
@@ -55,7 +56,7 @@ struct DictionariesView: View {
             }
         }
         .lampScreenBar {
-            LampScreenHeader {
+            LampScreenHeader(close: close) {
                 if let catalog {
                     sourceMenu(catalog)
                 } else {

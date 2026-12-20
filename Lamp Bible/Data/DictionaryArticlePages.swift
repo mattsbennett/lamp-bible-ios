@@ -39,7 +39,26 @@ struct DictionaryArticlePage: Sendable {
     let mediaLookup: ModuleMediaLookup
 }
 
+extension LampPinnedItem {
+    init(entry: LampDictionaryResult, title: String, isHeadword: Bool) {
+        self.init(kind: isHeadword ? .bibleDictionaryEntry : .lexiconEntry,
+                  moduleID: entry.moduleID, key: entry.key, title: title)
+    }
+}
+
+extension DictionaryArticlePage {
+    var pin: LampPinnedItem { LampPinnedItem(entry: entry, title: title, isHeadword: lexicon == nil) }
+}
+
 enum DictionaryArticlePages {
+    @concurrent nonisolated static func pin(at place: DictionaryArticlePlace, user: ModuleDatabase?) async throws -> LampPinnedItem? {
+        try Task.checkCancellation()
+        guard let resolution = try (user ?? .shared).dictionaries.resolve(place) else { return nil }
+        let found = resolution.destination
+        return LampPinnedItem(entry: found.entry, title: found.article?.summary.title ?? found.entry.lemma,
+                              isHeadword: resolution.module.isHeadword)
+    }
+
     /// Check at tap time, without laying out the article or reading on the main actor.
     @concurrent nonisolated static func contains(_ place: DictionaryArticlePlace, user: ModuleDatabase?) async throws -> Bool {
         try Task.checkCancellation()
@@ -128,16 +147,20 @@ final class ModulePlaceOpener {
     func openDictionary(
         _ link: LampApplicationLink, url: URL, user: ModuleDatabase? = nil,
         onDictionaryPlace: ((LampApplicationLink) -> Void)? = nil,
+        follow: ((LampPinnedItem, DictionaryArticlePlace) -> Void)? = nil,
         local: @escaping (DictionaryArticlePlace) -> Void, web: @escaping (URL) -> Void
     ) -> Task<Void, Never> {
         cancel()
         let task = Task { [weak self] in
-            guard !Task.isCancelled, let place = DictionaryArticlePlace(link),
-                  let found = try? await DictionaryArticlePages.contains(place, user: user),
-                  let self, !Task.isCancelled else { return }
+            guard !Task.isCancelled, let place = DictionaryArticlePlace(link) else { return }
+            let item: LampPinnedItem?
+            do { item = try await DictionaryArticlePages.pin(at: place, user: user) }
+            catch { return }
+            guard let self, !Task.isCancelled else { return }
             self.dictionary = nil
-            if found {
-                if let onDictionaryPlace { onDictionaryPlace(link) }
+            if let item {
+                if let follow { follow(item, place) }
+                else if let onDictionaryPlace { onDictionaryPlace(link) }
                 else { local(place) }
             } else if let address = BookTextStyler.dictionaryFallback(in: url) {
                 web(address)

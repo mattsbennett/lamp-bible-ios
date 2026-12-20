@@ -44,19 +44,13 @@ struct ReaderNavigationToolbarView: View {
     var trailingAccessory: AnyView? = nil
 
     // Horizontal split integration
+    private let pane = PhoneStudyPane.shared
     var isHorizontalSplit: Bool = false
-    @Binding var toolPanelMode: ToolPanelMode
-    @ObservedObject private var aiFeatures = AIFeatures.shared
     var toolDisplayName: String = ""
     @Binding var isScrollLinked: Bool
     @Binding var toolFontSize: Int
     var onHideToolPanel: (() -> Void)? = nil
     var onToggleSplitOrientation: (() -> Void)? = nil
-
-    // Tool module selection (shared with ToolPanelView via AppStorage)
-    @AppStorage("selectedNotesModuleId") private var notesModuleId: String = "notes"
-    @AppStorage("selectedCommentarySeries") private var selectedCommentarySeries: String = ""
-    @AppStorage("selectedDevotionalsModuleId") private var devotionalsModuleId: String = WritingCollection.id
 
     // Available modules (passed from parent)
     var notesModules: [Module] = []
@@ -89,7 +83,6 @@ struct ReaderNavigationToolbarView: View {
         onExpand: (() -> Void)? = nil,
         trailingAccessory: AnyView? = nil,
         isHorizontalSplit: Bool = false,
-        toolPanelMode: Binding<ToolPanelMode> = .constant(.commentary),
         toolDisplayName: String = "",
         isScrollLinked: Binding<Bool> = .constant(true),
         toolFontSize: Binding<Int> = .constant(16),
@@ -113,7 +106,6 @@ struct ReaderNavigationToolbarView: View {
         self.onExpand = onExpand
         self.trailingAccessory = trailingAccessory
         self.isHorizontalSplit = isHorizontalSplit
-        _toolPanelMode = toolPanelMode
         self.toolDisplayName = toolDisplayName
         _isScrollLinked = isScrollLinked
         _toolFontSize = toolFontSize
@@ -215,21 +207,12 @@ struct ReaderNavigationToolbarView: View {
                     .fill(Color.secondary.opacity(0.3))
                     .frame(width: 1, height: 24)
 
-                Menu {
-                    toolMenuContent
-                } label: {
-                    VStack(spacing: 0) {
-                        Text(toolPanelMode.displayName).bold().font(.system(size: 14))
-                        Text(toolDisplayName).font(.caption2).lineLimit(1)
-                    }
-                    .foregroundStyle(Color.primary)
-                    .padding(.leading, 8)
-                    .padding(.trailing, 16)
-                    .frame(height: 44)
-                    .contentShape(Rectangle())
-                }
-                .menuStyle(.button)
-                .buttonStyle(.plain)
+                StudyHeader(pane: pane, toolName: toolDisplayName,
+                            notes: notesModules.map { ($0.id, $0.name) }, commentary: commentarySeries,
+                            writings: devotionalsModules.map { ($0.id, $0.name) },
+                            showWritingList: panelWritingMenu?.leave)
+                    .frame(idealWidth: 280, maxWidth: 300)
+                    .padding(.horizontal, 4)
             }
         } else {
             // Translation + Book - opens the book picker. Collapsed, the same
@@ -306,77 +289,6 @@ struct ReaderNavigationToolbarView: View {
         case .choosePassage: showingBookPicker = true
         case .quiz: planContext?.onQuiz?()
         case nil: break
-        }
-    }
-
-    /// The tools a panel beside the reader can show, for the title's menu.
-    @ViewBuilder
-    private var toolMenuContent: some View {
-        // Tool section
-        Section("Tools") {
-            // Notes modules
-            if !notesModules.isEmpty {
-                ForEach(notesModules, id: \.id) { module in
-                    Button {
-                        notesModuleId = module.id
-                        toolPanelMode = .notes
-                    } label: {
-                        if toolPanelMode == .notes && LampExactID.same(notesModuleId, module.id) {
-                            Label(module.name, systemImage: "checkmark")
-                        } else {
-                            Text(module.name)
-                        }
-                    }
-                }
-            }
-
-            // Commentary series
-            if !commentarySeries.isEmpty {
-                Divider()
-                ForEach(commentarySeries, id: \.self) { series in
-                    Button {
-                        selectedCommentarySeries = series
-                        toolPanelMode = .commentary
-                    } label: {
-                        if toolPanelMode == .commentary && selectedCommentarySeries == series {
-                            Label(series, systemImage: "checkmark")
-                        } else {
-                            Text(series)
-                        }
-                    }
-                }
-            }
-
-            // Devotionals modules
-            if !devotionalsModules.isEmpty {
-                Divider()
-                ForEach(devotionalsModules, id: \.id) { module in
-                    Button {
-                        devotionalsModuleId = module.id
-                        toolPanelMode = .devotionals
-                    } label: {
-                        if toolPanelMode == .devotionals && devotionalsModuleId == module.id {
-                            Label(module.name, systemImage: "checkmark")
-                        } else {
-                            Text(module.name)
-                        }
-                    }
-                }
-            }
-
-            // The Mac's chats, while the AI features are on
-            if aiFeatures.isEnabled {
-                Divider()
-                Button {
-                    toolPanelMode = .chat
-                } label: {
-                    if toolPanelMode == .chat {
-                        Label(ToolPanelMode.chat.displayName, systemImage: "checkmark")
-                    } else {
-                        Text(ToolPanelMode.chat.displayName)
-                    }
-                }
-            }
         }
     }
 
@@ -535,12 +447,14 @@ struct ReaderNavigationToolbarView: View {
                     .padding(.top, 6)
 
                 VStack(alignment: .leading, spacing: 0) {
-                    // Scroll link toggle
-                    menuRow(
-                        isScrollLinked ? "Unlink Scroll" : "Link Scroll",
-                        systemImage: isScrollLinked ? "link.circle.fill" : "link.circle"
-                    ) {
-                        isScrollLinked.toggle()
+                    if pane.mode != .pinned {
+                        // Scroll link toggle
+                        menuRow(
+                            isScrollLinked ? "Unlink Scroll" : "Link Scroll",
+                            systemImage: isScrollLinked ? "link.circle.fill" : "link.circle"
+                        ) {
+                            isScrollLinked.toggle()
+                        }
                     }
 
                     // Split orientation toggle

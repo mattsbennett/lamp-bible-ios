@@ -28,6 +28,43 @@ final class Lamp_BibleUITests: XCTestCase {
         keepScreenshot("reader-from-read")
     }
 
+    func testStudyHeaderChoosesAndPinsAnEntryBesideTheReader() {
+        let app = XCUIApplication()
+        app.launchArguments += ["-library.showUpgradeNote", "NO", "-notesPanelVisible", "YES"]
+        app.launch()
+        XCTAssertTrue(app.buttons["Read"].firstMatch.waitForExistence(timeout: 30))
+        app.buttons["Read"].firstMatch.tap()
+        let tools = app.buttons["lamp.study.tools"].firstMatch
+        let pin = app.buttons["lamp.study.pinMenu"].firstMatch
+        XCTAssertTrue(tools.waitForExistence(timeout: 15))
+        XCTAssertEqual(tools.label, "Reader Tools")
+        XCTAssertTrue(pin.waitForExistence(timeout: 5))
+        if app.buttons["lamp.study.pinned"].firstMatch.exists {
+            pin.tap()
+            app.buttons["Unpin"].firstMatch.tap()
+        }
+        XCTAssertTrue(pin.wait(for: \.label, toEqual: "Pin", timeout: 5))
+        pin.tap()
+        let chooseEntry = app.buttons["Choose…"].firstMatch
+        XCTAssertTrue(chooseEntry.waitForExistence(timeout: 5))
+        chooseEntry.tap()
+        choose("Strong's Greek", in: app)
+        let entry = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@",
+                                                      "lamp.dictionary.entry.strongs_greek.")).firstMatch
+        XCTAssertTrue(entry.waitForExistence(timeout: 15))
+        entry.tap()
+        let beside = app.buttons["lamp.study.pin"].firstMatch
+        XCTAssertTrue(beside.waitForExistence(timeout: 10))
+        beside.tap()
+        XCTAssertTrue(app.buttons["lamp.study.pinned"].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertTrue(tools.exists)
+        XCTAssertFalse(app.buttons["lamp.dictionary.browse"].exists)
+        pin.tap()
+        XCTAssertTrue(app.buttons["Open in Dictionaries"].firstMatch.waitForExistence(timeout: 5))
+        app.buttons["Unpin"].firstMatch.tap()
+        XCTAssertTrue(pin.wait(for: \.label, toEqual: "Pin", timeout: 5))
+    }
+
     func testSettingsOpensTheModuleManager() {
         let app = launchOnToday()
         app.buttons["Settings"].tap()

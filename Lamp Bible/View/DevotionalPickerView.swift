@@ -18,7 +18,7 @@ struct DevotionalPickerView: View {
     var isFullScreen: Bool = false
     var showNewProminent: Bool = false
     var initialModuleId: String = WritingCollection.id
-    var onSelect: ((Devotional) -> Void)?
+    var onSelect: ((LinkedWriting) -> Void)?
     var onBack: (() -> Void)?
 
     // State
@@ -735,10 +735,10 @@ struct DevotionalPickerView: View {
                         opening = Task {
                             await Self.open(devotional, in: moduleId, missing: writingMissing,
                                             failed: { openError = $0.localizedDescription }) { whole in
+                                let linked = LinkedWriting(devotional: whole, moduleId: moduleId)
                                 if let onSelect {
-                                    onSelect(whole)
+                                    onSelect(linked)
                                 } else {
-                                    let linked = LinkedWriting(devotional: whole, moduleId: moduleId)
                                     navigator?.open(.writing(.init(linked: linked)))
                                 }
                             }

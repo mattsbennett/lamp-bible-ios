@@ -2217,7 +2217,6 @@ struct ReaderView: View {
 
     // Horizontal split toolbar integration
     private let isHorizontalSplit: Bool
-    @Binding private var toolPanelMode: ToolPanelMode
     private let toolDisplayName: String
     @Binding private var isScrollLinked: Bool
     @Binding private var toolFontSize: Int
@@ -2257,7 +2256,6 @@ struct ReaderView: View {
         initialToolbarMode: BottomToolbarMode? = nil,
         // Horizontal split toolbar integration
         isHorizontalSplit: Bool = false,
-        toolPanelMode: Binding<ToolPanelMode> = .constant(.commentary),
         toolDisplayName: String = "",
         isScrollLinked: Binding<Bool> = .constant(true),
         toolFontSize: Binding<Int> = .constant(16),
@@ -2272,7 +2270,6 @@ struct ReaderView: View {
         self.isHorizontalSplit = isHorizontalSplit
         self.trailingPanelWidth = trailingPanelWidth
         self.panelWritingMenu = panelWritingMenu
-        _toolPanelMode = toolPanelMode
         self.toolDisplayName = toolDisplayName
         _isScrollLinked = isScrollLinked
         _toolFontSize = toolFontSize
@@ -2456,7 +2453,6 @@ struct ReaderView: View {
                 : nil,
             // Horizontal split integration
             isHorizontalSplit: isHorizontalSplit,
-            toolPanelMode: $toolPanelMode,
             toolDisplayName: toolDisplayName,
             isScrollLinked: $isScrollLinked,
             toolFontSize: $toolFontSize,
@@ -3988,6 +3984,7 @@ struct ReaderView: View {
                 bottomSearchText = ""
             }) {
                 searchSheet
+                    .environment(\.leaveStudySheet, StudySheetExit { showingSearch = false })
             }
             // The notes' All Highlights: Search, on every highlight
             .onReceive(SearchStateManager.shared.$showsAllHighlights) { asked in
@@ -4033,6 +4030,7 @@ struct ReaderView: View {
                         }
                     }
                 )
+                .environment(\.leaveStudySheet, StudySheetExit { loadState.shownNote = nil })
                 .presentationDetents([.medium, .large])
                 .presentationBackground(LampTheme.sheetBackground)
             }
