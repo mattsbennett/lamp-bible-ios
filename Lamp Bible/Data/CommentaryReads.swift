@@ -84,6 +84,18 @@ struct CommentaryReads {
                       seriesId: series ? id : nil)
     }
 
+    func shelfModules() throws -> [PhoneCommentaries.Volume] {
+        try listing { db, id in
+            if let id {
+                guard let module = try header(id, in: db) else { return [] }
+                return [try PhoneCommentaries.Volume(module, in: db, bundled: false)]
+            }
+            return try Module.filter(Column("type") == "commentary").fetchAll(db).map {
+                try PhoneCommentaries.Volume($0, in: db, bundled: false)
+            }
+        }
+    }
+
     func getModule(id: String) throws -> Module? {
         try read(id, missing: nil) { try header(id, in: $0) }
     }
@@ -207,10 +219,17 @@ struct CommentaryReads {
     /// Search files in module-ID order, the same tie break as the shared
     /// query. Read only the selected volume's pages, on its own connection.
     private func withBook<T>(
-        _ series: String, _ number: Int, _ body: (Database, CommentaryBook, [String]) throws -> T
+        _ series: String, _ number: Int, moduleID: LampExactID?, _ body: (Database, CommentaryBook, [String]) throws -> T
     ) throws -> T? {
         guard !series.utf8.contains(0) else { return nil }
         let ids = try commentaryIDs()
+        if let moduleID {
+            return try read(moduleID.string, missing: nil) { db in
+                guard let book = try CommentaryRows.book(moduleID: moduleID.string, bookNumber: number,
+                                                          in: db, installed: claimed) else { return nil }
+                return try body(db, book, ids)
+            }
+        }
         if !claimed {
             return try store.read { db in
                 guard let book = try CommentaryRows.book(seriesFull: series, bookNumber: number, in: db) else { return nil }
@@ -232,15 +251,16 @@ struct CommentaryReads {
         ModuleMediaStorage(database: store).commentaryFolders(for: id, among: ids)
     }
 
-    func commentaryPanelPages(seriesFull: String, bookNumber: Int, chapters: CommentaryPanelChapters) throws -> CommentaryPanelContent? {
-        try withBook(seriesFull, bookNumber) { db, book, ids in
+    func commentaryPanelPages(seriesFull: String, bookNumber: Int, chapters: CommentaryPanelChapters,
+                              moduleID: LampExactID? = nil) throws -> CommentaryPanelContent? {
+        try withBook(seriesFull, bookNumber, moduleID: moduleID) { db, book, ids in
             try CommentaryPanelPages.load(in: db, book: book, series: seriesFull, chapters: chapters,
                                           folders: folders(book.moduleId, among: ids))
         }
     }
 
-    func commentaryFrontMatterContents(seriesFull: String, bookNumber: Int) throws -> CommentaryFrontMatterContents? {
-        try withBook(seriesFull, bookNumber) { db, book, _ in
+    func commentaryFrontMatterContents(seriesFull: String, bookNumber: Int, moduleID: LampExactID? = nil) throws -> CommentaryFrontMatterContents? {
+        try withBook(seriesFull, bookNumber, moduleID: moduleID) { db, book, _ in
             try CommentaryFrontMatterPages.contents(in: db, book: book, series: seriesFull)
         }
     }
@@ -410,5 +430,25 @@ enum CommentaryRows {
         return try CommentaryUnit.fetchAll(db, sql: """
             SELECT u.* FROM commentary_units u WHERE \(condition)\(scope) ORDER BY u.order_index, u.module_id, u.rowid
             """, arguments: arguments + (module.map { StatementArguments([$0]) } ?? StatementArguments()))
+    }
+}
+
+extension PhoneCommentaries {
+    struct Volume {
+        let module: LampInstalledModule
+        let info: DisplayModule
+
+        init(_ header: Module, in db: Database, bundled: Bool) throws {
+            let metadata = try LampCommentaryMetadata.read(in: db, moduleID: header.id)
+            let first = try CommentaryRows.books(in: db, module: header.id, first: true).first
+            module = LampInstalledModule(
+                id: header.id, kind: .commentary, name: header.name,
+                abbreviation: first?.seriesAbbrev ?? header.seriesAbbrev, isBundled: bundled, commentary: metadata
+            )
+            info = bundled
+                ? DisplayModule(id: header.id, name: header.name, type: .commentary,
+                                description: header.description, version: header.version, series: metadata.series)
+                : DisplayModule(from: header, series: metadata.series)
+        }
     }
 }

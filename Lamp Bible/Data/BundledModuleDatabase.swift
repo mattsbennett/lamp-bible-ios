@@ -986,10 +986,13 @@ class BundledModuleDatabase {
 
     /// The commentary panel's pages of a series, a chapter range or the
     /// page of no chapter, in one read; none if the series lacks the book.
-    func commentaryPanelPages(seriesFull: String, bookNumber: Int, chapters: CommentaryPanelChapters) throws -> CommentaryPanelContent? {
+    func commentaryPanelPages(seriesFull: String, bookNumber: Int, chapters: CommentaryPanelChapters,
+                              moduleID: LampExactID? = nil) throws -> CommentaryPanelContent? {
         guard isAvailable else { return nil }
         return try read { db in
-            guard let book = try Self.commentaryBook(seriesFull: seriesFull, bookNumber: bookNumber, in: db) else { return nil }
+            let volume = try moduleID.map { try Self.commentaryBook(moduleID: $0.string, bookNumber: bookNumber, in: db) }
+                ?? Self.commentaryBook(seriesFull: seriesFull, bookNumber: bookNumber, in: db)
+            guard let book = volume else { return nil }
             return try CommentaryPanelPages.load(in: db, book: book, series: seriesFull, chapters: chapters)
         }
     }
@@ -1012,10 +1015,12 @@ class BundledModuleDatabase {
 
     /// A series' front-matter sections for a book, in one read; nil if the
     /// series lacks the book.
-    func commentaryFrontMatterContents(seriesFull: String, bookNumber: Int) throws -> CommentaryFrontMatterContents? {
+    func commentaryFrontMatterContents(seriesFull: String, bookNumber: Int, moduleID: LampExactID? = nil) throws -> CommentaryFrontMatterContents? {
         guard isAvailable else { return nil }
         return try read { db in
-            guard let book = try Self.commentaryBook(seriesFull: seriesFull, bookNumber: bookNumber, in: db) else { return nil }
+            let volume = try moduleID.map { try Self.commentaryBook(moduleID: $0.string, bookNumber: bookNumber, in: db) }
+                ?? Self.commentaryBook(seriesFull: seriesFull, bookNumber: bookNumber, in: db)
+            guard let book = volume else { return nil }
             return try CommentaryFrontMatterPages.contents(in: db, book: book, series: seriesFull)
         }
     }

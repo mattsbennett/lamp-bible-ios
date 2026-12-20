@@ -383,7 +383,7 @@ final class LibraryNavigationTests: XCTestCase {
 
     @MainActor
     func testSheetOffersExactlyTheLandedPlacesAndOpensThem() {
-        let landed: Set<LampLibraryPlace> = [.today, .reader, .search, .bibles, .books, .dictionaries, .plans, .quizzes, .notesAndHighlights, .chats, .writing, .decks, .modules]
+        let landed: Set<LampLibraryPlace> = [.today, .reader, .search, .bibles, .commentaries, .books, .dictionaries, .plans, .quizzes, .notesAndHighlights, .chats, .writing, .decks, .modules]
         for ai in [false, true] {
             XCTAssertEqual(PhoneLibraryPlaces.groups(aiEnabled: ai), LampLibraryPlaces.groups(available: landed, aiEnabled: ai))
         }
@@ -392,7 +392,7 @@ final class LibraryNavigationTests: XCTestCase {
         guard case .passage = navigator.path.first else { return XCTFail("Reader did not open") }
         let reader = navigator.path
         let screens: [(LampLibraryPlace, AppNavigator.Screen)] = [
-            (.bibles, .bibles), (.books, .books), (.dictionaries, .dictionaries), (.plans, .plans), (.search, .search), (.writing, .writings),
+            (.bibles, .bibles), (.commentaries, .commentaries), (.books, .books), (.dictionaries, .dictionaries), (.plans, .plans), (.search, .search), (.writing, .writings),
             (.notesAndHighlights, .notesAndHighlights), (.chats, .chats), (.quizzes, .quizzes), (.decks, .decks), (.modules, .modules(nil))
         ]
         for (place, screen) in screens {
@@ -728,5 +728,65 @@ final class ReaderChatListTests: XCTestCase {
         XCTAssertTrue(navigator.path.isEmpty)
         XCTAssertFalse(pane.study.isChatOpen)
         XCTAssertFalse(PhoneLibraryPlaces.groups(aiEnabled: false).flatMap(\.places).contains(.chats))
+    }
+}
+
+@MainActor
+final class PhoneCommentaryOpenTests: XCTestCase {
+    private let suite = TemporaryDefaults()
+
+    private func open(verse: Int, introduction: Bool = false) async throws -> (AppNavigator, Int, String?) {
+        let module = LampInstalledModule(id: "volume", kind: .commentary, name: "Volume",
+                                         commentary: .init(books: [1, 2], series: "Origins", frontMatterBooks: [2]))
+        let row = try XCTUnwrap(LampCommentaryShelf([module]).sections.first?.rows.first)
+        let navigator = AppNavigator()
+        navigator.open(.passage(.init(verseID: verse)))
+        navigator.open(.commentaries)
+        let pane = PhoneStudyPane(defaults: suite.defaults, aiEnabled: true)
+        let pin = LampPinnedItem(kind: .lexiconEntry, moduleID: "greek", key: "G26", title: "Love")
+        pane.apply(.pin(pin))
+        pane.showChat()
+        suite.defaults.set(false, forKey: "notesPanelVisible")
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let user = UserDatabase(directory: directory)
+        try user.updateSettings { $0.defaultCommentarySeries = "Previous" }
+        try await PhoneCommentaries.Selection(row: row, introduction: introduction)
+            .open(at: verse, translation: "BSB", in: navigator, pane: pane, user: user)
+        XCTAssertEqual(navigator.path.count, 1)
+        guard case .passage(let passage) = navigator.path.last else { throw CocoaError(.fileReadUnknown) }
+        XCTAssertEqual(pane.study.showing, .tool(.commentary))
+        XCTAssertEqual(pane.study.pinned?.id, pin.id)
+        XCTAssertFalse(pane.study.isChatOpen)
+        XCTAssertTrue(suite.defaults.bool(forKey: "notesPanelVisible"))
+        XCTAssertEqual(suite.defaults.string(forKey: "selectedCommentarySeries"), "Origins")
+        XCTAssertEqual(pane.commentaryModuleID, row.id)
+        let restored = PhoneStudyPane(defaults: suite.defaults, aiEnabled: true)
+        XCTAssertEqual(restored.commentaryModuleID, row.id)
+        restored.followCommentarySeries()
+        XCTAssertNil(PhoneStudyPane(defaults: suite.defaults, aiEnabled: true).commentaryModuleID)
+        return (navigator, try XCTUnwrap(passage.verseID), user.getSettings().defaultCommentarySeries)
+    }
+
+    func testCommentaryKeepsPassageAndSetsDefault() async throws {
+        let (navigator, verse, preferred) = try await open(verse: 2_003_004)
+        XCTAssertEqual(verse, 2_003_004)
+        XCTAssertEqual(preferred, "Origins")
+        XCTAssertNil(navigator.presented)
+    }
+
+    func testCommentaryStartsAtFirstCoveredBook() async throws {
+        let (_, verse, _) = try await open(verse: 43_003_016)
+        XCTAssertEqual(verse, 1_001_001)
+    }
+
+    func testIntroductionOpensFrontMatterWithoutChangingDefault() async throws {
+        let (navigator, verse, preferred) = try await open(verse: 1_003_004, introduction: true)
+        XCTAssertEqual(verse, 2_001_001)
+        XCTAssertEqual(preferred, "Previous")
+        guard case .commentary(.frontMatter(let place)) = navigator.presented?.item else {
+            return XCTFail("Missing front matter")
+        }
+        XCTAssertEqual(place, .init(moduleID: "volume", bookNumber: 2, sectionID: nil))
     }
 }

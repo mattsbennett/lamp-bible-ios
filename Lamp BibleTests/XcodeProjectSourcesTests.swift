@@ -840,6 +840,8 @@ final class XcodeProjectSourcesTests: XCTestCase {
             "CommentaryLanding.swift": ["database.getTranslation"],
             "ModuleSearch.swift": ["translationDb.getAllTranslations"],
             "BiblesView.swift": ["database.getAllTranslations"],
+            // PhoneCommentaries.prepare runs on the concurrent executor.
+            "CommentariesView.swift": ["database.getAllTranslations", "database.getTranslation"],
             "StrongsAnalysisView.swift": Array(repeating: "database.getAllTranslations", count: 4),
             // The two sides of the facade, and its old-store queries.
             "StrongsIndex.swift": ["database.getAllTranslations", "database.getTranslation"],

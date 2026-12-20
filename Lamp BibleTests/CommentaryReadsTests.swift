@@ -74,6 +74,9 @@ final class CommentaryReadsTests: XCTestCase {
         encoder.outputFormatting = .sortedKeys
         let ids = try reads.commentaryIDs()
         XCTAssertEqual(ids, ["beginnings", "origins"])
+        let shelf = LampCommentaryShelf(try reads.shelfModules().map(\.module))
+        XCTAssertEqual(shelf.sections.map(\.title), ["First things", "Origins"])
+        XCTAssertEqual(shelf.sections.last?.rows.first?.frontMatterBooks, [2])
         let series = try reads.getAllCommentarySeries()
         XCTAssertEqual(series.map(\.id), ["origins"])
         XCTAssertEqual(try encoder.encode(reads.getCommentarySeries(id: "origins")), try encoder.encode(series.first))
@@ -121,7 +124,13 @@ final class CommentaryReadsTests: XCTestCase {
             XCTAssertEqual(range.map(\.id), units.map(\.id))
             XCTAssertTrue(sections.contains { $0.id == units.first?.id })
             answer += try [encoder.encode(units), encoder.encode(sections)]
-            let panel = try XCTUnwrap(reads.commentaryPanelPages(seriesFull: name, bookNumber: number, chapters: .numbered(1...1)))
+            let panel = try XCTUnwrap(reads.commentaryPanelPages(
+                seriesFull: name, bookNumber: number, chapters: .numbered(1...1), moduleID: nil
+            ))
+            let exact = try reads.commentaryPanelPages(
+                seriesFull: name, bookNumber: number, chapters: .numbered(1...1), moduleID: LampExactID(id)
+            )
+            XCTAssertEqual(exact?.book.moduleId, id)
             XCTAssertEqual(panel.book.moduleId, id)
             let panelUnits = panel.pages.flatMap(\.units)
             XCTAssertEqual(panelUnits.map(\.title), units.map(\.title))
@@ -129,7 +138,13 @@ final class CommentaryReadsTests: XCTestCase {
             XCTAssertEqual(panelIDs, units.map(\.id))
             answer.append(try encoder.encode(panelIDs))
             let place = CommentaryFrontMatterPlace(moduleID: id, bookNumber: number, sectionID: "places")
-            let contents = try XCTUnwrap(reads.commentaryFrontMatterContents(seriesFull: name, bookNumber: number))
+            let contents = try XCTUnwrap(reads.commentaryFrontMatterContents(
+                seriesFull: name, bookNumber: number, moduleID: nil
+            ))
+            let entry = try reads.commentaryFrontMatterContents(
+                seriesFull: name, bookNumber: number, moduleID: LampExactID(id)
+            )
+            XCTAssertEqual(entry?.moduleID, id)
             XCTAssertEqual(contents.sections.map(\.sectionID), ["intro", "places"])
             guard case .page(let page)? = try reads.commentaryFrontMatter(place, fontSize: 17) else {
                 throw Missing.page
@@ -221,6 +236,50 @@ final class CommentaryReadsTests: XCTestCase {
             return XCTFail("No link")
         }
         XCTAssertEqual(target, place)
+    }
+
+    func testPhoneCommentaryShelf() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        try store.write { db in
+            for (id, books, series) in [("all", Array(1...67), nil), ("one", [1], "Origins"),
+                                        ("single", [67], nil), ("hidden", [4], nil)] {
+                try Module(id: id, type: .commentary, name: id, filePath: id + ".lamp").insert(db)
+                for book in books {
+                    try CommentaryBook(moduleId: id, bookNumber: book, seriesFull: series).insert(db)
+                }
+            }
+        }
+        let loaded = try await PhoneCommentaries.load(database: store, hiddenIDs: ["hidden"])
+        XCTAssertEqual(loaded.shelf.sections.map(\.title), ["Whole Bible", "Origins", "Single Volumes"])
+        let rows = loaded.shelf.sections.flatMap(\.rows)
+        XCTAssertEqual(rows.map(\.moduleID), ["all", "one", "single"])
+        XCTAssertEqual(rows.first?.coverageLine, "Whole Bible with Apocrypha")
+        XCTAssertEqual(rows.last?.books, [67])
+        let hidden = try await PhoneCommentaries.load(database: store, hiddenIDs: ["all", "one", "single", "hidden"])
+        XCTAssertTrue(hidden.shelf.sections.isEmpty)
+        XCTAssertTrue(hidden.allHidden)
+        let empty = try UserModulesFixture.empty(in: self)
+        let none = try await PhoneCommentaries.load(database: empty, hiddenIDs: [])
+        XCTAssertTrue(none.shelf.sections.isEmpty)
+        XCTAssertFalse(none.allHidden)
+        let picker = await ToolPanelView.commentarySeriesList(bundled: .shared, user: empty)
+        XCTAssertTrue(picker.names.contains("OpenBible.info Bible Cross References"))
+        XCTAssertTrue(picker.names.contains("Treasury of Scripture Knowledge, Enhanced v1.2"))
+    }
+
+    func testCommentaryWithoutSeriesOpensByModule() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        try store.write { db in
+            try db.execute(sql: "UPDATE commentary_books SET series_full = NULL, series_abbrev = NULL WHERE module_id = 'beginnings'")
+        }
+        let request = CommentaryPanelRequest(moduleID: LampExactID("beginnings"), series: "Beginnings",
+                                             book: 1, chapters: .numbered(1...1), fontSize: 17)
+        let rows = await ToolPanelView.readCommentaryRows(request, bundled: .shared, user: store)
+        XCTAssertEqual(rows?.1.first?.unit.moduleID, "beginnings")
+        let front = await ToolPanelView.readCommentaryFrontMatterEntry(
+            .init(moduleID: request.moduleID, series: request.series, book: 1), bundled: .shared, user: store
+        )
+        XCTAssertEqual(front?.contents?.moduleID, "beginnings")
     }
 
     func testSelectionRequiresCompleteNonemptyList() {

@@ -238,6 +238,7 @@ struct CommentaryLinkSheet: View {
     /// where it holds the note, else on the note's own page.
     private func openInReader(_ note: CommentaryLinkedNote, at start: Int) {
         guard let navigate = onNavigateToVerse, let series = note.book.seriesFull else { return }
+        PhoneStudyPane.shared.followCommentarySeries()
         panelSeries = series
         PhoneStudyPane.shared.mode = .commentary
         panelVisible = true

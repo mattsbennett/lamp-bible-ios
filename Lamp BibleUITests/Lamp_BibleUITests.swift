@@ -77,6 +77,13 @@ final class Lamp_BibleUITests: XCTestCase {
     }
 
     @MainActor
+    func testLibraryOpensCommentary() {
+        let study = StudyReaderUI()
+        study.openCommentaries()
+        study.chooseCommentary()
+    }
+
+    @MainActor
     func testLibraryOpensReaderChat() {
         let study = StudyReaderUI()
         study.openChats()
@@ -542,6 +549,33 @@ struct StudyReaderUI {
         row.tap()
         let heading = app.descendants(matching: .any)["lamp.header.title"].firstMatch
         XCTAssertTrue(heading.wait(for: \.label, toEqual: title, timeout: 10))
+    }
+
+    func openCommentaries(empty: Bool = false) {
+        app.launchArguments.append("-lamp-study-today")
+        if !empty {
+            app.launchEnvironment["LAMP_TEST_COMMENTARY"] = #"""
+                {"meta":{"schemaVersion":"2.3","id":"beginnings","type":"commentary","title":"Beginnings",
+                         "seriesFull":"First Things","seriesAbbrev":"FT"},
+                 "book":"Gen","bookNumber":1,
+                 "frontMatter":{"sections":[{"id":"intro","title":"Introduction","blocks":[
+                    {"type":"paragraph","content":{"text":"Reading Genesis."}}]}]},
+                 "chapters":[{"chapter":1,"sections":[{"id":"light","title":"The first day","sv":1001001,"ev":1001005,
+                    "blocks":[{"type":"paragraph","content":{"text":"God names the light Day and the darkness Night."}}]}]}]}
+                """#
+        }
+        openLibraryPlace("commentaries", title: "Commentaries")
+        let target = empty ? app.staticTexts["No Commentaries"] : app.buttons["lamp.commentaries.beginnings"]
+        XCTAssertTrue(target.firstMatch.waitForExistence(timeout: 15))
+    }
+
+    func chooseCommentary() {
+        tap("lamp.commentaries.beginnings")
+        let tools = app.buttons["lamp.study.tools"].firstMatch
+        XCTAssertTrue(tools.waitForExistence(timeout: 15))
+        XCTAssertEqual(tools.value as? String, "First Things", "Commentary tool did not select First Things")
+        XCTAssertTrue(app.buttons["lamp.study.pinned"].firstMatch.exists)
+        XCTAssertNotNil(hittableText("God names the light Day and the darkness Night.", timeout: 15))
     }
 
     func openBibles() {

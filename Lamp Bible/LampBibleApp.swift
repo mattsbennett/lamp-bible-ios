@@ -863,6 +863,9 @@ struct StudyUITestLibrary {
         }
         try await install(dictionary, id: "places", kind: .dictionary)
         if let book { try await install(book, id: "guide", kind: .book) }
+        if let commentary = ProcessInfo.processInfo.environment["LAMP_TEST_COMMENTARY"] {
+            try await install(commentary, id: "beginnings", kind: .commentary)
+        }
         if let quiz = ProcessInfo.processInfo.environment["LAMP_TEST_QUIZ"] {
             try await install(quiz, id: "creation", kind: .quiz)
         }

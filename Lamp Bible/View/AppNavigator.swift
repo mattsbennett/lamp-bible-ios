@@ -32,7 +32,7 @@ final class AppNavigator {
         case passage(Passage)
         case dictionaries
         case dictionaryEntry(DictionaryArticlePlace, others: [DictionaryArticlePlace] = [])
-        case search, bibles, books, writings, decks, plans, quizzes, notesAndHighlights, chats, settings
+        case search, bibles, commentaries, books, writings, decks, plans, quizzes, notesAndHighlights, chats, settings
         case modules(ModuleManagerView.Action?)
     }
 
@@ -52,6 +52,7 @@ final class AppNavigator {
         case .passage: .reader
         case .dictionaries, .dictionaryEntry: .dictionaries
         case .bibles: .bibles
+        case .commentaries: .commentaries
         case .books, .book: .books
         case .writings, .writing: .writing
         case .decks: .decks

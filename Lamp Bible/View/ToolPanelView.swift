@@ -1079,6 +1079,7 @@ class UIKitVerseListController<ItemData, CellContent: View>: UIViewController, U
 /// What the commentary panel shows. A load applies only while these are
 /// still the ones asked for.
 struct CommentaryPanelRequest: Equatable {
+    var moduleID: LampExactID?
     var revision = 0
     let series: String
     /// The book asked for: the reader's, the away page's, or the first
@@ -1162,6 +1163,7 @@ struct CommentaryAwayBar: View {
 /// The front matter the commentary panel's entry opens: a series' volume of
 /// a book, on every chapter of the book.
 struct CommentaryFrontMatterEntryRequest: Equatable {
+    var moduleID: LampExactID?
     var revision = 0
     let series: String
     let book: Int
@@ -3407,6 +3409,7 @@ struct ToolPanelView: View {
         var request = CommentaryPanelRequest.shown(
             series: selectedCommentarySeries, reader: commentaryReaderPlace, away: commentaryAway, fontSize: Double(toolFontSize)
         )
+        request.moduleID = pane.commentaryModuleID
         request.revision = commentaryRevision
         return request
     }
@@ -3431,7 +3434,8 @@ struct ToolPanelView: View {
     /// The series and book the panel's front-matter entry is for: the
     /// book shown, which on a note's own page may not be the reader's.
     private var commentaryFrontMatterEntryRequest: CommentaryFrontMatterEntryRequest {
-        CommentaryFrontMatterEntryRequest(revision: commentaryRevision, series: selectedCommentarySeries, book: commentaryRequest.book)
+        CommentaryFrontMatterEntryRequest(moduleID: commentaryRequest.moduleID, revision: commentaryRevision,
+                                          series: selectedCommentarySeries, book: commentaryRequest.book)
     }
 
     /// The entry read for what the panel shows now; nil while another
@@ -3448,12 +3452,16 @@ struct ToolPanelView: View {
         bundled: BundledModuleDatabase,
         user: ModuleDatabase
     ) async -> CommentaryFrontMatterEntry? {
-        let fromBundle = try? bundled.commentaryFrontMatterContents(seriesFull: request.series, bookNumber: request.book)
+        let fromBundle = try? bundled.commentaryFrontMatterContents(
+            seriesFull: request.series, bookNumber: request.book, moduleID: request.moduleID
+        )
         if Task.isCancelled { return nil }
         // The bundle holds no front matter: a volume installed under its
         // series' name may (found by Codex).
         let contents = try? CommentaryFrontMatterEntry.preferring(fromBundle) {
-            try user.commentaries.commentaryFrontMatterContents(seriesFull: request.series, bookNumber: request.book)
+            try user.commentaries.commentaryFrontMatterContents(
+                seriesFull: request.series, bookNumber: request.book, moduleID: request.moduleID
+            )
         }
         if Task.isCancelled { return nil }
         return CommentaryFrontMatterEntry(request: request, contents: contents)
@@ -3717,6 +3725,15 @@ struct ToolPanelView: View {
         return SeriesList(names: names, failed: failed)
     }
 
+    @concurrent nonisolated private static func hasCommentary(_ id: LampExactID, user: ModuleDatabase) async -> Bool? {
+        do {
+            if try BundledModuleDatabase.shared.getAllBundledCommentaryModules().contains(where: { LampExactID($0.id) == id }) {
+                return true
+            }
+            return try user.commentaries.commentaryIDs().contains { LampExactID($0) == id }
+        } catch { return nil }
+    }
+
     private func loadCommentarySeriesOnly() async {
         seriesGeneration &+= 1
         let generation = seriesGeneration
@@ -3726,6 +3743,13 @@ struct ToolPanelView: View {
         guard !Task.isCancelled, generation == seriesGeneration else { return }
         seriesFailed = list.failed
         commentarySeries = list.names
+        if let id = pane.commentaryModuleID {
+            guard !list.failed else { return }
+            let installed = await Self.hasCommentary(id, user: moduleDatabase)
+            guard !Task.isCancelled, generation == seriesGeneration,
+                  id == pane.commentaryModuleID, installed == false else { return }
+            pane.followCommentarySeries()
+        }
         if let replacement = list.replacement(for: selectedCommentarySeries, preferred: preferred) {
             selectedCommentarySeries = replacement
         }

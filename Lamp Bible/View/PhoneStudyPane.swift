@@ -79,6 +79,7 @@ final class PhoneStudyPane {
 
     init(defaults: UserDefaults, aiEnabled: Bool) {
         self.defaults = defaults
+        commentaryModuleID = defaults.string(forKey: "selectedCommentaryModuleID").map(LampExactID.init)
         self.aiEnabled = aiEnabled
         recent = LampRecentPins(defaults: defaults)
         let saved = defaults.data(forKey: Self.key).flatMap { try? JSONDecoder().decode(LampStudyPane.self, from: $0) }
@@ -107,6 +108,22 @@ final class PhoneStudyPane {
         case .tool(.commentary): "Back to Commentary"
         case .pinned(let item): "Back to \(item.title)"
         }
+    }
+
+    /// A series name alone cannot distinguish two volumes on the same book.
+    private(set) var commentaryModuleID: LampExactID?
+
+    func showCommentary(_ row: LampCommentaryShelf.Row) {
+        commentaryModuleID = row.id
+        defaults.set(row.moduleID, forKey: "selectedCommentaryModuleID")
+        defaults.set(row.series ?? row.name, forKey: "selectedCommentarySeries")
+        mode = .commentary
+        revealPanel()
+    }
+
+    func followCommentarySeries() {
+        commentaryModuleID = nil
+        defaults.removeObject(forKey: "selectedCommentaryModuleID")
     }
 
     func showNotes() {
@@ -437,6 +454,7 @@ private struct StudyToolChoices: View {
         }
         ForEach(commentary, id: \.self) { name in
             choice(name, selected: pane.mode == .commentary && series == name) {
+                pane.followCommentarySeries()
                 series = name
                 pane.mode = .commentary
             }

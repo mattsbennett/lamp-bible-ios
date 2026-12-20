@@ -282,13 +282,13 @@ extension CommentaryPanelPages {
         var contents: [CommentaryPanelContent] = []
         for book in request.chapters.books(asking: request.book) {
             let fromBundle = try? bundled.commentaryPanelPages(
-                seriesFull: request.series, bookNumber: book, chapters: request.chapters
+                seriesFull: request.series, bookNumber: book, chapters: request.chapters, moduleID: request.moduleID
             )
             if Task.isCancelled { return nil }
             let content: CommentaryPanelContent?
             do {
                 content = try fromBundle ?? reads.commentaryPanelPages(
-                    seriesFull: request.series, bookNumber: book, chapters: request.chapters
+                    seriesFull: request.series, bookNumber: book, chapters: request.chapters, moduleID: request.moduleID
                 )
             } catch { return nil }
             if Task.isCancelled { return nil }
