@@ -59,7 +59,16 @@ class SyncCoordinator: ObservableObject {
     /// leaves its library out: its report of what is missing is fresh. Kept
     /// across launches with the reports, so a stale report never reads as
     /// confirmed.
-    @Published private(set) var uncheckedLibraries: [String: String] = [:]
+    @Published private var failedChecks: [String: String] = [:]
+    @Published private var pendingMoves: Set<String> = []
+
+    var uncheckedLibraries: [String: String] {
+        var flags = failedChecks
+        for source in pendingMoves {
+            flags[source] = "Sync records haven’t moved. Lamp will try again at the next launch."
+        }
+        return flags
+    }
     /// Libraries a pass now running has checked the files of.
     private var checkedThisPass: Set<String> = []
     @Published private(set) var settings: SyncSettings
@@ -94,7 +103,12 @@ class SyncCoordinator: ObservableObject {
         checkDefaults = defaults
         missingModules = Self.storedMissingModules(defaults)
         missingModuleIDs = defaults.dictionary(forKey: Self.missingModuleIDsKey) as? [String: [String: String]] ?? [:]
-        uncheckedLibraries = defaults.dictionary(forKey: Self.uncheckedLibrariesKey) as? [String: String] ?? [:]
+        failedChecks = defaults.dictionary(forKey: Self.uncheckedLibrariesKey) as? [String: String] ?? [:]
+        if database.isSyncClaimed {
+            defaults.removeObject(forKey: Self.pendingMovesKey)
+        } else {
+            pendingMoves = Set(defaults.stringArray(forKey: Self.pendingMovesKey) ?? [])
+        }
         self.database = database
         self.userDatabase = userDatabase
         settings = .default
@@ -172,8 +186,8 @@ class SyncCoordinator: ObservableObject {
     /// The writings' documents, set aside while a switch that discards them
     /// commits: put back if it didn't, removed once it did. Never gathered
     /// by a pass, so none goes up to the new endpoint meanwhile.
-    private static func setAsideDocumentsURL(_ database: ModuleDatabase) -> URL {
-        database.roots.documentStore.rootURL.deletingLastPathComponent()
+    private static func setAsideDocumentsURL(_ roots: PhoneRoots) -> URL {
+        roots.documentStore.rootURL.deletingLastPathComponent()
             .appendingPathComponent("WritingWorkspaces-discarding", isDirectory: true)
     }
 
@@ -183,7 +197,13 @@ class SyncCoordinator: ObservableObject {
     /// says to put them back, is kept until they are.
     private static func settleSetAsideDocuments(_ database: ModuleDatabase, restoring: Bool) throws {
         let fileManager = FileManager.default
-        let setAside = setAsideDocumentsURL(database)
+        // Resolving roots pins them for this database generation. Leave
+        // the launch move free to claim them unless a switch needs us.
+        // Asking core for library workspaces can migrate an earlier folder.
+        // An unclaimed phone only ever set documents aside in Documents.
+        let selected = PhoneRoots(documents: database.documentsURL,
+                                  library: database.isSyncClaimed ? database.phone.library.rootURL : nil)
+        let setAside = setAsideDocumentsURL(selected)
         guard fileManager.fileExists(atPath: setAside.path) else { return }
         guard restoring else {
             try? fileManager.removeItem(at: setAside)
@@ -236,7 +256,7 @@ class SyncCoordinator: ObservableObject {
                 }
             }
             checkedLegacyJournal = true
-            if database.isAppDatabase || database.isSyncClaimed { try Self.settleSetAsideDocuments(database, restoring: pending != nil) }
+            try Self.settleSetAsideDocuments(database, restoring: pending != nil)
             if pending != nil {
                 try await Task.detached { [userDatabase] in
                     try userDatabase.clearPendingBackendTransition(restoring: true)
@@ -289,7 +309,7 @@ class SyncCoordinator: ObservableObject {
             if database.isAppDatabase || database.isSyncClaimed {
                 let fileManager = FileManager.default
                 let documents = database.roots.documentStore.rootURL
-                let setAside = Self.setAsideDocumentsURL(database)
+                let setAside = Self.setAsideDocumentsURL(database.roots)
                 if fileManager.fileExists(atPath: setAside.path) { try fileManager.removeItem(at: setAside) }
                 if fileManager.fileExists(atPath: documents.path) {
                     try fileManager.moveItem(at: documents, to: setAside)
@@ -629,6 +649,20 @@ class SyncCoordinator: ObservableObject {
         }
     }
 
+    private static let pendingMovesKey = "LibrarySync.pendingMoves.v1"
+
+    // One claim moves every source. A successful old pass proves nothing
+    // about that claim, even if it checks all the same files.
+    func recordsMoveDeferred(source: String) {
+        pendingMoves.insert(source)
+        checkDefaults.set(Array(pendingMoves), forKey: Self.pendingMovesKey)
+    }
+
+    func recordsMoveCommitted() {
+        pendingMoves.removeAll()
+        checkDefaults.removeObject(forKey: Self.pendingMovesKey)
+    }
+
     private static let missingModulesKey = "LibrarySync.missingModules.v1"
     private static let uncheckedLibrariesKey = "LibrarySync.uncheckedLibraries.v1"
     private static let missingModuleIDsKey = "LibrarySync.missingModuleIDs.v1"
@@ -643,8 +677,8 @@ class SyncCoordinator: ObservableObject {
     /// last check there are now unconfirmed.
     func libraryCheckFailed(source: String, reason: String) {
         guard !checkedThisPass.contains(source) else { return }
-        uncheckedLibraries[source] = reason
-        checkDefaults.set(uncheckedLibraries, forKey: Self.uncheckedLibrariesKey)
+        failedChecks[source] = reason
+        checkDefaults.set(failedChecks, forKey: Self.uncheckedLibrariesKey)
     }
 
     /// A sync or a poll couldn't reach the library to try a pass at all.
@@ -673,8 +707,8 @@ class SyncCoordinator: ObservableObject {
         _ missing: [String: MissingModule.Cause], source: String, moduleIDs: [String: String] = [:]
     ) {
         checkedThisPass.insert(source)
-        if uncheckedLibraries.removeValue(forKey: source) != nil {
-            checkDefaults.set(uncheckedLibraries, forKey: Self.uncheckedLibrariesKey)
+        if failedChecks.removeValue(forKey: source) != nil {
+            checkDefaults.set(failedChecks, forKey: Self.uncheckedLibrariesKey)
         }
         if missingModuleIDs[source] ?? [:] != moduleIDs {
             missingModuleIDs[source] = moduleIDs.isEmpty ? nil : moduleIDs

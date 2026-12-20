@@ -605,6 +605,29 @@ final class XcodeProjectSourcesTests: XCTestCase {
         XCTAssertEqual(enabled.trimmingCharacters(in: .whitespaces), "productionKinds(in: ProcessInfo.processInfo.environment)")
     }
 
+    func testSyncRecordsMoveIsOffInProduction() throws {
+        let data = repositoryRoot.appendingPathComponent("Lamp Bible/Data")
+        let file = data.appendingPathComponent("Sync/LibraryRecordsMove.swift")
+        let code = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
+        let enabled = try capture(#"\bstatic\s+let\s+enabled\s*=\s*([^\n]*)"#, in: code)
+        XCTAssertEqual(enabled.map { $0[1].trimmingCharacters(in: .whitespaces) }, ["false"])
+        func compact(_ name: String) throws -> String {
+            let url = repositoryRoot.appendingPathComponent("Lamp Bible/" + name)
+            return try strippingTrivia(String(contentsOf: url, encoding: .utf8)).filter { !$0.isWhitespace }
+        }
+        XCTAssertTrue(code.filter { !$0.isWhitespace }.contains(
+            "staticfuncatLaunch()async{guardenabled,!ModuleDatabase.shared.isSyncClaimedelse{return}"
+        ))
+        let app = try compact("LampBibleApp.swift")
+        XCTAssertTrue(app.contains("awaitSyncCoordinator.shared.launchTask?.valueawaitLibraryRecordsMove.atLaunch()LibraryOpening.open()"))
+        let conversion = try compact("Data/LibraryConversion.swift")
+        XCTAssertFalse(conversion.contains("LibraryRecordsMove.run("))
+        XCTAssertFalse(conversion.contains("LibraryRecordsMove.atLaunch("))
+        let database = try compact("Data/ModuleDatabase.swift")
+        XCTAssertTrue(database.contains("if!readOnly,LibraryRecordsMove.enabled||!isAppDatabase{tryrepairSyncClaims(&kinds)}"))
+        XCTAssertTrue(database.contains("guardLibraryRecordsMove.enabled||!isAppDatabaseelse{throwLibraryRecordsMove.Stop.disabled}"))
+    }
+
     func testPersonalPassAndErasureBoundaries() throws {
         var erasers: [String] = []
         var clearers: [String] = []

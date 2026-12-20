@@ -5076,16 +5076,15 @@ final class LibraryRecordMappingTests: XCTestCase {
         XCTAssertTrue(try database.read { try $0.columns(in: "sync_file_records").contains { $0.name == "offered" } })
     }
 
-    func testEveryCoreRecordFieldSurvivesDatabaseRoundTrip() async throws {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
-        let database = try ModuleDatabase(at: folder.appendingPathComponent("usermodules.db"))
+    @concurrent func testEveryCoreRecordFieldSurvivesDatabaseRoundTrip() async throws {
+        let database = try UserModulesFixture.empty(in: self)
         let source = "folder:/test"
         let path = "Notes/notes.lamp"
         var record = LampSyncFileRecords.Record(
             uploadedDigest: "digest", installedRevision: "installed", pendingRevision: "pending"
         )
         record.offered = ["row": "mark", "other": "earlier"]
+        let original = record
 
         // Only Source.files goes through this mapping. The phone keeps each
         // highlight set's module ID in highlight_sets.module_id.
@@ -5177,6 +5176,18 @@ final class LibraryRecordMappingTests: XCTestCase {
             XCTAssertEqual(LampExactID(entry.key), LampExactID(key))
             XCTAssertEqual(LampExactID(entry.value), LampExactID(mark))
         }
+
+        // Exercise the same field enumeration through the actual file
+        // handoff, against the fully populated record, before any pass.
+        try claimCollections(database)
+        try await database.phone.load()
+        _ = try saveAndLoad(original, "before move")
+        let suite = TemporaryDefaults()
+        _ = try await attemptRecordsMove(database, source: source, suite: suite)
+        XCTAssertTrue(database.isSyncClaimed)
+        let moved = try XCTUnwrap(database.fileRecords().record(path, in: source))
+        let encoded = try fields(moved)
+        for key in keys { XCTAssertEqual(encoded[key], expected[key], "Record.\(key) did not move") }
     }
 }
 
@@ -23926,6 +23937,29 @@ private extension NotesImportExportManager {
     }
 }
 
+private func claimCollections(_ database: ModuleDatabase) throws {
+    try database.write { db in
+        for kind in ModuleType.allCases { try database.recordClaim(kind, in: db) }
+    }
+}
+
+@MainActor @discardableResult
+private func attemptRecordsMove(
+    _ store: ModuleDatabase, source: String, suite: TemporaryDefaults,
+    after: @escaping @Sendable (LibraryRecordsMove.Step) throws -> Void = { _ in },
+    log: (String) -> Void = { _ in }
+) async throws -> SyncCoordinator {
+    let user = await Task.detached { store.userDatabase }.value
+    let checks = SyncCoordinator(database: store, userDatabase: user, defaults: suite.defaults)
+    await checks.launchTask?.value
+    let manager = ModuleSyncManager.forPass(in: store)
+    await manager.initialConflictLoad?.value
+    try await LibrarySyncPass.withPassGate(manager, schedule: {}) {
+        await LibraryRecordsMove.run(manager: manager, source: source, checks: checks, after: after, log: log)
+    }
+    return checks
+}
+
 // Both sides start with all nine collections in the library. Only the
 // records, picture folders and writing workspaces change ownership.
 @MainActor
@@ -23982,35 +24016,53 @@ final class LibraryPassControllerTests: XCTestCase {
     }
 
     private func fixture(core: Bool = true, carrying old: Fixture? = nil) async throws -> Fixture {
-        let previous = old?.store
+        let file = old?.store.fileURL
         let store = try await Task.detached { [self] in
-            let database = try previous ?? UserModulesFixture.empty(in: self)
-            if previous == nil {
-                try database.write { db in
-                    for kind in ModuleType.allCases { try database.recordClaim(kind, in: db) }
-                }
-            }
-            guard core else { return database }
-            var records = LampSyncFileRecords()
-            let sources = try database.read { try String.fetchAll($0, sql: "SELECT DISTINCT source FROM sync_file_records") }
-            for source in sources {
-                records.sources[source] = try database.libraryRecords(source: source).sources[source]
-            }
-            try records.save(toLibraryAt: database.phone.library.rootURL)
-            try database.write { db in
-                try db.execute(sql: "INSERT INTO library_claims VALUES ('sync', 1)")
-            }
-            return try ModuleDatabase(at: database.fileURL)
+            if let file { return try ModuleDatabase(at: file) }
+            let database = try UserModulesFixture.empty(in: self)
+            try claimCollections(database)
+            return database
         }.value
+        try await store.phone.load()
+        let f = session(store, server: old?.server ?? LibraryServer(), suite: old?.suite ?? TemporaryDefaults())
+        if core { try await attemptRecordsMove(store, source: source, suite: f.suite) }
         XCTAssertEqual(store.isSyncClaimed, core)
         XCTAssertEqual(store.claimedKinds, Set(ModuleType.allCases))
-        try await store.phone.load()
-        let server = old?.server ?? LibraryServer()
-        let suite = old?.suite ?? TemporaryDefaults()
-        var pass = LibrarySyncPass(storage: LibraryServerStorage(server: server), source: source,
+        return f
+    }
+
+    private func session(_ store: ModuleDatabase, server: LibraryServer, suite: TemporaryDefaults,
+                         at endpoint: String? = nil) -> Fixture {
+        var pass = LibrarySyncPass(storage: LibraryServerStorage(server: server), source: endpoint ?? source,
                                    database: store, defaults: suite.defaults)
         pass.patience = .immediate
         return Fixture(store: store, server: server, suite: suite, pass: pass)
+    }
+
+    private func reopen(_ f: Fixture) async throws -> Fixture {
+        let url = f.store.fileURL
+        let store = try await Task.detached { try ModuleDatabase(at: url) }.value
+        try await store.phone.load()
+        return session(store, server: f.server, suite: f.suite, at: f.pass.source)
+    }
+
+    // The old fixture has no live settings participants. Give its server
+    // the same settled fixture settings a real pre-move pass would leave.
+    private func settle(_ f: Fixture) async throws {
+        let store = f.store
+        let user = await Task.detached { store.userDatabase }.value
+        let checks = SyncCoordinator(database: store, userDatabase: user, defaults: f.suite.defaults)
+        await checks.launchTask?.value
+        try await f.run()
+        let part = PhoneSettingsPart(source: "bundle:" + source, defaults: f.suite.defaults, database: user,
+                                     reading: BookReadingState.store(defaults: f.suite.defaults))
+        var bundle = try await f.bundle()
+        try await part.receive(.init(bundle: bundle, revision: "base"))
+        try part.contribute(&bundle)
+        let revision = await f.server.seed(bundlePath, try bundle.encoded())
+        try part.committed(.init(bundle: bundle, revision: revision))
+        try await part.finish()
+        try await f.quiet()
     }
 
     private func checkedFixture() async throws -> Fixture {
@@ -24021,6 +24073,551 @@ final class LibraryPassControllerTests: XCTestCase {
         await checks.launchTask?.value
         f.pass.coordinator = checks
         return f
+    }
+
+    func testMoveLaunchSkipsClaimedAndLetsSlowMoveFinishAfterTimeout() async throws {
+        for resolve in [false, true] {
+            let f = try await fixture(core: false)
+            let store = f.store
+            let user = await Task.detached { store.userDatabase }.value
+            let checks = SyncCoordinator(database: store, userDatabase: user, defaults: f.suite.defaults)
+            await checks.launchTask?.value
+            let manager = ModuleSyncManager.forPass(in: store)
+            await manager.initialConflictLoad?.value
+            let (listing, release) = AsyncStream<Void>.makeStream()
+            let delays = OSAllocatedUnfairLock(initialState: [Duration]())
+            let returned = expectation(description: "Launch returned while listing was blocked")
+            let launch = Task {
+                let pending = await LibraryRecordsMove.atLaunch(manager: manager, checks: checks, listing: {
+                    for await _ in listing {}
+                }, sleep: { delay in
+                    delays.withLock { $0.append(delay) }
+                }, schedule: {})
+                XCTAssertEqual(delays.withLock { $0 }, [.seconds(2)])
+                returned.fulfill()
+                return pending
+            }
+            await fulfillment(of: [returned], timeout: 5)
+            XCTAssertFalse(store.isSyncClaimed)
+            XCTAssertFalse(manager.isSyncing)
+            if resolve { XCTAssertNil(store.roots.library) }
+            release.finish()
+            let pending = await launch.value
+            XCTAssertNotNil(pending)
+            await pending?.value
+            XCTAssertFalse(manager.isSyncing)
+            XCTAssertEqual(store.isSyncClaimed, !resolve)
+            if !resolve {
+                let skipped = await LibraryRecordsMove.atLaunch(manager: manager, checks: checks, listing: {
+                    XCTFail("A claimed launch should skip listing")
+                }, sleep: { _ in XCTFail("A claimed launch should skip the timer") }, schedule: {})
+                XCTAssertNil(skipped)
+                await skipped?.value
+            }
+        }
+    }
+
+    func testUnclaimedProviderProbeLeavesEarlierWorkspaceAlone() async throws {
+        let f = try await fixture(core: false)
+        let store = f.store
+        let parent = f.root.appendingPathComponent("AgentWorkspaces")
+        let earlier = parent.appendingPathComponent("Devotionals")
+        try FileManager.default.createDirectory(at: earlier, withIntermediateDirectories: true)
+        try draft.write(to: earlier.appendingPathComponent(documentName))
+        let user = await Task.detached { store.userDatabase }.value
+        let checks = SyncCoordinator(database: store, userDatabase: user, defaults: f.suite.defaults)
+        await checks.launchTask?.value
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: parent.path), ["Devotionals"])
+        XCTAssertEqual(try Data(contentsOf: earlier.appendingPathComponent(documentName)), draft)
+        XCTAssertFalse(store.rootsResolved)
+    }
+
+    func testMovePreservesCoreStagingDuringCopyAndReopen() async throws {
+        let f = try await fixture(core: false)
+        let old = LibrarySyncPass.documentStore(in: f.store.documentsURL)
+        XCTAssertTrue(try old.write(draft, writingID: "w", name: documentName, replacing: nil))
+        let staging = f.root.appendingPathComponent(LampSyncLibrarySide.stagingFolderName)
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+        let file = staging.appendingPathComponent("pending")
+        try draft.write(to: file)
+        try await attemptRecordsMove(f.store, source: source, suite: f.suite)
+        XCTAssertTrue(f.store.isSyncClaimed)
+        XCTAssertEqual(try Data(contentsOf: file), draft)
+        _ = try await reopen(f)
+        XCTAssertEqual(try Data(contentsOf: file), draft)
+    }
+
+    func testMoveRefusesReplacedStagedFile() async throws {
+        let f = try await fixture(core: false)
+        let old = LibrarySyncPass.documentStore(in: f.store.documentsURL)
+        XCTAssertTrue(try old.write(draft, writingID: "w", name: documentName, replacing: nil))
+        let new = PhoneRoots(documents: f.store.documentsURL, library: f.root).documentStore
+        let file = try new.url(writingID: "w", name: documentName)
+        let replacement = Data("Independent edit".utf8)
+        var lines: [String] = []
+        let checks = try await attemptRecordsMove(f.store, source: source, suite: f.suite, after: { step in
+            if step == .staged { try replacement.write(to: file, options: .atomic) }
+        }, log: { lines.append($0) })
+        XCTAssertEqual(try Data(contentsOf: file), replacement)
+        XCTAssertFalse(f.store.isSyncClaimed)
+        XCTAssertNotNil(checks.uncheckedLibraries[source])
+        XCTAssertEqual(lines, ["LIBRARY MOVE sync deferred=unplaceable"])
+    }
+
+    func testMoveOpenWithUnwritableMarkerKeepsClaims() async throws {
+        let f = try await fixture()
+        let root = f.root, url = f.store.fileURL
+        try await Task.detached {
+            let fm = FileManager.default
+            try fm.removeItem(at: LibraryRecordsMove.marker(in: root))
+            let permissions = try XCTUnwrap(fm.attributesOfItem(atPath: root.path)[.posixPermissions])
+            try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: root.path)
+            defer { try? fm.setAttributes([.posixPermissions: permissions], ofItemAtPath: root.path) }
+            let opened = try ModuleDatabase(at: url)
+            XCTAssertTrue(opened.isSyncClaimed)
+            XCTAssertEqual(opened.claimedKinds, Set(ModuleType.allCases))
+            XCTAssertFalse(fm.fileExists(atPath: LibraryRecordsMove.marker(in: root).path))
+        }.value
+    }
+
+    func testMoveLogsCommitDuration() async throws {
+        let f = try await fixture(core: false)
+        var lines: [String] = []
+        try await attemptRecordsMove(f.store, source: source, suite: f.suite, log: { lines.append($0) })
+        let prefix = "LIBRARY MOVE sync commit ms="
+        let timings = lines.filter { $0.hasPrefix(prefix) }
+        XCTAssertEqual(timings.count, 1)
+        if let line = timings.first { XCTAssertNotNil(UInt64(line.dropFirst(prefix.count))) }
+    }
+
+    func testProviderLaunchWithoutDiscardLeavesRootsFreeForMove() async throws {
+        let f = try await fixture(core: false)
+        let store = f.store
+        let user = await Task.detached { store.userDatabase }.value
+        let checks = SyncCoordinator(database: store, userDatabase: user, defaults: f.suite.defaults)
+        await checks.launchTask?.value
+        XCTAssertFalse(store.rootsResolved)
+        try await attemptRecordsMove(store, source: source, suite: f.suite)
+        XCTAssertTrue(store.isSyncClaimed)
+        XCTAssertEqual(store.roots.library, f.root)
+    }
+
+    func testProviderLaunchSettlesDiscardBesideSelectedStore() async throws {
+        for claimed in [false, true] {
+            for restoring in [false, true] {
+                let f = try await fixture(core: claimed)
+                let store = f.store
+                let roots = PhoneRoots(documents: store.documentsURL, library: claimed ? f.root : nil)
+                let documents = roots.documentStore.rootURL
+                let discard = documents.deletingLastPathComponent()
+                    .appendingPathComponent("WritingWorkspaces-discarding", isDirectory: true)
+                XCTAssertTrue(try roots.documentStore.write(draft, writingID: "w", name: documentName, replacing: nil))
+                let url = try roots.documentStore.url(writingID: "w", name: documentName)
+                try FileManager.default.moveItem(at: documents, to: discard)
+                let user = try await Task.detached {
+                    let user = store.userDatabase
+                    if restoring { try user.prepareBackendTransition(previousSettings: .default) }
+                    return user
+                }.value
+                let checks = SyncCoordinator(database: store, userDatabase: user, defaults: f.suite.defaults)
+                await checks.launchTask?.value
+                XCTAssertFalse(FileManager.default.fileExists(atPath: discard.path), "claimed=\(claimed) restoring=\(restoring)")
+                if restoring {
+                    XCTAssertEqual(try Data(contentsOf: url), draft)
+                } else {
+                    XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+                }
+                try await Task.detached { XCTAssertNil(try user.pendingBackendTransition()) }.value
+            }
+        }
+    }
+
+    func testMoveMapsEverySourceAndOnlyRecordedHighlightNames() async throws {
+        let f = try await fixture(core: false)
+        let store = f.store, other = UserModulesFixture.otherSource
+        try await f.library.saveHighlightSet(.init(id: "set", name: "Reading", translationID: "HEB1"))
+        try await f.library.recordHighlightSetModuleID("verbs", forSet: "set")
+        let expected = try await Task.detached { [source, notes] in
+            try store.write { db in
+                for id in [source, other] {
+                    try SyncFileRecord(source: id, path: notes, lastRevision: id, uploadedDigest: nil, updatedAt: 12,
+                                       pendingRevision: "pending", offered: Data(#"{"row":"mark"}"#.utf8)).insert(db)
+                }
+                try SyncFileRecord(source: source, path: "Highlights/verbs.lamp", updatedAt: 21).insert(db)
+                for (path, time) in [("Notes/é.lamp", Int64(10)), ("Notes/e\u{301}.lamp", Int64(11))] {
+                    try SyncFileRecord(source: other, path: path, lastRevision: "\(time)", updatedAt: time).insert(db)
+                }
+            }
+            return try [source, other].map { try store.libraryRecords(source: $0).sources[$0]?.files }
+        }.value
+        try await attemptRecordsMove(store, source: source, suite: f.suite)
+        XCTAssertTrue(store.isSyncClaimed)
+        let file = try await Task.detached { try store.fileRecords() }.value
+        XCTAssertEqual(Set(file.sources.keys), [source, other])
+        XCTAssertEqual([source, other].map { file.sources[$0]?.files }, expected)
+        XCTAssertEqual(file.record(notes, in: other)?.pendingRevision, "pending")
+        XCTAssertEqual(file.record(notes, in: source)?.offered, ["row": "mark"])
+        XCTAssertEqual(file.highlightModuleIDs(in: source), ["set": "verbs"])
+        XCTAssertEqual(file.highlightModuleIDs(in: other), [:])
+    }
+
+    func testMoveQuietTwiceWithPicturesAndHighlightSet() async throws {
+        let old = try await fixture(core: false)
+        let directory = old.store.documentsURL
+        try await old.run()
+        let modules: [(ModuleType, String, String, String)] = [
+            (.book, "guide", UserModulesFixture.book.replacingOccurrences(of: #""isEditable":true"#, with: #""isEditable":false"#),
+             "BookMedia/guide/map.png"),
+            (.commentary, "beginnings", UserModulesFixture.volume, "CommentaryMedia/beginnings/map.png"),
+            (.dictionary, "terms", UserModulesFixture.terms, "DictionaryMedia/terms/dawn.png")
+        ]
+        for (type, id, json, picture) in modules {
+            let bytes = try await Task.detached {
+                let file = try LampModuleCompiler().compile(data: Data(json.utf8), sourceFilename: "\(id).json",
+                    destinationURL: directory.appendingPathComponent("\(id).lamp"))
+                return try Data(contentsOf: file.outputURL)
+            }.value
+            try await old.put("\(type.libraryFolder)/\(id).lamp", bytes, at: 1_730_000_000_000)
+            try await old.put(picture, Data(id.utf8), at: 1_730_000_000_000)
+        }
+        let highlight = try await Task.detached {
+            try ModuleSyncManager.highlightsArchive(
+                HighlightSet(id: "set", moduleId: "verbs", name: "Here", translationId: "HEB1",
+                             created: 1_730_000_000, lastModified: 1_730_000_001),
+                moduleID: "verbs", highlights: [HighlightEntry(setId: "set", ref: 1_001_006, sc: 0, ec: 5)], themes: [])
+        }.value
+        try await old.put("Highlights/verbs.lamp", highlight)
+        try await old.run()
+        try await settle(old)
+        let sets = try await old.library.highlightSets()
+        XCTAssertEqual(sets.map(\.moduleID), ["verbs"])
+        let moved = try await fixture(carrying: old)
+        try await moved.quiet()
+        try await moved.quiet()
+        for (type, id, _, path) in modules {
+            let kind: LampBookMediaFiles.Kind = type == .book ? .book : type == .commentary ? .commentary : .dictionary
+            let folders = moved.store.roots.pictures(id, kind: kind, among: [id])
+            let file = try XCTUnwrap(LampBookMediaFiles.url(for: (path as NSString).lastPathComponent, in: folders))
+            XCTAssertEqual(try Data(contentsOf: file), Data(id.utf8))
+        }
+    }
+
+    func testMoveInterruptionAtEveryStep() async throws {
+        struct Interrupted: Error {}
+        struct State: Equatable {
+            let records: LampSyncFileRecords
+            let document: Data
+            let marker: Bool
+        }
+        var baseline: State?
+        for stop in [nil] + LibraryRecordsMove.Step.allCases.map(Optional.some) {
+            let old = try await fixture(core: false)
+            XCTAssertTrue(try old.store.roots.documentStore.write(draft, writingID: "w", name: documentName, replacing: nil))
+            try await settle(old)
+            let start = try await reopen(old)
+            let steps = OSAllocatedUnfairLock(initialState: [LibraryRecordsMove.Step]())
+            try await attemptRecordsMove(start.store, source: source, suite: start.suite) { step in
+                XCTAssertFalse(Thread.isMainThread)
+                steps.withLock { $0.append(step) }
+                if step == stop { throw Interrupted() }
+            }
+            let seen = steps.withLock { $0 }
+            XCTAssertEqual(seen.last, stop ?? .resolved)
+            let marker = LibraryRecordsMove.marker(in: start.root)
+            XCTAssertEqual(FileManager.default.fileExists(atPath: marker.path), seen.contains(.marked))
+            let resumed = try await reopen(start)
+            let claimed = seen.contains(.claimed)
+            XCTAssertEqual(FileManager.default.fileExists(atPath: marker.path), claimed)
+            if claimed {
+                XCTAssertFalse(FileManager.default.fileExists(atPath: start.root.appendingPathComponent(".lamp-sync-staged").path))
+                try await attemptRecordsMove(resumed.store, source: source, suite: resumed.suite) { step in
+                    XCTAssertFalse([.checked, .staged, .verified, .recordsWritten, .claimed].contains(step))
+                }
+            }
+            XCTAssertEqual(resumed.store.isSyncClaimed, claimed)
+            XCTAssertEqual(resumed.store.roots.library != nil, claimed)
+            let probes = OSAllocatedUnfairLock(initialState: 0)
+            try await LibrarySyncPass.$readingRecords.withValue({ probes.withLock { $0 += 1 } }) {
+                try await resumed.quiet()
+            }
+            XCTAssertEqual(probes.withLock { $0 }, claimed ? 2 : 0)
+            let done = try await fixture(carrying: resumed)
+            try await done.quiet()
+            let store = done.store
+            let file = try await Task.detached { try store.fileRecords() }.value
+            let url = try store.roots.documentStore.url(writingID: "w", name: documentName)
+            let state = State(records: file, document: try Data(contentsOf: url),
+                              marker: FileManager.default.fileExists(atPath: LibraryRecordsMove.marker(in: done.root).path))
+            XCTAssertTrue(state.marker)
+            if let baseline { XCTAssertEqual(state, baseline, "\(String(describing: stop))") }
+            else { baseline = state }
+        }
+    }
+
+    func testMoveRequiresNineClaimsAndRechecksBothJournalsAndQueue() async throws {
+        enum Change: CaseIterable { case devotional, legacy, current, queue }
+        for change in Change.allCases {
+            let f = try await fixture(core: false)
+            let store = f.store
+            let active = source
+            var lines: [String] = []
+            try await attemptRecordsMove(store, source: source, suite: f.suite, after: { step in
+                guard step == .recordsWritten else { return }
+                switch change {
+                case .devotional:
+                    try store.write { try $0.execute(sql: "DELETE FROM library_claims WHERE kind = 'devotional'") }
+                case .legacy: try UserModulesFixture.legacySwitch(in: store, previous: .default)
+                case .current: try store.userDatabase.prepareBackendTransition(previousSettings: .default)
+                case .queue: try store.recordSyncLocalDeletion(source: active, path: "Notes/old.lamp")
+                }
+            }, log: { lines.append($0) })
+            let reason = change == .devotional ? "missingClaims" : change == .queue ? "queued" : "switchPending"
+            XCTAssertEqual(lines, ["LIBRARY MOVE sync deferred=\(reason)"], "\(change)")
+            let reopened = try await reopen(f)
+            XCTAssertFalse(reopened.store.isSyncClaimed, "\(change)")
+        }
+    }
+
+    func testMoveRetryDropsOnlyAbandonedCopies() async throws {
+        struct Interrupted: Error {}
+        let old = try await fixture(core: false)
+        try await settle(old)
+        let docs = old.store.roots.documentStore
+        let reviews = old.store.roots.reviewStore
+        XCTAssertTrue(try docs.write(draft, writingID: "w", name: documentName, replacing: nil))
+        try reviews.save(LampWritingReview(writingID: "w", document: documentName)
+            .markingAssistantChange(from: "One", to: "Two"))
+        let original = docs.folderURL(writingID: "w").appendingPathComponent(".unrelated")
+        try Data("First".utf8).write(to: original)
+        let attempt = try await reopen(old)
+        let staged = PhoneRoots(documents: attempt.store.documentsURL, library: attempt.root)
+        let unrelated = staged.documentStore.folderURL(writingID: "w").appendingPathComponent(".unrelated")
+        try await attemptRecordsMove(attempt.store, source: source, suite: attempt.suite) { step in
+            if step == .staged { throw Interrupted() }
+        }
+        XCTAssertFalse(attempt.store.isSyncClaimed)
+        let copies = try [staged.documentStore.url(writingID: "w", name: documentName),
+                          staged.reviewStore.url(writingID: "w", document: documentName)]
+        for url in copies { XCTAssertTrue(FileManager.default.fileExists(atPath: url.path)) }
+        // A replacement at the same name is no longer our staged copy.
+        try draft.write(to: unrelated, options: .atomic)
+        try FileManager.default.removeItem(at: original)
+        // Removed before a pass could publish them. There is no tombstone
+        // to keep the staged copies from going up as new work.
+        try docs.remove(writingID: "w", name: documentName)
+        try reviews.remove(writingID: "w", document: documentName)
+        let moved = try await fixture(carrying: old)
+        for url in copies { XCTAssertFalse(FileManager.default.fileExists(atPath: url.path)) }
+        XCTAssertEqual(try Data(contentsOf: unrelated), draft)
+        try await moved.quiet()
+    }
+
+    func testMoveStagingRechecksSizeAndDateAndSkipsMatchingCopies() async throws {
+        let f = try await fixture(core: false)
+        let store = f.store
+        let old = LibrarySyncPass.documentStore(in: store.documentsURL)
+        let new = PhoneRoots(documents: store.documentsURL, library: f.root).documentStore
+        let names = ["size.md", "date.md", "same.md"]
+        for name in names {
+            XCTAssertTrue(try old.write(draft, writingID: "w", name: name, replacing: nil))
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 42)],
+                                                  ofItemAtPath: old.url(writingID: "w", name: name).path)
+        }
+        let urls = try names.map { try new.url(writingID: "w", name: $0) }
+        let inode = OSAllocatedUnfairLock(initialState: NSNumber?.none)
+        try await attemptRecordsMove(store, source: source, suite: f.suite) { step in
+            guard step == .staged else { return }
+            let fm = FileManager.default
+            let number = try fm.attributesOfItem(atPath: urls[2].path)[.systemFileNumber] as? NSNumber
+            inode.withLock { $0 = number }
+            let date = try XCTUnwrap(fm.attributesOfItem(atPath: urls[0].path)[.modificationDate] as? Date)
+            try Data("Longer draft".utf8).write(to: urls[0])
+            try fm.setAttributes([.modificationDate: date], ofItemAtPath: urls[0].path)
+            try Data("Other".utf8).write(to: urls[1])
+            try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: urls[1].path)
+        }
+        XCTAssertTrue(store.isSyncClaimed)
+        for url in urls { XCTAssertEqual(try Data(contentsOf: url), draft, url.lastPathComponent) }
+        let before = try XCTUnwrap(inode.withLock { $0 })
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: urls[2].path)[.systemFileNumber] as? NSNumber, before)
+    }
+
+    func testMoveOnlyActiveQueueBlocks() async throws {
+        let f = try await fixture(core: false)
+        let store = f.store
+        try await Task.detached { [source, notes] in
+            try store.recordSyncLocalDeletion(source: UserModulesFixture.otherSource, path: notes)
+            try store.recordSyncUpload(source: source, path: notes, digest: "a", revision: "r", replacing: nil)
+        }.value
+        try await attemptRecordsMove(store, source: source, suite: f.suite)
+        XCTAssertFalse(store.isSyncClaimed)
+        try await Task.detached { [source] in
+            try store.clearPendingManifestChanges(store.pendingManifestChanges(source: source))
+        }.value
+        try await attemptRecordsMove(store, source: source, suite: f.suite)
+        XCTAssertTrue(store.isSyncClaimed)
+    }
+
+    func testMoveOpenEditorDefersAndRestagesItsSave() async throws {
+        let f = try await fixture(core: false)
+        let store = f.store
+        let old = LibrarySyncPass.documentStore(in: store.documentsURL)
+        XCTAssertTrue(try old.write(draft, writingID: "w", name: documentName, replacing: nil))
+        let edited = Data("Later".utf8)
+        try await attemptRecordsMove(store, source: source, suite: f.suite) { [documentName, draft] step in
+            if step == .recordsWritten {
+                let editor = store.roots.documentStore
+                XCTAssertTrue(try editor.write(edited, writingID: "w", name: documentName, replacing: draft))
+                let url = try editor.url(writingID: "w", name: documentName)
+                try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 42)], ofItemAtPath: url.path)
+            }
+        }
+        XCTAssertFalse(store.isSyncClaimed)
+        try await attemptRecordsMove(store, source: source, suite: f.suite)
+        XCTAssertFalse(store.isSyncClaimed)
+        let next = try await fixture(carrying: f)
+        for documents in [old, next.store.roots.documentStore] {
+            XCTAssertEqual(try Data(contentsOf: documents.url(writingID: "w", name: documentName)), edited)
+        }
+    }
+
+    func testMoveRetryRewritesAnEmptyTableAfterLastRecordRemoved() async throws {
+        struct Interrupted: Error {}
+        let f = try await fixture(core: false)
+        let store = f.store
+        try await Task.detached { [source, notes] in
+            try store.write { db in
+                try SyncFileRecord(source: source, path: notes, lastRevision: "two", uploadedDigest: "one",
+                                   updatedAt: 12).insert(db)
+            }
+        }.value
+        try await attemptRecordsMove(store, source: source, suite: f.suite) { step in
+            if step == .recordsWritten { throw Interrupted() }
+        }
+        XCTAssertFalse(store.isSyncClaimed)
+        try await Task.detached { [source, notes] in
+            XCTAssertNotNil(try store.fileRecords().record(notes, in: source))
+            try store.write { try $0.execute(sql: "DELETE FROM sync_file_records WHERE path = ?", arguments: [notes]) }
+            XCTAssertTrue(try store.syncFileRecords(source: source).isEmpty)
+        }.value
+        let moved = try await fixture(carrying: f)
+        try await Task.detached { [source, notes, root = moved.root] in
+            let file = try XCTUnwrap(LampSyncFileRecords.readIfPresent(fromLibraryAt: root))
+            XCTAssertNil(file.record(notes, in: source))
+        }.value
+    }
+
+    func testMoveSwitchUsesSecondSourcesOwnRecords() async throws {
+        let old = try await fixture(core: false)
+        try await old.library.setPersonalVerseNote(reference: UserModulesFixture.verse, content: "Here")
+        try await settle(old)
+        let other = UserModulesFixture.otherSource
+        let server = LibraryServer()
+        // Give the second endpoint its own revision namespace.
+        await server.seed(bundlePath, try LampSyncSettingsBundle().encoded())
+        await server.seed(bundlePath, try old.bundle().encoded())
+        let second = session(old.store, server: server, suite: old.suite, at: other)
+        try await second.run()
+        try await second.quiet()
+        let a = await old.server.file(notes), b = await server.file(notes)
+        XCTAssertNotNil(b)
+        XCTAssertNotEqual(a?.revision, b?.revision)
+        let moved = try await fixture(carrying: old)
+        let switched = session(moved.store, server: server, suite: old.suite, at: other)
+        try await switched.quiet()
+        try await switched.quiet()
+    }
+
+    func testMoveUnsentNoteDocumentAndPendingRevision() async throws {
+        let old = try await fixture(core: false)
+        try await settle(old)
+        let store = old.store
+        try await old.library.setPersonalVerseNote(reference: UserModulesFixture.verse, content: "Unsent")
+        let pending = try LampWritingWorkspaceLayout.documentPath(writingID: "w", name: "sent.md")
+        let unsent = try LampWritingWorkspaceLayout.documentPath(writingID: "w", name: documentName)
+        for name in ["sent.md", documentName] {
+            XCTAssertTrue(try store.roots.documentStore.write(draft, writingID: "w", name: name, replacing: nil))
+        }
+        // The server already took this body. Only its membership is owed.
+        let revision = await old.server.seed(pending, draft)
+        try await Task.detached { [source, draft, notes] in
+            try store.write { db in
+                try SyncFileRecord(source: source, path: pending, uploadedDigest: LampSyncContentRevision.digest(for: draft),
+                                   updatedAt: 1, pendingRevision: revision).insert(db)
+                try db.execute(sql: "UPDATE sync_file_records SET uploaded_digest = NULL WHERE source = ? AND path = ?",
+                               arguments: [source, notes])
+            }
+        }.value
+        let moved = try await fixture(carrying: old)
+        let claimed = moved.store
+        let history = try await Task.detached { try claimed.fileRecords() }.value
+        XCTAssertNotNil(history.record(notes, in: source)?.installedRevision)
+        XCTAssertNil(history.record(notes, in: source)?.uploadedDigest)
+        XCTAssertEqual(history.record(pending, in: source)?.pendingRevision, revision)
+        await moved.server.resetLog()
+        try await moved.run()
+        let writes = await moved.server.writes.sorted()
+        XCTAssertEqual(writes, [notes, unsent, bundlePath].sorted())
+        let bundle = try await moved.bundle()
+        XCTAssertEqual(bundle.manifest.entry(at: pending)?.revision, revision)
+        let reads = await moved.server.fetches.filter { $0 != bundlePath }
+        XCTAssertEqual(reads, [])
+        try await moved.quiet()
+    }
+
+    func testMoveUnheldWorkspaceSurvivesTwoPasses() async throws {
+        let old = try await fixture(core: false)
+        let id = "old"
+        XCTAssertTrue(try old.store.roots.documentStore.write(draft, writingID: id, name: documentName, replacing: nil))
+        try old.store.roots.reviewStore.save(LampWritingReview(writingID: id, document: documentName)
+            .markingAssistantChange(from: "One", to: "One more"))
+        try await settle(old)
+        func bytes(_ roots: PhoneRoots) throws -> [Data] {
+            try [roots.documentStore.url(writingID: id, name: documentName),
+                 roots.reviewStore.url(writingID: id, document: documentName)].map { try Data(contentsOf: $0) }
+        }
+        let before = try bytes(old.store.roots)
+        let moved = try await fixture(carrying: old)
+        XCTAssertEqual(try bytes(moved.store.roots), before)
+        try await moved.quiet()
+        try await moved.quiet()
+        XCTAssertEqual(try bytes(moved.store.roots), before)
+        XCTAssertEqual(try bytes(old.store.roots), before)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: old.store.documentsURL.appendingPathComponent("Set Aside").path))
+    }
+
+    func testMoveFailedRecheckFlagsLogsAndLeavesOldPass() async throws {
+        let old = try await fixture(core: false)
+        try await settle(old)
+        var f = try await reopen(old)
+        let store = f.store
+        var lines: [String] = []
+        let checks = try await attemptRecordsMove(store, source: source, suite: f.suite, after: { step in
+            if step == .recordsWritten {
+                try store.write { try $0.execute(sql: "UPDATE sync_file_records SET updated_at = updated_at + 1") }
+            }
+        }, log: { lines.append($0) })
+        XCTAssertEqual(lines, ["LIBRARY MOVE sync deferred=changed"])
+        XCTAssertNotNil(checks.uncheckedLibraries[source])
+        XCTAssertFalse(store.isSyncClaimed)
+        f.pass.coordinator = checks
+        let report = try await f.run()
+        XCTAssertEqual(report.line, "nothing to do")
+        // Only the app database forwards the old pass report to its coordinator.
+        checks.recordMissingModules(report.missing, source: source)
+        XCTAssertNotNil(checks.uncheckedLibraries[source])
+        let next = try await reopen(f)
+        let database = next.store
+        let user = await Task.detached { database.userDatabase }.value
+        let relaunched = SyncCoordinator(database: database, userDatabase: user, defaults: f.suite.defaults)
+        await relaunched.launchTask?.value
+        XCTAssertNotNil(relaunched.uncheckedLibraries[source])
+        let manager = ModuleSyncManager.forPass(in: database)
+        try await LibrarySyncPass.withPassGate(manager, schedule: {}) {
+            await LibraryRecordsMove.run(manager: manager, source: source, checks: relaunched)
+        }
+        XCTAssertTrue(database.isSyncClaimed)
+        XCTAssertNil(relaunched.uncheckedLibraries[source])
     }
 
     func testQuietTwice() async throws {
@@ -24239,27 +24836,85 @@ final class LibraryPassControllerTests: XCTestCase {
         }.value
     }
 
+    nonisolated private static func replaceDatabase(_ store: ModuleDatabase, recovery: Bool) throws {
+        let before = store.generation
+        if recovery {
+            // Make integrity_check report a violation without damaging the SQLite file.
+            try store.write { db in
+                try db.execute(sql: """
+                    CREATE TABLE broken (n INTEGER CHECK(n > 0));
+                    PRAGMA ignore_check_constraints = ON;
+                    INSERT INTO broken VALUES (0);
+                    PRAGMA ignore_check_constraints = OFF;
+                    """)
+            }
+            XCTAssertTrue(store.ensureDatabaseHealthy())
+        } else {
+            try store.forceResetDatabase()
+        }
+        XCTAssertNotEqual(before, store.generation)
+    }
+
+    func testMoveOpenRestoresClaimsAfterResetSetAsideOrLostSync() async throws {
+        enum Loss: CaseIterable { case reset, setAside, sync }
+        for loss in Loss.allCases {
+            // Reset must close the only connection to the file it removes.
+            let f = try await fixture(core: false)
+            let store = f.store
+            let old = LibrarySyncPass.documentStore(in: store.documentsURL)
+            XCTAssertTrue(try old.write(draft, writingID: "w", name: documentName, replacing: nil))
+            try await attemptRecordsMove(store, source: source, suite: f.suite)
+            XCTAssertTrue(store.isSyncClaimed)
+            let edited = Data("Edited in the library".utf8)
+            XCTAssertTrue(try store.roots.documentStore.write(edited, writingID: "w", name: documentName, replacing: draft))
+            try await f.run()
+            try await f.quiet()
+            let restored = try await Task.detached {
+                let root = store.phone.library.rootURL
+                let records = LampSyncFileRecords.url(inLibraryAt: root)
+                let before = try Data(contentsOf: records)
+                let reopened: ModuleDatabase
+                if loss == .sync {
+                    try store.write { try $0.execute(sql: "DELETE FROM library_claims WHERE kind = 'sync'") }
+                    reopened = try ModuleDatabase(at: store.fileURL)
+                } else {
+                    try Self.replaceDatabase(store, recovery: loss == .setAside)
+                    reopened = store
+                }
+                XCTAssertEqual(try reopened.read { try String.fetchSet($0, sql: "SELECT kind FROM library_claims") },
+                               Set(ModuleType.allCases.map(\.rawValue) + ["sync"]), "\(loss)")
+                XCTAssertTrue(reopened.isSyncClaimed, "\(loss)")
+                XCTAssertEqual(reopened.claimedKinds, Set(ModuleType.allCases))
+                XCTAssertEqual(reopened.roots.library?.standardizedFileURL.path, root.standardizedFileURL.path)
+                XCTAssertEqual(try Data(contentsOf: records), before)
+                XCTAssertThrowsError(try reopened.saveChapterNotes([], base: [], moduleId: "notes", book: 1, chapter: 1)) {
+                    XCTAssertEqual($0 as? ModuleDatabase.PersonalWriteError, .claimed(.notes))
+                }
+                XCTAssertThrowsError(try reopened.recordSyncUpload(source: "test", path: "Notes/file.lamp",
+                                                                  digest: "a", revision: "1", replacing: nil)) {
+                    XCTAssertTrue(String(describing: $0).contains("Sync records have moved"))
+                }
+                return reopened
+            }.value
+            let document = try restored.roots.documentStore.url(writingID: "w", name: documentName)
+            XCTAssertEqual(try Data(contentsOf: document), edited)
+            try await restored.phone.load()
+            let next = session(restored, server: f.server, suite: f.suite)
+            try await next.quiet()
+            try await next.quiet()
+            XCTAssertEqual(try Data(contentsOf: document), edited)
+        }
+    }
+
     func testReplacingDatabaseResetsRootsAndReinstallsGuards() async throws {
         for recovery in [false, true] {
             let store = try await fixture().store
             try await Task.detached {
-                XCTAssertEqual(store.roots.library, store.phone.library.rootURL)
-                let before = store.generation
-                if recovery {
-                    // Make integrity_check report a violation without damaging the SQLite file.
-                    try store.write { db in
-                        try db.execute(sql: """
-                            CREATE TABLE broken (n INTEGER CHECK(n > 0));
-                            PRAGMA ignore_check_constraints = ON;
-                            INSERT INTO broken VALUES (0);
-                            PRAGMA ignore_check_constraints = OFF;
-                            """)
-                    }
-                    XCTAssertTrue(store.ensureDatabaseHealthy())
-                } else {
-                    try store.forceResetDatabase()
-                }
-                XCTAssertNotEqual(before, store.generation)
+                let root = store.phone.library.rootURL
+                XCTAssertEqual(store.roots.library, root)
+                try FileManager.default.removeItem(at: LibraryRecordsMove.marker(in: root))
+                try Self.replaceDatabase(store, recovery: recovery)
+                XCTAssertTrue(FileManager.default.fileExists(atPath: LampSyncFileRecords.url(inLibraryAt: root).path))
                 XCTAssertFalse(store.isSyncClaimed)
                 XCTAssertTrue(store.claimedKinds.isEmpty)
                 XCTAssertNil(store.roots.library, "recovery = \(recovery)")

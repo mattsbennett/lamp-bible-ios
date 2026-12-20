@@ -3,9 +3,11 @@ import GRDB
 import LampCore
 import LampModuleKit
 
-/// Inspect the files and agreements in place. Opening LampLibrary's user
-/// database through its normal API would also create or migrate it.
 enum LibraryRecordsMove {
+    static let enabled = false
+
+    // MARK: - Read-only launch diagnostic
+
     private struct Source {
         var records = 0
         var unreadable = 0
@@ -170,9 +172,13 @@ enum LibraryRecordsMove {
             + " orphanWorkspaces=\(unheld.subtracting(rescued).count) sweepable=\(sweepable.count)"
     }
 
-    private static func pictures(_ store: ModuleDatabase, phone: PhoneLibrary, paths: [String]) throws -> String {
+    private static func pictures(_ store: ModuleDatabase, phone: PhoneLibrary, paths: [String],
+                                 stage: ((URL, URL) -> Void)? = nil) throws -> String {
         typealias Media = LampBookMediaFiles
-        guard let installed = phone.installedModuleFiles else { return " pictures=unknown" }
+        guard let installed = phone.installedModuleFiles else {
+            if stage != nil { throw Stop.noListing }
+            return " pictures=unknown"
+        }
         let cache = ModuleMediaStorage(documentsURL: store.documentsURL)
         let root = phone.library.rootURL
         let claims = store.claimedKinds
@@ -188,9 +194,11 @@ enum LibraryRecordsMove {
         )
         var refused = pictures.unplaceable.count
         let bookCount = pictures.files.filter { file in
-            Media.installURL(forRemotePath: file.remotePath, folders: {
+            guard let target = Media.installURL(forRemotePath: file.remotePath, folders: {
                 Media.libraryFolders(libraryRootURL: root, moduleID: $0, kind: .book, otherModulesOfKind: books)
-            }) != nil
+            }) else { return false }
+            stage?(file.url, target)
+            return true
         }.count
         refused += pictures.files.count - bookCount
         func count(_ kind: Media.Kind, _ ids: Media.PlainIDs, _ folders: Media.PlainFolders) -> Int {
@@ -199,9 +207,12 @@ enum LibraryRecordsMove {
                 Media.libraryFolders(libraryRootURL: root, moduleID: $0, kind: kind, otherModulesOfKind: $1)
             }
             let placed = pictures.files.filter { file in
-                kind == .commentary
-                    ? Media.installURL(forCommentaryRemotePath: file.remotePath, ids: ids, folders: destination) != nil
-                    : Media.installURL(forDictionaryRemotePath: file.remotePath, ids: ids, folders: destination) != nil
+                let target = kind == .commentary
+                    ? Media.installURL(forCommentaryRemotePath: file.remotePath, ids: ids, folders: destination)
+                    : Media.installURL(forDictionaryRemotePath: file.remotePath, ids: ids, folders: destination)
+                guard let target else { return false }
+                stage?(file.url, target)
+                return true
             }.count
             refused += pictures.unplaceable.count + pictures.files.count - placed
             return placed
@@ -210,7 +221,279 @@ enum LibraryRecordsMove {
                                cache.commentaryFolders(for:among:))
         let dictionary = count(.dictionary, .init(dictionaries: ids(.dictionary), remotePaths: paths),
                                cache.dictionaryFolders(for:among:))
+        if stage != nil, refused != 0 { throw Stop.unplaceable }
         return " bookPictures=\(bookCount) commentaryPictures=\(commentary) dictionaryPictures=\(dictionary)"
             + " unplaceable=\(refused)"
+    }
+
+    // MARK: - Launch under the pass gate
+
+    @MainActor static func atLaunch() async {
+        guard enabled, !ModuleDatabase.shared.isSyncClaimed else { return }
+        await atLaunch(manager: .shared, checks: .shared) {
+            if let storage = libraryEndpoint(for: ModuleSyncManager.shared.getStorage()) {
+                LibrarySyncPass.schedule(on: storage, after: 0)
+            }
+        }
+    }
+
+    /// Give the move first use of the roots. If the splash stops waiting,
+    /// claimSync still excludes a reader that got there first.
+    @MainActor @discardableResult
+    static func atLaunch(
+        manager: ModuleSyncManager, checks: SyncCoordinator,
+        listing: @escaping @MainActor () async -> Void = { await PhoneLibrary.launchTask.value },
+        sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        schedule: @escaping @MainActor () -> Void
+    ) async -> Task<Void, Never>? {
+        guard !manager.database.isSyncClaimed else { return nil }
+        let start = DispatchTime.now().uptimeNanoseconds
+        func elapsedMS() -> UInt64 { (DispatchTime.now().uptimeNanoseconds - start) / 1_000_000 }
+        let task = Task {
+            await listing()
+            do {
+                try await LibrarySyncPass.withPassGate(manager, waiting: true, schedule: schedule) {
+                    guard !manager.database.isSyncClaimed else { return }
+                    await run(manager: manager, source: LibraryConversionPreflight.librarySource(for: checks.settings),
+                              checks: checks)
+                    if manager.database.isSyncClaimed {
+                        LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE sync claimed ms=\(elapsedMS())").write()
+                    }
+                }
+            } catch {
+                // Waiting for the gate throws only on cancellation.
+                if !manager.database.isSyncClaimed, let source = LibraryConversionPreflight.librarySource(for: checks.settings) {
+                    checks.recordsMoveDeferred(source: source)
+                }
+                LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE sync deferred=\(PhoneLibrary.errorCase(error))").write()
+            }
+        }
+        let finished = await PhoneLibrary.waitForTask(task, timeout: .seconds(2), sleep: sleep)
+        LibraryConversionPreflight.LogLine(
+            publicText: "LIBRARY MOVE sync launch wait ms=\(elapsedMS()) finished=\(finished)"
+        ).write()
+        return task
+    }
+
+    enum Step: CaseIterable {
+        case checked, staged, verified, recordsWritten, claimed, marked, resolved
+    }
+
+    enum Stop: String, Error {
+        case disabled, rootsInUse, missingClaims, switchPending, queued, changed, noListing, unplaceable, ambiguous
+    }
+
+    static func marker(in root: URL) -> URL { root.appendingPathComponent(".lamp-phone-library") }
+
+    /// The caller owns the launch gate until the cached claim agrees with
+    /// SQLite. Only fixtures can exercise the move while it is disabled.
+    @MainActor static func run(
+        manager: ModuleSyncManager, source: String?, checks: SyncCoordinator,
+        after: @escaping @Sendable (Step) throws -> Void = { _ in },
+        log: (String) -> Void = { LibraryConversionPreflight.LogLine(publicText: $0).write() }
+    ) async {
+        let store = manager.database
+        guard manager.isSyncing, enabled || !store.isAppDatabase else { return }
+        do {
+            try await move(store, source: source, after: after) { milliseconds in
+                checks.recordsMoveCommitted()
+                log("LIBRARY MOVE sync commit ms=\(milliseconds)")
+            }
+        } catch {
+            let reason = (error as? Stop)?.rawValue ?? PhoneLibrary.errorCase(error)
+            log("LIBRARY MOVE sync deferred=\(reason)")
+            if let source {
+                if store.isSyncClaimed {
+                    checks.libraryCheckStarted(source: source)
+                    checks.libraryCheckFailed(source: source, reason: "Sync records moved but the library marker couldn’t be saved.")
+                } else {
+                    checks.recordsMoveDeferred(source: source)
+                }
+            }
+        }
+    }
+
+    @concurrent private static func move(
+        _ store: ModuleDatabase, source: String?, after: @Sendable (Step) throws -> Void,
+        committed: @MainActor (UInt64) -> Void
+    ) async throws {
+        let root = store.phone.library.rootURL
+        let staging = root.appendingPathComponent(".lamp-sync-staged", isDirectory: true)
+        if !store.isSyncClaimed {
+            guard !store.rootsResolved else { throw Stop.rootsInUse }
+            let generation = store.generation
+            let snapshot = try store.read { db in
+                try check(db, source: source, documents: store.documentsURL)
+                return try Snapshot(db)
+            }
+            try after(.checked)
+
+            let old = PhoneRoots(documents: store.documentsURL, library: nil)
+            let new = PhoneRoots(documents: store.documentsURL, library: root)
+            var copies = [Copy]()
+            try collect(old.reviewStore.directoryURL, into: new.reviewStore.directoryURL, copies: &copies)
+            try collect(old.documentStore.rootURL, into: new.documentStore.rootURL, copies: &copies)
+            let paths = snapshot.records.sources.values.flatMap { $0.files.keys }
+            _ = try pictures(store, phone: store.phone, paths: paths) {
+                copies.append(Copy(from: $0, to: $1))
+            }
+            try discardAbandonedCopies(in: staging, root: root, keeping: copies)
+            for copy in copies { try copy.stage(in: root, trackingIn: staging) }
+            try after(.staged)
+            for copy in copies { try copy.stage(in: root, trackingIn: staging) }
+            try after(.verified)
+
+            var records = snapshot.records
+            for set in try await store.phone.library.highlightSets() {
+                guard let id = set.moduleID, !id.isEmpty else { continue }
+                let path = try LampSyncFolderLayout.modulePath(kind: .highlights, moduleID: id)
+                for (source, history) in snapshot.records.sources {
+                    guard let index = history.files.index(forKey: path),
+                          LampExactID.same(history.files[index].key, path) else { continue }
+                    records.sources[source]?.highlightModuleIDsBySet[set.id] = id
+                }
+            }
+            try records.save(toLibraryAt: root)
+            try after(.recordsWritten)
+            let milliseconds = try store.claimSync(generation: generation) { db in
+                try Task.checkCancellation()
+                try check(db, source: source, documents: store.documentsURL)
+                guard try Snapshot.rows(in: db) == snapshot.rows else { throw Stop.changed }
+            }
+            await committed(milliseconds)
+            try after(.claimed)
+        }
+        // The marker is repairable. Only SQLite selects the pass.
+        try Data().write(to: marker(in: root), options: .atomic)
+        try after(.marked)
+        removeStaging(in: root)
+        _ = store.roots
+        try after(.resolved)
+    }
+
+    private static func scratchFile(in root: URL) -> URL {
+        root.appendingPathComponent(".lamp-sync-move-scratch")
+    }
+
+    // A kill after commit skips the next launch's move. Opening a claimed
+    // database can also retire the extra names of our clones.
+    static func removeStaging(in root: URL) {
+        try? FileManager.default.removeItem(at: root.appendingPathComponent(".lamp-sync-staged"))
+        try? FileManager.default.removeItem(at: scratchFile(in: root))
+    }
+
+    private static func check(_ db: Database, source: String?, documents: URL) throws {
+        let kinds = try String.fetchAll(db, sql: "SELECT kind FROM library_claims")
+        guard Set(ModuleType.allCases.map(\.rawValue)).isSubset(of: kinds),
+              !kinds.contains("sync") else { throw Stop.missingClaims }
+        let blockers = try LibraryConversionPreflight.blockers(in: db, source: source, documents: documents)
+        if blockers.contains(.backendTransition) { throw Stop.switchPending }
+        // Publications are derived from exports by core. Only the active
+        // source's pending manifest writes and deletions must settle first.
+        if blockers.contains(.pendingManifestChange) { throw Stop.queued }
+    }
+
+    private struct Snapshot {
+        let rows: [Row]
+        var records = LampSyncFileRecords()
+
+        init(_ db: Database) throws {
+            rows = try Self.rows(in: db)
+            for source in try String.fetchAll(db, sql: "SELECT DISTINCT source FROM sync_file_records") {
+                // SQLite can represent two endpoints core's String keys
+                // would collapse. Never silently discard one of them.
+                guard records.sources[source] == nil, !source.utf8.contains(0) else { throw Stop.ambiguous }
+                records.sources[source] = try ModuleDatabase.libraryRecords(source: source, in: db).sources[source]
+            }
+        }
+
+        // Compare even the rows hidden by canonical path folding. Cast
+        // text to bytes so a spelling-only edit invalidates the snapshot.
+        static func rows(in db: Database) throws -> [Row] {
+            try Row.fetchAll(db, sql: """
+                SELECT CAST(source AS BLOB), CAST(path AS BLOB), CAST(last_revision AS BLOB),
+                       CAST(uploaded_digest AS BLOB), updated_at, CAST(pending_revision AS BLOB), offered
+                FROM sync_file_records ORDER BY source, path
+                """)
+        }
+    }
+
+    /// Keep the paths as found, including files of writings with no row.
+    private static func collect(_ from: URL, into to: URL, copies: inout [Copy]) throws {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: from.path) else { return }
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
+        guard try from.resourceValues(forKeys: keys).isSymbolicLink != true else { throw Stop.unplaceable }
+        for file in try fm.contentsOfDirectory(at: from, includingPropertiesForKeys: Array(keys)) {
+            let info = try file.resourceValues(forKeys: keys)
+            let target = to.appendingPathComponent(file.lastPathComponent)
+            guard info.isSymbolicLink != true else { throw Stop.unplaceable }
+            if info.isDirectory == true {
+                try collect(file, into: target, copies: &copies)
+            } else if info.isRegularFile == true {
+                copies.append(Copy(from: file, to: target))
+            }
+        }
+    }
+
+    /// A retry can follow a deletion or rename in the still-active old
+    /// store. A private hard link identifies each clone we installed,
+    /// even across a kill. Never infer ownership from a missing source.
+    private static func discardAbandonedCopies(in staging: URL, root: URL, keeping copies: [Copy]) throws {
+        var previous = [Copy]()
+        try collect(staging, into: root, copies: &previous)
+        let current = Set(copies.map { $0.to.standardizedFileURL.path })
+        for old in previous where !current.contains(old.to.standardizedFileURL.path) {
+            try old.discardTrackedCopy()
+        }
+    }
+
+    private struct Copy {
+        let from: URL
+        let to: URL
+
+        // Only invoked on a pair of paths in the staging tree and the
+        // library, never on the person's original in Documents.
+        func discardTrackedCopy() throws {
+            let fm = FileManager.default
+            let tracked = try LampFileIdentity(regularFileAt: from)
+            if fm.fileExists(atPath: to.path), try LampFileIdentity(regularFileAt: to).place == tracked.place {
+                try fm.removeItem(at: to)
+            }
+            try fm.removeItem(at: from)
+        }
+
+        func stage(in root: URL, trackingIn staging: URL) throws {
+            try Task.checkCancellation()
+            let fm = FileManager.default
+            let source = try LampFileIdentity(regularFileAt: from)
+            if fm.fileExists(atPath: to.path) {
+                let staged = try LampFileIdentity(regularFileAt: to)
+                if source.size == staged.size, source.modifiedSeconds == staged.modifiedSeconds,
+                   source.modifiedNanoseconds == staged.modifiedNanoseconds { return }
+            }
+            let prefix = root.standardizedFileURL.path + "/"
+            let path = to.standardizedFileURL.path
+            guard path.hasPrefix(prefix) else { throw Stop.unplaceable }
+            let link = staging.appendingPathComponent(String(path.dropFirst(prefix.count)))
+            if fm.fileExists(atPath: link.path) {
+                try Copy(from: link, to: to).discardTrackedCopy()
+            }
+            // A kill during a copy must leave no partial file for gather.
+            // One scratch file outside the trees, reused under the pass gate.
+            let scratch = scratchFile(in: root)
+            try fm.createDirectory(at: to.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if fm.fileExists(atPath: scratch.path) { try fm.removeItem(at: scratch) }
+            defer { try? fm.removeItem(at: scratch) }
+            try fm.copyItem(at: from, to: scratch)
+            // Link the clone, never the original. Record ownership before
+            // publishing so an interrupted rename leaves a retryable pair.
+            try fm.createDirectory(at: link.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.linkItem(at: scratch, to: link)
+            guard renamex_np(scratch.path, to.path, UInt32(RENAME_EXCL)) == 0 else {
+                if errno == EEXIST { throw Stop.unplaceable }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        }
     }
 }

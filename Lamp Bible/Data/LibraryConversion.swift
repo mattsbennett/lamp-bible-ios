@@ -65,13 +65,21 @@ struct LibraryConversion {
     }
 
     @MainActor func runAtLaunch(manager: ModuleSyncManager, schedule: () -> Void) async {
+        do {
+            try await LibrarySyncPass.withPassGate(manager, waiting: true, schedule: schedule) {
+                await convertAtLaunch()
+            }
+        } catch {
+            logDeferred(.init(publicText: "Launch conversion deferred: \(PhoneLibrary.errorCase(error))"))
+        }
+    }
+
+    @MainActor private func convertAtLaunch() async {
         let off = await Task.detached {
             removeOldEditorCache()
             return isSyncOff()
         }.value
-        guard !manager.isSyncing, off || kinds.contains(where: PersonalConversionPreflight.kinds.contains) else { return }
-        LibrarySyncPass.takeGate(manager)
-        defer { LibrarySyncPass.releaseGate(manager, schedule: schedule) }
+        guard off || kinds.contains(where: PersonalConversionPreflight.kinds.contains) else { return }
         do { guard try await recoverPersonalClaims(source: nil) else { return } }
         catch {
             logDeferred(.init(publicText: "Personal recovery deferred: \(PhoneLibrary.errorCase(error))"))

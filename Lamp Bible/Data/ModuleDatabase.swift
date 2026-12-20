@@ -317,6 +317,38 @@ class ModuleDatabase {
         }
     }
 
+    var rootsResolved: Bool { ownership.withLock { $0.resolvedRoots != nil } }
+
+    /// Take the database queue first. Readers on that queue can ask for
+    /// roots. Exclude an editor only for the insert and commit, so it
+    /// either defers the flip or receives the committed library roots.
+    func claimSync(generation: UUID, recheck: (Database) throws -> Void) throws -> UInt64 {
+        guard LibraryRecordsMove.enabled || !isAppDatabase else { throw LibraryRecordsMove.Stop.disabled }
+        return try writeWithoutTransaction { db in
+            try db.execute(sql: "BEGIN IMMEDIATE")
+            do {
+                try recheck(db)
+                // The non-Sendable connection stays on this queue.
+                return try ownership.withLockUnchecked { state in
+                    guard state.generation == generation, state.resolvedRoots == nil else {
+                        throw LibraryRecordsMove.Stop.rootsInUse
+                    }
+                    try db.execute(sql: "INSERT INTO library_claims (kind, claimed_at) VALUES ('sync', ?)",
+                                   arguments: [Self.nowMilliseconds()])
+                    // Keep editors excluded until COMMIT makes the new roots authoritative.
+                    let start = DispatchTime.now().uptimeNanoseconds
+                    try db.execute(sql: "COMMIT")
+                    let elapsed = DispatchTime.now().uptimeNanoseconds - start
+                    state.syncClaimed = true
+                    return elapsed / 1_000_000
+                }
+            } catch {
+                if db.isInsideTransaction { try db.execute(sql: "ROLLBACK") }
+                throw error
+            }
+        }
+    }
+
     var claimedKinds: Set<ModuleType> { ownership.withLock { $0.claims } }
 
     @concurrent func refreshWritingList() async {
@@ -545,15 +577,51 @@ class ModuleDatabase {
         }
     }
 
+    // The sync claim commits last. Only its marker survives replacement
+    // of usermodules.db. A records file can predate the commit.
+    private func repairSyncClaims(_ kinds: inout [String]) throws {
+        let root = phone.library.rootURL
+        let marker = LibraryRecordsMove.marker(in: root)
+        if !FileManager.default.fileExists(atPath: marker.path) {
+            guard kinds.contains("sync") else { return }
+            if (try? Data().write(to: marker, options: .atomic)) == nil {
+                LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE sync markerRepairFailed").write(level: .error)
+            } else {
+                LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE sync markerRepaired").write()
+            }
+        }
+        let required = ModuleType.allCases.map(\.rawValue) + ["sync"]
+        if !Set(required).isSubset(of: kinds) {
+            // The queue starts an immediate transaction. Recheck after
+            // taking the write lock and preserve every existing timestamp.
+            let restored = try dbQueue.write { db in
+                let present = try String.fetchSet(db, sql: "SELECT kind FROM library_claims")
+                let missing = required.filter { !present.contains($0) }
+                for kind in missing {
+                    try db.execute(sql: "INSERT INTO library_claims (kind, claimed_at) VALUES (?, ?)",
+                                   arguments: [kind, Self.nowMilliseconds()])
+                }
+                return missing.count
+            }
+            kinds = try dbQueue.read { try String.fetchAll($0, sql: "SELECT kind FROM library_claims") }
+            LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE sync claimsRestored=\(restored)").write()
+        }
+        LibraryRecordsMove.removeStaging(in: root)
+    }
+
     func loadLibraryClaims() throws {
-        let kinds = try dbQueue.read { db -> [String] in
+        var kinds = try dbQueue.read { db -> [String] in
             if readOnly, try !db.tableExists("library_claims") { return [] }
             return try String.fetchAll(db, sql: "SELECT kind FROM library_claims")
         }
+        if !readOnly, LibraryRecordsMove.enabled || !isAppDatabase {
+            try repairSyncClaims(&kinds)
+        }
         let claims = Set(kinds.compactMap(ModuleType.init(rawValue:)))
+        let syncClaimed = kinds.contains("sync")
         ownership.withLock {
             $0.claims = claims
-            $0.syncClaimed = kinds.contains("sync")
+            $0.syncClaimed = syncClaimed
             $0.resolvedRoots = nil
         }
         // Connection-local guards also cover raw SQL, cascades and GRDB
@@ -749,9 +817,9 @@ class ModuleDatabase {
         try dbQueue.writeWithoutTransaction(block)
     }
 
-    /// Reset usermodules.db, including claims and records. Leave library
-    /// files alone: they can be the only copies. Conversion blocks a kind
-    /// with library-only files after a reset, even with an empty old store.
+    /// Reset usermodules.db but leave library files alone. The sync marker
+    /// restores ownership on open when the move is enabled. Otherwise
+    /// conversion blocks a kind with library-only files after a reset.
     func forceResetDatabase() throws {
         precondition(!readOnly)
         print("[ModuleDatabase] Force resetting database...")

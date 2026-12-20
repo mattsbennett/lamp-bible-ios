@@ -420,22 +420,31 @@ final class PhoneLibrary: Sendable {
         sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) async -> Bool {
         let start = ContinuousClock.now
+        let finished = await waitForTask(listing, timeout: .seconds(1), sleep: sleep)
+        let elapsed = start.duration(to: .now).components
+        let ms = elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000
+        logger.log("TRANSLATION CATALOG launch wait ms=\(ms, privacy: .public) finished=\(finished, privacy: .public)")
+        return finished
+    }
+
+    /// Both launch waits leave the work running if the timer wins.
+    static func waitForTask(
+        _ task: Task<Void, Never>, timeout: Duration,
+        sleep: @escaping @Sendable (Duration) async throws -> Void
+    ) async -> Bool {
         let (results, signal) = AsyncStream<Bool>.makeStream()
         Task {
-            await listing.value
+            await task.value
             signal.yield(true)
         }
         let timer = Task {
-            try await sleep(.seconds(1))
+            try await sleep(timeout)
             signal.yield(false)
         }
         var iterator = results.makeAsyncIterator()
         let finished = await iterator.next() ?? false
         timer.cancel()
         signal.finish()
-        let elapsed = start.duration(to: .now).components
-        let ms = elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000
-        logger.log("TRANSLATION CATALOG launch wait ms=\(ms, privacy: .public) finished=\(finished, privacy: .public)")
         return finished
     }
 

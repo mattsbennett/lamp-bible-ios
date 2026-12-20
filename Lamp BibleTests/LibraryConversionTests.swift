@@ -2820,6 +2820,20 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertTrue(off())
     }
 
+    @MainActor func testLaunchWaitsForMoveGate() async throws {
+        guard #available(iOS 26, *) else { throw XCTSkip("Task.immediate needs iOS 26") }
+        let store = try UserModulesFixture.settled(in: self)
+        let manager = ModuleSyncManager.forPass(in: store)
+        let job = conversion(store)
+        LibrarySyncPass.takeGate(manager)
+        let launch = Task.immediate { await job.runAtLaunch(manager: manager) {} }
+        XCTAssertFalse(store.isClaimed(.quiz))
+        LibrarySyncPass.releaseGate(manager, schedule: {})
+        await launch.value
+        XCTAssertTrue(store.isClaimed(.quiz))
+        XCTAssertFalse(manager.isSyncing)
+    }
+
     @MainActor func testLaunchRechecksSyncAndSchedulesQueuedPass() async throws {
         let store = try UserModulesFixture.settled(in: self)
         let manager = ModuleSyncManager.forPass(in: store)

@@ -421,6 +421,7 @@ private struct ContentBootstrapView: View {
             // Sync needs only this device's own: it, and the foreground's or
             // background's work held meanwhile, needn't wait on the bundle.
             await SyncCoordinator.shared.launchTask?.value
+            await LibraryRecordsMove.atLaunch()
             LibraryOpening.open()
 
             let bundledNS = await bundled.value
