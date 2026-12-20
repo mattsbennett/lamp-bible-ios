@@ -79,18 +79,29 @@ final class AppNavigator {
 
     // An outside link can arrive while the Library is up. Wait for the
     // sheet to close before presenting the item or handling a queued import.
-    private enum LibraryState { case closed, showing, closing }
+    private enum LibraryState { case closed, requested, showing, closing }
     private var libraryState = LibraryState.closed
     var libraryIsUp: Bool { libraryState != .closed }
     var showingLibrary: Bool {
-        get { libraryState == .showing }
+        get { libraryState == .requested || libraryState == .showing }
         set {
-            if newValue { libraryState = .showing }
-            else if libraryIsUp { libraryState = .closing }
+            switch (libraryState, newValue) {
+            case (.closed, true): libraryState = .requested
+            // A sheet SwiftUI never presented won't send onDismiss.
+            case (.requested, false): libraryState = .closed
+            case (.showing, false): libraryState = .closing
+            default: break
+            }
         }
     }
 
-    func libraryDidDismiss() { libraryState = .closed }
+    func libraryDidAppear() {
+        if libraryState == .requested { libraryState = .showing }
+    }
+
+    func libraryDidDismiss() {
+        if libraryState == .closing || libraryState == .showing { libraryState = .closed }
+    }
 
     private var writingLoad: Task<Void, Never>?
     private var chapterName = "Reader"
@@ -158,6 +169,15 @@ final class AppNavigator {
 
     func coverDisappeared(_ id: UUID) {
         coverHosts.removeAll { $0 == id }
+    }
+
+    /// A compact-height sheet can hide its host. Only release the sheet
+    /// when SwiftUI actually discards the host's state.
+    func coverRemoved(_ id: UUID) {
+        coverDisappeared(id)
+        if let index = sheets.firstIndex(where: { $0.host == id }) {
+            sheets.remove(at: index).onClose()
+        }
     }
 
     /// The scene hosts links when no full-screen reader is in front.

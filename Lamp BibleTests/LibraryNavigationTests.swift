@@ -5,6 +5,71 @@ import XCTest
 @testable import Lamp_Bible
 
 final class LibraryNavigationTests: XCTestCase {
+    private func upgradedDatabase(at root: URL) throws -> UserDatabase {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let queue = try DatabaseQueue(path: root.appendingPathComponent("user.db").path)
+        try UserDatabase.migrator.migrate(queue, upTo: "v13_backend_transition")
+        try queue.write { db in
+            try db.execute(sql: "UPDATE user_settings SET reader_font_size = 24, updated_at = ? WHERE id = 1",
+                           arguments: [Date(timeIntervalSince1970: 300)])
+        }
+        try queue.close()
+        return UserDatabase(directory: root)
+    }
+
+    @MainActor
+    func testUpgradeKeepsTheOtherPhonesChoiceAfterAnOlderBuildEditedTheFont() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try upgradedDatabase(at: root)
+        let local = try db.syncSnapshot()
+        XCTAssertTrue(local.keepsAreSeeded)
+        // A kept only Books. B's older build exported a later font edit
+        // without the column, and saved that row as its base.
+        var old = local.settings
+        old.continueKeeps = nil
+        var a = old
+        a.continueKeeps = "books"
+        a.updatedAt = old.updatedAt.addingTimeInterval(-60)
+        let result = try UserSettingsSyncManager.shared.mergeRemoteRows(
+            a, readings: [], base: .init(source: "test", token: nil, readingIDs: [], settings: old), into: db
+        )
+        let saved = try db.syncSnapshot()
+        XCTAssertEqual(saved.settings.continueKeeps, "books")
+        XCTAssertEqual(saved.settings.readerFontSize, 24)
+        XCTAssertFalse(saved.keepsAreSeeded)
+        XCTAssertFalse(result.needsPublish)
+    }
+
+    @MainActor
+    func testSeedWaitsForANonNilRemoteEvenWhenItsValueMatches() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try upgradedDatabase(at: root)
+        let seed = try db.syncSnapshot().settings
+        for keeps in [nil, seed.continueKeeps] {
+            var remote = seed
+            remote.continueKeeps = keeps
+            remote.readerFontSize += 2
+            _ = try UserSettingsSyncManager.shared.mergeRemoteRows(
+                remote, readings: [], base: .init(source: "test", token: nil, readingIDs: [], settings: seed), into: db
+            )
+            XCTAssertEqual(try db.syncSnapshot().keepsAreSeeded, keeps == nil)
+        }
+    }
+
+    func testOnlyALocalKeepEditRetiresTheSeedAcrossLaunches() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try upgradedDatabase(at: root)
+        try db.updateSettings { $0.readerFontSize += 1 }
+        db.closeDatabase()
+        let reopened = UserDatabase(directory: root)
+        XCTAssertTrue(try reopened.syncSnapshot().keepsAreSeeded)
+        try reopened.updateSettings { $0.setKept(false, id: "writing") }
+        XCTAssertFalse(try reopened.syncSnapshot().keepsAreSeeded)
+    }
+
     func testOnlyAnExistingRowGetsTheThreeKeepsOnce() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -109,6 +174,7 @@ final class LibraryNavigationTests: XCTestCase {
     func testLibraryClosesBeforeOpeningAnItem() {
         let navigator = AppNavigator()
         navigator.showingLibrary = true
+        navigator.libraryDidAppear()
         navigator.present(.importedDecks)
         XCTAssertFalse(navigator.showingLibrary)
         XCTAssertTrue(navigator.libraryIsUp)
@@ -116,6 +182,71 @@ final class LibraryNavigationTests: XCTestCase {
         navigator.libraryDidDismiss()
         XCTAssertFalse(navigator.libraryIsUp)
         XCTAssertNotNil(navigator.sheet())
+    }
+
+    @MainActor
+    func testCancelledLibraryRequestDoesNotWaitForDismissal() {
+        let navigator = AppNavigator()
+        navigator.showingLibrary = true
+        XCTAssertTrue(navigator.showingLibrary)
+        XCTAssertTrue(navigator.libraryIsUp)
+        navigator.present(.importedDecks)
+        XCTAssertFalse(navigator.libraryIsUp)
+        XCTAssertNotNil(navigator.sheet())
+        navigator.pop()
+        navigator.showingLibrary = true
+        navigator.showingLibrary = false
+        navigator.libraryDidAppear()
+        XCTAssertFalse(navigator.libraryIsUp)
+        navigator.openCover(.book("book"))
+        XCTAssertNotNil(navigator.visibleCover)
+    }
+
+    @MainActor
+    func testModuleActionWaitsForLoadAndLibraryDismissalInEitherOrder() {
+        for action in [ModuleManagerView.Action.importModule, .createModule] {
+            for loadsFirst in [true, false] {
+                var opening = ModuleManagerView.InitialAction()
+                XCTAssertNil(opening.take(action, isLoading: !loadsFirst, libraryIsUp: loadsFirst))
+                XCTAssertEqual(opening.take(action, isLoading: false, libraryIsUp: false), action)
+                XCTAssertNil(opening.take(action, isLoading: false, libraryIsUp: false))
+            }
+        }
+    }
+
+    func testContinueUsesEachPlacesName() {
+        for place in LampLibraryPlace.allCases {
+            XCTAssertEqual(ContinueTarget.place(place).kind, place.displayName)
+        }
+    }
+
+    func testContinueReusesDecksUntilEitherFolderChangesButRechecksWritings() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storage = PresentationDeckStorage(documentsURL: root)
+        let listing = ContinueDeckListing(storage: storage)
+        let linked = LampPresentationDeck.starter(title: "Linked", source: .init(kind: .devotional, id: "w"))
+        try storage.syncedStore.save(linked)
+        let hidden = await listing.cards(titles: .legacy([:]), keeps: [])
+        XCTAssertTrue(hidden.isEmpty)
+        let titles = WritingStore.Titles.legacy(["W": "Writing"])
+        let shown = await listing.cards(titles: titles, keeps: [])
+        XCTAssertEqual(shown.map(\.title), ["Linked"])
+        let cached = await listing.cards(titles: titles, keeps: []) { _ in
+            XCTFail("An unchanged deck folder was read again")
+            return []
+        }
+        XCTAssertEqual(cached.map(\.title), ["Linked"])
+
+        try storage.importedStore.save(.starter(title: "Imported"))
+        let both = await listing.cards(titles: titles, keeps: [])
+        XCTAssertEqual(Set(both.map(\.title)), ["Imported", "Linked"])
+        try storage.syncedStore.delete(id: linked.id)
+        // Force a distinct revision even on a coarse file system.
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1)],
+                                              ofItemAtPath: storage.syncedStore.decksDirectoryURL.path)
+        let remaining = await listing.cards(titles: titles, keeps: [])
+        XCTAssertEqual(remaining.map(\.title), ["Imported"])
     }
 
     @MainActor

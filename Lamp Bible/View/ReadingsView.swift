@@ -592,7 +592,7 @@ struct ReadingsView: View {
 /// first time, so the first view's readings aren't shown unticked until the
 /// read in `syncFromDatabase` lands; after that it is kept by those reads.
 @MainActor
-private enum CompletedReadingsCache {
+enum CompletedReadingsCache {
     private static var cached: Set<String>?
 
     static var ids: Set<String> {

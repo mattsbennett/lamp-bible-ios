@@ -117,6 +117,25 @@ final class AppNavigatorTests: XCTestCase {
         XCTAssertNotEqual(try XCTUnwrap(nav.sheet()).id, library.id)
     }
 
+    func testRemovingACoverDropsItsSheetAndRoutesTheNextLinkToTheScene() throws {
+        let nav = AppNavigator()
+        nav.present(.importedDecks)
+        let root = try XCTUnwrap(nav.sheet())
+        let deck = UUID()
+        nav.coverAppeared(deck)
+        var closed = 0
+        nav.present(.readerChat(.init(id: "chat"))) { closed += 1 }
+        nav.coverDisappeared(deck)
+        XCTAssertNotNil(nav.sheet(on: deck))
+        nav.coverRemoved(deck)
+        nav.coverRemoved(deck)
+        XCTAssertEqual(closed, 1)
+        XCTAssertEqual(nav.presented?.id, root.id)
+        nav.present(.readerChat(.init(id: "next")))
+        XCTAssertNil(nav.sheet(on: deck))
+        XCTAssertNotEqual(try XCTUnwrap(nav.sheet()).id, root.id)
+    }
+
     func testLateDismissalNamesOnlyItsOwnSheet() throws {
         let nav = AppNavigator()
         var closed: [String] = []

@@ -184,6 +184,7 @@ struct PlanView: View {
                 LibrarySheet(current: .today, strip: strip(inLibrary: true)) { action in
                     navigator.open(.modules(action))
                 }
+                .onAppear(perform: navigator.libraryDidAppear)
                 .alert("Couldn’t Update Continue", isPresented: keepAlert(inLibrary: true)) {
                     Button("OK", role: .cancel) {}
                 } message: { Text(keepError ?? "") }
@@ -410,11 +411,13 @@ struct PlanView: View {
                 guard let url, await UIApplication.shared.open(url) else { return }
             }
             let id = reading.id
-            await Task.detached {
+            let ids = await Task.detached {
                 let db = UserDatabase.shared
                 if !db.isReadingCompleted(id) { try? db.addCompletedReading(id) }
                 else if app == nil { try? db.removeCompletedReading(id) }
+                return db.getCompletedReadingIds()
             }.value
+            CompletedReadingsCache.ids = ids
             WidgetDataService.shared.refreshWidget()
         }
     }

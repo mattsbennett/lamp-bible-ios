@@ -591,8 +591,19 @@ struct ModuleDeletion: Sendable {
 
 struct ModuleManagerView: View {
     enum Action: Hashable { case importModule, createModule }
+    struct InitialAction {
+        private var handled = false
+
+        mutating func take(_ action: Action?, isLoading: Bool, libraryIsUp: Bool) -> Action? {
+            guard let action, !handled, !isLoading, !libraryIsUp else { return nil }
+            handled = true
+            return action
+        }
+    }
+
     var initialAction: Action? = nil
-    @State private var handledAction = false
+    @State private var opening = InitialAction()
+    @Environment(AppNavigator.self) private var navigator: AppNavigator?
     @Environment(\.dismiss) var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @State private var library = ModuleLibrarySnapshot()
@@ -739,6 +750,7 @@ struct ModuleManagerView: View {
             .task {
                 await loadModules()
             }
+            .onChange(of: navigator?.libraryIsUp) { runInitialAction() }
             // A sync that finished while the screen is open marks or clears.
             .onReceive(SyncCoordinator.shared.$missingModules.dropFirst()) { _ in
                 Task { await loadModules() }
@@ -1333,12 +1345,14 @@ struct ModuleManagerView: View {
         library = snapshot
         selection?.reconcile(with: snapshot)
         isLoading = false
-        if let initialAction, !handledAction {
-            handledAction = true
-            switch initialAction {
-            case .importModule: showingImportSheet = true
-            case .createModule: showingCreateModule = true
-            }
+        runInitialAction()
+    }
+
+    private func runInitialAction() {
+        switch opening.take(initialAction, isLoading: isLoading, libraryIsUp: navigator?.libraryIsUp == true) {
+        case .importModule: showingImportSheet = true
+        case .createModule: showingCreateModule = true
+        case nil: break
         }
     }
 

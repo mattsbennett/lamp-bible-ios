@@ -387,8 +387,10 @@ class UserDatabase {
             try db.alter(table: "user_settings") { t in
                 t.add(column: "continue_keeps", .text)
             }
+            try db.execute(sql: "CREATE TABLE local_flags (name TEXT PRIMARY KEY NOT NULL)")
             if upgrading {
                 try db.execute(sql: "UPDATE user_settings SET continue_keeps = 'books,writing,decks' WHERE id = 1")
+                try db.execute(sql: "INSERT INTO local_flags VALUES ('continue_keeps_seeded')")
             }
         }
 
@@ -396,6 +398,20 @@ class UserDatabase {
     }
 
     // MARK: - User Settings Access
+
+    private static func keepsAreSeeded(in db: Database) throws -> Bool {
+        // A database restored from a portable copy has no local flags.
+        guard try db.tableExists("local_flags") else { return false }
+        return try Bool.fetchOne(db, sql: """
+            SELECT EXISTS(SELECT 1 FROM local_flags WHERE name = 'continue_keeps_seeded')
+            """) == true
+    }
+
+    private static func clearKeepsSeed(in db: Database) throws {
+        if try db.tableExists("local_flags") {
+            try db.execute(sql: "DELETE FROM local_flags WHERE name = 'continue_keeps_seeded'")
+        }
+    }
 
     /// Get current user settings (creates default if none exist).
     /// Served from an in-memory cache; every write path invalidates it.
@@ -434,7 +450,9 @@ class UserDatabase {
         let updated = try dbQueue.write { db -> UserSettings in
             var settings = try UserSettings.fetchOne(db, key: 1) ?? UserSettings()
             let chosen = settings.planIds
+            let previousKeeps = settings.continueKeeps
             update(&settings)
+            if settings.continueKeeps != previousKeeps { try Self.clearKeepsSeed(in: db) }
             settings.updatedAt = Date()
             try settings.save(db)
             try Self.recordPlanChoices(from: chosen, to: settings.planIds, in: db)
@@ -570,13 +588,13 @@ class UserDatabase {
         return settings
     }
 
-    func syncSnapshot() throws -> (settings: UserSettings, readings: [CompletedReading]) {
+    func syncSnapshot() throws -> (settings: UserSettings, readings: [CompletedReading], keepsAreSeeded: Bool) {
         guard let dbQueue else { throw DatabaseError(message: "Database not initialized") }
         return try dbQueue.read { db in
             guard let settings = try UserSettings.fetchOne(db, key: 1) else {
                 throw DatabaseError(message: "User settings are missing")
             }
-            return (settings, try CompletedReading.fetchAll(db))
+            return (settings, try CompletedReading.fetchAll(db), try Self.keepsAreSeeded(in: db))
         }
     }
 
@@ -675,12 +693,20 @@ class UserDatabase {
     /// Preserves local sync_settings_json so device credentials are not overwritten.
     /// Returns true if local settings were updated.
     @discardableResult
-    func mergeSettings(from remote: UserSettings, force: Bool = false) throws -> Bool {
+    func mergeSettings(
+        from remote: UserSettings?, force: Bool = false, settlingKeepsSeed: Bool = false
+    ) throws -> Bool {
         guard let dbQueue else { throw DatabaseError(message: "Database not initialized") }
 
         defer { invalidateSettingsCache() }
 
         return try dbQueue.write { db in
+                if settlingKeepsSeed {
+                    // A keep edit since the snapshot needs a fresh merge.
+                    guard try Self.keepsAreSeeded(in: db) else { throw SyncError.conflictDetected }
+                    try Self.clearKeepsSeed(in: db)
+                }
+                guard let remote else { return false }
                 guard let local = try UserSettings.fetchOne(db, key: 1) else { return false }
                 guard force || remote.updatedAt > local.updatedAt else {
                     print("[UserDB] mergeSettings skipped: remote \(remote.updatedAt) not newer than local \(local.updatedAt)")

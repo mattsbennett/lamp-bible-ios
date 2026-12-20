@@ -25,7 +25,7 @@ enum ContinueTarget {
     case writing(String)
     case deck(PresentationDeckEntry)
 
-    /// Collections use core's raw names. Qualify individual IDs by kind
+    /// Places use core's raw names. Qualify individual IDs by kind
     /// and preserve their bytes, including commas and Unicode spelling.
     var id: String {
         switch self {
@@ -54,7 +54,7 @@ enum ContinueTarget {
 
     var kind: String {
         switch self {
-        case .place: "Collection"
+        case .place(let place): place.displayName
         case .reading: "Today’s Reading"
         case .book: "Book"
         case .writing: "Writing"
@@ -109,10 +109,11 @@ struct ContinueCard: Identifiable {
         return cards
     }
 
+    private static let limit = 8
+
     /// Book positions, writing edits and the deck shelf's modification
     /// dates are the history. Keep only the cards the strip can show.
     @concurrent static func recent(keeps: Set<String>) async -> [ContinueCard] {
-        let limit = 8
         var cards: [ContinueCard] = []
         let books = ModuleDatabase.shared.books
         let positions = BookReadingState.store().positions().sorted {
@@ -134,7 +135,9 @@ struct ContinueCard: Identifiable {
 
         let store = WritingStore.shared
         guard !Task.isCancelled else { return [] }
-        let (decks, titles) = await DeckLibraryView.listing(.shared, store: store)
+        let titles = try? await store.titles()
+        guard !Task.isCancelled else { return [] }
+        cards += await ContinueDeckListing.shared.cards(titles: titles, keeps: keeps)
         guard !Task.isCancelled else { return [] }
         if let titles, let dates = try? await store.modificationDates() {
             guard !Task.isCancelled else { return [] }
@@ -143,16 +146,56 @@ struct ContinueCard: Identifiable {
                 cards.append(ContinueCard(target: .writing(id), title: title, date: date))
             }
         }
-        for deck in decks {
-            cards.append(ContinueCard(target: .deck(deck), title: deck.title, date: deck.modifiedAt ?? .distantPast))
-        }
-        cards.sort { $0.date == $1.date ? $0.id < $1.id : $0.date > $1.date }
+        return newest(cards, keeps: keeps)
+    }
+
+    static func newest(_ cards: [ContinueCard], keeps: Set<String>) -> [ContinueCard] {
+        let ordered = cards.sorted { $0.date == $1.date ? $0.id < $1.id : $0.date > $1.date }
         var count = 0
-        return cards.filter { card in
+        return ordered.filter { card in
             if keeps.contains(card.id) { return true }
             count += 1
             return count <= limit
         }
+    }
+}
+
+/// Imports and sync replace deck files atomically, changing the parent
+/// directory's date. A writing appearing or disappearing can also change
+/// which decks belong on the shelf.
+actor ContinueDeckListing {
+    static let shared = ContinueDeckListing(storage: .shared)
+    private let storage: PresentationDeckStorage
+    private struct Revision: Equatable {
+        let dates: [Date?]
+        let titles: WritingStore.Titles?
+        let keeps: Set<String>
+    }
+    private var cached: (revision: Revision, cards: [ContinueCard])?
+
+    init(storage: PresentationDeckStorage) { self.storage = storage }
+
+    private func dates() -> [Date?] {
+        [storage.importedStore, storage.syncedStore].map { store in
+            try? store.decksDirectoryURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        }
+    }
+
+    func cards(
+        titles: WritingStore.Titles?, keeps: Set<String>,
+        read: @Sendable (PresentationDeckStorage) -> [PresentationDeckEntry] = { $0.entries() }
+    ) -> [ContinueCard] {
+        guard !Task.isCancelled else { return [] }
+        let revision = Revision(dates: dates(), titles: titles, keeps: keeps)
+        if let cached, cached.revision == revision { return cached.cards }
+        let cards = read(storage).compactMap { deck -> ContinueCard? in
+            if let titles, deck.isLeftover(hasWriting: { titles[$0] != nil }) { return nil }
+            return ContinueCard(target: .deck(deck), title: deck.title, date: deck.modifiedAt ?? .distantPast)
+        }
+        // Older unkept decks can't make the combined list either.
+        let result = ContinueCard.newest(cards, keeps: keeps)
+        if !Task.isCancelled, dates() == revision.dates { cached = (revision, result) }
+        return result
     }
 }
 

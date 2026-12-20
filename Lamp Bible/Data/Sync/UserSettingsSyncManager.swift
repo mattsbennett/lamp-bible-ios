@@ -298,7 +298,7 @@ class UserSettingsSyncManager {
         return true
     }
 
-    private struct MergeResult {
+    struct MergeResult {
         let needsPublish: Bool
         let readingIDs: [String]
     }
@@ -313,6 +313,7 @@ class UserSettingsSyncManager {
         /// The settings this device takes: the other device's, or both
         /// devices' edits merged. Nil when its own stand.
         let settings: UserSettings?
+        let settlesKeepsSeed: Bool
         let readings: [CompletedReading]
         var readingIDs: [String] { readings.map(\.id) }
         let needsPublish: Bool
@@ -376,13 +377,19 @@ class UserSettingsSyncManager {
         localReadings: [CompletedReading],
         remoteSettings: UserSettings,
         remoteReadings: [CompletedReading],
-        base: SettingsSyncBase?
+        base: SettingsSyncBase?,
+        keepsAreSeeded: Bool = false
     ) throws -> SettingsMergePlan {
         // Settings changed on both devices since they last agreed are merged
         // setting by setting. Refused, as they were, they failed the whole
         // library pass, and every pass after, as nothing moved the base. The
         // merge is then this device's edit to the row the remote holds.
         var merged: UserSettings?
+        // A pre-upgrade base has no keeps. The upgrade's three places
+        // would look like a later edit even if only a font changed here.
+        let settlesKeepsSeed = keepsAreSeeded && remoteSettings.continueKeeps != nil
+        var local = localSettings
+        if settlesKeepsSeed { local.continueKeeps = nil }
         // With no shared history, this device is joining a library. A
         // setting it holds as installed is nobody's choice, so it never
         // stands against one the library holds: taking the newer row whole
@@ -391,19 +398,19 @@ class UserSettingsSyncManager {
         // installed value instead, and one both changed goes to the later.
         if base == nil, let factorySettings {
             merged = Self.mergingFields(
-                base: factorySettings, local: localSettings, remote: remoteSettings
+                base: factorySettings, local: local, remote: remoteSettings
             )
         }
         // An older build can drop the column even when only its row
         // changed. Restore the choice and publish it back in that case too.
-        let missingKeeps = (localSettings.continueKeeps == nil) != (remoteSettings.continueKeeps == nil)
+        let missingKeeps = (local.continueKeeps == nil) != (remoteSettings.continueKeeps == nil)
         if let base, missingKeeps || LampSyncThreeWayValue.decide(
             base: comparableSettings(base.settings),
             local: comparableSettings(localSettings),
             remote: comparableSettings(remoteSettings)
         ) == .conflict {
             merged = Self.mergingFields(
-                base: base.settings, local: localSettings, remote: remoteSettings
+                base: base.settings, local: local, remote: remoteSettings
             )
         }
         let remoteRows = CompletedReading.indexed(remoteReadings)
@@ -451,6 +458,7 @@ class UserSettingsSyncManager {
         } ?? false
         return SettingsMergePlan(
             settings: settings,
+            settlesKeepsSeed: settlesKeepsSeed,
             readings: corePlan.readingIDs.sorted().compactMap { corePlan.readings[$0] },
             needsPublish: corePlan.needsPublish || keepsLocalSettings
         )
@@ -483,35 +491,43 @@ class UserSettingsSyncManager {
             try UserSettings.fetchOne(db, key: 1)
         }
         guard let remoteSettings else { throw ModuleStorageError.invalidData }
-        let local = try UserDatabase.shared.syncSnapshot()
+        return try mergeRemoteRows(remoteSettings, readings: remoteReadings, base: base, into: .shared)
+    }
+
+    func mergeRemoteRows(
+        _ remoteSettings: UserSettings, readings remoteReadings: [CompletedReading],
+        base: SettingsSyncBase?, into database: UserDatabase
+    ) throws -> MergeResult {
+        let local = try database.syncSnapshot()
         let plan = try planSettingsMerge(
             localSettings: local.settings,
             localReadings: local.readings,
             remoteSettings: remoteSettings,
             remoteReadings: remoteReadings,
-            base: base
+            base: base,
+            keepsAreSeeded: local.keepsAreSeeded
         )
 
         // Merge settings FIRST — before readings sync, which bumps updated_at
         // and would make the local always look newer than remote.
         let settingsUpdated: Bool
-        if let settings = plan.settings {
+        if plan.settings != nil || plan.settlesKeepsSeed {
             // The plan has already chosen field by field; a merge keeps the
             // later row's time, which need not be newer than this device's.
-            settingsUpdated = try UserDatabase.shared.mergeSettings(
-                from: settings, force: true
+            settingsUpdated = try database.mergeSettings(
+                from: plan.settings, force: true, settlingKeepsSeed: plan.settlesKeepsSeed
             )
         } else {
             settingsUpdated = false
         }
 
-        let readingsChanged = try UserDatabase.shared.syncCompletedReadings(
+        let readingsChanged = try database.syncCompletedReadings(
             with: plan.readings
         )
 
         if readingsChanged || settingsUpdated {
             print("[UserSettingsSync] Merged: readings \(readingsChanged ? "changed" : "unchanged"), settings \(settingsUpdated ? "updated" : "unchanged")")
-            UserDatabase.shared.notifySyncChange()
+            database.notifySyncChange()
         }
 
         return MergeResult(
@@ -539,6 +555,7 @@ class UserSettingsSyncManager {
                 try db.execute(sql: "UPDATE user_settings SET sync_settings_json = NULL WHERE id = 1")
                 // A switch and the provider it can restore belong to this device.
                 try db.execute(sql: "DROP TABLE IF EXISTS sync_backend_transition")
+                try db.execute(sql: "DROP TABLE IF EXISTS local_flags")
                 // The plan ledger travels in the bundle's own part.
                 try db.execute(sql: "DROP TABLE IF EXISTS plan_progress")
                 try db.checkpoint(.truncate)

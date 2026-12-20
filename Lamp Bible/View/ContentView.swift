@@ -13,15 +13,28 @@ import LampModuleKit
 /// on the visible view so opening one leaves that cover in place.
 struct LinkedSheetHost: View {
     @Environment(AppNavigator.self) private var navigator: AppNavigator?
-    @State private var id = UUID()
+    @State private var host = Host()
     var isRoot = false
+
+    private final class Host {
+        let id = UUID()
+        weak var navigator: AppNavigator?
+
+        deinit {
+            Task { @MainActor [weak navigator, id] in navigator?.coverRemoved(id) }
+        }
+    }
 
     var body: some View {
         Color.clear
-            .onAppear { if !isRoot { navigator?.coverAppeared(id) } }
-            .onDisappear { if !isRoot { navigator?.coverDisappeared(id) } }
+            .onAppear {
+                guard !isRoot else { return }
+                host.navigator = navigator
+                navigator?.coverAppeared(host.id)
+            }
+            .onDisappear { if !isRoot { navigator?.coverDisappeared(host.id) } }
             .background {
-                if let navigator, let sheet = navigator.sheet(on: isRoot ? nil : id) {
+                if let navigator, let sheet = navigator.sheet(on: isRoot ? nil : host.id) {
                     // Keep the binding with its own presenter throughout dismissal.
                     Color.clear
                         .sheet(isPresented: navigator.isPresented(sheet.id)) {
