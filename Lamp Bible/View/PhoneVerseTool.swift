@@ -129,22 +129,29 @@ struct PhoneVerseTool: View {
     @Environment(\.panelObscuredBottom) private var bottom
     @State private var loaded: PhoneVerseRequest.Notes?
     @State private var preview: PreviewSheetState?
+    private static let top = "lamp.verse.top"
 
     var body: some View {
         let request = source.request(visible: visible, canonical: canonical)
         ZStack {
             if let request, case .passage(_, let passage) = source.content,
                let display = request.display(in: passage, loaded: loaded) {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        ForEach(display.groups) { group in
-                            verse(group, request: request)
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 14) {
+                            ForEach(display.groups) { group in
+                                verse(group, request: request)
+                            }
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 12)
+                        .padding(.bottom, bottom)
+                        .id(Self.top)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 12)
-                    .padding(.bottom, bottom)
+                    // The scroll view stays mounted across verses, so a new
+                    // verse starts at its title rather than the last one's offset.
+                    .onChange(of: request.reference) { proxy.scrollTo(Self.top, anchor: .top) }
                 }
                 .overlay {
                     if display.loading {
