@@ -18,6 +18,20 @@ final class QuizReadsTests: XCTestCase {
         XCTAssertTrue(rows.allSatisfy { !$0.bundled })
     }
 
+    func testLibraryKeepsInstalledQuizForMatchingExactID() throws {
+        let bundled = QuizModule(id: "caf\u{e9}", planId: "start", name: "Bundled", ageGroupsJson: "[]")
+        var installed = bundled
+        installed.name = "My quiz"
+        var other = bundled
+        other.id = "cafe\u{301}"
+        let rows = QuizLibraryItem.merge(bundled: [bundled, other], installed: [installed])
+        XCTAssertEqual(rows.count, 2)
+        let match = try XCTUnwrap(rows.first { $0.id == LampExactID(installed.id) })
+        XCTAssertEqual(match.module.name, "My quiz")
+        XCTAssertFalse(match.bundled)
+        XCTAssertTrue(rows.contains { $0.id == LampExactID(other.id) && $0.bundled })
+    }
+
     func testLibraryWithoutQuizzesIsEmpty() async throws {
         let store = try UserModulesFixture.empty(in: self)
         let rows = try await QuizLibraryItem.load(database: store, includeBundle: false)

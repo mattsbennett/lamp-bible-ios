@@ -1126,6 +1126,19 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertEqual(record.uploadedDigest, digest)
     }
 
+    @MainActor
+    func testQuizLibraryRefreshesAfterImport() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        await conversion(store).run(nil)
+        let library = QuizLibrary(database: store, includeBundle: false)
+        await library.reload()
+        XCTAssertEqual(library.rows?.count, 0)
+        let url = try compileQuiz(in: store, id: "creation", name: "Creation").outputURL
+        let document = try await ModuleSyncManager.readDocument(at: url)
+        try await library.install(document)
+        XCTAssertEqual(library.rows?.map { $0.module.name }, ["Creation"])
+    }
+
     private func quizFile(in store: ModuleDatabase, id: String, name: String) throws -> URL {
         let compiled = try compileQuiz(in: store, id: id, name: name)
         // An empty, non-final DEFLATE block gives the same database a

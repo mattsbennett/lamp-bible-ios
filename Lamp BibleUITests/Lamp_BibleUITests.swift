@@ -77,6 +77,31 @@ final class Lamp_BibleUITests: XCTestCase {
     }
 
     @MainActor
+    func testEmptyQuizLibraryOffersImport() {
+        let study = StudyReaderUI()
+        study.openQuizzes(withQuiz: false)
+        XCTAssertTrue(study.app.staticTexts["No Quizzes Yet"].firstMatch.waitForExistence(timeout: 10))
+        let button = study.app.buttons["lamp.quizzes.empty.import"].firstMatch
+        XCTAssertTrue(button.wait(for: \.isHittable, toEqual: true, timeout: 5), "Missing empty quiz import button")
+        XCTAssertEqual(button.label, "Import Quiz…")
+        keepScreenshot("03 Empty quizzes")
+    }
+
+    @MainActor
+    func testBookDictionaryWordReturnsToReaderPane() {
+        let study = StudyReaderUI()
+        study.openPeek(fromBook: true)
+        study.open.tap()
+        let browse = study.app.buttons["lamp.dictionary.browse"].firstMatch
+        XCTAssertTrue(browse.waitForExistence(timeout: 12))
+        study.tapLink("God in Genesis")
+        XCTAssertTrue(browse.waitForNonExistence(timeout: 10), "Local dictionary stayed open")
+        study.checkLexiconPane("H430")
+        study.tap("Back")
+        XCTAssertNotNil(study.hittableText("Genesis 1:1", timeout: 10))
+    }
+
+    @MainActor
     func testReaderWordOpensLexiconInPane() {
         let study = StudyReaderUI()
         study.launchWithWords()
@@ -363,7 +388,7 @@ struct StudyReaderUI {
     }
 
     // A note's UITextView can be wider than the link at the start of its line.
-    private func tapLink(_ value: String) {
+    func tapLink(_ value: String) {
         guard let element = hittableText(value) else {
             return XCTFail("No hittable link named \(value)")
         }
@@ -487,6 +512,8 @@ struct StudyReaderUI {
                   {"question":"Who created the heavens?","answer":"God.","theme":"narrative",
                    "christFocused":false,"references":[1001001]}]}}]}]}
                 """#
+        } else {
+            app.launchArguments.append("-lamp-empty-quizzes")
         }
         launch()
         let library = app.buttons["Library"].firstMatch
@@ -523,6 +550,8 @@ struct StudyReaderUI {
             {"meta":{"schemaVersion":"3.1","id":"places","type":"dictionary","name":"Places in Genesis",
                      "keyType":"headword","language":"english"},
              "entries":[{"key":"eden","lemma":"Eden","blocks":[
+                {"type":"paragraph","content":{"text":"God in Genesis","annotations":[
+                    {"type":"strongs","start":0,"end":14,"data":{"strongs":"H430"}}]}},
                 {"type":"paragraph","content":{"text":"Eden was the garden God planted in the east, where he put the man he had formed, with every tree pleasant to the sight and good for food."}},
                 {"type":"paragraph","content":{"text":"Eden was the garden God planted in the east, where he put the man he had formed, with every tree pleasant to the sight and good for food."}},
                 {"type":"paragraph","content":{"text":"Eden was the garden God planted in the east, where he put the man he had formed, with every tree pleasant to the sight and good for food."}},
