@@ -10,6 +10,7 @@ import Combine
 import GRDB
 import AVFoundation
 import LampCore
+import LampModuleKit
 
 struct SettingsView: View {
     /// "1.2.0 (1)": the marketing version and the build.
@@ -34,6 +35,8 @@ struct SettingsView: View {
 
     @Environment(AppNavigator.self) private var navigator: AppNavigator?
     @Binding var userSettings: UserSettings
+    @AppStorage(LibraryExceptions.key) private var savedExceptions = Data()
+    @State private var notices = LibraryExceptions()
     @State private var settingsRevision = 0
     @State private var settingsReady = false
     private let settingsChanged = NotificationCenter.default.publisher(for: .userDatabaseDidChange)
@@ -191,6 +194,12 @@ struct SettingsView: View {
         ZStack {
             if settingsReady { settingsForm }
             else { ProgressView() }
+        }
+        .task(id: savedExceptions) {
+            let data = savedExceptions
+            let value = await Task.detached { try? JSONDecoder().decode(LibraryExceptions.self, from: data) }.value
+            guard !Task.isCancelled, data == savedExceptions else { return }
+            notices = value ?? LibraryExceptions()
         }
         .task(id: settingsRevision) { [settingsRevision] in
             var settings = await Task.detached(priority: .userInitiated) {
@@ -519,6 +528,10 @@ struct SettingsView: View {
                     }
                     .foregroundStyle(LampTheme.caption)
                 }
+
+                NotMovedSection(notices: notices.forDisplay(
+                    source: LibraryConversionPreflight.librarySource(for: syncCoordinator.settings)
+                ))
 
                 // Kept while it's on without sync, so videos downloaded
                 // before can still be let go.
@@ -1956,6 +1969,36 @@ private struct AgentTurnNotificationSettingsSection: View {
             UNUserNotificationCenter.current().getNotificationSettings { settings in
                 let allowed = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
                 DispatchQueue.main.async { if allowed { refused = false } }
+            }
+        }
+    }
+}
+
+private struct NotMovedSection: View {
+    let notices: LibraryExceptions
+
+    var body: some View {
+        if !notices.items.isEmpty || !notices.refusals.isEmpty || !notices.changed.isEmpty {
+            Section {
+                ForEach(notices.items.indices, id: \.self) { index in
+                    let item = notices.items[index]
+                    LabeledContent(item.name, value: item.kind.displayName)
+                }
+                let paths = notices.refusedPaths
+                ForEach(paths.indices, id: \.self) { index in
+                    let path = paths[index]
+                    let name = LampSyncFolderLayout.remoteModuleID(of: path) ?? (path as NSString).lastPathComponent
+                    Text("\(name) — on your other devices, not installed here")
+                }
+                if !notices.changed.isEmpty {
+                    Text("Your notes have moved. Some changed form on the way. The copy from before is in Set Aside.")
+                }
+            } header: {
+                Text("Not moved into your library").lampSectionHeader()
+            } footer: {
+                if !notices.items.isEmpty {
+                    Text("Lamp couldn't move these into its new library. Each one is saved in Files, under Lamp › Set Aside › Not moved. Nothing was deleted.")
+                }
             }
         }
     }

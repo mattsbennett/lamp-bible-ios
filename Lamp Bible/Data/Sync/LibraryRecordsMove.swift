@@ -318,7 +318,8 @@ enum LibraryRecordsMove {
         let store = manager.database
         guard manager.isSyncing, enabled || !store.isAppDatabase else { return finalMode ? .failed : nil }
         do {
-            try await move(store, source: source, finalMode: finalMode, selection: checks.moveSource,
+            let protected = try finalMode ? LibraryExceptions.load(checks.checkDefaults).excludedRemovals(source) : []
+            try await move(store, protected: protected, source: source, finalMode: finalMode, selection: checks.moveSource,
                            trackingRoot: trackingRoot ?? store.phone.library.rootURL,
                            afterHeldRead: afterHeldRead, after: after) { milliseconds, inventory in
                 await checks.recordsMoveCommitted(handedOver: finalMode ? source : nil)
@@ -344,7 +345,7 @@ enum LibraryRecordsMove {
     }
 
     @concurrent private static func move(
-        _ store: ModuleDatabase, source: String?, finalMode: Bool, selection: OSAllocatedUnfairLock<String?>,
+        _ store: ModuleDatabase, protected: Set<LampExactID>, source: String?, finalMode: Bool, selection: OSAllocatedUnfairLock<String?>,
         trackingRoot: URL, afterHeldRead: @Sendable () async throws -> Void, after: @Sendable (Step) throws -> Void,
         committed: @MainActor (UInt64, [String]) async -> Void
     ) async throws {
@@ -387,7 +388,7 @@ enum LibraryRecordsMove {
                 }
             }
             if finalMode {
-                try await handOver(snapshot.deletions, source: source, library: store.phone.library,
+                try await handOver(snapshot.deletions, protected: protected, source: source, library: store.phone.library,
                                    records: &records, afterHeldRead: afterHeldRead)
             }
             try records.save(toLibraryAt: root)
@@ -456,7 +457,7 @@ enum LibraryRecordsMove {
     }
 
     // Ask the library directly. Its cached listing can predate an import.
-    private static func heldModules(_ library: LampLibrary, merging: Bool) async throws -> Set<LampExactID> {
+    static func heldModules(_ library: LampLibrary, merging: Bool) async throws -> Set<LampExactID> {
         var held = Set<LampExactID>()
         func include(_ path: @autoclosure () throws -> String) throws {
             do {
@@ -484,17 +485,17 @@ enum LibraryRecordsMove {
     }
 
     @concurrent static func mergeDeletions(
-        _ deletions: [SyncPendingManifestChange], at store: ModuleDatabase, source: String
+        _ deletions: [SyncPendingManifestChange], at store: ModuleDatabase, source: String, protected: Set<LampExactID> = []
     ) async throws {
         var records = try store.fileRecords()
         let before = records
-        try await handOver(deletions, source: source, library: store.phone.library,
+        try await handOver(deletions, protected: protected, source: source, library: store.phone.library,
                            records: &records, merge: true, afterHeldRead: {})
         if records != before { try records.save(toLibraryAt: store.phone.library.rootURL) }
     }
 
     private static func handOver(
-        _ deletions: [SyncPendingManifestChange], source: String?, library: LampLibrary,
+        _ deletions: [SyncPendingManifestChange], protected: Set<LampExactID>, source: String?, library: LampLibrary,
         records: inout LampSyncFileRecords, merge: Bool = false, afterHeldRead: @Sendable () async throws -> Void
     ) async throws {
         var removals = LampSyncRemovedModules()
@@ -508,7 +509,7 @@ enum LibraryRecordsMove {
             for deletion in deletions {
                 let key = NotesSyncSnapshot.currentPath(deletion.path)
                 let path = key.string
-                guard !held.contains(key), LampSyncLocalDeletion.target(of: path) != .collection else { continue }
+                guard !protected.contains(key), !held.contains(key), LampSyncLocalDeletion.target(of: path) != .collection else { continue }
                 removals.record(path, at: deletion.at)
                 guard !existing.contains(key) else { continue }
                 let kind = LampSyncFolderLayout.kind(of: path)

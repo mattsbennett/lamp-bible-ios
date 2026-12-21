@@ -16,21 +16,21 @@ final class PersonalConversionPreflightTests: XCTestCase {
         let marks: [Scan.Check: Int] = [.noRecord: 1, .sets: 1, .highlights: 2, .themes: 2]
         XCTAssertEqual(try Scan.read(store, source: source), [
             .init(kind: .highlights, installedUnknown: true, modules: [
-                .init(id: "heb1-highlights-2", role: .collection, items: 2, counts: marks),
-                .init(id: "personal-highlights-HEB1", role: .collection, items: 2, counts: marks),
-                .init(id: "verbs", role: .collection, items: 2, counts: marks)
+                .init(id: "heb1-highlights-2", role: .collection, items: 2, counts: marks, path: "Highlights/heb1-highlights-2.lamp"),
+                .init(id: "personal-highlights-HEB1", role: .collection, items: 2, counts: marks, path: "Highlights/personal-highlights-HEB1.lamp"),
+                .init(id: "verbs", role: .collection, items: 2, counts: marks, path: "Highlights/verbs.lamp")
             ], ledger: [
                 .init(kind: .highlightSet, rows: 3, deletions: 0), .init(kind: .highlight, rows: 6, deletions: 0),
                 .init(kind: .highlightTheme, rows: 6, deletions: 0)
             ]),
             .init(kind: .notes, installedUnknown: true, modules: [
-                .init(id: "class", role: .readOnly, items: 1, counts: [.noRecord: 1, .readOnlyNoServerCopy: 1]),
-                .init(id: "notes", role: .collection, items: 2, counts: [.noRecord: 1]),
-                .init(id: UserModulesFixture.extraNotes, role: .editable, items: 1, counts: [.invalidID: 1, .noRecord: 1])
+                .init(id: "class", role: .readOnly, items: 1, counts: [.noRecord: 1, .readOnlyNoServerCopy: 1], path: "Notes/class.lamp"),
+                .init(id: "notes", role: .collection, items: 2, counts: [.noRecord: 1], path: "Notes/notes.lamp"),
+                .init(id: UserModulesFixture.extraNotes, role: .editable, items: 1, counts: [.invalidID: 1, .noRecord: 1], path: "Notes/\(UserModulesFixture.extraNotes).lamp")
             ], ledger: [.init(kind: .note, rows: 4, deletions: 2)]),
             .init(kind: .devotional, installedUnknown: true, modules: [
-                .init(id: "daily", role: .readOnly, items: 1, counts: [.noRecord: 1, .readOnlyNoServerCopy: 1]),
-                .init(id: "writing", role: .collection, items: 2, counts: [.noRecord: 1, .relatedIDs: 1, .differentSeriesID: 2])
+                .init(id: "daily", role: .readOnly, items: 1, counts: [.noRecord: 1, .readOnlyNoServerCopy: 1], path: "Writing/daily.lamp"),
+                .init(id: "writing", role: .collection, items: 2, counts: [.noRecord: 1, .relatedIDs: 1, .differentSeriesID: 2], path: "Writing/writing.lamp")
             ], ledger: [.init(kind: .devotional, rows: 3, deletions: 1)])
         ])
     }

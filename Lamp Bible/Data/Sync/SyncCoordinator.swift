@@ -94,12 +94,14 @@ class SyncCoordinator: ObservableObject {
     }
     /// Libraries a pass now running has checked the files of.
     private var checkedThisPass: Set<String> = []
+    private(set) var unreachableSource: String?
     // A scheduled pass can overlap a provider edit. The removal file
     // ceases to be source-specific at the sync claim.
     let moveSource = OSAllocatedUnfairLock(initialState: String?.none)
     @Published private(set) var settings: SyncSettings {
         willSet {
             let source = LibraryConversionPreflight.librarySource(for: newValue)
+            if !LampExactID.same(source, unreachableSource) { unreachableSource = nil }
             moveSource.withLock { $0 = source }
         }
     }
@@ -122,7 +124,7 @@ class SyncCoordinator: ObservableObject {
 
     // MARK: - Dependencies
 
-    private let checkDefaults: UserDefaults
+    let checkDefaults: UserDefaults
     private let database: ModuleDatabase
     private let userDatabase: UserDatabase
     private var checkedLegacyJournal = false
@@ -546,7 +548,7 @@ class SyncCoordinator: ObservableObject {
     private func runPass() async throws {
         guard settings.backend != .none else { return }
         guard let session = activeSession else {
-            libraryUnreachable(storage: nil)
+            await libraryUnreachable(storage: nil)
             throw SyncError.notConfigured
         }
         let activeStorage = session.storage
@@ -558,7 +560,7 @@ class SyncCoordinator: ObservableObject {
         // this device, is offered the move here.
         guard let endpoint = libraryEndpoint(for: activeStorage) else {
             syncState = .idle
-            libraryUnreachable(storage: activeStorage)
+            await libraryUnreachable(storage: activeStorage)
             throw SyncError.notConfigured
         }
         do {
@@ -720,6 +722,7 @@ class SyncCoordinator: ObservableObject {
     }
 
     func libraryCheckStarted(source: String) {
+        if LampExactID.same(source, unreachableSource) { unreachableSource = nil }
         clearPause(source: source)
         if conversionPause != nil { conversionPause = nil }
         checkedThisPass.remove(source)
@@ -737,30 +740,55 @@ class SyncCoordinator: ObservableObject {
     /// A sync or a poll couldn't reach the library to try a pass at all.
     /// iCloud's library is named without its container, which is what can't
     /// be reached while signed out.
-    func libraryUnreachable(storage: ModuleStorage?) {
+    func libraryUnreachable(storage: ModuleStorage?) async {
         let source: String
         let reason: String
         if settings.backend == .icloudDrive {
             source = ICloudLibraryStorage.librarySource
             reason = "iCloud Drive isn’t available"
-        } else if let storage, let endpoint = libraryEndpoint(for: storage) {
-            source = endpoint.librarySource
+        } else if let endpoint = libraryEndpoint(for: storage)?.librarySource
+                    ?? LibraryConversionPreflight.librarySource(for: settings) {
+            source = endpoint
             reason = "your server couldn’t be reached"
         } else {
             return
         }
-        libraryCheckStarted(source: source)
-        libraryCheckFailed(source: source, reason: reason)
+        await libraryUnreachable(source: source, reason: reason, conversion: nil)
+    }
+
+    func libraryUnreachable(
+        source: String, reason: String, conversion: LibraryConversion?, manager: ModuleSyncManager? = nil
+    ) async {
+        unreachableSource = source
+        checkedThisPass.remove(source)
+        libraryCheckFailed(source: source, reason: storedPauses[source] ?? reason)
+        guard !database.isSyncClaimed,
+              conversion?.finalMode ?? (database.isAppDatabase && LibraryConversion.finalEnabled) else { return }
+        let job = conversion ?? .live
+        let modules = manager ?? ModuleSyncManager.shared
+        do {
+            try await LibrarySyncPass.withPassGate(modules, waiting: true, schedule: {
+                if let storage = libraryEndpoint(for: modules.getStorage()) {
+                    LibrarySyncPass.schedule(on: storage, after: 0)
+                }
+            }) {
+                try await job.moveIfUnreachable(self)
+            }
+        } catch {
+            job.logDeferred(.init(publicText: "Offline conversion deferred: \(PhoneLibrary.errorCase(error))"))
+        }
     }
 
     /// What a pass found missing at `source`, in place of what the last one
     /// there found. Whichever pass it was, a scheduled one too, it checked
     /// that library's files.
     func recordMissingModules(
-        _ missing: [String: MissingModule.Cause], source: String, moduleIDs: [String: String] = [:]
+        _ missing: [String: MissingModule.Cause], source: String, moduleIDs: [String: String] = [:], checked: Bool = true
     ) {
-        checkedThisPass.insert(source)
-        if failedChecks.removeValue(forKey: source) != nil {
+        // A refusal still reports missing files, but the incomplete pass
+        // must be able to flag this library without starting a second check.
+        if checked { checkedThisPass.insert(source) }
+        if checked, failedChecks.removeValue(forKey: source) != nil {
             checkDefaults.set(failedChecks, forKey: Self.uncheckedLibrariesKey)
         }
         if missingModuleIDs[source] ?? [:] != moduleIDs {

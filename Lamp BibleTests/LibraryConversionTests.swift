@@ -9,6 +9,7 @@ import XCTest
 final class LibraryConversionTests: XCTestCase {
     private typealias Step = LibraryConversion.Step
     private let source = UserModulesFixture.source
+    private let exceptionSuite = TemporaryDefaults()
     private let other = UserModulesFixture.otherSource
     private let review = "Quizzes/review.lamp"
     private let practice = "Quizzes/practice.lamp"
@@ -22,7 +23,7 @@ final class LibraryConversionTests: XCTestCase {
     private func conversion(_ store: ModuleDatabase, kind: ModuleType = .quiz) -> LibraryConversion {
         let support = store.documentsURL.appendingPathComponent("Support")
         return LibraryConversion(database: store, phone: store.phone, support: support, kinds: [kind],
-                                 availableBytes: { _ in .max })
+                                 exceptionDefaults: exceptionSuite.defaults, availableBytes: { _ in .max })
     }
 
     private func agreed() async throws -> (ModuleDatabase, LibraryServer, LibraryConversion.Server) {
@@ -4370,5 +4371,262 @@ final class LibraryConversionTests: XCTestCase {
         XCTAssertNotEqual(try store.syncFileRecord(source: source, path: review)?.uploadedDigest, LibrarySyncPass.digest(body))
         let hasMedia = try job.phone.read(moduleID: "review", kind: .quiz) { try $0.tableExists("module_media") }
         XCTAssertFalse(hasMedia)
+    }
+}
+
+extension LibraryConversionTests {
+    private func savedItems(_ store: ModuleDatabase, _ kind: ModuleType) throws -> [URL] {
+        let parent = try store.setAsideParent().appendingPathComponent("Not moved/\(kind.rawValue)")
+        return try FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil)
+    }
+
+    private func checkCopy(_ store: ModuleDatabase, kind: ModuleType, id: String,
+                           stamp: ConversionInventory.Selection.Stamp) throws -> URL {
+        let selection = ConversionInventory.Selection(kind: kind, id: id)
+        let folder = try XCTUnwrap(savedItems(store, kind).first)
+        let move = PersonalConversion(database: store, library: store.phone.conversionLibrary)
+        let actual = try move.readOnly(folder.appendingPathComponent("Rows.sqlite")) {
+            try selection.stamp(in: $0, exported: true)
+        }
+        XCTAssertEqual(stamp, actual)
+        XCTAssertEqual(stamp, try store.read { try selection.stamp(in: $0) })
+        return folder
+    }
+
+    func testFinalRawCopiesAndRemainingModules() async throws {
+        let cases: [(ModuleType, String, String, String?)] = [
+            (.quiz, "review", "UPDATE quiz_modules SET age_groups_json = NULL WHERE id = 'review'", "practice"),
+            (.quiz, "review", "UPDATE quiz_questions SET question_index = 0 WHERE quiz_module_id = 'review'", "practice"),
+            (.plan, "start", "UPDATE plans SET duration = NULL", nil),
+            (.plan, "start", "UPDATE plan_days SET readings_json = NULL", nil),
+            (.plan, "bad+id", "INSERT INTO plans (id, name, duration) VALUES ('bad+id', 'Bad', 1)", "start"),
+            (.dictionary, "roots", "UPDATE modules SET file_path = 'old.lamp' WHERE id = 'roots'", "terms"),
+            (.translation, "HEB1", "UPDATE translation_headings SET book = 2 WHERE translation_id = 'HEB1'", nil),
+            (.translation, "HEB1", "", nil),
+            (.book, "guide", "", nil)
+        ]
+        for (kind, id, sql, survivor) in cases {
+            let store = try UserModulesFixture.settled(in: self)
+            if !sql.isEmpty { try store.write { try $0.execute(sql: sql) } }
+            let stamp = try store.read { try ConversionInventory.Selection(kind: kind, id: id).stamp(in: $0) }
+            var job = conversion(store, kind: kind)
+            job.finalMode = true
+            job.hook = { step in
+                if step == .pruned, kind == .translation, sql.isEmpty {
+                    let url = try XCTUnwrap(store.phone.library.installedDatabaseURL(moduleID: id))
+                    let queue = try DatabaseQueue(path: url.path)
+                    try queue.write { try $0.execute(sql: "UPDATE verses SET ref = ?", arguments: [Int64(Int32.max) + 1]) }
+                }
+                if step == .beforeFlip {
+                    XCTAssertFalse(store.isClaimed(kind))
+                    XCTAssertEqual(try self.savedItems(store, kind).count, 1)
+                }
+            }
+            let pause = await job.run(nil)
+            XCTAssertNil(pause, sql)
+            XCTAssertTrue(store.isClaimed(kind), sql)
+            let folder = try checkCopy(store, kind: kind, id: id, stamp: stamp)
+            if kind == .book {
+                let original = store.documentsURL.appendingPathComponent("ModuleMediaCache/guide/map.png")
+                XCTAssertEqual(try Data(contentsOf: original), try Data(contentsOf: folder.appendingPathComponent("Pictures/map.png")))
+            }
+            let files = try await store.phone.library.installedModuleFiles()
+            XCTAssertFalse(files.contains { $0.module.id == id })
+            if let survivor { XCTAssertTrue(files.contains { $0.module.id == survivor }) }
+        }
+    }
+
+    func testFinalBundledRowStillReads() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        try store.write { try $0.execute(sql: """
+            INSERT INTO translations (id, name, abbreviation, language, is_bundled) VALUES ('BSB','Bundled','BSB','en',1)
+            """) }
+        var job = conversion(store, kind: .translation)
+        job.finalMode = true
+        let pause = await job.run(nil)
+        XCTAssertNil(pause)
+        XCTAssertTrue(store.isClaimed(.translation))
+        XCTAssertEqual(try store.phone.installedModules().map(\.module.id), ["HEB1"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.documentsURL.appendingPathComponent("Set Aside/Not moved").path))
+        let reader = TranslationDatabase(userDb: store)
+        XCTAssertTrue(try reader.isTranslationBundled(id: "BSB"))
+        XCTAssertNotNil(try reader.getVerse(translationId: "BSB", ref: UserModulesFixture.verse))
+    }
+
+    func testFinalCollisionKeepsFirstHolder() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        try store.write { try $0.execute(sql: "INSERT INTO plans (id,name,duration) VALUES ('review','Second',1)") }
+        var job = conversion(store)
+        job.kinds = [.quiz, .plan]
+        job.finalMode = true
+        let pause = await job.run(nil)
+        XCTAssertNil(pause)
+        XCTAssertTrue(store.isClaimed(.quiz) && store.isClaimed(.plan))
+        let files = try await store.phone.library.installedModuleFiles()
+        XCTAssertEqual(files.filter { $0.module.id == "review" }.map(\.module.kind), [.quiz])
+        XCTAssertEqual(try savedItems(store, .plan).count, 1)
+        XCTAssertTrue(files.contains { $0.module.id == "start" })
+    }
+
+    func testFinalExportRetryAndCorruption() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        var job = conversion(store, kind: .book)
+        job.finalMode = true
+        job.hook = { if $0 == .beforeFlip { throw Stop() } }
+        await job.run(nil)
+        XCTAssertFalse(store.isClaimed(.book))
+        let folder = try XCTUnwrap(savedItems(store, .book).first)
+        let copy = folder.appendingPathComponent("Rows.sqlite")
+        let identity = try LampFileIdentity(regularFileAt: copy)
+        job.hook = { step in
+            guard step == .beforeFlip else { return }
+            XCTAssertEqual(try LampFileIdentity(regularFileAt: copy), identity)
+            try Data("changed".utf8).write(to: copy)
+        }
+        await job.run(nil)
+        XCTAssertFalse(store.isClaimed(.book))
+        XCTAssertEqual(try savedItems(store, .book), [folder])
+        job.hook = { _ in }
+        let pause = await job.run(nil)
+        XCTAssertNil(pause)
+        XCTAssertTrue(store.isClaimed(.book))
+        XCTAssertEqual(try savedItems(store, .book).count, 2)
+    }
+
+    func testFinalExportRequiresDefaults() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        var job = conversion(store, kind: .book)
+        job.finalMode = true
+        job.exceptionDefaults = nil
+        let pause = await job.run(nil)
+        XCTAssertEqual(pause, .failed)
+        XCTAssertFalse(store.isClaimed(.book))
+        XCTAssertEqual(try savedItems(store, .book).count, 1)
+    }
+
+    func testExportDoesNotCreateMissingSource() throws {
+        let store = try UserModulesFixture.settled(in: self)
+        let selection = ConversionInventory.Selection(kind: .quiz, id: "review")
+        let stamp = try store.read { try selection.stamp(in: $0) }
+        let missing = store.documentsURL.appendingPathComponent("missing #1?.sqlite")
+        let copy = store.documentsURL.appendingPathComponent("copy.sqlite")
+        XCTAssertThrowsError(try selection.copy(from: missing, to: copy, expected: stamp))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: missing.path))
+    }
+
+    func testReadOnlyDownloadOutOfSpacePauses() async throws {
+        let (store, server, _) = try await UserModulesFixture.agreed(in: self, notes: .withReadOnlyClass)
+        let storage = SlowStore(server: server, delay: .read, delayedFolder: "Notes/class.lamp") {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC))
+        }
+        var job = conversion(store, kind: .notes)
+        job.finalMode = true
+        let pause = await job.run(.init(source: source, storage: storage, manifest: .init()))
+        XCTAssertEqual(pause?.reason, "lowSpace")
+        XCTAssertFalse(store.isClaimed(.notes))
+    }
+
+    func testFinalExportFailurePauses() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        let json = UserModulesFixture.book.replacingOccurrences(of: "guide", with: "reader")
+            .replacingOccurrences(of: #""isEditable":true"#, with: #""isEditable":false"#)
+        let compiled = try LampModuleCompiler().compile(data: Data(json.utf8), sourceFilename: "reader.json",
+            destinationURL: store.documentsURL.appendingPathComponent("reader.lamp"))
+        try UserModulesFixture.copy(compiled, into: store)
+        let parent = try store.setAsideParent().standardizedFileURL.path + "/"
+        var job = conversion(store, kind: .book)
+        job.finalMode = true
+        var staged = [String]()
+        job.hook = { if case .staged(let id) = $0 { staged.append(id) } }
+        job.fileDigest = { url in
+            if url.standardizedFileURL.path.hasPrefix(parent) { throw CocoaError(.fileWriteOutOfSpace) }
+            return try LampSyncContentRevision.digest(forFileAt: url)
+        }
+        let pause = await job.run(nil)
+        XCTAssertEqual(staged, ["reader"])
+        XCTAssertEqual(pause?.reason, "lowSpace")
+        XCTAssertFalse(store.isClaimed(.book))
+        XCTAssertTrue(try savedItems(store, .book).isEmpty)
+    }
+
+    func testFinalRefusedFetchWithImpossibleRebuild() async throws {
+        let (store, server, evidence) = try await agreed()
+        var job = conversion(store, kind: .translation)
+        job.finalMode = true
+        job.hook = { if $0 == .staged("HEB1") { throw Stop() } }
+        await job.run(nil)
+        let staged = try await store.phone.conversionLibrary.installedModuleFiles()
+        XCTAssertEqual(staged.map(\.module.id), ["HEB1"])
+        XCTAssertFalse(store.isClaimed(.translation))
+        job.hook = { _ in }
+        let remote = await server.file(translationPath)
+        let original = try XCTUnwrap(remote)
+        await server.restore(translationPath, .init(data: Data("damaged".utf8), revision: original.revision))
+        try store.write { try $0.execute(sql: "UPDATE translation_headings SET book = 2 WHERE translation_id = 'HEB1'") }
+        let selection = ConversionInventory.Selection(kind: .translation, id: "HEB1")
+        let stamp = try store.read { try selection.stamp(in: $0) }
+        await server.resetLog()
+        let pause = await job.run(evidence)
+        XCTAssertNil(pause)
+        let fetches = await server.fetches
+        XCTAssertTrue(fetches.contains(translationPath))
+        XCTAssertTrue(store.isClaimed(.translation))
+        XCTAssertTrue(try store.phone.installedModules().isEmpty)
+        _ = try checkCopy(store, kind: .translation, id: "HEB1", stamp: stamp)
+        XCTAssertEqual(try store.libraryRecords(source: source).record(translationPath, in: source)?.effectiveRevision,
+                       original.revision)
+    }
+
+    func testFinalRefusedFetchKeepsAgreementWithoutOfferingRebuild() async throws {
+        for problem in ["identity", "ownership", "invalidDatabase", "invalidMedia", "editableBook"] {
+            let (store, server, evidence) = try await agreed()
+            let path = "Books/guide.lamp"
+            let remote = await server.file(path)
+            let file = try XCTUnwrap(remote)
+            let dbURL = store.documentsURL.appendingPathComponent("damaged.sqlite")
+            try LampZlib.decompress(file.data, to: dbURL)
+            var config = Configuration()
+            config.foreignKeysEnabled = false
+            let queue = try DatabaseQueue(path: dbURL.path, configuration: config)
+            try await queue.write { db in
+                switch problem {
+                case "identity":
+                    try db.execute(sql: "UPDATE module_format SET module_id = 'other'")
+                    try db.execute(sql: "UPDATE book_modules SET id = 'other'")
+                    try db.execute(sql: "UPDATE book_sections SET module_id = 'other'")
+                case "ownership": try db.execute(sql: "UPDATE book_sections SET module_id = 'other'")
+                case "invalidDatabase": try db.execute(sql: "DROP TABLE book_modules")
+                case "invalidMedia": try db.execute(sql: "CREATE TABLE module_media (path TEXT)")
+                default: try db.execute(sql: "UPDATE book_modules SET is_editable = 1")
+                }
+            }
+            try queue.close()
+            let damaged = try LampZlib.compress(Data(contentsOf: dbURL))
+            await server.restore(path, .init(data: damaged, revision: file.revision))
+            var job = conversion(store, kind: .book)
+            job.finalMode = true
+            let pause = await job.run(evidence)
+            XCTAssertNil(pause, problem)
+            XCTAssertTrue(store.isClaimed(.book), problem)
+            let record = try XCTUnwrap(store.libraryRecords(source: source).record(path, in: source))
+            XCTAssertEqual(record.effectiveRevision, file.revision)
+            let installed = try await store.phone.library.installedModuleFiles()
+            if problem == "editableBook" {
+                let saved = try LibraryExceptions.load(exceptionSuite.defaults)
+                XCTAssertTrue(saved.withheld.contains(.init(source: source, path: path)))
+                XCTAssertTrue(installed.isEmpty)
+                XCTAssertEqual(try savedItems(store, .book).count, 1)
+                continue
+            }
+            let archive = try XCTUnwrap(installed.first).fileURL
+            XCTAssertNotEqual(try Data(contentsOf: archive), damaged)
+            let digest = try LampSyncContentRevision.digest(forFileAt: archive)
+            XCTAssertEqual(digest, record.uploadedDigest)
+            let local = LampSyncFilePlan.Local(path: path, changedSinceUpload: record.uploadedDigest != digest,
+                                               lastRevision: record.effectiveRevision, savedAt: nil)
+            let plan = LampSyncFilePlan.plan(manifest: evidence.manifest, local: [local], deletedLocally: [:],
+                                             listing: [path: try XCTUnwrap(file.revision)])
+            XCTAssertNil(plan.uploads[path], problem)
+        }
     }
 }

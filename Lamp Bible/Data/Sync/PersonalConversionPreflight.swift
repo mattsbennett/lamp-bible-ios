@@ -64,6 +64,21 @@ enum PersonalConversionPreflight {
         let role: Role?
         var items = 0
         var counts: [Check: Int] = [:]
+        var path: String?
+        var rejected = Set<LampExactID>()
+        var conflictsAside = Set<LampExactID>()
+        var orphans = Set<LampExactID>()
+
+        func needsCopy(_ kind: ModuleType) -> Bool {
+            counts.keys.contains { check in
+                switch check {
+                case .differingPairs, .oldCollection, .pendingRevision, .orphanConflicts, .readOnlyNoServerCopy: false
+                case .invalidReferences, .missingPictures, .invalidMedia: role == .readOnly
+                case .idCollision: true
+                default: check.blocks(kind, role: role)
+                }
+            }
+        }
 
         mutating func add(_ check: Check, _ count: Int = 1) {
             if count > 0 { counts[check, default: 0] += count }
@@ -158,12 +173,14 @@ enum PersonalConversionPreflight {
                 owners[key, default: []].insert(type)
                 folded[LampBookMediaFiles.fileSystemKey(id), default: []].insert(key)
             }
-            for row in rows { register(row["id"], row["type"]) }
+            for row in rows where !inputs.finalMode || !(row["bundled"] as Bool) {
+                register(row["id"], row["type"])
+            }
             for file in installed ?? [] { register(file.module.id, file.module.kind.rawValue) }
 
             return try selected.map { kind in
                 var report = Report(kind: kind, common: inputs.common, installedUnknown: installed == nil)
-                var pictures = Pictures(database: database)
+                var pictures = Pictures(database: database, finalMode: inputs.finalMode)
                 var seen = Set<LampExactID>()
                 for row in rows where (row["type"] as String) == kind.rawValue {
                     let id: String = row["id"]
@@ -177,14 +194,25 @@ enum PersonalConversionPreflight {
                         || (kind == .devotional && editable && id == WritingCollection.id)
                     var module = Module(id: id, role: collection ? .collection : editable ? .editable : .readOnly)
                     if old { module.add(.oldCollection) }
-                    if !LampModuleIdentifier.isValid(id) { module.add(.invalidID) }
-                    if owners[key, default: []].count > 1 { module.add(.idCollision) }
+                    // Core checks these additional names when creating an editable
+                    // module (LampLibrary.checkModuleID), after the portable ID check.
+                    let reserved = ["notes", "writing", "devotionals", "bible-notes"] + LampPersonalModule.allCases.map(\.id)
+                    let cannotCreate = inputs.finalMode && module.role == .editable && (
+                        id.utf8.count > 255 - "module-".utf8.count ||
+                        reserved.map(LampBookMediaFiles.fileSystemKey).contains(LampBookMediaFiles.fileSystemKey(id))
+                    )
+                    if !LampModuleIdentifier.isValid(id) || cannotCreate { module.add(.invalidID) }
+                    if owners[key, default: []].count > 1,
+                       !inputs.finalMode || owners[key, default: []].contains(where: { ConversionInventory.precedes($0, kind) }) {
+                        module.add(.idCollision)
+                    }
                     if folded[LampBookMediaFiles.fileSystemKey(id), default: []].count > 1 { module.add(.foldedID) }
                     let content = LampSyncContentKind(kind)
                     let expected = try? LampSyncFolderLayout.modulePath(kind: content, moduleID: id)
                     if expected == nil || id.isEmpty || id.utf8.contains(0) { module.add(.invalidPath) }
                     let file: String = row["file_path"] ?? ""
                     let path = editable || file.isEmpty ? expected : "\(content.folder)/\(file)"
+                    module.path = path
                     if kind != .highlights, !editable, let path, !LampExactID.same(path, expected) {
                         module.add(.pathMismatch)
                     }
@@ -303,7 +331,11 @@ enum PersonalConversionPreflight {
             module.items += 1
             let verse: Int = row["verse_id"]
             let ref = LampBibleReferenceFormatter.components(of: verse)
-            if !(1...66).contains(ref.book) || ref.chapter < 1 { module.add(.invalidReferences) }
+            if !(1...66).contains(ref.book) || ref.chapter < 1 {
+                module.add(.invalidReferences)
+                module.rejected.insert(LampExactID(row["id"]))
+                module.conflictsAside.insert(LampExactID(String(verse)))
+            }
             let canonical = NoteEntry.panelID(moduleId: module.id, verseId: verse)
             let entry: LampPersonalDeletionLedger.Entry?
             if !LampExactID.same(row["id"], canonical) {
@@ -316,8 +348,13 @@ enum PersonalConversionPreflight {
             if entry?.isDeleted(itemModified: row["last_modified"]) == true { module.add(.deletedNotes) }
             module.add(.flattenedFootnotes, row["rich"])
             if (row["record_change_tag"] as String?) != nil { module.add(.changeTags) }
+            let invalid = module.counts[.invalidMedia]
             pictures.check(row["media_json"], module: &module) { id, name in
                 try NoteMedia.remotePath(filename: name, moduleId: id, verseId: verse)
+            }
+            if module.counts[.invalidMedia] != invalid {
+                module.rejected.insert(LampExactID(row["id"]))
+                module.conflictsAside.insert(LampExactID(String(verse)))
             }
         }
     }
@@ -336,9 +373,15 @@ enum PersonalConversionPreflight {
             if (row["is_read_only"] as Int?) == 1 { module.add(.readOnlyRows) }
             if (row["record_change_tag"] as String?) != nil { module.add(.changeTags) }
             let missing: Check = module.role == .readOnly ? .readOnlyMissingPictures : .missingPictures
+            let invalid = module.counts[.invalidMedia]
+            let before = module.counts[missing]
             pictures.check(row["media_json"], module: &module, missing: missing,
-                           content: module.role == .readOnly ? row["content_json"] : nil, writingID: row["id"]) { id, name in
+                           content: pictures.finalMode || module.role == .readOnly ? row["content_json"] : nil, writingID: row["id"]) { id, name in
                 try LampPortableDevotionalMedia.iOSRemotePath(moduleID: id, devotionalID: row["id"], filename: name)
+            }
+            if module.counts[missing] != before || module.counts[.invalidMedia] != invalid {
+                module.rejected.insert(LampExactID(row["id"]))
+                module.conflictsAside.insert(LampExactID(row["id"]))
             }
         }
     }
@@ -352,12 +395,18 @@ enum PersonalConversionPreflight {
                 AND verse_id = CAST(c.entry_key AS INTEGER) AND CAST(verse_id AS TEXT) = c.entry_key
               """
             : "SELECT 1 FROM devotional_entries WHERE module_id = c.module_id AND id = c.entry_key"
-        let row = try Row.fetchOne(db, sql: """
-            SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE NOT EXISTS (\(held))) AS missing
+        let rows = try Row.fetchCursor(db, sql: """
+            SELECT entry_key, EXISTS (\(held)) AS held
             FROM sync_pending_module_conflicts c WHERE type = ? AND module_id = ?
             """, arguments: [kind.rawValue, module.id])
-        module.add(.conflicts, row?["total"] ?? 0)
-        module.add(.orphanConflicts, row?["missing"] ?? 0)
+        while let row = try rows.next() {
+            module.add(.conflicts)
+            if !(row["held"] as Bool) {
+                module.add(.orphanConflicts)
+                module.orphans.insert(LampExactID(row["entry_key"]))
+                module.conflictsAside.insert(LampExactID(row["entry_key"]))
+            }
+        }
     }
 
     static func linkedPictures(_ content: String, writingID: String) throws -> [String] {
@@ -367,6 +416,7 @@ enum PersonalConversionPreflight {
 
     private struct Pictures {
         let database: ModuleDatabase
+        let finalMode: Bool
         var referenced = Set<String>()
         var readOnlyWriting = Set<String>()
 

@@ -219,7 +219,7 @@ class UserSettingsSyncManager {
         guard await storage.isAvailable() else {
             // What the last check found missing is unconfirmed while the
             // library can't be reached.
-            SyncCoordinator.shared.libraryUnreachable(storage: storage)
+            await SyncCoordinator.shared.libraryUnreachable(storage: storage)
             return
         }
         await pollForRemoteChanges(storage: storage)

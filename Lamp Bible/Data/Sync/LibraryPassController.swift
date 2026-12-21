@@ -490,6 +490,8 @@ extension LibrarySyncPass {
     // Read the endpoint before claiming even a rebuild. The ordinary pass
     // can create a settings bundle only after the local move has committed.
     private func prepareFinal(_ conversion: LibraryConversion, knownArchiveRevision: String?) async throws -> Outcome? {
+        var conversion = conversion
+        conversion.exceptionDefaults = defaults
         let snapshot: LampSyncSettingsStore.Snapshot?
         do {
             snapshot = try await LampSyncSettingsStore.read(
@@ -500,6 +502,12 @@ extension LibrarySyncPass {
             let own = try await Self.isThisDevicesOwnLibrary(in: storage, source: source,
                                                             archiveRevision: revision, defaults: defaults)
             return own ? .phoneLibrary : .notMigrated(archiveRevision: revision)
+        } catch {
+            try Task.checkCancellation()
+            // Keep the endpoint failure visible. Only personal data can
+            // move without a settings snapshot, never the sync claim.
+            if let pause = try await conversion.runOfflinePersonal(source: source) { await reportMove(pause) }
+            throw error
         }
         try Task.checkCancellation()
         if snapshot == nil, let pause = try await Self.missingBundlePause(database, source: source) { return .moving(pause) }
@@ -875,7 +883,10 @@ extension LibrarySyncPass {
         guard !defaults.bool(forKey: key) else { return }
         try Task.checkCancellation()
         let rows = try await Self.frozenDeletions(database, source: source)
-        if !rows.isEmpty { try await LibraryRecordsMove.mergeDeletions(rows, at: database, source: source) }
+        if !rows.isEmpty {
+            let protected = try LibraryExceptions.load(defaults).excludedRemovals(source)
+            try await LibraryRecordsMove.mergeDeletions(rows, at: database, source: source, protected: protected)
+        }
         defaults.set(true, forKey: key)
     }
 
@@ -888,6 +899,14 @@ extension LibrarySyncPass {
         let part = PhoneSettingsPart(source: preferenceSource, defaults: defaults,
                                      database: await Self.settingsDatabase(database), reading: reading)
         var hold: BackgroundHold?
+        var exceptions = try LibraryExceptions.load(defaults)
+        // A hand import is a new local choice. Release it before core
+        // filters the plan, or the upload itself would be withheld.
+        if exceptions.hasExceptions(for: source) {
+            let held = try await LibraryRecordsMove.heldModules(library, merging: true)
+            try Task.checkCancellation()
+            if exceptions.release(held, source: source, local: true) { try exceptions.save(defaults) }
+        }
         let pass = LampSyncLibraryPass(
             library: library, store: storage, source: source, preferenceSource: preferenceSource,
             workspace: FileManager.default.temporaryDirectory, defaults: defaults, defaultsDomain: nil,
@@ -895,6 +914,7 @@ extension LibrarySyncPass {
             syncsDecks: false, adoptsEditableModules: true, here: Self.here,
             settings: .client(part), confirmByReading: Self.confirmsByReading, patience: patience,
             digests: PhonePassLibrary.digestCache(forLibraryAt: library.rootURL),
+            setAside: exceptions.withheld,
             log: { _, message, path in
                 libraryPassLogger.info("\(message, privacy: .private) \(path ?? "", privacy: .private)")
             },
@@ -911,6 +931,7 @@ extension LibrarySyncPass {
         let result: LampSyncLibraryPass.Result
         do {
             result = try await pass.run()
+            try exceptions.record(result, source: source, defaults: defaults)
         } catch {
             try? await part.finish()
             // An install, deletion or fold may already have committed.
@@ -923,7 +944,7 @@ extension LibrarySyncPass {
         claimedAttempt?.report = report
         guard let written = outcome.written else { throw LampSyncSettingsStore.StoreError.tooManyAttempts }
         if let checks {
-            checks.recordMissingModules(report.missing, source: source)
+            checks.recordMissingModules(report.missing, source: source, checked: result.refusals.isEmpty)
             if await olderDeviceIsWriting() { checks.olderDeviceSyncing = true }
             checks.unsuppliedAttachments = result.gaps.map(\.path).filter {
                 let kind = LampSyncFolderLayout.kind(of: $0)
@@ -992,6 +1013,106 @@ extension LibrarySyncPass {
             }
         } catch {
             failures.append("mirroring decks: \(error.localizedDescription)")
+        }
+    }
+}
+
+// A local export and a failed remote install have different lifetimes.
+// The first remains in Files even after a newer server revision arrives.
+struct LibraryExceptions: Codable, Sendable {
+    typealias Member = LampSyncLibraryPass.SetAside
+    static let key = "LibrarySync.notMoved.v1"
+
+    struct Item: Codable, Sendable {
+        let name: String
+        let kind: ModuleType
+        let folder: String
+        var path: String?
+        var source: String?
+    }
+    struct Refused: Codable, Sendable {
+        let member: Member
+        let reason: String
+    }
+
+    var items: [Item] = []
+    var withheld: Set<Member> = []
+    var refusals: [Refused] = []
+    var changed = Set<ModuleType>()
+    // Protect a frozen deletion independently of whether core may fetch.
+    private var protectedRemovals: Set<Member>?
+
+    mutating func protectRemoval(source: String, path: String) {
+        if protectedRemovals == nil { protectedRemovals = [] }
+        protectedRemovals?.insert(Member(source: source, path: path))
+    }
+
+    func forDisplay(source: String?) -> Self {
+        var visible = self
+        visible.refusals.removeAll { !LampExactID.same($0.member.source, source) }
+        visible.withheld = withheld.filter { LampExactID.same($0.source, source) }
+        return visible
+    }
+
+    func hasExceptions(for source: String) -> Bool {
+        withheld.contains { LampExactID.same($0.source, source) }
+            || refusals.contains { LampExactID.same($0.member.source, source) }
+    }
+
+    var refusedPaths: [String] {
+        var seen = Set<Member>()
+        return refusals.compactMap {
+            let member = $0.member
+            return seen.insert(Member(source: member.source, path: member.path)).inserted ? member.path : nil
+        }
+    }
+
+    static func load(_ defaults: UserDefaults) throws -> Self {
+        guard let value = defaults.object(forKey: key) else { return Self() }
+        guard let data = value as? Data else { throw CocoaError(.fileReadCorruptFile) }
+        return try JSONDecoder().decode(Self.self, from: data)
+    }
+
+    func save(_ defaults: UserDefaults) throws {
+        defaults.set(try JSONEncoder().encode(self), forKey: Self.key)
+    }
+
+    func excludedRemovals(_ source: String?) -> Set<LampExactID> {
+        Set(withheld.union(protectedRemovals ?? []).compactMap {
+            LampExactID.same($0.source, source) ? NotesSyncSnapshot.currentPath($0.path) : nil
+        })
+    }
+
+    mutating func release(_ installed: Set<LampExactID>, source: String, local: Bool) -> Bool {
+        guard !installed.isEmpty else { return false }
+        let paths = Set(installed.map { LampBookMediaFiles.fileSystemKey($0.string) })
+        func matches(_ member: Member) -> Bool {
+            LampExactID.same(member.source, source) && paths.contains(LampBookMediaFiles.fileSystemKey(member.path))
+        }
+        let previous = refusals.count
+        refusals.removeAll { matches($0.member) }
+        let released = withheld.filter(matches)
+        withheld.subtract(released)
+        // A newer download releases the hold but doesn't move the saved local copy.
+        if local, !released.isEmpty {
+            let moved = Set(released.map { LampBookMediaFiles.fileSystemKey($0.path) })
+            items.removeAll { item in
+                guard let path = item.path, item.source == nil || LampExactID.same(item.source, source) else { return false }
+                return moved.contains(LampBookMediaFiles.fileSystemKey(path))
+            }
+        }
+        return previous != refusals.count || !released.isEmpty
+    }
+
+    @MainActor mutating func record(_ result: LampSyncLibraryPass.Result, source: String, defaults: UserDefaults) throws {
+        let released = release(Set(result.broughtDown.map(LampExactID.init)), source: source, local: false)
+        for refusal in result.refusals {
+            let member = Member(source: refusal.source, path: refusal.path, revision: refusal.revision)
+            refusals.removeAll { $0.member == member }
+            refusals.append(Refused(member: member, reason: refusal.reason))
+        }
+        if !result.refusals.isEmpty || released {
+            try save(defaults)
         }
     }
 }

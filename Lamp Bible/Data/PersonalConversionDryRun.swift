@@ -246,6 +246,8 @@ struct PersonalConversion {
     let database: ModuleDatabase
     let library: LampLibrary
     var dryRun = false
+    var finalMode = false
+    var withheldLedger = Set<Key>()
     var afterStage: (ModuleType, URL) async throws -> Void = { _, _ in }
     var hook: (LibraryConversion.Step) throws -> Void = { _ in }
     var keepBackup: (URL) throws -> Void = { _ in }
@@ -324,15 +326,21 @@ struct PersonalConversion {
             guard conflicts == other.conflicts else { throw LibraryConversion.ClaimChange.conflicts }
         }
 
-        init(_ kind: ModuleType, in db: Database) throws {
+        init(_ kind: ModuleType, in db: Database, finalMode: Bool = false) throws {
             try ModuleDatabase.requireUnclaimed(kind, in: db)
             let ids = try Data.fetchAll(db, sql: "SELECT CAST(id AS BLOB) FROM modules WHERE type = ?",
                                         arguments: [kind.rawValue])
             var counts = [LampExactID: Int64]()
             for bytes in ids {
                 let id = String(decoding: bytes, as: UTF8.self)
-                guard !id.utf8.contains(0), id.utf8.elementsEqual(bytes) else { throw Failure.missingModule }
-                counts[LampExactID(id)] = try ModuleDatabase.collectionChanges(moduleID: id, in: db)
+                guard finalMode || !id.utf8.contains(0), id.utf8.elementsEqual(bytes) else { throw Failure.missingModule }
+                if id.utf8.contains(0) {
+                    counts[LampExactID(id)] = try Int64.fetchOne(db, sql: """
+                        SELECT changes FROM devotional_collection_changes WHERE module_id = CAST(? AS TEXT)
+                        """, arguments: [bytes]) ?? 0
+                } else {
+                    counts[LampExactID(id)] = try ModuleDatabase.collectionChanges(moduleID: id, in: db)
+                }
             }
             changes = counts
             ledger = try PersonalConversion.ledgerRows(db, kinds: Scan.ledgerKinds(kind))
@@ -395,6 +403,8 @@ struct PersonalConversion {
         var setID: String?
         var pictures: [Picture] = []
         var held: [Key: Held] = [:]
+        var mergingVerses = false
+        var tiedVerses = Set<Data>()
         var result = Result()
 
         var owner: String {
@@ -435,20 +445,24 @@ struct PersonalConversion {
             }
             let file = backup.appendingPathComponent("\(index).lamp")
             let bytes: Data
+            let rejected = finalMode ? owner.rejected : []
             switch kind {
-            case .notes: bytes = try exporter.exportNoteModuleToSQLite(module)
-            case .devotional: bytes = try exporter.exportDevotionalModuleToSQLite(module)
+            case .notes: bytes = try exporter.exportNoteModuleToSQLite(module, excluding: rejected)
+            case .devotional: bytes = try exporter.exportDevotionalModuleToSQLite(module, excluding: rejected)
             case .highlights: bytes = try exporter.exportHighlightModuleToSQLite(module)
             default: throw Failure.missingModule
             }
             try Task.checkCancellation()
             try bytes.write(to: file)
             let before = try unpack(file, to: folder.appendingPathComponent("\(kind.rawValue)-\(index).sqlite"))
-            let cloud = try conflicts(module, pending: pending.filter { $0.module == LampExactID(module.id) },
+            let cloud = try conflicts(module, pending: pending.filter {
+                $0.module == LampExactID(module.id) && (!finalMode || !owner.conflictsAside.contains($0.key))
+            },
                                       backup: snapshot != nil, file: backup.appendingPathComponent("\(index)-cloud.lamp"),
                                       before: before.appendingPathExtension("cloud"))
             try Task.checkCancellation()
             var export = Export(module: module, role: role, changes: changes, file: file, cloud: cloud, before: before)
+            export.mergingVerses = finalMode && role != .readOnly && owner.counts[.differingPairs] != nil
             try inspect(&export, root: root, records: &records)
             // The other copy may be the only one that names a picture.
             // It contributes no held items or change dates.
@@ -475,7 +489,8 @@ struct PersonalConversion {
             }.count
         }
 
-        let rows = try snapshot?.ledger ?? database.read { try Self.ledgerRows($0, kinds: scan.ledger.map(\.kind)) }
+        let allRows = try snapshot?.ledger ?? database.read { try Self.ledgerRows($0, kinds: scan.ledger.map(\.kind)) }
+        let rows = allRows.filter { !withheldLedger.contains($0.key) }
         try Task.checkCancellation()
         try await join(rows, into: library, backup: backup)
         try hook(.joined)
@@ -739,7 +754,7 @@ struct PersonalConversion {
     }
 }
 
-private extension PersonalConversion {
+extension PersonalConversion {
     struct Key: Hashable {
         let kind: LampPersonalItemKind
         let id: LampExactID
@@ -749,7 +764,9 @@ private extension PersonalConversion {
             self.id = LampExactID(id)
         }
     }
+}
 
+private extension PersonalConversion {
     struct Held {
         let modified: Int?
     }
@@ -933,6 +950,15 @@ private extension PersonalConversion {
                 records[LampExactID(module.id)] = .init(name: meta["name"], description: meta["description"],
                                                         author: meta["author"], version: meta["version"], renamedAt: nil)
             }
+            if export.mergingVerses {
+                let tied = try Int.fetchAll(db, sql: """
+                    SELECT verse_id FROM note_entries n
+                    WHERE COALESCE(last_modified, 0) = (SELECT MAX(COALESCE(last_modified, 0))
+                        FROM note_entries WHERE verse_id = n.verse_id)
+                    GROUP BY verse_id HAVING COUNT(*) > 1
+                    """)
+                export.tiedVerses = Set(tied.map { Data(NoteEntry.panelID(moduleId: module.id, verseId: $0).utf8) })
+            }
             try inspectEntries(db, export: &export, root: root, conflict: false)
         }
     }
@@ -1040,7 +1066,9 @@ extension PersonalConversion {
         let conflict: LampSyncConflict.Kind = kind == .notes ? .note : .devotional
         let stashes = try ids("SELECT CAST(id AS BLOB) FROM sync_conflicts WHERE kind = ?", [conflict.rawValue])
         let keys = staged.compactMap(\.cloud).flatMap { $0.keys.map { Data($0.string.utf8) } }
-        result.add(.conflicts, stashes.symmetricDifference(keys).count)
+        let ties = Set(staged.flatMap(\.tiedVerses))
+        let expected = Set(keys)
+        result.add(.conflicts, expected.subtracting(stashes).count + stashes.subtracting(expected).subtracting(ties).count)
     }
 
     // Match by the phone's pending key, even when another held item could
@@ -1177,7 +1205,24 @@ extension PersonalConversion {
                         default: return .id(LampExactID(row["id"]))
                         }
                     }
-                    let old = try Row.fetchCursor(before, sql: sql)
+                    let old: RowCursor
+                    if table == "note_entries", export.mergingVerses {
+                        // Core reads by verse and ID. The newest row wins,
+                        // with the first ID retained on a tie. Compare all
+                        // its authored columns under the destination key.
+                        let columns = try before.columns(in: table).map {
+                            $0.name == "id" ? "? || ':' || verse_id AS id" : $0.name.quotedDatabaseIdentifier
+                        }
+                        old = try Row.fetchCursor(before, sql: """
+                            SELECT \(columns.joined(separator: ",")) FROM (
+                                SELECT *, ROW_NUMBER() OVER (
+                                    PARTITION BY verse_id ORDER BY COALESCE(last_modified, 0) DESC, id
+                                ) AS priority FROM note_entries
+                            ) WHERE priority = 1 ORDER BY id
+                            """, arguments: [export.owner])
+                    } else {
+                        old = try Row.fetchCursor(before, sql: sql)
+                    }
                     let new = try Row.fetchCursor(after, sql: sql)
                     var a = try old.next(), b = try new.next()
                     while a != nil || b != nil {

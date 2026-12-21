@@ -165,6 +165,16 @@ enum LibraryConversionPreflight {
         var missingColumn: String?
         var collisions: [String] = []
         var unexpectedPath: String?
+        var leaveOut: Bool { blockers.contains(.bundledRow) }
+        var needsRawCopy: Bool {
+            blockers.contains {
+                switch $0 {
+                case .invalidID, .pathMismatch, .editableBook, .idCollision, .missingAgeGroups, .duplicateQuestions,
+                     .missingDuration, .missingReadingsJSON, .notRebuildable: true
+                default: false
+                }
+            }
+        }
         var editableBook: Bool { blockers.contains(.editableBook) }
         var notSynced = false
         var noRecord = false
@@ -185,6 +195,7 @@ enum LibraryConversionPreflight {
         let availableBytes: Int64?
         var common: [Blocker]
         var modules: [ModuleCheck] = []
+        var owners: [Row] = []
         var estimatedBytes: Int64 = 0
         var largestBytes: Int64 = 0
 
@@ -302,20 +313,22 @@ enum LibraryConversionPreflight {
     ) throws -> [Report] {
         let selected = kinds.filter { !claimed.contains($0) && (requested == nil || $0 == requested) }
         var installed: [ModuleType: [LampExactID: String]] = [:]
-        for (kind, id, file, _) in try PhonePassLibrary.installedReadOnlyModules(in: database, claims: claimed) where selected.contains(kind) {
-            installed[kind, default: [:]][LampExactID(id)] = file
+        if !inputs.finalMode {
+            for (kind, id, file, _) in try PhonePassLibrary.installedReadOnlyModules(in: database, claims: claimed) where selected.contains(kind) {
+                installed[kind, default: [:]][LampExactID(id)] = file
+            }
         }
         return try database.read { db in
             let rows = try ConversionInventory.registryOwners(in: db)
             let owners = Dictionary(grouping: rows, by: { LampExactID($0["id"]) })
             return try selected.map { kind in
                 var report = Report(kind: kind, availableBytes: availableBytes, common: inputs.common)
+                if inputs.finalMode { report.owners = rows }
                 for row in rows where (row["type"] as String) == kind.rawValue {
                     let id: String = row["id"]
                     let key = LampExactID(id)
                     var module = ModuleCheck(id: id)
-                    // A claim covers the entire kind. Editable books stay in
-                    // the old store until editable modules can move together.
+                    // The phone cannot manage an editable book in the library.
                     if kind == .book {
                         if (row["editable"] as Int? ?? 0) != 0 { module.blockers.append(.editableBook) }
                         if let column = try ModuleRebuild.missingBookColumn(id, in: db, schema: "main") {
@@ -323,9 +336,11 @@ enum LibraryConversionPreflight {
                             module.blockers.append(.notRebuildable)
                         }
                     }
-                    for owner in owners[key] ?? [] {
+                    for owner in owners[key] ?? [] where !inputs.finalMode || !(owner["bundled"] as Bool) {
                         let other: String = owner["type"]
-                        if other != kind.rawValue { module.collisions.append(other) }
+                        if other != kind.rawValue, !inputs.finalMode || ConversionInventory.precedes(other, kind) {
+                            module.collisions.append(other)
+                        }
                     }
                     if !module.collisions.isEmpty { module.blockers.append(.idCollision) }
                     if !LampModuleIdentifier.isValid(id) { module.blockers.append(.invalidID) }
@@ -344,10 +359,15 @@ enum LibraryConversionPreflight {
                         module.missingColumn = column
                         module.blockers.append(.notRebuildable)
                     }
-                    let bytes = try estimate(db, kind: kind, id: id)
+                    let bytes = inputs.finalMode && (row["bundled"] as Bool) ? 0 : try estimate(db, kind: kind, id: id)
                     report.estimatedBytes += bytes
                     report.largestBytes = max(report.largestBytes, bytes)
-                    let file = installed[kind]?[key]
+                    var file = installed[kind]?[key]
+                    if inputs.finalMode {
+                        file = row["file_path"]
+                        if file == "" { file = nil }
+                        if kind == .quiz { file = "\(id).lamp" }
+                    }
                     module.notSynced = file == nil
                     checkPath(kind, file: file, source: inputs.source, records: inputs.records, finalMode: inputs.finalMode, module: &module)
                     if kind == .translation {
@@ -369,7 +389,8 @@ enum LibraryConversionPreflight {
                     }
                     report.modules.append(module)
                 }
-                if let availableBytes, availableBytes < report.neededBytes {
+                if let availableBytes, availableBytes < report.neededBytes,
+                   !inputs.finalMode || report.modules.contains(where: { !$0.leaveOut }) {
                     report.common.append(.lowSpace)
                 }
                 return report
@@ -384,7 +405,10 @@ enum LibraryConversionPreflight {
         let kind = LampSyncContentKind(type)
         let expected = try? LampSyncFolderLayout.modulePath(kind: kind, moduleID: module.id)
         // A skipped row becomes a file at the canonical path after a claim.
-        guard let recorded = file.map({ "\(kind.folder)/\($0)" }) ?? expected else { return }
+        guard let recorded = file.map({ "\(kind.folder)/\($0)" }) ?? expected else {
+            if finalMode, !module.blockers.contains(.invalidID) { module.blockers.append(.invalidID) }
+            return
+        }
         module.path = recorded
         if !LampExactID.same(recorded, expected) {
             module.blockers.append(.pathMismatch)

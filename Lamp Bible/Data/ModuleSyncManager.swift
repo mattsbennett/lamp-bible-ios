@@ -2687,12 +2687,12 @@ class ModuleSyncManager: ObservableObject {
     /// decided against this device's last upload, so bytes that followed
     /// storage order would re-upload the module every pass. Rows are read in
     /// an order that ends on a unique column, as in the other two exports.
-    func exportNoteModuleToSQLite(_ module: Module) throws -> Data {
+    func exportNoteModuleToSQLite(_ module: Module, excluding: Set<LampExactID> = []) throws -> Data {
         let entries = try database.read { db in
             try NoteEntry
-                .filter(Column("module_id") == module.id)
+                .filter(sql: "module_id = CAST(? AS TEXT)", arguments: [Data(module.id.utf8)])
                 .order(Column("id"))
-                .fetchAll(db)
+                .fetchAll(db).filter { !excluding.contains(LampExactID($0.id)) }
         }
         // Written by core, as the Mac writes it, so the same notes are the
         // same file on either device: the reader's collection under its name
@@ -2747,11 +2747,11 @@ class ModuleSyncManager: ObservableObject {
     }
 
     /// Export devotionals module to SQLite+zlib format
-    func exportDevotionalModuleToSQLite(_ module: Module) throws -> Data {
+    func exportDevotionalModuleToSQLite(_ module: Module, excluding: Set<LampExactID> = []) throws -> Data {
         let entries = try database.read { db in
             try DevotionalEntry
-                .filter(Column("module_id") == module.id)
-                .fetchAll(db)
+                .filter(sql: "module_id = CAST(? AS TEXT)", arguments: [Data(module.id.utf8)])
+                .fetchAll(db).filter { !excluding.contains(LampExactID($0.id)) }
         }
         // Written by core, as the Mac writes it: the reader's collection
         // under its name on the server and the collection's own, a module of

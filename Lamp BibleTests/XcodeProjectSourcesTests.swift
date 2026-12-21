@@ -240,7 +240,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
 
     func testNotesStayBehindTheStore() throws {
         let allowed = Set([
-            "ModuleDatabase", "ModuleModels", "ModuleSearch", "LibraryConversion", "PersonalConversionDryRun",
+            "ModuleDatabase", "ModuleModels", "ModuleSearch", "LibraryConversion", "PersonalConversionDryRun", "ConversionInventory",
             "Sync/PersonalConversionPreflight", "Sync/LibraryConversionPreflight", "Sync/LibrarySyncPass",
             "Sync/SyncableEntry", "Sync/SyncTypes",
         ].map { "Lamp Bible/Data/\($0).swift" })
@@ -355,10 +355,14 @@ final class XcodeProjectSourcesTests: XCTestCase {
             // Conversion compares the old rows and archives before the flip.
             case "Lamp Bible/Data/LibraryConversion.swift":
                 try allow("empty")
+            case "Lamp Bible/Data/ConversionInventory.swift":
+                // Set-aside exports copy a module's own old rows.
+                try allow("tables")
             case "Lamp Bible/Data/PersonalConversionDryRun.swift":
+                try allow("inspect", 2)
                 try allow("inspectEntries")
                 try allow("compareCopies")
-                try allow("compareArchive")
+                try allow("compareArchive", 3)
             case "Lamp Bible/Data/Sync/PersonalConversionPreflight.swift":
                 try allow("matchesReadOnlyRows")
                 try allow("notes", 2)

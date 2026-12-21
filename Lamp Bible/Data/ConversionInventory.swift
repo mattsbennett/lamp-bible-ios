@@ -19,16 +19,24 @@ enum ConversionInventory {
             """, arguments: ["id": id])
     }
 
+    // The conversion order breaks ties even if a retry has already
+    // claimed the first holder. Bundled rows live outside this registry.
+    static func precedes(_ other: String, _ kind: ModuleType) -> Bool {
+        let order = LibraryConversionPreflight.kinds + PersonalConversionPreflight.kinds
+        guard let index = order.firstIndex(of: kind) else { return false }
+        return order.prefix(index).contains { $0.rawValue == other }
+    }
+
     static func registryOwners(in db: Database) throws -> [Row] {
         // Even a row the pass skips owns its ID and takes space.
         // GRDB reads TEXT as a C string. Preserve embedded NULs in highlight IDs.
         try Row.fetchAll(db, sql: """
-            SELECT CASE WHEN m.type = 'highlights' THEN CAST(m.id AS BLOB) ELSE m.id END AS id,
+            SELECT CAST(m.id AS BLOB) AS id,
                    m.type, (b.is_editable != 0 OR m.is_editable != 0) AS editable, m.file_path, 0 AS bundled
             FROM modules m LEFT JOIN book_modules b ON b.id = m.id
-            UNION ALL SELECT id, 'translation', 0, NULL, is_bundled != 0 FROM translations
-            UNION ALL SELECT id, 'plan', 0, NULL, 0 FROM plans
-            UNION ALL SELECT id, 'quiz', 0, NULL, 0 FROM quiz_modules
+            UNION ALL SELECT CAST(id AS BLOB), 'translation', 0, file_path, is_bundled != 0 FROM translations
+            UNION ALL SELECT CAST(id AS BLOB), 'plan', 0, file_path, 0 FROM plans
+            UNION ALL SELECT CAST(id AS BLOB), 'quiz', 0, NULL, 0 FROM quiz_modules
             ORDER BY id, type
             """)
     }
@@ -231,6 +239,178 @@ enum ConversionInventory {
                       try PlanDay.fetchCount(db) == days else { throw LibraryConversion.Failure.counts }
             }
         default: throw LibraryConversion.Failure.unsupported
+        }
+    }
+}
+
+extension ConversionInventory {
+    // The same predicates select the source fingerprint, the copy, and the
+    // rows rechecked in the claim transaction. Never decode a damaged model.
+    struct Selection: Codable {
+        let kind: ModuleType
+        let id: String
+        var item: String?
+        var conflict: String?
+        var verseID: Int?
+        var whole: Bool { item == nil && conflict == nil }
+
+        struct Stamp: Codable, Equatable {
+            let counts: [String: Int]
+            let fingerprint: String
+        }
+
+        private var arguments: StatementArguments {
+            ["owner": Data(id.utf8), "item": Data((item ?? conflict ?? "").utf8), "type": kind.rawValue]
+        }
+
+        private var tables: [(String, String)] {
+            let owner = "CAST(:owner AS TEXT)"
+            let key = "CAST(:item AS TEXT)"
+            let header = "id = \(owner)"
+            let child = "module_id = \(owner)"
+            let module = ("modules", "\(header) AND type = :type")
+            let pending = "\(child) AND type = :type"
+            if conflict != nil { return [("sync_pending_module_conflicts", "\(pending) AND entry_key = \(key)")] }
+            switch kind {
+            case .translation:
+                return [("translations", header)] + ["translation_books", "translation_verses", "translation_headings"]
+                    .map { ($0, "translation_id = \(owner)") }
+            case .book:
+                return [module, ("book_modules", header), ("book_sections", child)]
+            case .dictionary:
+                return [module, ("dictionary_entries", child), ("dictionary_articles", child)]
+            case .commentary:
+                return [module, ("commentary_series", header), ("commentary_books", child),
+                        ("commentary_units", child), ("commentary_front_matter", child)]
+            case .quiz:
+                return [("quiz_modules", header), ("quiz_questions", "quiz_module_id = \(owner)")]
+            case .plan:
+                return [("plans", header), ("plan_days", "plan_id = \(owner)")]
+            case .highlights:
+                let sets = "SELECT id FROM highlight_sets WHERE \(child)"
+                let ledger = """
+                    (kind = 'highlightSet' AND item_key IN (\(sets))) OR
+                    (kind IN ('highlight', 'highlightTheme') AND EXISTS (
+                      SELECT 1 FROM highlight_sets s WHERE s.module_id = \(owner)
+                      AND substr(item_key, 1, length(s.id) + 1) = s.id || char(31)))
+                    """
+                return [module, ("highlight_sets", child), ("highlights", "set_id IN (\(sets))"),
+                        ("highlight_themes", "set_id IN (\(sets))"), ("personal_sync_ledger", ledger)]
+            case .notes, .devotional:
+                let entries = kind == .notes ? "note_entries" : "devotional_entries"
+                let selected = whole ? child : "\(child) AND id = \(key)"
+                let entryKey = kind == .notes ? "CAST(verse_id AS TEXT)" : "id"
+                let conflicts = whole ? pending : "\(pending) AND entry_key IN (SELECT \(entryKey) FROM \(entries) WHERE \(selected))"
+                let ledgerKind = kind == .notes ? "note" : "devotional"
+                var result = whole ? [module] : []
+                result.append((entries, selected))
+                if kind == .devotional {
+                    result.append(("devotional_media", whole ? child : "\(child) AND devotional_id = \(key)"))
+                }
+                result.append(("sync_pending_module_conflicts", conflicts))
+                result.append(("personal_sync_ledger", "kind = '\(ledgerKind)' AND item_key IN (SELECT id FROM \(entries) WHERE \(selected))"))
+                return result
+            }
+        }
+
+        func stamp(in db: Database, exported: Bool = false) throws -> Stamp {
+            var hash = SHA256()
+            var counts: [String: Int] = [:]
+            for (table, predicate) in tables {
+                // Include SQLite storage classes, embedded NULs and binary conflict payloads.
+                let columns = try db.columns(in: table).map { column -> String in
+                    let name = column.name.quotedDatabaseIdentifier
+                    hash.update(data: Data((column.name + "\0").utf8))
+                    return "typeof(\(name)), CASE typeof(\(name)) WHEN 'real' THEN printf('%!.26g', \(name)) ELSE hex(\(name)) END"
+                }
+                hash.update(data: Data((table + "\0").utf8))
+                let rows = try String.fetchCursor(db, sql: """
+                    SELECT json_array(\(columns.joined(separator: ","))) FROM \(table)
+                    WHERE \(exported ? "1" : predicate) ORDER BY rowid
+                    """, arguments: exported ? [] : arguments)
+                var count = 0
+                while let row = try rows.next() {
+                    try Task.checkCancellation()
+                    hash.update(data: Data(row.utf8))
+                    count += 1
+                }
+                counts[table] = count
+            }
+            return Stamp(counts: counts, fingerprint: Data(hash.finalize()).base64EncodedString())
+        }
+
+        func copy(from source: URL, to destination: URL, expected: Stamp) throws {
+            let queue = try DatabaseQueue(path: destination.path)
+            try queue.writeWithoutTransaction { db in
+                try db.execute(sql: "PRAGMA main.journal_mode = DELETE")
+                let uri = URL(fileURLWithPath: source.path).absoluteString + "?mode=ro"
+                try db.execute(sql: "ATTACH DATABASE ? AS phone", arguments: [uri])
+                try db.inTransaction(.deferred) {
+                    for (table, predicate) in tables {
+                        try Task.checkCancellation()
+                        try db.execute(sql: """
+                            CREATE TABLE main.\(table) AS SELECT * FROM phone.\(table)
+                            WHERE \(predicate) ORDER BY rowid
+                            """, arguments: arguments)
+                    }
+                    return .commit
+                }
+                try db.execute(sql: "DETACH DATABASE phone")
+                guard try stamp(in: db, exported: true) == expected else { throw LibraryConversion.Failure.counts }
+            }
+            try queue.close()
+        }
+
+        func ledgerKeys(in db: Database) throws -> Set<PersonalConversion.Key> {
+            guard let (_, predicate) = tables.first(where: { $0.0 == "personal_sync_ledger" }) else { return [] }
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT kind, CAST(item_key AS BLOB) AS item_key FROM personal_sync_ledger WHERE \(predicate)
+                """, arguments: arguments)
+            return Set(try rows.map { row in
+                guard let kind = LampPersonalItemKind(rawValue: row["kind"]) else { throw PersonalConversion.Failure.invalidLedger }
+                return PersonalConversion.Key(kind, row["item_key"])
+            })
+        }
+
+        func name(in db: Database) throws -> String {
+            let (table, predicate) = tables[0]
+            let column = conflict != nil ? nil : item != nil ? "title" : "name"
+            if let column, let name = try String.fetchOne(db, sql: "SELECT \(column) FROM \(table) WHERE \(predicate)",
+                                                         arguments: arguments), !name.isEmpty { return name }
+            return item ?? conflict ?? id
+        }
+
+        // A legacy note ID need not contain its verse. Resolve it from
+        // the same rows that supply the receipt, before copying pictures.
+        mutating func resolveVerse(in db: Database) throws {
+            guard kind == .notes, item != nil else { return }
+            let (table, predicate) = tables[0]
+            guard let verse = try Int.fetchOne(db, sql: "SELECT verse_id FROM \(table) WHERE \(predicate)",
+                                               arguments: arguments) else { throw LibraryConversion.Failure.changed }
+            verseID = verse
+        }
+
+        func pictures(in documents: URL) -> URL? {
+            guard conflict == nil, Self.component(id) else { return nil }
+            let cache = ModuleMediaStorage(documentsURL: documents)
+            switch kind {
+            case .book: return cache.bookFolders(for: id).read.first
+            case .dictionary: return cache.dictionaryFolders(for: id, among: []).read.first
+            case .commentary: return cache.commentaryFolders(for: id, among: []).read.first
+            case .notes, .devotional:
+                let directory = kind == .notes ? LampSyncFolderLayout.noteMediaDirectory : LampSyncFolderLayout.devotionalMediaDirectory
+                let module = documents.appendingPathComponent(directory).appendingPathComponent(id)
+                guard let item else { return module }
+                if kind == .notes {
+                    return verseID.map { NoteMedia.folder(moduleId: id, verseId: $0, documents: documents) }
+                }
+                return Self.component(item) ? module.appendingPathComponent(item) : nil
+            default: return nil
+            }
+        }
+
+        static func component(_ value: String) -> Bool {
+            !value.isEmpty && value != "." && value != ".." && !value.utf8.contains { $0 == 47 || $0 == 92 || $0 == 0 }
         }
     }
 }
