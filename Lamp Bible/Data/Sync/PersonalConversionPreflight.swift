@@ -194,12 +194,8 @@ enum PersonalConversionPreflight {
                         || (kind == .devotional && editable && id == WritingCollection.id)
                     var module = Module(id: id, role: collection ? .collection : editable ? .editable : .readOnly)
                     if old { module.add(.oldCollection) }
-                    // Core checks these additional names when creating an editable
-                    // module (LampLibrary.checkModuleID), after the portable ID check.
-                    let reserved = ["notes", "writing", "devotionals", "bible-notes"] + LampPersonalModule.allCases.map(\.id)
                     let cannotCreate = inputs.finalMode && module.role == .editable && (
-                        id.utf8.count > 255 - "module-".utf8.count ||
-                        reserved.map(LampBookMediaFiles.fileSystemKey).contains(LampBookMediaFiles.fileSystemKey(id))
+                        !LampLibrary.fitsModuleCreationLength(id) || LampLibrary.isReservedForModuleCreation(id)
                     )
                     if !LampModuleIdentifier.isValid(id) || cannotCreate { module.add(.invalidID) }
                     if owners[key, default: []].count > 1,

@@ -2156,9 +2156,7 @@ class ModuleSyncManager: ObservableObject {
     /// spellings here so an equal-time match keeps the exact local row.
     static func sameDevotionalContent(_ local: DevotionalEntry, _ cloud: DevotionalEntry) -> Bool {
         func storedTags(_ tags: String?) -> [String] {
-            (tags ?? "").split(separator: ",")
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
+            LampDevotional.storedTags((tags ?? "").split(separator: ",").map(String.init))
         }
         // The library has no separate series ID. It writes the name in
         // both columns. A distinct ID on the phone still matters.
@@ -2184,13 +2182,10 @@ class ModuleSyncManager: ObservableObject {
             }
             return false
         }
-        // Conversion supplies "Untitled" for a blank title. Only accept it
-        // at an equal second, since a real edit advances lastModified.
-        func suppliesTitle(_ original: String, _ exported: String) -> Bool {
-            exported == "Untitled" && original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
+        // A save can supply a title for a blank. A real edit advances lastModified.
         let sameTitle = sameWritingField(local.title, cloud.title)
-            || (sameSecond && (suppliesTitle(local.title, cloud.title) || suppliesTitle(cloud.title, local.title)))
+            || (sameSecond && (LampExactID.same(LampDevotional.storedTitle(local.title), cloud.title)
+                || LampExactID.same(local.title, LampDevotional.storedTitle(cloud.title))))
         return sameTitle
             && sameWritingField(local.subtitle, cloud.subtitle)
             && sameWritingField(local.author, cloud.author)

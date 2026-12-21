@@ -1137,16 +1137,17 @@ struct LibraryConversion {
         }
     }
 
-    private static func permanentShape(_ error: Error) -> Bool {
+    private static func installFailure(_ error: Error) -> LampSyncLibraryPass.InstallFailure {
         switch error {
-        case is Refusal, is LampZlib.DecompressionError, ModuleRebuild.Failure.notRebuildable,
-             LampLibraryError.unsafeModuleIdentifier, LampLibraryError.reservedModuleIdentifier,
-             LampLibraryError.unsupportedModuleSchema, LampLibraryError.missingModuleMetadata,
-             LampLibraryError.decompressionFailed, LampLibraryError.moduleTooLarge, LampLibraryError.integrityCheckFailed,
-             LampLibraryError.invalidModuleMedia, is LampPortableModuleInspector.InspectionError:
-            true
-        default: false
+        case is Refusal, ModuleRebuild.Failure.notRebuildable: .refusal
+        // The phone decompresses the download before core sees it.
+        case is LampZlib.DecompressionError: .suspectedDamage
+        default: LampSyncLibraryPass.classifyInstallFailure(error)
         }
+    }
+
+    private static func permanentShape(_ error: Error) -> Bool {
+        installFailure(error) != .retryable
     }
 
     // Include installation, the digest and the durable staging note in one
@@ -1422,15 +1423,6 @@ private extension LibraryConversion {
         }
     }
 
-    private static func downloadDamage(_ error: Error) -> Bool {
-        switch error {
-        case is LampZlib.DecompressionError, LampLibraryError.decompressionFailed,
-             LampLibraryError.integrityCheckFailed, LampPortableModuleInspector.InspectionError.invalidArchive:
-            true
-        default: false
-        }
-    }
-
     // A read-only personal file must survive adoption as an installed archive.
     // The pass writer cannot reproduce it, even when every row matches.
     private func fetchReadOnlyModule(
@@ -1462,7 +1454,7 @@ private extension LibraryConversion {
                     guard LampSyncEditableModules.moduleFileReadOnly(isEditable: flag) else { throw Refusal.identity }
                 }
             } catch {
-                if finalMode && Self.downloadDamage(error) { throw error }
+                if finalMode && Self.installFailure(error) == .suspectedDamage { throw error }
                 throw inspectionFailure(error)
             }
             let matches = try move.readOnly(scratch) { db in
@@ -1763,7 +1755,7 @@ private extension LibraryConversion {
                     try reject(.readOnlyNoServerCopy, at: index)
                 } catch where finalMode && Self.permanentShape(error) {
                     try checkCancellation(error)
-                    if Self.downloadDamage(error) {
+                    if Self.installFailure(error) == .suspectedDamage {
                         try unconfirmed(index)
                     } else {
                         try omit(index, exportCopy: true)

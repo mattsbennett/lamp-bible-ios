@@ -27551,6 +27551,19 @@ final class CollectionMatrixTests: XCTestCase {
         }
     }
 
+    func testFinalPreflightRejectsFoldedReservedCreationID() async throws {
+        let id = "BiBlE-NoTeS"
+        let store = try fixture(.notes, id)
+        try await store.phone.load()
+        for final in [false, true] {
+            let inputs = try LibraryConversionPreflight.Inputs(store, source: nil, finalMode: final)
+            let scan = try XCTUnwrap(Scan.read(store, inputs: inputs, kind: .notes).first)
+            let module = try XCTUnwrap(scan.modules.first { $0.id == id })
+            XCTAssertEqual(module.role, .editable)
+            XCTAssertEqual(module.counts[.invalidID, default: 0], final ? 1 : 0)
+        }
+    }
+
     func testPendingRevision() async throws {
         let store = try fixture(.notes, "notes")
         try store.write { try note("Pending").insert($0) }
@@ -27786,6 +27799,43 @@ extension FinalConversionTests {
             let files = try await f.library.installedModuleFiles()
             XCTAssertEqual(try Data(contentsOf: XCTUnwrap(files.first { $0.module.id == "class" }).fileURL), bytes)
         }
+    }
+
+    func testFetchedKindConflictSetsAsideReadOnlyNotesAndClaimsKind() async throws {
+        let f = try await fixture()
+        let path = "Notes/class.lamp"
+        let bytes = try await Task.detached { [store = f.store] in
+            try store.saveModule(Module(id: "class", type: .notes, name: "Class",
+                                        filePath: "class.lamp", isEditable: false))
+            let verse = UserModulesFixture.verse
+            try store.write { db in
+                try NoteEntry(id: NoteEntry.panelID(moduleId: "class", verseId: verse), moduleId: "class",
+                              verseId: verse, content: "Opening words.", lastModified: 1_730_000_000).insert(db)
+            }
+            return try UserModulesFixture.readOnlyNotes()
+        }.value
+        let revision = await f.server.seed(path, bytes)
+        try await f.agree(path, revision: revision)
+        let manifest = try LampSyncLibraryManifest().recordingWrite(path, revision: revision, replacing: nil, at: when)
+        var job = f.job
+        job.kinds = [.notes]
+        var attempted = false
+        job.hook = { step in
+            if step == .beforeInstall("class") {
+                attempted = true
+                throw LampLibraryError.moduleKindConflict(id: "class", installed: .book, incoming: .notes)
+            }
+        }
+        let pause = await job.run(.init(source: source, storage: LibraryServerStorage(server: f.server), manifest: manifest))
+        XCTAssertTrue(attempted)
+        XCTAssertNil(pause)
+        XCTAssertTrue(f.store.isClaimed(.notes))
+        let state = try LibraryExceptions.load(f.suite.defaults)
+        XCTAssertEqual(state.withheld, [.init(source: source, path: path, revision: revision)])
+        let item = try XCTUnwrap(state.items.first)
+        let copy = try f.store.setAsideParent().appendingPathComponent("Not moved/notes")
+            .appendingPathComponent(item.folder).appendingPathComponent("class.lamp")
+        XCTAssertTrue(try LampZlib.decompress(Data(contentsOf: copy)).starts(with: Data("SQLite format 3".utf8)))
     }
 
     func testReadOnlyIdentityRefusalHoldsManifestRevision() async throws {
