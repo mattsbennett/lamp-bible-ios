@@ -1,12 +1,19 @@
 import XCTest
 
+// The app launches outside the XCTest host and shares the simulator's container.
+private func lampApplication() -> XCUIApplication {
+    let app = XCUIApplication()
+    app.launchEnvironment["LAMP_UI_TEST"] = "1"
+    return app
+}
+
 final class Lamp_BibleUITests: XCTestCase {
     override func setUpWithError() throws {
         continueAfterFailure = false
     }
 
     func testLaunchOffersNavigationAndCanOpenSettings() {
-        let app = XCUIApplication()
+        let app = lampApplication()
         app.launch()
         let settings = app.buttons["Settings"]
         XCTAssertTrue(settings.waitForExistence(timeout: 15))
@@ -29,7 +36,7 @@ final class Lamp_BibleUITests: XCTestCase {
     }
 
     func testStudyHeaderChoosesAndPinsAnEntryBesideTheReader() {
-        let app = XCUIApplication()
+        let app = lampApplication()
         app.launchArguments += ["-library.showUpgradeNote", "NO", "-notesPanelVisible", "YES"]
         app.launch()
         XCTAssertTrue(app.buttons["Read"].firstMatch.waitForExistence(timeout: 30))
@@ -375,7 +382,7 @@ final class Lamp_BibleUITests: XCTestCase {
     }
 
     private func launchOnToday() -> XCUIApplication {
-        let app = XCUIApplication()
+        let app = lampApplication()
         app.launchArguments += ["-library.showUpgradeNote", "NO"]
         app.launch()
         XCTAssertTrue(app.buttons["Read"].waitForExistence(timeout: 30))
@@ -399,7 +406,7 @@ final class Lamp_BibleUITests: XCTestCase {
 #if DEBUG && targetEnvironment(simulator)
 @MainActor
 struct StudyReaderUI {
-    let app = XCUIApplication()
+    let app = lampApplication()
     var pin: XCUIElement { app.buttons["lamp.study.pin"].firstMatch }
     var open: XCUIElement { app.buttons["lamp.study.open"].firstMatch }
     var pinned: XCUIElement { app.buttons["lamp.study.pinned"].firstMatch }

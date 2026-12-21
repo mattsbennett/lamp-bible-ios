@@ -24075,6 +24075,30 @@ final class LibraryPassControllerTests: XCTestCase {
         return f
     }
 
+    func testMoveLaunchSkipsIncompleteConversionWithoutWaitingOrFlagging() async throws {
+        let f = try await fixture(core: false)
+        let store = f.store
+        let user = try await Task.detached {
+            try store.write { try $0.execute(sql: "DELETE FROM library_claims WHERE kind = 'devotional'") }
+            try store.loadLibraryClaims()
+            let user = store.userDatabase
+            try user.saveSyncSettings(SyncSettings(backend: .icloudDrive))
+            return user
+        }.value
+        XCTAssertFalse(store.isClaimed(.devotional))
+        let checks = SyncCoordinator(database: store, userDatabase: user, defaults: f.suite.defaults)
+        await checks.launchTask?.value
+        let active = try XCTUnwrap(LibraryConversionPreflight.librarySource(for: checks.settings))
+        let manager = ModuleSyncManager.forPass(in: store)
+        await manager.initialConflictLoad?.value
+        let pending = await LibraryRecordsMove.atLaunch(manager: manager, checks: checks, listing: {
+            XCTFail("An incomplete conversion should skip listing")
+        }, sleep: { _ in XCTFail("An incomplete conversion should skip the timer") }, schedule: {})
+        XCTAssertNil(pending)
+        await pending?.value
+        XCTAssertNil(checks.uncheckedLibraries[active])
+    }
+
     func testMoveLaunchSkipsClaimedAndLetsSlowMoveFinishAfterTimeout() async throws {
         for resolve in [false, true] {
             let f = try await fixture(core: false)
@@ -24180,6 +24204,10 @@ final class LibraryPassControllerTests: XCTestCase {
         }.value
     }
 
+    func testRecordsMoveStaysOffInXCTestHost() {
+        XCTAssertFalse(LibraryRecordsMove.enabled)
+    }
+
     func testMoveLogsCommitDuration() async throws {
         let f = try await fixture(core: false)
         var lines: [String] = []
@@ -24250,9 +24278,17 @@ final class LibraryPassControllerTests: XCTestCase {
             }
             return try [source, other].map { try store.libraryRecords(source: $0).sources[$0]?.files }
         }.value
-        try await attemptRecordsMove(store, source: source, suite: f.suite)
+        let roots = PhoneRoots(documents: store.documentsURL, library: nil)
+        XCTAssertTrue(try roots.documentStore.write(draft, writingID: "w", name: documentName, replacing: nil))
+        try roots.reviewStore.save(LampWritingReview(writingID: "w").markingAssistantChange(from: "One", to: "One more"))
+        try roots.reviewStore.save(LampWritingReview(writingID: "w", document: documentName))
+        var lines: [String] = []
+        try await attemptRecordsMove(store, source: source, suite: f.suite, log: { lines.append($0) })
         XCTAssertTrue(store.isSyncClaimed)
         let file = try await Task.detached { try store.fileRecords() }.value
+        XCTAssertTrue(lines.contains("LIBRARY MOVE sync sources=2 pictures=0 reviewFiles=2 reviewMarks=1 documents=1"))
+        XCTAssertTrue(lines.contains("LIBRARY MOVE sync active[records=2]"))
+        XCTAssertTrue(lines.contains("LIBRARY MOVE sync source1[records=2]"))
         XCTAssertEqual(Set(file.sources.keys), [source, other])
         XCTAssertEqual([source, other].map { file.sources[$0]?.files }, expected)
         XCTAssertEqual(file.record(notes, in: other)?.pendingRevision, "pending")

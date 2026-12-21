@@ -605,12 +605,29 @@ final class XcodeProjectSourcesTests: XCTestCase {
         XCTAssertEqual(enabled.trimmingCharacters(in: .whitespaces), "productionKinds(in: ProcessInfo.processInfo.environment)")
     }
 
-    func testSyncRecordsMoveIsOffInProduction() throws {
+    func testEveryUITestAppUsesTheLaunchEnvironment() throws {
+        var constructors = 0
+        for file in try swiftFiles(under: "Lamp BibleUITests") {
+            let source = try String(contentsOf: file, encoding: .utf8)
+            let code = try strippingTrivia(source).filter { !$0.isWhitespace }
+            constructors += code.components(separatedBy: "XCUIApplication()").count - 1
+            if code.contains("XCUIApplication()") {
+                let helper = try strippingTrivia(source, keepingStrings: true).filter { !$0.isWhitespace }
+                XCTAssertTrue(helper.contains(
+                    #"funclampApplication()->XCUIApplication{letapp=XCUIApplication()app.launchEnvironment["LAMP_UI_TEST"]="1"returnapp}"#
+                ), file.lastPathComponent)
+            }
+        }
+        XCTAssertEqual(constructors, 1, "Use lampApplication() so the app skips the records move")
+    }
+
+    func testSyncRecordsMoveIsEnabledOnlyOutsideXCTest() throws {
         let data = repositoryRoot.appendingPathComponent("Lamp Bible/Data")
         let file = data.appendingPathComponent("Sync/LibraryRecordsMove.swift")
-        let code = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
+        let code = try strippingTrivia(String(contentsOf: file, encoding: .utf8), keepingStrings: true)
         let enabled = try capture(#"\bstatic\s+let\s+enabled\s*=\s*([^\n]*)"#, in: code)
-        XCTAssertEqual(enabled.map { $0[1].trimmingCharacters(in: .whitespaces) }, ["false"])
+        XCTAssertEqual(enabled.map { $0[1].trimmingCharacters(in: .whitespaces) },
+                       [#"["XCTestConfigurationFilePath", "LAMP_UI_TEST"].allSatisfy { ProcessInfo.processInfo.environment[$0] == nil }"#])
         func compact(_ name: String) throws -> String {
             let url = repositoryRoot.appendingPathComponent("Lamp Bible/" + name)
             return try strippingTrivia(String(contentsOf: url, encoding: .utf8)).filter { !$0.isWhitespace }

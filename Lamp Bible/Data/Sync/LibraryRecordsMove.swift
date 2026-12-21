@@ -4,7 +4,8 @@ import LampCore
 import LampModuleKit
 
 enum LibraryRecordsMove {
-    static let enabled = false
+    // Hosted and UI tests share the app container, so only their fixtures may move.
+    static let enabled = ["XCTestConfigurationFilePath", "LAMP_UI_TEST"].allSatisfy { ProcessInfo.processInfo.environment[$0] == nil }
 
     // MARK: - Read-only launch diagnostic
 
@@ -246,7 +247,11 @@ enum LibraryRecordsMove {
         sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         schedule: @escaping @MainActor () -> Void
     ) async -> Task<Void, Never>? {
-        guard !manager.database.isSyncClaimed else { return nil }
+        let store = manager.database
+        guard !store.isSyncClaimed else { return nil }
+        // A partial conversion is normal and needs no sync warning.
+        let claims = await Task.detached { store.claimedKinds }.value
+        guard claims.isSuperset(of: ModuleType.allCases) else { return nil }
         let start = DispatchTime.now().uptimeNanoseconds
         func elapsedMS() -> UInt64 { (DispatchTime.now().uptimeNanoseconds - start) / 1_000_000 }
         let task = Task {
@@ -295,9 +300,10 @@ enum LibraryRecordsMove {
         let store = manager.database
         guard manager.isSyncing, enabled || !store.isAppDatabase else { return }
         do {
-            try await move(store, source: source, after: after) { milliseconds in
+            try await move(store, source: source, after: after) { milliseconds, inventory in
                 checks.recordsMoveCommitted()
                 log("LIBRARY MOVE sync commit ms=\(milliseconds)")
+                for line in inventory { log("LIBRARY MOVE sync " + line) }
             }
         } catch {
             let reason = (error as? Stop)?.rawValue ?? PhoneLibrary.errorCase(error)
@@ -315,7 +321,7 @@ enum LibraryRecordsMove {
 
     @concurrent private static func move(
         _ store: ModuleDatabase, source: String?, after: @Sendable (Step) throws -> Void,
-        committed: @MainActor (UInt64) -> Void
+        committed: @MainActor (UInt64, [String]) -> Void
     ) async throws {
         let root = store.phone.library.rootURL
         let staging = root.appendingPathComponent(".lamp-sync-staged", isDirectory: true)
@@ -332,7 +338,9 @@ enum LibraryRecordsMove {
             let new = PhoneRoots(documents: store.documentsURL, library: root)
             var copies = [Copy]()
             try collect(old.reviewStore.directoryURL, into: new.reviewStore.directoryURL, copies: &copies)
+            let reviewFiles = copies.count
             try collect(old.documentStore.rootURL, into: new.documentStore.rootURL, copies: &copies)
+            let documents = copies.count - reviewFiles
             let paths = snapshot.records.sources.values.flatMap { $0.files.keys }
             _ = try pictures(store, phone: store.phone, paths: paths) {
                 copies.append(Copy(from: $0, to: $1))
@@ -355,12 +363,23 @@ enum LibraryRecordsMove {
             }
             try records.save(toLibraryAt: root)
             try after(.recordsWritten)
+            let pictures = copies.count - reviewFiles - documents
+            let marks = (try? markCount(in: new.reviewStore)).map(String.init) ?? "unknown"
+            var inventory = ["sources=\(records.sources.count) pictures=\(pictures)"
+                + " reviewFiles=\(reviewFiles) reviewMarks=\(marks) documents=\(documents)"]
+            // Match preflight's anonymous labels because source keys contain account details.
+            let sources = records.sources.sorted { LampExactID($0.key) < LampExactID($1.key) }
+            for (index, entry) in sources.enumerated() {
+                let name = LampExactID.same(entry.key, source) ? "active" : "source\(index + 1)"
+                inventory.append("\(name)[records=\(entry.value.files.count)]")
+            }
+
             let milliseconds = try store.claimSync(generation: generation) { db in
                 try Task.checkCancellation()
                 try check(db, source: source, documents: store.documentsURL)
                 guard try Snapshot.rows(in: db) == snapshot.rows else { throw Stop.changed }
             }
-            await committed(milliseconds)
+            await committed(milliseconds, inventory)
             try after(.claimed)
         }
         // The marker is repairable. Only SQLite selects the pass.
@@ -369,6 +388,15 @@ enum LibraryRecordsMove {
         removeStaging(in: root)
         _ = store.roots
         try after(.resolved)
+    }
+
+    private static func markCount(in store: LampWritingReviewStore) throws -> Int {
+        try store.reviewed().reduce(0) { count, target in
+            guard let review = try store.review(writingID: target.writingID, documentKey: target.documentKey) else {
+                throw Stop.changed
+            }
+            return count + review.marks.count
+        }
     }
 
     private static func scratchFile(in root: URL) -> URL {
