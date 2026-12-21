@@ -658,9 +658,10 @@ class SyncCoordinator: ObservableObject {
         checkDefaults.set(Array(pendingMoves), forKey: Self.pendingMovesKey)
     }
 
-    func recordsMoveCommitted() {
+    func recordsMoveCommitted() async {
         pendingMoves.removeAll()
         checkDefaults.removeObject(forKey: Self.pendingMovesKey)
+        await ClaimedPassTally.atClaim(database, defaults: checkDefaults)
     }
 
     private static let missingModulesKey = "LibrarySync.missingModules.v1"

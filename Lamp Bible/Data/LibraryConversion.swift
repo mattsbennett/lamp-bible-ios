@@ -44,6 +44,7 @@ struct LibraryConversion {
             }
         }
         LibraryRecordsMove.schedule()
+        await ClaimedPassTally.atLaunch(live.database)
     }
 
     // Older editors copied the bundle into Documents for file access.

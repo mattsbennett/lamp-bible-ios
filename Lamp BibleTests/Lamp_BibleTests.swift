@@ -23982,6 +23982,16 @@ final class LibraryPassControllerTests: XCTestCase {
                               support: store.documentsURL.appendingPathComponent("Support"), kinds: ModuleType.allCases)
         }
 
+        func tally() throws -> ClaimedPassTally {
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite.name))
+            let data = try XCTUnwrap(defaults.data(forKey: "LibrarySync.claimedPasses.v1"))
+            return try JSONDecoder().decode(ClaimedPassTally.self, from: data)
+        }
+
+        func watch() async {
+            await ClaimedPassTally.atLaunch(store, defaults: suite.defaults)
+        }
+
         @discardableResult
         func run() async throws -> LibrarySyncPass.Report {
             guard case .synced(let revision, let report) = try await pass.runIfMigrated(conversion: conversion) else {
@@ -24041,7 +24051,8 @@ final class LibraryPassControllerTests: XCTestCase {
 
     private func reopen(_ f: Fixture) async throws -> Fixture {
         let url = f.store.fileURL
-        let store = try await Task.detached { try ModuleDatabase(at: url) }.value
+        let defaults = f.suite.defaults
+        let store = try await Task.detached { try ModuleDatabase(at: url, repairDefaults: defaults) }.value
         try await store.phone.load()
         return session(store, server: f.server, suite: f.suite, at: f.pass.source)
     }
@@ -24073,6 +24084,425 @@ final class LibraryPassControllerTests: XCTestCase {
         await checks.launchTask?.value
         f.pass.coordinator = checks
         return f
+    }
+
+    func testClaimedTallyKeepsOneMissingLineWithoutMovement() async throws {
+        let f = try await fixture()
+        try await f.library.setPersonalVerseNote(reference: 1_001_001, content: "Held")
+        _ = try await f.pass.run()
+        try await f.server.delete(notes, condition: .unconditional)
+        for _ in 0..<10 {
+            let report = try await f.run()
+            XCTAssertEqual(report.missing, [notes: .notOnServer])
+        }
+        let tally = try f.tally()
+        XCTAssertEqual(tally.succeeded, 10)
+        XCTAssertEqual(tally.moved, 0)
+        XCTAssertEqual(tally.recent.map(\.line), ["missing 1: " + notes])
+    }
+
+    func testClaimedTallyKeepsTripwiresOnCancellation() async throws {
+        let f = try await fixture()
+        guard case .synced(_, var report) = try await f.pass.run() else { return XCTFail("Expected a pass") }
+        report.fetchedAgain = [notes]
+        report.deletionsNotCarriedOut = ["one", "two"]
+        let attempt = ClaimedPassTally.Attempt()
+        attempt.report = report
+        let task = Task { @MainActor in await attempt.finish(f.pass, error: CancellationError()) }
+        task.cancel()
+        await task.value
+        let tally = try f.tally()
+        XCTAssertEqual(tally.cancelled, 1)
+        XCTAssertEqual(tally.passes, 0)
+        XCTAssertEqual(tally.succeeded, 0)
+        XCTAssertEqual(tally.fetchedAgain, 1)
+        XCTAssertEqual(tally.notCarriedOut, 2)
+    }
+
+    func testClaimedTallyHasFingerprintImmediatelyAfterMove() async throws {
+        let f = try await fixture()
+        let store = f.store
+        let digest = try await Task.detached { try store.frozenTablesFingerprint() }.value
+        XCTAssertEqual(try f.tally().fingerprint, digest)
+    }
+
+    func testClaimedTallyCountsQuietAndSentAcrossPassValues() async throws {
+        let f = try await fixture()
+        _ = try await f.pass.run()
+        try await f.quiet()
+        let first = try f.tally()
+        XCTAssertEqual(first.passes, 1)
+        XCTAssertEqual(first.quiet, 1)
+        XCTAssertEqual(first.succeeded, 1)
+        XCTAssertEqual(first.moved, 0)
+        XCTAssertEqual(first.lastOutcome, .ok)
+        XCTAssertNotNil(first.lastAt)
+        XCTAssertTrue(first.recent.isEmpty)
+        let next = try await reopen(f)
+        try await next.library.setPersonalVerseNote(reference: 1_001_001, content: "New")
+        let sent = try await next.run()
+        XCTAssertEqual(sent.sent, [notes])
+        let tally = try next.tally()
+        XCTAssertEqual(tally.since, first.since)
+        XCTAssertEqual(tally.passes, 2)
+        XCTAssertEqual(tally.succeeded, 2)
+        XCTAssertEqual(tally.moved, 1)
+        XCTAssertEqual(tally.lastOutcome, .ok)
+        XCTAssertEqual(tally.lastAt, tally.recent.last?.time)
+        XCTAssertEqual(tally.quiet, 1)
+        XCTAssertEqual(tally.sent, 1)
+        XCTAssertEqual(tally.failed, 0)
+        XCTAssertEqual(tally.recent.map(\.line), [sent.line])
+    }
+
+    func testClaimedTallySkipsUnclaimedPass() async throws {
+        let f = try await fixture(core: false)
+        try await f.run()
+        await f.watch()
+        XCTAssertNil(f.suite.defaults.object(forKey: ClaimedPassTally.key))
+    }
+
+    func testClaimedTallyUpgradesOlderCountsAndFlags() async throws {
+        let f = try await fixture()
+        _ = try await f.pass.run()
+        let older: [String: Any] = [
+            "since": 42, "passes": 53, "quiet": 41, "failed": 3, "sent": 17,
+            "claimsRestored": true, "tablesChanged": true,
+            "recent": [["time": 43, "line": "sent 1: old"]]
+        ]
+        f.suite.defaults.set(try JSONSerialization.data(withJSONObject: older), forKey: ClaimedPassTally.key)
+        let old = try f.tally()
+        XCTAssertEqual(old.succeeded, 0)
+        XCTAssertEqual(old.moved, 0)
+        XCTAssertEqual(old.cancelled, 0)
+        XCTAssertNil(old.lastOutcome)
+        XCTAssertNil(old.lastAt)
+        XCTAssertFalse(old.markerRepairFailed)
+        try await f.quiet()
+        let tally = try f.tally()
+        XCTAssertEqual(tally.since, Date(timeIntervalSinceReferenceDate: 42))
+        XCTAssertEqual(tally.passes, 54)
+        XCTAssertEqual(tally.quiet, 42)
+        XCTAssertEqual(tally.failed, 3)
+        XCTAssertEqual(tally.sent, 17)
+        XCTAssertEqual(tally.succeeded, 1)
+        XCTAssertEqual(tally.recent.map(\.line), ["sent 1: old"])
+        XCTAssertTrue(tally.claimsRestored)
+        XCTAssertTrue(tally.tablesChanged)
+    }
+
+    func testGateCCountsOnlySuccessfulPasses() throws {
+        var tally = ClaimedPassTally(since: Date())
+        tally.passes = 50
+        tally.failed = 1
+        tally.succeeded = 49
+        XCTAssertFalse(tally.hasEnoughPassesForGateC)
+        tally.passes += 1
+        tally.succeeded += 1
+        XCTAssertTrue(tally.hasEnoughPassesForGateC)
+    }
+
+    func testClaimedTallyCountsTaskCancellationSeparately() async throws {
+        let f = try await fixture()
+        let task = Task { @MainActor in try await f.run() }
+        task.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("The cancelled pass ran to completion")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+        }
+        let tally = try f.tally()
+        XCTAssertEqual(tally.cancelled, 1)
+        XCTAssertEqual(tally.passes, 0)
+        XCTAssertEqual(tally.failed, 0)
+        XCTAssertNil(tally.lastOutcome)
+        XCTAssertNil(tally.lastAt)
+        XCTAssertTrue(tally.recent.isEmpty)
+    }
+
+    func testClaimedTallyChecksTaskForURLCancellation() async throws {
+        let f = try await fixture()
+        await ClaimedPassTally.Attempt().finish(f.pass, error: URLError(.cancelled))
+        let failed = try f.tally()
+        XCTAssertEqual(failed.failed, 1)
+        XCTAssertEqual(failed.cancelled, 0)
+        XCTAssertEqual(failed.lastOutcome, .failed)
+        let task = Task { @MainActor in
+            await ClaimedPassTally.Attempt().finish(f.pass, error: URLError(.cancelled))
+        }
+        task.cancel()
+        await task.value
+        let tally = try f.tally()
+        XCTAssertEqual(tally.cancelled, 1)
+        XCTAssertEqual(tally.passes, 1)
+        XCTAssertEqual(tally.failed, 1)
+        XCTAssertEqual(tally.lastOutcome, .failed)
+        XCTAssertEqual(tally.lastAt, failed.lastAt)
+        var lines: [LibraryConversionPreflight.LogLine] = []
+        await ClaimedPassTally.atLaunch(f.store, defaults: f.suite.defaults, log: { lines.append($0) })
+        XCTAssertTrue(try XCTUnwrap(lines.first).publicText.contains("cancelled=1 last=failed"))
+    }
+
+    func testClaimedTallyKeepsIncompleteFailureDespiteCancellation() async throws {
+        let f = try await fixture()
+        let failure = LibrarySyncError.incomplete(["mirroring decks: disk full"])
+        let task = Task { @MainActor in await ClaimedPassTally.Attempt().finish(f.pass, error: failure) }
+        task.cancel()
+        await task.value
+        let tally = try f.tally()
+        XCTAssertEqual(tally.failed, 1)
+        XCTAssertEqual(tally.cancelled, 0)
+        XCTAssertEqual(tally.lastOutcome, .failed)
+        XCTAssertTrue(try XCTUnwrap(tally.recent.last).line.contains("disk full"))
+    }
+
+    func testClaimedTallyCountsSuccessDespiteLateCancellation() async throws {
+        let f = try await fixture()
+        guard case .synced(_, let report) = try await f.pass.run() else { return XCTFail("Expected a pass") }
+        let attempt = ClaimedPassTally.Attempt()
+        attempt.report = report
+        let task = Task { @MainActor in await attempt.finish(f.pass) }
+        task.cancel()
+        await task.value
+        XCTAssertEqual(try f.tally().passes, 1)
+        XCTAssertEqual(try f.tally().sent, report.sent.count)
+        XCTAssertEqual(try f.tally().succeeded, 1)
+        XCTAssertEqual(try f.tally().cancelled, 0)
+    }
+
+    func testClaimedTallyRetainsTwentyReportsAndAllCounts() async throws {
+        let f = try await fixture()
+        guard case .synced(_, var report) = try await f.pass.run() else { return XCTFail("Expected a pass") }
+        var lines: [String] = []
+        for i in 1...21 {
+            report.sent = ["sent-\(i)"]
+            report.broughtDown = ["one", "two"]
+            report.deletedHere = ["gone"]
+            report.deletionsSent = ["deleted", "removed"]
+            report.fetchedAgain = ["one"]
+            report.deletionsNotCarriedOut = ["kept", "also kept"]
+            lines.append(report.line)
+            let attempt = ClaimedPassTally.Attempt()
+            attempt.report = report
+            await attempt.finish(f.pass)
+        }
+        try await f.quiet()
+        let tally = try f.tally()
+        XCTAssertEqual(tally.passes, 22)
+        XCTAssertEqual(tally.moved, 21)
+        XCTAssertEqual(tally.quiet, 1)
+        XCTAssertEqual(tally.sent, 21)
+        XCTAssertEqual(tally.broughtDown, 42)
+        XCTAssertEqual(tally.deletedHere, 21)
+        XCTAssertEqual(tally.deletionsSent, 42)
+        XCTAssertEqual(tally.fetchedAgain, 21)
+        XCTAssertEqual(tally.notCarriedOut, 42)
+        XCTAssertEqual(tally.recent.map(\.line), Array(lines.suffix(20)))
+    }
+
+    func testClaimedTallyCapsEachCategoryAndLongPaths() async throws {
+        let f = try await fixture()
+        // The tally decoder clips older lines, so inspect what the writer actually stored.
+        func storedLine() throws -> String {
+            struct Stored: Decodable { let recent: [ClaimedPassTally.Entry] }
+            let bytes = try XCTUnwrap(f.suite.defaults.data(forKey: ClaimedPassTally.key))
+            let stored = try JSONDecoder().decode(Stored.self, from: bytes)
+            return try XCTUnwrap(stored.recent.last).line
+        }
+
+        guard case .synced(_, var report) = try await f.pass.run() else { return XCTFail("Expected a pass") }
+        report.sent = (1...1500).map { "path-\($0)" }
+        report.broughtDown = ["one", "two", "three", "four"]
+        let attempt = ClaimedPassTally.Attempt()
+        attempt.report = report
+        await attempt.finish(f.pass)
+        let tally = try f.tally()
+        XCTAssertEqual(tally.sent, 1500)
+        XCTAssertEqual(tally.broughtDown, 4)
+        let line = try storedLine()
+        XCTAssertLessThanOrEqual(line.utf8.count, 1024)
+        XCTAssertTrue(line.contains("sent 1500: path-1, path-2, path-3, +1497 more"))
+        XCTAssertTrue(line.contains("brought down 4: one, two, three, +1 more"))
+        XCTAssertFalse(line.contains("path-4"))
+        XCTAssertTrue(report.line.contains("path-1500"))
+        let long = String(repeating: "📕", count: 600)
+        report.deletedHere = [long, long, long, long]
+        let failed = ClaimedPassTally.Attempt()
+        failed.report = report
+        await failed.finish(f.pass, error: LibrarySyncError.incomplete([long]))
+        let capped = try storedLine()
+        XCTAssertLessThanOrEqual(capped.utf8.count, 1024)
+        XCTAssertTrue(capped.contains("deleted here 4: 📕"))
+        XCTAssertTrue(capped.contains("+1497 more"))
+        XCTAssertTrue(capped.contains("failed: "))
+        XCTAssertFalse(capped.contains("�"))
+        XCTAssertEqual(try f.tally().moved, 1)
+    }
+
+    func testClaimedTallyPreservesUnreadableBytes() async throws {
+        let f = try await fixture()
+        let bytes = Data([0xFE, 0xFF, 0x00])
+        f.suite.defaults.set(bytes, forKey: ClaimedPassTally.key)
+        var lines: [LibraryConversionPreflight.LogLine] = []
+        await ClaimedPassTally.atLaunch(f.store, defaults: f.suite.defaults, log: { lines.append($0) })
+        XCTAssertEqual(lines, [.init(publicText: "LIBRARY SOAK sync tally=unreadable")])
+        XCTAssertEqual(f.suite.defaults.data(forKey: ClaimedPassTally.key), bytes)
+        try await f.run()
+        XCTAssertEqual(f.suite.defaults.data(forKey: ClaimedPassTally.key), bytes)
+    }
+
+    func testClaimedTallyFailsWhenClaimDisappearsDuringPass() async throws {
+        let f = try await fixture()
+        let store = f.store
+        await f.server.whileFetching(bundlePath) {
+            do {
+                try FileManager.default.removeItem(at: LibraryRecordsMove.marker(in: store.phone.library.rootURL))
+                try store.write { try $0.execute(sql: "DELETE FROM library_claims WHERE kind = 'sync'") }
+                try store.loadLibraryClaims()
+            } catch { XCTFail("Could not remove the fixture claim: \(error)") }
+        }
+        try await f.run()
+        XCTAssertFalse(store.isSyncClaimed)
+        let tally = try f.tally()
+        XCTAssertEqual(tally.failed, 1)
+        XCTAssertEqual(tally.succeeded, 0)
+        XCTAssertEqual(tally.moved, 0)
+        XCTAssertEqual(tally.lastOutcome, .failed)
+        XCTAssertEqual(tally.recent.map(\.line), ["failed: claimLost"])
+    }
+
+    func testClaimedTallyCountsThrowAfterGatherOnce() async throws {
+        let f = try await fixture()
+        _ = try await f.pass.run()
+        try await f.library.setPersonalVerseNote(reference: 1_001_001, content: "Not confirmed")
+        await f.server.resetLog()
+        await f.server.behaveLikeASynology(lagging: true, freshHead: true)
+        do {
+            try await f.run()
+            XCTFail("The stale read cannot confirm the upload")
+        } catch { }
+        let writes = await f.server.writes
+        XCTAssertTrue(writes.contains(notes))
+        let tally = try f.tally()
+        XCTAssertEqual(tally.passes, 1)
+        XCTAssertEqual(tally.failed, 1)
+        XCTAssertEqual(tally.succeeded, 0)
+        XCTAssertEqual(tally.moved, 0)
+        XCTAssertEqual(tally.lastOutcome, .failed)
+        XCTAssertEqual(tally.lastAt, tally.recent.last?.time)
+        XCTAssertEqual(tally.quiet, 0)
+        XCTAssertEqual(tally.recent.count, 1)
+        XCTAssertFalse(tally.recordsUnreadable)
+    }
+
+    func testClaimedTallyWatchesFrozenRowsAndKeepsFirstFingerprint() async throws {
+        let old = try await fixture(core: false)
+        let db = old.store
+        try await Task.detached {
+            try db.recordSyncUpload(source: "inactive", path: "Notes/past.lamp", digest: "digest",
+                                    revision: "agreed", replacing: nil)
+            try db.write { try $0.execute(sql: "INSERT INTO sync_pending_module_publications VALUES ('past','notes')") }
+        }.value
+        let f = try await fixture(carrying: old)
+        await f.watch()
+        let first = try XCTUnwrap(f.tally().fingerprint)
+        try await f.run()
+        try await f.quiet()
+        let next = try await reopen(f)
+        await next.watch()
+        XCTAssertEqual(try next.tally().fingerprint, first)
+        XCTAssertFalse(try next.tally().tablesChanged)
+        let store = next.store
+        let url = store.fileURL
+        // A separate connection has no temporary triggers, just like a migration before the guards.
+        for (table, change, undo) in [
+            ("sync_file_records", "offered = X'00FF'", "offered = NULL"),
+            ("sync_pending_manifest_changes", "revision = 'different'", "revision = 'agreed'"),
+            ("sync_pending_module_publications", "type = 'book'", "type = 'notes'")
+        ] {
+            func edit(_ assignment: String) async throws {
+                try await Task.detached {
+                    let queue = try DatabaseQueue(path: url.path)
+                    try queue.write { try $0.execute(sql: "UPDATE \(table) SET \(assignment)") }
+                }.value
+            }
+            try await edit(change)
+            let changed = try await Task.detached { try store.frozenTablesFingerprint() }.value
+            XCTAssertNotEqual(changed, first, table)
+            await next.watch()
+            XCTAssertTrue(try next.tally().tablesChanged, table)
+            XCTAssertEqual(try next.tally().fingerprint, first)
+            try await edit(undo)
+            let matched = try await Task.detached { try store.frozenTablesFingerprint() }.value
+            XCTAssertEqual(matched, first, table)
+            await next.watch()
+            XCTAssertTrue(try next.tally().tablesChanged, table)
+        }
+    }
+
+    func testClaimedTallyLeavesNoLocalWorkOrLibraryFile() async throws {
+        let f = try await fixture()
+        _ = try await f.pass.run()
+        func names() throws -> [String] { try FileManager.default.contentsOfDirectory(atPath: f.root.path).sorted() }
+        let before = try names()
+        await f.watch()
+        try await f.quiet()
+        XCTAssertEqual(try names(), before)
+        XCTAssertEqual(try f.tally().passes, 1)
+        let pending = await f.pass.hasLocalWork()
+        XCTAssertFalse(pending)
+        try await f.quiet()
+        let bundle = try await f.bundle()
+        XCTAssertNil(bundle.preferences.fields[ClaimedPassTally.key])
+        let backup = try LampPortableSettingsCodec.encode(from: f.suite.defaults)
+        XCTAssertNil(try LampPortableSettingsCodec.decode(backup)[ClaimedPassTally.key])
+    }
+
+    func testClaimedTallyLaunchLineKeepsPathsPrivate() async throws {
+        let f = try await fixture()
+        try await f.library.setPersonalVerseNote(reference: 1_001_001, content: "New")
+        let report = try await f.run()
+        XCTAssertTrue(report.sent.contains(notes))
+        XCTAssertTrue(try f.tally().recent.contains { $0.line.contains(notes) })
+        var lines: [LibraryConversionPreflight.LogLine] = []
+        await ClaimedPassTally.atLaunch(f.store, defaults: f.suite.defaults, log: { lines.append($0) })
+        XCTAssertEqual(lines, [.init(publicText:
+            "LIBRARY SOAK sync passes=1 succeeded=1 moved=1 cancelled=0 last=ok"
+            + " quiet=0 sent=\(report.sent.count) down=0 deletedHere=0 deletionsSent=0"
+            + " fetchedAgain=0 notCarriedOut=0 failed=0 tables=unchanged flags=none")])
+    }
+
+    func testClaimedTallyKeepsRepairsAcrossCleanReopen() async throws {
+        let f = try await fixture()
+        let store = f.store
+        try await Task.detached {
+            try store.write { try $0.execute(sql: "DELETE FROM library_claims WHERE kind IN ('sync','notes')") }
+        }.value
+        let restored = try await reopen(f)
+        XCTAssertEqual(restored.store.restoredClaimCount, 2)
+        XCTAssertTrue(restored.store.isSyncClaimed)
+        XCTAssertTrue(restored.store.isClaimed(.notes))
+        XCTAssertTrue(try restored.tally().claimsRestored)
+        XCTAssertFalse(try restored.tally().markerRepaired)
+        try FileManager.default.removeItem(at: LibraryRecordsMove.marker(in: f.root))
+        let repaired = try await reopen(restored)
+        XCTAssertTrue(try repaired.tally().markerRepaired)
+        let clean = try await reopen(repaired)
+        XCTAssertEqual(clean.store.restoredClaimCount, 0)
+        XCTAssertEqual(try clean.tally().passes, 0)
+        XCTAssertTrue(try clean.tally().claimsRestored)
+        XCTAssertTrue(try clean.tally().markerRepaired)
+    }
+
+    func testClaimedTallyReadsFrozenTablesOffMain() async throws {
+        let f = try await fixture()
+        let reads = OSAllocatedUnfairLock(initialState: [Bool]())
+        XCTAssertTrue(Thread.isMainThread)
+        await ClaimedPassTally.atLaunch(f.store, defaults: f.suite.defaults, probe: {
+            reads.withLock { $0.append(Thread.isMainThread) }
+        })
+        XCTAssertEqual(reads.withLock { $0 }, [false])
     }
 
     func testMoveLaunchSkipsIncompleteConversionWithoutWaitingOrFlagging() async throws {
@@ -24191,17 +24621,26 @@ final class LibraryPassControllerTests: XCTestCase {
     func testMoveOpenWithUnwritableMarkerKeepsClaims() async throws {
         let f = try await fixture()
         let root = f.root, url = f.store.fileURL
+        let defaults = f.suite.defaults
         try await Task.detached {
             let fm = FileManager.default
             try fm.removeItem(at: LibraryRecordsMove.marker(in: root))
             let permissions = try XCTUnwrap(fm.attributesOfItem(atPath: root.path)[.posixPermissions])
             try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: root.path)
             defer { try? fm.setAttributes([.posixPermissions: permissions], ofItemAtPath: root.path) }
-            let opened = try ModuleDatabase(at: url)
+            let opened = try ModuleDatabase(at: url, repairDefaults: defaults)
             XCTAssertTrue(opened.isSyncClaimed)
             XCTAssertEqual(opened.claimedKinds, Set(ModuleType.allCases))
             XCTAssertFalse(fm.fileExists(atPath: LibraryRecordsMove.marker(in: root).path))
         }.value
+        XCTAssertTrue(try f.tally().markerRepairFailed)
+        XCTAssertFalse(try f.tally().markerRepaired)
+        let repaired = try await reopen(f)
+        XCTAssertTrue(try repaired.tally().markerRepairFailed)
+        XCTAssertTrue(try repaired.tally().markerRepaired)
+        await ClaimedPassTally.atLaunch(repaired.store, defaults: defaults, log: {
+            XCTAssertTrue($0.publicText.contains("flags=markerRepaired,markerRepairFailed"))
+        })
     }
 
     func testRecordsMoveStaysOffInXCTestHost() {
@@ -25010,24 +25449,45 @@ final class LibraryPassControllerTests: XCTestCase {
         do {
             try await f.run()
             XCTFail("A pass started with unreadable records")
-        } catch { }
+        } catch {
+            let cause = try XCTUnwrap(f.tally().recordsUnreadableCause)
+            XCTAssertEqual(cause.domain, (error as NSError).domain)
+            XCTAssertEqual(cause.code, (error as NSError).code)
+        }
         let requests = await f.server.fetches + f.server.listings + f.server.attempts + f.server.revisionLookups
         XCTAssertEqual(requests, [])
         XCTAssertNotNil(f.pass.coordinator?.uncheckedLibraries[source])
         let bytes = try await Task.detached { try Data(contentsOf: url) }.value
         XCTAssertEqual(bytes, Data("corrupt".utf8))
+        XCTAssertTrue(try f.tally().recordsUnreadable)
+        let first = try XCTUnwrap(f.tally().recordsUnreadableCause)
+        try FileManager.default.removeItem(at: url)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+        do {
+            try await f.run()
+            XCTFail("A directory cannot supply records")
+        } catch {
+            XCTAssertNotEqual(ClaimedPassTally.Cause(error), first)
+        }
+        XCTAssertEqual(try f.tally().recordsUnreadableCause, first)
+        try FileManager.default.removeItem(at: url)
+        try await f.run()
+        XCTAssertEqual(try f.tally().recordsUnreadableCause, first)
+        XCTAssertTrue(try f.tally().recordsUnreadable)
     }
 
     func testMigrationGateRefreshMirrorAndMissing() async throws {
         let f = try await checkedFixture()
         let phone = try LampSyncSettingsArchive.replacingData(Data("phone".utf8), in: nil, observedLegacy: nil)
         await f.server.seed(bundlePath, try phone.compressedData())
+        let tallyBefore = f.suite.defaults.data(forKey: ClaimedPassTally.key)
         let offer = try await f.pass.runIfMigrated(conversion: f.conversion)
         XCTAssertEqual(offer, .phoneLibrary)
         let mac = try phone.replacingEntry(at: "Modules/Translations/KJV.lamp", with: Data("module".utf8))
         let revision = await f.server.seed(bundlePath, try mac.compressedData())
         let waiting = try await f.pass.runIfMigrated(conversion: f.conversion, knownArchiveRevision: revision)
         XCTAssertEqual(waiting, .notMigrated(archiveRevision: revision))
+        XCTAssertEqual(f.suite.defaults.data(forKey: ClaimedPassTally.key), tallyBefore)
         let writes = await f.server.attempts
         XCTAssertTrue(writes.isEmpty)
         await f.server.seed(bundlePath, try LampSyncSettingsBundle().encoded())
@@ -25104,6 +25564,8 @@ final class LibraryPassControllerTests: XCTestCase {
         XCTAssertFalse(probes.contains(true))
 
         let manager = ModuleSyncManager.forPass(in: f.store)
+        // Teardown removes the fixture database, so the manager must finish reading it first.
+        await manager.initialConflictLoad?.value
         reads.withLock { $0.removeAll() }
         await LibrarySyncPass.$readingRecords.withValue({
             reads.withLock { $0.append(Thread.isMainThread) }

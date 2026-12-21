@@ -155,15 +155,28 @@ struct LibrarySyncPass {
             deletionsNotCarriedOut = outcome.deletionsNotCarriedOut.sorted()
         }
 
-        var line: String {
-            let parts = [
+        var movedFiles: Bool {
+            !deletedHere.isEmpty || !broughtDown.isEmpty || !sent.isEmpty
+                || !deletionsSent.isEmpty || !fetchedAgain.isEmpty
+        }
+
+        var isQuiet: Bool {
+            !movedFiles && changedDuringPass.isEmpty && deletionsNotCarriedOut.isEmpty && missing.isEmpty
+        }
+
+        var categories: [(String, [String])] {
+            [
                 ("deleted here", deletedHere), ("brought down", broughtDown), ("sent", sent),
                 ("deletions sent", deletionsSent), ("changed during the pass", changedDuringPass),
                 ("fetched again, though held here", fetchedAgain),
                 ("deleted elsewhere, but kept here", deletionsNotCarriedOut),
                 ("missing", missing.filter { $0.value != .unrecordedTombstone }.keys.sorted()),
                 ("blocked by a deletion", missing.filter { $0.value == .unrecordedTombstone }.keys.sorted()),
-            ].filter { !$0.1.isEmpty }.map { "\($0.0) \($0.1.count): \($0.1.joined(separator: ", "))" }
+            ].filter { !$0.1.isEmpty }
+        }
+
+        var line: String {
+            let parts = categories.map { "\($0.0) \($0.1.count): \($0.1.joined(separator: ", "))" }
             return parts.isEmpty ? "nothing to do" : parts.joined(separator: "; ")
         }
     }
@@ -199,6 +212,7 @@ struct LibrarySyncPass {
     var noticeManager: ModuleSyncManager?
     var highlightManager: HighlightManager?
     var onSettled: ((LampSyncLibraryManifest) -> Void)?
+    var claimedAttempt: ClaimedPassTally.Attempt?
 
     init(storage: Store, source: String) {
         self.init(storage: storage, source: source, database: .shared, defaults: .standard)
@@ -252,7 +266,12 @@ struct LibrarySyncPass {
             )
         }
         if database.isSyncClaimed {
-            try await Self.checkRecords(database)
+            do {
+                try await Self.checkRecords(database)
+            } catch {
+                claimedAttempt?.recordsError = ClaimedPassTally.Cause(error)
+                throw error
+            }
         }
         // Whether the library has moved, asked first and cheaply: while the
         // archive is still there, at the revision this device imported, one

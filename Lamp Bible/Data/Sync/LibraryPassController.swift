@@ -31,6 +31,279 @@ struct PhoneRoots {
     }
 }
 
+// MARK: - Claimed pass diagnostics
+
+struct ClaimedPassTally: Codable {
+    static let key = "LibrarySync.claimedPasses.v1"
+    private static let lineLimit = 1024
+
+    struct Entry: Codable {
+        let time: Date
+        let line: String
+    }
+
+    enum Outcome: String, Codable { case ok, failed }
+
+    struct Cause: Codable, Equatable {
+        let domain: String
+        let code: Int
+
+        init(_ error: Error) {
+            let cause = error as NSError
+            domain = cause.domain
+            code = cause.code
+        }
+    }
+
+    let since: Date
+    var passes = 0
+    var succeeded = 0
+    var moved = 0
+    var cancelled = 0
+    var lastOutcome: Outcome?
+    var lastAt: Date?
+    var quiet = 0
+    var sent = 0
+    var broughtDown = 0
+    var deletedHere = 0
+    var deletionsSent = 0
+    // Tripwire counts come only from passes that produced a report.
+    var fetchedAgain = 0
+    var notCarriedOut = 0
+    var failed = 0
+    var recent: [Entry] = []
+    var fingerprint: Data?
+    var tablesChanged = false
+    var claimsRestored = false
+    var markerRepaired = false
+    var markerRepairFailed = false
+    var recordsUnreadable = false
+    var recordsUnreadableCause: Cause?
+
+    // Gate C also needs a successful last pass and independent safety checks.
+    var hasEnoughPassesForGateC: Bool { succeeded >= 50 }
+
+    init(since: Date) { self.since = since }
+
+    // Older tallies cannot prove how many successes moved files. Start new counters
+    // at zero. A downgrade can discard unknown fields when the old build writes.
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        since = try values.decode(Date.self, forKey: .since)
+        passes = try values.decodeIfPresent(Int.self, forKey: .passes) ?? 0
+        succeeded = try values.decodeIfPresent(Int.self, forKey: .succeeded) ?? 0
+        moved = try values.decodeIfPresent(Int.self, forKey: .moved) ?? 0
+        cancelled = try values.decodeIfPresent(Int.self, forKey: .cancelled) ?? 0
+        lastOutcome = try values.decodeIfPresent(Outcome.self, forKey: .lastOutcome)
+        lastAt = try values.decodeIfPresent(Date.self, forKey: .lastAt)
+        quiet = try values.decodeIfPresent(Int.self, forKey: .quiet) ?? 0
+        sent = try values.decodeIfPresent(Int.self, forKey: .sent) ?? 0
+        broughtDown = try values.decodeIfPresent(Int.self, forKey: .broughtDown) ?? 0
+        deletedHere = try values.decodeIfPresent(Int.self, forKey: .deletedHere) ?? 0
+        deletionsSent = try values.decodeIfPresent(Int.self, forKey: .deletionsSent) ?? 0
+        fetchedAgain = try values.decodeIfPresent(Int.self, forKey: .fetchedAgain) ?? 0
+        notCarriedOut = try values.decodeIfPresent(Int.self, forKey: .notCarriedOut) ?? 0
+        failed = try values.decodeIfPresent(Int.self, forKey: .failed) ?? 0
+        let entries = try values.decodeIfPresent([Entry].self, forKey: .recent) ?? []
+        recent = entries.suffix(20).map { Entry(time: $0.time, line: Self.clipped($0.line, to: Self.lineLimit)) }
+        fingerprint = try values.decodeIfPresent(Data.self, forKey: .fingerprint)
+        tablesChanged = try values.decodeIfPresent(Bool.self, forKey: .tablesChanged) ?? false
+        claimsRestored = try values.decodeIfPresent(Bool.self, forKey: .claimsRestored) ?? false
+        markerRepaired = try values.decodeIfPresent(Bool.self, forKey: .markerRepaired) ?? false
+        markerRepairFailed = try values.decodeIfPresent(Bool.self, forKey: .markerRepairFailed) ?? false
+        recordsUnreadable = try values.decodeIfPresent(Bool.self, forKey: .recordsUnreadable) ?? false
+        recordsUnreadableCause = try values.decodeIfPresent(Cause.self, forKey: .recordsUnreadableCause)
+    }
+
+    private mutating func markUnreadable(_ cause: Cause) {
+        recordsUnreadable = true
+        if recordsUnreadableCause == nil { recordsUnreadableCause = cause }
+    }
+
+    // A report can precede a throw while finishing settings or mirroring decks.
+    @MainActor final class Attempt {
+        var report: LibrarySyncPass.Report?
+        var recordsError: Cause?
+
+        func finish(_ pass: LibrarySyncPass, error: Error? = nil) async {
+            // An endpoint can cancel a request independently. A completed pass or
+            // an incomplete pass with transfer failures keeps its own result.
+            let cancelled = Task.isCancelled && (error is CancellationError || (error as? URLError)?.code == .cancelled)
+            let claimLost = !pass.database.isSyncClaimed || (error == nil && report == nil)
+            await record(defaults: pass.defaults, report: report, recordsError: recordsError,
+                         failure: claimLost ? "claimLost" : error?.localizedDescription,
+                         cancelled: cancelled && !claimLost)
+        }
+    }
+
+    private static func clipped(_ text: String, to limit: Int) -> String {
+        guard text.utf8.count > limit else { return text }
+        var prefix = ""
+        for scalar in text.unicodeScalars {
+            guard prefix.utf8.count + scalar.utf8.count <= limit - 3 else { break }
+            prefix.unicodeScalars.append(scalar)
+        }
+        return prefix + "…"
+    }
+
+    // Reserve room for every category and the failure before dividing the
+    // remaining bytes among paths, so one long name cannot hide later counts.
+    private static func storedLine(_ report: LibrarySyncPass.Report?, failure: String?) -> String {
+        let groups = report?.categories ?? []
+        let reason = failure.map { clipped("failed: " + $0, to: 256) }
+        func line(pathLimit: Int) -> String {
+            var parts = groups.map { label, paths in
+                let names = paths.prefix(3).map { clipped($0, to: pathLimit) }.joined(separator: ", ")
+                let more = paths.count > 3 ? ", +\(paths.count - 3) more" : ""
+                return "\(label) \(paths.count): \(names)\(more)"
+            }
+            if let reason { parts.append(reason) }
+            return parts.joined(separator: "; ")
+        }
+        let samples = groups.reduce(0) { $0 + min(3, $1.1.count) }
+        guard samples > 0 else { return reason ?? "nothing to do" }
+        let summary = line(pathLimit: lineLimit)
+        if summary.utf8.count <= lineLimit { return summary }
+        let minimum = line(pathLimit: 3).utf8.count
+        return line(pathLimit: 3 + (lineLimit - minimum) / samples)
+    }
+
+    @concurrent private static func record(
+        defaults: UserDefaults, report: LibrarySyncPass.Report?, recordsError: Cause?,
+        failure: String?, cancelled: Bool
+    ) async {
+        let full = [report?.line, failure.map { "failed: " + $0 }].compactMap { $0 }.joined(separator: "; ")
+        libraryPassLogger.log("Library sync: \(full, privacy: .private)")
+        let moved = report?.movedFiles == true
+        let quiet = failure == nil && report?.isQuiet == true
+        let line = quiet || cancelled ? nil : storedLine(report, failure: failure)
+        save(defaults) { tally in
+            if let recordsError { tally.markUnreadable(recordsError) }
+            if let report {
+                tally.fetchedAgain += report.fetchedAgain.count
+                tally.notCarriedOut += report.deletionsNotCarriedOut.count
+            }
+            if cancelled {
+                tally.cancelled += 1
+                return
+            }
+            let time = Date()
+            tally.passes += 1
+            tally.lastAt = time
+            if failure == nil {
+                tally.lastOutcome = .ok
+                tally.succeeded += 1
+                if quiet { tally.quiet += 1 }
+                if moved { tally.moved += 1 }
+            } else {
+                tally.lastOutcome = .failed
+                tally.failed += 1
+            }
+            if let report {
+                tally.sent += report.sent.count
+                tally.broughtDown += report.broughtDown.count
+                tally.deletedHere += report.deletedHere.count
+                tally.deletionsSent += report.deletionsSent.count
+            }
+            if let line, moved || failure != nil || tally.recent.last?.line != line {
+                tally.recent.append(Entry(time: time, line: line))
+                if tally.recent.count > 20 { tally.recent.removeFirst() }
+            }
+        }
+    }
+
+    // Open can repair claims while a launch or a pass is recording evidence.
+    private static let lock = NSLock()
+    private static let unreadable = LibraryConversionPreflight.LogLine(publicText: "LIBRARY SOAK sync tally=unreadable")
+
+    private static func load(_ defaults: UserDefaults) throws -> Self {
+        guard let value = defaults.object(forKey: key) else { return Self(since: Date()) }
+        guard let data = value as? Data else { throw CocoaError(.coderReadCorrupt) }
+        return try JSONDecoder().decode(Self.self, from: data)
+    }
+
+    private static func update(_ defaults: UserDefaults, change: (inout Self) -> Void) throws -> Self {
+        try lock.withLock {
+            var tally = try load(defaults)
+            change(&tally)
+            defaults.set(try JSONEncoder().encode(tally), forKey: key)
+            return tally
+        }
+    }
+
+    private static func save(_ defaults: UserDefaults, change: (inout Self) -> Void) {
+        do {
+            _ = try update(defaults, change: change)
+        } catch {
+            unreadable.write(level: .error)
+        }
+    }
+
+    static func recordRepair(_ flag: WritableKeyPath<Self, Bool>, defaults: UserDefaults?) {
+        guard let defaults else { return }
+        save(defaults) { $0[keyPath: flag] = true }
+    }
+
+    @concurrent static func atClaim(_ database: ModuleDatabase, defaults: UserDefaults) async {
+        do {
+            guard try lock.withLock({ try load(defaults).fingerprint == nil }) else { return }
+            _ = try await checkTables(database, defaults: defaults, probe: {})
+        } catch {
+            unreadable.write(level: .error)
+        }
+    }
+
+    @concurrent private static func checkTables(
+        _ database: ModuleDatabase, defaults: UserDefaults, probe: @Sendable () -> Void
+    ) async throws -> String {
+        let current = Result { try database.frozenTablesFingerprint(probe: probe) }
+        let tally = try update(defaults) { tally in
+            switch current {
+            case .success(let digest):
+                if let first = tally.fingerprint {
+                    if first != digest { tally.tablesChanged = true }
+                } else {
+                    tally.fingerprint = digest
+                }
+            case .failure(let error):
+                tally.markUnreadable(Cause(error))
+            }
+        }
+        let tables: String
+        if case .failure = current { tables = "unreadable" }
+        else { tables = tally.tablesChanged ? "changed" : "unchanged" }
+        return tally.publicLine(tables: tables)
+    }
+
+    @MainActor static func atLaunch(
+        _ database: ModuleDatabase, defaults: UserDefaults = .standard,
+        probe: @Sendable () -> Void = {},
+        log: (LibraryConversionPreflight.LogLine) -> Void = { $0.write() }
+    ) async {
+        guard database.isSyncClaimed else { return }
+        do {
+            let line = try await checkTables(database, defaults: defaults, probe: probe)
+            log(.init(publicText: line))
+        } catch {
+            log(unreadable)
+        }
+    }
+
+    private func publicLine(tables: String) -> String {
+        var flags: [String] = []
+        if tablesChanged { flags.append("tablesChanged") }
+        if claimsRestored { flags.append("claimsRestored") }
+        if markerRepaired { flags.append("markerRepaired") }
+        if markerRepairFailed { flags.append("markerRepairFailed") }
+        if recordsUnreadable { flags.append("recordsUnreadable") }
+        return "LIBRARY SOAK sync passes=\(passes) succeeded=\(succeeded) moved=\(moved) cancelled=\(cancelled)"
+            + " last=\(lastOutcome?.rawValue ?? "none") quiet=\(quiet) sent=\(sent) down=\(broughtDown)"
+            + " deletedHere=\(deletedHere) deletionsSent=\(deletionsSent) fetchedAgain=\(fetchedAgain)"
+            + " notCarriedOut=\(notCarriedOut) failed=\(failed) tables=\(tables)"
+            + " flags=\(flags.isEmpty ? "none" : flags.joined(separator: ","))"
+    }
+}
+
 // MARK: - Running it
 
 extension LibrarySyncPass {
@@ -156,6 +429,7 @@ extension LibrarySyncPass {
         // Scheduled and polled passes also refresh the missing-module marks.
         checks?.libraryCheckStarted(source: source)
         var pass = self
+        if database.isSyncClaimed { pass.claimedAttempt = ClaimedPassTally.Attempt() }
         var settledManifest: LampSyncLibraryManifest?
         let outcome: Outcome
         do {
@@ -166,6 +440,7 @@ extension LibrarySyncPass {
             }
             outcome = try await pass.run(knownArchiveRevision: knownArchiveRevision, claims: claims)
         } catch {
+            await pass.claimedAttempt?.finish(pass, error: error)
             checks?.libraryCheckFailed(source: source, reason: error.localizedDescription)
             throw error
         }
@@ -173,12 +448,14 @@ extension LibrarySyncPass {
         if database.isAppDatabase { SearchIndexMaintenance.refreshWordLists() }
         switch outcome {
         case .synced(let revision, _):
+            await pass.claimedAttempt?.finish(pass)
             Self.remember(revision, for: source, defaults: defaults)
             if let manifest = settledManifest {
                 await conversion.synced(source: source, storage: storage, manifest: manifest)
             }
         case .notMigrated, .phoneLibrary: Self.remember(nil, for: source, defaults: defaults)
         }
+        if case .synced = outcome, pass.claimedAttempt != nil { return outcome }
         print("[LibrarySync] \(outcome)")
         return outcome
     }
@@ -545,8 +822,9 @@ extension LibrarySyncPass {
         }
         await refreshAfterCorePass(result)
         let outcome = result.outcome
-        guard let written = outcome.written else { throw LampSyncSettingsStore.StoreError.tooManyAttempts }
         let report = Report(outcome, preferred: Set(result.keptLocal))
+        claimedAttempt?.report = report
+        guard let written = outcome.written else { throw LampSyncSettingsStore.StoreError.tooManyAttempts }
         if let checks {
             checks.recordMissingModules(report.missing, source: source)
             if await olderDeviceIsWriting() { checks.olderDeviceSyncing = true }
@@ -558,8 +836,7 @@ extension LibrarySyncPass {
         try await part.finish()
         var failures = outcome.failures
         await mirrorDecks(written, failures: &failures)
-        print("[LibrarySync] \(report.line)")
-        for failure in failures { print("[LibrarySync] \(failure)") }
+        for failure in failures { libraryPassLogger.error("Library sync: \(failure, privacy: .private)") }
         guard failures.isEmpty else { throw LibrarySyncError.incomplete(failures) }
         // Keep what we began with. An edit during the pass must still
         // wake the poll, even if the pass succeeded.

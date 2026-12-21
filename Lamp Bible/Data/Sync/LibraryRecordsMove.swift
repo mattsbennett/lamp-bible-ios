@@ -301,7 +301,7 @@ enum LibraryRecordsMove {
         guard manager.isSyncing, enabled || !store.isAppDatabase else { return }
         do {
             try await move(store, source: source, after: after) { milliseconds, inventory in
-                checks.recordsMoveCommitted()
+                await checks.recordsMoveCommitted()
                 log("LIBRARY MOVE sync commit ms=\(milliseconds)")
                 for line in inventory { log("LIBRARY MOVE sync " + line) }
             }
@@ -321,7 +321,7 @@ enum LibraryRecordsMove {
 
     @concurrent private static func move(
         _ store: ModuleDatabase, source: String?, after: @Sendable (Step) throws -> Void,
-        committed: @MainActor (UInt64, [String]) -> Void
+        committed: @MainActor (UInt64, [String]) async -> Void
     ) async throws {
         let root = store.phone.library.rootURL
         let staging = root.appendingPathComponent(".lamp-sync-staged", isDirectory: true)

@@ -5,6 +5,7 @@
 //  Created by Claude on 2024-12-30.
 //
 
+import CryptoKit
 import Foundation
 import GRDB
 import LampCore
@@ -321,6 +322,37 @@ class ModuleDatabase {
 
     var isSyncClaimed: Bool { ownership.withLock { $0.syncClaimed } }
 
+    // Fixtures must never record their repairs in the owner's tally.
+    private let repairDefaults: UserDefaults?
+    private let restored = OSAllocatedUnfairLock(initialState: 0)
+    var restoredClaimCount: Int { restored.withLock { $0 } }
+
+    func frozenTablesFingerprint(probe: @Sendable () -> Void = {}) throws -> Data {
+        probe()
+        return try read { db in
+            var hash = SHA256()
+            for (table, order) in [
+                ("sync_file_records", "source, path"),
+                ("sync_pending_manifest_changes", "source, path"),
+                ("sync_pending_module_publications", "module_id")
+            ] {
+                // Include every column because a migration runs before the freeze triggers.
+                // Hex preserves text spelling, embedded NULs and binary offers.
+                // SQLite gives NULL and empty bytes the same hex, so include the type.
+                let fields = try db.columns(in: table).map { column in
+                    let name = column.name.quotedDatabaseIdentifier
+                    return "typeof(\(name)), hex(\(name))"
+                }
+                hash.update(data: Data(table.utf8))
+                let rows = try String.fetchCursor(db, sql: """
+                    SELECT json_array(\(fields.joined(separator: ", "))) FROM \(table) ORDER BY \(order)
+                    """)
+                while let row = try rows.next() { hash.update(data: Data(row.utf8)) }
+            }
+            return Data(hash.finalize())
+        }
+    }
+
     // Reset and recovery replace ownership, including the old file's roots.
     var roots: PhoneRoots {
         ownership.withLock { state in
@@ -493,11 +525,13 @@ class ModuleDatabase {
     /// cannot tell a caller that. Found by a Codex review.
     var generation: UUID { ownership.withLock { $0.generation } }
 
-    init(at url: URL, phone: PhoneLibrary? = nil, migrate: ((DatabaseQueue) throws -> Void)? = nil) throws {
+    init(at url: URL, phone: PhoneLibrary? = nil, repairDefaults: UserDefaults? = nil,
+         migrate: ((DatabaseQueue) throws -> Void)? = nil) throws {
         fileURL = url
         self.phone = phone ?? Self.phoneLibrary(for: url)
         readOnly = false
         isAppDatabase = url.standardizedFileURL.path == Self.defaultURL.standardizedFileURL.path
+        self.repairDefaults = repairDefaults ?? (isAppDatabase ? .standard : nil)
         self.migrate = migrate
         try setupDatabase()
         if migrate == nil { observeLegacyTranslationsIfNeeded() }
@@ -514,6 +548,7 @@ class ModuleDatabase {
         phone = Self.phoneLibrary(for: url)
         readOnly = true
         isAppDatabase = false
+        repairDefaults = nil
         migrate = nil
         var config = Configuration()
         config.readonly = readOnly
@@ -599,8 +634,10 @@ class ModuleDatabase {
         if !FileManager.default.fileExists(atPath: marker.path) {
             guard kinds.contains("sync") else { return }
             if (try? Data().write(to: marker, options: .atomic)) == nil {
+                ClaimedPassTally.recordRepair(\.markerRepairFailed, defaults: repairDefaults)
                 LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE sync markerRepairFailed").write(level: .error)
             } else {
+                ClaimedPassTally.recordRepair(\.markerRepaired, defaults: repairDefaults)
                 LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE sync markerRepaired").write()
             }
         }
@@ -616,6 +653,10 @@ class ModuleDatabase {
                                    arguments: [kind, Self.nowMilliseconds()])
                 }
                 return missing.count
+            }
+            if restored > 0 {
+                ClaimedPassTally.recordRepair(\.claimsRestored, defaults: repairDefaults)
+                self.restored.withLock { $0 += restored }
             }
             kinds = try dbQueue.read { try String.fetchAll($0, sql: "SELECT kind FROM library_claims") }
             LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE sync claimsRestored=\(restored)").write()
