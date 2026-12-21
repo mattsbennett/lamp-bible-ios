@@ -406,7 +406,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
                 XCTAssertTrue(compact.contains("ifletfiles=personal[kind]{returnfiles}"))
             case "LibrarySyncPass":
                 XCTAssertTrue(compact.contains("database.registry.oldModules(excluding:claims,editableOnly:true)"))
-                XCTAssertTrue(compact.contains("else{deleted=tryLampWritingReviewStore.deletedWritings(in:database.personalDeletionLedger())heldWritings=trydatabase.getAllWritingIDs()"))
+                XCTAssertTrue(compact.contains("else{deleted=tryLampWritingReviewStore.deletedWritingTimes(in:database.personalDeletionLedger())heldWritings=trydatabase.getAllWritingIDs()"))
                 XCTAssertTrue(compact.contains("excluded.formUnion(collectionClaims)"))
             case "WritingStore":
                 XCTAssertTrue(compact.contains("else{entry=trydatabase.getDevotionalEntry(id:id)"))

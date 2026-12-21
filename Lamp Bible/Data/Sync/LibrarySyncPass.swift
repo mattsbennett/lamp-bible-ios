@@ -437,15 +437,15 @@ struct LibrarySyncPass {
             outcome = try await engine.run(
                 gathering: {
                     var gathered = try await library.gather()
+                    // Publish a restored item's presence, deletions behind a
+                    // queued removal, and the ledger that dated a writing sweep.
+                    if await library.adoptedCollections || gathered.deletedLocally.keys.contains(where: {
+                        let kind = LampSyncFolderLayout.kind(of: $0)
+                        return kind == .writingDocument || kind == .writingReview || library.claimedCollection(kind) != nil
+                    }) {
+                        ledger = try await library.contribution()
+                    }
                     if !library.collectionClaims.isEmpty {
-                        // A pick can restore a deleted item after receiving.
-                        // Publish its presence with the module, and include
-                        // item deletions made before a newly queued removal.
-                        if await library.adoptedCollections || gathered.deletedLocally.keys.contains(where: {
-                            library.claimedCollection(LampSyncFolderLayout.kind(of: $0)) != nil
-                        }) {
-                            ledger = try await library.contribution()
-                        }
                         gathered.installedWithoutAgreement = { installedWithoutAgreement.insert(LampExactID($0)) }
                     }
                     blocked = await library.blocked
@@ -2016,12 +2016,12 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         // everywhere, swept first, so a file removed here isn't also offered
         // for upload.
         let reviews = reviewStore
-        let deleted: Set<String>
+        let deleted: [String: Int64]
         let heldWritings: Set<String>
         if claims.contains(.devotional) {
             do {
                 let library = database.phone.library
-                deleted = try await LampWritingReviewStore.deletedWritings(in: library.personalDeletionLedger())
+                deleted = try await LampWritingReviewStore.deletedWritingTimes(in: library.personalDeletionLedger())
                 #if DEBUG
                 try Self.beforeWritingSweep?()
                 #endif
@@ -2039,16 +2039,11 @@ actor PhonePassLibrary: LampSyncPassLibrary {
                 return gathered
             }
         } else {
-            deleted = try LampWritingReviewStore.deletedWritings(in: database.personalDeletionLedger())
+            deleted = try LampWritingReviewStore.deletedWritingTimes(in: database.personalDeletionLedger())
             heldWritings = try database.getAllWritingIDs()
         }
-        let reviewDeletions = try reviews.deletions(
-            // Only deletions that still stand: a writing saved again under its
-            // id after one keeps it beside the newer save.
-            deleted: deleted, held: heldWritings,
-            members: Dictionary(manifest.members.map { ($0.path, $0.presentSince ?? 0) }, uniquingKeysWith: max),
-            now: Int64(Date().timeIntervalSince1970 * 1_000)
-        )
+        let written = Dictionary(manifest.members.map { ($0.path, $0.presentSince ?? 0) }, uniquingKeysWith: max)
+        let reviewDeletions = try reviews.deletions(deletedAt: deleted, held: heldWritings, members: written)
         gathered.deletedLocally.merge(reviewDeletions) { max($0, $1) }
         // A document's marks share its fate (`LampWritingDocumentReview.fate`),
         // judged here for each record of one by the document's own path,
@@ -2056,7 +2051,6 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         // dated after the write the manifest holds for the marks, so a clock
         // running behind can't let that write bring them back. A deleted
         // writing's are core's sweep's, above.
-        let written = Dictionary(manifest.members.map { ($0.path, $0.presentSince ?? 0) }, uniquingKeysWith: max)
         let documentsHeld = try documentStore.held()
         // The write a deletion here deleted is the one it names, or, deleted
         // while its own upload ran, the one that upload made, which this
@@ -2136,21 +2130,16 @@ actor PhonePassLibrary: LampSyncPassLibrary {
         // write the manifest holds for it, so a clock running behind can't
         // let that write bring it back.
         let documents = documentStore
-        let members = Dictionary(manifest.members.map { ($0.path, $0.presentSince ?? 0) }, uniquingKeysWith: max)
-        let documentDeletions = try documents.deletions(
-            deleted: deleted, held: heldWritings,
-            members: members,
-            now: Int64(Date().timeIntervalSince1970 * 1_000)
-        )
+        let documentDeletions = try documents.deletions(deletedAt: deleted, held: heldWritings, members: written)
         gathered.deletedLocally.merge(documentDeletions) { max($0, $1) }
         for change in carriedDeletions where LampSyncFolderLayout.kind(of: change.path) == .writingDocument {
             // Only over the write it deleted: one another device made since
             // is newer than the deletion, and outlives it.
-            guard let deleted = change.revision, let written = manifest.entry(at: change.path)?.revision,
-                  LampSyncConditionalWrite.namesSameRevision(deleted, written),
+            guard let deleted = change.revision, let revision = manifest.entry(at: change.path)?.revision,
+                  LampSyncConditionalWrite.namesSameRevision(deleted, revision),
                   let at = gathered.deletedLocally[change.path] else { continue }
             gathered.deletedLocally[change.path] = LampWritingDocumentStore.deletionTime(
-                of: change.path, members: members, now: at
+                of: change.path, members: written, now: at
             )
         }
         let agreed = try database.libraryRecords(source: source)

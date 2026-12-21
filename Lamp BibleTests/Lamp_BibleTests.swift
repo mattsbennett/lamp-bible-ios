@@ -5994,6 +5994,62 @@ final class SettledLibraryPassTests: XCTestCase {
         try checkWorkspace(store, "evening", present: false)
     }
 
+    func testWritingSweepLeavesConcurrentDocumentEditAfterDeletion() async throws {
+        let (store, _, pass) = try await settledWriting()
+        let id = "gone"
+        let paths = try workspace(store, id)
+        let deletion: Int64 = 1_700_000_000_000
+        var ledger = LampPersonalDeletionLedger()
+        ledger.recordDeletion(.devotional, id, at: deletion)
+        try await store.phone.library.mergePersonalDeletionLedger(ledger)
+
+        let side = PhonePassLibrary(storage: pass.storage, source: pass.source, deviceName: "Fixture", database: store)
+        addTeardownBlock { await side.cleanUp() }
+        _ = try await side.recordsForPass()
+        var bundle = LampSyncSettingsBundle()
+        bundle.manifest = try bundle.manifest.recordingWrite(
+            paths.document, revision: "draft", replacing: nil, at: deletion - 1
+        )
+        await side.open(bundle)
+        let gathered = try await side.gather()
+        let stamp = try XCTUnwrap(gathered.deletedLocally[paths.document])
+        XCTAssertEqual(stamp, deletion)
+        XCTAssertEqual(gathered.deletedLocally[paths.review], deletion)
+
+        // The peer edited the same draft before learning of the sweep.
+        let peer = try bundle.manifest.recordingWrite(
+            paths.document, revision: "edit", replacing: "draft", at: deletion + 1
+        )
+        let swept = try bundle.manifest.removing(paths.document, at: stamp, revision: "draft")
+        let merged = try XCTUnwrap(swept.merged(with: peer).entry(at: paths.document))
+        XCTAssertTrue(merged.isMember)
+        XCTAssertEqual(merged.revision, "edit")
+    }
+
+    func testWritingSweepKeepsHeldDocumentAndMarksDespiteTombstone() async throws {
+        let (store, _, pass) = try await settledWriting()
+        let id = "evening"
+        let paths = try workspace(store, id)
+        let library = store.phone.library
+        let side = PhonePassLibrary(storage: pass.storage, source: pass.source, deviceName: "Fixture", database: store)
+        addTeardownBlock { await side.cleanUp() }
+        _ = try await side.recordsForPass()
+        var ledger = LampPersonalDeletionLedger()
+        ledger.recordDeletion(.devotional, id, at: 4_000_000_000_000)
+        try await library.mergePersonalDeletionLedger(ledger)
+        let deleted = try await LampWritingReviewStore.deletedWritingTimes(in: library.personalDeletionLedger())
+        let held = try await library.heldWritingIDs()
+        XCTAssertNotNil(deleted[id])
+        XCTAssertTrue(held.contains(id))
+
+        let gathered = try await side.gather()
+        try checkWorkspace(store, id, present: true)
+        for path in [paths.document, paths.review] {
+            XCTAssertNil(gathered.deletedLocally[path])
+            XCTAssertTrue(gathered.local.contains { $0.path == path })
+        }
+    }
+
     func testClaimedWritingIgnoresFrozenDeletion() async throws {
         let (store, _, pass) = try await settledWriting()
         // The old ledger still remembers "forgotten". Neither its tombstone
