@@ -2037,14 +2037,13 @@ enum StrongsVerseQuery {
 }
 
 extension BundledModuleDatabase.Lexicon {
-    /// The lexicons the app first shipped, by the keys saved lexicon orders,
+    /// The remaining original lexicons, by the keys saved lexicon orders,
     /// hidden lists and search filters still name them by, and the short
     /// names it has always shown. Any other goes by its module ID and the
     /// name the bundle gives it.
     static let firstShipped: [(moduleId: String, key: String, searchId: String, name: String)] = [
         ("strongs_greek", "strongs", "strongs-greek", "Strong's Greek"),
         ("strongs_hebrew", "strongs", "strongs-hebrew", "Strong's Hebrew"),
-        ("dodson_greek", "dodson", "dodson", "Dodson"),
         ("bdb", "bdb", "bdb", "Brown-Driver-Briggs"),
     ]
 

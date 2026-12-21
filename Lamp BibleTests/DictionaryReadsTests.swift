@@ -204,11 +204,11 @@ final class DictionaryReadsTests: XCTestCase {
         let choices = catalog.choices
         XCTAssertEqual(choices.map(\.title), [
             "All Dictionaries", "Themes", "Brown-Driver-Briggs Hebrew and English Lexicon",
-            "Dodson Greek Lexicon", "Hebrew roots", "Strong's Greek Dictionary", "Strong's Hebrew Dictionary",
-            "Translators Brief Lexicon of Extended Strong's for Greek"
+            "Hebrew roots", "Strong's Greek Dictionary", "Strong's Hebrew Dictionary",
+            "Translators Brief Lexicon of Extended Strong's for Greek", "UBS Dictionary of the Greek New Testament"
         ])
-        XCTAssertEqual(choices.map(\.id.stored), ["", "terms", "bdb", "dodson_greek", "roots",
-                                                  "strongs_greek", "strongs_hebrew", "tbesg"])
+        XCTAssertEqual(choices.map(\.id.stored), ["", "terms", "bdb", "roots",
+                                                  "strongs_greek", "strongs_hebrew", "tbesg", "ubs_greek"])
         XCTAssertEqual(choices.dropFirst().first?.kind, .dictionary)
         XCTAssertTrue(choices.dropFirst(2).allSatisfy { $0.kind == .lexicon })
         let greek = try XCTUnwrap(catalog.shelf.lexicons.first { $0.moduleID == "strongs_greek" })

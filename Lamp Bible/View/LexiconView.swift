@@ -601,8 +601,9 @@ func countPopoverItemsInText(_ text: String, references: [VerseRef]? = nil) -> I
 /// Counts popover items in a user dictionary sense
 /// For v2.0 annotated text, counts tappable annotations (scripture, strongs, lexiconRef)
 /// For v1.0 plain text, counts markers (⟦...⟧, ⟨...⟩, ⦃...⦄)
-func countPopoverItemsInSense(_ sense: DictionarySense) -> Int {
-    countPopoverItemsInField(sense.leadText, references: sense.references)
+func countPopoverItemsInSense(_ sense: DictionarySense, in lexicon: String? = nil) -> Int {
+    countPopoverItemsInField(sense.displayedShortDefinition(in: lexicon), references: sense.references)
+        + countPopoverItemsInField(sense.definition, references: sense.references)
         + countPopoverItemsInField(sense.derivation)
 }
 
@@ -615,12 +616,53 @@ func countPopoverItemsInField(_ field: FlexibleTextField?, references: [VerseRef
         : countPopoverItemsInText(field.plainText, references: references)
 }
 
+/// Keep in step with the Mac's LampDictionarySenseText. A preview can end
+/// in either kind of ellipsis, even in the middle of a word.
+enum LampDictionarySenseText {
+    /// Whether `short` says something `definition` doesn't already open with.
+    static func showsShortDefinition(_ short: String?, beside definition: String?) -> Bool {
+        guard let short = short.map(normalized), !short.isEmpty else { return false }
+        guard let definition = definition.map(normalized), !definition.isEmpty else { return true }
+        if short == definition { return false }
+        let opening = trimmingEllipsis(short)
+        guard !opening.isEmpty else { return false }
+        return !definition.hasPrefix(opening)
+    }
+
+    private static func normalized(_ text: String) -> String {
+        text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    private static func trimmingEllipsis(_ text: String) -> String {
+        var result = Substring(text)
+        while let last = result.last, last == "…" || last == "." || last == " " {
+            result = result.dropLast()
+        }
+        return String(result)
+    }
+}
+
 extension DictionarySense {
-    /// The text drawn first under a sense's mark: its definition, or, where
-    /// it has none, its short definition, as an outline's point is often all
-    /// it says ("b. a saying").
+    func displayedShortDefinition(in lexicon: String? = nil) -> FlexibleTextField? {
+        // Bundled Strong's uses this slot for a preview of the KJV renderings
+        // already listed below the definition, in both Greek and Hebrew.
+        if lexicon == "strongs", definition != nil { return nil }
+        return LampDictionarySenseText.showsShortDefinition(shortDefinitionText, beside: definitionText)
+            ? shortDefinition : nil
+    }
+
     var leadText: FlexibleTextField? {
-        definition ?? (shortDefinitionText?.isEmpty == false ? shortDefinition : nil)
+        displayedShortDefinition() ?? definition
+    }
+
+    func matchingDefinition(_ terms: [String], in lexicon: String?) -> String? {
+        if let short = displayedShortDefinition(in: lexicon), LexiconSearchMarks.matches(terms, short.plainText) {
+            return "shortDefinition"
+        }
+        if let definitionText, LexiconSearchMarks.matches(terms, definitionText) {
+            return "definition"
+        }
+        return nil
     }
 }
 
@@ -629,7 +671,13 @@ extension DictionarySense {
 /// lexicon reference one where it names something.
 private func countTappableAnnotations(_ annotatedText: AnnotatedText) -> Int {
     guard let annotations = annotatedText.annotations else { return 0 }
+    let length = annotatedText.text.unicodeScalars.count
     return annotations.reduce(0) { count, annotation in
+        // In-range offsets always draw. For a broken range, count the link
+        // only if the renderer can recover its position from its words.
+        if annotation.start < 0 || annotation.start >= annotation.end || annotation.end > length {
+            guard annotatedText.nsRange(of: annotation, byText: true) != nil else { return count }
+        }
         switch annotation.type {
         case .scripture:
             return count + annotation.lexiconPassages.count
@@ -647,110 +695,16 @@ private func countTappableAnnotations(_ annotatedText: AnnotatedText) -> Int {
 /// in print order, each with its depth (`DictionarySense.outline`). None when
 /// no sense at any level says anything, so the entry's own fields are drawn.
 func parseUserSensesStatic(_ json: String?) -> [DictionarySense] {
-    let outline = DictionarySense.outline(DictionarySense.senses(fromJSON: json))
+    displayRows(DictionarySense.senses(fromJSON: json))
+}
+
+private func displayRows(_ senses: [DictionarySense]) -> [DictionarySense] {
+    let outline = DictionarySense.outline(senses)
     return outline.contains(where: \.hasOwnText) ? outline : []
 }
 
-/// Parse senses based on lexicon type
-private func parseSensesForEntry(_ entry: LexiconEntry) -> [DictionarySense] {
-    // All dictionaries (including BDB) now use the same schema
-    return parseUserSensesStatic(entry.sensesJson)
-}
-
-extension LexiconEntry {
-    /// The entry's senses, as `LexiconEntryView` is handed them.
-    var parsedSenses: [DictionarySense] { parseSensesForEntry(self) }
-}
-
-/// Thread-safe popover count that doesn't require Realm access
-/// Uses simple regex counting instead of full verse reference parsing
-private func countPopoverItemsInTextThreadSafe(_ text: String) -> Int {
-    // Count Strong's numbers: H1234, G5678, or bracketed ⟨H1234⟩
-    let strongsPattern = #"⟨[GH]\d+⟩|(?<![A-Za-z])[GH]\d+(?![A-Za-z0-9])"#
-    // Count annotated verse refs: ⟦...⟧
-    let annotatedRefPattern = #"⟦[^⟧]+⟧"#
-    // Count BDB cross-refs: ⦃BDB...⦄
-    let bdbRefPattern = #"⦃BDB\d+⦄"#
-    // Count plain verse refs: Book chapter:verse
-    let plainRefPattern = #"\(?\b([1-3]?\s*[A-Z][a-z]+\.?)\s+(\d+):(\d+)\)?"#
-
-    var count = 0
-
-    // Count Strong's numbers
-    if let regex = try? NSRegularExpression(pattern: strongsPattern) {
-        count += regex.numberOfMatches(in: text, range: NSRange(text.startIndex..., in: text))
-    }
-
-    // Count annotated verse refs
-    if let regex = try? NSRegularExpression(pattern: annotatedRefPattern) {
-        count += regex.numberOfMatches(in: text, range: NSRange(text.startIndex..., in: text))
-    }
-
-    // Count BDB cross-refs
-    if let regex = try? NSRegularExpression(pattern: bdbRefPattern) {
-        count += regex.numberOfMatches(in: text, range: NSRange(text.startIndex..., in: text))
-    }
-
-    // Count plain verse refs (only if no annotated refs, to avoid double-counting)
-    if count == 0, let regex = try? NSRegularExpression(pattern: plainRefPattern) {
-        count += regex.numberOfMatches(in: text, range: NSRange(text.startIndex..., in: text))
-    }
-
-    return count
-}
-
-/// Thread-safe popover count for a user dictionary sense
-private func countPopoverItemsInSenseThreadSafe(_ sense: DictionarySense) -> Int {
-    var count = 0
-
-    // Count items in the text drawn first
-    if let lead = sense.leadText {
-        if lead.hasAnnotations {
-            // v2.0 format: count tappable annotations
-            count += countTappableAnnotations(lead.asAnnotatedText)
-        } else {
-            // v1.0 format: count markers in plain text
-            count += countPopoverItemsInTextThreadSafe(lead.plainText)
-        }
-    }
-
-    // Count items in derivation
-    if let derivation = sense.derivation {
-        if derivation.hasAnnotations {
-            count += countTappableAnnotations(derivation.asAnnotatedText)
-        } else {
-            count += countPopoverItemsInTextThreadSafe(derivation.plainText)
-        }
-    }
-
-    return count
-}
-
-/// Thread-safe popover count for an entry (no Realm access)
-private func countPopoverItemsInEntryThreadSafe(_ entry: LexiconEntry, hasSenses: Bool, senses: [DictionarySense]) -> Int {
-    var count = 0
-
-    // Top-level definition (only for entries without multiple senses)
-    if let def = entry.def, !def.isEmpty, !hasSenses {
-        count += countPopoverItemsInTextThreadSafe(def)
-    }
-
-    // Derivation (only for entries without multiple senses)
-    if let deriv = entry.deriv, !deriv.isEmpty, !hasSenses {
-        count += countPopoverItemsInTextThreadSafe(deriv)
-    }
-
-    // Senses (BDB and user dictionaries use same format)
-    if hasSenses {
-        for sense in senses {
-            count += countPopoverItemsInSenseThreadSafe(sense)
-        }
-    }
-
-    return count
-}
-
-/// Counts all popover items in a lexicon entry (for cross-segment swipe navigation)
+/// Both the loader and the view use the same counts for swipe navigation.
+/// LampReferenceParser needs no database or main-thread state.
 func countPopoverItemsInEntry(_ entry: LexiconEntry, hasSenses: Bool, senses: [DictionarySense]) -> Int {
     var count = 0
 
@@ -767,7 +721,7 @@ func countPopoverItemsInEntry(_ entry: LexiconEntry, hasSenses: Bool, senses: [D
     // Senses (BDB and user dictionaries use same format)
     if hasSenses {
         for sense in senses {
-            count += countPopoverItemsInSense(sense)
+            count += countPopoverItemsInSense(sense, in: entry.lexiconKey)
         }
     }
 
@@ -1425,7 +1379,7 @@ private struct StrongsRefContent: View {
             guard let entry = visibleLexiconEntries(for: key, orderString: order, hiddenString: hidden).first
                 ?? LexiconLookup.sortedEntries(for: key, orderString: order).first
             else { return nil }
-            return (entry, parseSensesForEntry(entry))
+            return (entry, entry.parsedSenses)
         }.value
         guard !Task.isCancelled else { return }
         loaded = result
@@ -1607,7 +1561,7 @@ private struct LexiconRefContent: View {
                 ProgressView()
             } else if let entry = loaded?.entry {
                 LexiconEntryView(
-                    entry: entry, senses: parseUserSensesStatic(entry.sensesJson), translationId: translationId,
+                    entry: entry, senses: entry.parsedSenses, translationId: translationId,
                     onSearchStrongs: onSearchStrongs, onNavigateToVerse: onNavigateToVerse, baseFontSize: baseFontSize
                 )
             } else {
@@ -2095,7 +2049,7 @@ private struct AnnotatedDefinitionTextView: UIViewRepresentable {
 // MARK: - Lexicon Entry Data
 
 struct LexiconEntry: Identifiable {
-    let id: String  // e.g., "H1-strongs" or "G18-dodson" or "BDB871-bdb"
+    let id: String  // e.g., "H1-strongs" or "G26-ubs_greek" or "BDB871-bdb"
     let strongsId: String
     let lemma: String
     let xlit: String?
@@ -2103,14 +2057,15 @@ struct LexiconEntry: Identifiable {
     let def: String?
     let kjv: String?
     let deriv: String?
-    let lexiconKey: String  // "strongs", "bdb", "dodson", "tbesg", "user-<module>"
+    let lexiconKey: String  // "strongs", "bdb", "tbesg", "ubs_greek", "user-<module>"
     let lexiconName: String
     let lexiconTitle: String
 
     // Extended fields (used by BDB and user dictionaries)
     let pos: String?  // Part of speech
     let gloss: String?  // Short gloss/meaning
-    let sensesJson: String?  // Full senses data as JSON (DictionarySense schema for all dictionaries)
+    /// The sheet, popovers and analysis reuse these rows, even across redraws.
+    let parsedSenses: [DictionarySense]
     let referencesJson: String?  // Verse references as JSON [{"sv": verseId, "ev": endVerseId}]
 
     // BDB-specific fields
@@ -2132,6 +2087,7 @@ struct LexiconEntry: Identifiable {
         pos: String? = nil,
         gloss: String? = nil,
         sensesJson: String? = nil,
+        decodedSenses: [DictionarySense]? = nil,
         referencesJson: String? = nil,
         bdbId: String? = nil,
         homograph: Int? = nil
@@ -2149,7 +2105,7 @@ struct LexiconEntry: Identifiable {
         self.lexiconTitle = lexiconTitle ?? lexiconName
         self.pos = pos
         self.gloss = gloss
-        self.sensesJson = sensesJson
+        self.parsedSenses = displayRows(decodedSenses ?? DictionarySense.senses(fromJSON: sensesJson))
         self.referencesJson = referencesJson
         self.bdbId = bdbId
         self.homograph = homograph
@@ -2393,7 +2349,7 @@ struct LexiconEntryView: View {
                         result[index] = baseOffset + topLevelDefItemCount
                     } else {
                         let prevSense = senses[index - 1]
-                        result[index] = (result[index - 1] ?? 0) + countPopoverItemsInSense(prevSense)
+                        result[index] = (result[index - 1] ?? 0) + countPopoverItemsInSense(prevSense, in: entry.lexiconKey)
                     }
                 }
 
@@ -2657,7 +2613,7 @@ struct UserDictionarySenseView: View {
     var sharedAllItems: Binding<[LexiconTappableItem]>? = nil
 
     // Scroll-to-match support: which field (if any) should report its match offset
-    var reportMatchForField: String? = nil  // "gloss", "definition", "usage", "derivation", or "translationUsage-{version}"
+    var reportMatchForField: String? = nil  // "gloss", "shortDefinition", "definition", "usage", "derivation", or "translationUsage-{version}"
     var scrollCoordinateSpace: String = "lexiconScroll"
 
     // Sense index (0-based) for scroll ID generation
@@ -2670,13 +2626,10 @@ struct UserDictionarySenseView: View {
     private var captionFont: Font { .system(size: baseFontSize * 0.798, design: LampToolText.current.design) }  // (+5%)
     private var caption2Font: Font { .system(size: baseFontSize * 0.735, design: LampToolText.current.design) }  // (+5%)
 
-    // Items in the text drawn first, counted as it is drawn, so the
-    // derivation's are numbered after them.
-    private var definitionItemCount: Int {
-        countPopoverItemsInField(sense.leadText, references: sense.references)
-    }
-
     var body: some View {
+        let short = sense.displayedShortDefinition(in: sourceLexicon)
+        let definitionOffset = baseOffset + countPopoverItemsInField(short, references: sense.references)
+        let derivationOffset = definitionOffset + countPopoverItemsInField(sense.definition, references: sense.references)
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 // The sense's mark, its label or number; an unmarked
@@ -2698,7 +2651,6 @@ struct UserDictionarySenseView: View {
                             .foregroundStyle(LampTheme.caption)
                     }
 
-                    // Gloss only (short definitions are subsets of full definition)
                     if let gloss = sense.gloss, !gloss.isEmpty {
                         LinkedDefinitionText(
                             text: gloss,
@@ -2715,9 +2667,8 @@ struct UserDictionarySenseView: View {
                         .id("\(entryId)-sense-\(senseIndex)-gloss")
                     }
 
-                    // A short definition where it's all the sense says, as
-                    // an outline's point often is ("b. a saying").
-                    if sense.definition == nil, let short = sense.leadText {
+                    // UBS Greek gives the meaning here and translators' notes below.
+                    if let short {
                         DictionaryDefinitionView(
                             field: short,
                             font: bodyFont,
@@ -2749,7 +2700,7 @@ struct UserDictionarySenseView: View {
                             onNavigateToVerse: onNavigateToVerse,
                             references: sense.references,
                             isCurrentPage: isCurrentPage,
-                            baseOffset: baseOffset,
+                            baseOffset: definitionOffset,
                             sharedSheetState: sharedSheetState,
                             sharedAllItems: sharedAllItems,
                             searchTerms: searchTerms,
@@ -2783,7 +2734,7 @@ struct UserDictionarySenseView: View {
                                 onSearchStrongs: onSearchStrongs,
                                 onNavigateToVerse: onNavigateToVerse,
                                 isCurrentPage: isCurrentPage,
-                                baseOffset: baseOffset + definitionItemCount,
+                                baseOffset: derivationOffset,
                                 sharedSheetState: sharedSheetState,
                                 sharedAllItems: sharedAllItems,
                                 searchTerms: searchTerms,
@@ -2922,14 +2873,15 @@ struct LexiconLookup {
         strongsId: String,
         mappedKey: String? = nil
     ) -> LexiconEntry {
-        let firstSense = entry.senses.first
+        let senses = entry.senses
+        let firstSense = senses.first
         return LexiconEntry(
             id: "\(mappedKey ?? strongsId)-\(lexicon.lexiconKey)",
             strongsId: strongsId,
             lemma: entry.lemma,
             xlit: entry.transliteration,
             pron: entry.pronunciation,
-            def: firstSense?.definition?.plainText ?? firstSense?.shortDefinition?.plainText,
+            def: firstSense?.displayedShortDefinition(in: lexicon.lexiconKey)?.plainText ?? firstSense?.definitionText,
             kjv: firstSense?.usage,
             deriv: firstSense?.derivation?.plainText,
             lexiconKey: lexicon.lexiconKey,
@@ -2937,7 +2889,7 @@ struct LexiconLookup {
             lexiconTitle: lexicon.name,
             pos: firstSense?.partOfSpeech,
             gloss: firstSense?.gloss,
-            sensesJson: entry.sensesJson,
+            decodedSenses: senses,
             bdbId: mappedKey
         )
     }
@@ -2949,7 +2901,7 @@ struct LexiconLookup {
 
     /// The Greek lexicons a user who has chosen none is given, as core names
     /// them for both apps: Strong's, which reads without Greek, then TBESG.
-    /// Dodson and the rest follow.
+    /// UBS Greek and the rest follow.
     static let defaultGreekOrder = LampModuleSelection.preferredGreekDictionaryIDs
         .map(BundledModuleDatabase.Lexicon.lexiconKey(forModuleId:))
         .joined(separator: ",")
@@ -3026,15 +2978,16 @@ struct LexiconLookup {
         // the Strong's sheet names it, so a link followed from it is looked
         // up in it and not in a bundled lexicon of the same name.
         func installed(_ entry: DictionaryEntry) -> LexiconEntry {
-            LexiconEntry(
+            let senses = entry.senses
+            return LexiconEntry(
                 id: entry.id,
                 strongsId: entry.key,
                 lemma: entry.lemma,
                 xlit: entry.transliteration,
-                def: entry.definition,
+                def: senses.first?.leadText?.plainText,
                 lexiconKey: "user-\(entry.moduleId)",
                 lexiconName: userModules.first { LampExactID.same($0.id, entry.moduleId) }?.name ?? entry.moduleId,
-                sensesJson: entry.sensesJson
+                decodedSenses: senses
             )
         }
 
@@ -3206,17 +3159,8 @@ struct LexiconPageView: View {
                         return (data.id, index, "gloss")
                     }
                 }
-                // Check a short definition drawn in a definition's place
-                if sense.definition == nil, let short = sense.shortDefinitionText, !short.isEmpty {
-                    if LexiconSearchMarks.matches(searchTerms, short) {
-                        return (data.id, index, "shortDefinition")
-                    }
-                }
-                // Check definition
-                if let def = sense.definitionText, !def.isEmpty {
-                    if LexiconSearchMarks.matches(searchTerms, def) {
-                        return (data.id, index, "definition")
-                    }
+                if let field = sense.matchingDefinition(searchTerms, in: data.entry.lexiconKey) {
+                    return (data.id, index, field)
                 }
                 // Check usage
                 if let usage = sense.usage, !usage.isEmpty {
@@ -3676,14 +3620,14 @@ class LexiconLoader: ObservableObject {
                 var parsedData: [ParsedLexiconEntryData] = []
                 var runningOffset = 0
                 for entry in Self.computeEntries(for: lexiconKey, strongs: strongs, entriesByNumber: entriesByNumber) {
-                    let senses = parseSensesForEntry(entry)
+                    let senses = entry.parsedSenses
                     let hasSenses = !senses.isEmpty
                     parsedData.append(ParsedLexiconEntryData(
                         entry: entry,
                         senses: senses,
                         offset: runningOffset
                     ))
-                    runningOffset += countPopoverItemsInEntryThreadSafe(entry, hasSenses: hasSenses, senses: senses)
+                    runningOffset += countPopoverItemsInEntry(entry, hasSenses: hasSenses, senses: senses)
                 }
                 parsedDataByLexicon[LampExactID(lexiconKey)] = parsedData
                 totalCountsByLexicon[LampExactID(lexiconKey)] = runningOffset

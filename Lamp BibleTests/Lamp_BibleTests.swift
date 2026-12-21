@@ -15448,13 +15448,16 @@ final class BundledLexiconTests: XCTestCase {
     func testTheBundleListsItsLexiconsByTheKeysSavedOrdersUse() throws {
         let lexicons = BundledModuleDatabase.shared.lexicons()
         XCTAssertEqual(
-            Array(lexicons.prefix(4).map(\.lexiconKey)), ["strongs", "strongs", "dodson", "bdb"],
-            "The four the app first shipped keep their keys and their order"
+            lexicons.map(\.moduleId), ["strongs_greek", "strongs_hebrew", "bdb", "tbesg", "ubs_greek"],
+            "The three remaining original lexicons keep their order, followed by newer lexicons by name"
         )
-        let tbesg = try XCTUnwrap(lexicons.first { $0.moduleId == "tbesg" })
-        XCTAssertEqual(tbesg.lexiconKey, "tbesg")
-        XCTAssertEqual(tbesg.language, "greek")
-        XCTAssertTrue(tbesg.isKeyedByStrongs)
+        XCTAssertEqual(lexicons.map(\.lexiconKey), ["strongs", "strongs", "bdb", "tbesg", "ubs_greek"])
+        for id in ["tbesg", "ubs_greek"] {
+            let lexicon = try XCTUnwrap(lexicons.first { $0.moduleId == id })
+            XCTAssertEqual(lexicon.lexiconKey, id)
+            XCTAssertEqual(lexicon.language, "greek")
+            XCTAssertTrue(lexicon.isKeyedByStrongs)
+        }
         XCTAssertFalse(try XCTUnwrap(lexicons.first { $0.moduleId == "bdb" }).isKeyedByStrongs)
     }
 
@@ -15498,7 +15501,7 @@ final class BundledLexiconTests: XCTestCase {
 
     func testAWordHasAnEntryFromEveryBundledLexiconInItsLanguage() {
         let greek = LexiconLookup.allEntries(for: "G26")
-        XCTAssertEqual(Set(greek.map(\.lexiconKey)), ["strongs", "dodson", "tbesg"])
+        XCTAssertEqual(Set(greek.map(\.lexiconKey)), ["strongs", "tbesg", "ubs_greek"])
         XCTAssertEqual(greek.first { $0.lexiconKey == "tbesg" }?.gloss, "love")
 
         let hebrew = LexiconLookup.allEntries(for: "H3")
@@ -15506,7 +15509,27 @@ final class BundledLexiconTests: XCTestCase {
         // H4's) that only mentions it.
         XCTAssertEqual(hebrew.filter { $0.lexiconKey == "bdb" }.compactMap(\.bdbId), ["BDB-4"],
                        "BDB is still reached through the bundle's mappings")
-        XCTAssertFalse(hebrew.contains { $0.lexiconKey == "tbesg" })
+        XCTAssertFalse(hebrew.contains { $0.lexiconKey == "tbesg" || $0.lexiconKey == "ubs_greek" })
+    }
+
+    /// Time fresh lookups and the same cached rows and link counts the sheet
+    /// reads. The converter stores each verse once per sense.
+    func testOpeningLargeUBSGreekEntries() throws {
+        let database = try UserModulesFixture.empty(in: self)
+        let expected = [("G3588", 6978), ("G2532", 4886), ("G2316", 1167)]
+        measure {
+            for (key, count) in expected {
+                let entries = LexiconLookup.allEntries(for: key, database: database)
+                guard let entry = entries.first(where: { $0.lexiconKey == "ubs_greek" }) else {
+                    XCTFail("No UBS Greek entry for \(key)")
+                    return
+                }
+                let rows = entry.parsedSenses
+                XCTAssertEqual(rows.reduce(0) { $0 + ($1.references?.count ?? 0) }, count, key)
+                XCTAssertFalse(entry.parsedSenses.isEmpty)
+                _ = countPopoverItemsInEntry(entry, hasSenses: !rows.isEmpty, senses: rows)
+            }
+        }
     }
 
     func testBundledLexiconsKeepPaddedGreekAndHebrewNumbersApart() throws {
@@ -15516,7 +15539,7 @@ final class BundledLexiconTests: XCTestCase {
         XCTAssertEqual(greek.first { $0.lexiconKey == "strongs" }?.lemma, "ἀγάπη")
         let hebrew = LexiconLookup.allEntries(for: "H0026", database: database)
         XCTAssertEqual(hebrew.first { $0.lexiconKey == "strongs" }?.lemma, "אֲבִיגַיִל")
-        XCTAssertFalse(hebrew.contains { $0.lexiconKey == "tbesg" })
+        XCTAssertFalse(hebrew.contains { $0.lexiconKey == "tbesg" || $0.lexiconKey == "ubs_greek" })
         XCTAssertEqual(LexiconLookup.allEntries(for: "h0003", database: database).compactMap(\.bdbId), ["BDB-4"])
     }
 
@@ -15543,7 +15566,7 @@ final class BundledLexiconTests: XCTestCase {
     /// no lexicon has a gloss, as Hebrew's don't.
     func testTheCardNamesAWordByCoresRuleAndFallsBackToADefinition() {
         let faith = StrongsHeadword.lookUp("G4102")
-        XCTAssertEqual(faith.lemma, "πίστις", "Strong's bare word, not Dodson's with its endings")
+        XCTAssertEqual(faith.lemma, "πίστις", "The card uses the bare lemma from Strong's")
         XCTAssertEqual(faith.gloss, "faith", "TBESG's senses of one word read as their head")
         XCTAssertEqual(StrongsHeadword.lookUp("G86").gloss, "hell: Hades", "A single sense stays whole")
         // Strong's own definition, without the braces its Hebrew entries were
@@ -15556,7 +15579,7 @@ final class BundledLexiconTests: XCTestCase {
         for order in ["strongs,dodson", LexiconLookup.defaultGreekOrder] {
             XCTAssertEqual(
                 LexiconLookup.sortedEntries(for: "G26", orderString: order).map(\.lexiconKey),
-                ["strongs", "tbesg", "dodson"]
+                ["strongs", "tbesg", "ubs_greek"]
             )
         }
         XCTAssertEqual(UserSettings().greekLexiconOrder, "strongs,tbesg")
@@ -15564,12 +15587,12 @@ final class BundledLexiconTests: XCTestCase {
 
     func testAChosenOrderStillWins() {
         XCTAssertEqual(
-            LexiconLookup.sortedEntries(for: "G26", orderString: "dodson,strongs").map(\.lexiconKey),
-            ["dodson", "strongs", "tbesg"]
+            LexiconLookup.sortedEntries(for: "G26", orderString: "ubs_greek,strongs").map(\.lexiconKey),
+            ["ubs_greek", "strongs", "tbesg"]
         )
         XCTAssertEqual(
-            LexiconLookup.sortedEntries(for: "G26", orderString: "tbesg,dodson,strongs").map(\.lexiconKey),
-            ["tbesg", "dodson", "strongs"]
+            LexiconLookup.sortedEntries(for: "G26", orderString: "tbesg,ubs_greek,strongs").map(\.lexiconKey),
+            ["tbesg", "ubs_greek", "strongs"]
         )
     }
 
@@ -21372,6 +21395,47 @@ final class LexiconOutlineTests: XCTestCase {
         """)
         XCTAssertEqual(sense.count, 1)
         XCTAssertEqual(countPopoverItemsInSense(sense[0]), 3)
+    }
+
+    func testShortDefinitionIsShownOnlyWhenItAddsToTheOpening() {
+        let shows = LampDictionarySenseText.showsShortDefinition
+        XCTAssertFalse(shows("Generally, love as in 1 Cor. 4:21...", "Generally, love as in 1 Cor. 4:21, means love."))
+        XCTAssertFalse(shows("Here the…", "Here the gen. is sometimes subj."))
+        XCTAssertFalse(shows("love", "love"))
+        XCTAssertFalse(shows("love,  affection", "love, affection"))
+        XCTAssertFalse(shows("love, affection", "love, affection and goodwill"))
+        XCTAssertFalse(shows(nil, "love"))
+        XCTAssertFalse(shows("  ", "love"))
+        XCTAssertFalse(shows("…", "love"))
+        XCTAssertTrue(shows("love, goodwill", "From agapáō, affection or benevolence."))
+        XCTAssertTrue(shows("love", nil))
+        XCTAssertTrue(shows("love", "  "))
+    }
+
+    func testUBSMeaningAndNotesHaveSeparateSearchTargetsAndLinks() throws {
+        let sense = try XCTUnwrap(parseUserSensesStatic("""
+        [{"shortDefinition": {"text": "sincere appreciation G26", "annotations": [
+            {"type": "strongs", "start": 21, "end": 24, "data": {"strongs": "G26"}},
+            {"type": "strongs", "start": 25, "end": 28, "data": {"strongs": "G27"}}
+          ]}, "definition": {"text": "Translators cite v. 28", "annotations": [
+            {"type": "scripture", "start": 17, "end": 22, "data": {"sv": 40007028}}
+          ]}, "derivation": "G25"}]
+        """).first)
+        XCTAssertEqual(sense.leadText?.plainText, "sincere appreciation G26")
+        XCTAssertEqual(sense.matchingDefinition(["appreciation"], in: "ubs_greek"), "shortDefinition")
+        XCTAssertEqual(sense.matchingDefinition(["translators"], in: "ubs_greek"), "definition")
+        XCTAssertEqual(countPopoverItemsInField(sense.leadText), 1)
+        XCTAssertEqual(countPopoverItemsInSense(sense, in: "ubs_greek"), 3)
+
+        var preview = sense
+        preview.definition = .plain("sincere appreciation G26 and high regard")
+        XCTAssertNil(preview.displayedShortDefinition())
+        XCTAssertEqual(preview.matchingDefinition(["appreciation"], in: "user-example"), "definition")
+        XCTAssertEqual(countPopoverItemsInSense(preview), 2)
+
+        let strongs = DictionarySense(definition: .plain("to complete fully"), shortDefinition: .plain("finish"))
+        XCTAssertNil(strongs.displayedShortDefinition(in: "strongs"))
+        XCTAssertNil(strongs.matchingDefinition(["finish"], in: "strongs"))
     }
 
     func testAPointThatIsOnlyAShortDefinitionCountsItsLinks() {

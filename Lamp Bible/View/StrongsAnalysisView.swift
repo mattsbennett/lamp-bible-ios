@@ -51,14 +51,10 @@ struct StrongsAnalysisInText: Hashable {
 /// How many renderings and companions the analysis lists.
 private let strongsAnalysisListed = 8
 
-/// A key's headword and short meaning, from the bundled lexicons keyed by
-/// Strong's. The lemma and gloss are core's, as the Mac names a word: the
-/// lemma Strong's gives, else another's, and a lexicon's own gloss (TBESG's,
-/// for Greek, which has the Septuagint's extended numbers too), read as its
-/// head where it lists senses of one word. Where no lexicon has a gloss, the
-/// phone's card still says something, as it always has: Dodson's short
-/// definition, which is a gloss, else Strong's own definition, the shortest
-/// the bundle has for Hebrew.
+/// The card uses core's headword and gloss, as the Mac does. Core prefers
+/// Strong's bare lemma and reads a gloss listing senses of one word as its
+/// common head. If no lexicon supplies a gloss, the card uses Strong's
+/// definition in either language.
 struct StrongsHeadword: Sendable {
     let lemma: String?
     let transliteration: String?
@@ -86,13 +82,10 @@ struct StrongsHeadword: Sendable {
             )
         })[LampStrongsKey.normalized(key)]
         let strongs = entries.first { $0.lexicon.lexiconKey == "strongs" }?.entry
-        let dodson = entries.first { $0.lexicon.lexiconKey == "dodson" }?.entry
         return StrongsHeadword(
             lemma: named?.lemma,
             transliteration: named?.transliteration,
-            gloss: named?.shortGloss
-                ?? dodson?.senses.first?.shortDefinition?.plainText
-                ?? strongs?.senses.first?.definition?.plainText
+            gloss: named?.shortGloss ?? strongs?.senses.first?.definition?.plainText
         )
     }
 }

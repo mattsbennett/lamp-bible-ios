@@ -312,7 +312,10 @@ class UserDatabase {
             // Add module-related settings columns
             try db.alter(table: "user_settings") { t in
                 t.add(column: "hidden_translations", .text).notNull().defaults(to: "")
-                t.add(column: "greek_lexicon_order", .text).notNull().defaults(to: "strongs,dodson")
+                // Changing the v4 default affects only new installs. Keep
+                // LexiconLookup.earlierDefaultGreekOrder so existing installs
+                // with "strongs,dodson" still resolve to the current default.
+                t.add(column: "greek_lexicon_order", .text).notNull().defaults(to: "strongs,tbesg")
                 t.add(column: "hebrew_lexicon_order", .text).notNull().defaults(to: "strongs,bdb")
                 t.add(column: "hidden_greek_lexicons", .text).notNull().defaults(to: "")
                 t.add(column: "hidden_hebrew_lexicons", .text).notNull().defaults(to: "")

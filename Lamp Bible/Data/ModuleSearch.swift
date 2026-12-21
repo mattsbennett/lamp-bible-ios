@@ -136,7 +136,7 @@ struct ModuleSearchFilter {
     // Specific module filter (nil = all modules of the type)
     var moduleIds: Set<String>? = nil
 
-    // Include bundled dictionaries (Strong's, BDB, Dodson)
+    // Include all bundled dictionaries
     var includeBundledDictionaries: Bool = true
 
     // Devotional filters
@@ -913,22 +913,23 @@ class ModuleSearch {
         // there to find when it is opened.
         func definition(_ sensesJSON: String?) -> String? {
             let texts = DictionarySense.outline(DictionarySense.senses(fromJSON: sensesJSON))
-                .flatMap { [$0.leadText?.plainText, $0.gloss] }
+                .flatMap { [$0.displayedShortDefinition()?.plainText, $0.definitionText, $0.gloss] }
                 .compactMap { $0 }.filter { !$0.isEmpty }
             return texts.first { text in searchTerms.contains { text.lowercased().contains($0) } } ?? texts.first
         }
         return hits.map { hit in
-            ModuleSearchResult(
+            let snippet = definition(hit.sensesJSON) ?? ""
+            return ModuleSearchResult(
                 id: hit.entryID,
                 moduleId: hit.moduleID,
                 moduleName: name,
                 moduleType: .dictionary,
                 title: "\(hit.lemma) (\(hit.key))",
-                snippet: definition(hit.sensesJSON) ?? "",
+                snippet: snippet,
                 verseId: nil,
                 rank: 0,
                 strongsKey: hit.key,
-                holdsPhrase: query.holdsPhrase(definition(hit.sensesJSON) ?? ""),
+                holdsPhrase: query.holdsPhrase(snippet),
                 glosses: LampModuleSearch.glossNames(of: LampDictionarySense.everySense(fromJSON: hit.sensesJSON)),
                 transliteration: hit.transliteration
             )
@@ -998,7 +999,8 @@ class ModuleSearch {
                         let strongsIds = try bundledDb.getReverseLexiconMappings(targetKey: entry.key)
                         let strongsNum = strongsIds.first ?? ""
                         let displayKey = strongsNum.isEmpty ? key.uppercased() : strongsNum
-                        let senseDef = entry.senses.first?.definitionText ?? entry.senses.first?.gloss ?? ""
+                        let first = entry.senses.first
+                        let senseDef = first?.definitionText ?? first?.gloss ?? ""
                         results.append(ModuleSearchResult(
                             id: "\(lexicon.searchId)-\(entry.key)",
                             moduleId: lexicon.searchId,
@@ -1022,7 +1024,8 @@ class ModuleSearch {
                             let title = entries.count > 1
                                 ? "\(firstEntry.lemma) \(keyMark)(\(key)) +\(entries.count - 1) more"
                                 : "\(firstEntry.lemma) \(keyMark)(\(key))"
-                            let senseDef = firstEntry.senses.first?.definitionText ?? firstEntry.senses.first?.gloss ?? ""
+                            let first = firstEntry.senses.first
+                            let senseDef = first?.definitionText ?? first?.gloss ?? ""
                             results.append(ModuleSearchResult(
                                 id: "\(lexicon.searchId)-\(key)",
                                 moduleId: lexicon.searchId,
