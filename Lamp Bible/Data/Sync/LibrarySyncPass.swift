@@ -116,6 +116,7 @@ struct LibrarySyncPass {
         /// person may move it, after updating their other devices. Nothing
         /// syncs until they do.
         case phoneLibrary
+        case moving(LibraryConversion.Pause?)
         case synced(bundleRevision: String, report: Report)
     }
 
@@ -213,6 +214,7 @@ struct LibrarySyncPass {
     var highlightManager: HighlightManager?
     var onSettled: ((LampSyncLibraryManifest) -> Void)?
     var claimedAttempt: ClaimedPassTally.Attempt?
+    var finalMode = LibraryConversion.finalEnabled
 
     init(storage: Store, source: String) {
         self.init(storage: storage, source: source, database: .shared, defaults: .standard)
@@ -289,7 +291,10 @@ struct LibrarySyncPass {
             return .notMigrated(archiveRevision: revision)
         }
 
-        if database.isSyncClaimed { return try await runCore() }
+        if database.isSyncClaimed {
+            if finalMode { try await handOverQueuedDeletions() }
+            return try await runCore()
+        }
 
         // The library is an actor of its own, so what it reads and writes
         // runs off the main thread.

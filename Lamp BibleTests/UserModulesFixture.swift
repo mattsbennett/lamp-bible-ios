@@ -357,7 +357,7 @@ enum UserModulesFixture {
          "days":[{"day":1,"readings":[{"sv":1001001,"ev":1001001}]}]}
         """#
 
-    private static let quiz = #"""
+    static let quiz = #"""
         {"meta":{"schemaVersion":"1.0","id":"review","type":"quiz","planId":"start","name":"Day one",
           "description":"Creation","ageGroups":[{"id":"adult","label":"Adult","ageRange":"18+"}]},
          "days":[{"day":1,"readings":[{"sv":1001001,"ev":1001001,"quizzes":{"adult":[

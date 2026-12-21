@@ -594,6 +594,14 @@ final class XcodeProjectSourcesTests: XCTestCase {
                       "The K26 agreement map must cover Writing/")
     }
 
+    func testFinalConversionStaysOff() throws {
+        let file = repositoryRoot.appendingPathComponent("Lamp Bible/Data/LibraryConversion.swift")
+        let code = try strippingTrivia(String(contentsOf: file, encoding: .utf8))
+        let enabled = try capture(#"\bstatic\s+let\s+finalEnabled\s*=\s*([^\n]*)"#, in: code)
+        XCTAssertEqual(enabled.map { $0[1].trimmingCharacters(in: .whitespaces) }, ["false"])
+        XCTAssertTrue(code.filter { !$0.isWhitespace }.contains("varfinalMode=finalEnabled"))
+    }
+
     func testProductionKindsSourceIncludesHighlightsNotesAndWriting() throws {
         let file = repositoryRoot.appendingPathComponent("Lamp Bible/Data/LibraryConversion.swift")
         let code = try strippingTrivia(String(contentsOf: file, encoding: .utf8), keepingStrings: true)
@@ -638,7 +646,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
         let app = try compact("LampBibleApp.swift")
         XCTAssertTrue(app.contains("awaitSyncCoordinator.shared.launchTask?.valueawaitLibraryRecordsMove.atLaunch()LibraryOpening.open()"))
         let conversion = try compact("Data/LibraryConversion.swift")
-        XCTAssertFalse(conversion.contains("LibraryRecordsMove.run("))
+        XCTAssertTrue(conversion.contains("guardfinalMode,!database.isSyncClaimed,database.claimedKinds.isSuperset"))
         XCTAssertFalse(conversion.contains("LibraryRecordsMove.atLaunch("))
         let database = try compact("Data/ModuleDatabase.swift")
         XCTAssertTrue(database.contains("if!readOnly,LibraryRecordsMove.enabled||!isAppDatabase{tryrepairSyncClaims(&kinds)}"))

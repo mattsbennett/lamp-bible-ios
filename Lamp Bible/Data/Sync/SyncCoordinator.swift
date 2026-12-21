@@ -8,6 +8,7 @@
 import Foundation
 import Combine
 import LampModuleKit
+import os
 
 // MARK: - Sync Coordinator
 
@@ -40,6 +41,28 @@ class SyncCoordinator: ObservableObject {
     /// The library at the active endpoint is still in the earlier shape, kept
     /// by a Mac that has not moved it yet. Nothing syncs until it does.
     @Published var libraryAwaitingMove = false
+    @Published private(set) var conversionPause: String?
+
+    func libraryMoving(source: String, name: String?, reason: String) {
+        let message: String
+        if reason == "lowSpace" {
+            message = "Not enough free space to finish moving your library"
+        } else if reason == "timeout" {
+            message = "The server took too long to answer"
+        } else if reason == "missingBundle" {
+            let subject = name.map { "Sync for “\($0)”" } ?? "Sync"
+            message = "\(subject) is paused. Lamp will try again when the library settings are available on the server."
+        } else if let name {
+            message = "Sync is paused because Lamp couldn’t move “\(name)” into the library."
+        } else {
+            message = "Lamp couldn’t finish moving your library"
+        }
+        conversionPause = message
+        libraryCheckFailed(source: source, reason: message)
+        var pauses = storedPauses
+        pauses[source] = message
+        checkDefaults.set(pauses, forKey: Self.pausesKey)
+    }
     /// Attachments the writings name that neither this device nor the server
     /// holds, by library path. Their writings sync all the same; on other
     /// devices these show as missing until the file is back here.
@@ -71,7 +94,15 @@ class SyncCoordinator: ObservableObject {
     }
     /// Libraries a pass now running has checked the files of.
     private var checkedThisPass: Set<String> = []
-    @Published private(set) var settings: SyncSettings
+    // A scheduled pass can overlap a provider edit. The removal file
+    // ceases to be source-specific at the sync claim.
+    let moveSource = OSAllocatedUnfairLock(initialState: String?.none)
+    @Published private(set) var settings: SyncSettings {
+        willSet {
+            let source = LibraryConversionPreflight.librarySource(for: newValue)
+            moveSource.withLock { $0 = source }
+        }
+    }
 
     // MARK: - Storage Provider
 
@@ -658,7 +689,10 @@ class SyncCoordinator: ObservableObject {
         checkDefaults.set(Array(pendingMoves), forKey: Self.pendingMovesKey)
     }
 
-    func recordsMoveCommitted() async {
+    func recordsMoveCommitted(handedOver source: String? = nil) async {
+        if let source { checkDefaults.set(true, forKey: LibraryRecordsMove.handOverKey(source)) }
+        if conversionPause != nil { conversionPause = nil }
+        for source in storedPauses.keys { clearPause(source: source) }
         pendingMoves.removeAll()
         checkDefaults.removeObject(forKey: Self.pendingMovesKey)
         await ClaimedPassTally.atClaim(database, defaults: checkDefaults)
@@ -668,8 +702,26 @@ class SyncCoordinator: ObservableObject {
     private static let uncheckedLibrariesKey = "LibrarySync.uncheckedLibraries.v1"
     private static let missingModuleIDsKey = "LibrarySync.missingModuleIDs.v1"
 
-    /// A pass at `source` is starting: whatever it reports replaces the last.
+    // Remember the cause across launches. A different failure at the same
+    // endpoint must survive a quiet conversion retry.
+    private static let pausesKey = "LibrarySync.conversionPauses.v1"
+    private var storedPauses: [String: String] {
+        checkDefaults.dictionary(forKey: Self.pausesKey) as? [String: String] ?? [:]
+    }
+
+    private func clearPause(source: String) {
+        var pauses = storedPauses
+        guard let message = pauses.removeValue(forKey: source) else { return }
+        if failedChecks[source] == message {
+            failedChecks.removeValue(forKey: source)
+            checkDefaults.set(failedChecks, forKey: Self.uncheckedLibrariesKey)
+        }
+        checkDefaults.set(pauses, forKey: Self.pausesKey)
+    }
+
     func libraryCheckStarted(source: String) {
+        clearPause(source: source)
+        if conversionPause != nil { conversionPause = nil }
         checkedThisPass.remove(source)
     }
 

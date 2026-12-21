@@ -3254,7 +3254,9 @@ final class LibraryConversionTests: XCTestCase {
         job.logDeferred = { lines.append($0) }
         // Preparation before the call must not shorten either bound.
         job.availableBytes = { _ in budget.advance(7); return .max }
-        await job.synced(source: source, storage: slow, manifest: .init())
+        job.finalMode = true
+        let pause = await job.run(.init(source: source, storage: slow, manifest: .init()))
+        XCTAssertEqual(pause?.reason, "timeout")
         XCTAssertTrue(stopped.withLock { $0 })
         let fetches = await server.fetches
         XCTAssertEqual(fetches, ignoringCancellation ? [practice] : [])
@@ -3675,6 +3677,34 @@ final class LibraryConversionTests: XCTestCase {
             XCTAssertEqual(reads, expected)
             XCTAssertFalse(store.isClaimed(.quiz))
         }
+    }
+
+    func testRefusalRestoredDuringListingPrecedesRevisionMismatch() async throws {
+        let (store, server, online) = try await agreed()
+        let path = review, endpoint = source
+        let original = await server.file(path)
+        let wrong = await server.file(practice)
+        let revision = try XCTUnwrap(original?.revision)
+        await server.restore(path, .init(data: try XCTUnwrap(wrong).data, revision: revision))
+        let budget = Budget()
+        var job = conversion(store, budget: budget)
+        await job.run(online)
+        budget.advance(3601)
+        let replacement = await server.seed(path, try XCTUnwrap(original).data)
+        @Sendable func setRevision(_ value: String) throws {
+            try store.write { db in
+                try db.execute(sql: "UPDATE sync_file_records SET last_revision = ? WHERE source = ? AND path = ?",
+                               arguments: [value, endpoint, path])
+            }
+        }
+        try setRevision(replacement)
+        await server.whileListing("Quizzes") {
+            do { try setRevision(revision) } catch { XCTFail("\(error)") }
+        }
+        var lines: [LibraryConversionPreflight.LogLine] = []
+        job.logBlocker = { lines.append($0) }
+        await job.run(online)
+        XCTAssertEqual(lines, [.init(publicText: "Library conversion quiz blocked: identity", moduleID: "review")])
     }
 
     func testRefusedAtThisRevisionNamesTheModuleUntilTheRecordChanges() async throws {

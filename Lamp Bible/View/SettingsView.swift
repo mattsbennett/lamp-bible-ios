@@ -428,6 +428,12 @@ struct SettingsView: View {
                             Text(manualSyncError ?? "Sync could not be completed.")
                         }
 
+                        if let pause = syncCoordinator.conversionPause {
+                            Label(pause, systemImage: "arrow.triangle.2.circlepath")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+
                         if syncCoordinator.libraryAwaitingMove {
                             Label(
                                 "This library is still in the earlier format. On your Mac, open Lamp Bible's Settings, choose Sync and press Move Library. This device syncs once it has moved.",

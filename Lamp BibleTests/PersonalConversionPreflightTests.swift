@@ -532,7 +532,7 @@ final class LibraryRecordsMoveTests: XCTestCase {
             emit: { lines.append($0) }, log: { logs.append($0) })
         XCTAssertEqual(logs, lines.map { .init(publicText: $0) })
         XCTAssertEqual(lines, ["LIBRARY PREFLIGHT sync claimed=devotional,highlights"
-            + " active[records=2 badOffers=0 writes=1 deletes=1] source2[records=1 badOffers=1 writes=0 deletes=2]"
+            + " active[records=2 badOffers=0 writes=1 deletes=1 noRevision=1] source2[records=1 badOffers=1 writes=0 deletes=2 noRevision=2]"
             + " source3[records=0 badOffers=0 writes=1 deletes=0 unknown=1]"
             + " marks=2 documents=3 rescuedOldWorkspaces=1 orphanWorkspaces=1 sweepable=1"
             + " bookPictures=2 commentaryPictures=1 dictionaryPictures=1 unplaceable=1"

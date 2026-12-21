@@ -7,6 +7,18 @@ import LampModuleKit
 /// Recheck ownership and the rows behind staged work in the transaction
 /// that flips the claim. A reimport can leave IDs and counts unchanged.
 enum ConversionInventory {
+    // A malformed row can block conversion precisely because the full
+    // model cannot decode. Read only its name for the pause in Settings.
+    static func moduleName(id: String, in db: Database) throws -> String? {
+        try String.fetchOne(db, sql: """
+            SELECT name FROM modules WHERE id = :id
+            UNION ALL SELECT name FROM translations WHERE id = :id
+            UNION ALL SELECT name FROM plans WHERE id = :id
+            UNION ALL SELECT name FROM quiz_modules WHERE id = :id
+            LIMIT 1
+            """, arguments: ["id": id])
+    }
+
     static func registryOwners(in db: Database) throws -> [Row] {
         // Even a row the pass skips owns its ID and takes space.
         // GRDB reads TEXT as a C string. Preserve embedded NULs in highlight IDs.

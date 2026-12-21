@@ -429,10 +429,23 @@ extension LibrarySyncPass {
         // Scheduled and polled passes also refresh the missing-module marks.
         checks?.libraryCheckStarted(source: source)
         var pass = self
+        pass.finalMode = conversion.finalMode
         if database.isSyncClaimed { pass.claimedAttempt = ClaimedPassTally.Attempt() }
         var settledManifest: LampSyncLibraryManifest?
         let outcome: Outcome
         do {
+            if conversion.finalMode, !database.isSyncClaimed {
+                if let stopped = try await prepareFinal(conversion, knownArchiveRevision: knownArchiveRevision) {
+                    switch stopped {
+                    case .moving(let pause):
+                        await reportMove(pause)
+                    default:
+                        Self.remember(nil, for: source, defaults: defaults)
+                    }
+                    return stopped
+                }
+                pass.claimedAttempt = ClaimedPassTally.Attempt()
+            }
             let canConvert = try await conversion.recoverPersonalClaims(source: source)
             let claims = database.claimedKinds
             if canConvert, !Set(conversion.kinds).isSubset(of: claims) {
@@ -453,11 +466,74 @@ extension LibrarySyncPass {
             if let manifest = settledManifest {
                 await conversion.synced(source: source, storage: storage, manifest: manifest)
             }
+        case .moving(let pause): await reportMove(pause)
         case .notMigrated, .phoneLibrary: Self.remember(nil, for: source, defaults: defaults)
         }
         if case .synced = outcome, pass.claimedAttempt != nil { return outcome }
         print("[LibrarySync] \(outcome)")
         return outcome
+    }
+
+    // The launch gate may run before a foreground pass can get to the roots.
+    func resumeFinalMove() async throws {
+        checks?.libraryCheckStarted(source: source)
+        do {
+            if case .moving(let pause) = try await prepareFinal(.live, knownArchiveRevision: nil) {
+                await reportMove(pause)
+            }
+        } catch {
+            checks?.libraryCheckFailed(source: source, reason: error.localizedDescription)
+            throw error
+        }
+    }
+
+    // Read the endpoint before claiming even a rebuild. The ordinary pass
+    // can create a settings bundle only after the local move has committed.
+    private func prepareFinal(_ conversion: LibraryConversion, knownArchiveRevision: String?) async throws -> Outcome? {
+        let snapshot: LampSyncSettingsStore.Snapshot?
+        do {
+            snapshot = try await LampSyncSettingsStore.read(
+                from: storage, knownArchiveRevision: knownArchiveRevision, patience: patience
+            )
+        } catch LampSyncSettingsStore.StoreError.notMigrated(let revision) {
+            if let pause = try await Self.missingBundlePause(database, source: source) { return .moving(pause) }
+            let own = try await Self.isThisDevicesOwnLibrary(in: storage, source: source,
+                                                            archiveRevision: revision, defaults: defaults)
+            return own ? .phoneLibrary : .notMigrated(archiveRevision: revision)
+        }
+        try Task.checkCancellation()
+        if snapshot == nil, let pause = try await Self.missingBundlePause(database, source: source) { return .moving(pause) }
+        guard try await conversion.recoverPersonalClaims(source: source) else { return .moving(.failed) }
+        let server = LibraryConversion.Server(source: source, storage: storage, manifest: snapshot?.bundle.manifest ?? .init())
+        let pause = await conversion.run(server)
+        try Task.checkCancellation()
+        if let checks, let manager = noticeManager ?? (database.isAppDatabase ? .shared : nil) {
+            if let failure = await conversion.finishMove(manager: manager, checks: checks, source: source) {
+                return .moving(failure)
+            }
+        }
+        return database.isSyncClaimed ? nil : .moving(pause)
+    }
+
+    // History at this endpoint means a bundle once existed. A provider
+    // still filling its local folder can look just like a new library.
+    @concurrent private static func missingBundlePause(
+        _ database: ModuleDatabase, source: String
+    ) async throws -> LibraryConversion.Pause? {
+        let files = try database.libraryRecords(source: source).sources[source]?.files
+        guard let files, !files.isEmpty else { return nil }
+        let id = files.keys.sorted().lazy.compactMap { LampSyncFolderLayout.remoteModuleID(of: $0) }.first
+        return .init(reason: "missingBundle", moduleID: id)
+    }
+
+    private func reportMove(_ pause: LibraryConversion.Pause?) async {
+        guard let checks, let pause else { return }
+        let name = await Task.detached { [database] () -> String? in
+            guard let id = pause.moduleID else { return nil }
+            if let name = try? database.read({ try ConversionInventory.moduleName(id: id, in: $0) }) { return name }
+            return try? database.phone.installedModules().first { LampExactID.same($0.module.id, id) }?.module.name
+        }.value
+        checks.libraryMoving(source: source, name: name, reason: pause.reason)
     }
 
     private static let archiveJudgementsKey = "LibrarySync.archiveJudgements.v1"
@@ -762,6 +838,7 @@ extension LibrarySyncPass {
     private static let marksKey = "LibrarySync.localMarks.v1"
 
     #if DEBUG
+    @TaskLocal nonisolated static var readingQueue: (@Sendable () -> Void)?
     @TaskLocal nonisolated static var readingRecords: (@Sendable () -> Void)?
     #endif
 
@@ -780,6 +857,26 @@ extension LibrarySyncPass {
 
     @concurrent private static func settingsDatabase(_ database: ModuleDatabase) async -> UserDatabase {
         database.userDatabase
+    }
+
+    // The claim freezes SQLite. Only a pass at this source may add
+    // its old deletions to the live, library-wide removal file.
+    @concurrent private static func frozenDeletions(
+        _ database: ModuleDatabase, source: String
+    ) async throws -> [SyncPendingManifestChange] {
+        #if DEBUG
+        readingQueue?()
+        #endif
+        return try database.read { try LibraryRecordsMove.deletions(in: $0, source: source) }
+    }
+
+    func handOverQueuedDeletions() async throws {
+        let key = LibraryRecordsMove.handOverKey(source)
+        guard !defaults.bool(forKey: key) else { return }
+        try Task.checkCancellation()
+        let rows = try await Self.frozenDeletions(database, source: source)
+        if !rows.isEmpty { try await LibraryRecordsMove.mergeDeletions(rows, at: database, source: source) }
+        defaults.set(true, forKey: key)
     }
 
     func runCore() async throws -> Outcome {

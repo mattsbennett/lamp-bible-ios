@@ -191,7 +191,7 @@ enum PersonalConversionPreflight {
                     let record = inputs.source.flatMap { source in
                         path.flatMap { inputs.records?.record($0, in: source) }
                     }
-                    if record?.pendingRevision != nil { module.add(.pendingRevision) }
+                    if !inputs.finalMode, record?.pendingRevision != nil { module.add(.pendingRevision) }
                     if inputs.source != nil, path != nil, record == nil { module.add(.noRecord) }
                     if kind != .highlights, module.role == .readOnly, record?.effectiveRevision == nil {
                         module.add(.readOnlyNoServerCopy)

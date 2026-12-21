@@ -7,11 +7,9 @@ import os
 /// Only a file still matching our staging note can be pruned. Only usermodules.db
 /// decides which store owns a kind, including on the first launch after a kill.
 ///
-/// A module with a record at the active source waits for that server's file
-/// at the recorded revision. A rebuilt copy stays until its file changes on a
-/// server. This applies to other sources' rows and to sync off, even if sync
-/// resumes with the same server. We rejected marker-based refetch because an
-/// interrupted replacement could upload the stripped copy back to the server.
+/// The settled pass waits for the recorded revision. Final conversion can
+/// rebuild against a different revision, keeping the agreement so core can
+/// decide the change. An undated rebuild is never a new local choice.
 ///
 /// Only staging a module can make a later start wait for the next run.
 /// A started module is staged or named in a diagnostic. A fully staged kind
@@ -24,6 +22,7 @@ struct LibraryConversion {
     }
 
     static let enabledKinds = productionKinds(in: ProcessInfo.processInfo.environment)
+    static let finalEnabled = false
     static let live = LibraryConversion(
         database: .shared, phone: .shared,
         support: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0],
@@ -65,14 +64,24 @@ struct LibraryConversion {
         }
     }
 
-    @MainActor func runAtLaunch(manager: ModuleSyncManager, schedule: () -> Void) async {
+    @MainActor func runAtLaunch(manager: ModuleSyncManager, checks: SyncCoordinator? = nil, schedule: () -> Void) async {
         do {
             try await LibrarySyncPass.withPassGate(manager, waiting: true, schedule: schedule) {
                 await convertAtLaunch()
+                if finalMode, !database.isSyncClaimed, await Task.detached(operation: { isSyncOff() }).value,
+                   let checks = checks ?? (database.isAppDatabase ? .shared : nil) {
+                    await finishMove(manager: manager, checks: checks, source: nil)
+                }
             }
         } catch {
             logDeferred(.init(publicText: "Launch conversion deferred: \(PhoneLibrary.errorCase(error))"))
         }
+    }
+
+    @discardableResult
+    @MainActor func finishMove(manager: ModuleSyncManager, checks: SyncCoordinator, source: String?) async -> Pause? {
+        guard finalMode, !database.isSyncClaimed, database.claimedKinds.isSuperset(of: ModuleType.allCases) else { return nil }
+        return await LibraryRecordsMove.run(manager: manager, source: source, checks: checks, finalMode: finalMode)
     }
 
     @MainActor private func convertAtLaunch() async {
@@ -80,7 +89,7 @@ struct LibraryConversion {
             removeOldEditorCache()
             return isSyncOff()
         }.value
-        guard off || kinds.contains(where: PersonalConversionPreflight.kinds.contains) else { return }
+        guard off || (!finalMode && kinds.contains(where: PersonalConversionPreflight.kinds.contains)) else { return }
         do { guard try await recoverPersonalClaims(source: nil) else { return } }
         catch {
             logDeferred(.init(publicText: "Personal recovery deferred: \(PhoneLibrary.errorCase(error))"))
@@ -113,6 +122,7 @@ struct LibraryConversion {
 
         private struct Rest {
             let until: ContinuousClock.Instant
+            let pause: Pause
             let failedStarts: Int
             var failedListings: Int
 
@@ -141,12 +151,14 @@ struct LibraryConversion {
         }
 
         @discardableResult
-        func begin(_ kind: ModuleType, endpoint: String? = nil, at now: ContinuousClock.Instant = .now) throws -> Int64? {
+        func begin(
+            _ kind: ModuleType, endpoint: String? = nil, at now: ContinuousClock.Instant = .now
+        ) throws -> (seconds: Int64, pause: Pause)? {
             try state.withLock {
                 guard $0.converting == nil, $0.edits[kind, default: 0] == 0 else { throw SyncError.alreadyRunning }
                 $0.converting = kind
                 guard let rest = $0.rests[Key(kind: kind, endpoint: endpoint)], rest.until > now else { return nil }
-                return rest.secondsLeft(at: now)
+                return (rest.secondsLeft(at: now), rest.pause)
             }
         }
 
@@ -161,7 +173,7 @@ struct LibraryConversion {
 
         func failed(
             _ kind: ModuleType, endpoint: String?, from start: ContinuousClock.Instant,
-            to now: ContinuousClock.Instant, listing: Bool = false, device: Bool = false
+            to now: ContinuousClock.Instant, listing: Bool = false, device: Bool = false, pause: Pause = .failed
         ) throws -> Int64 {
             try state.withLock {
                 try Task.checkCancellation()
@@ -175,7 +187,7 @@ struct LibraryConversion {
                 for _ in 0..<previous where delay > .zero && delay < cap {
                     delay = min(cap, delay * 2)
                 }
-                let rest = Rest(until: now + delay, failedStarts: listing ? starts : min(starts + 1, 72),
+                let rest = Rest(until: now + delay, pause: pause, failedStarts: listing ? starts : min(starts + 1, 72),
                                 failedListings: listing ? min(listings + 1, 72) : listings)
                 $0.rests[key] = rest
                 return rest.secondsLeft(at: now)
@@ -214,6 +226,7 @@ struct LibraryConversion {
         let recorded: Bool
         let revision: String?
         let method: Method
+        var rebuiltWithRecord: Bool?
         let fingerprint: String
         var digest: String
         // Only while staging, and only for the same usermodules.db file.
@@ -267,6 +280,7 @@ struct LibraryConversion {
     let phone: PhoneLibrary
     let support: URL
     var kinds = enabledKinds
+    var finalMode = finalEnabled
     var isSyncOff: () -> Bool = { true }
     var readNote: (URL) throws -> Data = { try Data(contentsOf: $0, options: .mappedIfSafe) }
     var fileDigest: (URL) throws -> String = { try LampSyncContentRevision.digest(forFileAt: $0) }
@@ -428,39 +442,74 @@ struct LibraryConversion {
         var total = 0
     }
 
-    @concurrent func run(_ server: Server?) async {
-        guard !kinds.isEmpty else { return }
+    struct Pause: Error, Equatable {
+        let reason: String
+        let moduleID: String?
+
+        static let failed = Pause(reason: "failed", moduleID: nil)
+        static let timeout = Pause(reason: "timeout", moduleID: nil)
+
+        static func failure(_ error: Error) -> Pause {
+            switch error {
+            case let pause as Pause: return pause
+            case Failure.expired: return .timeout
+            case let url as URLError where url.code == .timedOut: return .timeout
+            case let file as CocoaError where file.code == .fileWriteOutOfSpace:
+                return Pause(reason: "lowSpace", moduleID: nil)
+            default: return .failed
+            }
+        }
+    }
+
+    @discardableResult
+    @concurrent func run(_ server: Server?) async -> Pause? {
+        var pause: Pause?
+        guard !kinds.isEmpty else { return nil }
         var budget = Budget(now: clock())
         for kind in kinds where !database.isClaimed(kind) {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else { return pause }
             let progress = Progress()
             do {
                 try await convert(kind, server: server, budget: &budget, progress: progress)
+            } catch let stop as Pause {
+                if finalMode || (stop.reason != "backendTransition" && stop.reason != "lowSpace") { pause = pause ?? stop }
             } catch Failure.blocked {
-                // Already logged.
+                if finalMode { pause = pause ?? .failed }
             } catch let change as ClaimChange {
+                if finalMode { pause = pause ?? .failed }
                 logDeferred(.init(publicText: "Library conversion \(kind.rawValue) deferred: changed \(change.rawValue)\(progress.suffix)"))
             } catch let refusal as Refusal {
+                pause = pause ?? Pause(reason: refusal.rawValue, moduleID: progress.moduleID)
                 logBlocker(.init(publicText: "Library conversion \(kind.rawValue) blocked: \(refusal.rawValue)\(progress.suffix)",
                                  moduleID: progress.moduleID))
             } catch Failure.missingOnRead {
+                pause = pause ?? Pause(reason: "missingOnRead", moduleID: progress.moduleID)
                 logBlocker(.init(publicText: "Library conversion \(kind.rawValue) blocked: missingOnRead\(progress.suffix)",
                                  moduleID: progress.moduleID))
             } catch Failure.waitingForRevision {
+                pause = pause ?? Pause(reason: "waitingForRevision", moduleID: progress.moduleID)
                 logBlocker(.init(publicText: "Library conversion \(kind.rawValue) blocked: waitingForRevision\(progress.suffix)",
                                  moduleID: progress.moduleID))
             } catch Failure.laterStart where !Task.isCancelled {
                 logProgress(.init(publicText: "Library conversion \(kind.rawValue) continues: staged=\(progress.staged) of \(progress.total)"))
             } catch ModuleRebuild.Failure.notRebuildable(let kind, let id, let column) {
+                pause = pause ?? Pause(reason: "notRebuildable", moduleID: id)
                 // The source changed after preflight. Leave the whole kind unclaimed.
                 logBlocker(.init(publicText: "Library conversion \(kind.rawValue) blocked: notRebuildable \(column)\(progress.suffix)",
                                  moduleID: id))
             } catch {
+                if finalMode, !Task.isCancelled {
+                    switch error {
+                    case SyncError.alreadyRunning: break // An editor or staging already owns the kind.
+                    default: pause = pause ?? .failure(error)
+                    }
+                }
                 let reason = PhoneLibrary.errorCase(Task.isCancelled ? CancellationError() : error)
                 logDeferred(.init(publicText: "Library conversion \(kind.rawValue) deferred: \(reason)\(progress.suffix)",
                                   moduleID: progress.moduleID))
             }
         }
+        return pause
     }
 
     func makeDeadline(from start: ContinuousClock.Instant, after duration: Duration) -> Deadline {
@@ -535,11 +584,12 @@ struct LibraryConversion {
             try checkCancellation(error)
             let now = clock()
             progress.retryAfter = try database.conversionGate.failed(
-                kind, endpoint: endpoint, from: start, to: now, listing: true
+                kind, endpoint: endpoint, from: start, to: now, listing: true, pause: .failure(error)
             )
             guard case Failure.expired = error else { throw error }
             let seconds = start.duration(to: now).components.seconds
             logBlocker(.init(publicText: "Library conversion \(kind.rawValue) blocked: listTimedOut seconds=\(seconds)\(progress.suffix)"))
+            if finalMode { throw Pause.timeout }
             throw Failure.blocked
         }
     }
@@ -552,7 +602,7 @@ struct LibraryConversion {
                 publicText: "Library conversion \(report.kind.rawValue) blocked: \(blocker.rawValue)\(reason)",
                 moduleID: module?.id
             ))
-            throw Failure.blocked
+            throw Pause(reason: blocker.rawValue, moduleID: module?.id)
         }
     }
 
@@ -575,7 +625,9 @@ struct LibraryConversion {
         defer { database.conversionGate.end() }
         defer { progress.flush() }
         if let remaining {
-            logProgress(.init(publicText: "Library conversion \(kind.rawValue) resting: seconds=\(remaining)"))
+            logProgress(.init(publicText: "Library conversion \(kind.rawValue) resting: seconds=\(remaining.seconds)"))
+            // A poll during a failed request's backoff must keep the problem visible.
+            if finalMode { throw remaining.pause }
         }
         if PersonalConversionPreflight.kinds.contains(kind) {
             guard remaining == nil else { return }
@@ -586,7 +638,9 @@ struct LibraryConversion {
             } catch {
                 // Even a refusal before export can repeat a full scan every pass.
                 try checkCancellation(error)
-                progress.retryAfter = try database.conversionGate.failed(kind, endpoint: key, from: preparing, to: clock())
+                progress.retryAfter = try database.conversionGate.failed(
+                    kind, endpoint: key, from: preparing, to: clock(), pause: .failure(error)
+                )
                 throw error
             }
             database.conversionGate.staged(kind, endpoint: key)
@@ -614,7 +668,7 @@ struct LibraryConversion {
         try ModuleRebuild.clearTemporaryFiles()
         let generation = database.generation
         guard var report = try LibraryConversionPreflight.read(
-            database, kind: kind, source: source, availableBytes: availableBytes(database.fileURL)
+            database, kind: kind, source: source, availableBytes: availableBytes(database.fileURL), finalMode: finalMode
         ).first else { throw Failure.unsupported }
         progress.total = report.count
         func checkRefusal(_ id: String, path: String, record: LampSyncFileRecords.Record?) throws {
@@ -628,7 +682,7 @@ struct LibraryConversion {
 
         // A matching refusal is already conclusive, even during a rest.
         // Check it before listing and again if the listing refreshed the record.
-        if let source, !refusals.isEmpty {
+        if !finalMode, let source, !refusals.isEmpty {
             let records = try database.libraryRecords(source: source)
             for module in report.modules {
                 try Task.checkCancellation()
@@ -657,7 +711,7 @@ struct LibraryConversion {
                   let origin = cached.stagedIn, origin.place == store.place,
                   try fileDigest(extra.fileURL) == cached.digest else {
                 logBlocker(.init(publicText: "Library conversion \(kind.rawValue) blocked: libraryOnly", moduleID: id))
-                throw Failure.blocked
+                throw Pause(reason: "libraryOnly", moduleID: id)
             }
         }
 
@@ -666,21 +720,62 @@ struct LibraryConversion {
         if let server, let key {
             listing = try await self.listing(kind, paths: report.modules.map(\.path), server: server,
                                              endpoint: key, progress: progress)
-            report.checkServer(.init(manifest: server.manifest, listedPaths: Set(listing.keys)))
-            try requireClear(report)
+            if !finalMode {
+                report.checkServer(.init(manifest: server.manifest, listedPaths: Set(listing.keys)))
+                try requireClear(report)
+            }
         }
         // A record may have appeared while the folder was being listed.
         let records = try source.map { try database.libraryRecords(source: $0) }
-        var plans: [(id: String, path: String, revision: String?, method: Method)] = []
+        var plans: [(id: String, path: String, revision: String?, method: Method, recorded: Bool)] = []
+        var protect = Set<LampExactID>()
         for module in report.modules {
             try Task.checkCancellation()
             progress.moduleID = module.id
             guard let path = module.path else { throw Failure.changed }
             let record = source.flatMap { records?.record(path, in: $0) }
-            try checkRefusal(module.id, path: path, record: record)
-            let revision = record?.installedRevision
+            if !finalMode { try checkRefusal(module.id, path: path, record: record) }
+            let revision = recordedRevision(record)
             let method: Method
-            if let server, let remote = listing[LampExactID(path)] {
+            if finalMode, let server {
+                let remote = listing[LampExactID(path)]
+                let entry = server.manifest.entry(at: path)
+                var listed = remote?.revision ?? (entry?.isMember == true ? entry?.revision : nil)
+                // Core cannot include a name without a revision in its
+                // listing. A rebuild could then look like a fresh upload.
+                if remote != nil, listed == nil {
+                    listed = try await makeDeadline(from: clock(), after: .seconds(60)).remote {
+                        try await server.storage.revision(path: path)
+                    }
+                    guard listed != nil else { throw Failure.waitingForRevision }
+                }
+                func stop(_ blocker: LibraryConversionPreflight.Blocker) throws -> Never {
+                    logBlocker(.init(publicText: "Library conversion \(kind.rawValue) blocked: \(blocker.rawValue)",
+                                     moduleID: module.id))
+                    throw Pause(reason: blocker.rawValue, moduleID: module.id)
+                }
+                // In either gap core would refill the server with the phone's
+                // narrower export. Keep the original rows readable instead.
+                if remote == nil, entry == nil, revision != nil { try stop(.recordedButUnknown) }
+                if remote == nil, entry?.isMember == true, revision == nil { try stop(.memberWithoutACopy) }
+                if remote != nil, let listed, let revision,
+                   LampSyncConditionalWrite.namesSameRevision(listed, revision) {
+                    // A tombstone can cover an older copy than the one put
+                    // back on the server. Ask core which copy it deletes.
+                    if entry?.isMember == false {
+                        let local = LampSyncFilePlan.Local(path: path, changedSinceUpload: false,
+                                                          lastRevision: revision, savedAt: nil)
+                        let plan = LampSyncFilePlan.plan(manifest: server.manifest, local: [local],
+                                                        deletedLocally: [:], listing: [path: listed])
+                        method = plan.deleteLocally.contains(path) ? .rebuilt : .fetched
+                    } else {
+                        method = .fetched
+                    }
+                } else {
+                    method = .rebuilt
+                    if revision == nil, remote != nil || entry != nil { protect.insert(LampExactID(path)) }
+                }
+            } else if let server, let remote = listing[LampExactID(path)] {
                 // Folder listings can omit revisions. The read must still
                 // name the recorded revision before we accept its bytes.
                 let member = server.manifest.entry(at: path)
@@ -699,7 +794,8 @@ struct LibraryConversion {
                 }
                 method = .rebuilt
             }
-            plans.append((module.id, path, revision, method))
+            if finalMode && method == .fetched { try checkRefusal(module.id, path: path, record: record) }
+            plans.append((module.id, path, revision, method, record != nil))
         }
 
         // Rule out blockers for the whole kind before scanning any module.
@@ -708,8 +804,10 @@ struct LibraryConversion {
             try Task.checkCancellation()
             progress.moduleID = plan.id
             let hash = try database.read { try fingerprint(kind, plan.id, $0) }
-            staged.append(Entry(id: plan.id, path: plan.path, endpoint: key, recorded: plan.method == .fetched,
-                                revision: plan.revision, method: plan.method, fingerprint: hash, digest: ""))
+            staged.append(Entry(id: plan.id, path: plan.path, endpoint: key, recorded: plan.recorded,
+                                revision: plan.revision, method: plan.method,
+                                rebuiltWithRecord: plan.method == .rebuilt && plan.recorded ? true : nil,
+                                fingerprint: hash, digest: ""))
         }
         progress.moduleID = nil
         try hook(.preflight)
@@ -745,7 +843,7 @@ struct LibraryConversion {
                 LampExactID.same($0.path, entry.path) && LampExactID.same($0.id, entry.id) &&
                 $0.endpoint == entry.endpoint && $0.recorded == entry.recorded &&
                 LampExactID.same($0.revision, entry.revision) &&
-                $0.method == entry.method && $0.fingerprint == entry.fingerprint
+                $0.method == entry.method && $0.rebuiltWithRecord == entry.rebuiltWithRecord && $0.fingerprint == entry.fingerprint
             }), let file = file(entry.id, kind, in: installed),
                try reusable(file, digest: cached.digest) {
                 entry.digest = cached.digest
@@ -805,7 +903,13 @@ struct LibraryConversion {
             guard database.generation == generation,
                   try LampFileIdentity(regularFileAt: extra.fileURL) == extraIdentities[LampExactID(extra.module.id)]
             else { throw Failure.changed }
-            try await library.remove(moduleID: extra.module.id)
+            if finalMode {
+                guard let observed = extraIdentities[LampExactID(extra.module.id)],
+                      try await library.discardInstalledCopy(moduleID: extra.module.id, ifUnchangedSince: observed)
+                else { throw Failure.changed }
+            } else {
+                try await library.remove(moduleID: extra.module.id)
+            }
         }
         // A failed flip leaves these files staged, even if the person
         // removes the last module from the old store before the next pass.
@@ -821,11 +925,14 @@ struct LibraryConversion {
             guard let installed = file(entry.id, kind, in: files),
                   try LampFileIdentity(regularFileAt: installed.fileURL) == identities[LampExactID(entry.id)]
             else { throw Failure.incomplete }
+            if protect.contains(LampExactID(entry.path)) {
+                try setAside(installed.fileURL, entry: entry)
+            }
             try ConversionInventory.checkCounts(in: database, phone: phone, kind: kind, id: entry.id)
             if kind == .translation, phone.summary(moduleID: entry.id, kind: kind) == nil {
                 logBlocker(.init(publicText: "Library conversion \(kind.rawValue) blocked: summaryUnavailable",
                                  moduleID: entry.id))
-                throw Failure.blocked
+                throw Pause(reason: "summaryUnavailable", moduleID: entry.id)
             }
         }
         progress.moduleID = nil
@@ -840,6 +947,31 @@ struct LibraryConversion {
         note.refused?[kind.rawValue] = nil
         try save(note)
         try hook(.notified)
+    }
+
+    // The server can replace or delete this unagreed copy on the first
+    // pass. Publish a separate clone before the claim, also on a staging hit.
+    private func setAside(_ archive: URL, entry: Entry) throws {
+        let fm = FileManager.default
+        let folder = try database.setAsideParent()
+        guard try folder.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else { throw Failure.changed }
+        let name = (entry.path as NSString).lastPathComponent
+        let filename = name.utf8.count <= 180 ? entry.digest + "-" + name : entry.digest + ".lamp"
+        let destination = folder.appendingPathComponent(filename)
+        if fm.fileExists(atPath: destination.path) {
+            _ = try LampFileIdentity(regularFileAt: destination)
+            guard try fileDigest(destination) == entry.digest else { throw Failure.changed }
+            return
+        }
+        let scratch = folder.appendingPathComponent("." + UUID().uuidString)
+        defer { try? fm.removeItem(at: scratch) }
+        try fm.copyItem(at: archive, to: scratch)
+        guard try fileDigest(scratch) == entry.digest else { throw Failure.changed }
+        try fm.moveItem(at: scratch, to: destination)
+    }
+
+    private func recordedRevision(_ record: LampSyncFileRecords.Record?) -> String? {
+        finalMode ? record?.effectiveRevision : record?.installedRevision
     }
 
     private func file(_ id: String, _ kind: ModuleType, in files: [LampInstalledModuleFile]) -> LampInstalledModuleFile? {
@@ -905,12 +1037,14 @@ struct LibraryConversion {
             // Device work (including saving either note) gets the full hour.
             let contentFailure = failure is Refusal || failure is LampZlib.DecompressionError
             progress.retryAfter = try database.conversionGate.failed(
-                kind, endpoint: entry.endpoint, from: start, to: now, device: accepted && !contentFailure
+                kind, endpoint: entry.endpoint, from: start, to: now, device: accepted && !contentFailure,
+                pause: .failure(failure)
             )
             guard case Failure.expired = failure, !accepted, entry.method == .fetched else { throw failure }
             let elapsed = start.duration(to: now)
             logBlocker(.init(publicText: "Library conversion \(kind.rawValue) blocked: fetchTimedOut seconds=\(elapsed.components.seconds)\(progress.suffix)",
                              moduleID: entry.id))
+            if finalMode { throw Pause.timeout }
             throw Failure.blocked
         }
     }
@@ -1050,8 +1184,8 @@ struct LibraryConversion {
             for entry in staged {
                 if let source, let records {
                     let record = records.record(entry.path, in: source)
-                    guard (record != nil) == entry.recorded, record?.pendingRevision == nil,
-                          LampExactID.same(record?.installedRevision, entry.revision) else { throw Failure.changed }
+                    guard (record != nil) == entry.recorded, finalMode || record?.pendingRevision == nil,
+                          LampExactID.same(recordedRevision(record), entry.revision) else { throw Failure.changed }
                 }
                 guard try ConversionInventory.fingerprint(kind, id: entry.id, in: db) == entry.fingerprint else { throw Failure.changed }
                 try rebase(entry.path, digest: entry.digest, in: db)
@@ -1087,12 +1221,12 @@ struct LibraryConversion {
                     guard !blockers.contains(.backendTransition) else { throw ClaimChange.settlement }
                     try verify(db, nil)
                 } else {
-                    guard blockers.isEmpty else { throw ClaimChange.settlement }
+                    guard blockers.isEmpty || (finalMode && blockers.allSatisfy(\.settlesByPass)) else { throw ClaimChange.settlement }
                     try requireExactRecords(paths, in: db)
                     let records = try source.map {
                         try database.isSyncClaimed ? database.fileRecords() : ModuleDatabase.libraryRecords(source: $0, in: db)
                     }
-                    if let source, let records {
+                    if !finalMode, let source, let records {
                         guard !LibrarySyncPass.hasUnsentDocuments(source: source, database: database, records: records),
                               !LibrarySyncPass.hasUnsentReviews(source: source, database: database, records: records)
                         else { throw Failure.changed }
@@ -1247,13 +1381,13 @@ private extension LibraryConversion {
 
         let snapshot = try database.read { try PersonalConversion.Snapshot(kind, in: $0) }
         try afterPersonalSnapshot()
-        let inputs = try LibraryConversionPreflight.Inputs(database, source: source)
+        let inputs = try LibraryConversionPreflight.Inputs(database, source: source, finalMode: finalMode)
         guard var scan = try PersonalConversionPreflight.read(database, inputs: inputs, kind: kind).first
         else { throw Failure.unsupported }
         progress.total = scan.modules.count
         func block(_ reason: String, id: String? = nil) throws -> Never {
             logBlocker(.init(publicText: "Library conversion \(kind.rawValue) blocked: \(reason)", moduleID: id))
-            throw Failure.blocked
+            throw Pause(reason: reason, moduleID: id)
         }
         if let reason = scan.blockers.first {
             let owner = scan.modules.first { module in
@@ -1314,7 +1448,7 @@ private extension LibraryConversion {
                     guard member?.isMember != false, let remote = files[LampExactID(path)] else {
                         try reject(.readOnlyNoServerCopy, at: index)
                     }
-                    let recorded = inputs.records?.record(path, in: server.source)?.installedRevision
+                    let recorded = recordedRevision(inputs.records?.record(path, in: server.source))
                     if let listed = remote.revision ?? member?.revision,
                        !LampSyncConditionalWrite.namesSameRevision(listed, recorded) {
                         try block("waitingForRevision", id: scan.modules[index].id)
@@ -1322,6 +1456,9 @@ private extension LibraryConversion {
                 }
             }
             for (module, path) in zip(scan.modules, paths) {
+                // Personal exports can merge, including a module recreated
+                // after the phone forgot its previous agreement.
+                if finalMode, module.role != .readOnly || kind == .highlights { continue }
                 let entry = server.manifest.entry(at: path)
                 if entry?.isMember == false || (entry != nil && inputs.records?.record(path, in: server.source) == nil) {
                     try block("unsettled", id: module.id)
@@ -1354,7 +1491,7 @@ private extension LibraryConversion {
                 let id = scan.modules[index].id
                 let path = paths[index]
                 progress.moduleID = id
-                guard let revision = records.record(path, in: server.source)?.installedRevision else {
+                guard let revision = recordedRevision(records.record(path, in: server.source)) else {
                     try reject(.readOnlyNoServerCopy, at: index)
                 }
                 let fetched: PersonalConversion.FetchedModule
@@ -1407,7 +1544,7 @@ private extension LibraryConversion {
             let message = "Library conversion \(kind.rawValue) blocked: \(total.fields(for: kind))\(total.columns)"
             progress.queue(.init(publicText: message, moduleID: failure?.id, path: failure?.result.firstPictureMismatch),
                            to: logBlocker)
-            throw Failure.blocked
+            throw Pause(reason: "comparison", moduleID: failure?.id)
         }
         if kind == .devotional, let server, let records = inputs.records {
             try move.keepPublishedPictures(server, records: records)
@@ -1426,8 +1563,8 @@ private extension LibraryConversion {
                 for path in paths {
                     let before = inputs.records?.record(path, in: source)
                     let current = records.record(path, in: source)
-                    guard current?.pendingRevision == nil, (current == nil) == (before == nil),
-                          LampExactID.same(current?.installedRevision, before?.installedRevision)
+                    guard finalMode || current?.pendingRevision == nil, (current == nil) == (before == nil),
+                          LampExactID.same(recordedRevision(current), recordedRevision(before))
                     else { throw ClaimChange.record }
                 }
             }
@@ -1497,7 +1634,7 @@ private extension LibraryConversion {
         for (module, path) in candidates {
             try Task.checkCancellation()
             guard let local = exported[LampExactID(module.id)],
-                  let revision = records.record(path, in: server.source)?.installedRevision,
+                  let revision = recordedRevision(records.record(path, in: server.source)),
                   let file = listing.first(where: { !$0.isDirectory && LampExactID.same(folder + $0.name, path) }),
                   LampSyncConditionalWrite.namesSameRevision(file.revision ?? server.manifest.entry(at: path)?.revision, revision)
             else { continue }

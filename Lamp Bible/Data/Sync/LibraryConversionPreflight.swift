@@ -126,6 +126,7 @@ enum LibraryConversionPreflight {
 
     enum Blocker: String {
         case backendTransition, pendingPublication, pendingManifestChange, hasStoredWork
+        case recordedButUnknown, memberWithoutACopy
         case missingAgeGroups, duplicateQuestions
         case missingDuration, missingReadingsJSON, notRebuildable, editableBook, bundledRow
         case idCollision, invalidID, pathMismatch, pendingRevision, tombstoned, listedWithoutRecord, missingOnServer, lowSpace
@@ -274,11 +275,15 @@ enum LibraryConversionPreflight {
         let records: LampSyncFileRecords?
         let common: [Blocker]
 
-        init(_ database: ModuleDatabase, source: String?) throws {
+        let finalMode: Bool
+
+        init(_ database: ModuleDatabase, source: String?, finalMode: Bool = false) throws {
+            self.finalMode = finalMode
             self.source = source
             records = try source.map { try database.libraryRecords(source: $0) }
             var reasons = try database.read { try blockers(in: $0, source: source, documents: database.documentsURL) }
-            if let source, LibrarySyncPass.hasStoredWork(librarySource: source, database: database, records: records) {
+            if finalMode { reasons.removeAll(where: \.settlesByPass) }
+            else if let source, LibrarySyncPass.hasStoredWork(librarySource: source, database: database, records: records) {
                 reasons.append(.hasStoredWork)
             }
             common = reasons
@@ -286,9 +291,9 @@ enum LibraryConversionPreflight {
     }
 
     static func read(
-        _ database: ModuleDatabase, kind requested: ModuleType? = nil, source: String?, availableBytes: Int64?
+        _ database: ModuleDatabase, kind requested: ModuleType? = nil, source: String?, availableBytes: Int64?, finalMode: Bool = false
     ) throws -> [Report] {
-        try read(database, kind: requested, inputs: Inputs(database, source: source), availableBytes: availableBytes)
+        try read(database, kind: requested, inputs: Inputs(database, source: source, finalMode: finalMode), availableBytes: availableBytes)
     }
 
     private static func read(
@@ -344,7 +349,7 @@ enum LibraryConversionPreflight {
                     report.largestBytes = max(report.largestBytes, bytes)
                     let file = installed[kind]?[key]
                     module.notSynced = file == nil
-                    checkPath(kind, file: file, source: inputs.source, records: inputs.records, module: &module)
+                    checkPath(kind, file: file, source: inputs.source, records: inputs.records, finalMode: inputs.finalMode, module: &module)
                     if kind == .translation {
                         // The pass skips bundled rows. A claim would expose
                         // them as user files, even on the fetch path.
@@ -374,7 +379,7 @@ enum LibraryConversionPreflight {
 
     private static func checkPath(
         _ type: ModuleType, file: String?, source: String?, records: LampSyncFileRecords?,
-        module: inout ModuleCheck
+        finalMode: Bool, module: inout ModuleCheck
     ) {
         let kind = LampSyncContentKind(type)
         let expected = try? LampSyncFolderLayout.modulePath(kind: kind, moduleID: module.id)
@@ -388,8 +393,8 @@ enum LibraryConversionPreflight {
         // The pass uses the stored filename even when it differs from
         // core's. A mismatch can have a pending write of its own.
         guard let source else { return }
-        if let record = records?.record(recorded, in: source) {
-            if record.pendingRevision != nil { module.blockers.append(.pendingRevision) }
+        if let record = records?.record(recorded, in: source), !finalMode || record.effectiveRevision != nil {
+            if !finalMode, record.pendingRevision != nil { module.blockers.append(.pendingRevision) }
         } else {
             module.noRecord = true
             module.needsPass = true

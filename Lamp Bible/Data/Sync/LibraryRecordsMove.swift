@@ -2,6 +2,7 @@ import Foundation
 import GRDB
 import LampCore
 import LampModuleKit
+import os
 
 enum LibraryRecordsMove {
     // Hosted and UI tests share the app container, so only their fixtures may move.
@@ -14,6 +15,7 @@ enum LibraryRecordsMove {
         var unreadable = 0
         var writes = 0
         var deletes = 0
+        var noRevision = 0
         var unknown = 0
     }
 
@@ -71,6 +73,7 @@ enum LibraryRecordsMove {
                 let name = LampExactID.same(id.string, active) ? "active" : "source\(index + 1)"
                 line += " \(name)[records=\(counts.records) badOffers=\(counts.unreadable)"
                 line += " writes=\(counts.writes) deletes=\(counts.deletes)"
+                if counts.noRevision > 0 { line += " noRevision=\(counts.noRevision)" }
                 if counts.unknown > 0 { line += " unknown=\(counts.unknown)" }
                 line += "]"
             }
@@ -107,12 +110,15 @@ enum LibraryRecordsMove {
                 }
             }
             for row in try Row.fetchAll(db, sql: """
-                SELECT source, change, COUNT(*) AS n FROM sync_pending_manifest_changes GROUP BY source, change
+                SELECT source, change, COUNT(*) AS n, COUNT(*) - COUNT(revision) AS unversioned
+                FROM sync_pending_manifest_changes GROUP BY source, change
                 """) {
                 let id = LampExactID(row["source"])
                 switch SyncPendingManifestChange.Change(rawValue: row["change"]) {
                 case .write: scan.sources[id, default: Source()].writes = row["n"]
-                case .delete: scan.sources[id, default: Source()].deletes = row["n"]
+                case .delete:
+                    scan.sources[id, default: Source()].deletes = row["n"]
+                    scan.sources[id, default: Source()].noRevision = row["unversioned"]
                 case nil: scan.sources[id, default: Source()].unknown += row["n"] as Int
                 }
             }
@@ -259,15 +265,23 @@ enum LibraryRecordsMove {
             do {
                 try await LibrarySyncPass.withPassGate(manager, waiting: true, schedule: schedule) {
                     guard !manager.database.isSyncClaimed else { return }
-                    await run(manager: manager, source: LibraryConversionPreflight.librarySource(for: checks.settings),
-                              checks: checks)
+                    if LibraryConversion.finalEnabled, checks.settings.backend != .none {
+                        // An editor may have deferred only the last claim.
+                        // Give it first use of the roots, but still check the server.
+                        guard let endpoint = libraryEndpoint(for: checks.activeStorage) else { return }
+                        let pass = LibrarySyncPass(storage: endpoint, source: endpoint.librarySource)
+                        try await pass.resumeFinalMove()
+                    } else {
+                        await run(manager: manager, source: LibraryConversionPreflight.librarySource(for: checks.settings),
+                                  checks: checks)
+                    }
                     if manager.database.isSyncClaimed {
                         LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE sync claimed ms=\(elapsedMS())").write()
                     }
                 }
             } catch {
                 // Waiting for the gate throws only on cancellation.
-                if !manager.database.isSyncClaimed, let source = LibraryConversionPreflight.librarySource(for: checks.settings) {
+                if !LibraryConversion.finalEnabled, !manager.database.isSyncClaimed, let source = LibraryConversionPreflight.librarySource(for: checks.settings) {
                     checks.recordsMoveDeferred(source: source)
                 }
                 LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE sync deferred=\(PhoneLibrary.errorCase(error))").write()
@@ -292,16 +306,22 @@ enum LibraryRecordsMove {
 
     /// The caller owns the launch gate until the cached claim agrees with
     /// SQLite. Only fixtures can exercise the move while it is disabled.
+    @discardableResult
     @MainActor static func run(
         manager: ModuleSyncManager, source: String?, checks: SyncCoordinator,
+        finalMode: Bool = LibraryConversion.finalEnabled,
+        trackingRoot: URL? = nil,
+        afterHeldRead: @escaping @Sendable () async throws -> Void = {},
         after: @escaping @Sendable (Step) throws -> Void = { _ in },
         log: (String) -> Void = { LibraryConversionPreflight.LogLine(publicText: $0).write() }
-    ) async {
+    ) async -> LibraryConversion.Pause? {
         let store = manager.database
-        guard manager.isSyncing, enabled || !store.isAppDatabase else { return }
+        guard manager.isSyncing, enabled || !store.isAppDatabase else { return finalMode ? .failed : nil }
         do {
-            try await move(store, source: source, after: after) { milliseconds, inventory in
-                await checks.recordsMoveCommitted()
+            try await move(store, source: source, finalMode: finalMode, selection: checks.moveSource,
+                           trackingRoot: trackingRoot ?? store.phone.library.rootURL,
+                           afterHeldRead: afterHeldRead, after: after) { milliseconds, inventory in
+                await checks.recordsMoveCommitted(handedOver: finalMode ? source : nil)
                 log("LIBRARY MOVE sync commit ms=\(milliseconds)")
                 for line in inventory { log("LIBRARY MOVE sync " + line) }
             }
@@ -312,15 +332,20 @@ enum LibraryRecordsMove {
                 if store.isSyncClaimed {
                     checks.libraryCheckStarted(source: source)
                     checks.libraryCheckFailed(source: source, reason: "Sync records moved but the library marker couldn’t be saved.")
-                } else {
+                } else if !finalMode {
                     checks.recordsMoveDeferred(source: source)
                 }
             }
+            if finalMode, !store.isSyncClaimed, (error as? Stop) != .rootsInUse {
+                return .failure(error)
+            }
         }
+        return nil
     }
 
     @concurrent private static func move(
-        _ store: ModuleDatabase, source: String?, after: @Sendable (Step) throws -> Void,
+        _ store: ModuleDatabase, source: String?, finalMode: Bool, selection: OSAllocatedUnfairLock<String?>,
+        trackingRoot: URL, afterHeldRead: @Sendable () async throws -> Void, after: @Sendable (Step) throws -> Void,
         committed: @MainActor (UInt64, [String]) async -> Void
     ) async throws {
         let root = store.phone.library.rootURL
@@ -329,8 +354,8 @@ enum LibraryRecordsMove {
             guard !store.rootsResolved else { throw Stop.rootsInUse }
             let generation = store.generation
             let snapshot = try store.read { db in
-                try check(db, source: source, documents: store.documentsURL)
-                return try Snapshot(db)
+                try check(db, source: source, documents: store.documentsURL, finalMode: finalMode)
+                return try Snapshot(db, active: finalMode ? source : nil, finalMode: finalMode)
             }
             try after(.checked)
 
@@ -345,10 +370,10 @@ enum LibraryRecordsMove {
             _ = try pictures(store, phone: store.phone, paths: paths) {
                 copies.append(Copy(from: $0, to: $1))
             }
-            try discardAbandonedCopies(in: staging, root: root, keeping: copies)
-            for copy in copies { try copy.stage(in: root, trackingIn: staging) }
+            try discardAbandonedCopies(in: staging, root: trackingRoot, keeping: copies)
+            for copy in copies { try copy.stage(in: trackingRoot, trackingIn: staging) }
             try after(.staged)
-            for copy in copies { try copy.stage(in: root, trackingIn: staging) }
+            for copy in copies { try copy.stage(in: trackingRoot, trackingIn: staging) }
             try after(.verified)
 
             var records = snapshot.records
@@ -360,6 +385,10 @@ enum LibraryRecordsMove {
                           LampExactID.same(history.files[index].key, path) else { continue }
                     records.sources[source]?.highlightModuleIDsBySet[set.id] = id
                 }
+            }
+            if finalMode {
+                try await handOver(snapshot.deletions, source: source, library: store.phone.library,
+                                   records: &records, afterHeldRead: afterHeldRead)
             }
             try records.save(toLibraryAt: root)
             try after(.recordsWritten)
@@ -376,8 +405,15 @@ enum LibraryRecordsMove {
 
             let milliseconds = try store.claimSync(generation: generation) { db in
                 try Task.checkCancellation()
-                try check(db, source: source, documents: store.documentsURL)
+                try check(db, source: source, documents: store.documentsURL, finalMode: finalMode)
                 guard try Snapshot.rows(in: db) == snapshot.rows else { throw Stop.changed }
+                if finalMode {
+                    guard try Snapshot.queue(in: db) == snapshot.queue else { throw Stop.changed }
+                    // Sample the selection last, after waiting for the writer.
+                    // Never make a settings edit wait on a SQLite transaction.
+                    let active = selection.withLock { $0 }
+                    guard LampExactID.same(active, source) else { throw Stop.changed }
+                }
             }
             await committed(milliseconds, inventory)
             try after(.claimed)
@@ -410,22 +446,130 @@ enum LibraryRecordsMove {
         try? FileManager.default.removeItem(at: scratchFile(in: root))
     }
 
-    private static func check(_ db: Database, source: String?, documents: URL) throws {
+    private static func check(_ db: Database, source: String?, documents: URL, finalMode: Bool) throws {
         let kinds = try String.fetchAll(db, sql: "SELECT kind FROM library_claims")
         guard Set(ModuleType.allCases.map(\.rawValue)).isSubset(of: kinds),
               !kinds.contains("sync") else { throw Stop.missingClaims }
         let blockers = try LibraryConversionPreflight.blockers(in: db, source: source, documents: documents)
         if blockers.contains(.backendTransition) { throw Stop.switchPending }
-        // Publications are derived from exports by core. Only the active
-        // source's pending manifest writes and deletions must settle first.
-        if blockers.contains(.pendingManifestChange) { throw Stop.queued }
+        if !finalMode, blockers.contains(.pendingManifestChange) { throw Stop.queued }
+    }
+
+    // Ask the library directly. Its cached listing can predate an import.
+    private static func heldModules(_ library: LampLibrary, merging: Bool) async throws -> Set<LampExactID> {
+        var held = Set<LampExactID>()
+        func include(_ path: @autoclosure () throws -> String) throws {
+            do {
+                held.insert(LampExactID(try path()))
+            } catch LampSyncFolderLayout.PathError.unsafe where merging {
+                LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE skipped holding: unmappable module ID").write()
+            }
+        }
+        for file in try await library.installedModuleFiles() {
+            try include(try file.syncPath())
+        }
+        for module in try await library.editableModules() {
+            try include(try LampSyncFolderLayout.modulePath(kind: .init(module.kind), moduleID: module.id))
+        }
+        for set in try await library.highlightSets() {
+            if let id = set.moduleID, !id.isEmpty {
+                try include(try LampSyncFolderLayout.modulePath(kind: .highlights, moduleID: id))
+            }
+        }
+        return held
+    }
+
+    static func handOverKey(_ source: String) -> String {
+        "LibrarySync.handedOver.v1." + Data(source.utf8).base64EncodedString()
+    }
+
+    @concurrent static func mergeDeletions(
+        _ deletions: [SyncPendingManifestChange], at store: ModuleDatabase, source: String
+    ) async throws {
+        var records = try store.fileRecords()
+        let before = records
+        try await handOver(deletions, source: source, library: store.phone.library,
+                           records: &records, merge: true, afterHeldRead: {})
+        if records != before { try records.save(toLibraryAt: store.phone.library.rootURL) }
+    }
+
+    private static func handOver(
+        _ deletions: [SyncPendingManifestChange], source: String?, library: LampLibrary,
+        records: inout LampSyncFileRecords, merge: Bool = false, afterHeldRead: @Sendable () async throws -> Void
+    ) async throws {
+        var removals = LampSyncRemovedModules()
+        var seeds = [String: LampSyncFileRecords.Record]()
+        if let source, !deletions.isEmpty {
+            let held = try await heldModules(library, merging: merge)
+            try await afterHeldRead()
+            // A revision belongs to the exact path. Core carries only
+            // the upload digest from Devotionals/ to Writing/.
+            let existing = Set(records.sources[source]?.files.keys.map { LampExactID($0) } ?? [])
+            for deletion in deletions {
+                let key = NotesSyncSnapshot.currentPath(deletion.path)
+                let path = key.string
+                guard !held.contains(key), LampSyncLocalDeletion.target(of: path) != .collection else { continue }
+                removals.record(path, at: deletion.at)
+                guard !existing.contains(key) else { continue }
+                let kind = LampSyncFolderLayout.kind(of: path)
+                if LampExactID.same(deletion.path, path), let revision = deletion.revision {
+                    seeds[path] = .init(installedRevision: revision)
+                } else if kind == .module(.notes) || kind == .module(.devotionals), seeds[path] == nil {
+                    // Core forgets unagreed module removals. The old phone
+                    // queued these only when it had an agreement.
+                    let digest = records.record(deletion.path, in: source)?.uploadedDigest
+                    seeds[path] = .init(uploadedDigest: digest)
+                }
+            }
+        }
+        let root = library.rootURL
+        try LampSyncRemovedModules.update(inLibraryAt: root) { live in
+            if merge {
+                for (path, time) in removals.removedAt { live.record(path, at: time) }
+            } else {
+                live = removals
+            }
+        }
+        guard let source, !removals.removedAt.isEmpty else { return }
+        // A create may already have cancelled its removal before we wrote.
+        // After this read the creator itself will cancel under the same lock.
+        let nowHeld = try await heldModules(library, merging: merge)
+        try LampSyncRemovedModules.forget(nowHeld.map(\.string), carried: removals.removedAt, inLibraryAt: root)
+        if let index = records.sources.index(forKey: source),
+           !LampExactID.same(records.sources[index].key, source) {
+            guard merge else { throw Stop.ambiguous }
+            LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE skipped seeds: ambiguous source").write()
+            return
+        }
+        for (path, seed) in seeds where !nowHeld.contains(LampExactID(path)) {
+            guard records.record(path, in: source) == nil else {
+                guard merge else { throw Stop.ambiguous }
+                LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE skipped seed: ambiguous path").write()
+                continue
+            }
+            records.sources[source, default: .init()].files[path] = seed
+        }
+    }
+
+    static func deletions(in db: Database, source: String) throws -> [SyncPendingManifestChange] {
+        try SyncPendingManifestChange.filter(Column("source") == source)
+            .order(Column("at"), Column("path")).fetchAll(db).filter { $0.change == .delete }
     }
 
     private struct Snapshot {
         let rows: [Row]
         var records = LampSyncFileRecords()
 
-        init(_ db: Database) throws {
+        let queue: [Row]
+        let deletions: [SyncPendingManifestChange]
+
+        init(_ db: Database, active: String?, finalMode: Bool) throws {
+            queue = finalMode ? try Self.queue(in: db) : []
+            if let active {
+                deletions = try LibraryRecordsMove.deletions(in: db, source: active)
+            } else {
+                deletions = []
+            }
             rows = try Self.rows(in: db)
             for source in try String.fetchAll(db, sql: "SELECT DISTINCT source FROM sync_file_records") {
                 // SQLite can represent two endpoints core's String keys
@@ -433,6 +577,14 @@ enum LibraryRecordsMove {
                 guard records.sources[source] == nil, !source.utf8.contains(0) else { throw Stop.ambiguous }
                 records.sources[source] = try ModuleDatabase.libraryRecords(source: source, in: db).sources[source]
             }
+        }
+
+        static func queue(in db: Database) throws -> [Row] {
+            try Row.fetchAll(db, sql: """
+                SELECT CAST(source AS BLOB), CAST(path AS BLOB), CAST(change AS BLOB),
+                       CAST(revision AS BLOB), CAST(replacing AS BLOB), at
+                FROM sync_pending_manifest_changes ORDER BY source, path
+                """)
         }
 
         // Compare even the rows hidden by canonical path folding. Cast
@@ -470,8 +622,8 @@ enum LibraryRecordsMove {
     private static func discardAbandonedCopies(in staging: URL, root: URL, keeping copies: [Copy]) throws {
         var previous = [Copy]()
         try collect(staging, into: root, copies: &previous)
-        let current = Set(copies.map { $0.to.standardizedFileURL.path })
-        for old in previous where !current.contains(old.to.standardizedFileURL.path) {
+        let current = try Set(copies.map { try $0.relativePath(in: root) })
+        for old in previous where try !current.contains(old.relativePath(in: root)) {
             try old.discardTrackedCopy()
         }
     }
@@ -491,6 +643,11 @@ enum LibraryRecordsMove {
             try fm.removeItem(at: from)
         }
 
+        func relativePath(in root: URL) throws -> String {
+            guard let path = LampPath.relativePath(of: to, under: root) else { throw Stop.unplaceable }
+            return path
+        }
+
         func stage(in root: URL, trackingIn staging: URL) throws {
             try Task.checkCancellation()
             let fm = FileManager.default
@@ -500,10 +657,7 @@ enum LibraryRecordsMove {
                 if source.size == staged.size, source.modifiedSeconds == staged.modifiedSeconds,
                    source.modifiedNanoseconds == staged.modifiedNanoseconds { return }
             }
-            let prefix = root.standardizedFileURL.path + "/"
-            let path = to.standardizedFileURL.path
-            guard path.hasPrefix(prefix) else { throw Stop.unplaceable }
-            let link = staging.appendingPathComponent(String(path.dropFirst(prefix.count)))
+            let link = staging.appendingPathComponent(try relativePath(in: root))
             if fm.fileExists(atPath: link.path) {
                 try Copy(from: link, to: to).discardTrackedCopy()
             }
