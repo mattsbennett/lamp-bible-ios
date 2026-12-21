@@ -181,7 +181,9 @@ struct ModuleSettingsView: View {
         }
         .task { await loadModules() }
         .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { notification in
-            if LibraryModulesChange.types(in: notification).contains(.commentary) { Task { await loadModules() } }
+            if !LibraryModulesChange.types(in: notification).isDisjoint(with: [.commentary, .dictionary]) {
+                Task { await loadModules() }
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .translationsDidChange)) { _ in
             Task { await loadModules() }

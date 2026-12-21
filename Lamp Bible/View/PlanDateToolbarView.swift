@@ -15,29 +15,22 @@ struct PlanDateToolbarView: ToolbarContent {
     /// the bar if it is given an explicit width.
     let availableWidth: CGFloat
 
-    /// Space kept clear on the trailing edge for the presentation remote (a 44pt
-    /// capsule), the bar's own margins, and the gap between the two.
-    private let trailingAllowance: CGFloat = 86
-
-    /// Everything the remote isn't using, within bounds that stop the date pill
-    /// from stretching absurdly wide on iPad.
+    /// Leave the navigation bar's margins on both sides and cap the width on iPad.
     private var stepperWidth: CGFloat {
-        min(max(availableWidth - trailingAllowance, 200), 520)
+        min(max(availableWidth - 2 * 16, 200), 520)
     }
 
     /// Candidate label widths, widest first. `ViewThatFits` walks these in order
     /// and takes the first that fits the pill, so the full form shows whenever
     /// there is room and only degrades under real pressure — a narrow device, a
     /// long weekday/month pairing, or large Dynamic Type.
-    private enum LabelWidth: CaseIterable {
+    private enum LabelWidth {
         case full        // Sunday, August 30
         case abbreviated // Sun, Aug 30
         case minimal     // Aug 30
     }
 
-    /// A year is appended whenever the date falls outside the current one, at
-    /// every width. That used to force a permanent downgrade to the abbreviated
-    /// form; now it just makes the wider candidates less likely to be chosen.
+    /// Every candidate includes the year for dates outside the current year.
     private func dateLabel(_ width: LabelWidth) -> String {
         let calendar = Calendar.current
         let isCurrentYear = calendar.component(.year, from: date)
@@ -61,10 +54,6 @@ struct PlanDateToolbarView: ToolbarContent {
     }
 
     var body: some ToolbarContent {
-        // All three controls live in the principal slot so the stepper reads as
-        // one unit centred in the bar. Splitting it across leading/principal/
-        // trailing let the presentation remote crowd into the trailing edge and
-        // pushed the date off centre.
         ToolbarItem(placement: .principal) {
             HStack(spacing: 6) {
                 stepButton(days: -1, systemImage: "chevron.left")
@@ -75,15 +64,7 @@ struct PlanDateToolbarView: ToolbarContent {
         }
     }
 
-    /// Each arrow gets its own glass circle sized to match the presentation
-    /// remote across the bar.
-    ///
-    /// This deliberately avoids `buttonStyle(.glass)`, which derives its capsule
-    /// from the label's intrinsic size and its own control metrics: a chevron is a
-    /// much narrower glyph than the remote's `play.rectangle.on.rectangle`, so it
-    /// came out visibly smaller, and neither a frame on the label nor one on the
-    /// finished button would override it. `glassEffect` takes the shape and the
-    /// size from us instead.
+    /// Each arrow has a fixed 44 pt target, leaving the rest for the date.
     private func stepButton(days: Int, systemImage: String) -> some View {
         Button {
             date = Calendar.current.date(byAdding: .day, value: days, to: date)!
@@ -91,10 +72,9 @@ struct PlanDateToolbarView: ToolbarContent {
             stepLabel(systemImage)
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(days < 0 ? "Previous day" : "Next day")
     }
 
-    /// Pre-26 has no Liquid Glass, and these arrows carried no background there
-    /// either, so the fallback is the bare glyph at the same 44pt target.
     @ViewBuilder
     private func stepLabel(_ systemImage: String) -> some View {
         let glyph = Image(systemName: systemImage)
@@ -142,6 +122,7 @@ struct PlanDateToolbarView: ToolbarContent {
             .padding(.vertical, 6)
         }
         .modifier(ConditionalGlassButtonStyle())
+        .accessibilityIdentifier("lamp.plan.date")
         .sheet(
             isPresented: $showingDatePicker
         ) {

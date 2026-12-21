@@ -5,6 +5,7 @@
 //  Created by Matthew Bennett on 2023-11-04.
 //
 import SwiftUI
+import UIKit
 import LampCore
 import LampModuleKit
 
@@ -46,11 +47,16 @@ enum ContinueRefresh {
 
 struct PlanView: View {
     @State private var userSettings: UserSettings?
+    @State private var editableSettings = UserSettings()
     @State private var planViewRefreshId = UUID()
     @State private var showingDatePicker = false
     @State private var showingInfoModal = false
     @State private var date = Date.now
     @State private var plansMetaData: PlansMetaData = PlansMetaData(plans: [], date: Date.now, userSettings: UserSettings())
+    @State private var todayScroll = ScrollPosition()
+    // Track geometry without invalidating PlanView on every scroll frame.
+    private final class TodayOffset { var y: CGFloat = 0 }
+    @State private var todayOffset = TodayOffset()
     @State private var plans: [Plan] = []
     /// Inputs whose metadata was built from readable databases. Recorded only
     /// on success, so a build that raced a database opening is retried.
@@ -71,14 +77,9 @@ struct PlanView: View {
     @State private var deckImportError: String?
     @Environment(\.colorScheme) var colorScheme
 
-    /// The app target deploys to iOS 18, so this is a live branch: only the glass
-    /// bar on 26 makes a primary-coloured label readable.
-    private var iOS26OrLater: Bool {
-        if #available(iOS 26, *) {
-            return true
-        } else {
-            return false
-        }
+    private var inactiveBarColor: Color {
+        if #available(iOS 26, *) { return .primary }
+        return .secondary
     }
 
     // Deep link navigation
@@ -87,61 +88,61 @@ struct PlanView: View {
     var body: some View {
         @Bindable var navigator = navigator
         GeometryReader { geometry in
-            NavigationStack(path: $navigator.stack) {
-                mainContent(geometry: geometry)
-                    .simultaneousGesture(TapGesture().onEnded { navigator.resetPendingLibrary() },
-                                         isEnabled: navigator.libraryIsUp)
-                    .alert("Couldn’t Update Continue", isPresented: keepAlert(inLibrary: false)) {
-                        Button("OK", role: .cancel) {}
-                    } message: { Text(keepError ?? "") }
-                    .frame(maxWidth: .infinity)
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        PlanDateToolbarView(
-                            date: $date,
-                            showingDatePicker: $showingDatePicker,
-                            availableWidth: geometry.size.width
-                        )
-                    }
-                    .toolbar {
-                        ToolbarItem(placement: .topBarTrailing) {
-                            NavigationLink(value: AppNavigator.Screen.settings) {
-                                Image(systemName: "gear")
+            // Mount only the selected tab so VoiceOver sees one navigation stack.
+            // Today's date and scroll position belong to PlanView across switches.
+            Group {
+                if navigator.selectedTab == .today {
+                    tabStack(.today) {
+                        mainContent(geometry: geometry)
+                            .frame(maxWidth: .infinity)
+                            .navigationBarTitleDisplayMode(.inline)
+                            .toolbar {
+                                PlanDateToolbarView(
+                                    date: $date,
+                                    showingDatePicker: $showingDatePicker,
+                                    availableWidth: geometry.size.width
+                                )
                             }
-                            .accessibilityLabel("Settings")
-                        }
                     }
-                    .planBottomBar {
-                        bottomBar
+                } else {
+                    tabStack(.settings) {
+                        SettingsView(externalApps: externalBibleApps, userSettings: $editableSettings,
+                                     planViewRefreshId: $planViewRefreshId)
                     }
-                    .navigationDestination(for: AppNavigator.Screen.self, destination: destination)
-                    // A .lampdeck opened from Files, Mail, or AirDrop lands in
-                    // the deck library rather than the module importer.
-                    .onChange(of: deepLinkManager.pendingDeckImportURL) { _, url in
-                        guard let url else { return }
-                        deepLinkManager.clearPendingDeckImport()
-                        do {
-                            try PresentationDeckStorage.shared.importDeck(from: url)
-                            NotificationCenter.default.post(
-                                name: .presentationDecksDidChange,
-                                object: nil
-                            )
-                            navigator.present(.importedDecks)
-                        } catch {
-                            deckImportError = error.localizedDescription
-                        }
-                    }
-                    .alert(
-                        "Deck Unavailable",
-                        isPresented: Binding(
-                            get: { deckImportError != nil },
-                            set: { if !$0 { deckImportError = nil } }
-                        )
-                    ) {
-                        Button("OK", role: .cancel) { deckImportError = nil }
-                    } message: {
-                        Text(deckImportError ?? "")
-                    }
+                }
+            }
+            .planBottomBar(isVisible: navigator.path.isEmpty) { bottomBar }
+            .simultaneousGesture(TapGesture().onEnded { navigator.resetPendingLibrary() },
+                                 isEnabled: navigator.libraryIsUp)
+            .alert("Couldn’t Update Continue", isPresented: keepAlert(inLibrary: false)) {
+                Button("OK", role: .cancel) {}
+            } message: { Text(keepError ?? "") }
+            // A .lampdeck opened from Files, Mail, or AirDrop lands in
+            // the deck library rather than the module importer.
+            .onChange(of: deepLinkManager.pendingDeckImportURL) { _, url in
+                guard let url else { return }
+                deepLinkManager.clearPendingDeckImport()
+                do {
+                    try PresentationDeckStorage.shared.importDeck(from: url)
+                    NotificationCenter.default.post(
+                        name: .presentationDecksDidChange,
+                        object: nil
+                    )
+                    navigator.present(.importedDecks)
+                } catch {
+                    deckImportError = error.localizedDescription
+                }
+            }
+            .alert(
+                "Deck Unavailable",
+                isPresented: Binding(
+                    get: { deckImportError != nil },
+                    set: { if !$0 { deckImportError = nil } }
+                )
+            ) {
+                Button("OK", role: .cancel) { deckImportError = nil }
+            } message: {
+                Text(deckImportError ?? "")
             }
             .onChange(of: aiFeatures.isEnabled, initial: true) { navigator.redirectDisabledChats() }
             .task(id: recentRevision) {
@@ -166,7 +167,7 @@ struct PlanView: View {
             .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { _ in
                 recentRevision &+= 1
             }
-            .onChange(of: navigator.path.isEmpty) { _, isToday in
+            .onChange(of: navigator.path.isEmpty && navigator.selectedTab == .today) { _, isToday in
                 ContinueRefresh.todayVisibilityChanged(isToday).update(&recentRevision)
             }
             .onChange(of: navigator.presented?.id) {
@@ -226,6 +227,15 @@ struct PlanView: View {
         }
     }
 
+    /// Each tab has a distinct stack identity and restores its path from the navigator.
+    private func tabStack<Root: View>(_ tab: AppNavigator.Tab, @ViewBuilder root: () -> Root) -> some View {
+        NavigationStack(path: navigator.stack(for: tab)) {
+            root()
+                .navigationDestination(for: AppNavigator.Screen.self, destination: destination)
+        }
+        .id(tab)
+    }
+
     @ViewBuilder
     private func destination(_ screen: AppNavigator.Screen) -> some View {
         switch screen {
@@ -272,8 +282,10 @@ struct PlanView: View {
             PlanPickerView()
         case .modules(let action):
             ModuleManagerView(initialAction: action)
-        case .settings:
-            SettingsView(externalApps: externalBibleApps, planViewRefreshId: $planViewRefreshId)
+        case .settingsPage(.modules):
+            ModuleManagerView(backTo: "Settings")
+        case .settingsPage(.translations):
+            ModuleSettingsView(userSettings: $editableSettings)
         }
     }
 
@@ -355,55 +367,62 @@ struct PlanView: View {
 
     // MARK: - Bottom Bar
 
-    /// Taller than the system's bottom bar, whose glass keeps its own height
-    /// whatever its items ask for and left the labels pressed to its edges.
     private static let bottomBarHeight: CGFloat = 58
 
-    /// The app's destinations, on a capsule of the system's glass the plans
-    /// scroll under: drawn here, as the reader draws its header, so it can
-    /// be as tall as it needs.
     private var bottomBar: some View {
         HStack(spacing: 0) {
+            bottomBarButton("Today", systemImage: LampLibraryPlace.today.systemImage, tab: .today) {
+                navigator.select(.today)
+            }
             bottomBarButton("Read", systemImage: "book.fill") { navigator.open(.passage(.init())) }
             bottomBarButton(LampLibraryPlaces.title, systemImage: LampLibraryPlaces.systemImage) {
                 navigator.libraryTapped()
             }
             bottomBarButton("Search", systemImage: LampLibraryPlace.search.systemImage) { navigator.open(.search) }
+            bottomBarButton("Settings", systemImage: "gear", tab: .settings) {
+                navigator.select(.settings)
+            }
         }
-        .padding(.horizontal, 8)
+        .buttonStyle(.plain)
+        .padding(4)
         .frame(height: Self.bottomBarHeight)
         .modifier(BottomBarGlass())
         .padding(.horizontal, 20)
+        .accessibilityElement(children: .contain)
+        .accessibilityAddTraits(.isTabBar)
+        .transition(.move(edge: .bottom).combined(with: .opacity))
     }
 
-    /// One destination in the bottom bar, an equal share of its width.
     private func bottomBarButton(
         _ title: String,
         systemImage: String,
+        tab: AppNavigator.Tab? = nil,
         action: @escaping () -> Void
     ) -> some View {
-        Button(action: action) {
-            VStack(spacing: 4) {
-                // Monochrome, as the bar's glass draws its items: these are
-                // destinations, none of them selected, so none takes the accent.
+        let selected = tab == navigator.selectedTab
+        return Button(action: action) {
+            VStack(spacing: 2) {
                 Image(systemName: systemImage)
                     .font(.body.weight(.medium))
-                    // The size a toolbar gave them, before the bar was its own.
                     .imageScale(.large)
-                    .foregroundColor(iOS26OrLater ? .primary : .accentColor)
                     .frame(height: 26)
                 Text(title)
                     .font(.caption2)
-                    .foregroundColor(iOS26OrLater ? .primary : .accentColor)
-                    // Shrink slightly rather than truncate at large text sizes.
-                    // Capping Dynamic Type here would be the easier fix but it
-                    // overrides an accessibility setting.
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
             }
+            .foregroundStyle(selected ? Color.accentColor : inactiveBarColor)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background {
+                if #available(iOS 26, *), selected {
+                    Capsule().fill(.primary.opacity(0.08)).glassEffect(.regular, in: Capsule())
+                }
+            }
             .contentShape(Rectangle())
         }
+        .accessibilityLabel(title)
+        .accessibilityIdentifier("lamp.bar.\(title)")
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     // MARK: - Library and Continue
@@ -572,6 +591,17 @@ struct PlanView: View {
                 .padding(.horizontal, 16)
             }
         }
+        .scrollPosition($todayScroll)
+        .onScrollGeometryChange(for: CGFloat.self) { geometry in
+            // At the top the content offset is minus the top inset.
+            max(0, geometry.contentOffset.y + geometry.contentInsets.top)
+        } action: { _, y in
+            todayOffset.y = y
+        }
+        .onDisappear {
+            // Prepare the next mount without scrolling the live list as a drag settles.
+            todayScroll.scrollTo(y: todayOffset.y)
+        }
         .background(LampTheme.groupedBackground.ignoresSafeArea())
     }
 
@@ -671,8 +701,7 @@ struct PlanView: View {
 
 }
 
-/// The system's glass behind the plan screen's bar, or a material where the
-/// OS has no glass.
+/// The shared tab bar uses material on systems without glass.
 private struct BottomBarGlass: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
@@ -684,13 +713,18 @@ private struct BottomBarGlass: ViewModifier {
 }
 
 private extension View {
-    /// Pins the plan screen's bottom bar, as a bar the plans scroll under.
+    /// Both stacks scroll beneath the same bar.
     @ViewBuilder
-    func planBottomBar<Bar: View>(@ViewBuilder _ bar: () -> Bar) -> some View {
+    func planBottomBar<Bar: View>(isVisible: Bool, @ViewBuilder _ bar: () -> Bar) -> some View {
+        let spacing: CGFloat? = isVisible ? nil : 0
+        let animatedBar = ZStack {
+            if isVisible { bar() }
+        }
+        .animation(.smooth(duration: 0.35), value: isVisible)
         if #available(iOS 26.0, *) {
-            safeAreaBar(edge: .bottom, content: bar)
+            safeAreaBar(edge: .bottom, spacing: spacing) { animatedBar }
         } else {
-            safeAreaInset(edge: .bottom, content: bar)
+            safeAreaInset(edge: .bottom, spacing: spacing) { animatedBar }
         }
     }
 }

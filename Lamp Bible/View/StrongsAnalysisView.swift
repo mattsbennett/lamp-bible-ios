@@ -2503,10 +2503,14 @@ struct StrongsDefinitionPage: View {
 
     /// The dictionaries with an entry, each once, in the reader's order.
     private var lexicons: [(key: LampExactID, name: String)] {
+        Self.dictionaryChoices(for: entries ?? [])
+    }
+
+    nonisolated static func dictionaryChoices(for entries: [LexiconEntry]) -> [(key: LampExactID, name: String)] {
         var seen = Set<LampExactID>()
-        return (entries ?? []).compactMap { entry in
+        return entries.compactMap { entry in
             let id = LampExactID(entry.lexiconKey)
-            return seen.insert(id).inserted ? (id, entry.lexiconName) : nil
+            return seen.insert(id).inserted ? (id, entry.lexiconTitle) : nil
         }
     }
 

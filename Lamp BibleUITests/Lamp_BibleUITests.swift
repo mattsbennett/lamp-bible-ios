@@ -12,24 +12,173 @@ final class Lamp_BibleUITests: XCTestCase {
         continueAfterFailure = false
     }
 
-    func testLaunchOffersNavigationAndCanOpenSettings() {
-        let app = lampApplication()
-        app.launch()
-        let settings = app.buttons["Settings"]
-        XCTAssertTrue(settings.waitForExistence(timeout: 15))
-        XCTAssertTrue(app.buttons["Read"].exists)
-        XCTAssertTrue(app.buttons["Search"].exists)
-        settings.tap()
-        XCTAssertTrue(app.staticTexts["Settings"].waitForExistence(timeout: 5))
+    private func assertBar(_ app: XCUIApplication, selected: String) {
+        var trailing: CGFloat = 0
+        for title in ["Today", "Read", "Library", "Search", "Settings"] {
+            let item = app.buttons["lamp.bar.\(title)"]
+            XCTAssertTrue(item.wait(for: \.isHittable, toEqual: true, timeout: 5), title)
+            XCTAssertEqual(item.isSelected, title == selected, "Selected tab should be \(selected)")
+            XCTAssertGreaterThan(item.frame.midY, app.frame.midY)
+            XCTAssertGreaterThan(item.frame.midX, trailing)
+            trailing = item.frame.midX
+        }
     }
 
-    // Each screen below is pushed onto Today's stack. A screen that wraps
-    // itself in a NavigationStack of its own appears and is taken away at
-    // once, leaving Today in front.
+    func testLaunchOffersNavigationAndCanOpenSettings() {
+        let app = launchOnToday()
+        assertBar(app, selected: "Today")
+        app.buttons["lamp.bar.Settings"].tap()
+        XCTAssertTrue(app.staticTexts["Settings"].waitForExistence(timeout: 5))
+        assertBar(app, selected: "Settings")
+        XCTAssertFalse(app.buttons["lamp.header.back"].exists)
+        XCTAssertFalse(app.buttons["lamp.header.library"].exists)
+    }
+
+    func testOnlyOneBarOnEachTab() {
+        let app = launchOnToday()
+        let today = app.buttons.matching(identifier: "lamp.bar.Today")
+        XCTAssertEqual(today.count, 1, "Expected one Today button at launch")
+        app.buttons["lamp.bar.Settings"].tap()
+        XCTAssertTrue(app.buttons["Manager"].waitForExistence(timeout: 5))
+        XCTAssertEqual(today.count, 1, "Expected one Today button on Settings")
+        app.buttons["lamp.bar.Today"].tap()
+        XCTAssertTrue(app.buttons["Reading Plan"].waitForExistence(timeout: 5))
+        XCTAssertEqual(today.count, 1, "Expected one Today button on return")
+    }
+
+    func testInactiveTabIsAbsentFromAccessibility() {
+        let app = launchOnToday()
+        let today = app.buttons["lamp.bar.Today"]
+        let settings = app.buttons["lamp.bar.Settings"]
+        let manager = app.buttons["Manager"]
+        let previous = app.buttons["Previous day"]
+        let readingPlan = app.buttons["Reading Plan"]
+        let header = app.descendants(matching: .any)["lamp.header.title"].firstMatch
+        let translations = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "label CONTAINS %@", "Translations & Lexicons")).firstMatch
+
+        settings.tap()
+        XCTAssertTrue(manager.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertTrue(translations.exists)
+        today.tap()
+        XCTAssertTrue(previous.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertTrue(readingPlan.exists)
+        XCTAssertTrue(manager.wait(for: \.exists, toEqual: false, timeout: 5), "Inactive Settings still exposes Manager")
+        XCTAssertFalse(translations.exists)
+        XCTAssertFalse(app.cells.firstMatch.exists, "Settings rows are accessible on Today")
+        XCTAssertFalse(header.exists)
+
+        settings.tap()
+        XCTAssertTrue(manager.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertFalse(previous.exists, "Today's date bar is accessible in Settings")
+        XCTAssertFalse(readingPlan.exists, "Today's content is accessible in Settings")
+
+        manager.tap()
+        XCTAssertTrue(header.wait(for: \.label, toEqual: "Modules", timeout: 10))
+        today.tap()
+        XCTAssertTrue(previous.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertFalse(header.exists, "The pushed Settings page is accessible on Today")
+        XCTAssertFalse(app.buttons["lamp.header.back"].exists)
+        XCTAssertFalse(app.cells.firstMatch.exists)
+    }
+
+    func testTodayHasTheFullDateBarWithoutSettings() {
+        let app = launchOnToday()
+        XCTAssertFalse(app.navigationBars.buttons["Settings"].exists, "Settings belongs only in the bottom bar")
+        let previous = app.buttons["Previous day"]
+        let next = app.buttons["Next day"]
+        XCTAssertTrue(previous.waitForExistence(timeout: 5))
+        XCTAssertTrue(next.exists)
+        let width = next.frame.maxX - previous.frame.minX
+        XCTAssertEqual(width, min(app.frame.width - 32, 520), accuracy: 2)
+        XCTAssertEqual((previous.frame.minX + next.frame.maxX) / 2, app.frame.midX, accuracy: 2)
+    }
+
+#if DEBUG && targetEnvironment(simulator)
+    @MainActor
+    func testSwitchingTabsKeepsTodayAndSettingsPage() {
+        let study = StudyReaderUI()
+        let app = study.app
+        app.launchArguments += ["-lamp-study-today", "-lamp-today-plans", "-library.showUpgradeNote", "NO"]
+        study.launch()
+        let first = app.staticTexts["The Bible Companion"].firstMatch
+        XCTAssertTrue(first.wait(for: \.isHittable, toEqual: true, timeout: 30))
+        let marker = app.staticTexts["The Children's Bible Companion: Intermediate (10-12 yrs)"].firstMatch
+        let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.7))
+        let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.36))
+        for _ in 0..<12 {
+            if marker.isHittable && !first.isHittable { break }
+            start.press(forDuration: 0.1, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.2)
+        }
+        XCTAssertTrue(marker.isHittable, "The plans must scroll to the intermediate plan")
+        XCTAssertFalse(first.isHittable, "The first plan must have scrolled off screen")
+        let position = marker.frame.midY
+        let moved = XCTNSPredicateExpectation(predicate: NSPredicate { object, _ in
+            guard let heading = object as? XCUIElement, heading.isHittable else { return true }
+            return abs(heading.frame.midY - position) > 1
+        }, object: marker)
+        moved.isInverted = true
+        XCTAssertEqual(XCTWaiter.wait(for: [moved], timeout: 1), .completed, "Today moved after the drag settled")
+        XCTAssertEqual(marker.frame.midY, position, accuracy: 1, "Today moved after the drag settled")
+
+        app.buttons["lamp.bar.Settings"].tap()
+        XCTAssertTrue(app.buttons["Manager"].waitForExistence(timeout: 10))
+        app.buttons["lamp.bar.Today"].tap()
+        XCTAssertTrue(marker.wait(for: \.isHittable, toEqual: true, timeout: 10), "Tab switch lost Today's scroll")
+        XCTAssertEqual(marker.frame.midY, position, accuracy: 8, "Tab switch lost Today's scroll")
+
+        let date = app.buttons["lamp.plan.date"]
+        XCTAssertTrue(date.waitForExistence(timeout: 5))
+        let original = date.label
+        app.buttons["Next day"].tap()
+        let changed = NSPredicate(format: "label != %@ AND label != ''", original)
+        XCTAssertTrue(app.buttons.matching(identifier: "lamp.plan.date").matching(changed)
+            .firstMatch.waitForExistence(timeout: 5))
+        let tomorrow = date.label
+        app.buttons["lamp.bar.Settings"].tap()
+        let manager = app.buttons["Manager"]
+        XCTAssertTrue(manager.waitForExistence(timeout: 5))
+        manager.tap()
+        let title = app.descendants(matching: .any)["lamp.header.title"].firstMatch
+        XCTAssertTrue(title.wait(for: \.label, toEqual: "Modules", timeout: 10))
+        assertBar(app, selected: "Settings")
+        app.buttons["lamp.bar.Read"].tap()
+        let back = app.buttons["lamp.header.back"].firstMatch
+        XCTAssertTrue(back.waitForExistence(timeout: 15))
+        back.tap()
+        XCTAssertTrue(title.wait(for: \.label, toEqual: "Modules", timeout: 10))
+        app.buttons["lamp.bar.Today"].tap()
+        XCTAssertTrue(date.waitForExistence(timeout: 5))
+        XCTAssertEqual(date.label, tomorrow, "Tab switch lost the selected date")
+        assertBar(app, selected: "Today")
+        app.buttons["lamp.bar.Settings"].tap()
+        XCTAssertTrue(title.wait(for: \.label, toEqual: "Modules", timeout: 5))
+        app.buttons["lamp.header.back"].tap()
+        XCTAssertTrue(manager.waitForExistence(timeout: 5))
+        assertBar(app, selected: "Settings")
+    }
+#endif
+
+    func testReadAndSearchReturnToSettings() {
+        let app = launchOnToday()
+        app.buttons["lamp.bar.Settings"].tap()
+        XCTAssertTrue(app.buttons["Manager"].waitForExistence(timeout: 5))
+        for action in ["Read", "Search"] {
+            app.buttons["lamp.bar.\(action)"].tap()
+            let back = app.buttons["lamp.header.back"].firstMatch
+            XCTAssertTrue(back.waitForExistence(timeout: 15))
+            XCTAssertEqual(back.label, "Back to Settings")
+            XCTAssertFalse(app.buttons["lamp.bar.Settings"].exists)
+            back.tap()
+            XCTAssertTrue(app.buttons["Manager"].wait(for: \.isHittable, toEqual: true, timeout: 5),
+                          "Back should restore Settings")
+            assertBar(app, selected: "Settings")
+        }
+    }
 
     func testReadOpensTheReader() {
         let app = launchOnToday()
-        app.buttons["Read"].firstMatch.tap()
+        app.buttons["lamp.bar.Read"].tap()
         XCTAssertTrue(readerTitle(containing: "Genesis 1", in: app).waitForExistence(timeout: 10))
         XCTAssertFalse(app.buttons["Reading Plan"].exists, "Today is still in front")
         keepScreenshot("reader-from-read")
@@ -39,8 +188,8 @@ final class Lamp_BibleUITests: XCTestCase {
         let app = lampApplication()
         app.launchArguments += ["-library.showUpgradeNote", "NO", "-notesPanelVisible", "YES"]
         app.launch()
-        XCTAssertTrue(app.buttons["Read"].firstMatch.waitForExistence(timeout: 30))
-        app.buttons["Read"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["lamp.bar.Read"].waitForExistence(timeout: 30))
+        app.buttons["lamp.bar.Read"].tap()
         let tools = app.buttons["lamp.study.tools"].firstMatch
         let pin = app.buttons["lamp.study.pinMenu"].firstMatch
         XCTAssertTrue(tools.waitForExistence(timeout: 15))
@@ -58,7 +207,7 @@ final class Lamp_BibleUITests: XCTestCase {
         let dictionaries = app.buttons["Dictionaries & Lexicons"].firstMatch
         XCTAssertTrue(dictionaries.waitForExistence(timeout: 5))
         dictionaries.tap()
-        choose("Strong's Greek", in: app)
+        choose("Strong's Greek Dictionary", in: app)
         let entry = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@",
                                                       "lamp.dictionary.entry.strongs_greek.")).firstMatch
         XCTAssertTrue(entry.waitForExistence(timeout: 15))
@@ -279,7 +428,7 @@ final class Lamp_BibleUITests: XCTestCase {
 
     func testSettingsOpensTheModuleManager() {
         let app = launchOnToday()
-        app.buttons["Settings"].tap()
+        app.buttons["lamp.bar.Settings"].tap()
         XCTAssertTrue(app.staticTexts["Settings"].waitForExistence(timeout: 5))
         keepScreenshot("settings")
         let manager = app.buttons["Manager"]
@@ -311,20 +460,21 @@ final class Lamp_BibleUITests: XCTestCase {
 
     func testLibraryOpensDictionariesAndSwitchesSource() {
         let app = assertLibraryPush("dictionaries")
-        choose("Strong's Greek", in: app)
+        choose("Strong's Greek Dictionary", in: app)
         let greek = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "lamp.dictionary.entry.strongs_greek.")).firstMatch
         XCTAssertTrue(greek.waitForExistence(timeout: 15))
-        choose("BDB", in: app)
+        choose("Brown-Driver-Briggs Hebrew and English Lexicon", in: app)
         let row = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "lamp.dictionary.entry.bdb.")).firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 15))
         row.tap()
-        XCTAssertTrue(app.staticTexts["BROWN-DRIVER-BRIGGS"].waitForExistence(timeout: 10))
+        let heading = app.staticTexts["BROWN-DRIVER-BRIGGS HEBREW AND ENGLISH LEXICON"].firstMatch
+        XCTAssertTrue(heading.wait(for: \.isHittable, toEqual: true, timeout: 10), "Show the full BDB article heading")
         XCTAssertTrue(app.buttons["lamp.dictionary.browse"].exists)
     }
 
     func testDictionaryPushOpensG26OverTheList() {
         let app = assertLibraryPush("dictionaries")
-        choose("Strong's Greek", in: app)
+        choose("Strong's Greek Dictionary", in: app)
         let search = app.textFields.firstMatch
         XCTAssertTrue(search.waitForExistence(timeout: 10))
         search.tap()
@@ -346,7 +496,7 @@ final class Lamp_BibleUITests: XCTestCase {
         XCTAssertTrue(menu.waitForExistence(timeout: 10))
         menu.tap()
         // A menu drops the identifiers of the items inside its sections, so
-        // a source is found by the short name it shows.
+        // a source is found by its full name.
         let item = app.buttons[source].firstMatch
         XCTAssertTrue(item.waitForExistence(timeout: 5))
         item.tap()
@@ -355,7 +505,7 @@ final class Lamp_BibleUITests: XCTestCase {
     @discardableResult
     private func assertLibraryPush(_ place: String) -> XCUIApplication {
         let app = launchOnToday()
-        let library = app.buttons["Library"]
+        let library = app.buttons["lamp.bar.Library"]
         XCTAssertTrue(library.waitForExistence(timeout: 5))
         library.tap()
         let sheet = app.navigationBars["Library"]
@@ -385,7 +535,7 @@ final class Lamp_BibleUITests: XCTestCase {
         let app = lampApplication()
         app.launchArguments += ["-library.showUpgradeNote", "NO"]
         app.launch()
-        XCTAssertTrue(app.buttons["Read"].waitForExistence(timeout: 30))
+        XCTAssertTrue(app.buttons["lamp.bar.Read"].waitForExistence(timeout: 30))
         XCTAssertTrue(app.buttons["Reading Plan"].waitForExistence(timeout: 10))
         return app
     }
@@ -548,7 +698,7 @@ struct StudyReaderUI {
     }
 
     private func chooseLibraryPlace(_ place: String, title: String) {
-        let library = app.buttons["Library"].firstMatch
+        let library = app.buttons.matching(NSPredicate(format: "label == 'Library'")).firstMatch
         XCTAssertTrue(library.waitForExistence(timeout: 45))
         library.tap()
         XCTAssertTrue(app.navigationBars["Library"].waitForExistence(timeout: 10))
@@ -574,7 +724,7 @@ struct StudyReaderUI {
                 "blocks":[{"type":"paragraph","content":{"text":"God names the light Day and the darkness Night."}}]}]}]}
             """#
         launch()
-        let read = app.buttons["Read"].firstMatch
+        let read = app.buttons["lamp.bar.Read"]
         XCTAssertTrue(read.waitForExistence(timeout: 45))
         read.tap()
         let references = "OpenBible.info Bible Cross References"

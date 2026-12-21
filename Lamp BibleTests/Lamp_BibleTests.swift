@@ -15458,6 +15458,44 @@ final class BundledLexiconTests: XCTestCase {
         XCTAssertFalse(try XCTUnwrap(lexicons.first { $0.moduleId == "bdb" }).isKeyedByStrongs)
     }
 
+    func testReaderLexiconTitlesUseBundleNames() throws {
+        for (number, key) in [("H3", "bdb"), ("G26", "tbesg"), ("G26", "strongs")] {
+            let entry = try XCTUnwrap(LexiconLookup.allEntries(for: number).first { $0.lexiconKey == key })
+            let source = try XCTUnwrap(BundledModuleDatabase.shared.lexicons().first {
+                $0.lexiconKey == key && $0.language == (number == "H3" ? "hebrew" : "greek")
+            })
+            XCTAssertEqual(entry.lexiconTitle, source.name, "Use the full reader heading")
+        }
+    }
+
+    func testDefinitionDictionaryMenuUsesFullTitles() throws {
+        for (number, key) in [("H3", "bdb"), ("G26", "tbesg"), ("G26", "strongs")] {
+            let entries = LexiconLookup.allEntries(for: number)
+            let entry = try XCTUnwrap(entries.first { $0.lexiconKey == key })
+            let source = try XCTUnwrap(BundledModuleDatabase.shared.lexicons().first {
+                $0.lexiconKey == key && $0.language == (number == "H3" ? "hebrew" : "greek")
+            })
+            let choices = StrongsDefinitionPage.dictionaryChoices(for: entries)
+            XCTAssertEqual(choices.first { $0.key == LampExactID(key) }?.name, source.name,
+                           "Show the full Dictionary menu title")
+            XCTAssertEqual(entry.lexiconName, source.shortName, "Keep the bundled short name")
+        }
+    }
+
+    func testModuleManagerUsesBundleNames() throws {
+        for id in ["bdb", "tbesg", "strongs_greek", "strongs_hebrew"] {
+            let source = try XCTUnwrap(BundledModuleDatabase.shared.lexicons().first { $0.moduleId == id })
+            let row = DisplayModule(lexicon: source, entryCount: 1)
+            XCTAssertEqual(row.name, source.name, "Use the full module row name")
+            XCTAssertEqual(row.id, source.searchId)
+        }
+    }
+
+    func testNumberedBDBLabelKeepsAbbreviation() throws {
+        let entry = try XCTUnwrap(LexiconLookup.allEntries(for: "H3").first { $0.lexiconKey == "bdb" })
+        XCTAssertEqual(entry.bdbId, "BDB-4", "Keep the abbreviated entry number")
+    }
+
     func testAWordHasAnEntryFromEveryBundledLexiconInItsLanguage() {
         let greek = LexiconLookup.allEntries(for: "G26")
         XCTAssertEqual(Set(greek.map(\.lexiconKey)), ["strongs", "dodson", "tbesg"])

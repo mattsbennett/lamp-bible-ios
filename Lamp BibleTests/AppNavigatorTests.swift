@@ -5,6 +5,75 @@ import LampModuleKit
 
 @MainActor
 final class AppNavigatorTests: XCTestCase {
+    func testReselectingATabPopsToItsRoot() {
+        let nav = AppNavigator()
+        let settings = nav.stack(for: .settings)
+        nav.select(.settings)
+        settings.wrappedValue.append(.settingsPage(.translations))
+        nav.select(.settings)
+        XCTAssertTrue(settings.wrappedValue.isEmpty, "Reselecting Settings should clear its page")
+
+        settings.wrappedValue.append(.settingsPage(.modules))
+        nav.open(.search)
+        nav.select(.settings)
+        XCTAssertTrue(settings.wrappedValue.isEmpty)
+
+        settings.wrappedValue.append(.settingsPage(.translations))
+        nav.select(.today)
+        nav.open(.passage(.init()))
+        nav.select(.today)
+        XCTAssertTrue(nav.stack(for: .today).wrappedValue.isEmpty)
+        XCTAssertEqual(settings.wrappedValue, [.settingsPage(.translations)])
+    }
+
+    func testLibraryModulesReusesSettingsModuleManager() {
+        let nav = AppNavigator()
+        nav.select(.settings)
+        let settings = nav.stack(for: .settings)
+        settings.wrappedValue.append(.settingsPage(.modules))
+        nav.libraryTapped()
+        nav.libraryDidAppear()
+        PhoneLibraryPlaces.open(.modules, in: nav)
+        XCTAssertFalse(nav.showingLibrary)
+        XCTAssertEqual(settings.wrappedValue, [.settingsPage(.modules)], "Only one Module Manager")
+        nav.libraryDidDismiss()
+
+        nav.open(.modules(.importModule))
+        XCTAssertEqual(nav.path, [.modules(.importModule)])
+        nav.select(.today)
+        PhoneLibraryPlaces.open(.modules, in: nav)
+        XCTAssertEqual(nav.path, [.modules(nil)])
+    }
+
+    func testBackReturnsToTheSelectedTabAndItsSettingsPage() {
+        let nav = AppNavigator()
+        let settings = nav.stack(for: .settings)
+        let today = nav.stack(for: .today)
+        XCTAssertEqual(nav.selectedTab, .today)
+        nav.select(.settings)
+        settings.wrappedValue.append(.settingsPage(.translations))
+        nav.select(.today)
+        XCTAssertTrue(today.wrappedValue.isEmpty)
+        nav.select(.settings)
+        XCTAssertNil(nav.currentPlace)
+        for screen in [AppNavigator.Screen.passage(.init()), .search] {
+            nav.open(screen)
+            XCTAssertTrue(today.wrappedValue.isEmpty)
+            XCTAssertEqual(settings.wrappedValue, [.settingsPage(.translations), screen])
+            XCTAssertEqual(nav.backList.map(\.displayName), ["Settings"])
+            nav.pop(to: .settings)
+            XCTAssertEqual(nav.selectedTab, .settings)
+            XCTAssertEqual(settings.wrappedValue, [.settingsPage(.translations)])
+        }
+        settings.wrappedValue.removeLast()
+        XCTAssertTrue(settings.wrappedValue.isEmpty)
+        nav.open(.passage(.init()))
+        nav.open(.search)
+        PhoneLibraryPlaces.open(.today, in: nav)
+        XCTAssertEqual(nav.selectedTab, .today)
+        XCTAssertTrue(nav.path.isEmpty)
+    }
+
     func testContinueRefreshesWhenTodayReturnsOrLibraryAppears() {
         var revision = 0
         ContinueRefresh.todayVisibilityChanged(false).update(&revision)
@@ -96,7 +165,7 @@ final class AppNavigatorTests: XCTestCase {
 
     func testNotificationAndImportLeaveTheScreenUnderneath() {
         let reader = AppNavigator.Screen.passage(.init(verseID: 43_011_001))
-        for screen in [AppNavigator.Screen.search, .books, .settings] {
+        for screen in [AppNavigator.Screen.search, .books, .modules(nil)] {
             for path in [[screen], [reader, screen]] {
                 let nav = AppNavigator()
                 for step in path { nav.open(step) }
@@ -279,7 +348,7 @@ final class AppNavigatorTests: XCTestCase {
         nav.open(.search)
         nav.pop(to: .today)
         XCTAssertTrue(nav.path.isEmpty)
-        nav.open(.settings)
+        nav.open(.search)
         nav.stack = []
         XCTAssertTrue(nav.backList.isEmpty)
         nav.pop()

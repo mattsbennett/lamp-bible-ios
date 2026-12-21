@@ -58,9 +58,10 @@ struct LampScreenHeader<Title: View, Actions: View>: View {
     @State private var windowControls = WindowControlsInsets()
 
     var compact = false
+    var showsDeparture = true
     /// A picker or preview presented over a screen leaves its host in place.
     var close: (() -> Void)? = nil
-    /// A view destination sits above the navigator's value path.
+    /// A Settings sub-page dismisses within its tab.
     var backTo: String? = nil
     @ViewBuilder let title: () -> Title
     @ViewBuilder let actions: () -> Actions
@@ -76,7 +77,7 @@ struct LampScreenHeader<Title: View, Actions: View>: View {
     private var bar: some View {
         HeaderLayout(height: compact ? LampHeaderGeometry.compactHeight : LampHeaderGeometry.expandedHeight) {
             HStack(spacing: 0) {
-                if !compact { departure }
+                if !compact && showsDeparture { departure }
             }
             .padding(.leading, windowControls.leading)
 

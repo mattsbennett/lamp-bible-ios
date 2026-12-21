@@ -108,7 +108,8 @@ struct DictionariesView: View {
     private func sourceMenu(_ catalog: PhoneDictionaryCatalog) -> some View {
         let scope = scope(in: catalog)
         let choices = catalog.choices
-        let label = choices.first { $0.id == scope }?.title ?? "Dictionaries & Lexicons"
+        let choice = choices.first { $0.id == scope }
+        let label = choice?.title ?? "Dictionaries & Lexicons"
         return Menu {
             ForEach(choices.filter { $0.kind == nil }) {
                 sourceButton($0, scope: scope)
@@ -128,7 +129,11 @@ struct DictionariesView: View {
             VStack(spacing: 0) {
                 if let title { Text(title).font(.subheadline.bold()) }
                 HStack(spacing: 4) {
-                    Text(label).font(title == nil ? .headline : .caption)
+                    ViewThatFits(in: .horizontal) {
+                        Text(label).fixedSize(horizontal: true, vertical: false)
+                        Text(choice?.abbreviation ?? label)
+                    }
+                    .font(title == nil ? .headline : .caption)
                     Image(systemName: "chevron.up.chevron.down").font(.caption2)
                 }
             }

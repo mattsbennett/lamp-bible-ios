@@ -168,14 +168,17 @@ final class DictionaryReadsTests: XCTestCase {
         }
     }
 
-    func testSourceMenuUsesShortNamesAndRealBundleIDs() async throws {
+    func testSourceMenuUsesFullNamesAndRealBundleIDs() async throws {
         let store = try UserModulesFixture.settled(in: self)
         let catalog = try await PhoneDictionaryCatalog.load(user: store)
         let choices = catalog.choices
-        XCTAssertEqual(choices.map(\.title), ["All Dictionaries", "Themes", "BDB", "Dodson",
-                                              "Strong's Greek", "Strong's Hebrew", "TBESG", "WS"])
-        XCTAssertEqual(choices.map(\.id.stored), ["", "terms", "bdb", "dodson_greek",
-                                                   "strongs_greek", "strongs_hebrew", "tbesg", "roots"])
+        XCTAssertEqual(choices.map(\.title), [
+            "All Dictionaries", "Themes", "Brown-Driver-Briggs Hebrew and English Lexicon",
+            "Dodson Greek Lexicon", "Hebrew roots", "Strong's Greek Dictionary", "Strong's Hebrew Dictionary",
+            "Translators Brief Lexicon of Extended Strong's for Greek"
+        ])
+        XCTAssertEqual(choices.map(\.id.stored), ["", "terms", "bdb", "dodson_greek", "roots",
+                                                  "strongs_greek", "strongs_hebrew", "tbesg"])
         XCTAssertEqual(choices.dropFirst().first?.kind, .dictionary)
         XCTAssertTrue(choices.dropFirst(2).allSatisfy { $0.kind == .lexicon })
         let greek = try XCTUnwrap(catalog.shelf.lexicons.first { $0.moduleID == "strongs_greek" })
@@ -186,6 +189,22 @@ final class DictionaryReadsTests: XCTestCase {
         XCTAssertTrue(keys.contains("G26"))
         XCTAssertTrue(keys.contains("G5624"))
         XCTAssertEqual(list.sections.first?.letter, "Α")
+    }
+
+    func testCapsuleAbbreviationsStayWithTheirSources() async throws {
+        let store = try UserModulesFixture.settled(in: self)
+        for claimed in [false, true] {
+            if claimed { try await convert(store) }
+            let catalog = try await PhoneDictionaryCatalog.load(user: store)
+            let choices = catalog.choices
+            XCTAssertEqual(choices.first { $0.id.stored == "bdb" }?.abbreviation, "BDB")
+            XCTAssertEqual(choices.first { $0.id.stored == "tbesg" }?.abbreviation, "TBESG")
+            XCTAssertEqual(choices.first { $0.id.stored == "roots" }?.abbreviation, "WS", "Use the installed abbreviation in the capsule")
+            XCTAssertNil(choices.first { $0.id.stored == "terms" }?.abbreviation)
+            let scope = PhoneDictionaryCatalog.Scope.source(LampExactID("roots"))
+            let hits = try await catalog.search("create", in: scope, user: store)
+            XCTAssertEqual(hits.map(\.source), ["Hebrew roots"])
+        }
     }
 
     func testCatalogReportsDamagedFileAndKeepsOtherSources() async throws {

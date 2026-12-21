@@ -33,7 +33,7 @@ struct SettingsView: View {
     }
 
     @Environment(AppNavigator.self) private var navigator: AppNavigator?
-    @State private var userSettings = UserSettings()
+    @Binding var userSettings: UserSettings
     @State private var settingsRevision = 0
     @State private var settingsReady = false
     private let settingsChanged = NotificationCenter.default.publisher(for: .userDatabaseDidChange)
@@ -44,7 +44,8 @@ struct SettingsView: View {
     @State var showingDatabaseResetAlert = false
     @State var iCloudAvailable: Bool = false
     @State var moduleSyncInProgress: Bool = false
-    @State var moduleCount: Int? = nil
+    @State private var moduleCount: Int?
+    @State private var countRevision = 0
     @State private var manualSyncError: String? = nil
     @State private var showingManualSyncError: Bool = false
     @State private var syncBackend: SyncBackend = .none
@@ -86,9 +87,11 @@ struct SettingsView: View {
 
     init(
         externalApps: [ExternalBibleApp],
+        userSettings: Binding<UserSettings>,
         planViewRefreshId: Binding<UUID>
     ) {
         self.externalApps = externalApps
+        _userSettings = userSettings
         _planViewRefreshID = planViewRefreshId
     }
 
@@ -198,6 +201,28 @@ struct SettingsView: View {
             userSettings = settings
             settingsReady = true
         }
+        .task {
+            await syncCoordinator.reloadSettings()
+            guard !Task.isCancelled else { return }
+            let settings = syncCoordinator.settings
+            syncBackend = settings.backend
+            previousBackend = settings.backend
+            webdavURL = settings.webdavURL ?? ""
+            webdavUsername = settings.webdavUsername ?? ""
+            webdavPassword = KeychainHelper.getWebDAVPassword() ?? ""
+            hasLoadedSettings = true
+
+            let available = await syncCoordinator.isAvailable
+            guard !Task.isCancelled, settings.backend == syncCoordinator.settings.backend else { return }
+            iCloudAvailable = available
+        }
+        .task(id: countRevision) { [countRevision] in
+            let count = await Self.libraryModuleCount()
+            guard !Task.isCancelled, countRevision == self.countRevision else { return }
+            moduleCount = count
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { _ in countRevision &+= 1 }
+        .onReceive(NotificationCenter.default.publisher(for: .translationsDidChange)) { _ in countRevision &+= 1 }
         .onReceive(settingsChanged) { _ in settingsRevision &+= 1 }
     }
 
@@ -215,7 +240,7 @@ struct SettingsView: View {
 
                 // MARK: - Tool Settings
                 Section {
-                    NavigationLink(value: AppNavigator.Screen.modules(nil)) {
+                    NavigationLink(value: AppNavigator.Screen.settingsPage(.modules)) {
                         SettingsRowLabel(
                             title: "Module Manager",
                             subtitle: "Install, import and remove modules",
@@ -223,12 +248,10 @@ struct SettingsView: View {
                             color: .accentColor
                         )
                     }
-                    // The row's former name, kept for automation.
+                    // Stable identifier for UI automation.
                     .accessibilityIdentifier("Manager")
 
-                    NavigationLink {
-                        ModuleSettingsView(userSettings: $userSettings)
-                    } label: {
+                    NavigationLink(value: AppNavigator.Screen.settingsPage(.translations)) {
                         SettingsRowLabel(
                             title: "Translations & Lexicons",
                             subtitle: "Default translation, word hints, lexicon order",
@@ -384,7 +407,7 @@ struct SettingsView: View {
                                     try await syncCoordinator.syncAll()
                                     // A sync that went through means the server answers.
                                     iCloudAvailable = await syncCoordinator.isAvailable
-                                    moduleCount = await SettingsView.libraryModuleCount()
+                                    countRevision &+= 1
                                 } catch {
                                     manualSyncError = error.localizedDescription
                                     showingManualSyncError = true
@@ -489,24 +512,6 @@ struct SettingsView: View {
                     }
                     }
                     .foregroundStyle(LampTheme.caption)
-                }
-                .task {
-                    // Reload settings from database in case they weren't available at app launch
-                    await SyncCoordinator.shared.reloadSettings()
-
-                    // Load current settings
-                    let settings = SyncCoordinator.shared.settings
-                    syncBackend = settings.backend
-                    previousBackend = settings.backend
-                    webdavURL = settings.webdavURL ?? ""
-                    webdavUsername = settings.webdavUsername ?? ""
-                    webdavPassword = KeychainHelper.getWebDAVPassword() ?? ""
-
-                    iCloudAvailable = await SyncCoordinator.shared.isAvailable
-                    moduleCount = await SettingsView.libraryModuleCount()
-
-                    // Mark settings as loaded to enable onChange handling
-                    hasLoadedSettings = true
                 }
 
                 // Kept while it's on without sync, so videos downloaded
@@ -822,7 +827,7 @@ struct SettingsView: View {
             // next group's header.
             .listSectionSpacing(20)
             .lampScreenBar {
-                LampScreenHeader { LampHeaderTitle("Settings") } actions: { EmptyView() }
+                LampScreenHeader(showsDeparture: false) { LampHeaderTitle("Settings") } actions: { EmptyView() }
             }
             // Migration confirmation dialog
             .alert("Migrate Data?", isPresented: $showingMigrationDialog) {
@@ -1034,7 +1039,7 @@ struct SettingsView: View {
         syncBackend = current
         previousBackend = current
         iCloudAvailable = await SyncCoordinator.shared.isAvailable
-        moduleCount = await SettingsView.libraryModuleCount()
+        countRevision &+= 1
         pendingBackendChange = nil
     }
 }
@@ -1771,11 +1776,13 @@ private struct AppIconImage: View {
 }
 
 struct SettingsViewPreview: View {
+    @State private var settings = UserSettings()
     @State var previewUUID = UUID()
 
     var body: some View {
         SettingsView(
             externalApps: externalBibleApps,
+            userSettings: $settings,
             planViewRefreshId: $previewUUID
         )
     }

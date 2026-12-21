@@ -2104,7 +2104,8 @@ struct LexiconEntry: Identifiable {
     let kjv: String?
     let deriv: String?
     let lexiconKey: String  // "strongs", "bdb", "dodson", "tbesg", "user-<module>"
-    let lexiconName: String  // Display name
+    let lexiconName: String
+    let lexiconTitle: String
 
     // Extended fields (used by BDB and user dictionaries)
     let pos: String?  // Part of speech
@@ -2127,6 +2128,7 @@ struct LexiconEntry: Identifiable {
         deriv: String? = nil,
         lexiconKey: String,
         lexiconName: String,
+        lexiconTitle: String? = nil,
         pos: String? = nil,
         gloss: String? = nil,
         sensesJson: String? = nil,
@@ -2144,6 +2146,7 @@ struct LexiconEntry: Identifiable {
         self.deriv = deriv
         self.lexiconKey = lexiconKey
         self.lexiconName = lexiconName
+        self.lexiconTitle = lexiconTitle ?? lexiconName
         self.pos = pos
         self.gloss = gloss
         self.sensesJson = sensesJson
@@ -2234,7 +2237,7 @@ struct LexiconEntryView: View {
             // small and faint, since at the section labels' size and colour a
             // long name such as "Complete Word Study Dictionary: Old
             // Testament" shouted.
-            Text(entry.lexiconName.uppercased())
+            Text(entry.lexiconTitle.uppercased())
                 // Sans, as the entry's other small capital labels are,
                 // whichever typeface the text is in.
                 .font(.system(size: baseFontSize * 0.735))
@@ -2549,7 +2552,7 @@ struct PronounceButton: View {
             LampDictionaryResult(
                 entryID: entry.id,
                 moduleID: entry.lexiconKey,
-                moduleName: entry.lexiconName,
+                moduleName: entry.lexiconTitle,
                 key: entry.strongsId,
                 lemma: entry.lemma,
                 transliteration: entry.xlit,
@@ -2931,6 +2934,7 @@ struct LexiconLookup {
             deriv: firstSense?.derivation?.plainText,
             lexiconKey: lexicon.lexiconKey,
             lexiconName: lexicon.shortName,
+            lexiconTitle: lexicon.name,
             pos: firstSense?.partOfSpeech,
             gloss: firstSense?.gloss,
             sensesJson: entry.sensesJson,

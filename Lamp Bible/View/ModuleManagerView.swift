@@ -175,6 +175,18 @@ struct DisplayModule: Identifiable {
     // Reference to underlying user module (nil for bundled)
     let userModule: Module?
 
+    init(lexicon: BundledModuleDatabase.Lexicon, entryCount: Int) {
+        let strongs = lexicon.lexiconKey == "strongs"
+        self.init(
+            id: strongs ? lexicon.searchId : lexicon.moduleId,
+            name: lexicon.name,
+            type: .dictionary,
+            description: strongs ? "Strong's Concordance \(lexicon.language.capitalized) definitions" : lexicon.description,
+            entryCount: entryCount,
+            series: strongs ? "Strong's Concordance" : nil
+        )
+    }
+
     init(translation: TranslationModule, database: TranslationDatabase) {
         let count = try? database.getTotalVerseCount(translationId: translation.id)
         let id = "translation-\(translation.id)"
@@ -618,6 +630,7 @@ struct ModuleManagerView: View {
     }
 
     var initialAction: Action? = nil
+    var backTo: String? = nil
     @State private var opening = InitialAction()
     @Environment(AppNavigator.self) private var navigator: AppNavigator?
     @Environment(\.scenePhase) private var scenePhase
@@ -760,7 +773,7 @@ struct ModuleManagerView: View {
                 }
             }
             .lampScreenBar {
-                LampScreenHeader {
+                LampScreenHeader(backTo: backTo) {
                     LampHeaderTitle(batch?.title ?? "Modules")
                 } actions: {
                     if batch != nil {
@@ -1362,23 +1375,11 @@ struct ModuleManagerView: View {
         for lexicon in bundledDb.lexicons() {
             let count = (try? bundledDb.getDictionaryEntryCount(moduleId: lexicon.moduleId)) ?? 0
             guard count > 0 else { continue }
-            if lexicon.lexiconKey == "strongs" {
-                strongsModules.append(DisplayModule(
-                    id: lexicon.searchId,
-                    name: lexicon.shortName,
-                    type: .dictionary,
-                    description: "Strong's Concordance \(lexicon.language.capitalized) definitions",
-                    entryCount: count,
-                    series: "Strong's Concordance"
-                ))
+            let module = DisplayModule(lexicon: lexicon, entryCount: count)
+            if module.series != nil {
+                strongsModules.append(module)
             } else {
-                allModules.append(DisplayModule(
-                    id: lexicon.moduleId,
-                    name: lexicon.name,
-                    type: .dictionary,
-                    description: lexicon.description,
-                    entryCount: count
-                ))
+                allModules.append(module)
             }
         }
 

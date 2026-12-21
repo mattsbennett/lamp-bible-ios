@@ -216,7 +216,7 @@ class ModuleSearch {
         // Bundled dictionaries, as the bundle lists them - grouped by language
         for lexicon in BundledModuleDatabase.shared.lexicons() {
             modules.append(SearchableModule(
-                id: lexicon.searchId, name: lexicon.shortName, type: .dictionary,
+                id: lexicon.searchId, name: lexicon.name, type: .dictionary,
                 isBundled: true, seriesAbbrev: lexicon.language.capitalized
             ))
         }
@@ -976,7 +976,7 @@ class ModuleSearch {
                         results.append(ModuleSearchResult(
                             id: "\(lexicon.searchId)-\(hit.key)",
                             moduleId: lexicon.searchId,
-                            moduleName: lexicon.shortName,
+                            moduleName: lexicon.name,
                             moduleType: .dictionary,
                             title: "\(hit.lemma) \(keyMark)(\(hit.key))",
                             snippet: snippet(hit.text),
@@ -1002,7 +1002,7 @@ class ModuleSearch {
                         results.append(ModuleSearchResult(
                             id: "\(lexicon.searchId)-\(entry.key)",
                             moduleId: lexicon.searchId,
-                            moduleName: lexicon.shortName,
+                            moduleName: lexicon.name,
                             moduleType: .dictionary,
                             title: "\(entry.lemma) \(keyMark)(\(displayKey))",
                             snippet: String(senseDef.prefix(200)),
@@ -1026,7 +1026,7 @@ class ModuleSearch {
                             results.append(ModuleSearchResult(
                                 id: "\(lexicon.searchId)-\(key)",
                                 moduleId: lexicon.searchId,
-                                moduleName: lexicon.shortName,
+                                moduleName: lexicon.name,
                                 moduleType: .dictionary,
                                 title: title,
                                 snippet: String(senseDef.prefix(200)),
@@ -1049,7 +1049,7 @@ class ModuleSearch {
                         results.append(ModuleSearchResult(
                             id: "\(lexicon.searchId)-\(hit.key)",
                             moduleId: lexicon.searchId,
-                            moduleName: lexicon.shortName,
+                            moduleName: lexicon.name,
                             moduleType: .dictionary,
                             title: hit.lemma,
                             snippet: snippet(hit.text),

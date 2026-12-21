@@ -2,7 +2,7 @@ import LampCore
 import LampModuleKit
 import SwiftUI
 
-/// One scene's path below Today. The reader's opening arguments stay fixed
+/// One scene's path above the selected tab. The reader's opening arguments stay fixed
 /// as it scrolls, so updating the Back menu never recreates the reader.
 @MainActor @Observable
 final class AppNavigator {
@@ -26,13 +26,17 @@ final class AppNavigator {
         func hash(into hasher: inout Hasher) { hasher.combine(opening) }
     }
 
+    enum Tab { case today, settings }
+    enum SettingsPage: Hashable { case modules, translations }
+
     enum Screen: Hashable {
+        case settingsPage(SettingsPage)
         case book(LampExactID, section: LampExactID? = nil, place: BookPlaceLink? = nil)
         indirect case writing(Writing)
         case passage(Passage)
         case dictionaries
         case dictionaryEntry(DictionaryArticlePlace, others: [DictionaryArticlePlace] = [])
-        case search, bibles, commentaries, books, writings, decks, plans, quizzes, notesAndHighlights, chats, settings
+        case search, bibles, commentaries, books, writings, decks, plans, quizzes, notesAndHighlights, chats
         case modules(ModuleManagerView.Action?)
     }
 
@@ -47,7 +51,7 @@ final class AppNavigator {
         }
     }
 
-    var currentPlace: LampLibraryPlace {
+    var currentPlace: LampLibraryPlace? {
         switch path.last {
         case .passage: .reader
         case .dictionaries, .dictionaryEntry: .dictionaries
@@ -62,7 +66,11 @@ final class AppNavigator {
         case .chats: .chats
         case .modules: .modules
         case .search: .search
-        case .settings, nil: .today
+        case .settingsPage: nil
+        case nil:
+            if selectedTab == .today { .today }
+            else if settingsPage == .modules { .modules }
+            else { nil }
         }
     }
 
@@ -82,20 +90,25 @@ final class AppNavigator {
     }
 
     enum BackStep: Hashable {
-        case today
+        case today, settings
         case passage(String)
 
-        private var isToday: Bool {
-            if case .today = self { return true }
-            return false
+        // A change of chapter updates the menu label without replacing its step.
+        private var tab: Tab? {
+            switch self {
+            case .today: .today
+            case .settings: .settings
+            case .passage: nil
+            }
         }
 
-        static func == (lhs: Self, rhs: Self) -> Bool { lhs.isToday == rhs.isToday }
-        func hash(into hasher: inout Hasher) { hasher.combine(isToday) }
+        static func == (lhs: Self, rhs: Self) -> Bool { lhs.tab == rhs.tab }
+        func hash(into hasher: inout Hasher) { hasher.combine(tab) }
 
         var displayName: String {
             switch self {
             case .today: "Today"
+            case .settings: "Settings"
             case .passage(let name): name
             }
         }
@@ -194,6 +207,37 @@ final class AppNavigator {
     private var writingLoad: Task<Void, Never>?
     private var chapterName = "Reader"
 
+    private(set) var selectedTab = Tab.today
+    private(set) var settingsPage: SettingsPage?
+
+    func select(_ tab: Tab) {
+        showingLibrary = false
+        writingLoad?.cancel()
+        closeSheets()
+        cover = nil
+        path.removeAll()
+        if tab == .settings && selectedTab == .settings { settingsPage = nil }
+        selectedTab = tab
+    }
+
+    /// Each stack retains its own root. The Settings page stays below the
+    /// shared path even when a passage replaces everything on that path.
+    func stack(for tab: Tab) -> Binding<[Screen]> {
+        Binding {
+            let base = tab == .settings ? self.settingsPage.map { [Screen.settingsPage($0)] } ?? [] : []
+            return self.selectedTab == tab ? base + self.path : base
+        } set: { screens in
+            guard tab == self.selectedTab else { return }
+            if tab == .settings, case .settingsPage(let page) = screens.first {
+                self.settingsPage = page
+                self.stack = Array(screens.dropFirst())
+            } else {
+                if tab == .settings { self.settingsPage = nil }
+                self.stack = screens
+            }
+        }
+    }
+
     /// SwiftUI writes the path for value links, swipe-back and dismiss().
     var stack: [Screen] {
         get { path }
@@ -227,6 +271,7 @@ final class AppNavigator {
             if let verse = passage.verseID { updatePassage(at: verse) }
         } else {
             removeItem()
+            if screen == .modules(nil), currentPlace == .modules { return }
             path.append(screen)
         }
     }
@@ -333,10 +378,11 @@ final class AppNavigator {
     var backList: [BackStep] {
         let hasPresentation = presented != nil || cover != nil
         guard !path.isEmpty || hasPresentation else { return [] }
+        let root: BackStep = selectedTab == .today ? .today : .settings
         if case .passage = path.first, path.count == 2 || hasPresentation {
-            return [.passage(chapterName), .today]
+            return [.passage(chapterName), root]
         }
-        return [.today]
+        return [root]
     }
 
     func pop() {
@@ -351,7 +397,7 @@ final class AppNavigator {
         guard backList.contains(step) else { return }
         closeSheets()
         cover = nil
-        if step == .today { path.removeAll() }
-        else { removeItem() }
+        if case .passage = step { removeItem() }
+        else { path.removeAll() }
     }
 }

@@ -870,6 +870,12 @@ struct StudyUITestLibrary {
             try await install(quiz, id: "creation", kind: .quiz)
         }
         try await store.phone.load()
+        if ProcessInfo.processInfo.arguments.contains("-lamp-today-plans") {
+            let plans = ReadingPlanLibrary.plansBySource().bundled
+            try user.updateSettings { settings in
+                for plan in plans { settings.addPlan(plan.id) }
+            }
+        }
 
         let writings = WritingStore.shared
         try await writings.ensureMyWriting()

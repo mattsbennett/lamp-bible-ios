@@ -18,7 +18,7 @@ enum PhoneLibraryPlaces {
     @MainActor static func open(_ place: LampLibraryPlace, in navigator: AppNavigator) {
         switch place {
         case .today:
-            navigator.pop(to: .today)
+            navigator.select(.today)
         case .reader:
             if case .passage = navigator.path.first {
                 if let passage = navigator.backList.first, case .passage = passage {
@@ -37,7 +37,7 @@ struct LibrarySheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var aiFeatures = AIFeatures.shared
     @SceneStorage("library.scrollPosition") private var position: String?
-    let current: LampLibraryPlace
+    let current: LampLibraryPlace?
     let strip: ContinueStrip
     let startModuleAction: (ModuleManagerView.Action) -> Void
 
