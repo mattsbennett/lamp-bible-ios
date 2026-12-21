@@ -7,6 +7,36 @@ import XCTest
 @testable import Lamp_Bible
 
 final class DictionaryReadsTests: XCTestCase {
+    func testEntrySelectionKeepsIndexOrderFromASearchHit() throws {
+        let words = [
+            LampDictionaryIndex.Headword(moduleID: "names", key: "é", title: "Mary"),
+            LampDictionaryIndex.Headword(moduleID: "names", key: "e\u{301}", title: "MARY"),
+            LampDictionaryIndex.Headword(moduleID: "people", key: "é", title: "Mary")
+        ]
+        let hit = DictionaryArticlePlace(moduleID: "names", key: "e\u{301}")
+        let sources = [
+            LampDictionarySource(moduleID: "names", name: "Bible Names", isHeadword: true, abbreviation: "BN"),
+            LampDictionarySource(moduleID: "people", name: "People", isHeadword: true)
+        ]
+        let row = try XCTUnwrap(DictionaryEntrySelection(words, opening: hit, sources: sources))
+        XCTAssertEqual(row.index, 1, "Open the byte-exact search hit")
+        XCTAssertEqual(row.place, hit)
+        XCTAssertEqual(row.labels.map(\.word), words)
+        XCTAssertEqual(row.labels.map(\.label), ["Bible Names 1", "Bible Names 2", "People"])
+        XCTAssertEqual(row.labels.map(\.compactLabel), ["BN 1", "BN 2", "People"])
+        let screens: Set = [row]
+        row.select(2)
+        XCTAssertTrue(screens.contains(row))
+        XCTAssertEqual(row.place, DictionaryArticlePlace(moduleID: "people", key: "é"))
+        row.select(3)
+        XCTAssertEqual(row.index, 2)
+        row.select(0)
+        row.select(-1)
+        XCTAssertEqual(row.index, 0)
+        XCTAssertNil(DictionaryEntrySelection([words[1]], opening: hit, sources: sources))
+        XCTAssertNil(DictionaryEntrySelection(words, opening: .init(moduleID: "missing", key: "é"), sources: sources))
+    }
+
     func testDictionaryRefreshFiltersLibraryChanges() {
         func refreshes(_ types: Set<ModuleType>) -> Bool {
             DictionariesView.shouldRefresh(for: Notification(

@@ -5,7 +5,7 @@ import SwiftUI
 struct DictionariesView: View {
     typealias Scope = LampDictionaryShelf.Scope
     var place: DictionaryArticlePlace?
-    var others: [DictionaryArticlePlace] = []
+    var selection: DictionaryEntrySelection? = nil
     var close: (() -> Void)?
     @Environment(AppNavigator.self) private var navigator
     @AppStorage("dictionaries.scope") private var stored: String?
@@ -33,16 +33,16 @@ struct DictionariesView: View {
                     DictionaryArticleSheet(
                         root: .article(place), translationID: reader, readerTranslationID: reader,
                         onNavigateToVerse: { navigator.open(.passage(.init(verseID: $0, translationID: LampExactID(reader)))) },
-                        screenNavigator: navigator, others: others, sources: catalog?.shelf.dictionaries ?? [],
+                        screenNavigator: navigator, selection: selection,
                         onTitle: { title = $0 }, opensBooksInSheet: close != nil
                     )
                 }
                 .id(revision)
             } else if let catalog {
                 let scope = scope(in: catalog)
-                DictionaryIndexView(catalog: catalog, scope: scope, lastArticle: lastArticle) { entry, other in
+                DictionaryIndexView(catalog: catalog, scope: scope, lastArticle: lastArticle) { entry, selection in
                     lastArticle = entry.link.placeURL?.absoluteString ?? ""
-                    navigator.open(.dictionaryEntry(entry, others: other))
+                    navigator.open(.dictionaryEntry(entry, selection: selection))
                 }
                 .id(scope)
             } else if failed {
@@ -80,7 +80,7 @@ struct DictionariesView: View {
                 let result = try await PhoneDictionaryCatalog.load()
                 guard !Task.isCancelled else { return }
                 catalog = result
-                if let place { lastArticle = place.link.placeURL?.absoluteString ?? "" }
+                if let current = selection?.place ?? place { lastArticle = current.link.placeURL?.absoluteString ?? "" }
                 let selected = scope(in: result)
                 if result.choices.contains(where: { $0.id == selected }), !LampExactID.same(stored, selected.stored) {
                     stored = selected.stored
@@ -88,6 +88,9 @@ struct DictionariesView: View {
             } catch {
                 if !Task.isCancelled { failed = true }
             }
+        }
+        .onChange(of: selection?.place) {
+            if let current = selection?.place { lastArticle = current.link.placeURL?.absoluteString ?? "" }
         }
         .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { notice in
             if Self.shouldRefresh(for: notice) { refresh() }
@@ -203,7 +206,7 @@ private struct DictionaryIndexView: View {
     let catalog: PhoneDictionaryCatalog
     let scope: LampDictionaryShelf.Scope
     let lastArticle: String
-    let open: (DictionaryArticlePlace, [DictionaryArticlePlace]) -> Void
+    let open: (DictionaryArticlePlace, DictionaryEntrySelection?) -> Void
     @State private var filter = ""
     @State private var submitted = false
     @State private var listing: PhoneDictionaryCatalog.Listing?
@@ -305,7 +308,13 @@ private struct DictionaryIndexView: View {
     private func matches(_ results: [PhoneDictionaryCatalog.Match]) -> some View {
         List {
             ForEach(results) { hit in
-                Button { open(hit.id, []) } label: {
+                Button {
+                    if case .dictionaries(let index) = listing, let entry = index.entry(named: hit.title) {
+                        open(hit.id, DictionaryEntrySelection(entry.headwords, opening: hit.id, sources: catalog.shelf.dictionaries))
+                    } else {
+                        open(hit.id, nil)
+                    }
+                } label: {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(hit.source).font(.caption).foregroundStyle(.secondary)
                         HStack {
@@ -430,7 +439,7 @@ private struct DictionaryIndexView: View {
 
     private func entry(_ row: DictionaryGroup.Row) -> some View {
         Button {
-            open(row.id, row.words.dropFirst().map { DictionaryArticlePlace(moduleID: $0.moduleID, key: $0.key) })
+            open(row.id, DictionaryEntrySelection(row.words, opening: row.id, sources: catalog.shelf.dictionaries))
         } label: {
             HStack(spacing: 12) {
                 if isLexicon {

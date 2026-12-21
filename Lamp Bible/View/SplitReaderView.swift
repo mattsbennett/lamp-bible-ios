@@ -244,8 +244,8 @@ struct SplitReaderView: View {
 
     @ViewBuilder private var localDictionaries: some View {
         let close = { localStudy.pop(to: .today) }
-        if case .dictionaryEntry(let place, let others) = localStudy.path.last {
-            DictionariesView(place: place, others: others, close: close)
+        if case .dictionaryEntry(let place, let selection) = localStudy.path.last {
+            DictionariesView(place: place, selection: selection, close: close)
                 .id(place)
         } else {
             DictionariesView(close: close)

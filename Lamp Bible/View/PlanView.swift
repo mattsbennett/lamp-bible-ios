@@ -258,8 +258,8 @@ struct PlanView: View {
             DevotionalView(devotional: writing.linked.devotional, moduleId: writing.linked.moduleId)
         case .dictionaries:
             DictionariesView()
-        case .dictionaryEntry(let place, let others):
-            DictionariesView(place: place, others: others)
+        case .dictionaryEntry(let place, let selection):
+            DictionariesView(place: place, selection: selection)
         case .bibles:
             BiblesView()
         case .commentaries:

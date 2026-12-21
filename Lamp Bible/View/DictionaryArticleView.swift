@@ -47,8 +47,7 @@ struct DictionaryArticleSheet: View {
     var onNavigateToVerse: ((Int) -> Void)?
 
     var screenNavigator: AppNavigator?
-    var others: [DictionaryArticlePlace] = []
-    var sources: [LampDictionarySource] = []
+    var selection: DictionaryEntrySelection? = nil
     var onTitle: ((String) -> Void)?
     var opensBooksInSheet = false
     var pinned: LampPinnedItem?
@@ -157,8 +156,8 @@ struct DictionaryArticleSheet: View {
 
     private func page(_ place: DictionaryArticlePlace) -> some View {
         DictionaryArticlePageView(
-            place: place, text: text, translationID: translationID, navigate: navigate,
-            onOpen: open, others: others, sources: sources, onTitle: onTitle,
+            opening: place, text: text, translationID: translationID, navigate: navigate,
+            onOpen: open, selection: selection, cancelLinks: places.cancel, onTitle: onTitle,
             actions: articleActions, expectedID: pinned?.id ?? lexiconID, closeSheet: inline ? nil : { dismiss() },
             back: path.isEmpty ? nil : { _ = path.popLast() }
         ) { entry in
@@ -306,14 +305,128 @@ private struct StudyArticleButtons: View {
     }
 }
 
+/// The navigation screen owns the choice across article and text-size reloads.
+/// Changing entries leaves the screen's identity and Back history intact.
+@Observable final class DictionaryEntrySelection: Hashable {
+    let labels: [LampDictionaryIndex.EntryLabel]
+    private(set) var index: Int
+
+    init?(_ words: [LampDictionaryIndex.Headword], opening: DictionaryArticlePlace, sources: [LampDictionarySource]) {
+        guard words.count > 1, let index = words.firstIndex(where: {
+            LampExactID($0.moduleID) == opening.moduleID && LampExactID($0.key) == opening.key
+        }) else { return nil }
+        labels = LampDictionaryIndex.entryLabels(for: words, sources: sources)
+        self.index = index
+    }
+
+    var place: DictionaryArticlePlace {
+        let word = labels[index].word
+        return DictionaryArticlePlace(moduleID: word.moduleID, key: word.key)
+    }
+
+    func select(_ position: Int) {
+        guard labels.indices.contains(position) else { return }
+        index = position
+    }
+
+    static func == (lhs: DictionaryEntrySelection, rhs: DictionaryEntrySelection) -> Bool { lhs === rhs }
+    func hash(into hasher: inout Hasher) { hasher.combine(ObjectIdentifier(self)) }
+}
+
+private struct DictionaryEntryChips: View {
+    private struct ChipID: Hashable { let index: Int }
+
+    // A horizontal scroll view proposes an unspecified width. Offer each chip
+    // the viewport minus the row padding, but reserve only the width it uses.
+    private struct ChipLayout: Layout {
+        let width: CGFloat
+
+        private var limit: ProposedViewSize {
+            ProposedViewSize(width: width > 4 ? width - 4 : nil, height: nil)
+        }
+
+        func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+            subviews[0].sizeThatFits(limit)
+        }
+
+        func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+            subviews[0].place(at: bounds.origin, anchor: .topLeading, proposal: limit)
+        }
+    }
+
+    let selection: DictionaryEntrySelection
+    let choose: (Int) -> Void
+    @State private var width: CGFloat = 0
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal) {
+                HStack(spacing: 6) {
+                    ForEach(selection.labels.indices.map(ChipID.init), id: \.self) { id in
+                        let label = selection.labels[id.index]
+                        ChipLayout(width: width) {
+                            ViewThatFits(in: .horizontal) {
+                                chip(label.label, spoken: label.label, at: id.index).fixedSize()
+                                chip(label.compactLabel, spoken: label.label, at: id.index)
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 2)
+            }
+            .scrollIndicators(.hidden)
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+            .onChange(of: selection.index) { proxy.scrollTo(ChipID(index: selection.index)) }
+            .onChange(of: width, initial: true) {
+                proxy.scrollTo(ChipID(index: selection.index), anchor: .center)
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Entries")
+        }
+    }
+
+    private func chip(_ title: String, spoken: String, at index: Int) -> some View {
+        let selected = index == selection.index
+        return Button {
+            if !selected { choose(index) }
+        } label: {
+            Text(verbatim: title)
+                .font(.subheadline.weight(selected ? .semibold : .regular))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .foregroundStyle(selected ? Color.primary : LampTheme.caption)
+                .padding(.horizontal, 12).padding(.vertical, 7)
+                .background {
+                    if selected {
+                        Capsule().fill(LampTheme.chromeFill)
+                            .shadow(color: .black.opacity(0.16), radius: 2, y: 1)
+                    }
+                }
+                .overlay {
+                    Capsule().strokeBorder(selected ? LampTheme.caption : LampTheme.rule, lineWidth: selected ? 1 : 0.5)
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(spoken)
+        .accessibilityIdentifier("lamp.dictionary.chip.\(spoken)")
+        #if DEBUG && targetEnvironment(simulator)
+        // Let UI tests inspect the visible abbreviation independently of the spoken label.
+        .accessibilityValue(Text(verbatim: ProcessInfo.processInfo.arguments.contains("-lamp-study-ui-test") ? title : ""))
+        #endif
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
 struct DictionaryArticlePageView: View {
-    let place: DictionaryArticlePlace
+    let opening: DictionaryArticlePlace
     let text: LampToolText
     let translationID: String
     let navigate: ((Int) -> Void)?
     let onOpen: (URL, [PreviewItem]) -> OpenURLAction.Result
-    let others: [DictionaryArticlePlace]
-    let sources: [LampDictionarySource]
+    let selection: DictionaryEntrySelection?
+    let cancelLinks: () -> Void
     let onTitle: ((String) -> Void)?
     let actions: StudyArticleActions?
     let expectedID: LampPinnedItem.ID?
@@ -327,6 +440,10 @@ struct DictionaryArticlePageView: View {
         let serial = UUID()
     }
 
+    private var place: DictionaryArticlePlace { selection?.place ?? opening }
+    // Only the drag recognizer needs the row's position during scrolling.
+    private final class ChipFrame { var rect = CGRect.zero }
+    @State private var chipFrame = ChipFrame()
     @State private var loaded: Loaded?
     @State private var landed: UUID?
     private var style: BookTextStyle { .tool(text) }
@@ -354,19 +471,35 @@ struct DictionaryArticlePageView: View {
                     article(page, serial: loaded.serial)
                         .environment(\.openURL, OpenURLAction { onOpen($0, page.document?.references ?? []) })
                 } else {
-                    ContentUnavailableView("Entry Not Found", systemImage: "book.closed")
+                    VStack {
+                        chips
+                        ContentUnavailableView("Entry Not Found", systemImage: "book.closed")
+                    }
                 }
             } else {
                 ProgressView()
             }
         }
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: place) {
+        .task(id: place) { [place] in
             guard loaded?.place != place else { return }
             let page = try? await DictionaryArticlePages.read(place, fontSize: style.fontSize, user: .shared)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, place == self.place else { return }
             loaded = Loaded(place: place, page: page)
             onTitle?(page?.title ?? place.key.string)
+        }
+    }
+
+    private func choose(_ index: Int) {
+        guard let selection, selection.labels.indices.contains(index), index != selection.index else { return }
+        cancelLinks()
+        selection.select(index)
+    }
+
+    @ViewBuilder private var chips: some View {
+        if let selection {
+            DictionaryEntryChips(selection: selection, choose: choose)
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { chipFrame.rect = $0 }
         }
     }
 
@@ -399,8 +532,9 @@ struct DictionaryArticlePageView: View {
                             }
                             .id(-1)
                         } else {
-                            source
+                            if selection == nil { source }
                             title.id(-1)
+                            chips
                         }
                         if let actions, actions.offers(page.pin) {
                             StudyArticleButtons(actions: actions, item: page.pin, place: place)
@@ -423,23 +557,21 @@ struct DictionaryArticlePageView: View {
                             .id(index)
                         }
                     }
-                    ForEach(others) { other in
-                        if let url = other.link.placeURL {
-                            Divider()
-                            Button {
-                                _ = onOpen(url, [])
-                            } label: {
-                                Label(sources.first { $0.id == other.moduleID }?.name ?? other.moduleID.string,
-                                      systemImage: "character.book.closed")
-                            }
-                        }
-                    }
                 }
                 .padding(.horizontal, 20)
-                .padding(.top, expectedID == nil ? 16 : 4)
+                .padding(.top, expectedID == nil ? 0 : 4)
                 .padding(.bottom, 16)
                 .textSelection(.enabled)
             }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 24, coordinateSpace: .global).onEnded { drag in
+                    guard let selection, drag.startLocation.x > 32, !chipFrame.rect.contains(drag.startLocation),
+                          abs(drag.translation.width) > max(50, 2 * abs(drag.translation.height)) else { return }
+                    choose(selection.index + (drag.translation.width < 0 ? 1 : -1))
+                }, isEnabled: selection != nil
+            )
+            // Inset the content while keeping the scroll edge against the header.
+            .contentMargins(.top, expectedID == nil ? 16 : 0, for: .scrollContent)
             .id(serial)
             .task(id: serial) {
                 guard let anchor = page.anchor, landed != serial else { return }

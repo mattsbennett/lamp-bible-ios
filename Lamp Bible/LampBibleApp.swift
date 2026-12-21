@@ -859,9 +859,15 @@ struct StudyUITestLibrary {
                 destinationURL: root.appendingPathComponent("\(id).lamp")
             )
             _ = try await store.phone.conversionLibrary.install(from: module.outputURL)
-            try store.write { try store.recordClaim(kind, in: $0) }
+            // Several fixture modules can share one library claim.
+            try store.write { db in
+                if !store.isClaimed(kind) { try store.recordClaim(kind, in: db) }
+            }
         }
         try await install(dictionary, id: "places", kind: .dictionary)
+        if let people = ProcessInfo.processInfo.environment["LAMP_TEST_PEOPLE"] {
+            try await install(people, id: "people", kind: .dictionary)
+        }
         if let book { try await install(book, id: "guide", kind: .book) }
         if let commentary = ProcessInfo.processInfo.environment["LAMP_TEST_COMMENTARY"] {
             try await install(commentary, id: "beginnings", kind: .commentary)
@@ -917,6 +923,12 @@ private struct StudyUITestReader: View {
                 Text(failure)
             } else if ready && ProcessInfo.processInfo.arguments.contains("-lamp-study-today") {
                 PlanView()
+                    .onChange(of: navigator.showingLibrary) {
+                        guard navigator.showingLibrary, case .dictionaryEntry = navigator.path.last,
+                              ProcessInfo.processInfo.arguments.contains("-lamp-refresh-dictionary") else { return }
+                        NotificationCenter.default.post(name: .libraryModulesDidChange, object: nil,
+                                                        userInfo: [LibraryModulesChange.typesKey: Set([ModuleType.dictionary])])
+                    }
             } else if ready {
                 @Bindable var navigator = navigator
                 NavigationStack(path: $navigator.stack) {

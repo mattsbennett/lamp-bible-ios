@@ -153,17 +153,13 @@ struct DictionaryReads {
 
     func catalog() throws -> PhoneDictionaryCatalog {
         var sources: [LampDictionarySource] = []
-        var abbreviations: [LampExactID: String] = [:]
         var unreadable: [LampExactID] = []
         let ids = try dictionaryIDs()
         for id in ids {
             try Task.checkCancellation()
             let source: LampDictionarySource? = try read(id, missing: nil, listing: true) { db in
                 guard let module = try header(id, in: db) else { return nil }
-                if let short = module.seriesAbbrev?.trimmingCharacters(in: .whitespacesAndNewlines), !short.isEmpty {
-                    abbreviations[LampExactID(id)] = short
-                }
-                return try module.dictionaryReader.source(in: db, bundled: false)
+                return try module.dictionaryReader.source(in: db, bundled: false, abbreviation: module.seriesAbbrev)
             }
             if let source { sources.append(source) }
             else { unreadable.append(LampExactID(id)) }
@@ -172,12 +168,11 @@ struct DictionaryReads {
         let bundle = BundledModuleDatabase.shared
         for item in bundle.lexicons() where !owned.contains(LampExactID(item.moduleId)) {
             try Task.checkCancellation()
-            abbreviations[LampExactID(item.moduleId)] = item.shelfName
             sources.append(try bundle.read {
-                try item.dictionaryReader.source(in: $0, bundled: true, language: item.language)
+                try item.dictionaryReader.source(in: $0, bundled: true, language: item.language, abbreviation: item.shelfName)
             })
         }
-        return PhoneDictionaryCatalog(shelf: LampDictionaryShelf(sources), abbreviations: abbreviations,
+        return PhoneDictionaryCatalog(shelf: LampDictionaryShelf(sources),
                                       unreadable: unreadable, bundleUnavailable: !bundle.isReady)
     }
 
@@ -285,10 +280,11 @@ private extension Module {
 }
 
 private extension LampDictionaryReader.Module {
-    func source(in db: Database, bundled: Bool, language: String? = nil) throws -> LampDictionarySource {
+    func source(in db: Database, bundled: Bool, language: String? = nil, abbreviation: String?) throws -> LampDictionarySource {
         let articles = try isHeadword && LampDictionaryReader.hasUsableArticle(in: db, module: self)
         return LampDictionarySource(moduleID: id, name: name,
-                                    isHeadword: isHeadword, language: language, isBundled: bundled, hasArticles: articles)
+                                    isHeadword: isHeadword, language: language, isBundled: bundled, hasArticles: articles,
+                                    abbreviation: abbreviation)
     }
 }
 
@@ -301,7 +297,6 @@ private extension LampDictionarySource {
 struct PhoneDictionaryCatalog {
     typealias Scope = LampDictionaryShelf.Scope
     let shelf: LampDictionaryShelf
-    let abbreviations: [LampExactID: String]
     let unreadable: [LampExactID]
     let bundleUnavailable: Bool
 
@@ -315,7 +310,7 @@ struct PhoneDictionaryCatalog {
     var choices: [Choice] {
         [Choice(id: .allDictionaries, title: "All Dictionaries", abbreviation: nil, kind: nil)]
             + (shelf.dictionaries + shelf.lexicons).map {
-                Choice(id: .source($0.id), title: $0.name, abbreviation: abbreviations[$0.id], kind: $0.kind)
+                Choice(id: .source($0.id), title: $0.name, abbreviation: $0.abbreviation, kind: $0.kind)
             }
     }
 

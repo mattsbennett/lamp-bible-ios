@@ -226,6 +226,126 @@ final class Lamp_BibleUITests: XCTestCase {
 
     #if DEBUG && targetEnvironment(simulator)
     @MainActor
+    func testEntryChipsSwapInPlace() {
+        let study = StudyReaderUI()
+        study.openMary()
+        study.maryChip(2).tap()
+        XCTAssertNotNil(study.hittableText("Mary Magdalene went to the tomb.", timeout: 8), "Chip must swap the article")
+        XCTAssertTrue(study.maryChip(2).isSelected, "Mark the chosen entry")
+        XCTAssertFalse(study.maryChip(1).isSelected)
+        study.maryChip(1).tap()
+        XCTAssertNotNil(study.hittableText("Mary was the mother of Jesus.", timeout: 8))
+        study.app.buttons["lamp.header.back"].firstMatch.tap()
+        XCTAssertTrue(study.app.buttons["lamp.bar.Today"].wait(for: \.isHittable, toEqual: true, timeout: 10), "One Back returns to Today")
+    }
+
+    @MainActor
+    func testArticleSwipeMovesBetweenEntries() {
+        let study = StudyReaderUI()
+        study.openMary()
+        study.dragArticle(from: 0.82, to: 0.18)
+        XCTAssertTrue(study.maryChip(2).wait(for: \.isSelected, toEqual: true, timeout: 8), "Swipe left advances")
+        XCTAssertNotNil(study.hittableText("Mary Magdalene went to the tomb.", timeout: 8))
+        study.dragArticle(from: 0.18, to: 0.82)
+        XCTAssertTrue(study.maryChip(1).wait(for: \.isSelected, toEqual: true, timeout: 8), "Swipe right goes back one entry")
+    }
+
+    @MainActor
+    func testEntryRowScrollKeepsTheArticle() {
+        let study = StudyReaderUI()
+        study.openMary()
+        study.scrollToLastChip()
+        XCTAssertNotNil(study.hittableText("Mary was the mother of Jesus.", timeout: 5), "Scrolling chips must keep the article")
+        study.maryChip(6).tap()
+        XCTAssertTrue(study.maryChip(6).wait(for: \.isSelected, toEqual: true, timeout: 8))
+        XCTAssertNotNil(study.hittableText("Paul greeted Mary in his letter to the Romans.", timeout: 8))
+        XCTAssertTrue(study.maryChip(6).isHittable)
+        for _ in 0..<4 {
+            study.dragChipRow(at: study.maryChip(6), from: 0.15, to: 0.85)
+            XCTAssertNotNil(study.hittableText("Paul greeted Mary in his letter to the Romans.", timeout: 5),
+                            "Dragging the swapped row must keep the article")
+            if study.maryChip(1).isHittable { break }
+        }
+        XCTAssertTrue(study.maryChip(6).isSelected)
+        XCTAssertTrue(study.maryChip(1).wait(for: \.isHittable, toEqual: true, timeout: 5))
+    }
+
+    @MainActor
+    func testEntryChipCompactFallback() {
+        StudyReaderUI().openJohn(largeText: true)
+    }
+
+    @MainActor
+    func testEntrySurvivesDictionaryRefresh() {
+        let study = StudyReaderUI()
+        study.app.launchArguments.append("-lamp-refresh-dictionary")
+        study.openMary()
+        study.maryChip(2).tap()
+        XCTAssertNotNil(study.hittableText("Mary Magdalene went to the tomb.", timeout: 8))
+        study.scrollDownArticle()
+        XCTAssertFalse(study.secondChipVisible)
+
+        // The fixture posts a dictionary change while Library covers the article.
+        study.openAndCloseLibraryAfterScrolling()
+        XCTAssertTrue(study.maryChip(2).wait(for: \.isHittable, toEqual: true, timeout: 10),
+                      "The remounted article must start at the top")
+        XCTAssertTrue(study.maryChip(2).isSelected, "Restore the chosen entry after refresh")
+        XCTAssertNotNil(study.hittableText("Mary Magdalene went to the tomb.", timeout: 8))
+        study.tap("lamp.header.back")
+        XCTAssertTrue(study.app.buttons["lamp.bar.Today"].wait(for: \.isHittable, toEqual: true, timeout: 10))
+    }
+
+    @MainActor
+    func testVerticalScrollKeepsTheArticle() {
+        let study = StudyReaderUI()
+        study.openMary()
+        study.maryChip(2).tap()
+        XCTAssertNotNil(study.hittableText("Mary Magdalene went to the tomb.", timeout: 8))
+        study.scrollDownArticle()
+        study.openAndCloseLibraryAfterScrolling()
+        XCTAssertFalse(study.secondChipVisible, "Library must preserve the article scroll position")
+
+        study.tapHeader("lamp.header.title")
+        let allSources = study.app.buttons["All Dictionaries"].firstMatch
+        XCTAssertTrue(allSources.waitForExistence(timeout: 5), "Title must open the source menu")
+        study.app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.9)).tap()
+        XCTAssertTrue(allSources.waitForNonExistence(timeout: 5))
+
+        for _ in 0..<4 where !study.secondChipVisible {
+            study.dragArticleVertically(from: 0.25, to: 0.85)
+        }
+        XCTAssertTrue(study.maryChip(2).isHittable && study.maryChip(2).isSelected)
+        XCTAssertNotNil(study.hittableText("Mary Magdalene went to the tomb.", timeout: 5))
+
+        study.scrollDownArticle()
+        study.tapHeader("lamp.header.back")
+        XCTAssertTrue(study.app.buttons["lamp.bar.Today"].wait(for: \.isHittable, toEqual: true, timeout: 10),
+                      "Back must return to Today after scrolling")
+    }
+
+    @MainActor
+    func testBrowseAfterScrollingArticle() {
+        let study = StudyReaderUI()
+        study.openMary()
+        study.maryChip(2).tap()
+        XCTAssertNotNil(study.hittableText("Mary Magdalene went to the tomb.", timeout: 8))
+        study.scrollDownArticle()
+        study.tapHeader("lamp.dictionary.browse")
+        XCTAssertTrue(study.maryRow.waitForExistence(timeout: 10), "A–Z must open the dictionary index")
+    }
+
+    @MainActor
+    func testArticleEdgeSwipeGoesBack() {
+        let study = StudyReaderUI()
+        study.openMary()
+        study.maryChip(2).tap()
+        XCTAssertTrue(study.maryChip(2).wait(for: \.isSelected, toEqual: true, timeout: 8))
+        study.dragArticle(from: 0.005, to: 0.91)
+        XCTAssertTrue(study.app.buttons["lamp.bar.Today"].wait(for: \.isHittable, toEqual: true, timeout: 10), "Edge swipe returns to Today")
+        XCTAssertFalse(study.app.buttons["lamp.dictionary.browse"].exists)
+    }
+
+    @MainActor
     func testLibraryOpensBible() {
         let study = StudyReaderUI()
         study.openBibles()
@@ -697,7 +817,152 @@ struct StudyReaderUI {
         chooseLibraryPlace(place, title: title)
     }
 
-    private func chooseLibraryPlace(_ place: String, title: String) {
+    var maryRow: XCUIElement { app.buttons["lamp.dictionary.entry.places.mary1"].firstMatch }
+
+    func maryChip(_ number: Int) -> XCUIElement {
+        app.buttons["Bible Names \(number)"].firstMatch
+    }
+
+    func dragArticle(from start: CGFloat, to end: CGFloat) {
+        app.coordinate(withNormalizedOffset: CGVector(dx: start, dy: 0.55)).press(
+            forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: end, dy: 0.55))
+        )
+    }
+
+    func dragChipRow(at chip: XCUIElement, from start: CGFloat, to end: CGFloat) {
+        let y = (chip.frame.midY - app.frame.minY) / app.frame.height
+        app.coordinate(withNormalizedOffset: CGVector(dx: start, dy: y)).press(
+            forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: end, dy: y))
+        )
+    }
+
+    func scrollToLastChip() {
+        for _ in 0..<4 where !maryChip(6).isHittable {
+            dragChipRow(at: maryChip(2), from: 0.85, to: 0.15)
+        }
+        XCTAssertTrue(maryChip(6).wait(for: \.isHittable, toEqual: true, timeout: 5), "Scroll to the last chip")
+    }
+
+    func dragArticleVertically(from start: CGFloat, to end: CGFloat) {
+        // Include sideways travel above the swipe threshold in a predominantly vertical drag.
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.65, dy: start)).press(
+            forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: end))
+        )
+    }
+
+    var secondChipVisible: Bool {
+        let chip = maryChip(2)
+        return chip.exists && chip.isHittable
+    }
+
+    // Test the visible tap target even when XCTest reports the bar as unhittable.
+    func tapHeader(_ id: String, file: StaticString = #filePath, line: UInt = #line) {
+        let button = app.buttons[id].firstMatch
+        guard button.waitForExistence(timeout: 5) else {
+            return XCTFail("Missing header control: \(id)", file: file, line: line)
+        }
+        button.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+    }
+
+    func openAndCloseLibraryAfterScrolling() {
+        tapHeader("lamp.header.library")
+        let library = app.navigationBars["Library"].firstMatch
+        XCTAssertTrue(library.waitForExistence(timeout: 10), "Library must open after scrolling")
+        tap("Close")
+        XCTAssertTrue(library.waitForNonExistence(timeout: 10))
+    }
+
+    func scrollDownArticle() {
+        let end = "She returned to the disciples with the news."
+        XCTAssertNil(hittableText(end, timeout: 0))
+        for _ in 0..<4 where hittableText(end, timeout: 0) == nil {
+            dragArticleVertically(from: 0.85, to: 0.25)
+        }
+        XCTAssertNotNil(hittableText(end, timeout: 5), "Vertical scrolling must keep the second article")
+    }
+
+    func openMary() {
+        app.launchArguments += ["-lamp-study-today", "-lamp-study-ui-test", "-library.showUpgradeNote", "NO",
+                                "-dictionaries.scope", "places", "-AppleLanguages", "(en)"]
+        app.launchEnvironment["LAMP_TEST_DICTIONARY"] = #"""
+            {"meta":{"schemaVersion":"3.1","id":"places","type":"dictionary","name":"Bible Names",
+                     "keyType":"headword","language":"english"},
+             "entries":[
+                {"key":"mary1","lemma":"Mary","blocks":[
+                    {"type":"paragraph","content":{"text":"Mary was the mother of Jesus."}},
+                    {"type":"paragraph","content":{"text":"The angel Gabriel came to her in Nazareth, a town in Galilee. She was pledged to be married to Joseph, a descendant of David."}}]},
+                {"key":"mary2","lemma":"Mary","blocks":[
+                    {"type":"paragraph","content":{"text":"Mary Magdalene went to the tomb."}},
+                    {"type":"paragraph","content":{"text":"Early on the first day of the week, while it was still dark, she saw that the stone had been removed from the entrance."}},
+                    {"type":"paragraph","content":{"text":"Mary ran to Simon Peter and the disciple Jesus loved. She told them that the Lord had been taken from the tomb."}},
+                    {"type":"paragraph","content":{"text":"Both disciples ran to the tomb. The other disciple reached it first, bent down and saw the linen cloths lying there."}},
+                    {"type":"paragraph","content":{"text":"Simon Peter went inside. He saw the cloth that had covered the head of Jesus folded separately from the other linen."}},
+                    {"type":"paragraph","content":{"text":"The other disciple also went inside. He saw and believed. The disciples then went back to their homes."}},
+                    {"type":"paragraph","content":{"text":"Mary stood outside the tomb weeping. As she wept, she bent down to look inside and saw two angels dressed in white."}},
+                    {"type":"paragraph","content":{"text":"One sat at the head and the other at the feet of the place where the body of Jesus had lain. They asked why she was crying."}},
+                    {"type":"paragraph","content":{"text":"She told them that her Lord had been taken away and she did not know where they had put him."}},
+                    {"type":"paragraph","content":{"text":"Turning around, she saw Jesus standing there, but did not recognize him. He asked whom she was looking for."}},
+                    {"type":"paragraph","content":{"text":"Thinking he was the gardener, she asked where he had taken the body so she could carry it away."}},
+                    {"type":"paragraph","content":{"text":"Jesus called her by name. She turned to him and answered in Aramaic, calling him Teacher."}},
+                    {"type":"paragraph","content":{"text":"He sent her to his brothers with a message about his return to his Father and their Father, his God and their God."}},
+                    {"type":"paragraph","content":{"text":"She returned to the disciples with the news."}}]},
+                {"key":"mary3","lemma":"Mary","blocks":[{"type":"paragraph","content":{"text":"Mary of Bethany was the sister of Martha and Lazarus."}}]},
+                {"key":"mary4","lemma":"Mary","blocks":[{"type":"paragraph","content":{"text":"Mary was the mother of John Mark."}}]},
+                {"key":"mary5","lemma":"Mary","blocks":[{"type":"paragraph","content":{"text":"Mary was the mother of James and Joses."}}]},
+                {"key":"mary6","lemma":"Mary","blocks":[{"type":"paragraph","content":{"text":"Paul greeted Mary in his letter to the Romans."}}]}]}
+            """#
+        app.launch()
+        chooseLibraryPlace("dictionaries", title: nil)
+        XCTAssertTrue(maryRow.wait(for: \.isHittable, toEqual: true, timeout: 15))
+        maryRow.tap()
+        XCTAssertTrue(maryChip(1).wait(for: \.isSelected, toEqual: true, timeout: 10))
+        XCTAssertNotNil(hittableText("Mary was the mother of Jesus.", timeout: 8))
+    }
+
+    func openJohn(largeText: Bool = false) {
+        app.launchArguments += ["-lamp-study-today", "-lamp-study-ui-test", "-library.showUpgradeNote", "NO",
+                                "-dictionaries.scope", "", "-AppleLanguages", "(en)"]
+        if largeText {
+            app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+        }
+        let name = largeText ? "Bible Names and Their Meanings in the Old and New Testaments" : "Bible Names"
+        app.launchEnvironment["LAMP_TEST_DICTIONARY"] = #"""
+            {"meta":{"schemaVersion":"3.1","id":"places","type":"dictionary","name":"\#(name)",
+                     "keyType":"headword","language":"english","seriesAbbrev":"BN"},
+             "entries":[
+                {"key":"john1","lemma":"John","blocks":[{"type":"paragraph","content":{"text":"John baptized in the Jordan."}}]},
+                {"key":"john2","lemma":"John","blocks":[{"type":"paragraph","content":{"text":"John and James were sons of Zebedee."}}]}]}
+            """#
+        app.launchEnvironment["LAMP_TEST_PEOPLE"] = #"""
+            {"meta":{"schemaVersion":"3.1","id":"people","type":"dictionary","name":"People","seriesAbbrev":"Ppl",
+                     "keyType":"headword","language":"english"},
+             "entries":[{"key":"john","lemma":"John","blocks":[
+                {"type":"paragraph","content":{"text":"John was the brother of James."}}]}]}
+            """#
+        app.launch()
+        chooseLibraryPlace("dictionaries", title: nil)
+        tap("lamp.dictionary.entry.places.john1")
+        let first = app.buttons[name + " 1"].firstMatch
+        XCTAssertTrue(first.wait(for: \.isSelected, toEqual: true, timeout: 10))
+        XCTAssertTrue(app.buttons[name + " 2"].firstMatch.exists)
+        let people = app.buttons["People"].firstMatch
+        XCTAssertTrue(people.exists)
+        XCTAssertEqual(first.identifier, "lamp.dictionary.chip." + name + " 1")
+        XCTAssertEqual(people.identifier, "lamp.dictionary.chip.People")
+        XCTAssertNotNil(hittableText("John baptized in the Jordan.", timeout: 8))
+        if largeText {
+            XCTAssertGreaterThan(first.frame.height, 55)
+            let row = app.scrollViews["Entries"].firstMatch
+            XCTAssertTrue(row.waitForExistence(timeout: 5))
+            XCTAssertEqual(first.value as? String, "BN 1",
+                          "The long source must show its abbreviation BN 1")
+            XCTAssertLessThanOrEqual(first.frame.width, row.frame.width, "The abbreviated chip must fit the row")
+            XCTAssertEqual(people.value as? String, "People",
+                           "A short source must keep its full name")
+        }
+    }
+
+    private func chooseLibraryPlace(_ place: String, title: String?) {
         let library = app.buttons.matching(NSPredicate(format: "label == 'Library'")).firstMatch
         XCTAssertTrue(library.waitForExistence(timeout: 45))
         library.tap()
@@ -708,6 +973,7 @@ struct StudyReaderUI {
         }
         XCTAssertTrue(row.wait(for: \.isHittable, toEqual: true, timeout: 5))
         row.tap()
+        guard let title else { return }
         let heading = app.descendants(matching: .any)["lamp.header.title"].firstMatch
         XCTAssertTrue(heading.wait(for: \.label, toEqual: title, timeout: 10))
     }

@@ -35,7 +35,7 @@ final class AppNavigator {
         indirect case writing(Writing)
         case passage(Passage)
         case dictionaries
-        case dictionaryEntry(DictionaryArticlePlace, others: [DictionaryArticlePlace] = [])
+        case dictionaryEntry(DictionaryArticlePlace, selection: DictionaryEntrySelection? = nil)
         case search, bibles, commentaries, books, writings, decks, plans, quizzes, notesAndHighlights, chats
         case modules(ModuleManagerView.Action?)
     }
