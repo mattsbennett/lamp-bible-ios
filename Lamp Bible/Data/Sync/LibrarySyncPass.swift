@@ -44,6 +44,12 @@ func libraryEndpoint(for storage: ModuleStorage?) -> (any LibraryEndpoint)? {
     }
 }
 
+/// The name of a provider's library. iCloud's is known without its container,
+/// which can't be reached while signed out, and can block when it's looked up.
+func librarySource(for storage: ModuleStorage?) -> String? {
+    storage is ICloudModuleStorage ? ICloudLibraryStorage.librarySource : libraryEndpoint(for: storage)?.librarySource
+}
+
 /// A pass's work that did not all get done. The rest was, and is recorded;
 /// the next pass picks up what is left.
 enum LibrarySyncError: LocalizedError, Equatable {

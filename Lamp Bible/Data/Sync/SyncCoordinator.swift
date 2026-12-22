@@ -250,6 +250,9 @@ class SyncCoordinator: ObservableObject {
     }
     #endif
 
+    /// The Keychain's password is the app's own server's.
+    private var savedPassword: String? { database.isAppDatabase ? KeychainHelper.getWebDAVPassword() : nil }
+
     /// Configure storage provider based on current settings
     func configureStorage() {
         guard backendRecoveryError == nil && !backendTransitionInProgress else {
@@ -267,7 +270,7 @@ class SyncCoordinator: ObservableObject {
                 storage = WebDAVModuleStorage(
                     baseURL: baseURL,
                     username: settings.webdavUsername,
-                    password: KeychainHelper.getWebDAVPassword()
+                    password: savedPassword
                 )
             } else {
                 storage = nil
@@ -540,7 +543,7 @@ class SyncCoordinator: ObservableObject {
             return WebDAVModuleStorage(
                 baseURL: baseURL,
                 username: settings.webdavUsername,
-                password: KeychainHelper.getWebDAVPassword()
+                password: savedPassword
             )
         case .none:
             return nil

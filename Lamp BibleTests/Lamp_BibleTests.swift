@@ -8016,10 +8016,12 @@ final class PersonalLibraryTests: XCTestCase {
         webdavUsername: "reader", backendSelectionWasExplicit: true
     )
 
-    private func provider(_ store: ModuleDatabase, defaults: UserDefaults) async throws -> SyncCoordinator {
+    private func provider(
+        _ store: ModuleDatabase, defaults: UserDefaults, settings: SyncSettings = fixtureProvider
+    ) async throws -> SyncCoordinator {
         let user = try await Task.detached {
             let user = store.userDatabase
-            try user.saveSyncSettings(Self.fixtureProvider)
+            try user.saveSyncSettings(settings)
             return user
         }.value
         let checks = SyncCoordinator(database: store, userDatabase: user, defaults: defaults)
@@ -8031,29 +8033,64 @@ final class PersonalLibraryTests: XCTestCase {
         await server.fetches + server.listings + server.revisionLookups + server.attempts + server.deleteAttempts
     }
 
+    /// And one whose library is still in use runs.
     func testPassHeldPastAWipeNeverReachesTheLibraryLeft() async throws {
-        let (store, server, pass) = try await settledNotes()
-        let checks = try await provider(store, defaults: pass.defaults)
-        let endpoint = LibraryServerStorage(server: server)
-        XCTAssertTrue(isActiveLibraryEndpoint(endpoint, checks: checks))
-        let waiting = AsyncStream<Void>.makeStream(), search = AsyncStream<Void>.makeStream()
-        let manager = ModuleSyncManager.forPass(in: store)
-        let scheduled = LibrarySyncPass.schedule(after: 0, modules: manager, checks: checks) {
-            try await LibrarySyncPass.atActiveEndpoint(endpoint, modules: manager, checks: checks, ready: {
-                waiting.continuation.finish()
-                for await _ in search.stream {}
-            }, schedule: {}) {
-                _ = try await pass.run()
+        for wipes in [true, false] {
+            let (store, server, pass) = try await settledNotes()
+            let checks = try await provider(store, defaults: pass.defaults)
+            let endpoint = LibraryServerStorage(server: server)
+            XCTAssertTrue(isActiveLibraryEndpoint(endpoint, checks: checks))
+            let waiting = expectation(description: "The pass waits for the search index")
+            let search = AsyncStream<Void>.makeStream()
+            defer { search.continuation.finish() }
+            let manager = ModuleSyncManager.forPass(in: store)
+            var ran = false
+            let scheduled = LibrarySyncPass.schedule(after: 0, modules: manager, checks: checks) {
+                try await LibrarySyncPass.atActiveEndpoint(endpoint, modules: manager, checks: checks, ready: {
+                    waiting.fulfill()
+                    for await _ in search.stream {}
+                }, schedule: {}) {
+                    _ = try await pass.run()
+                    ran = true
+                }
+            }
+            await fulfillment(of: [waiting], timeout: 20)
+            if wipes { try await checks.switchBackend(to: .none, migrateData: false) }
+            search.continuation.finish()
+            await scheduled?.value
+            XCTAssertEqual(ran, !wipes)
+            let seen = await requests(server)
+            XCTAssertEqual(seen.isEmpty, wipes, "\(seen)")
+            let notes = try await store.phone.library.verseNotes()
+            XCTAssertEqual(notes.isEmpty, wipes)
+        }
+    }
+
+    /// iCloud's library is in use whether or not its container can be
+    /// reached, and asking never looks for it.
+    func testTheLibraryInUseIsToldByNameAlone() async throws {
+        final class Containers: FileManager, @unchecked Sendable {
+            let lookups = OSAllocatedUnfairLock(initialState: 0)
+            override func url(forUbiquityContainerIdentifier identifier: String?) -> URL? {
+                lookups.withLock { $0 += 1 }
+                return nil
             }
         }
-        for await _ in waiting.stream {}
-        try await checks.switchBackend(to: .none, migrateData: false)
-        search.continuation.finish()
-        await scheduled?.value
-        let seen = await requests(server)
-        XCTAssertEqual(seen, [])
-        let notes = try await store.phone.library.verseNotes()
-        XCTAssertTrue(notes.isEmpty)
+        let containers = Containers()
+        XCTAssertEqual(librarySource(for: ICloudModuleStorage(fileManager: containers)), ICloudLibraryStorage.librarySource)
+        XCTAssertEqual(containers.lookups.withLock { $0 }, 0)
+
+        let (store, server, pass) = try await settledNotes()
+        let iCloud = SyncSettings(backend: .icloudDrive, backendSelectionWasExplicit: true)
+        let off = SyncSettings(backend: .none, backendSelectionWasExplicit: true)
+        let names = [UserModulesFixture.source, UserModulesFixture.otherSource, ICloudLibraryStorage.librarySource]
+        for (settings, inUse) in [(Self.fixtureProvider, names[0]), (iCloud, names[2]), (off, nil)] {
+            let checks = try await provider(store, defaults: pass.defaults, settings: settings)
+            let active = names.filter {
+                isActiveLibraryEndpoint(LibraryServerStorage(librarySource: $0, server: server), checks: checks)
+            }
+            XCTAssertEqual(active, inUse.map { [$0] } ?? [], "\(settings.backend)")
+        }
     }
 
     func testKilledProviderWipeRestoresProviderAndServerCollectionsAtEveryStep() async throws {
@@ -8920,6 +8957,7 @@ final class NoteEditorPageTests: XCTestCase {
     private var window: UIWindow!
     private var readerTranslation: (() -> String)!
     private var verseCatalog: ((String) async -> String?)!
+    private var toolText: (() -> LampToolText)!
     private let translation = "fixture-\(UUID().uuidString)"
     private var catalogs: [String] = []
 
@@ -8930,6 +8968,8 @@ final class NoteEditorPageTests: XCTestCase {
         window.makeKeyAndVisible()
         readerTranslation = TipTapPagePool.shared.readerTranslation
         verseCatalog = TipTapPagePool.shared.verseCatalog
+        toolText = TipTapPagePool.shared.toolText
+        TipTapPagePool.shared.toolText = { LampToolText(size: 16, typeface: "sansSerif", lineSpacing: 7) }
         TipTapPagePool.shared.readerTranslation = { [translation] in translation }
         TipTapPagePool.shared.verseCatalog = { [weak self] in
             self?.catalogs.append($0)
@@ -8942,6 +8982,7 @@ final class NoteEditorPageTests: XCTestCase {
         window = nil
         TipTapPagePool.shared.readerTranslation = readerTranslation
         TipTapPagePool.shared.verseCatalog = verseCatalog
+        TipTapPagePool.shared.toolText = toolText
     }
 
     private func host() -> NoteEditorHostView {
@@ -9354,6 +9395,9 @@ final class NoteEditorPageTests: XCTestCase {
             defer { shown.close() }
             try await shown.eventually("the editor") { shown.find(NoteEditorHostView.self)?.isShowingDocument == true }
             XCTAssertTrue(OpenFiles.notes.holds(1_001_003), "\(leaving), open")
+            let style = try await shown.find(WKWebView.self)?
+                .evaluateJavaScript("document.getElementById('lamp-tool-text').textContent") as? String
+            XCTAssertEqual(style?.contains("-apple-system"), true, "In the fixture's typeface")
             if leaving != .noteDeleted {
                 let loaded = await pane.loadNote(next, store: store)
                 XCTAssertTrue(loaded)
@@ -9392,6 +9436,21 @@ final class NoteEditorPageTests: XCTestCase {
         }
         // References are found by the fixture's verses, not the library's.
         XCTAssertEqual(Set(catalogs), [translation])
+
+        // The save takes the chapter as it's asked for, not once it starts:
+        // here nothing else holds it.
+        let (pane, store) = try await pane([.verse(3, content: "Old")])
+        let late = pane.editing(try XCTUnwrap(pane.sections.first { $0.id == "v3" }), store: store)
+        let loaded = await pane.loadNote(next, store: store)
+        XCTAssertTrue(loaded)
+        await pane.waitForSaves()
+        XCTAssertFalse(OpenFiles.notes.holds(1_001_003))
+        late.wrote("Late")
+        XCTAssertTrue(OpenFiles.notes.holds(1_001_003), "As the reply is handled")
+        await pane.waitForSaves()
+        XCTAssertFalse(OpenFiles.notes.holds(1_001_003))
+        let rows = try await store.all(moduleId: "notes").map(\.content)
+        XCTAssertEqual(rows, ["Late"])
     }
 
     /// A new page takes the note over when its page's process ends.

@@ -34,12 +34,8 @@ struct MissingModule: Equatable {
         moduleIDs: [String: [String: String]] = [:],
         storage: ModuleStorage?
     ) -> [String: MissingModule] {
-        // iCloud's source is known without its container, which can't be
-        // reached while signed out: the time its marks matter most.
-        let source = storage is ICloudModuleStorage
-            ? ICloudLibraryStorage.librarySource
-            : storage.flatMap { libraryEndpoint(for: $0)?.librarySource }
-        guard let storage, let source, let paths = missing[source] else { return [:] }
+        // Named while signed out too: the time its marks matter most.
+        guard let storage, let source = librarySource(for: storage), let paths = missing[source] else { return [:] }
         let onICloud = !(storage is WebDAVModuleStorage)
         var index: [String: MissingModule] = [:]
         for (path, cause) in paths {

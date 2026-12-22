@@ -406,6 +406,8 @@ final class TipTapPagePool {
     /// Whose books and verses a page finds references by.
     var readerTranslation: () -> String = { UserDatabase.shared.getSettings().readerTranslation }
     var verseCatalog: (String) async -> String? = { await VerseCatalog.json(for: $0) }
+    /// The typeface and spacing a note is typed in.
+    var toolText: () -> LampToolText = { .current }
 
     /// Loads a page ahead of need, so the first editor opened is warm.
     func warmUp(_ kind: TipTapPage.Kind) {
@@ -695,7 +697,7 @@ final class NoteEditorHostView: UIView {
     /// own, kept in one style element, overrides them.
     @MainActor
     func applyToolText(fontSize: CGFloat) {
-        let text = LampToolText.current
+        let text = TipTapPagePool.shared.toolText()
         let family = text.isSerif
             ? "ui-serif, \"New York\", \"Iowan Old Style\", Georgia, serif"
             : "-apple-system, system-ui, sans-serif"
@@ -858,7 +860,7 @@ struct PooledNoteEditor: UIViewRepresentable {
         // Only a change from outside the editor: its own edits come back the
         // same as what it last reported.
         view.replace(with: markdown)
-        let toolText = LampToolText.current
+        let toolText = TipTapPagePool.shared.toolText()
         if context.coordinator.fontSize != fontSize || context.coordinator.toolText != toolText {
             context.coordinator.fontSize = fontSize
             context.coordinator.toolText = toolText
@@ -870,13 +872,13 @@ struct PooledNoteEditor: UIViewRepresentable {
         view.detach()
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator(fontSize: fontSize) }
+    func makeCoordinator() -> Coordinator { Coordinator(fontSize: fontSize, toolText: TipTapPagePool.shared.toolText()) }
 
     final class Coordinator {
         var fontSize: CGFloat
         /// The panel's typeface and spacing last applied.
-        var toolText = LampToolText.current
-        init(fontSize: CGFloat) { self.fontSize = fontSize }
+        var toolText: LampToolText
+        init(fontSize: CGFloat, toolText: LampToolText) { (self.fontSize, self.toolText) = (fontSize, toolText) }
     }
 
     private func wire(_ view: NoteEditorHostView) {

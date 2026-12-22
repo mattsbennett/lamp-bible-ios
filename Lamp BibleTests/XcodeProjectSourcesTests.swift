@@ -637,6 +637,9 @@ final class XcodeProjectSourcesTests: XCTestCase {
         XCTAssertTrue(try code("View/DeckLibraryView.swift").contains("tryawaitsync.syncAll(waiting:false)"))
         let coordinator = try code("Data/Sync/SyncCoordinator.swift")
         XCTAssertTrue(coordinator.contains("run:{tryawaitself.syncAll(waiting:false)}"))
+        // A test's coordinator has no business with the Keychain.
+        XCTAssertTrue(coordinator.contains("database.isAppDatabase?KeychainHelper.getWebDAVPassword():nil"))
+        XCTAssertEqual(coordinator.components(separatedBy: ".getWebDAVPassword()").count, 2)
         XCTAssertTrue(coordinator.contains("funcsyncNow()asyncthrows{tryawaitsyncAll(begin:retryMove)}funcsyncAll(waiting:Bool=true,"))
         XCTAssertTrue(coordinator.contains(
             "withSyncOperation(waiting:waiting){tryawaitrunPass(waiting:waiting&&!database.isSyncClaimed,begin:begin)}"
