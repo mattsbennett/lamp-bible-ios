@@ -13673,8 +13673,8 @@ final class NoteEditorPageTests: XCTestCase {
     private func openEditor(on id: String, of pane: NotesPane, _ store: NotesStore) async throws -> NoteEditorHostView {
         let section = try XCTUnwrap(pane.sections.first { $0.id == id })
         let view = host()
-        view.onContent = { [chapter, source = pane.load.source] in
-            pane.noteEditorWrote($0, section: section, in: chapter, source: source, store: store)
+        view.onContent = { [chapter, load = pane.load.number, source = pane.load.source] in
+            pane.noteEditorWrote($0, section: section, in: chapter, load: load, source: source, store: store)
         }
         view.attach(key: chapter.editorKey(id), markdown: section.content, fontSize: 16)
         await eventually("the editor") { view.isShowingDocument }

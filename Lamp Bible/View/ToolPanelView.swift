@@ -1454,6 +1454,8 @@ struct NotesLoad {
     private(set) var scope: NotesScope?
     private(set) var isReadOnly = false
     private(set) var source: NotesStore.DraftSource?
+    /// Tells one load from the next, for an editor drawn from an earlier one.
+    private(set) var number = 0
     var savedSections: [NoteSection] = []
 
     var displaySections: [NoteSection] {
@@ -1471,6 +1473,7 @@ struct NotesLoad {
     }
 
     mutating func apply(_ result: Result<NotesStore.Chapter, Error>, for asked: NotesScope) {
+        number &+= 1
         switch result {
         case .success(let fresh):
             savedSections = fresh.sections
@@ -1507,7 +1510,7 @@ struct NotesLoad {
 /// What a chapter's notes say, to tell whether a synced copy differs.
 private func noteFingerprint(_ sections: [NoteSection]) -> [String] {
     sections.map { section in
-        [section.id, section.content, section.mediaJson ?? "", String(describing: section.footnotes)]
+        [section.id, section.content, section.mediaJson ?? "", String(describing: section.footnotes ?? [])]
             .joined(separator: "\u{1F}")
     }
 }
@@ -1681,14 +1684,15 @@ final class NotesPane {
     /// What the person typed in a section, from the editor. The editor hands
     /// back its last few keystrokes as it lets go, which can be after the
     /// notes on screen have changed; those are saved to the notes they were
-    /// typed in.
+    /// typed in. `number` is the load the editor's section was drawn from.
     func noteEditorWrote(
-        _ content: String, section: NoteSection, in scope: NotesScope?, source: NotesStore.DraftSource?,
-        store: NotesStore, didSave: @escaping @MainActor () -> Void = {}
+        _ content: String, section: NoteSection, in scope: NotesScope?, load number: Int,
+        source: NotesStore.DraftSource?, store: NotesStore, didSave: @escaping @MainActor () -> Void = {}
     ) {
         guard let scope else { return }
         if scope == load.scope, (source?.localDeletions ?? 0) == (load.source?.localDeletions ?? 0),
-           let index = Self.index(of: section, in: sections) {
+           let index = Self.index(of: section, in: sections),
+           number == load.number || Self.same(sections[index], section) {
             guard sections[index].content != content else { return }
             sections[index].content = content
             scheduleSave(store: store, didSave: didSave)
@@ -1793,9 +1797,7 @@ final class NotesPane {
                     var isUnseen = !kept.isEmpty
                     if lateEdit == nil {
                         load.savedSections = saved
-                    } else if let index = load.savedSections.firstIndex(where: {
-                        $0.stored == base[0].stored && noteFingerprint([$0]) == noteFingerprint(base)
-                    }) {
+                    } else if let index = load.savedSections.firstIndex(where: { Self.same($0, base[0]) }) {
                         load.savedSections[index] = saved[0]
                     } else {
                         isUnseen = true
@@ -1846,6 +1848,12 @@ final class NotesPane {
             }
             return section
         }
+    }
+
+    /// Whether two sections show the same note. A note typed or moved here
+    /// names its stored row only once it is read back, so that isn't compared.
+    private static func same(_ a: NoteSection, _ b: NoteSection) -> Bool {
+        noteFingerprint([a]) == noteFingerprint([b]) && LampExactID.same(a.stored?.ownTitle, b.stored?.ownTitle)
     }
 
     /// The section by its ID, or by its first verse once its range has changed.
@@ -4183,7 +4191,10 @@ struct ToolPanelView: View {
         // The notes as they stand now: a save or deletion made while the
         // read runs leaves them otherwise, and the read is older than it.
         let before = (noteFingerprint(sections), noteFingerprint(notesPane.load.savedSections))
-        guard let chapter = try? await notesStore.readChapter(scope, creatingMyNotes: false) else { return }
+        guard let chapter = try? await notesStore.readChapter(scope, creatingMyNotes: false) else {
+            syncedNotesWaiting = true
+            return
+        }
         // Another chapter or a load since owns the pane; an edit or a sheet
         // opened meanwhile takes the notes once it's done.
         guard generation == notesPane.generation, loadedNotes == scope else { return }
@@ -4319,6 +4330,7 @@ struct ToolPanelView: View {
     private func noteSectionCell(_ data: NoteSectionData, maximized: Bool) -> NoteSectionCell {
         let scope = loadedNotes
         let sectionId = data.section.id
+        let load = notesPane.load.number
         let source = notesPane.load.source
         let readOnly = notesPane.load.isReadOnly
         let target = NoteDeletion(scope: requestedNotes, sectionID: sectionId, maximized: maximized)
@@ -4335,8 +4347,8 @@ struct ToolPanelView: View {
                 editingNoteSectionId = sectionId
             },
             onEditorContent: { content in
-                notesPane.noteEditorWrote(content, section: data.section, in: scope, source: source,
-                                          store: notesStore, didSave: notesDidSave)
+                notesPane.noteEditorWrote(content, section: data.section, in: scope, load: load,
+                                          source: source, store: notesStore, didSave: notesDidSave)
             },
             onNavigateToVerse: { verse in
                 if isMaximized { isMaximized = false }

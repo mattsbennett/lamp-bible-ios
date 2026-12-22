@@ -187,6 +187,8 @@ struct NoteSection: Identifiable {
         let title: String?
         var references: [Int]?
         let isLabel: Bool
+        /// The title it was given, not one that only names its verses.
+        var ownTitle: String? { isLabel ? nil : title }
 
         init(entry: NoteEntry) {
             reference = entry.verseId
@@ -230,9 +232,11 @@ struct NoteSection: Identifiable {
         return !notes.isEmpty
     }
 
-    /// Whether there is anything in it to store. White space alone isn't.
+    /// Whether there is anything in it to store. White space alone isn't,
+    /// in its words or a footnote's: core takes such a save as a deletion.
     var holdsText: Bool {
-        hasFootnotes || !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        ([content] + (footnotes ?? []).map(\.plainText))
+            .contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 
     /// The section of `base` whose stored row this one, with nothing in it,

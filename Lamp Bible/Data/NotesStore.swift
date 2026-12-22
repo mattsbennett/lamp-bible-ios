@@ -474,10 +474,17 @@ struct NotesStore {
     /// showed. Any other stays, and its verse is returned for the pane to read
     /// the chapter again.
     ///
-    /// A title changed elsewhere, or a base read before the claim, can keep a
-    /// note once. A note that arrived where the pane showed none is written
-    /// over by words typed there. A change made between the read here and
-    /// core's write is not seen.
+    /// Its limits:
+    /// - A title changed elsewhere, or a base read before the claim, can keep
+    ///   a note once.
+    /// - A note that arrived where the pane showed none is written over by
+    ///   words typed there, but a move onto it is refused. Words typed before
+    ///   that move was saved go with it, and copies of the moved note's
+    ///   pictures stay at the destination.
+    /// - A change made between the read here and core's write is not seen.
+    /// - An editor's reply that arrives after a delete, a footnote's deletion
+    ///   or a move can bring back or lose the last text typed in it.
+    /// - A late edit whose save fails on a storage error is lost.
     @discardableResult
     @concurrent nonisolated func saveChapter(
         _ sections: [NoteSection], base: [NoteSection], in scope: NotesScope,
@@ -517,24 +524,29 @@ struct NotesStore {
         var operations: [LampLibrary.VerseNoteOperation] = []
         var shown: [Int: NoteEntry.Shown] = [:]
         for (section, entry) in zip(base, original) {
-            // A moved section can still name the verse it came from after its
-            // move was saved, so its words may be at either.
-            for row in [section.stored?.reference, section.holdsText ? entry.verseId : nil].compactMap(\.self)
-            where shown[row] == nil {
-                shown[row] = NoteEntry(moduleId: entry.moduleId, verseId: row, title: entry.title, content: entry.content,
-                                       verseRefs: entry.verseRefs, footnotes: entry.footnotes).shown
-            }
+            // Only an empty section's row can be at other verses than its own.
+            guard let row = section.holdsText ? entry.verseId : section.stored?.reference else { continue }
+            shown[row] = entry.shown
         }
         let drafts = Dictionary(sections.map { (scope.verseId($0.verseStart ?? 0), $0) },
                                 uniquingKeysWith: { first, _ in first })
-        for var note in changes.saved {
+        var held = NoteSection.rowsHeld(by: sections, of: base, in: scope)
+        var kept: [Int] = []
+        for var note in changes.saved where drafts[note.verseId]?.holdsText == true {
             let current = stored[note.verseId]
             let section = drafts[note.verseId]?.stored
+            // Moved onto a note the pane didn't show there: both stay.
+            if current != nil, shown[note.verseId] == nil,
+               let from = section?.reference, shown[from] != nil, !held.contains(from) {
+                held.insert(from)
+                kept.append(note.verseId)
+                continue
+            }
             // A new or moved note in the place of one the pane showed there
             // has its own title, not that one's.
             if let was = shown[note.verseId], section?.reference != note.verseId,
                current == nil || current?.shown == was {
-                note.title = section?.isLabel == true ? nil : section?.title
+                note.title = section?.ownTitle
             } else if let current {
                 note.title = current.titleForEditing
             }
@@ -546,8 +558,6 @@ struct NotesStore {
             try copyPicturesAcrossClaim(note.mediaJson, moduleId: note.moduleId, verseId: note.verseId)
             operations.append(.save(reference: note.verseId, edit: note.libraryEdit))
         }
-        let held = NoteSection.rowsHeld(by: sections, of: base, in: scope)
-        var kept: [Int] = []
         for (row, was) in shown.sorted(by: { $0.key < $1.key }) where !held.contains(row) {
             // Core records even a deletion of a verse that never held a note.
             guard let current = stored[row] else { continue }
@@ -652,7 +662,7 @@ struct NotesStore {
                 id: NoteEntry.panelID(moduleId: scope.moduleId, verseId: verseId),
                 moduleId: scope.moduleId,
                 verseId: verseId,
-                title: stored?.isLabel == true ? nil : stored?.title,
+                title: stored?.ownTitle,
                 content: section.content,
                 verseRefs: references,
                 lastModified: Int(Date().timeIntervalSince1970),
