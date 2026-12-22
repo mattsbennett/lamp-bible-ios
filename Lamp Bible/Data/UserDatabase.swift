@@ -533,6 +533,14 @@ class UserDatabase {
 
     // MARK: - Completed Readings Access
 
+    /// The whole plan ID. The stored one is only the first word of an ID with
+    /// underscores, so it serves only when the reading's ID can't be taken apart.
+    private static func planID(of reading: CompletedReading) -> String {
+        // An older Mac wrote an "r" before the index.
+        let plain = reading.id.replacingOccurrences(of: #"_r([0-9]+_[0-9]+)$"#, with: "_$1", options: .regularExpression)
+        return LampSyncPlanProgress.readingParts(of: plain)?.planID ?? reading.planId
+    }
+
     /// Get all completed readings, optionally filtered by plan and/or year
     func getCompletedReadings(forPlan planId: String? = nil, year: Int? = nil) -> [CompletedReading] {
         guard let dbQueue = dbQueue else {
@@ -547,11 +555,7 @@ class UserDatabase {
                 }
                 let readings = try query.fetchAll(db)
                 guard let planId else { return readings }
-                // The stored plan ID is only the first word of one with
-                // underscores. Keep it for an ID core can't take apart.
-                return readings.filter {
-                    LampExactID.same(LampSyncPlanProgress.readingParts(of: $0.id)?.planID ?? $0.planId, planId)
-                }
+                return readings.filter { LampExactID.same(Self.planID(of: $0), planId) }
             }
         } catch {
             print("[UserDB] Failed to fetch completed readings: \(error)")

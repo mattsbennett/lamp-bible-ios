@@ -5529,9 +5529,13 @@ actor LibraryServer {
     private var competingWrites: [String: Data] = [:]
     func replaceBeforeNextWrite(_ path: String, with data: Data) { competingWrites[path] = data }
 
+    private var failingWrites: Set<String> = []
+    func failNextWrite(of path: String) { failingWrites.insert(path) }
+
     func write(_ data: Data, to path: String, condition: LampSyncWriteCondition) async throws -> String? {
         writeConditions[path] = condition
         attempts.append(path)
+        if failingWrites.remove(path) != nil { throw URLError(.networkConnectionLost) }
         if let replacement = competingWrites.removeValue(forKey: path) { seed(path, replacement) }
         let current = files[path]
         switch condition {
@@ -9131,6 +9135,12 @@ final class NoteEditorPageTests: XCTestCase {
             let font = drawn.attributedString.attribute(.font, at: 0, effectiveRange: nil) as? UIFont
             XCTAssertEqual(try XCTUnwrap(font).familyName, expected)
         }
+        func spacing(_ points: CGFloat) -> CGFloat? {
+            TipTapPagePool.shared.toolText = { LampToolText(size: 16, typeface: face.rawValue, lineSpacing: points) }
+            let drawn = NoteContentRenderer.cached(text, fontSize: 16).attributedString
+            return (drawn.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)?.lineSpacing
+        }
+        XCTAssertNotEqual(spacing(7), spacing(2))
         // The cache has to tell the two typefaces apart as well.
         TipTapPagePool.shared.toolText = { own }
         let again = NoteContentRenderer.cached(text, fontSize: 16).attributedString
@@ -10078,8 +10088,8 @@ final class PlanProgressTests: XCTestCase {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
         let database = UserDatabase(directory: folder)
-        let long = ["the_long_plan_1_0_2025", "the_long_plan_2_0_2026"]
         // An older Mac wrote an "r" before the index.
+        let long = ["the_long_plan_1_0_2025", "the_long_plan_2_0_2026", "the_long_plan_2_r1_2026"]
         let short = ["the_1_0_2026", "the_1_r1_2026"]
         for id in long + short { try database.addCompletedReading(id) }
         func ticks(_ plan: String, year: Int? = nil) -> [String] {
@@ -10087,9 +10097,9 @@ final class PlanProgressTests: XCTestCase {
         }
         XCTAssertEqual(ticks("the_long_plan"), long)
         XCTAssertEqual(ticks("the"), short)
-        XCTAssertEqual(ticks("the_long_plan", year: 2026), [long[1]])
+        XCTAssertEqual(ticks("the_long_plan", year: 2026), Array(long[1...]))
         XCTAssertEqual(ticks("the_long"), [])
-        XCTAssertEqual(database.getCompletedReadings().count, 4)
+        XCTAssertEqual(database.getCompletedReadings().count, 5)
     }
 
     @MainActor
@@ -20707,6 +20717,24 @@ final class LibraryPassControllerTests: XCTestCase {
         XCTAssertTrue(personal)
         let next = try await f.run()
         XCTAssertTrue(next.sent.contains(notes))
+    }
+
+    func testEditThatFailedToGoStillWakesPoll() async throws {
+        let f = try await fixture()
+        try await f.run()
+        try await f.quiet()
+        try await f.library.setPersonalVerseNote(reference: 1_001_001, content: "Offline")
+        await f.server.failNextWrite(of: notes)
+        do {
+            _ = try await f.run()
+            XCTFail("The note didn't go")
+        } catch {}
+        let pending = await f.pass.hasPersonalWork()
+        XCTAssertTrue(pending)
+        let next = try await f.run()
+        XCTAssertTrue(next.sent.contains(notes))
+        let after = await f.pass.hasPersonalWork()
+        XCTAssertFalse(after)
     }
 
     func testQuietTwice() async throws {
