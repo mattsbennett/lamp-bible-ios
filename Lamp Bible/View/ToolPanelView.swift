@@ -1712,7 +1712,7 @@ final class NotesPane {
                         if let section = NoteSection(id: lateEdit.id, content: ""),
                            let index = Self.index(of: section, in: draft) {
                             if let saved = Self.index(of: section, in: load.savedSections) {
-                                load.savedSections[saved] = draft[index]
+                                load.savedSections[saved] = Self.saved([draft[index]], over: base)[0]
                             } else if let heldSection, heldSection.stored == nil,
                                       Self.index(of: section, in: base) == nil {
                                 load.savedSections.append(draft[index])
@@ -1747,15 +1747,28 @@ final class NotesPane {
 
     /// The base after a save. White space typed over a note stores nothing, so
     /// the base holds nothing there either. Otherwise clearing it later would
-    /// delete a note that arrived on that verse meanwhile.
+    /// delete a note that arrived on that verse meanwhile. For the same reason
+    /// a section emptied by the save no longer has a stored note behind it,
+    /// while one that held only a title still has.
     private static func saved(_ draft: [NoteSection], over base: [NoteSection]) -> [NoteSection] {
         draft.map { section in
+            var section = section
             guard !section.hasFootnotes,
-                  section.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  base.first(where: { $0.id == section.id })?.content != section.content else { return section }
-            var emptied = section
-            emptied.content = ""
-            return emptied
+                  section.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                if let start = section.verseStart, let chapter = section.stored?.chapterReference {
+                    section.stored?.reference = chapter + start
+                }
+                return section
+            }
+            let was = base.first { $0.id == section.id }
+            if was?.content != section.content { section.content = "" }
+            if let row = section.stored?.reference {
+                let held = base.first { $0.stored?.reference == row }
+                let untouched = held?.id == section.id && held?.content == section.content && held?.hasFootnotes == false
+                let onlyTitled = held?.content.isEmpty == true && held?.hasFootnotes == false
+                if !untouched && !onlyTitled { section.stored = nil }
+            }
+            return section
         }
     }
 

@@ -514,8 +514,27 @@ struct NotesStore {
         for was in changes.removed where !ModuleDatabase.isBlank(was) && stored[was.verseId] != nil {
             operations.append(.delete(reference: was.verseId))
         }
+        for verse in Self.emptyRowsTakenOut(from: base, to: sections)
+        where !changes.saved.contains(where: { $0.verseId == verse }) {
+            // Words another device put there since were never shown here.
+            guard let current = stored[verse], ModuleDatabase.isEmptied(current) else { continue }
+            operations.append(.delete(reference: verse))
+        }
         try checkSource()
         try await applyVerseNoteOperations(operations, moduleID: Self.owner(scope.moduleId))
+    }
+
+    /// Stored notes with no text or footnotes, only a title, that the person
+    /// deleted: a section loaded from such a row is gone from the draft. A
+    /// blank section with no row behind it is only a place to type, and one
+    /// moved to other verses still has its row at the old ones.
+    private static func emptyRowsTakenOut(from base: [NoteSection], to draft: [NoteSection]) -> [Int] {
+        let kept = Set(draft.compactMap { $0.stored?.reference })
+        return base.compactMap { section in
+            guard section.content.isEmpty, !section.hasFootnotes,
+                  let row = section.stored?.reference, !kept.contains(row) else { return nil }
+            return row
+        }
     }
 
     struct Recovery {

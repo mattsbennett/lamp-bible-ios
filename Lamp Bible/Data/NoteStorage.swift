@@ -159,17 +159,21 @@ struct NoteSection: Identifiable {
 
     // A stored note can have no references. Only a new note lacks this snapshot.
     struct Stored: Equatable {
-        let chapterReference: Int
+        /// The verse the row is stored under, which a section whose verses
+        /// change leaves behind.
+        var reference: Int
         let title: String?
         var references: [Int]?
         let isLabel: Bool
 
         init(entry: NoteEntry) {
-            chapterReference = entry.verseId - entry.verse
+            reference = entry.verseId
             title = entry.title
             references = entry.verseRefs
             isLabel = title != nil && entry.titleForEditing == nil
         }
+
+        var chapterReference: Int { reference / 1_000 * 1_000 }
     }
     var stored: Stored?
 
