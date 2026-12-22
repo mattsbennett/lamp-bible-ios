@@ -1007,7 +1007,9 @@ struct DevotionalView: View {
                 // What was typed in the last moment, which the editor has
                 // not yet reported, is taken while the page can still answer.
                 tiptapCoordinator?.getContent { markdown in
-                    if let markdown, markdown != markdownContent { markdownContent = saveLine.pageText(markdown) }
+                    if let markdown, markdown != markdownContent, isTyped(markdown) {
+                        markdownContent = saveLine.pageText(markdown)
+                    }
                 }
             case .background where hasUnsavedChanges:
                 // Saved as the app leaves the foreground, not after the

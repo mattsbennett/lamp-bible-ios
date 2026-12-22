@@ -13497,6 +13497,117 @@ final class NoteEditorPageTests: XCTestCase {
         await eventually("the page's own text") { contents.last?.contains("[^4]") == true }
         again.detach()
     }
+
+    // MARK: Notes another app wrote its own way
+
+    /// Markdown the editor writes back otherwise, as the Mac may store it.
+    private let foreign = "* one\n* two\n\n__bold__ words"
+
+    private func webView(in view: NoteEditorHostView) throws -> WKWebView {
+        try XCTUnwrap(view.subviews.compactMap { $0 as? WKWebView }.first)
+    }
+
+    @discardableResult
+    private func ask(_ js: String, of view: NoteEditorHostView) async throws -> Any? {
+        try await webView(in: view).callAsyncJavaScript(js, arguments: [:], in: nil, contentWorld: .page)
+    }
+
+    /// The section open, with what its editor hands back.
+    private func open(_ key: String, _ markdown: String, media: NotePictureMap = [:]) async -> (NoteEditorHostView, () -> [String]) {
+        let view = host()
+        final class Reports { var all: [String] = [] }
+        let reports = Reports()
+        view.onContent = { reports.all.append($0) }
+        view.attach(key: key, markdown: markdown, fontSize: 16, media: media)
+        await eventually("the page") { view.isShowingDocument }
+        return (view, { reports.all })
+    }
+
+    /// Past the page's report delay, and any answer asked of it.
+    private func settle() async { try? await Task.sleep(for: .milliseconds(600)) }
+
+    func testANoteOpenedAndClosedUntouchedHandsNothingBack() async throws {
+        let (view, reports) = await open("untouched|1", foreign)
+        let written = try await ask("return window.editorAPI.getContent()", of: view) as? String
+        XCTAssertNotEqual(written, foreign, "the fixture must be Markdown the editor writes another way")
+
+        NotificationCenter.default.post(name: UIApplication.willResignActiveNotification, object: nil)
+        await settle()
+        XCTAssertEqual(reports(), [], "leaving the app")
+        view.detach()
+        await settle()
+        XCTAssertEqual(reports(), [], "closing the note")
+
+        // Given the same page back, still holding the note.
+        let (again, reportsAgain) = await open("untouched|1", foreign)
+        await settle()
+        again.detach()
+        await settle()
+        XCTAssertEqual(reportsAgain(), [], "opening it again")
+    }
+
+    func testAnEditToANoteWrittenAnotherWayIsHandedBackAsItCloses() async throws {
+        let (view, reports) = await open("foreign|flush", foreign)
+        run("insertFootnoteRef('5')", on: view)
+        view.detach()
+        await eventually("the edit") { reports().last?.contains("[^5]") == true }
+
+        let (pasted, pastes) = await open("foreign|paste", foreign)
+        try await ask("""
+            const page = document.querySelector('.ProseMirror')
+            const data = new DataTransfer()
+            data.setData('text/plain', 'Pasted words')
+            page.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }))
+            """, of: pasted)
+        pasted.detach()
+        await eventually("the paste") { pastes().last?.contains("Pasted words") == true }
+    }
+
+    func testAPictureAddedOrRemovedIsHandedBackAsTheNoteCloses() async throws {
+        let (view, reports) = await open("foreign|picture", foreign)
+        run("insertImage('map', '', '')", on: view)
+        view.detach()
+        await eventually("the picture") { reports().last?.contains("media/map") == true }
+
+        let (removing, removed) = await open("foreign|unpicture", foreign + "\n\n![Map](media/map)")
+        try await ask("""
+            const figure = document.querySelector('figure.image-block')
+            const range = document.createRange()
+            range.selectNode(figure)
+            getSelection().removeAllRanges()
+            getSelection().addRange(range)
+            document.execCommand('delete')
+            """, of: removing)
+        let left = try await ask("return document.querySelector('figure.image-block') === null", of: removing) as? Bool
+        XCTAssertEqual(left, true)
+        removing.detach()
+        await eventually("the note without it") { removed().last.map { !$0.contains("media/map") } == true }
+        XCTAssertEqual(removed().last?.contains("bold"), true)
+    }
+
+    func testAnEditReportedAndThenUndoneGivesTheNoteBackAsItWas() async throws {
+        let (view, reports) = await open("foreign|undo", foreign)
+        run("insertFootnoteRef('6')", on: view)
+        await eventually("the edit") { reports().last?.contains("[^6]") == true }
+        run("removeFootnote('6')", on: view)
+        await eventually("the undoing") { reports().last?.contains("[^6]") == false }
+        XCTAssertEqual(reports().last, foreign)
+        view.detach()
+    }
+
+    func testANoteReplacedFromOutsideIsHandedBackOnlyOnceEdited() async throws {
+        let (view, reports) = await open("foreign|arrived", "Before")
+        let arrived = "* arrived\n* here"
+        view.replace(with: arrived)
+        await settle()
+        NotificationCenter.default.post(name: UIApplication.willResignActiveNotification, object: nil)
+        await settle()
+        XCTAssertEqual(reports(), [])
+        run("insertFootnoteRef('7')", on: view)
+        view.detach()
+        await eventually("the edit") { reports().last?.contains("[^7]") == true }
+        XCTAssertEqual(reports().last?.contains("arrived"), true)
+    }
 }
 
 /// The keyboard patch replaces a private WebKit method. A release that

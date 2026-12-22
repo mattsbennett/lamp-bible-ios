@@ -37,6 +37,24 @@ final class TipTapPage: NSObject, WKScriptMessageHandler, WKNavigationDelegate, 
     /// What the host called the document loaded last, so a host given the
     /// page back for the same document can carry on without reloading it.
     private(set) var documentKey: String?
+    private var loaded = LoadedText(markdown: "")
+
+    /// A document as it was handed to the editor, and as the editor writes it
+    /// back untouched. The two differ when another app wrote the Markdown
+    /// another way, a list marked with stars, say, and the difference is
+    /// nobody's edit.
+    private final class LoadedText {
+        let markdown: String
+        var writtenBack: String?
+
+        init(markdown: String) { self.markdown = markdown }
+
+        /// The document's Markdown, for what the editor wrote: its own as
+        /// loaded while it stands untouched, or an edit to it is undone.
+        func text(for written: String) -> String {
+            written == writtenBack ? markdown : written
+        }
+    }
 
     /// Messages about the current document, by type, for whoever holds it.
     var onMessage: ((String, [String: Any]) -> Void)?
@@ -123,7 +141,16 @@ final class TipTapPage: NSObject, WKScriptMessageHandler, WKNavigationDelegate, 
     func load(_ markdown: String, key: String?, then done: (() -> Void)? = nil) {
         token = UUID().uuidString
         documentKey = key
-        run("window.editorAPI.load(\(Self.literal(markdown)), \(Self.literal(token)))") { _ in done?() }
+        let loaded = LoadedText(markdown: markdown)
+        self.loaded = loaded
+        // Loaded and read back in one step, before anything can be typed.
+        run("""
+            window.editorAPI.load(\(Self.literal(markdown)), \(Self.literal(token)));
+            window.editorAPI.getContent()
+            """) { written in
+            loaded.writtenBack = written as? String
+            done?()
+        }
     }
 
     /// Marks verse references as the app finds them where it draws a note,
@@ -149,8 +176,12 @@ final class TipTapPage: NSObject, WKScriptMessageHandler, WKNavigationDelegate, 
     /// The document as it stands, including what the editor has not yet
     /// reported as an edit.
     func content(_ done: @escaping (String?) -> Void) {
-        run("window.editorAPI.getContent()") { done($0 as? String) }
+        let loaded = loaded
+        run("window.editorAPI.getContent()") { done(($0 as? String).map(loaded.text)) }
     }
+
+    /// The document's Markdown, from what the editor reported of an edit.
+    func text(reported written: String) -> String { loaded.text(for: written) }
 
     static func literal(_ string: String) -> String {
         let data = (try? JSONSerialization.data(withJSONObject: [string])) ?? Data("[\"\"]".utf8)
@@ -544,8 +575,8 @@ final class NoteEditorHostView: UIView {
         if page.documentKey == key {
             // Given back the page for this same section, as when the list is
             // rebuilt around it: carry on where it was, undo and all.
-            page.run("window.editorAPI.getContent()") { [weak self] text in
-                if let text = text as? String, text != markdown { self?.report(text) }
+            page.content { [weak self] text in
+                if let text, text != markdown { self?.report(text) }
             }
             focus(at: point)
         } else {
@@ -645,7 +676,8 @@ final class NoteEditorHostView: UIView {
     private func handle(_ type: String, _ body: [String: Any]) {
         switch type {
         case "contentChanged":
-            if let markdown = body["markdown"] as? String, markdown != lastReported { report(markdown) }
+            if let written = body["markdown"] as? String, let markdown = page?.text(reported: written),
+               markdown != lastReported { report(markdown) }
         case "contentHeight":
             if let height = body["height"] as? Double { onHeight?(CGFloat(height)) }
         case "caret":
