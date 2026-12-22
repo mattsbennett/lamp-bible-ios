@@ -610,20 +610,32 @@ extension LibrarySyncPass {
     @discardableResult
     static func runIfMigrated(storage: any LibraryEndpoint, waiting: Bool = false,
                               begin: () -> Void = {}) async throws -> Outcome {
-        // A one-time search index rebuild may be running on its own
-        // connection, and this pass writes the content it indexes.
-        await SearchIndexMaintenance.waitUntilFinished()
-        return try await withPassGate(ModuleSyncManager.shared, waiting: waiting, schedule: { schedule(on: storage, after: 0) }) {
-            if waiting || !ModuleDatabase.shared.isSyncClaimed {
-                try Task.checkCancellation()
-                guard isActiveLibraryEndpoint(storage) else { throw CancellationError() }
-            }
+        try await atActiveEndpoint(storage, modules: .shared, checks: .shared, waiting: waiting, ready: {
+            // A one-time search index rebuild may be running on its own
+            // connection, and this pass writes the content it indexes.
+            await SearchIndexMaintenance.waitUntilFinished()
+        }, schedule: { schedule(on: storage, after: 0) }) {
             begin()
             let pass = LibrarySyncPass(storage: storage, source: storage.librarySource)
             // Only WebDAV ever held the archive; a folder library has none.
             let archiveRevision = storage is WebDAVModuleStorage && !isInUse(at: storage)
                 ? knownArchiveRevision() : nil
             return try await pass.runIfMigrated(conversion: .live, knownArchiveRevision: archiveRevision)
+        }
+    }
+
+    /// Runs a pass inside the gate, at a library still in use. Waiting for
+    /// the search index or the gate can outlast a whole switch, and a pass
+    /// at the library just left would bring back what a wipe erased.
+    static func atActiveEndpoint<Result>(
+        _ storage: any LibraryEndpoint, modules: ModuleSyncManager, checks: SyncCoordinator, waiting: Bool = false,
+        ready: () async -> Void, schedule: () -> Void, run: () async throws -> Result
+    ) async throws -> Result {
+        await ready()
+        return try await withPassGate(modules, waiting: waiting, schedule: schedule) {
+            if waiting || !modules.database.isSyncClaimed { try Task.checkCancellation() }
+            guard isActiveLibraryEndpoint(storage, checks: checks) else { throw CancellationError() }
+            return try await run()
         }
     }
 

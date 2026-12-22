@@ -8011,6 +8011,51 @@ final class PersonalLibraryTests: XCTestCase {
         XCTAssertEqual(pending.paths, [])
     }
 
+    private static let fixtureProvider = SyncSettings(
+        backend: .webdav, webdavURL: "https://fixture.invalid/Lamp",
+        webdavUsername: "reader", backendSelectionWasExplicit: true
+    )
+
+    private func provider(_ store: ModuleDatabase, defaults: UserDefaults) async throws -> SyncCoordinator {
+        let user = try await Task.detached {
+            let user = store.userDatabase
+            try user.saveSyncSettings(Self.fixtureProvider)
+            return user
+        }.value
+        let checks = SyncCoordinator(database: store, userDatabase: user, defaults: defaults)
+        await checks.launchTask?.value
+        return checks
+    }
+
+    private func requests(_ server: LibraryServer) async -> [String] {
+        await server.fetches + server.listings + server.revisionLookups + server.attempts + server.deleteAttempts
+    }
+
+    func testPassHeldPastAWipeNeverReachesTheLibraryLeft() async throws {
+        let (store, server, pass) = try await settledNotes()
+        let checks = try await provider(store, defaults: pass.defaults)
+        let endpoint = LibraryServerStorage(server: server)
+        XCTAssertTrue(isActiveLibraryEndpoint(endpoint, checks: checks))
+        let waiting = AsyncStream<Void>.makeStream(), search = AsyncStream<Void>.makeStream()
+        let manager = ModuleSyncManager.forPass(in: store)
+        let scheduled = LibrarySyncPass.schedule(after: 0, modules: manager, checks: checks) {
+            try await LibrarySyncPass.atActiveEndpoint(endpoint, modules: manager, checks: checks, ready: {
+                waiting.continuation.finish()
+                for await _ in search.stream {}
+            }, schedule: {}) {
+                _ = try await pass.run()
+            }
+        }
+        for await _ in waiting.stream {}
+        try await checks.switchBackend(to: .none, migrateData: false)
+        search.continuation.finish()
+        await scheduled?.value
+        let seen = await requests(server)
+        XCTAssertEqual(seen, [])
+        let notes = try await store.phone.library.verseNotes()
+        XCTAssertTrue(notes.isEmpty)
+    }
+
     func testKilledProviderWipeRestoresProviderAndServerCollectionsAtEveryStep() async throws {
         struct Interrupted: Error {}
         for stop in ModuleDatabase.WipeStep.allCases {

@@ -624,7 +624,8 @@ final class XcodeProjectSourcesTests: XCTestCase {
         let pass = try code("Data/Sync/LibraryPassController.swift")
         let run = try XCTUnwrap(capture(#"staticfuncrunIfMigrated\(storage:(.*?)privatestaticvargateWaiters"#,
                                         in: pass).first?[1])
-        XCTAssertTrue(run.contains("}begin()letpass="))
+        XCTAssertTrue(run.contains("atActiveEndpoint(storage,modules:.shared,checks:.shared,waiting:waiting,ready:{awaitSearchIndexMaintenance.waitUntilFinished()}"))
+        XCTAssertTrue(run.contains("{begin()letpass="))
         XCTAssertTrue(run.contains("letarchiveRevision=storageisWebDAVModuleStorage&&!isInUse(at:storage)?knownArchiveRevision():nil"))
         XCTAssertTrue(run.contains("pass.runIfMigrated(conversion:.live,knownArchiveRevision:archiveRevision)"))
         let schedule = try XCTUnwrap(capture(#"staticfuncschedule\(onstorage:(.*?)staticfuncschedule\(after"#,

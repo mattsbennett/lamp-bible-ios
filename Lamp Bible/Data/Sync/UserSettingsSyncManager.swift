@@ -769,8 +769,8 @@ enum SharedPreferenceArchiveSync {
 /// Whether `endpoint` is still the server this device syncs with: a check
 /// that waited may have outlasted a switch of server, or sync turned off.
 @MainActor
-func isActiveLibraryEndpoint(_ endpoint: any LibraryEndpoint) -> Bool {
-    LampExactID.same(libraryEndpoint(for: SyncCoordinator.shared.activeStorage)?.librarySource, endpoint.librarySource)
+func isActiveLibraryEndpoint(_ endpoint: any LibraryEndpoint, checks: SyncCoordinator = .shared) -> Bool {
+    LampExactID.same(libraryEndpoint(for: checks.activeStorage)?.librarySource, endpoint.librarySource)
 }
 
 // MARK: - Design B: settings in the bundle
