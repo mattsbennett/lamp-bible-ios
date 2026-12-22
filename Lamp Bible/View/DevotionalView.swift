@@ -51,7 +51,9 @@ final class WritingSaveLine {
             _ = schedule(add)
         } else {
             let key = UUID()
+            let files = holdFiles()
             earlierMedia[key] = Task {
+                defer { files.end() }
                 await add()
                 earlierMedia[key] = nil
             }
@@ -75,7 +77,9 @@ final class WritingSaveLine {
     private func schedule<T: Sendable>(_ save: @escaping @MainActor () async -> T) -> Task<T, Never> {
         let before = last
         pending += 1
+        let files = holdFiles()
         let task = Task { @MainActor in
+            defer { files.end() }
             _ = await before?.value
             let outcome = await save()
             self.pending -= 1
@@ -225,8 +229,22 @@ final class WritingSaveLine {
     private var recoverySnapshot: Int?
     private static var reserved = Set<LampExactID>()
     private var reservation: LampExactID?
+    private let writingID: String?
 
-    init(moduleId: String? = nil, store: WritingStore = .shared) {
+    /// The writing this line saves, under the ID its next save takes, and
+    /// one a recovery is saving it under now.
+    var openFiles: OpenFiles.Held {
+        let ids = [recovery?.writing.id ?? writingID, reservation?.string]
+        return .init(writings: Set(ids.compactMap { $0 }))
+    }
+
+    /// For work that can go on after the view closes.
+    func holdFiles() -> OpenFiles.Hold {
+        OpenFiles.Hold { self.openFiles }
+    }
+
+    init(moduleId: String? = nil, writingID: String? = nil, store: WritingStore = .shared) {
+        self.writingID = writingID
         openedAfter = moduleId.map { store.database.moduleDeletions($0).completed } ?? 0
     }
 
@@ -679,7 +697,7 @@ struct DevotionalView: View {
         self.opensAssistant = opensAssistant
         self.initialDevotional = devotional
         _moduleId = State(initialValue: moduleId)
-        _saveLine = State(initialValue: WritingSaveLine(moduleId: moduleId))
+        _saveLine = State(initialValue: WritingSaveLine(moduleId: moduleId, writingID: devotional.id))
         self.onBack = onBack
         self.onNavigateToVerse = onNavigateToVerse
         self.initialMode = initialMode
@@ -762,6 +780,7 @@ struct DevotionalView: View {
         .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
         .background(Self.pageColor.ignoresSafeArea())
         .lampToast($putBackToast)
+        .holdsOpenFiles { [saveLine] in saveLine.openFiles }
         .onReceive(NotificationCenter.default.publisher(for: .writingPutBack)) { note in
             guard let title = note.userInfo?["title"] as? String,
                   let id = note.userInfo?["id"] as? String,
@@ -2129,7 +2148,11 @@ struct DevotionalView: View {
             return
         }
 
+        // A picture can finish copying after the view closes. Until this
+        // saves the writing, nothing stored names it.
+        let files = saveLine.holdFiles()
         saveTask = Task { @MainActor in
+            defer { files.end() }
             // Wait 3 seconds before saving
             try? await Task.sleep(nanoseconds: 3_000_000_000)
 
@@ -2952,6 +2975,9 @@ struct DevotionalView: View {
         var copy = devotional
         copy.giveCopyIdentity(id)
         copy.meta.title = devotional.meta.title + " (your edits)"
+        // Its files go in before its row does.
+        let open = OpenFiles.Hold(writing: id)
+        defer { open.end() }
         guard let from = try? store.sourceFolder(for: devotional, moduleId: moduleId),
               let to = try? store.mediaFolder(writingId: id, moduleId: moduleId) else { return nil }
         let files = FileManager.default

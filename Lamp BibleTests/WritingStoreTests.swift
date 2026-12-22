@@ -1273,6 +1273,65 @@ final class WritingStoreTests: XCTestCase {
         _ = await leaving.value
     }
 
+    /// None of these has a view showing. Only the work holds the writing.
+    @MainActor func testAWritingIsHeldUntilItsWorkEndsHoweverItEnds() async throws {
+        let stores = [try await claimedStore(), try await Task.detached { try self.fixture() }.value]
+        for store in stores {
+            let id = UUID().uuidString
+            let line = WritingSaveLine(moduleId: "journal", writingID: id, store: store)
+            XCTAssertFalse(OpenFiles.writings.contains(id))
+            let gate = AsyncStream<Void>.makeStream()
+            line.addMedia(store: store) { for await _ in gate.stream {} }
+            XCTAssertTrue(OpenFiles.writings.contains(id), "A picture copying in")
+            gate.continuation.finish()
+            await line.finishEarlierMedia()
+            await line.drained()
+            XCTAssertFalse(OpenFiles.writings.contains(id))
+            let save = line.enqueue { .failed }
+            XCTAssertTrue(OpenFiles.writings.contains(id), "A save in line")
+            _ = await save.value
+            XCTAssertFalse(OpenFiles.writings.contains(id))
+        }
+    }
+
+    @MainActor func testAnImportHoldsItsWritingsUntilItIsPublished() async throws {
+        let store = try await claimedStore()
+        let id = UUID().uuidString
+        let picture = store.database.documentsURL.appendingPathComponent("map.png")
+        try Data([1]).write(to: picture)
+        let imports = try await store.importStore(newWritingsInto: WritingCollection.id)
+        _ = try await imports.storeImportedMedia(from: picture, writingID: id)
+        XCTAssertTrue(OpenFiles.writings.contains(id))
+        await imports.publishChanges()
+        XCTAssertFalse(OpenFiles.writings.contains(id))
+    }
+
+    @MainActor func testADocumentSaveHoldsItsWritingHoweverItEnds() async throws {
+        guard #available(iOS 26, *) else { throw XCTSkip("Task.immediate needs iOS 26") }
+        let id = "open-files-\(UUID().uuidString)"
+        let folder = LibrarySyncPass.documentStore.folderURL(writingID: id)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let source = try XCTUnwrap(LampWritingDocumentText(opening: Data("Words".utf8)))
+        for name in ["outline.md", "folder/outline.md"] {
+            let save = Task.immediate {
+                try await WritingDocuments.saveAsCopy("Edited", writingID: id, of: name, source: source)
+            }
+            XCTAssertTrue(OpenFiles.writings.contains(id))
+            _ = await save.result
+            XCTAssertFalse(OpenFiles.writings.contains(id))
+        }
+    }
+
+    @MainActor func testAViewHoldsTheIDARecoverySavedItsWritingUnder() async throws {
+        let store = try await claimedStore()
+        let line = WritingSaveLine(moduleId: "journal", writingID: "abc", store: store)
+        XCTAssertEqual(line.openFiles.writings, ["abc"])
+        try await store.database.phone.library.deleteEditableModule(id: "journal", recordingRemoval: false)
+        let edit = WritingSaveLine.Edit(writing: draft(), markdown: "Text of Edited")
+        _ = try await line.saveHeld(edit, moduleId: "journal", over: 42, snapshot: line.takeSnapshot(), store: store)
+        XCTAssertEqual(line.openFiles.writings, [try XCTUnwrap(line.recovery).writing.id])
+    }
+
     @MainActor func testClosingEditWaitsForRegistrationAcrossClaim() async throws {
         guard #available(iOS 26, *) else { throw XCTSkip("Task.immediate needs iOS 26") }
         let store = try await Task.detached { try self.fixture() }.value

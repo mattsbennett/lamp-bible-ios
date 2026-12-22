@@ -11,7 +11,19 @@ final class PhoneLibrary: Sendable {
     static let shared = PhoneLibrary()
     private static let logger = Logger(subsystem: "com.neus.Lamp-Bible", category: "PhoneLibrary")
 
-    let library: LampLibrary
+    // Core fixes this choice when it makes a library. Until sync is claimed,
+    // documents and review marks are outside the library, and a move there
+    // would find nothing and forget where they were to go.
+    private let keepsWritingFiles: LampLibrary
+    private let movesWritingFiles: LampLibrary
+    private let syncClaimed = OSAllocatedUnfairLock(initialState: false)
+
+    /// Ask for this at each use: a sync claim changes it while the app runs.
+    var library: LampLibrary { syncClaimed.withLock { $0 } ? movesWritingFiles : keepsWritingFiles }
+
+    /// `ModuleDatabase` says so as it takes, loads or loses the claim.
+    func setSyncClaimed(_ claimed: Bool) { syncClaimed.withLock { $0 = claimed } }
+
     let planMetadata: PlanMetaDataCache
     // Packing on this actor must never queue a reader behind the conversion.
     let conversionLibrary: LampLibrary
@@ -43,7 +55,8 @@ final class PhoneLibrary: Sendable {
          isMainThread: @escaping @Sendable () -> Bool = { Thread.isMainThread }) {
         precondition(capacity > 0)
         let library = LampLibrary(rootURL: rootURL, bundledModulesArchiveURL: nil)
-        self.library = library
+        keepsWritingFiles = library
+        movesWritingFiles = LampLibrary(rootURL: library.rootURL, bundledModulesArchiveURL: nil, movesWritingFiles: true)
         planMetadata = rootURL == nil ? .shared : PlanMetaDataCache()
         conversionLibrary = LampLibrary(rootURL: library.rootURL, bundledModulesArchiveURL: nil)
         self.probe = { try probe(library, $0) }

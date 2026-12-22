@@ -1345,10 +1345,10 @@ struct RescueNoticeBanner: View {
     @State private var bookNames: [Int: String] = [:]
 
     var message: String {
-        Self.message(notice, phoneWorkspace: manager.phoneWorkspaceNoticeID == notice.id)
+        Self.message(notice)
     }
 
-    static func message(_ notice: LampRescueNotice, phoneWorkspace: Bool = false) -> String {
+    static func message(_ notice: LampRescueNotice) -> String {
         var message = "“\(notice.moduleName)” was deleted on another device. "
         if notice.noteCount > 0 {
             message += notice.noteCount == 1
@@ -1364,8 +1364,8 @@ struct RescueNoticeBanner: View {
             let one = titles.count == 1
             message += titles.formatted(.list(type: .and)) + " hadn’t synced, so "
                 + (one ? "it was kept in My Writing." : "they were kept in My Writing.")
-            if notice.workspaceStayedUnderOldID || phoneWorkspace {
-                message += (one ? " Its" : " Their") + " documents, review marks, sources and chats stay with the deleted module."
+            if notice.workspaceStayedUnderOldID {
+                message += (one ? " Its" : " Their") + " sources and chats stay with the deleted module."
             }
         }
         if notice.droppedPictures { message += " Some pictures could not be kept." }
@@ -1555,6 +1555,16 @@ final class NotesPane {
         return edits(sections) != edits(load.savedSections)
     }
 
+    /// The chapter a load is on its way to.
+    private var asked: NotesScope?
+
+    /// The chapters whose notes this pane can still save, in any module: the
+    /// notes of one deleted here are saved in My Notes, at the same verses.
+    var openFiles: OpenFiles.Held {
+        let scopes = [asked, load.scope].compactMap { $0 } + pendingEditorEdits.map(\.scope)
+        return .init(chapters: Set(scopes.map(\.chapterKey)))
+    }
+
     struct RecoveryNotice: Identifiable {
         let id = UUID()
         let scope: NotesScope
@@ -1704,7 +1714,7 @@ final class NotesPane {
 
     func scheduleSave(store: NotesStore, didSave: @escaping @MainActor () -> Void = {}) {
         // A sheet can still call back after a failed load leaves no chapter to save.
-        guard load.scope != nil, !load.isReadOnly else { return }
+        guard let scope = load.scope, !load.isReadOnly else { return }
         saveTask?.cancel()
         hasUnsavedNotes = true
         // The editor can hand back its last keystrokes as the pane closes.
@@ -1713,7 +1723,11 @@ final class NotesPane {
             flushNotes(store: store, didSave: didSave)
             return
         }
+        // A picture just added, or copied to the verse a note moved to, has
+        // no row naming it yet, and the pane can close before the save.
+        let files = OpenFiles.Hold(notes: scope)
         saveTask = Task {
+            defer { files.end() }
             do { try await Task.sleep(for: .seconds(1)) }
             catch { return }
             guard !Task.isCancelled else { return }
@@ -1749,7 +1763,9 @@ final class NotesPane {
         revision &+= 1
         let ticket = revision
         let previous = tail
+        let files = OpenFiles.Hold(notes: scope)
         let task = Task {
+            defer { files.end() }
             await previous?.value
             defer { if ticket == revision { tail = nil } }
             let source = lateEdit == nil ? load.source : heldSource
@@ -1817,6 +1833,9 @@ final class NotesPane {
                 print("[Notes] Failed to save notes: \(error)")
                 return
             }
+            // Stored. The pass that publishing asks for can take what a
+            // deleted note left.
+            files.end()
             do {
                 try await store.publish(moduleId: scope.moduleId)
                 didSave()
@@ -1875,6 +1894,8 @@ final class NotesPane {
         generation &+= 1
         let request = generation
         isLoading = true
+        self.asked = asked
+        defer { if request == generation { self.asked = nil } }
         flushNotes(store: store, didSave: didSave)
         var retried = false
         while request == generation {
@@ -2567,6 +2588,7 @@ struct ToolPanelView: View {
 
     var body: some View {
         panelBody
+            .holdsOpenFiles { [notesPane] in notesPane.openFiles }
             .onReceive(NotificationCenter.default.publisher(for: .userDatabaseDidChange)) { _ in
                 settingsRevision &+= 1
             }

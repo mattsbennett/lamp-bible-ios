@@ -1,6 +1,7 @@
 import Foundation
 import LampCore
 import LampModuleKit
+import SwiftUI
 import os
 
 /// Pinned by the first editor per database generation. Fixtures have their own
@@ -28,6 +29,88 @@ struct PhoneRoots {
             cacheRootURL: documents.appendingPathComponent("ModuleMediaCache"),
             moduleID: id, kind: kind, otherModulesOfKind: ids
         )
+    }
+}
+
+// MARK: - Open files
+
+/// The writings and chapters of notes something here can still save files
+/// for. A pass leaves their folders alone, even with their rows deleted.
+enum OpenFiles {
+    struct Held: Sendable {
+        var writings: Set<String> = []
+        /// Verse references divided by 1,000.
+        var chapters: Set<Int> = []
+    }
+    typealias Read = @MainActor @Sendable () -> Held
+
+    private static let holds = OSAllocatedUnfairLock(initialState: [UUID: Read]())
+
+    /// Ends when told to, or with its last owner. A view owns one through
+    /// `holdsOpenFiles`. Work that can outlast its view takes its own before
+    /// it starts, and ends it however it finishes.
+    final class Hold: ObservableObject, Sendable {
+        private let key = UUID()
+
+        /// Read on every ask, as an open view moves between chapters or a
+        /// recovery gives a writing a new ID.
+        init(_ held: @escaping Read) {
+            OpenFiles.holds.withLock { $0[key] = held }
+        }
+
+        convenience init(writing id: String) {
+            self.init { Held(writings: [id]) }
+        }
+
+        convenience init(notes scope: NotesScope) {
+            self.init { Held(chapters: [scope.chapterKey]) }
+        }
+
+        func end() {
+            // Freed outside the lock. What the closure kept alive can own
+            // another hold, which ends as it goes.
+            let read = OpenFiles.holds.withLock { $0.removeValue(forKey: key) }
+            withExtendedLifetime(read) {}
+        }
+
+        deinit { end() }
+    }
+
+    @MainActor private static var held: [Held] {
+        holds.withLock { Array($0.values) }.map { $0() }
+    }
+
+    @MainActor static var writings: Set<String> {
+        held.reduce(into: []) { $0.formUnion($1.writings) }
+    }
+
+    @MainActor static var notes: LampSyncOpenNotes {
+        LampSyncOpenNotes(chapters: held.reduce(into: []) { $0.formUnion($1.chapters) })
+    }
+}
+
+/// Apart from the state of the view it is for. The editor's page keeps that
+/// view's callbacks, and would keep a hold among its state after it closed.
+private struct OpenFilesHold: ViewModifier {
+    @StateObject private var hold: OpenFiles.Hold
+
+    init(_ held: @escaping OpenFiles.Read) {
+        _hold = StateObject(wrappedValue: OpenFiles.Hold(held))
+    }
+
+    func body(content: Content) -> some View {
+        // SwiftUI never runs a body that only returns its content, and would
+        // never make the hold.
+        let hold = hold
+        content.onAppear { withExtendedLifetime(hold) {} }
+    }
+}
+
+extension View {
+    /// Holds the files `held` names for as long as this view exists, shown
+    /// or covered.
+    func holdsOpenFiles(_ held: @escaping OpenFiles.Read) -> some View {
+        modifier(OpenFilesHold(held))
     }
 }
 
@@ -1138,7 +1221,8 @@ extension LibrarySyncPass {
             library: library, store: storage, source: source, preferenceSource: preferenceSource,
             workspace: FileManager.default.temporaryDirectory, defaults: defaults, defaultsDomain: nil,
             readingState: reading, deviceName: Self.deviceName, syncsWorkspaceFiles: false,
-            syncsDecks: false, adoptsEditableModules: true, here: Self.here,
+            syncsDecks: false, adoptsEditableModules: true,
+            openWritings: { OpenFiles.writings }, openNotes: { OpenFiles.notes }, here: Self.here,
             settings: .client(part), confirmByReading: Self.confirmsByReading, patience: patience,
             digests: Self.digestCache(forLibraryAt: library.rootURL),
             setAside: exceptions.withheld,

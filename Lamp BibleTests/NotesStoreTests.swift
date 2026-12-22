@@ -958,6 +958,61 @@ final class NotesStoreTests: XCTestCase {
         XCTAssertEqual(rows.map(\.content), ["Arrived"])
     }
 
+    /// None of these has a pane showing. Only the work holds the chapter.
+    @MainActor func testAChapterIsHeldUntilItsSaveEndsHoweverItEnds() async throws {
+        struct Refused: Error {}
+        let scope = NotesScope(moduleId: "notes", book: 31, chapter: 1)
+        let verse = scope.verseId(3)
+        for fails in [false, true] {
+            var store = try await claimedNotes()
+            let pane = NotesPane()
+            _ = await pane.loadNote(scope, store: store)
+            XCTAssertFalse(OpenFiles.notes.holds(verse))
+            let reached = AsyncStream<Void>.makeStream()
+            let gate = AsyncStream<Void>.makeStream()
+            store.beforeWrite = {
+                reached.continuation.finish()
+                for await _ in gate.stream {}
+                if fails { throw Refused() }
+            }
+            let picture = UIGraphicsImageRenderer(size: .init(width: 4, height: 4)).image { $0.fill(.init(x: 0, y: 0, width: 4, height: 4)) }
+            let ref = try store.savePicture(picture, moduleId: scope.moduleId, verseId: verse)
+            pane.sections.append(.verse(3, content: "Words"))
+            pane.sections[pane.sections.count - 1].mediaJson = try NoteMedia.appending(ref, to: nil)
+            pane.scheduleSave(store: store)
+            XCTAssertTrue(OpenFiles.notes.holds(verse), "Before the save starts")
+            for await _ in reached.stream {}
+            XCTAssertTrue(OpenFiles.notes.holds(verse), "While it runs")
+            gate.continuation.finish()
+            await pane.waitForSaves()
+            XCTAssertEqual(pane.hasUnsavedNotes, fails)
+            XCTAssertFalse(OpenFiles.notes.holds(verse))
+        }
+
+        let store = try await claimedNotes()
+        let pane = NotesPane()
+        _ = await pane.loadNote(scope, store: store)
+        pane.sections.append(.verse(3, content: "Words"))
+        pane.scheduleSave(store: store)
+        let waiting = try XCTUnwrap(pane.saveTask)
+        waiting.cancel()
+        await waiting.value
+        XCTAssertFalse(OpenFiles.notes.holds(verse), "Cancelled")
+    }
+
+    @MainActor func testAPaneHoldsTheChapterItIsLoadingAndTheOneItShows() async throws {
+        guard #available(iOS 26, *) else { throw XCTSkip("Task.immediate needs iOS 26") }
+        let store = try await claimedNotes()
+        let pane = NotesPane()
+        let scopes = (1...2).map { NotesScope(moduleId: "notes", book: 31, chapter: $0) }
+        _ = await pane.loadNote(scopes[0], store: store)
+        XCTAssertEqual(pane.openFiles.chapters, [31_001])
+        let next = Task.immediate { await pane.loadNote(scopes[1], store: store) }
+        XCTAssertEqual(pane.openFiles.chapters, [31_001, 31_002])
+        _ = await next.value
+        XCTAssertEqual(pane.openFiles.chapters, [31_002])
+    }
+
     @MainActor func testAnOpenDeleteConfirmationHoldsTheNotes() async throws {
         let store = try await titledNotes([3: "Title"])
         let pane = NotesPane()

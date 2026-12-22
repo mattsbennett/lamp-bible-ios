@@ -70,6 +70,8 @@ enum WritingDocuments {
     static func save(
         _ text: String, writingID: String, name: String, opened: WritingDocumentContents?
     ) async throws -> WritingDocumentContents? {
+        let files = OpenFiles.Hold(writing: writingID)
+        defer { files.end() }
         let source = try opened?.editableText(named: name)
         if let source {
             WritingReviewTexts.shared.remember(source.text, for: writingID, document: name)
@@ -108,6 +110,8 @@ enum WritingDocuments {
         _ restored: String, writingID: String, name: String, opened: WritingDocumentContents,
         plan: LampWritingReview.RestorePlan, base: String, known: [String]
     ) async throws -> WritingDocumentContents? {
+        let files = OpenFiles.Hold(writing: writingID)
+        defer { files.end() }
         let written = try await Task.detached(priority: .userInitiated) {
             try writeRestored(
                 restored, writingID: writingID, name: name, opened: opened,
@@ -157,6 +161,8 @@ enum WritingDocuments {
     static func saveAsCopy(
         _ text: String, writingID: String, of name: String, source: LampWritingDocumentText
     ) async throws -> String {
+        let files = OpenFiles.Hold(writing: writingID)
+        defer { files.end() }
         let device = LibrarySyncPass.deviceName
         return try await Task.detached(priority: .userInitiated) {
             let store = LibrarySyncPass.documentStore
@@ -179,6 +185,8 @@ enum WritingDocuments {
     /// is returned.
     @MainActor
     static func delete(writingID: String, name: String, seen: Data) async throws -> String? {
+        let files = OpenFiles.Hold(writing: writingID)
+        defer { files.end() }
         let source = libraryEndpoint(for: ModuleSyncManager.shared.getStorage())?.librarySource
         let device = LibrarySyncPass.deviceName
         let kept = try await Task.detached(priority: .userInitiated) {
@@ -826,7 +834,9 @@ struct WritingDocumentPage: View {
     private func scheduleSave() {
         guard editable, isEdit(text) else { return }
         saveTask?.cancel()
+        let files = OpenFiles.Hold(writing: writingID)
         saveTask = Task {
+            defer { files.end() }
             try? await Task.sleep(for: .seconds(1))
             guard !Task.isCancelled else { return }
             await save()
@@ -910,6 +920,8 @@ struct WritingDocumentPage: View {
         guard pending.plan.stands(from: pending.base, in: written) else { return }
         let writingID = writingID
         let name = name
+        let files = OpenFiles.Hold(writing: writingID)
+        defer { files.end() }
         _ = await Task.detached(priority: .userInitiated) {
             try? LibrarySyncPass.reviewStore.update(writingID: writingID, document: name) {
                 $0.restoringWording(pending.plan, from: pending.base, to: pending.restored, carryingFrom: pending.known)
@@ -1291,7 +1303,9 @@ struct WritingFileView: View {
         let name = name
         let known = WritingReviewTexts.shared.known(for: writingID, document: name)
         working = true
+        let files = OpenFiles.Hold(writing: writingID)
         Task {
+            defer { files.end() }
             await Task.detached(priority: .userInitiated) {
                 _ = try? LibrarySyncPass.reviewStore.update(writingID: writingID, document: name) { edit($0, known) }
             }.value
@@ -1320,6 +1334,8 @@ struct WritingFileView: View {
         let known = WritingReviewTexts.shared.known(for: writingID, document: name)
         working = true
         defer { working = false }
+        let files = OpenFiles.Hold(writing: writingID)
+        defer { files.end() }
         let outcome: Result<String, RestoreRefused> = await Task.detached(priority: .userInitiated) {
             let reviews = LibrarySyncPass.reviewStore
             guard let review = try? reviews.review(writingID: writingID, document: name) else {

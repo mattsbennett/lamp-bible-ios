@@ -280,6 +280,9 @@ struct NotesScope: Equatable {
         book * 1_000_000 + chapter * 1000 + verse
     }
 
+    /// The chapter as a sync pass names an open one, whichever module it's in.
+    var chapterKey: Int { verseId(0) / 1_000 }
+
     /// Names a section to the editor, across rebuilds of the list.
     func editorKey(_ sectionId: String) -> String { editorKeyPrefix + sectionId }
     /// What the keys of the chapter's sections begin with.

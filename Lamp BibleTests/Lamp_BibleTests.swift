@@ -6452,9 +6452,11 @@ final class PersonalLibraryTests: XCTestCase {
 
     private let journal = "Writing/journal.lamp"
 
-    private func writing(_ id: String, in module: String = LampPersonalModule.writing.id, picture: Bool = false) -> LampDevotional {
+    private func writing(
+        _ id: String, in module: String = LampPersonalModule.writing.id, picture: Bool = false, text: String? = nil
+    ) -> LampDevotional {
         LampDevotional(
-            id: id, moduleID: module, moduleName: module, title: id, content: "Text of \(id)",
+            id: id, moduleID: module, moduleName: module, title: id, content: text ?? "Text of \(id)",
             mediaJSON: picture ? #"[{"id":"map","type":"image","filename":"map.png","mimeType":"image/png"}]"# : nil,
             created: Date(timeIntervalSince1970: 1_730_000_000), lastModified: Date(timeIntervalSince1970: 1_730_000_010)
         )
@@ -6630,7 +6632,12 @@ final class PersonalLibraryTests: XCTestCase {
         pass.noticeManager = manager
         let library = store.phone.library
         try await library.savePersonalDevotional(writing("Offline", in: "journal"))
-        _ = try workspace(store, "Offline")
+        let old = try workspace(store, "Offline")
+        _ = try await synced(pass)
+        let sent = await server.files
+        XCTAssertNotNil(sent[old.document])
+        XCTAssertNotNil(sent[old.review])
+        try await library.savePersonalDevotional(writing("Offline", in: "journal", text: "Edited offline"))
         try await removeModuleElsewhere(journal, server, pass)
         let report = try await synced(pass)
         XCTAssertEqual(report.deletedHere, [journal])
@@ -6639,99 +6646,263 @@ final class PersonalLibraryTests: XCTestCase {
         let notice = try XCTUnwrap(manager.rescueNotice)
         XCTAssertEqual(notice, notices.first)
         XCTAssertEqual(notice.writingTitles, ["Offline"])
-        XCTAssertTrue(RescueNoticeBanner.message(notice).contains("“Offline” hadn’t synced, so it was kept in My Writing."))
         XCTAssertFalse(notice.workspaceStayedUnderOldID)
-        let banner = RescueNoticeBanner(notice: notice, manager: manager)
-        XCTAssertTrue(banner.message.contains("Its documents, review marks, sources and chats stay"))
+        XCTAssertEqual(RescueNoticeBanner(notice: notice, manager: manager).message,
+                       "“Journal” was deleted on another device. “Offline” hadn’t synced, so it was kept in My Writing.")
         let withWorkspace = LampRescueNotice(
             id: notice.id, moduleName: notice.moduleName, kind: .devotional, noteCount: 0,
             writingTitles: notice.writingTitles, appended: false, droppedPictures: false,
             destinations: .init(noteReferences: [], writingIDs: notice.writingIDs, workspaceStayedUnderOldID: true)
         )
-        XCTAssertTrue(RescueNoticeBanner.message(withWorkspace).contains("Its documents, review marks, sources and chats stay"))
-        try checkWorkspace(store, "Offline", present: true)
+        XCTAssertTrue(RescueNoticeBanner.message(withWorkspace)
+            .hasSuffix(" Its sources and chats stay with the deleted module."))
         let first = try XCTUnwrap(notice.writingIDs.first)
+        try checkWorkspace(store, "Offline", present: false)
+        try checkWorkspace(store, first, present: true)
         let linked = await LinkedWriting.load(id: first, store: WritingStore(database: store, manager: manager))
         XCTAssertEqual(linked?.moduleId, WritingCollection.id)
         XCTAssertEqual(linked?.devotional.meta.title, "Offline")
+
+        // Once: the next passes leave the new copy's files and send no more.
+        _ = try await synced(pass)
+        try await quiet(pass, server)
+        try checkWorkspace(store, "Offline", present: false)
+        try checkWorkspace(store, first, present: true)
+        let held = await server.files
+        let document = try LampWritingWorkspaceLayout.documentPath(writingID: first, name: "outline.md")
+        XCTAssertNotNil(held[document])
+        XCTAssertNotNil(held[try LampSyncFolderLayout.writingReviewPath(writingID: first)])
+        XCTAssertNil(held[old.document])
+        XCTAssertNil(held[old.review])
         await manager.dismissRescueNotice(id: notice.id)
         XCTAssertNil(manager.rescueNotice)
     }
 
-    func testRescueBannerChecksOnlyOriginalFoldersAndNonemptyMarks() async throws {
-        let (store, server, pass) = try await settledNotes()
-        _ = try await synced(pass)
-        for id in ["First", "Second"] {
-            try await store.phone.library.savePersonalDevotional(writing(id, in: "journal"))
-        }
-        try await removeModuleElsewhere(journal, server, pass)
-        _ = try await synced(pass)
+    /// The notice links to the new copy, so a rescue whose files haven't
+    /// moved yet moves them as it's read. An open writing keeps its own.
+    func testReadingARescueNoticeMovesFilesLeftUnderTheOldID() async throws {
+        let (store, _, _) = try await settledNotes()
+        // This one never moves a writing's files.
+        let side = LampSyncLibrarySide(library: store.phone.conversionLibrary, workspace: store.documentsURL,
+                                       readRemote: { _ in throw SyncError.notConfigured })
+        try await store.phone.library.savePersonalDevotional(writing("Before", in: "journal"))
+        _ = try workspace(store, "Before")
+        _ = try await side.editableCollections(kinds: [.writing], highlightModuleID: { _ in nil })
+        try await side.deleteLocally(journal)
+        try checkWorkspace(store, "Before", present: true)
+        let open = OpenFiles.Hold(writing: "Before")
         let manager = ModuleSyncManager(database: store)
         await manager.initialConflictLoad?.value
-        await manager.readRescueNotices()
         let notice = try XCTUnwrap(manager.rescueNotice)
-        let banner = RescueNoticeBanner(notice: notice, manager: manager)
-        XCTAssertFalse(banner.message.contains("documents, review marks"))
-        _ = try workspace(store, XCTUnwrap(notice.writingIDs.first))
-        let reviews = store.readRoots.reviewStore
-        try reviews.save(LampWritingReview(writingID: "Second"))
+        let copy = try XCTUnwrap(notice.writingIDs.first)
+        try checkWorkspace(store, "Before", present: true)
+        open.end()
         await manager.readRescueNotices()
-        XCTAssertFalse(banner.message.contains("documents, review marks"))
-        try reviews.save(LampWritingReview(writingID: "Second").markingAssistantChange(from: "A", to: "AB"))
-        await manager.readRescueNotices()
-        XCTAssertTrue(banner.message.contains("Their documents, review marks"))
-        try reviews.remove(writingID: "Second")
-        let folder = store.readRoots.documentStore.folderURL(writingID: "First")
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        await manager.readRescueNotices()
-        XCTAssertTrue(banner.message.contains("Their documents, review marks"))
+        XCTAssertEqual(manager.rescueNotice, notice)
+        try checkWorkspace(store, "Before", present: false)
+        try checkWorkspace(store, copy, present: true)
     }
 
-    func testRescueBannerWaitsForAnotherConnectionsCommit() async throws {
-        // Locks the library's file after the notice is read, just before
-        // the banner looks up the copies it links to.
-        final class Manager: ModuleSyncManager {
-            let lockAfterRead = OSAllocatedUnfairLock(initialState: false)
-
-            @concurrent override func oldestRescueNotice() async throws -> LampRescueNotice? {
-                let next = try await super.oldestRescueNotice()
-                guard next != nil, lockAfterRead.withLock({ $0 }) else { return next }
-                let writer = try DatabaseQueue(
-                    path: database.phone.library.rootURL.appendingPathComponent("UserData.sqlite").path)
-                await withCheckedContinuation { locked in
-                    DispatchQueue.global(qos: .userInitiated).async {
-                        var waiting: CheckedContinuation<Void, Never>? = locked
-                        do {
-                            try writer.writeWithoutTransaction { db in
-                                try db.inTransaction(.exclusive) {
-                                    waiting?.resume()
-                                    waiting = nil
-                                    Thread.sleep(forTimeInterval: 0.5)
-                                    return .commit
-                                }
-                            }
-                        } catch {
-                            XCTFail("\(error)")
-                            waiting?.resume()
-                        }
-                    }
-                }
-                return next
-            }
-        }
-        let (store, server, pass) = try await settledNotes()
-        _ = try await synced(pass)
-        try await store.phone.library.savePersonalDevotional(writing("First", in: "journal"))
-        try await removeModuleElsewhere(journal, server, pass)
-        _ = try await synced(pass)
-        let folder = store.readRoots.documentStore.folderURL(writingID: "First")
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let manager = Manager(database: store)
+    /// Before the claim the files are in the phone's own folders. A move
+    /// then would find nothing in the library and forget where they go.
+    func testARescuedWritingsFilesMoveOnlyOnceSyncIsClaimed() async throws {
+        let (store, _, pass, suite) = try await convertedCollections()
+        XCTAssertFalse(store.isSyncClaimed)
+        let before = store.phone.library
+        try await before.savePersonalDevotional(writing("Early", in: "journal"))
+        _ = try workspace(store, "Early")
+        let side = LampSyncLibrarySide(library: before, workspace: store.documentsURL,
+                                       readRemote: { _ in throw SyncError.notConfigured })
+        _ = try await side.editableCollections(kinds: [.writing], highlightModuleID: { _ in nil })
+        try await side.deleteLocally(journal)
+        let manager = ModuleSyncManager(database: store)
         await manager.initialConflictLoad?.value
-        manager.lockAfterRead.withLock { $0 = true }
+        let copy = try XCTUnwrap(manager.rescueNotice?.writingIDs.first)
+        try checkWorkspace(store, "Early", present: true)
+        try checkWorkspace(store, copy, present: false)
+
+        try await attemptRecordsMove(store, source: pass.source, suite: suite)
+        XCTAssertTrue(store.isSyncClaimed)
+        XCTAssertFalse(store.phone.library === before)
         await manager.readRescueNotices()
-        let notice = try XCTUnwrap(manager.rescueNotice)
-        XCTAssertEqual(manager.phoneWorkspaceNoticeID, notice.id)
+        try checkWorkspace(store, "Early", present: false)
+        try checkWorkspace(store, copy, present: true)
+
+        // A relaunch starts with the claim, and a rescue then moves its own.
+        let reopened = try await Task.detached { try ModuleDatabase(at: store.fileURL) }.value
+        XCTAssertTrue(reopened.isSyncClaimed)
+        let library = reopened.phone.library
+        try await library.createEditableModule(kind: .devotional, name: "Again", id: "again")
+        try await library.savePersonalDevotional(writing("Later", in: "again"))
+        _ = try workspace(reopened, "Later")
+        let after = LampSyncLibrarySide(library: library, workspace: store.documentsURL,
+                                        readRemote: { _ in throw SyncError.notConfigured })
+        _ = try await after.editableCollections(kinds: [.writing], highlightModuleID: { _ in nil })
+        try await after.deleteLocally("Writing/again.lamp")
+        try checkWorkspace(reopened, "Later", present: false)
+    }
+
+    // MARK: - What deleted writing and notes leave
+
+    /// A chapter no other test, nor the app these run in, has open.
+    private let obadiah = 31_001_000
+
+    private func left(_ folder: URL) -> Bool { FileManager.default.fileExists(atPath: folder.path) }
+
+    private func leavePicture(in folder: URL) throws {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data([7]).write(to: folder.appendingPathComponent("map.png"))
+    }
+
+    private func writingPictures(_ id: String, in store: ModuleDatabase) -> URL {
+        store.phone.library.rootURL.appendingPathComponent("Media/Devotionals/\(id)")
+    }
+
+    private func notePictures(_ reference: Int, in store: ModuleDatabase) throws -> URL {
+        try XCTUnwrap(LampLibrary.noteMediaFolderURL(rootURL: store.phone.library.rootURL, reference: reference))
+    }
+
+    private func isMember(_ path: String, on server: LibraryServer) async throws -> Bool? {
+        let file = await server.file(LampSyncSettingsStore.path)
+        return try LampSyncSettingsBundle.decode(XCTUnwrap(file).data).manifest.entry(at: path)?.isMember
+    }
+
+    func testAPassRemovesADeletedWritingsPicturesThoughNoRecordNamesThem() async throws {
+        let (store, server, pass) = try await settledNotes()
+        try await store.phone.library.savePersonalDevotional(writing("gone"))
+        _ = try await store.phone.library.deletePersonalDevotional(id: "gone")
+        try await store.phone.library.savePersonalDevotional(writing("kept", picture: true))
+        let gone = writingPictures("gone", in: store)
+        let unsaved = writingPictures("unsaved", in: store)
+        let kept = writingPictures("kept", in: store)
+        for folder in [gone, unsaved, kept] { try leavePicture(in: folder) }
+        _ = try await synced(pass)
+        XCTAssertFalse(left(gone))
+        XCTAssertTrue(left(unsaved), "Nothing says this writing was deleted")
+        XCTAssertTrue(left(kept))
+        let sent = await server.files.keys.filter { $0.hasPrefix("WritingMedia/writing/gone/") }
+        XCTAssertEqual(sent, [])
+    }
+
+    func testAnOpenWritingKeepsItsFolderUntilThePassAfterItCloses() async throws {
+        let (store, _, pass) = try await settledNotes()
+        try await store.phone.library.savePersonalDevotional(writing("open"))
+        _ = try await store.phone.library.deletePersonalDevotional(id: "open")
+        let folder = writingPictures("open", in: store)
+        try leavePicture(in: folder)
+        _ = try workspace(store, "open")
+        let line = WritingSaveLine(writingID: "open")
+        let view = OpenFiles.Hold { line.openFiles }
+        _ = try await synced(pass)
+        XCTAssertTrue(left(folder))
+        try checkWorkspace(store, "open", present: true)
+        view.end()
+        _ = try await synced(pass)
+        XCTAssertFalse(left(folder))
+        try checkWorkspace(store, "open", present: false)
+    }
+
+    /// A note with a picture, agreed with the server, and a pane showing it.
+    private func notePane() async throws -> (
+        store: ModuleDatabase, server: LibraryServer, pass: LibrarySyncPass, notes: NotesStore, pane: NotesPane,
+        picture: (path: String, folder: URL)
+    ) {
+        let (store, server, pass) = try await settledNotes()
+        let reference = obadiah + 3
+        let folder = try notePictures(reference, in: store)
+        try leavePicture(in: folder)
+        try await store.phone.library.saveVerseNote(note(reference, "Words", picture: true))
+        _ = try await synced(pass)
+        let path = "NoteMedia/notes/\(reference)/map.png"
+        let member = try await isMember(path, on: server)
+        XCTAssertEqual(member, true)
+        await server.resetLog()
+        let manager = ModuleSyncManager(database: store)
+        await manager.initialConflictLoad?.value
+        let notes = NotesStore(database: store, manager: manager)
+        let pane = NotesPane()
+        let loaded = await pane.loadNote(.init(moduleId: "notes", book: 31, chapter: 1), store: notes)
+        XCTAssertTrue(loaded)
+        return (store, server, pass, notes, pane, (path, folder))
+    }
+
+    private func deleteNote(in pane: NotesPane, _ notes: NotesStore) async throws {
+        pane.deleteSection(at: try XCTUnwrap(pane.sections.firstIndex { $0.verseStart == 3 }))
+        pane.scheduleSave(store: notes)
+        pane.flushNotes(store: notes)
+        await pane.waitForSaves()
+        XCTAssertFalse(pane.hasUnsavedNotes)
+    }
+
+    func testANoteDeletedHereTakesItsPictureWithoutADownload() async throws {
+        let (_, server, pass, notes, pane, picture) = try await notePane()
+        try await deleteNote(in: pane, notes)
+        _ = try await synced(pass)
+        let fetched = await server.fetches
+        XCTAssertFalse(fetched.contains(picture.path))
+        let member = try await isMember(picture.path, on: server)
+        XCTAssertEqual(member, false)
+        XCTAssertFalse(left(picture.folder))
+    }
+
+    func testAnOpenChapterKeepsADeletedNotesPictureUntilThePaneLeaves() async throws {
+        let (_, server, pass, notes, pane, picture) = try await notePane()
+        let view = OpenFiles.Hold { pane.openFiles }
+        defer { view.end() }
+        let second = OpenFiles.Hold { pane.openFiles }
+        try await deleteNote(in: pane, notes)
+        // As a picture just added to the verse, before its note is saved.
+        try leavePicture(in: picture.folder)
+        _ = try await synced(pass)
+        XCTAssertTrue(left(picture.folder))
+        var member = try await isMember(picture.path, on: server)
+        XCTAssertEqual(member, true)
+
+        // The same chapter in two panes: closing one keeps it.
+        second.end()
+        _ = try await synced(pass)
+        XCTAssertTrue(left(picture.folder))
+        let moved = await pane.loadNote(.init(moduleId: "notes", book: 31, chapter: 2), store: notes)
+        XCTAssertTrue(moved)
+        _ = try await synced(pass)
+        XCTAssertFalse(left(picture.folder))
+        member = try await isMember(picture.path, on: server)
+        XCTAssertEqual(member, false)
+    }
+
+    /// The pane can close while a note's pictures are copied to another
+    /// verse, before the save that says the verse has a note again.
+    func testAPassDuringAVerseMoveKeepsThePicturesAfterThePaneCloses() async throws {
+        let (store, _, pass, notes, pane, picture) = try await notePane()
+        let library = store.phone.library
+        let target = obadiah + 5
+        try await library.setPersonalVerseNote(reference: target, content: "Earlier")
+        try await library.deleteVerseNote(id: LampLibrary.noteID(moduleID: LampPersonalModule.notes.id, reference: target))
+        let index = try XCTUnwrap(pane.sections.firstIndex { $0.verseStart == 3 })
+        try notes.movePictures(moduleId: "notes", from: obadiah + 3, to: target, mediaJson: pane.sections[index].mediaJson)
+        pane.sections[index] = pane.sections[index].changingVerses(start: 5, end: 5)
+        let reached = AsyncStream<Void>.makeStream()
+        let gate = AsyncStream<Void>.makeStream()
+        var slow = notes
+        slow.beforeWrite = {
+            reached.continuation.finish()
+            for await _ in gate.stream {}
+        }
+        pane.scheduleSave(store: slow)
+        let folder = try notePictures(target, in: store)
+        _ = try await synced(pass)
+        XCTAssertTrue(left(folder), "Before the save starts")
+        for await _ in reached.stream {}
+        _ = try await synced(pass)
+        XCTAssertTrue(left(folder), "While the save runs")
+        gate.continuation.finish()
+        await pane.waitForSaves()
+        XCTAssertFalse(OpenFiles.notes.holds(target))
+        _ = try await synced(pass)
+        XCTAssertTrue(left(folder), "Its note holds it now")
+        XCTAssertFalse(left(picture.folder))
+        let rows = try await library.verseNotes(reference: target)
+        XCTAssertEqual(rows.map(\.content), ["Words"])
     }
 
     func testRescueNoticeWording() {
@@ -6896,7 +7067,8 @@ final class PersonalLibraryTests: XCTestCase {
         XCTAssertTrue(try store.hasPendingModuleConflicts(moduleId: "notes"))
     }
 
-    private func settledNotes() async throws -> (ModuleDatabase, LibraryServer, LibrarySyncPass) {
+    /// Every collection is in the library. Sync's own records aren't yet.
+    private func convertedCollections() async throws -> (ModuleDatabase, LibraryServer, LibrarySyncPass, TemporaryDefaults) {
         let (store, server, pass) = try await UserModulesFixture.agreedPersonal(in: self, myNotesOnly: true, claimingWriting: true)
         let suite = TemporaryDefaults()
         let job = LibraryConversion(database: store, phone: store.phone,
@@ -6905,6 +7077,11 @@ final class PersonalLibraryTests: XCTestCase {
         let file = await server.file(LampSyncSettingsStore.path)
         let manifest = try LampSyncSettingsBundle.decode(XCTUnwrap(file).data).manifest
         await job.synced(source: pass.source, storage: pass.storage, manifest: manifest)
+        return (store, server, pass, suite)
+    }
+
+    private func settledNotes() async throws -> (ModuleDatabase, LibraryServer, LibrarySyncPass) {
+        let (store, server, pass, suite) = try await convertedCollections()
         try await attemptRecordsMove(store, source: pass.source, suite: suite)
         XCTAssertTrue(store.isSyncClaimed)
         _ = try await synced(pass)
@@ -13794,6 +13971,42 @@ final class WritingReviewSessionTests: XCTestCase {
         XCTAssertEqual(written, !failWrite)
         XCTAssertEqual(begins, 1)
         XCTAssertEqual(ends, 1)
+    }
+
+    /// The view can close with a clear or a save's marks still in line.
+    func testMarksInLineHoldTheirWritingsFiles() async throws {
+        let store = temporaryStore()
+        let text = "One alpha two."
+        for fails in [false, true] {
+            let id = UUID().uuidString
+            try store.save(LampWritingReview(writingID: id).markingAssistantChange(from: "One two.", to: text))
+            let work = LampWritingReviewWork()
+            let session = await follow(id, text, document: nil, store: store, work: work)
+            if fails { try Data("broken".utf8).write(to: store.url(writingID: id)) }
+            XCTAssertFalse(OpenFiles.writings.contains(id))
+            let write = session.clearAll()
+            XCTAssertTrue(OpenFiles.writings.contains(id))
+            let written = await write?.value
+            XCTAssertEqual(written, !fails)
+            try await released(id)
+        }
+
+        let id = UUID().uuidString
+        let place = WritingReviewMarks.work.reserve()
+        let carry = WritingReviewMarks.saves.reserveCarry(for: id)
+        WritingReviewMarks.carry(carry, for: id, from: "One.", to: "One two.", savedAs: 42, in: store,
+                                 storedRevision: { _ in nil }, onWrite: {})
+        await Task.yield()
+        XCTAssertTrue(OpenFiles.writings.contains(id))
+        place.giveUp()
+        await WritingReviewMarks.work.drained()
+        try await released(id)
+    }
+
+    private func released(_ id: String, file: StaticString = #filePath, line: UInt = #line) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while OpenFiles.writings.contains(id), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(OpenFiles.writings.contains(id), file: file, line: line)
     }
 
     func testANoticeWakesTheFollowWithoutReleasingAnInterval() async throws {

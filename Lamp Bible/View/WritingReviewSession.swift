@@ -45,6 +45,15 @@ enum WritingReviewMarks {
         { try? await store.storedSecond(id: $0) }
     }
 
+    /// Holds the writing's files until the marks asked for so far are written.
+    static func holdFiles(of writingID: String) {
+        let files = OpenFiles.Hold(writing: writingID)
+        Task {
+            await work.drained()
+            files.end()
+        }
+    }
+
     /// Take the texts known when the save commits. A body brought by sync
     /// since then has a different revision, even if its Markdown is the same.
     static func carry(
@@ -67,6 +76,7 @@ enum WritingReviewMarks {
             },
             onWrite: onWrite
         )
+        holdFiles(of: writingID)
     }
 
     /// Marks changed here go to the other devices with the next pass.
@@ -212,9 +222,12 @@ final class WritingRestoreObligations {
         // its turn.
         let eligible = owedThen ?? owedNow(for: writingID)
         let previous = settling
+        let files = OpenFiles.Hold(writing: writingID)
         let settlement = Task { [previous] in
+            defer { files.end() }
             await previous?.value
             await self.settleNow(writingID: writingID, saved: saved, current: current, eligible: eligible)
+            WritingReviewMarks.holdFiles(of: writingID)
         }
         settling = settlement
         await settlement.value
@@ -414,7 +427,13 @@ final class WritingReviewSession: ObservableObject {
             work: work, texts: texts, hold: hold,
             clearing: { place, _ in
                 if place.document == nil { cleared(place.writingID) }
-                return { _ in }
+                let files = OpenFiles.Hold(writing: place.writingID)
+                return { write in
+                    Task {
+                        _ = await write.value
+                        files.end()
+                    }
+                }
             },
             didWrite: { place in
                 onWrite()
@@ -556,8 +575,10 @@ final class WritingReviewSession: ObservableObject {
         engine.holds(base)
         let known = texts.known(for: key)
         let background = UIApplication.shared.beginBackgroundTask(withName: "Restore wording")
+        let files = OpenFiles.Hold(writing: key.writingID)
         return Task { [weak self] in
             defer {
+                files.end()
                 if let press { WritingRestoreObligations.shared.finished(press) }
                 self?.restoring = false
                 if background != .invalid { UIApplication.shared.endBackgroundTask(background) }

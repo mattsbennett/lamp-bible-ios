@@ -625,6 +625,9 @@ struct WritingStore {
         let legacy: PhoneWritingImportStore?
         private let claimed: any LampWritingImportStore
         private var changedLibrary = false
+        // A picture goes in before the writing it's for, whose ID can be one
+        // deleted before.
+        private var files: [LampExactID: OpenFiles.Hold] = [:]
 
         fileprivate init(store: WritingStore, legacy: PhoneWritingImportStore?, destination: String) {
             self.store = store
@@ -642,6 +645,7 @@ struct WritingStore {
         var seen: [String: Data] { legacy?.seen ?? [:] }
 
         func publishChanges() async {
+            files = [:]
             let modules = legacy?.touchedModuleIDs ?? []
             if changedLibrary || (store.usesLibrary && !modules.isEmpty) {
                 await store.manager.scheduleLibraryPass()
@@ -715,7 +719,8 @@ struct WritingStore {
         }
 
         @concurrent nonisolated func storeImportedMedia(from url: URL, writingID: String) async throws -> String {
-            try await active.storeImportedMedia(from: url, writingID: writingID)
+            if files[LampExactID(writingID)] == nil { files[LampExactID(writingID)] = .init(writing: writingID) }
+            return try await active.storeImportedMedia(from: url, writingID: writingID)
         }
 
         @concurrent nonisolated func removeImportedMedia(writingID: String, filename: String) async throws {

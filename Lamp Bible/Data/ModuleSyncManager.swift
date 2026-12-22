@@ -125,44 +125,23 @@ class ModuleSyncManager: ObservableObject {
     private let devotionalCreation = DefaultCollectionCreation()
 
     @MainActor @Published private(set) var rescueNotice: LampRescueNotice?
-    @MainActor @Published private(set) var phoneWorkspaceNoticeID: UUID?
     @MainActor private var noticeRead = 0
 
-    // Notices link to the new copies. Only the rescue ledger maps those
-    // back to the original IDs used by the phone's separate document store.
-    @concurrent private func phoneWorkspace(for notice: LampRescueNotice?) async throws -> UUID? {
-        guard let notice, notice.kind == .devotional, !notice.workspaceStayedUnderOldID,
-              !notice.writingIDs.isEmpty else { return nil }
-        let file = database.phone.library.rootURL.appendingPathComponent("UserData.sqlite")
-        var config = Configuration()
-        config.readonly = true
-        config.busyMode = .timeout(5)
-        let queue = try DatabaseQueue(path: file.path, configuration: config)
-        let copies = String(decoding: try JSONEncoder().encode(notice.writingIDs), as: UTF8.self)
-        let originals = try await queue.read { db in
-            try String.fetchAll(db, sql: """
-                SELECT item_key FROM rescued_items
-                WHERE kind = ? AND new_key IN (SELECT value FROM json_each(?))
-                """, arguments: [LampModuleKind.devotional.rawValue, copies])
-        }
-        guard !originals.isEmpty else { return nil }
-        let roots = database.readRoots
-        let documents = roots.documentStore
-        for id in originals {
-            var folder: ObjCBool = false
-            if FileManager.default.fileExists(atPath: documents.folderURL(writingID: id).path,
-                                              isDirectory: &folder), folder.boolValue { return notice.id }
-        }
-        let ids = Set(originals.map(LampExactID.init))
-        let reviews = roots.reviewStore
-        for (id, key) in try reviews.reviewed() where ids.contains(LampExactID(id)) {
-            if let review = try? reviews.review(writingID: id, documentKey: key), !review.isEmpty { return notice.id }
-        }
-        return nil
-    }
-
     @concurrent func oldestRescueNotice() async throws -> LampRescueNotice? {
-        try await database.phone.library.pendingRescueNotices().first { database.isClaimed($0.kind) }
+        let library = database.phone.library
+        let notice = try await library.pendingRescueNotices().first { database.isClaimed($0.kind) }
+        // The notice opens the new copy. A rescue from before Lamp moved these
+        // files, or one whose move failed, still has them under the old ID,
+        // and with sync off no pass comes to move them.
+        if notice?.kind == .devotional {
+            do {
+                try await library.moveRescuedWritingFiles(device: LibrarySyncPass.deviceName, open: OpenFiles.writings)
+            } catch {
+                // This must never hide the rescue itself.
+                print("[Sync] Failed to move rescued writing files: \(PhoneLibrary.errorCase(error))")
+            }
+        }
+        return notice
     }
 
     @MainActor func readRescueNotices() async {
@@ -171,10 +150,7 @@ class ModuleSyncManager: ObservableObject {
         let read = noticeRead
         do {
             let next = try await oldestRescueNotice()
-            // A failed workspace check must never hide the rescue itself.
-            let workspace = try? await phoneWorkspace(for: next)
             guard read == noticeRead else { return }
-            if workspace != phoneWorkspaceNoticeID { phoneWorkspaceNoticeID = workspace }
             if next != rescueNotice { rescueNotice = next }
         } catch {
             print("[Sync] Failed to read rescue notices: \(PhoneLibrary.errorCase(error))")
