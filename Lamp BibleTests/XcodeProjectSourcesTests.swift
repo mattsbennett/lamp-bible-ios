@@ -634,6 +634,22 @@ final class XcodeProjectSourcesTests: XCTestCase {
         XCTAssertEqual(constructors, 1, "Use lampApplication() so the app skips the records move")
     }
 
+    func testMoveTriggersStayConnected() throws {
+        func code(_ path: String) throws -> String {
+            let file = repositoryRoot.appendingPathComponent("Lamp Bible/" + path)
+            return try strippingTrivia(String(contentsOf: file, encoding: .utf8)).filter { !$0.isWhitespace }
+        }
+        let app = try code("LampBibleApp.swift")
+        XCTAssertTrue(app.contains("funccameToForeground(){ModuleDatabase.shared.conversionGate.setBackground(false)"))
+        XCTAssertTrue(app.contains("funcwentToBackground(){ModuleDatabase.shared.conversionGate.setBackground(true)"))
+        XCTAssertEqual(app.components(separatedBy: ".setBackground(").count, 3)
+        let settings = try code("View/SettingsView.swift")
+        XCTAssertTrue(settings.contains("Button{Task{moduleSyncInProgress=truedo{tryawaitsyncCoordinator.syncNow()"))
+        let modules = try code("View/ModuleManagerView.swift")
+        XCTAssertTrue(modules.contains("){syncAllModules()}.disabled(isSyncing)"))
+        XCTAssertTrue(modules.contains("funcsyncAllModules(){isSyncing=trueTask{do{tryawaitSyncCoordinator.shared.syncNow()"))
+    }
+
     func testSyncRecordsMoveIsEnabledOnlyOutsideXCTest() throws {
         let data = repositoryRoot.appendingPathComponent("Lamp Bible/Data")
         let file = data.appendingPathComponent("Sync/LibraryRecordsMove.swift")

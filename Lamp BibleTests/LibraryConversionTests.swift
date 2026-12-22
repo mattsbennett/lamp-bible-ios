@@ -3363,8 +3363,10 @@ final class LibraryConversionTests: XCTestCase {
             let remote = LibraryConversion.Server(source: source, storage: interrupted, manifest: .init())
             var errors: [String] = []
             job.logDeferred = { errors.append($0.publicText) }
-            await job.run(remote)
-            await job.run(remote)
+            let first = await job.run(remote)
+            XCTAssertNil(first)
+            let second = await job.run(remote)
+            XCTAssertEqual(second, .failed)
             XCTAssertEqual(errors.count, 2)
             XCTAssertTrue(errors.last?.hasSuffix(" retryAfter=60") == true)
             budget.advance(59)

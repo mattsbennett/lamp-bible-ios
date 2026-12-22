@@ -304,6 +304,127 @@ struct ClaimedPassTally: Codable {
     }
 }
 
+enum MoveProgress: Equatable {
+    case due
+    case resting(until: ContinuousClock.Instant, pause: LibraryConversion.Pause, name: String?, streak: Int, retry: Bool)
+    case awaitingServer(phone: Bool)
+    case needsRelaunch(streak: Int)
+
+    var streak: Int {
+        switch self {
+        case .due, .awaitingServer: 0
+        case .resting(_, _, _, let count, _), .needsRelaunch(let count): count
+        }
+    }
+
+    func isDue(at now: ContinuousClock.Instant) -> Bool {
+        switch self {
+        case .due: true
+        case .resting(let until, _, _, _, _): now >= until
+        case .awaitingServer, .needsRelaunch: false
+        }
+    }
+
+    static func settle(
+        _ outcome: LibrarySyncPass.Outcome, claimed: Bool, advanced: Bool, pinned: Bool,
+        streak: Int, earliest: ContinuousClock.Instant?, now: ContinuousClock.Instant, name: String?
+    ) -> Self? {
+        if claimed { return nil }
+        // The last kind can commit while an editor holds the roots. No further pass can move them.
+        if pinned { return .needsRelaunch(streak: streak) }
+        if advanced { return .due }
+        let pause: LibraryConversion.Pause
+        switch outcome {
+        case .notMigrated: return .awaitingServer(phone: false)
+        case .phoneLibrary: return .awaitingServer(phone: true)
+        case .moving(let reason): pause = reason ?? .failed
+        case .synced: pause = .failed
+        }
+        let step = streak == 0 ? 0 : min(3600, 60 << min(streak - 1, 6))
+        let until = min(now + .seconds(3600), max(earliest ?? now, now + .seconds(step)))
+        return .resting(until: until, pause: pause, name: name, streak: streak + 1, retry: until >= now + .seconds(60))
+    }
+
+    func notice(at now: ContinuousClock.Instant? = nil, date: Date = Date()) -> String? {
+        switch self {
+        case .due, .awaitingServer: return nil
+        case .needsRelaunch:
+            return "Close Lamp and open it again to finish moving your library. Sync is paused until then."
+        case .resting(let until, let pause, let name, _, let retry):
+            var message = "Lamp couldn’t finish moving your library"
+            switch LibraryRecordsMove.Stop(rawValue: pause.reason) {
+            case .disabled, .rootsInUse, .missingClaims, .switchPending, .queued, .changed, .noListing, .unplaceable, .ambiguous:
+                break
+            case nil:
+                if pause.reason == "lowSpace" {
+                    message = "Not enough free space to finish moving your library"
+                } else if pause.reason == "timeout" {
+                    message = "The server took too long to answer"
+                } else if pause.reason == "missingBundle" {
+                    let subject = name.map { "Sync for “\($0)”" } ?? "Sync"
+                    message = "\(subject) is paused. Lamp will try again when the library settings are available on the server."
+                } else if let name {
+                    message = "Sync is paused because Lamp couldn’t move “\(name)” into the library."
+                }
+            }
+            if retry, let now, until > now {
+                let left = now.duration(to: until).components
+                let target = date.addingTimeInterval(Double(left.seconds) + Double(left.attoseconds) / 1e18)
+                let time = target.formatted(date: .omitted, time: .shortened)
+                if !message.hasSuffix(".") { message += "." }
+                message += " Lamp will try again at \(time), or tap Sync Now."
+            }
+            return message
+        }
+    }
+}
+
+extension SyncCoordinator {
+    @discardableResult
+    func attemptMove(
+        _ job: LibraryConversion, source: String?, run: () async throws -> LibrarySyncPass.Outcome
+    ) async rethrows -> LibrarySyncPass.Outcome {
+        let store = job.database
+        guard job.finalMode, !store.isSyncClaimed else { return try await run() }
+        let endpoint = source.map(job.endpoint)
+        let gate = store.conversionGate
+        let before = gate.progress(at: endpoint, excluding: store.claimedKinds).advances
+        func finish(_ result: LibrarySyncPass.Outcome) async {
+            let claims = store.claimedKinds
+            let progress = gate.progress(at: endpoint, excluding: claims)
+            let name: String?
+            if case .moving(let pause) = result, let id = pause?.moduleID {
+                name = await Task.detached {
+                    if let name = try? store.read({ try ConversionInventory.moduleName(id: id, in: $0) }) { return name }
+                    return try? store.phone.installedModules().first { LampExactID.same($0.module.id, id) }?.module.name
+                }.value
+            } else { name = nil }
+            guard store.isSyncClaimed || (!Task.isCancelled && LampExactID.same(source, moveSource.withLock { $0 })) else { return }
+            let next = MoveProgress.settle(
+                result, claimed: store.isSyncClaimed, advanced: progress.advances != before,
+                pinned: source != nil && store.rootsResolved && claims.isSuperset(of: ModuleType.allCases),
+                streak: moveProgress?.streak ?? 0, earliest: progress.earliest, now: job.clock(), name: name
+            )
+            setMove(next, source: source)
+        }
+        do {
+            let result = try await run()
+            await finish(result)
+            return result
+        } catch {
+            if store.isSyncClaimed || !MoveProgress.interrupted(error) { await finish(.moving(.failure(error))) }
+            throw error
+        }
+    }
+}
+
+extension MoveProgress {
+    static func interrupted(_ error: Error) -> Bool {
+        if case SyncError.alreadyRunning = error { return true }
+        return Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled
+    }
+}
+
 // MARK: - Running it
 
 extension LibrarySyncPass {
@@ -341,8 +462,7 @@ extension LibrarySyncPass {
     // including the launch conversion if that was holding it.
     static func releaseGate(_ modules: ModuleSyncManager, schedule: () -> Void) {
         modules.isSyncing = false
-        let waiting = gateWaiters.removeValue(forKey: ObjectIdentifier(modules)) ?? []
-        for waiter in waiting { waiter.resume() }
+        resumeWaiters(for: modules)
         passesEnded += 1
         guard passAgain else { return }
         passAgain = false
@@ -366,6 +486,10 @@ extension LibrarySyncPass {
         return endpoint.librarySource
     }
 
+    static func shouldSchedule(at endpoint: any LibraryEndpoint, database: ModuleDatabase) -> Bool {
+        !database.isSyncClaimed || isInUse(at: endpoint)
+    }
+
     static func isInUse(at storage: any LibraryEndpoint) -> Bool {
         bundleRevision(for: storage.librarySource) != nil
     }
@@ -384,11 +508,17 @@ extension LibrarySyncPass {
     /// before syncing. An earlier library waits for the Mac or for consent
     /// to move a library kept only by this device.
     @discardableResult
-    static func runIfMigrated(storage: any LibraryEndpoint) async throws -> Outcome {
+    static func runIfMigrated(storage: any LibraryEndpoint, waiting: Bool = false,
+                              begin: () -> Void = {}) async throws -> Outcome {
         // A one-time search index rebuild may be running on its own
         // connection, and this pass writes the content it indexes.
         await SearchIndexMaintenance.waitUntilFinished()
-        return try await withPassGate(ModuleSyncManager.shared, schedule: { schedule(on: storage, after: 0) }) {
+        return try await withPassGate(ModuleSyncManager.shared, waiting: waiting, schedule: { schedule(on: storage, after: 0) }) {
+            if waiting || !ModuleDatabase.shared.isSyncClaimed {
+                try Task.checkCancellation()
+                guard isActiveLibraryEndpoint(storage) else { throw CancellationError() }
+            }
+            begin()
             var pass = LibrarySyncPass(storage: storage, source: storage.librarySource)
             pass.makeParticipants = { bundle, versions in
                 try UserSettingsSyncManager.shared.bundleParticipants(
@@ -402,16 +532,23 @@ extension LibrarySyncPass {
         }
     }
 
-    // A provider wipe waits for the pass and its conversion. Ordinary
-    // refreshes still coalesce into a single scheduled follow-up.
+    // A provider wipe or explicit move waits for the pass and its conversion.
     private static var gateWaiters: [ObjectIdentifier: [CheckedContinuation<Void, Never>]] = [:]
+
+    static func waitForRelease(of owner: AnyObject) async throws {
+        await withCheckedContinuation { gateWaiters[ObjectIdentifier(owner), default: []].append($0) }
+        try Task.checkCancellation()
+    }
+
+    static func resumeWaiters(for owner: AnyObject) {
+        for waiter in gateWaiters.removeValue(forKey: ObjectIdentifier(owner)) ?? [] { waiter.resume() }
+    }
 
     static func withPassGate<Result>(
         _ modules: ModuleSyncManager, waiting: Bool = false, schedule: () -> Void, run: () async throws -> Result
     ) async throws -> Result {
         while waiting && modules.isSyncing {
-            await withCheckedContinuation { gateWaiters[ObjectIdentifier(modules), default: []].append($0) }
-            try Task.checkCancellation()
+            try await waitForRelease(of: modules)
         }
         guard !modules.isSyncing else {
             passAgain = true
@@ -428,7 +565,20 @@ extension LibrarySyncPass {
         precondition(conversion.database === database)
         // Scheduled and polled passes also refresh the missing-module marks.
         checks?.libraryCheckStarted(source: source)
-        defer { checks?.libraryCheckFinished(source: source) }
+        var offlineError: Error?
+        func run() async throws -> Outcome {
+            try await performMigration(conversion, knownArchiveRevision: knownArchiveRevision, offlineError: &offlineError)
+        }
+        let result: Outcome
+        if let checks { result = try await checks.attemptMove(conversion, source: source, run: run) }
+        else { result = try await run() }
+        if let offlineError { throw offlineError }
+        return result
+    }
+
+    private func performMigration(
+        _ conversion: LibraryConversion, knownArchiveRevision: String?, offlineError: inout Error?
+    ) async throws -> Outcome {
         var pass = self
         pass.finalMode = conversion.finalMode
         if database.isSyncClaimed { pass.claimedAttempt = ClaimedPassTally.Attempt() }
@@ -436,13 +586,9 @@ extension LibrarySyncPass {
         let outcome: Outcome
         do {
             if conversion.finalMode, !database.isSyncClaimed {
-                if let stopped = try await prepareFinal(conversion, knownArchiveRevision: knownArchiveRevision) {
-                    switch stopped {
-                    case .moving(let pause):
-                        await reportMove(pause)
-                    default:
-                        Self.remember(nil, for: source, defaults: defaults)
-                    }
+                if let stopped = try await prepareFinal(conversion, knownArchiveRevision: knownArchiveRevision, offlineError: &offlineError) {
+                    if case .moving = stopped { return stopped }
+                    Self.remember(nil, for: source, defaults: defaults)
                     return stopped
                 }
                 pass.claimedAttempt = ClaimedPassTally.Attempt()
@@ -455,7 +601,9 @@ extension LibrarySyncPass {
             outcome = try await pass.run(knownArchiveRevision: knownArchiveRevision, claims: claims)
         } catch {
             await pass.claimedAttempt?.finish(pass, error: error)
-            checks?.libraryCheckFailed(source: source, reason: error.localizedDescription)
+            if database.isSyncClaimed || !conversion.finalMode || !MoveProgress.interrupted(error) {
+                checks?.libraryCheckFailed(source: source, reason: error.localizedDescription)
+            }
             throw error
         }
         // What it installed or changed is in the indexes, not yet their lists.
@@ -467,7 +615,7 @@ extension LibrarySyncPass {
             if let manifest = settledManifest {
                 await conversion.synced(source: source, storage: storage, manifest: manifest)
             }
-        case .moving(let pause): await reportMove(pause)
+        case .moving: break
         case .notMigrated, .phoneLibrary: Self.remember(nil, for: source, defaults: defaults)
         }
         if case .synced = outcome, pass.claimedAttempt != nil { return outcome }
@@ -475,23 +623,11 @@ extension LibrarySyncPass {
         return outcome
     }
 
-    // The launch gate may run before a foreground pass can get to the roots.
-    func resumeFinalMove(_ conversion: LibraryConversion) async throws {
-        checks?.libraryCheckStarted(source: source)
-        defer { checks?.libraryCheckFinished(source: source) }
-        do {
-            if case .moving(let pause) = try await prepareFinal(conversion, knownArchiveRevision: nil) {
-                await reportMove(pause)
-            }
-        } catch {
-            checks?.libraryCheckFailed(source: source, reason: error.localizedDescription)
-            throw error
-        }
-    }
-
     // Read the endpoint before claiming even a rebuild. The ordinary pass
     // can create a settings bundle only after the local move has committed.
-    private func prepareFinal(_ conversion: LibraryConversion, knownArchiveRevision: String?) async throws -> Outcome? {
+    private func prepareFinal(
+        _ conversion: LibraryConversion, knownArchiveRevision: String?, offlineError: inout Error?
+    ) async throws -> Outcome? {
         var conversion = conversion
         conversion.exceptionDefaults = defaults
         let snapshot: LampSyncSettingsStore.Snapshot?
@@ -508,14 +644,19 @@ extension LibrarySyncPass {
             try Task.checkCancellation()
             // Keep the endpoint failure visible. Only personal data can
             // move without a settings snapshot, never the sync claim.
-            if let pause = try await conversion.runOfflinePersonal(source: source) { await reportMove(pause) }
+            guard !MoveProgress.interrupted(error) else { throw error }
+            if let pause = try await conversion.runOfflinePersonal(source: source) {
+                checks?.libraryCheckFailed(source: source, reason: error.localizedDescription)
+                offlineError = error
+                return .moving(pause)
+            }
             throw error
         }
         try Task.checkCancellation()
         if snapshot == nil, let pause = try await Self.missingBundlePause(database, source: source) { return .moving(pause) }
         guard try await conversion.recoverPersonalClaims(source: source) else { return .moving(.failed) }
         let server = LibraryConversion.Server(source: source, storage: storage, manifest: snapshot?.bundle.manifest ?? .init())
-        let pause = await conversion.run(server)
+        let pause = try await conversion.runAttempt(server)
         try Task.checkCancellation()
         if let checks, let manager = noticeManager ?? (database.isAppDatabase ? .shared : nil) {
             if let failure = await conversion.finishMove(manager: manager, checks: checks, source: source) {
@@ -534,16 +675,6 @@ extension LibrarySyncPass {
         guard let files, !files.isEmpty else { return nil }
         let id = files.keys.sorted().lazy.compactMap { LampSyncFolderLayout.remoteModuleID(of: $0) }.first
         return .init(reason: "missingBundle", moduleID: id)
-    }
-
-    private func reportMove(_ pause: LibraryConversion.Pause?) async {
-        guard let checks, let pause else { return }
-        let name = await Task.detached { [database] () -> String? in
-            guard let id = pause.moduleID else { return nil }
-            if let name = try? database.read({ try ConversionInventory.moduleName(id: id, in: $0) }) { return name }
-            return try? database.phone.installedModules().first { LampExactID.same($0.module.id, id) }?.module.name
-        }.value
-        checks.libraryMoving(source: source, name: name, reason: pause.reason)
     }
 
     private static let archiveJudgementsKey = "LibrarySync.archiveJudgements.v1"
@@ -601,11 +732,6 @@ extension LibrarySyncPass {
         }
     }
 
-    // Once only the sync claim remains, pinned roots need a relaunch.
-    static func needsRelaunch(_ database: ModuleDatabase) -> Bool {
-        !database.isSyncClaimed && database.rootsResolved && database.claimedKinds.isSuperset(of: ModuleType.allCases)
-    }
-
     /// Whether this device holds anything the server has not seen: settings,
     /// a module waiting to go up, or a membership change.
     ///
@@ -616,9 +742,6 @@ extension LibrarySyncPass {
     /// they're cached, since a read elsewhere can fill that cache with a
     /// copy older than an edit saved meanwhile.
     static func hasLocalWork(at storage: any LibraryEndpoint) async -> Bool {
-        if LibraryConversion.finalEnabled, !ModuleDatabase.shared.isSyncClaimed {
-            return !needsRelaunch(.shared)
-        }
         let settings: UserSettings?
         if ModuleDatabase.shared.isSyncClaimed {
             // Read without filling the UI cache from a background task.
@@ -639,8 +762,6 @@ extension LibrarySyncPass {
     }
 
     func hasLocalWork() async -> Bool {
-        // The move itself is work, even when all local files agree.
-        if finalMode, !database.isSyncClaimed { return !Self.needsRelaunch(database) }
         if await hasPersonalWork() { return true }
         if database.isSyncClaimed {
             let marks = await Self.localMarks(database)
@@ -834,14 +955,18 @@ extension LibrarySyncPass {
         return taken
     }
 
-    /// A pass a few seconds from now, after a burst of edits settles.
+    /// Coalesce edits and check the selected endpoint when the pass starts.
     static func schedule(on storage: any LibraryEndpoint, after delay: TimeInterval = 3) {
-        schedule(after: delay, modules: .shared) { try await runIfMigrated(storage: storage) }
+        schedule(after: delay, modules: .shared, checks: .shared) {
+            guard isActiveLibraryEndpoint(storage) else { return }
+            try await runIfMigrated(storage: storage)
+        }
     }
 
     @discardableResult
     static func schedule(
-        after delay: TimeInterval, modules: ModuleSyncManager, run: @escaping @MainActor () async throws -> Void
+        after delay: TimeInterval, modules: ModuleSyncManager, checks: SyncCoordinator? = nil,
+        clock: @escaping () -> ContinuousClock.Instant = { .now }, run: @escaping @MainActor () async throws -> Void
     ) -> Task<Void, Never>? {
         // Cancelling the scheduled task here would restart an in-flight download on every save.
         if modules.isSyncing, !modules.database.isSyncClaimed {
@@ -851,7 +976,7 @@ extension LibrarySyncPass {
         scheduled?.cancel()
         scheduled = Task { @MainActor in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, checks?.moveDue(at: clock()) != false else { return }
             do {
                 try await run()
             } catch {

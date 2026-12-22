@@ -196,6 +196,7 @@ class UserSettingsSyncManager {
                 return
             }
 
+            guard SyncCoordinator.shared.moveDue() else { return }
             guard UserDatabase.shared.hasUnsyncedChanges else {
                 print("[UserSettingsSync] Debounce fired but no unsynced changes")
                 return
@@ -206,7 +207,8 @@ class UserSettingsSyncManager {
                 return
             }
             // A library still in the earlier shape syncs nothing until it moves.
-            if let endpoint = libraryEndpoint(for: storage), LibrarySyncPass.isInUse(at: endpoint) {
+            if let endpoint = libraryEndpoint(for: storage),
+               LibrarySyncPass.shouldSchedule(at: endpoint, database: .shared) {
                 LibrarySyncPass.schedule(on: endpoint, after: 0)
             }
         }
@@ -215,45 +217,32 @@ class UserSettingsSyncManager {
     // MARK: - Polling
 
     private func pollForRemoteChanges() async {
-        guard let storage = SyncCoordinator.shared.activeStorage else { return }
-        guard await storage.isAvailable() else {
-            // What the last check found missing is unconfirmed while the
-            // library can't be reached.
-            await SyncCoordinator.shared.libraryUnreachable(storage: storage)
+        let checks = SyncCoordinator.shared
+        guard checks.moveDue(), let storage = checks.activeStorage else { return }
+        let source = checks.moveSource.withLock { $0 }
+        let available = await storage.isAvailable()
+        guard !Task.isCancelled, LampExactID.same(source, checks.moveSource.withLock { $0 }), checks.moveDue() else { return }
+        guard available else {
+            await checks.libraryUnreachable(storage: storage)
             return
         }
-        await pollForRemoteChanges(storage: storage)
-    }
-
-    func pollForRemoteChanges(storage: ModuleStorage) async {
-        // The settings bundle: one HEAD says whether anyone else wrote, and
-        // a pass runs only then or with something of this device's to send.
-        if let endpoint = libraryEndpoint(for: storage) {
-            let revision = LibrarySyncPass.bundleRevision(for: endpoint.librarySource)
-            let localWork = if revision != nil { await LibrarySyncPass.hasLocalWork(at: endpoint) } else { false }
-            // Not once polling stopped, as the app left the foreground (its
-            // own flush sends what's waiting), nor for a server no longer
-            // synced with: either can happen while a check here waits.
-            guard !Task.isCancelled, isActiveLibraryEndpoint(endpoint) else { return }
-            guard await pollDue(at: endpoint, since: revision, localWork: localWork, database: .shared, checks: .shared),
-                  !Task.isCancelled, isActiveLibraryEndpoint(endpoint) else { return }
-            do {
-                try await LibrarySyncPass.runIfMigrated(storage: endpoint)
-            } catch {
-                print("[UserSettingsSync] Poll: library pass failed: \(error)")
-            }
-            return
+        guard let endpoint = libraryEndpoint(for: storage), isActiveLibraryEndpoint(endpoint),
+              await pollDue(at: endpoint, database: .shared, checks: checks),
+              !Task.isCancelled, isActiveLibraryEndpoint(endpoint) else { return }
+        do {
+            try await LibrarySyncPass.runIfMigrated(storage: endpoint)
+        } catch {
+            print("[UserSettingsSync] Poll: library pass failed: \(error)")
         }
     }
 
-    func pollDue(at endpoint: any LibraryEndpoint, since revision: String?, localWork: Bool,
-                 database: ModuleDatabase, checks: SyncCoordinator) async -> Bool {
-        // The last kinds can be claimed offline, without a pass to report the pinned roots.
-        if LibrarySyncPass.needsRelaunch(database) {
-            checks.libraryMoving(source: endpoint.librarySource, name: nil, reason: "rootsInUse")
-            return false
-        }
-        guard let revision else { return false }
+    func pollDue(at endpoint: any LibraryEndpoint, database: ModuleDatabase, checks: SyncCoordinator,
+                 now: ContinuousClock.Instant = .now) async -> Bool {
+        if !database.isSyncClaimed { return checks.moveDue(at: now) }
+        guard let revision = LibrarySyncPass.bundleRevision(for: endpoint.librarySource, defaults: checks.checkDefaults)
+        else { return false }
+        let localWork = await LibrarySyncPass.hasLocalWork(at: endpoint)
+        guard !Task.isCancelled, isActiveLibraryEndpoint(endpoint) else { return false }
         if localWork || PresentationDeckSync.claimRetry() { return true }
         if (try? await LampSyncSettingsStore.hasChanged(since: revision, in: endpoint)) ?? true { return true }
         // The bundle has not moved, but a module file can still have.
@@ -783,7 +772,7 @@ enum SharedPreferenceArchiveSync {
 /// that waited may have outlasted a switch of server, or sync turned off.
 @MainActor
 func isActiveLibraryEndpoint(_ endpoint: any LibraryEndpoint) -> Bool {
-    libraryEndpoint(for: SyncCoordinator.shared.activeStorage)?.librarySource == endpoint.librarySource
+    LampExactID.same(libraryEndpoint(for: SyncCoordinator.shared.activeStorage)?.librarySource, endpoint.librarySource)
 }
 
 // MARK: - Design B: settings in the bundle

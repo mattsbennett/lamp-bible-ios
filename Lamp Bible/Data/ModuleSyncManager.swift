@@ -2662,7 +2662,7 @@ class ModuleSyncManager: ObservableObject {
     func scheduleLibraryPass() async {
         guard let storage = await getStorage(),
               let endpoint = libraryEndpoint(for: storage),
-              await LibrarySyncPass.isInUse(at: endpoint) else { return }
+              await LibrarySyncPass.shouldSchedule(at: endpoint, database: database) else { return }
         await LibrarySyncPass.schedule(on: endpoint)
     }
 
@@ -2675,7 +2675,7 @@ class ModuleSyncManager: ObservableObject {
         try database.markPendingModulePublication(moduleId: id, type: module.type)
         guard database.isAppDatabase, let storage = await getStorage(),
               let endpoint = libraryEndpoint(for: storage),
-              await LibrarySyncPass.isInUse(at: endpoint) else { return }
+              await LibrarySyncPass.shouldSchedule(at: endpoint, database: database) else { return }
         await LibrarySyncPass.schedule(on: endpoint)
     }
 

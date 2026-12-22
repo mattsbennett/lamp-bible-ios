@@ -41,33 +41,48 @@ class SyncCoordinator: ObservableObject {
     /// The library at the active endpoint is still in the earlier shape, kept
     /// by a Mac that has not moved it yet. Nothing syncs until it does.
     @Published var libraryAwaitingMove = false
-    @Published private(set) var conversionPause: String?
-    private var pausedThisPass = false
+    @Published private(set) var moveProgress: MoveProgress?
+    var conversionPause: String? { moveProgress?.notice(at: .now) }
 
-    func libraryMoving(source: String, name: String?, reason: String) {
-        let message: String
-        if reason == "rootsInUse" {
-            message = "Close Lamp and open it again to finish moving your library. Sync is paused until then."
-        } else if reason == "lowSpace" {
-            message = "Not enough free space to finish moving your library"
-        } else if reason == "timeout" {
-            message = "The server took too long to answer"
-        } else if reason == "missingBundle" {
-            let subject = name.map { "Sync for “\($0)”" } ?? "Sync"
-            message = "\(subject) is paused. Lamp will try again when the library settings are available on the server."
-        } else if let name {
-            message = "Sync is paused because Lamp couldn’t move “\(name)” into the library."
-        } else {
-            message = "Lamp couldn’t finish moving your library"
-        }
-        pausedThisPass = true
-        if conversionPause == message, failedChecks[source] == message, storedPauses[source] == message { return }
-        if conversionPause != message { conversionPause = message }
-        libraryCheckFailed(source: source, reason: message)
-        var pauses = storedPauses
-        pauses[source] = message
-        checkDefaults.set(pauses, forKey: Self.pausesKey)
+    func moveDue(at now: ContinuousClock.Instant = .now) -> Bool {
+        database.isSyncClaimed || moveProgress?.isDue(at: now) != false
     }
+
+    func setMove(_ next: MoveProgress?, source: String?) {
+        if moveProgress != next { moveProgress = next }
+        if case .awaitingServer(let phone) = next {
+            showEarlierLibrary(phone: phone)
+        } else {
+            if libraryMovable { libraryMovable = false }
+            if libraryAwaitingMove { libraryAwaitingMove = false }
+            if libraryMoveOffered { libraryMoveOffered = false }
+        }
+        if next == nil {
+            for key in storedPauses.keys { clearPause(source: key) }
+            return
+        }
+        guard let source else { return }
+        guard let message = next?.notice() else {
+            clearPause(source: source)
+            return
+        }
+        if failedChecks[source] != message { libraryCheckFailed(source: source, reason: message) }
+        var pauses = storedPauses
+        if pauses[source] != message {
+            pauses[source] = message
+            checkDefaults.set(pauses, forKey: Self.pausesKey)
+        }
+    }
+
+    private func showEarlierLibrary(phone: Bool) {
+        libraryMovable = phone
+        libraryAwaitingMove = !phone
+        if phone && !libraryMoveAsked {
+            libraryMoveAsked = true
+            libraryMoveOffered = true
+        }
+    }
+
     /// Attachments the writings name that neither this device nor the server
     /// holds, by library path. Their writings sync all the same; on other
     /// devices these show as missing until the file is back here.
@@ -92,6 +107,9 @@ class SyncCoordinator: ObservableObject {
 
     var uncheckedLibraries: [String: String] {
         var flags = failedChecks
+        if let source = moveSource.withLock({ $0 }), let conversionPause, flags[source] == storedPauses[source] {
+            flags[source] = conversionPause
+        }
         for source in pendingMoves {
             flags[source] = "Sync records haven’t moved. Lamp will try again at the next launch."
         }
@@ -107,7 +125,14 @@ class SyncCoordinator: ObservableObject {
         willSet {
             let source = LibraryConversionPreflight.librarySource(for: newValue)
             if !LampExactID.same(source, unreachableSource) { unreachableSource = nil }
-            moveSource.withLock { $0 = source }
+            let changed = moveSource.withLock { current in
+                defer { current = source }
+                return !LampExactID.same(current, source)
+            }
+            if changed, !database.isSyncClaimed {
+                setMove(.due, source: nil)
+                libraryMoveAsked = false
+            }
         }
     }
 
@@ -150,6 +175,7 @@ class SyncCoordinator: ObservableObject {
         self.database = database
         self.userDatabase = userDatabase
         settings = .default
+        setMove(database.isSyncClaimed ? nil : .due, source: nil)
         launchTask = Task { await loadProvider() }
     }
 
@@ -518,40 +544,50 @@ class SyncCoordinator: ObservableObject {
 
     // MARK: - Sync Operations
 
-    // Only an explicit retry bypasses conversion back-off. Background
-    // flushes, foreground checks and queued follow-ups all use syncAll.
-    func syncNow() async throws {
-        if LibraryConversion.finalEnabled { database.conversionGate.clearRests() }
-        try await syncAll()
+    private func retryMove() {
+        guard !database.isSyncClaimed else { return }
+        database.conversionGate.clearRests()
+        switch moveProgress {
+        case .resting(let until, let pause, let name, _, let retry):
+            setMove(.resting(until: until, pause: pause, name: name, streak: 0, retry: retry), source: nil)
+        case .needsRelaunch: setMove(.needsRelaunch(streak: 0), source: nil)
+        case .due, .awaitingServer, nil: break
+        }
     }
 
-    /// Perform a full sync of all content
-    /// Delegates to ModuleSyncManager with the configured storage provider
+    func syncNow() async throws {
+        try await withSyncOperation { try await runPass(begin: retryMove) }
+    }
+
     func syncAll() async throws {
-        try await withSyncOperation(runPass)
+        try await withSyncOperation { try await runPass(begin: {}) }
     }
 
     func withSyncOperation(_ pass: () async throws -> Void) async throws {
         await launchTask?.value
+        while syncOperationInProgress && !database.isSyncClaimed {
+            try await LibrarySyncPass.waitForRelease(of: self)
+        }
         guard !backendTransitionInProgress && !syncOperationInProgress else {
             throw SyncError.backendTransitionInProgress
         }
         syncOperationInProgress = true
         defer {
             syncOperationInProgress = false
+            LibrarySyncPass.resumeWaiters(for: self)
             if syncAgainAfterPass {
                 syncAgainAfterPass = false
-                Task { try? await self.syncAll() }
+                Task { if self.moveDue() { try? await self.syncAll() } }
             }
         }
         try await withRecoveredProvider()
         try await pass()
     }
 
-    private func runPass() async throws {
+    func runPass(begin: () -> Void) async throws {
         guard settings.backend != .none else { return }
         guard let session = activeSession else {
-            await libraryUnreachable(storage: nil)
+            await libraryUnreachable(storage: nil, begin: begin)
             throw SyncError.notConfigured
         }
         let activeStorage = session.storage
@@ -563,17 +599,21 @@ class SyncCoordinator: ObservableObject {
         // this device, is offered the move here.
         guard let endpoint = libraryEndpoint(for: activeStorage) else {
             syncState = .idle
-            await libraryUnreachable(storage: activeStorage)
+            await libraryUnreachable(storage: activeStorage, begin: begin)
             throw SyncError.notConfigured
         }
         do {
-            let outcome = try await LibrarySyncPass.runIfMigrated(storage: endpoint)
-            libraryMovable = outcome == .phoneLibrary
-            if libraryMovable && !libraryMoveAsked {
-                libraryMoveAsked = true
-                libraryMoveOffered = true
+            let outcome = try await LibrarySyncPass.runIfMigrated(storage: endpoint, waiting: !database.isSyncClaimed,
+                                                                  begin: begin)
+            if database.isSyncClaimed {
+                switch outcome {
+                case .phoneLibrary: showEarlierLibrary(phone: true)
+                case .notMigrated: showEarlierLibrary(phone: false)
+                case .moving, .synced:
+                    libraryMovable = false
+                    libraryAwaitingMove = false
+                }
             }
-            if case .notMigrated = outcome { libraryAwaitingMove = true } else { libraryAwaitingMove = false }
             if case .synced = outcome {
                 var updatedSettings = settings
                 updatedSettings.lastSyncDate = Date()
@@ -648,7 +688,7 @@ class SyncCoordinator: ObservableObject {
             LibrarySyncPass.passAgainAfterThisOne()
             return
         }
-        Task { try? await syncAll() }
+        Task { if moveDue() { try? await syncAll() } }
     }
 
     /// The person agreed to move a library only this device kept.
@@ -696,9 +736,6 @@ class SyncCoordinator: ObservableObject {
 
     func recordsMoveCommitted(handedOver source: String? = nil) async {
         if let source { checkDefaults.set(true, forKey: LibraryRecordsMove.handOverKey(source)) }
-        // Online the pass still has to finish. Offline there is no pass.
-        if source == nil, conversionPause != nil { conversionPause = nil }
-        for source in storedPauses.keys { clearPause(source: source) }
         pendingMoves.removeAll()
         checkDefaults.removeObject(forKey: Self.pendingMovesKey)
         await ClaimedPassTally.atClaim(database, defaults: checkDefaults)
@@ -727,14 +764,7 @@ class SyncCoordinator: ObservableObject {
 
     func libraryCheckStarted(source: String) {
         if LampExactID.same(source, unreachableSource) { unreachableSource = nil }
-        pausedThisPass = false
         checkedThisPass.remove(source)
-    }
-
-    func libraryCheckFinished(source: String) {
-        guard !Task.isCancelled, !pausedThisPass, !LibrarySyncPass.needsRelaunch(database) else { return }
-        clearPause(source: source)
-        if conversionPause != nil { conversionPause = nil }
     }
 
     /// A pass at `source` failed. Unless it had already checked the
@@ -749,7 +779,7 @@ class SyncCoordinator: ObservableObject {
     /// A sync or a poll couldn't reach the library to try a pass at all.
     /// iCloud's library is named without its container, which is what can't
     /// be reached while signed out.
-    func libraryUnreachable(storage: ModuleStorage?) async {
+    func libraryUnreachable(storage: ModuleStorage?, begin: () -> Void = {}) async {
         let source: String
         let reason: String
         if settings.backend == .icloudDrive {
@@ -762,15 +792,16 @@ class SyncCoordinator: ObservableObject {
         } else {
             return
         }
-        await libraryUnreachable(source: source, reason: reason, conversion: nil)
+        await libraryUnreachable(source: source, reason: reason, conversion: nil, begin: begin)
     }
 
     func libraryUnreachable(
-        source: String, reason: String, conversion: LibraryConversion?, manager: ModuleSyncManager? = nil
+        source: String, reason: String, conversion: LibraryConversion?, manager: ModuleSyncManager? = nil, begin: () -> Void = {}
     ) async {
+        guard !Task.isCancelled else { return }
         unreachableSource = source
         checkedThisPass.remove(source)
-        libraryCheckFailed(source: source, reason: storedPauses[source] ?? reason)
+        libraryCheckFailed(source: source, reason: reason)
         guard !database.isSyncClaimed,
               conversion?.finalMode ?? (database.isAppDatabase && LibraryConversion.finalEnabled) else { return }
         let job = conversion ?? .live
@@ -781,6 +812,8 @@ class SyncCoordinator: ObservableObject {
                     LibrarySyncPass.schedule(on: storage, after: 0)
                 }
             }) {
+                guard LampExactID.same(source, unreachableSource), !Task.isCancelled else { return }
+                begin()
                 try await job.moveIfUnreachable(self)
             }
         } catch {

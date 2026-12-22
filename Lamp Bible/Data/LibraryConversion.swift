@@ -70,14 +70,20 @@ struct LibraryConversion {
         do {
             try await LibrarySyncPass.withPassGate(manager, waiting: true, schedule: schedule) {
                 var job = self
-                if let checks { job.exceptionDefaults = checks.checkDefaults }
-                await job.convertAtLaunch()
-                if finalMode, let checks = checks ?? (database.isAppDatabase ? .shared : nil) {
-                    try await job.moveIfUnreachable(checks)
+                guard finalMode, !database.isSyncClaimed, let checks = checks ?? (database.isAppDatabase ? .shared : nil) else {
+                    _ = await job.convertAtLaunch()
+                    return
                 }
-                if finalMode, !database.isSyncClaimed, await Task.detached(operation: { isSyncOff() }).value,
-                   let checks = checks ?? (database.isAppDatabase ? .shared : nil) {
-                    await job.finishMove(manager: manager, checks: checks, source: nil)
+                job.exceptionDefaults = checks.checkDefaults
+                if await Task.detached(operation: { isSyncOff() }).value {
+                    await checks.attemptMove(job, source: nil) {
+                        let pause = await job.convertAtLaunch()
+                        let final = await job.finishMove(manager: manager, checks: checks, source: nil)
+                        return .moving(final ?? pause)
+                    }
+                } else {
+                    await Task.detached { removeOldEditorCache() }.value
+                    try await job.moveIfUnreachable(checks)
                 }
             }
         } catch {
@@ -94,9 +100,8 @@ struct LibraryConversion {
               LampExactID.same(source, checks.moveSource.withLock({ $0 })) else { return }
         var job = self
         job.exceptionDefaults = checks.checkDefaults
-        if let pause = try await job.runOfflinePersonal(source: source),
-           LampExactID.same(source, checks.unreachableSource), checks.conversionPause == nil {
-            checks.libraryMoving(source: source, name: nil, reason: pause.reason)
+        try await checks.attemptMove(job, source: source) {
+            .moving(try await job.runOfflinePersonal(source: source))
         }
     }
 
@@ -108,19 +113,19 @@ struct LibraryConversion {
         return await LibraryRecordsMove.run(manager: manager, source: source, checks: checks, finalMode: finalMode)
     }
 
-    @MainActor private func convertAtLaunch() async {
+    @MainActor private func convertAtLaunch() async -> Pause? {
         let off = await Task.detached {
             removeOldEditorCache()
             return isSyncOff()
         }.value
-        guard off || (!finalMode && kinds.contains(where: PersonalConversionPreflight.kinds.contains)) else { return }
-        do { guard try await recoverPersonalClaims(source: nil) else { return } }
+        guard off || (!finalMode && kinds.contains(where: PersonalConversionPreflight.kinds.contains)) else { return nil }
+        do { guard try await recoverPersonalClaims(source: nil) else { return nil } }
         catch {
             logDeferred(.init(publicText: "Personal recovery deferred: \(PhoneLibrary.errorCase(error))"))
-            return
+            return .failure(error)
         }
         if off {
-            await run(nil)
+            let pause = await run(nil)
             if database.isClaimed(.devotional) {
                 do { try await database.adoptInstalledWriting() }
                 catch {
@@ -133,7 +138,9 @@ struct LibraryConversion {
                     logDeferred(.init(publicText: "Notes adoption deferred: \(PhoneLibrary.errorCase(error))"))
                 }
             }
+            return pause
         }
+        return nil
     }
 
     /// The pass gate serializes conversions. A hand import or removal can
@@ -160,6 +167,7 @@ struct LibraryConversion {
         }
 
         private struct State {
+            var advances = 0
             var converting: ModuleType?
             var background = false
             var interrupted = false
@@ -205,7 +213,17 @@ struct LibraryConversion {
 
         // Expiry allows another attempt. Only a durable stage breaks the start failure streak.
         func staged(_ kind: ModuleType, endpoint: String?) {
-            state.withLock { $0.rests[Key(kind: kind, endpoint: endpoint)] = nil }
+            state.withLock {
+                $0.advances &+= 1
+                $0.rests[Key(kind: kind, endpoint: endpoint)] = nil
+            }
+        }
+
+        func progress(at endpoint: String?, excluding claimed: Set<ModuleType>) -> (advances: Int, earliest: ContinuousClock.Instant?) {
+            state.withLock { state in
+                let rests = state.rests.filter { $0.key.endpoint == endpoint && !claimed.contains($0.key.kind) }
+                return (state.advances, rests.values.map(\.until).min())
+            }
         }
 
         func succeeded(_ attempt: Attempt, kind: ModuleType, endpoint: String?) {
@@ -397,7 +415,7 @@ struct LibraryConversion {
         try JSONEncoder().encode(note).write(to: noteURL, options: .atomic)
     }
 
-    private func endpoint(_ source: String) -> String {
+    func endpoint(_ source: String) -> String {
         LibrarySyncPass.digest(Data(source.utf8))
     }
 
@@ -558,7 +576,7 @@ struct LibraryConversion {
         job.kinds = kinds.filter(PersonalConversionPreflight.kinds.contains)
         job.offlineSource = source
         guard try await job.recoverPersonalClaims(source: source) else { return .failed }
-        return await job.run(nil)
+        return try await job.runAttempt(nil)
     }
 
     // The claim and defaults live in different stores. A kill between
@@ -578,7 +596,12 @@ struct LibraryConversion {
 
     @discardableResult
     @concurrent func run(_ server: Server?) async -> Pause? {
+        try? await runAttempt(server)
+    }
+
+    @concurrent func runAttempt(_ server: Server?) async throws -> Pause? {
         var pause: Pause?
+        var interrupted: Error?
         guard !kinds.isEmpty else { return nil }
         do { try await restorePublication() }
         catch { return .failure(error) }
@@ -587,12 +610,15 @@ struct LibraryConversion {
             guard !Task.isCancelled else { return pause }
             let progress = Progress()
             func stop(_ reason: Pause, attempt: Gate.Attempt = .other) {
+                if finalMode, progress.retryAfter == nil, !database.isClaimed(kind) {
+                    do {
+                        progress.retryAfter = try database.conversionGate.failed(
+                            kind, endpoint: (server?.source ?? offlineSource).map(endpoint), to: clock(),
+                            finalMode: true, attempt: attempt, pause: reason
+                        )
+                    } catch { interrupted = error; return }
+                }
                 pause = pause ?? reason
-                guard finalMode, progress.retryAfter == nil, !database.isClaimed(kind) else { return }
-                progress.retryAfter = try? database.conversionGate.failed(
-                    kind, endpoint: (server?.source ?? offlineSource).map(endpoint), to: clock(),
-                    finalMode: true, attempt: attempt, pause: reason
-                )
             }
             do {
                 try await convert(kind, server: server, budget: &budget, progress: progress)
@@ -625,8 +651,8 @@ struct LibraryConversion {
             } catch {
                 if finalMode, !Task.isCancelled {
                     switch error {
-                    case SyncError.alreadyRunning, is CancellationError: break
-                    case let url as URLError where url.code == .cancelled: break
+                    case SyncError.alreadyRunning, is CancellationError: interrupted = error
+                    case let url as URLError where url.code == .cancelled: interrupted = error
                     default: stop(.failure(error), attempt: progress.attempt(for: error))
                     }
                 }
@@ -635,6 +661,7 @@ struct LibraryConversion {
                                   moduleID: progress.moduleID))
             }
         }
+        if pause == nil, let interrupted { throw interrupted }
         return pause
     }
 
@@ -774,7 +801,6 @@ struct LibraryConversion {
                 )
                 throw error
             }
-            database.conversionGate.staged(kind, endpoint: key)
             try hook(.committed)
             await notify(kind)
             note.personal?[kind.rawValue] = nil
@@ -1153,7 +1179,6 @@ struct LibraryConversion {
         try hook(.beforeFlip)
         try Task.checkCancellation()
         try flip(kind, staged, report: report, exports: exports, source: source, generation: generation, progress: progress)
-        database.conversionGate.staged(kind, endpoint: key)
         try hook(.committed)
         await notify(kind)
         for index in staged.indices { staged[index].stagedIn = nil }
@@ -1507,6 +1532,7 @@ struct LibraryConversion {
             }
             committed = true
         }
+        database.conversionGate.staged(kind, endpoint: source.map(endpoint))
     }
 }
 
