@@ -122,8 +122,6 @@ struct SettingsView: View {
     @State private var webdavURL: String = ""
     @State private var webdavUsername: String = ""
     @State private var webdavPassword: String = ""
-    @State private var isTestingConnection: Bool = false
-    @State private var connectionTestResult: ConnectionTestResult? = nil
     @State private var showingMigrationDialog: Bool = false
     @State private var pendingBackendChange: SyncBackend? = nil
     @State private var isMigrating: Bool = false
@@ -132,6 +130,7 @@ struct SettingsView: View {
     @State private var showingWebDAVConfig: Bool = false
     @State private var loadedProvider: Provider?
     @State private var showingWipeConfirmation: Bool = false
+    @State private var wipeKeepsPersonal = false
     /// What the WebDAV setup sheet chose, acted on once the sheet is gone:
     /// true to keep this device's library, false to wipe it.
     @State private var webDAVSetupMigrates: Bool? = nil
@@ -145,10 +144,6 @@ struct SettingsView: View {
     @State private var showingNoteConflicts: Bool = false
     @State private var showingDevotionalConflicts: Bool = false
 
-    enum ConnectionTestResult {
-        case success
-        case failure(String)
-    }
     @Environment(\.horizontalSizeClass) var horizontalSizeClass
     @AppStorage("notesPanelOrientation") private var notesPanelOrientation: String = "bottom"
     @AppStorage("readerSimplifiedText") private var readerSimplifiedText: Bool = false
@@ -192,35 +187,6 @@ struct SettingsView: View {
 
     func unscheduleRecurringNotification() {
         UNUserNotificationCenter.current().removeAllPendingNotificationRequests()
-    }
-
-    private func testWebDAVConnection() async {
-        isTestingConnection = true
-        connectionTestResult = nil
-
-        do {
-            let success = try await SyncCoordinator.shared.testWebDAVConnection(
-                url: webdavURL,
-                username: webdavUsername.isEmpty ? nil : webdavUsername,
-                password: webdavPassword.isEmpty ? nil : webdavPassword
-            )
-
-            if success {
-                // Save WebDAV settings on successful test
-                try await SyncCoordinator.shared.setWebDAVSettings(
-                    url: webdavURL,
-                    username: webdavUsername.isEmpty ? nil : webdavUsername
-                )
-                try SyncCoordinator.shared.saveWebDAVPassword(webdavPassword)
-                connectionTestResult = .success
-            } else {
-                connectionTestResult = .failure("Connection failed")
-            }
-        } catch {
-            connectionTestResult = .failure(error.localizedDescription)
-        }
-
-        isTestingConnection = false
     }
 
     private func handleNotificationToggle(oldValue: Bool, newValue: Bool) {
@@ -388,7 +354,7 @@ struct SettingsView: View {
                     pendingBackendChange = nil
                 }
             } message: {
-                Text("This will permanently delete all your notes, writing, and highlights from this device.\n\nThis cannot be undone.")
+                Text(WipeLeftovers.warning(leaving: syncBackend, keepsPersonal: wipeKeepsPersonal))
             }
             // Migration progress sheet
             .sheet(isPresented: $isMigrating) {
@@ -399,6 +365,8 @@ struct SettingsView: View {
                     wipedLocal: switchWipesLocal,
                     switched: syncBackend == switchTarget,
                     wipeUnfinished: syncCoordinator.wipeNotice != nil,
+                    waiting: syncCoordinator.isWaitingForPass,
+                    onStopWaiting: syncCoordinator.stopWaitingForPass,
                     onDismiss: {
                         isMigrating = false
                         migrationResult = nil
@@ -419,6 +387,7 @@ struct SettingsView: View {
             }) {
                 WebDAVSetupSheet(
                     sourceBackend: syncBackend,
+                    wipeKeepsPersonal: wipeKeepsPersonal,
                     webdavURL: $webdavURL,
                     webdavUsername: $webdavUsername,
                     webdavPassword: $webdavPassword,
@@ -1099,10 +1068,14 @@ struct SettingsView: View {
         guard provider.canSwitch(loaded: loadedProvider, pending: pendingBackendChange),
               backend != syncBackend else { return }
         pendingBackendChange = backend
-        if backend == .webdav {
-            showingWebDAVSetup = true
-        } else {
-            showingMigrationDialog = true
+        Task {
+            // Known before the wipe can be confirmed, which says so.
+            wipeKeepsPersonal = await syncCoordinator.wipeKeepsPersonal()
+            if backend == .webdav {
+                showingWebDAVSetup = true
+            } else {
+                showingMigrationDialog = true
+            }
         }
     }
 
@@ -1121,6 +1094,9 @@ struct SettingsView: View {
             migrationResult = MigrationResult(successCount: 1, failedFiles: [])
         } catch MigrationError.incomplete(let result) {
             migrationResult = result
+        } catch is CancellationError {
+            // Called off while it waited.
+            isMigrating = false
         } catch {
             migrationResult = MigrationResult(
                 successCount: 0,
@@ -1151,123 +1127,170 @@ struct MigrationProgressView: View {
     var switched: Bool = false
     /// Whether sync is off until the wipe has finished, as the error says.
     var wipeUnfinished: Bool = false
+    /// Whether the switch waits for a sync at the provider in use.
+    var waiting: Bool = false
+    var onStopWaiting: () -> Void = {}
     let onDismiss: () -> Void
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 20) {
-                if let result = result {
-                    // Show result
-                    if result.isFullySuccessful {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 60))
-                            .foregroundStyle(.green)
-                        Text("Switched to \(destination.displayName)")
-                            .font(.title2)
-                            .fontWeight(.semibold)
-                        Text(!destination.usesRemoteStorage
-                             ? "Your library stays on this device and no longer syncs."
-                             : wipedLocal
-                             ? "This device now has the library from \(destination.displayName)."
-                             : "This device's library is synced there, merged with any library already there.")
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                    } else {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 60))
-                            .foregroundStyle(.orange)
-                        if wipeUnfinished {
-                            Text("Switch Didn't Finish")
-                                .font(.title2)
-                                .fontWeight(.semibold)
-                                .multilineTextAlignment(.center)
-                                .padding(.horizontal)
-                            // No file failed, and the reason is what to do next:
-                            // all of it shows, scrolled only if it has to be.
-                            ViewThatFits(in: .vertical) {
-                                wipeReason
-                                ScrollView { wipeReason }
-                            }
-                        } else if switched {
-                            Text("Switched to \(destination.displayName)")
-                                .font(.title2)
-                                .fontWeight(.semibold)
-                            Text("The first sync there didn't finish. It runs again with the next sync, or tap Sync Now in Settings.")
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.center)
-                        } else {
-                            Text("Switch Didn't Finish")
-                                .font(.title2)
-                                .fontWeight(.semibold)
-                            Text("Sync still uses the provider it did before.")
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.center)
-                        }
-
-                        if !wipeUnfinished, !result.failedFiles.isEmpty {
-                            List {
-                                Section(result.failedFiles.count == 1 ? "Error" : "Failed Files") {
-                                    ForEach(result.failedFiles, id: \.fileName) { failure in
-                                        VStack(alignment: .leading) {
-                                            Text("\(failure.type.rawValue)/\(failure.fileName)")
-                                                .font(.footnote)
-                                            Text(failure.error)
-                                                .font(.caption)
-                                                .foregroundStyle(.red)
-                                        }
-                                    }
-                                }
-                            }
-                            .frame(maxHeight: 200)
-                        }
-                    }
-
-                    Button("Done") {
-                        onDismiss()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .padding(.top)
-
-                } else if let progress = progress {
-                    // Show progress
-                    ProgressView(value: progress.progress) {
-                        Text("Migrating...")
-                            .font(.headline)
-                    } currentValueLabel: {
-                        VStack {
-                            Text("\(progress.filesCompleted) of \(progress.totalFiles) files")
-                            if !progress.currentFile.isEmpty {
-                                Text(progress.currentFile)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                        }
-                    }
-                    .progressViewStyle(.linear)
-                    .padding(.horizontal, 40)
-
+            Group {
+                if wipeUnfinished, let result, !result.isFullySuccessful {
+                    // No file failed, and the reason is what to do next.
+                    message(wipeReason(result), button: doneButton)
+                } else if result == nil, progress == nil, waiting {
+                    message(VStack(spacing: 20) {
+                        ProgressView()
+                        Text(Self.waitingText).foregroundStyle(.secondary)
+                    }, button: Button("Cancel", action: onStopWaiting).buttonStyle(.bordered))
                 } else {
-                    // Initial state
-                    ProgressView()
-                    Text("Syncing with \(destination.displayName)…")
-                        .foregroundStyle(.secondary)
+                    progressOrResult
                 }
-
-                Spacer()
             }
-            .padding(.top, 60)
             .navigationTitle("Switching Sync")
             .navigationBarTitleDisplayMode(.inline)
         }
     }
 
-    private var wipeReason: some View {
-        Text(result?.failedFiles.first?.error ?? "")
-            .foregroundStyle(.secondary)
+    private var progressOrResult: some View {
+        VStack(spacing: 20) {
+            if let result = result {
+                // Show result
+                if result.isFullySuccessful {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 60))
+                        .foregroundStyle(.green)
+                    Text("Switched to \(destination.displayName)")
+                        .font(.title2)
+                        .fontWeight(.semibold)
+                    Text(!destination.usesRemoteStorage
+                         ? "Your library stays on this device and no longer syncs."
+                         : wipedLocal
+                         ? "This device now has the library from \(destination.displayName)."
+                         : "This device's library is synced there, merged with any library already there.")
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                } else {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 60))
+                        .foregroundStyle(.orange)
+                    if switched {
+                        Text("Switched to \(destination.displayName)")
+                            .font(.title2)
+                            .fontWeight(.semibold)
+                        Text("The first sync there didn't finish. It runs again with the next sync, or tap Sync Now in Settings.")
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    } else {
+                        Text("Switch Didn't Finish")
+                            .font(.title2)
+                            .fontWeight(.semibold)
+                        Text("Sync still uses the provider it did before.")
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+
+                    if !result.failedFiles.isEmpty {
+                        List {
+                            Section(result.failedFiles.count == 1 ? "Error" : "Failed Files") {
+                                ForEach(result.failedFiles, id: \.fileName) { failure in
+                                    VStack(alignment: .leading) {
+                                        Text("\(failure.type.rawValue)/\(failure.fileName)")
+                                            .font(.footnote)
+                                        Text(failure.error)
+                                            .font(.caption)
+                                            .foregroundStyle(.red)
+                                    }
+                                }
+                            }
+                        }
+                        .frame(maxHeight: 200)
+                    }
+                }
+
+                doneButton
+                    .padding(.top)
+
+            } else if let progress = progress {
+                // Show progress
+                ProgressView(value: progress.progress) {
+                    Text("Migrating...")
+                        .font(.headline)
+                } currentValueLabel: {
+                    VStack {
+                        Text("\(progress.filesCompleted) of \(progress.totalFiles) files")
+                        if !progress.currentFile.isEmpty {
+                            Text(progress.currentFile)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+                .progressViewStyle(.linear)
+                .padding(.horizontal, 40)
+
+            } else {
+                // Initial state
+                ProgressView()
+                Text("Syncing with \(destination.displayName)…")
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+        }
+        .padding(.top, 60)
+    }
+
+    /// A sync can take minutes, so this says what the wait is for.
+    static let waitingText = "Waiting for the sync that’s running to finish, which can take a few minutes. Nothing changes until then."
+
+    private var doneButton: some View {
+        Button("Done") {
+            onDismiss()
+        }
+        .buttonStyle(.borderedProminent)
+    }
+
+    /// All of the text shows, scrolled only if it has to be, with the button
+    /// kept clear of it.
+    private func message(_ content: some View, button: some View) -> some View {
+        let text = content
             .multilineTextAlignment(.center)
             .frame(maxWidth: .infinity)
             .padding(.horizontal)
+            .padding(.top, 60)
+        return ViewThatFits(in: .vertical) {
+            VStack(spacing: 20) {
+                text
+                button.padding(.top)
+            }
+            ScrollView {
+                text.padding(.bottom)
+            }
+            .scrollIndicatorsFlash(onAppear: true)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                button
+                    .padding(.vertical, 12)
+                    .frame(maxWidth: .infinity)
+                    .background(.bar)
+                    .overlay(alignment: .top) { Divider() }
+            }
+        }
+        .frame(maxHeight: .infinity, alignment: .top)
+    }
+
+    private func wipeReason(_ result: MigrationResult) -> some View {
+        VStack(spacing: 20) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 60))
+                .foregroundStyle(.orange)
+            Text("Switch Didn't Finish")
+                .font(.title2)
+                .fontWeight(.semibold)
+            Text(result.failedFiles.first?.error ?? "")
+                .foregroundStyle(.secondary)
+        }
     }
 }
 
@@ -1279,6 +1302,8 @@ struct WebDAVConfigSheet: View {
     @Binding var webdavPassword: String
     let onDone: (Bool) -> Void
 
+    @ObservedObject private var syncCoordinator = SyncCoordinator.shared
+    @State private var isSaving = false
     @State private var isTestingConnection: Bool = false
     @State private var connectionTestResult: ConnectionTestResult? = nil
 
@@ -1344,14 +1369,30 @@ struct WebDAVConfigSheet: View {
                         }
                     }
                 }
+
+                if syncCoordinator.isWaitingForPass {
+                    Section {
+                        HStack(spacing: 12) {
+                            ProgressView()
+                            Text(MigrationProgressView.waitingText)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
             }
+            .disabled(isSaving)
+            .interactiveDismissDisabled(isSaving)
             .navigationTitle("WebDAV Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
+                    // While Save waits, this ends the wait and keeps what's
+                    // typed here.
                     Button("Cancel") {
-                        onDone(false)
+                        if isSaving { syncCoordinator.stopWaitingForPass() } else { onDone(false) }
                     }
+                    .disabled(isSaving && !syncCoordinator.isWaitingForPass)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
@@ -1359,7 +1400,7 @@ struct WebDAVConfigSheet: View {
                             await saveSettings()
                         }
                     }
-                    .disabled(webdavURL.isEmpty)
+                    .disabled(webdavURL.isEmpty || isSaving)
                 }
             }
         }
@@ -1391,20 +1432,19 @@ struct WebDAVConfigSheet: View {
     }
 
     private func saveSettings() async {
+        guard !isSaving else { return }
+        isSaving = true
+        defer { isSaving = false }
         do {
-            // Save password to keychain (an empty field removes it)
-            try KeychainHelper.saveWebDAVPassword(webdavPassword)
-
-            // Update SyncCoordinator settings
-            try await SyncCoordinator.shared.setWebDAVSettings(
+            // An empty password field removes the one saved.
+            try await syncCoordinator.setWebDAVSettings(
                 url: webdavURL,
-                username: webdavUsername.isEmpty ? nil : webdavUsername
+                username: webdavUsername.isEmpty ? nil : webdavUsername,
+                password: webdavPassword
             )
-
-            // Reconfigure storage
-            SyncCoordinator.shared.configureStorage()
-
             onDone(true)
+        } catch is CancellationError {
+            // Called off while it waited.
         } catch {
             connectionTestResult = .failure(error.localizedDescription)
         }
@@ -1415,6 +1455,7 @@ struct WebDAVConfigSheet: View {
 
 struct WebDAVSetupSheet: View {
     let sourceBackend: SyncBackend
+    var wipeKeepsPersonal = false
     @Binding var webdavURL: String
     @Binding var webdavUsername: String
     @Binding var webdavPassword: String
@@ -1578,7 +1619,7 @@ struct WebDAVSetupSheet: View {
                 }
                 Button("Cancel", role: .cancel) { }
             } message: {
-                Text("This will permanently delete all your notes, writing, and highlights from this device.\n\nThis cannot be undone.")
+                Text(WipeLeftovers.warning(leaving: sourceBackend, keepsPersonal: wipeKeepsPersonal))
             }
         }
     }
@@ -1593,13 +1634,11 @@ struct WebDAVSetupSheet: View {
 
         // Save credentials first
         do {
-            // Save password to keychain (an empty field removes it)
-            try KeychainHelper.saveWebDAVPassword(webdavPassword)
-
-            // Update SyncCoordinator settings
+            // An empty password field removes the one saved.
             try await SyncCoordinator.shared.setWebDAVSettings(
                 url: webdavURL,
-                username: webdavUsername.isEmpty ? nil : webdavUsername
+                username: webdavUsername.isEmpty ? nil : webdavUsername,
+                password: webdavPassword
             )
 
             // Test connection

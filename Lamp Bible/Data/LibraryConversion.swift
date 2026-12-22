@@ -1881,8 +1881,8 @@ private extension LibraryConversion {
         let parent = try database.setAsideParent()
         // UTC timestamps sort in creation order. A repeated failed compare
         // needs another backup only if an input or the last copy changed.
-        let prefix = "Before moving \(kind.rawValue) "
-        let temporaryPrefix = ".lamp-conversion-backup-"
+        let prefix = Self.backupPrefix(kind)
+        let temporaryPrefix = Self.backupScratchPrefix
         let entries = try fm.contentsOfDirectory(at: parent, includingPropertiesForKeys: [.isDirectoryKey])
         for entry in entries where entry.lastPathComponent.hasPrefix(temporaryPrefix) {
             if try entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true {
@@ -1964,6 +1964,23 @@ private extension LibraryConversion {
     }
 }
 
+extension LibraryConversion {
+    static let notMovedFolder = "Not moved"
+
+    private static func backupPrefix(_ kind: ModuleType) -> String { "Before moving \(kind.rawValue) " }
+
+    private static let backupScratchPrefix = ".lamp-conversion-backup-"
+
+    /// Whether a folder in Set Aside is a backup of one kind, named as
+    /// `saveBackup` does. One the person renamed or copied is theirs.
+    static func isBackup(_ name: String, of kind: ModuleType) -> Bool {
+        if name.hasPrefix(backupScratchPrefix) { return UUID(uuidString: String(name.dropFirst(backupScratchPrefix.count))) != nil }
+        let prefix = backupPrefix(kind)
+        guard name.hasPrefix(prefix) else { return false }
+        return name.dropFirst(prefix.count).wholeMatch(of: /\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d\.\d{3}Z/) != nil
+    }
+}
+
 private extension LibraryConversion {
     typealias Selection = ConversionInventory.Selection
 
@@ -1989,7 +2006,7 @@ private extension LibraryConversion {
     func exportParent(_ kind: ModuleType) throws -> URL {
         var url = try database.setAsideParent()
         try directory(url)
-        for part in ["Not moved", kind.rawValue] {
+        for part in [Self.notMovedFolder, kind.rawValue] {
             url.appendPathComponent(part, isDirectory: true)
             try directory(url, create: !FileManager.default.fileExists(atPath: url.path))
         }

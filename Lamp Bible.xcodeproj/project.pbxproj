@@ -156,6 +156,7 @@
 		B89229592F05FE3100A58F81 /* MarkdownConverter.swift in Sources */ = {isa = PBXBuildFile; fileRef = B89229582F05FE3100A58F81 /* MarkdownConverter.swift */; };
 		B892295B2F05FE3C00A58F81 /* ICloudModuleStorage.swift in Sources */ = {isa = PBXBuildFile; fileRef = B892295A2F05FE3C00A58F81 /* ICloudModuleStorage.swift */; };
 		D00B5E012F9A10000000A001 /* PersonalWriteDoor.swift in Sources */ = {isa = PBXBuildFile; fileRef = D00B5E022F9A10000000A001 /* PersonalWriteDoor.swift */; };
+		D00B5E072F9A10000000A001 /* WipeLeftovers.swift in Sources */ = {isa = PBXBuildFile; fileRef = D00B5E082F9A10000000A001 /* WipeLeftovers.swift */; };
 		B892295D2F05FE4200A58F81 /* ModuleDatabase.swift in Sources */ = {isa = PBXBuildFile; fileRef = B892295C2F05FE4200A58F81 /* ModuleDatabase.swift */; };
 		03CED2D52B9947D9AF109A0F /* PhoneLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6060335CBF95411C8F8F6827 /* PhoneLibrary.swift */; };
 		B9D36BC254484B72A79B8192 /* TranslationCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 284018C33D2E4EF9A168E628 /* TranslationCatalog.swift */; };
@@ -446,6 +447,7 @@
 		B89229582F05FE3100A58F81 /* MarkdownConverter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownConverter.swift; sourceTree = "<group>"; };
 		B892295A2F05FE3C00A58F81 /* ICloudModuleStorage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ICloudModuleStorage.swift; sourceTree = "<group>"; };
 		D00B5E022F9A10000000A001 /* PersonalWriteDoor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PersonalWriteDoor.swift; sourceTree = "<group>"; };
+		D00B5E082F9A10000000A001 /* WipeLeftovers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WipeLeftovers.swift; sourceTree = "<group>"; };
 		B892295C2F05FE4200A58F81 /* ModuleDatabase.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModuleDatabase.swift; sourceTree = "<group>"; };
 		6060335CBF95411C8F8F6827 /* PhoneLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneLibrary.swift; sourceTree = "<group>"; };
 		284018C33D2E4EF9A168E628 /* TranslationCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranslationCatalog.swift; sourceTree = "<group>"; };
@@ -793,6 +795,7 @@
 				7A581213E882434FB3F97065 /* LibraryConversionPreflight.swift */,
 				7348D283888D4DB499D0A3AE /* LibraryRecordsMove.swift */,
 				AB202A13046734A42148EACC /* LibraryPassController.swift */,
+				D00B5E082F9A10000000A001 /* WipeLeftovers.swift */,
 				EDAD6A8819314703AC826A04 /* PersonalConversionPreflight.swift */,
 				B85B89CE2F1C73D7004B4F61 /* UserSettingsSyncManager.swift */,
 			);
@@ -1158,6 +1161,7 @@
 				5D53E0A6D1692F7D5B0BED6C /* AIFeatures.swift in Sources */,
 				B892295D2F05FE4200A58F81 /* ModuleDatabase.swift in Sources */,
 				D00B5E012F9A10000000A001 /* PersonalWriteDoor.swift in Sources */,
+				D00B5E072F9A10000000A001 /* WipeLeftovers.swift in Sources */,
 				03CED2D52B9947D9AF109A0F /* PhoneLibrary.swift in Sources */,
 				B9D36BC254484B72A79B8192 /* TranslationCatalog.swift in Sources */,
 				2CA2612B120148CCAC3B0C39 /* LibraryConversion.swift in Sources */,

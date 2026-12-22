@@ -136,9 +136,11 @@ enum TemporaryFileSweeper {
     /// `<UUID>.db` and SQLite's companions to it, `lamp-<purpose>-<UUID>`
     /// files and folders, the `run-<UUID>` folder core's pass stages in,
     /// bare UUID folders, and the replacement folders Foundation leaves when
-    /// a swap is cut short.
+    /// a swap is cut short. A shared writing and one waiting to be imported
+    /// go by their extension and folder, as the file has the writing's title.
     static func isLeftover(named name: String) -> Bool {
-        if name.hasPrefix("NSIRD_") { return true }
+        if name.hasPrefix("NSIRD_") || name == DevotionalSharingManager.stagingFolder { return true }
+        if [".lamp", ".md"].contains(where: name.hasSuffix) { return true }
         if name.hasPrefix("lamp-") {
             let stem = (name as NSString).deletingPathExtension
             return UUID(uuidString: String(stem.suffix(36))) != nil

@@ -895,12 +895,15 @@ struct DevotionalView: View {
         if let message = accessNotice {
             HStack {
                 Text(message).font(.footnote)
+                    .fixedSize(horizontal: false, vertical: true)
                 if saveLine.access.failure != nil && saveLine.access.stopped == nil {
                     Button("Retry") { accessAttempt += 1 }
                         .fixedSize()
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal)
+            .padding(.vertical, 8)
         }
     }
 

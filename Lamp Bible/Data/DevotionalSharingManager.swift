@@ -464,12 +464,14 @@ class DevotionalSharingManager {
 
     // MARK: - Staging
 
+    static let stagingFolder = "devotional-import"
+
     /// Copy an incoming file into the temporary directory so it can be imported after
     /// its security-scoped access is released — e.g. once the user has chosen a
     /// destination module. Call `startAccessingSecurityScopedResource()` around this.
     func stageForImport(_ fileURL: URL) throws -> URL {
         let stagedDir = fileManager.temporaryDirectory
-            .appendingPathComponent("devotional-import", isDirectory: true)
+            .appendingPathComponent(Self.stagingFolder, isDirectory: true)
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         try fileManager.createDirectory(at: stagedDir, withIntermediateDirectories: true)
 

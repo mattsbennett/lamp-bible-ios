@@ -174,6 +174,10 @@ class SyncCoordinator: ObservableObject {
     }
     /// What a wipe still has to do, while it keeps sync off.
     @Published private(set) var wipeNotice: String?
+    /// A change of server is waiting for the pass at the one being left.
+    /// `stopWaitingForPass` can still call it off.
+    @Published private(set) var isWaitingForPass = false
+    private var serverChange: (ticket: UUID, calledOff: Bool)?
     private var backendTransitionInProgress = false
     private var syncOperationInProgress = false
     /// Something asked for a pass while one ran, which may have read before
@@ -190,8 +194,11 @@ class SyncCoordinator: ObservableObject {
     let checkDefaults: UserDefaults
     private let database: ModuleDatabase
     private let userDatabase: UserDatabase
+    /// Holds the pass gate a change of server takes.
+    private(set) lazy var manager = ModuleSyncManager.forPass(in: database)
     private var checkedLegacyJournal = false
     private(set) var launchTask: Task<Void, Never>?
+    private(set) var leftoversTask: Task<Void, Never>?
 
     // MARK: - Initialization
 
@@ -244,6 +251,8 @@ class SyncCoordinator: ObservableObject {
         }
 
         configureStorage()
+        // What a wipe before this launch couldn't remove.
+        removeLeftovers()
     }
 
     // MARK: - Configuration
@@ -411,7 +420,10 @@ class SyncCoordinator: ObservableObject {
                 return nil
             }
             guard pending.phase == .asked else {
-                try await Self.finishWipe(in: database, manager: .forPass(in: database), from: pending.phase)
+                try await Self.finishWipe(
+                    in: database, manager: manager, from: pending.phase, leftovers: leftovers
+                )
+                removeLeftovers()
                 return await savedSettings() ?? .default
             }
             try Self.settle(Self.writingFolders(in: database), restoring: true)
@@ -439,6 +451,21 @@ class SyncCoordinator: ObservableObject {
             throw await stopSync(pending, error: error)
         }
     }
+
+    private var leftovers: WipeLeftovers { WipeLeftovers(database: database, defaults: checkDefaults) }
+
+    /// The older copies a committed wipe still has to remove, on their own so
+    /// that nothing waits for them.
+    private func removeLeftovers() {
+        guard !leftovers.remembered.isEmpty else { return }
+        leftoversTask = Task(priority: .utility) { [previous = leftoversTask, leftovers] in
+            await previous?.value
+            await leftovers.remove()
+        }
+    }
+
+    /// Whether some of what a wipe would leave can hold the person's writing.
+    func wipeKeepsPersonal() async -> Bool { await leftovers.find().keepsPersonal }
 
     /// Recovery found nothing left to erase. A wipe under way opens its own.
     private func reopenDoor() {
@@ -494,11 +521,76 @@ class SyncCoordinator: ObservableObject {
         configureStorage()
     }
 
+    // MARK: - Changing Servers
+
+    /// Every change of server commits with the pass gate held. A pass gathers
+    /// what it sends as it goes, so one still running at the server being
+    /// left would send it what's written after the change.
+    ///
+    /// The pass is waited for, not cancelled. It may be sending the only
+    /// other copy of what a wipe is about to erase, or converting a library,
+    /// and an upload cut short can have landed all the same.
+    private func changeServer(_ change: (UUID) async throws -> Void) async throws {
+        await launchTask?.value
+        guard serverChange == nil else { throw SyncError.backendTransitionInProgress }
+        let ticket = UUID()
+        serverChange = (ticket, false)
+        defer {
+            serverChange = nil
+            isWaitingForPass = false
+            if backendTransitionInProgress {
+                backendTransitionInProgress = false
+                configureStorage()
+            }
+        }
+        // A sync asked for by hand saves the settings once its pass has let
+        // go of the gate, so all of it has to end first.
+        while syncOperationInProgress {
+            isWaitingForPass = true
+            try await LibrarySyncPass.waitForRelease(of: self, ticket: ticket)
+            if serverChange?.calledOff == true { throw CancellationError() }
+        }
+        isWaitingForPass = false
+        // No pass has a server from here on.
+        backendTransitionInProgress = true
+        // Recovery takes the gate itself, so nothing holding it can ask for this.
+        try await withRecoveredProvider()
+        try await change(ticket)
+    }
+
+    private func withGate(
+        of manager: ModuleSyncManager, for ticket: UUID, _ commit: () async throws -> Void
+    ) async throws {
+        isWaitingForPass = manager.isSyncing
+        try await LibrarySyncPass.withPassGate(manager, waiting: true, ticket: ticket, schedule: {
+            Task { await manager.scheduleLibraryPass() }
+        }) {
+            try gateTaken()
+            try await commit()
+        }
+    }
+
+    /// The last moment a change can be called off.
+    private func gateTaken() throws {
+        isWaitingForPass = false
+        if serverChange?.calledOff == true { throw CancellationError() }
+    }
+
+    /// Calls off a change of server that is still waiting, which throws a
+    /// `CancellationError` with nothing changed. One that has the gate goes on.
+    func stopWaitingForPass() {
+        guard isWaitingForPass, let ticket = serverChange?.ticket else { return }
+        serverChange?.calledOff = true
+        LibrarySyncPass.stopWaiting(ticket)
+    }
+
     static func wipePersonalData(
         in database: ModuleDatabase, manager: ModuleSyncManager, patience: Duration = .seconds(30),
+        leftovers: WipeLeftovers? = nil, ticket: UUID? = nil, gateTaken: () throws -> Void = {},
         schedule: () -> Void, hook: (ModuleDatabase.WipeStep) async throws -> Void = { _ in }
     ) async throws {
-        try await LibrarySyncPass.withPassGate(manager, waiting: true, schedule: schedule) {
+        try await LibrarySyncPass.withPassGate(manager, waiting: true, ticket: ticket, schedule: schedule) {
+            try gateTaken()
             // The gate holds off passes and the move for the whole wipe,
             // undone or not, and the door everything else that writes here.
             let door = database.personalWrites
@@ -514,6 +606,7 @@ class SyncCoordinator: ObservableObject {
                 }
                 try await database.wipeAllSyncableData(hook: hook) {
                     commitWipe(of: database, manager: manager)
+                    if let leftovers { await leftovers.remember(leftovers.find()) }
                     try Self.settle(folders, restoring: false)
                 }
             } catch {
@@ -526,8 +619,8 @@ class SyncCoordinator: ObservableObject {
                         Logger().error("Writing files stay set aside (\(PhoneLibrary.errorCase(error), privacy: .public))")
                     }
                     door.reopen()
-                // Committed, and open again.
-                case .erased: break
+                // Committed. What stopped it can fall before the door heard.
+                case .erased: if door.isShut { commitWipe(of: database, manager: manager) }
                 case .erasing, nil: door.leaveUnfinished()
                 }
                 throw error
@@ -539,6 +632,7 @@ class SyncCoordinator: ObservableObject {
     /// aside comes back, and the new provider stays.
     static func finishWipe(
         in database: ModuleDatabase, manager: ModuleSyncManager, from phase: UserDatabase.BackendTransition.Phase,
+        leftovers: WipeLeftovers? = nil,
         hook: (ModuleDatabase.WipeStep) async throws -> Void = { _ in }
     ) async throws {
         try await LibrarySyncPass.withPassGate(manager, waiting: true, schedule: {
@@ -556,8 +650,9 @@ class SyncCoordinator: ObservableObject {
                 }
             }
             try await database.wipeAllSyncableData(from: phase, hook: hook) {
-                // From `erased`, what's here now was saved since.
-                if phase == .erasing { commitWipe(of: database, manager: manager) }
+                // From `erased` with the door open, what's here was saved since.
+                if database.personalWrites.isShut { commitWipe(of: database, manager: manager) }
+                if let leftovers { await leftovers.remember(leftovers.find()) }
                 try Self.settle(folders, restoring: false)
             }
         }
@@ -593,21 +688,50 @@ class SyncCoordinator: ObservableObject {
     ///   - migrateData: If true, migrate existing data to new backend. If false, wipe local data.
     /// - Note: The UI should confirm with the user before calling with migrateData=false
     func switchBackend(to backend: SyncBackend, migrateData: Bool) async throws {
-        await launchTask?.value
-        guard !backendTransitionInProgress && !syncOperationInProgress else {
-            throw SyncError.backendTransitionInProgress
+        var switched = false
+        try await changeServer { ticket in
+            guard settings.backend != backend else { return }
+            try await commitSwitch(to: backend, migrateData: migrateData, ticket: ticket)
+            switched = true
         }
-        backendTransitionInProgress = true
-        defer {
-            backendTransitionInProgress = false
-            configureStorage()
-        }
+        // The library goes to the new endpoint by the first pass there.
+        guard switched, backend.usesRemoteStorage else { return }
+        try await syncAll(waiting: false)
+    }
 
-        try await withRecoveredProvider()
-        guard settings.backend != backend else { return }
-
-        let manager = ModuleSyncManager.forPass(in: database)
+    private func commitSwitch(to backend: SyncBackend, migrateData: Bool, ticket: UUID) async throws {
         do {
+            // Before anything here changes: the new endpoint must exist and
+            // answer, or the switch stops with this device's data untouched.
+            if backend.usesRemoteStorage {
+                guard let target = try createStorage(for: backend) else { throw SyncError.notConfigured }
+                guard await target.isAvailable() else { throw SyncError.notAvailable }
+            }
+            // A wipe takes the gate itself, once its journal is written.
+            if migrateData {
+                try await withGate(of: manager, for: ticket) { try await run() }
+            } else {
+                try await run()
+            }
+        } catch {
+            // With a record left, recovery has yet to undo or finish the
+            // wipe, and neither provider may sync until it does.
+            let pending: UserDatabase.BackendTransition?
+            do {
+                pending = try await Task.detached { [userDatabase] in try userDatabase.backendTransition() }.value
+            } catch {
+                throw await stopSync(nil, error: error)
+            }
+            if let pending { throw await stopSync(pending, error: error) }
+            if let saved = await savedSettings() { settings = saved }
+            throw error
+        }
+        if !migrateData {
+            await Self.reloadConflicts(manager)
+            removeLeftovers()
+        }
+
+        func run() async throws {
             // Nothing is copied between providers: this device holds its
             // library, and the first pass at the new endpoint publishes it
             // there, claiming an empty library or merging into the one there.
@@ -616,16 +740,7 @@ class SyncCoordinator: ObservableObject {
             try await LampSyncBackendTransition.run(
                 wipeLocalAfterPublish: !migrateData,
                 pullAndMerge: {},
-                // Before anything here is wiped: the new endpoint must exist
-                // and answer, or the switch stops with this device's data
-                // untouched.
-                publish: {
-                    guard backend.usesRemoteStorage else { return }
-                    guard let target = try self.createStorage(for: backend) else {
-                        throw SyncError.notConfigured
-                    }
-                    guard await target.isAvailable() else { throw SyncError.notAvailable }
-                },
+                publish: {},
                 persistBackend: {
                     let previousSettings = self.settings
                     var selectedSettings = previousSettings
@@ -648,7 +763,11 @@ class SyncCoordinator: ObservableObject {
                     return (previous: previousSettings, selected: selectedSettings)
                 },
                 wipeLocal: {
-                    try await Self.wipePersonalData(in: self.database, manager: manager, schedule: {
+                    self.isWaitingForPass = manager.isSyncing
+                    try await Self.wipePersonalData(in: self.database, manager: manager, leftovers: self.leftovers,
+                                                    ticket: ticket, gateTaken: {
+                        try self.gateTaken()
+                    }, schedule: {
                         Task { await manager.scheduleLibraryPass() }
                     })
                 },
@@ -667,25 +786,7 @@ class SyncCoordinator: ObservableObject {
                     self.configureStorage()
                 }
             )
-        } catch {
-            // With a record left, recovery has yet to undo or finish the
-            // wipe, and neither provider may sync until it does.
-            let pending: UserDatabase.BackendTransition?
-            do {
-                pending = try await Task.detached { [userDatabase] in try userDatabase.backendTransition() }.value
-            } catch {
-                throw await stopSync(nil, error: error)
-            }
-            if let pending { throw await stopSync(pending, error: error) }
-            if let saved = await savedSettings() { settings = saved }
-            throw error
         }
-        if !migrateData { await Self.reloadConflicts(manager) }
-        // The library goes to the new endpoint by the first pass there.
-        guard backend.usesRemoteStorage else { return }
-        backendTransitionInProgress = false
-        configureStorage()
-        try await syncAll(waiting: false)
     }
 
     /// A storage instance for a backend, before it is the active one.
@@ -708,18 +809,42 @@ class SyncCoordinator: ObservableObject {
         }
     }
 
-    /// Update WebDAV settings
-    func setWebDAVSettings(url: String?, username: String?) async throws {
+    /// Saves the WebDAV server and its sign-in, all of it or none. In use,
+    /// it's a change of server like any other. A nil password keeps the one
+    /// saved, and an empty one removes it.
+    func setWebDAVSettings(url: String?, username: String?, password: String? = nil) async throws {
         await launchTask?.value
-        guard !backendTransitionInProgress else { throw SyncError.backendTransitionInProgress }
-        try await withRecoveredProvider {
-            var updated = self.settings
-            updated.webdavURL = url
-            updated.webdavUsername = username
-            try self.userDatabase.saveSyncSettings(updated)
-            self.settings = updated
-            if updated.backend == .webdav { self.configureStorage() }
+        guard settings.backend == .webdav else {
+            guard serverChange == nil else { throw SyncError.backendTransitionInProgress }
+            return try await withRecoveredProvider {
+                try self.saveWebDAV(url: url, username: username, password: password)
+                if self.settings.backend == .webdav { self.configureStorage() }
+            }
         }
+        if backendRecoveryError == nil, url == settings.webdavURL, username == settings.webdavUsername,
+           password == nil || password == savedPassword ?? "" { return }
+        try await changeServer { ticket in
+            try await withGate(of: manager, for: ticket) {
+                try saveWebDAV(url: url, username: username, password: password)
+            }
+        }
+        if database.isAppDatabase { await manager.scheduleLibraryPass() }
+    }
+
+    private func saveWebDAV(url: String?, username: String?, password: String?) throws {
+        var updated = settings
+        updated.webdavURL = url
+        updated.webdavUsername = username
+        let password = database.isAppDatabase ? password : nil
+        let previous = savedPassword
+        if let password { try KeychainHelper.saveWebDAVPassword(password) }
+        do {
+            try userDatabase.saveSyncSettings(updated)
+        } catch {
+            if password != nil { try? KeychainHelper.saveWebDAVPassword(previous ?? "") }
+            throw error
+        }
+        settings = updated
     }
 
     /// A failed launch can leave the previous choice visible without a
@@ -870,6 +995,9 @@ class SyncCoordinator: ObservableObject {
         syncState = .syncing(progress: nil)
         do {
             try await LibrarySyncPass.movePhoneLibrary(storage: endpoint)
+            syncState = .idle
+        } catch is CancellationError {
+            // The server was left before the move began there.
             syncState = .idle
         } catch {
             // Moved, though its first sync failed: Sync Now is what's left.
@@ -1027,34 +1155,6 @@ class SyncCoordinator: ObservableObject {
         guard let activeStorage else { return nil }
         return SyncSession(storage: activeStorage, backend: settings.backend)
     }
-
-    // MARK: - WebDAV Testing
-
-    /// Test WebDAV connection with given credentials
-    /// - Parameters:
-    ///   - url: WebDAV server URL
-    ///   - username: Username for authentication
-    ///   - password: Password for authentication
-    /// - Returns: True if connection is successful
-    func testWebDAVConnection(url: String, username: String?, password: String?) async throws -> Bool {
-        guard let baseURL = URL(string: url) else {
-            throw SyncError.notConfigured
-        }
-
-        let testStorage = WebDAVModuleStorage(
-            baseURL: baseURL,
-            username: username,
-            password: password
-        )
-
-        return await testStorage.isAvailable()
-    }
-
-    /// Save WebDAV password to Keychain
-    func saveWebDAVPassword(_ password: String) throws {
-        try KeychainHelper.saveWebDAVPassword(password)
-    }
-
 }
 
 /// A wipe past its commit that couldn't finish. Sync stays off until it has.

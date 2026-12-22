@@ -645,23 +645,40 @@ extension LibrarySyncPass {
         }
     }
 
-    // A provider wipe or explicit move waits for the pass and its conversion.
-    private static var gateWaiters: [ObjectIdentifier: [CheckedContinuation<Void, Never>]] = [:]
+    // A change of server or explicit move waits for the pass and its conversion.
+    private struct Waiter {
+        let ticket: UUID?
+        let resume: CheckedContinuation<Void, any Error>
+    }
 
-    static func waitForRelease(of owner: AnyObject) async throws {
-        await withCheckedContinuation { gateWaiters[ObjectIdentifier(owner), default: []].append($0) }
+    private static var gateWaiters: [ObjectIdentifier: [Waiter]] = [:]
+
+    static func waitForRelease(of owner: AnyObject, ticket: UUID? = nil) async throws {
+        try await withCheckedThrowingContinuation {
+            gateWaiters[ObjectIdentifier(owner), default: []].append(Waiter(ticket: ticket, resume: $0))
+        }
         try Task.checkCancellation()
     }
 
     static func resumeWaiters(for owner: AnyObject) {
-        for waiter in gateWaiters.removeValue(forKey: ObjectIdentifier(owner)) ?? [] { waiter.resume() }
+        for waiter in gateWaiters.removeValue(forKey: ObjectIdentifier(owner)) ?? [] { waiter.resume.resume() }
+    }
+
+    /// Ends one wait with a `CancellationError`, and leaves the pass it was
+    /// for to finish.
+    static func stopWaiting(_ ticket: UUID) {
+        for (owner, waiters) in gateWaiters {
+            for waiter in waiters where waiter.ticket == ticket { waiter.resume.resume(throwing: CancellationError()) }
+            gateWaiters[owner] = waiters.filter { $0.ticket != ticket }
+        }
     }
 
     static func withPassGate<Result>(
-        _ modules: ModuleSyncManager, waiting: Bool = false, schedule: () -> Void, run: () async throws -> Result
+        _ modules: ModuleSyncManager, waiting: Bool = false, ticket: UUID? = nil, schedule: () -> Void,
+        run: () async throws -> Result
     ) async throws -> Result {
         while waiting && modules.isSyncing {
-            try await waitForRelease(of: modules)
+            try await waitForRelease(of: modules, ticket: ticket)
         }
         guard !modules.isSyncing else {
             passAgain = true
@@ -808,20 +825,28 @@ extension LibrarySyncPass {
     /// kept, writing nothing. A pass that fails after the claim throws
     /// `MovedButNotSynced`: the library has moved, and moving it again is
     /// not what to try. So does a claim the server took but couldn't confirm.
+    ///
+    /// The claim holds the gate, so it can't write to a server left while it
+    /// waited or while it runs. The pass after it takes the gate itself.
     @discardableResult
     static func movePhoneLibrary(
-        storage: any LibraryEndpoint,
+        storage: any LibraryEndpoint, modules: ModuleSyncManager = .shared, checks: SyncCoordinator = .shared,
         claim: (any LibraryEndpoint) async throws -> Void = { _ = try await LampSyncSettingsStore.migratePhoneLibrary(in: $0) },
         sync: Run = LibrarySyncPass.runIfMigrated
     ) async throws -> Outcome {
         do {
-            try await claim(storage)
+            try await withPassGate(modules, waiting: true, schedule: { schedule(on: storage, after: 0) }) {
+                guard isActiveLibraryEndpoint(storage, checks: checks) else { throw CancellationError() }
+                try await claim(storage)
+            }
         } catch let unconfirmed as LampSyncConditionalWrite.Unconfirmed {
             throw MovedButNotSynced(underlying: unconfirmed)
         }
         do {
             return try await sync(storage, true, {})
         } catch {
+            // Left since: no Sync Now here would reach it.
+            guard isActiveLibraryEndpoint(storage, checks: checks) else { throw CancellationError() }
             throw MovedButNotSynced(underlying: error)
         }
     }

@@ -118,6 +118,9 @@ final class PersonalWriteDoor: Sendable {
         return state.withLockUnchecked { _ in current.isInside }
     }
 
+    /// Whether a wipe has yet to settle, under way or left unfinished.
+    var isShut: Bool { state.withLockUnchecked { $0.phase != .open } }
+
     #if DEBUG
     /// For a test to know how far a write or a wipe has got.
     var waitingCount: Int { state.withLockUnchecked { $0.waiting.count } }

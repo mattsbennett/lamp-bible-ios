@@ -47,6 +47,9 @@ class UserSettingsSyncManager {
     private var syncInProgress = false
     /// When the listed folders were last compared with this device's records.
     private var listingProbedAt = Date.distantPast
+    #if DEBUG
+    func resetListingForTesting() { listingProbedAt = .distantPast }
+    #endif
     /// The listing a probe last started a pass for. A file this device does
     /// not take, or a record a pass leaves as it was, would otherwise read as
     /// work on every probe, and start a pass every two minutes for ever.
@@ -234,47 +237,54 @@ class UserSettingsSyncManager {
     }
 
     func pollDue(at endpoint: any LibraryEndpoint, database: ModuleDatabase, checks: SyncCoordinator,
-                 now: ContinuousClock.Instant = .now) async -> Bool {
+                 now: ContinuousClock.Instant = .now,
+                 hasLocalWork: (any LibraryEndpoint) async -> Bool = LibrarySyncPass.hasLocalWork) async -> Bool {
         if !database.isSyncClaimed { return checks.moveDue(at: now) }
         guard checks.copyDue(at: now) else { return false }
         guard let revision = LibrarySyncPass.bundleRevision(for: endpoint.librarySource, defaults: checks.checkDefaults)
         else { return checks.shouldTryFirstPass }
-        let localWork = await LibrarySyncPass.hasLocalWork(at: endpoint)
-        guard !Task.isCancelled, isActiveLibraryEndpoint(endpoint) else { return false }
+        let localWork = await hasLocalWork(endpoint)
+        guard !Task.isCancelled, isActiveLibraryEndpoint(endpoint, checks: checks) else { return false }
         if localWork || PresentationDeckSync.claimRetry() { return true }
-        if (try? await LampSyncSettingsStore.hasChanged(since: revision, in: endpoint)) ?? true { return true }
+        let changed = (try? await LampSyncSettingsStore.hasChanged(since: revision, in: endpoint)) ?? true
+        // The probe can outlast a change of server.
+        guard !Task.isCancelled, isActiveLibraryEndpoint(endpoint, checks: checks) else { return false }
+        if changed { return true }
         // The bundle has not moved, but a module file can still have.
-        return await listedFoldersHaveWork(at: endpoint)
+        return await listedFoldersHaveWork(at: endpoint, database: database, checks: checks)
     }
 
     /// Whether the module and deck folders hold anything this device has not
     /// taken: a file replaced or dropped in by hand on the server, or taken
     /// away, which touches no bundle and so no bundle probe sees. One Depth:1
     /// listing a folder and no file read, every two minutes, as the Mac does.
-    private func listedFoldersHaveWork(at endpoint: any LibraryEndpoint) async -> Bool {
+    private func listedFoldersHaveWork(
+        at endpoint: any LibraryEndpoint, database: ModuleDatabase, checks: SyncCoordinator
+    ) async -> Bool {
         guard Date().timeIntervalSince(listingProbedAt) >= 120 else { return false }
         listingProbedAt = Date()
         let source = endpoint.librarySource
         let recorded: [String: String]
         do {
             recorded = try await Task.detached {
-                try ModuleDatabase.shared.libraryRecords(source: source).listedRevisions(in: source)
+                try database.libraryRecords(source: source).listedRevisions(in: source)
             }.value
         } catch {
-            if ModuleDatabase.shared.isSyncClaimed {
-                SyncCoordinator.shared.libraryCheckStarted(source: source)
-                SyncCoordinator.shared.libraryCheckFailed(source: source, reason: error.localizedDescription)
+            if database.isSyncClaimed {
+                checks.libraryCheckStarted(source: source)
+                checks.libraryCheckFailed(source: source, reason: error.localizedDescription)
             }
             return false
         }
+        guard !Task.isCancelled, isActiveLibraryEndpoint(endpoint, checks: checks) else { return false }
         let listing: [String: String]
         do {
             listing = try await LampSyncFilePlan.listing(in: endpoint, recorded: recorded)
         } catch {
             // The files couldn't be checked: the missing-module marks are
             // unconfirmed until a pass gets through.
-            SyncCoordinator.shared.libraryCheckStarted(source: source)
-            SyncCoordinator.shared.libraryCheckFailed(source: source, reason: error.localizedDescription)
+            checks.libraryCheckStarted(source: source)
+            checks.libraryCheckFailed(source: source, reason: error.localizedDescription)
             return false
         }
         // A module the last pass didn't find, back as it was, or a library
@@ -282,7 +292,7 @@ class UserSettingsSyncManager {
         // marks are settled only by a pass, so neither waits on a change.
         // A folder that couldn't be listed is tried again by a pass each
         // time: an empty one listed again looks no different here.
-        let missing = SyncCoordinator.shared.missingModules[source] ?? [:]
+        let missing = checks.missingModules[source] ?? [:]
         let reappeared = missing.contains { path, cause in
             switch cause {
             case .notOnServer: listing[path] != nil
@@ -290,7 +300,7 @@ class UserSettingsSyncManager {
             case .unrecordedTombstone: false
             }
         }
-        if reappeared || SyncCoordinator.shared.uncheckedLibraries[source] != nil {
+        if reappeared || checks.uncheckedLibraries[source] != nil {
             listingActedOn = listing
             return true
         }

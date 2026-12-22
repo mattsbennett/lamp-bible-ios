@@ -4554,7 +4554,8 @@ class ModuleDatabase {
                     try await phone.library.erasePersonalData(kinds: groups, includingLedger: false, keepingModules: true)
                 } catch {
                     // Core throws having erased nothing, so a first run can
-                    // still be undone. The run before a recovery may have
+                    // still be undone. At most it has removed the file of a
+                    // module it holds as rows. The run before a recovery may have
                     // committed, so recovery stays on its way forward.
                     if phase == .asked {
                         do { try journal.moveBackendTransition(to: .asked) } catch {
