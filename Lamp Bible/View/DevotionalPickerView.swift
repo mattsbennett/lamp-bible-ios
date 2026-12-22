@@ -49,6 +49,11 @@ struct DevotionalPickerView: View {
     @State private var devotionalModules: [Module] = []
     @State private var selectedImportModuleId: String = ""
     @State private var lastLoadedModuleId: String = ""
+    /// What this device had ended before the list was read. What's asked of
+    /// a row gives it.
+    @State private var listedSince = 0
+    /// The same for a file picked to import.
+    @State private var pickedSince = 0
     /// Writings a slide deck was made from, so their rows can say so.
     @State private var writingIDsWithSlides: Set<String> = []
     /// Writings changed here and on another device since they last agreed.
@@ -263,6 +268,17 @@ struct DevotionalPickerView: View {
                 loadDevotionals()
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .personalDataWiped)) { _ in
+            opening?.cancel()
+            showingNewDevotional = false
+            showingConflicts = false
+            pendingWritingImport = nil
+            showingImportPreview = false
+            cleanupPendingImport()
+            devotionals = []
+            devotionalsVersion &+= 1
+            loadDevotionals()
+        }
         .sheet(isPresented: $showingConflicts, onDismiss: loadDevotionals) {
             DevotionalConflictView()
         }
@@ -376,6 +392,7 @@ struct DevotionalPickerView: View {
 
             // Store the URL for later import (keep security scope active)
             pendingImportURL = url
+            pickedSince = WritingStore.shared.database.personalWrites.count
 
             do {
                 // Preview the file
@@ -415,15 +432,17 @@ struct DevotionalPickerView: View {
 
         cleanupPendingImport()
 
+        let since = pickedSince
         Task {
             do {
-                try await DevotionalSharingManager.shared.importAndSave(staged, moduleId: targetModuleId)
+                try await DevotionalSharingManager.shared.importAndSave(staged, moduleId: targetModuleId, since: since)
                 // Show the module the devotional landed in, otherwise the import looks
                 // like it did nothing when the destination isn't the current module.
                 if !LampExactID.same(selectedModuleId, targetModuleId) {
                     selectedModuleId = targetModuleId
                 }
                 loadDevotionals()
+            } catch PersonalWriteEnded.wiped {
             } catch {
                 importError = error.localizedDescription
                 showingImportError = true
@@ -467,6 +486,7 @@ struct DevotionalPickerView: View {
                     selectedModuleId = moduleID
                 }
                 loadDevotionals()
+            } catch PersonalWriteEnded.wiped {
             } catch {
                 importError = error.localizedDescription
                 showingImportError = true
@@ -781,6 +801,7 @@ struct DevotionalPickerView: View {
     ) async {
         let start = DispatchTime.now().uptimeNanoseconds
         let files = OpenFiles.Hold(writing: row.meta.id)
+        let since = store.database.personalWrites.count
         do {
             let entry = try await store.writing(id: row.meta.id, in: moduleId)
             guard !Task.isCancelled else { return }
@@ -788,7 +809,7 @@ struct DevotionalPickerView: View {
             guard let whole = entry.toDevotional() else { return failed(CocoaError(.fileReadCorruptFile)) }
             let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
             WritingStore.logger.notice("WRITING OPEN store=\(store.usesLibrary ? "library" : "legacy", privacy: .public) ms=\(ms, format: .fixed(precision: 2), privacy: .public)")
-            show(LinkedWriting(devotional: whole, moduleId: moduleId, files: files))
+            show(LinkedWriting(devotional: whole, moduleId: moduleId, files: files, since: since))
         } catch {
             guard !Task.isCancelled else { return }
             failed(error)
@@ -822,6 +843,7 @@ struct DevotionalPickerView: View {
         let generation = loadGeneration
         let requestedModuleId = selectedModuleId.isEmpty ? initialModuleId : selectedModuleId
         let sort = sortOption
+        let since = WritingStore.shared.database.personalWrites.count
         Task {
             // Another module's writings stay hidden while this one loads: a
             // row opened or deleted meanwhile would act under the wrong module.
@@ -830,7 +852,7 @@ struct DevotionalPickerView: View {
             }
             do {
                 // Ensure the default devotionals module exists
-                try await WritingStore.shared.ensureMyWriting()
+                do { try await WritingStore.shared.ensureMyWriting(since: since) } catch is PersonalWriteEnded {}
 
                 let loaded = try await Task.detached(priority: .userInitiated) {
                     let modules = try await WritingStore.shared.modules()
@@ -853,6 +875,7 @@ struct DevotionalPickerView: View {
                 availableTags = loaded.tags
                 availableCategories = loaded.categories
                 lastLoadedModuleId = loaded.moduleId
+                listedSince = since
             } catch {
                 guard generation == loadGeneration else { return }
                 if WritingStore.shared.usesLibrary {
@@ -874,11 +897,13 @@ struct DevotionalPickerView: View {
     private func deleteDevotionals(at offsets: IndexSet) {
         let toDelete = offsets.map { filteredDevotionals[$0] }
         let moduleId = selectedModuleId
+        let since = listedSince
         Task {
             for devotional in toDelete {
                 do {
                     try await WritingStore.shared.delete(
-                        id: devotional.meta.id, moduleId: moduleId, copySavedAt: devotional.meta.lastModified
+                        id: devotional.meta.id, moduleId: moduleId, copySavedAt: devotional.meta.lastModified,
+                        since: since
                     )
                 } catch {
                     print("Failed to delete devotional: \(error)")
@@ -1221,6 +1246,8 @@ struct DevotionalEditorSheet: View {
     @State private var moduleId: String
     @State private var moduleName: String
     @State private var openedAfter: Int
+    /// What this device had ended as the sheet opened.
+    @State private var since = WritingStore.shared.database.personalWrites.count
     @State private var saving = false
     @State private var saveFailure: String?
     let onSave: (Devotional) -> Void
@@ -1313,16 +1340,20 @@ struct DevotionalEditorSheet: View {
             defer { saving = false }
             do {
                 do {
-                    try await WritingStore.shared.saveNew(devotional, moduleId: moduleId)
+                    try await WritingStore.shared.saveNew(devotional, moduleId: moduleId, since: since)
                     onSave(devotional)
+                } catch let ended as PersonalWriteEnded {
+                    throw ended
                 } catch {
                     let saved = try await WritingStore.shared.recover(
-                        devotional, moduleId: moduleId, over: nil, openedAfter: openedAfter, after: error,
+                        devotional, moduleId: moduleId, over: nil, openedAfter: openedAfter, since: since, after: error,
                         reserving: { _ in true }
                     )
                     DevotionalView.sayRecovery(saved, moduleName: moduleName, id: saved?.writing.id ?? devotional.id)
                     if let saved, let copy = try WritingStore.entry(saved.writing).toDevotional() { onSave(copy) }
                 }
+                dismiss()
+            } catch PersonalWriteEnded.wiped {
                 dismiss()
             } catch {
                 saveFailure = error.localizedDescription

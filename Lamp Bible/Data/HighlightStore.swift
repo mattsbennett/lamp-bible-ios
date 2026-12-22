@@ -13,6 +13,7 @@ struct HighlightStore {
 
     var claimed: Bool { database.isClaimed(.highlights) }
     private var library: LampLibrary { database.phone.library }
+    private var door: PersonalWriteDoor { database.personalWrites }
 
     @concurrent func sync(moduleID: String, using manager: ModuleSyncManager) async throws {
         if claimed {
@@ -111,16 +112,18 @@ struct HighlightStore {
         sets.map(HighlightSet.init).sorted { LampExactID($0.name) < LampExactID($1.name) }
     }
 
-    @concurrent func removeSearchHit(_ entry: HighlightEntry) async throws -> Bool {
+    @concurrent func removeSearchHit(_ entry: HighlightEntry, since count: Int) async throws -> Bool {
+        let write = try await door.entry(since: count)
+        defer { write.end() }
         if !claimed {
             guard let set = try database.getHighlightSet(id: entry.setId),
                   try database.registry.getModule(id: set.moduleId)?.isEditable == true,
                   let current = try database.getHighlights(setId: entry.setId, ref: entry.ref)
                     .first(where: { $0.key == entry.key }) else { return false }
-            if try writeHere(.remove(current)) != nil { return true }
+            if try writeHere(.remove(current), in: write) != nil { return true }
         }
         guard entry.libraryKey != nil else { return false }
-        return try await !writeLibrary(.remove(entry)).missedRemoval
+        return try await !writeLibrary(.remove(entry), in: write).missedRemoval
     }
 
     @concurrent func count(setID: String) async throws -> Int {
@@ -200,7 +203,9 @@ struct HighlightStore {
         }
     }
 
-    @concurrent nonisolated func deleteSet(id: String, source: String? = nil) async throws -> Deletion? {
+    @concurrent nonisolated func deleteSet(id: String, source: String? = nil, since count: Int) async throws -> Deletion? {
+        let write = try await door.entry(since: count)
+        defer { write.end() }
         if !claimed {
             do {
                 guard let set = try database.getHighlightSet(id: id) else { return nil }
@@ -255,8 +260,10 @@ struct HighlightStore {
     }
 
     @concurrent nonisolated func makeSet(
-        name: String?, description: String?, translationId: String, forFirstHighlight: Bool = false
+        name: String?, description: String?, translationId: String, forFirstHighlight: Bool = false, since count: Int
     ) async throws -> HighlightSet {
+        let write = try await door.entry(since: count)
+        defer { write.end() }
         let translation = try database.isAppDatabase
             ? TranslationDatabase.shared.getTranslation(id: translationId)
             : database.translations.getTranslation(id: translationId)
@@ -352,7 +359,9 @@ struct HighlightStore {
         return try await owner(of: moduleID)?.name
     }
 
-    @concurrent func rename(_ module: Module, librarySetID: String? = nil) async throws {
+    @concurrent func rename(_ module: Module, librarySetID: String? = nil, since count: Int) async throws {
+        let write = try await door.entry(since: count)
+        defer { write.end() }
         if !claimed {
             do {
                 try database.saveModule(module)
@@ -372,7 +381,9 @@ struct HighlightStore {
                                                 translationID: set.translationID))
     }
 
-    @concurrent func deleteModule(id: String, source: String?) async throws -> [String] {
+    @concurrent func deleteModule(id: String, source: String?, since count: Int) async throws -> [String] {
+        let write = try await door.entry(since: count)
+        defer { write.end() }
         if !claimed {
             do {
                 try database.deleteModule(id: id)
@@ -384,6 +395,7 @@ struct HighlightStore {
         return try await deleteLibrarySet(set, source: source).moduleIDs
     }
 
+    /// Inside the import's own write.
     @concurrent func importFile(_ url: URL, unpacked: URL, moduleID: String) async throws {
         // Reuse the inspected database. On an older export the picked
         // filename supplies the module ID for core's default-set rule.
@@ -454,7 +466,7 @@ struct HighlightStore {
         var missedRemoval = false
     }
 
-    func writeHere(_ edit: Edit) throws -> Written? {
+    func writeHere(_ edit: Edit, in write: PersonalWriteDoor.Entry) throws -> Written? {
         guard !claimed else { return nil }
         var result = Written()
         do {
@@ -477,8 +489,26 @@ struct HighlightStore {
         return result
     }
 
+    /// An edit that waited at the door may name a mark by the number it was
+    /// drawn with, before the one ahead of it was saved.
+    @concurrent func writeHereAfterWaiting(_ edit: Edit, in write: PersonalWriteDoor.Entry) async throws -> Written? {
+        guard !claimed else { return nil }
+        func saved(_ entry: HighlightEntry) throws -> HighlightEntry {
+            guard let id = entry.id, id < 0 else { return entry }
+            return try database.getHighlights(setId: entry.setId, ref: entry.ref).first { $0.key == entry.key } ?? entry
+        }
+        switch edit {
+        case .remove(let entry): return try writeHere(.remove(saved(entry)), in: write)
+        case .move(let entry, let sc, let ec): return try writeHere(.move(saved(entry), sc, ec), in: write)
+        case .add(var entry):
+            entry.id = nil
+            return try writeHere(.add(entry), in: write)
+        case .clear, .theme: return try writeHere(edit, in: write)
+        }
+    }
+
     @discardableResult
-    @concurrent func writeLibrary(_ edit: Edit) async throws -> Written {
+    @concurrent func writeLibrary(_ edit: Edit, in write: PersonalWriteDoor.Entry) async throws -> Written {
         var result = Written()
         switch edit {
         case .add(let entry):

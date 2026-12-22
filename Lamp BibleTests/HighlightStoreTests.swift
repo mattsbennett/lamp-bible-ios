@@ -445,6 +445,95 @@ final class HighlightStoreTests: XCTestCase {
         XCTAssertEqual(manager.getHighlights(for: 1001001).last?.id, try XCTUnwrap(mark.id))
     }
 
+    /// The marks made while a wipe is at the door, in both stores.
+    func testMarksMadeDuringAWipeWaitForHowItEnds() async throws {
+        for (claimed, undone) in [(false, false), (false, true), (true, false), (true, true)] {
+            let label = "claimed=\(claimed) undone=\(undone)"
+            let (database, _) = try UserModulesFixture.personal(in: self)
+            if claimed { await flip(database) }
+            let ref = UserModulesFixture.verse
+            let door = database.personalWrites
+            let manager = HighlightManager(database: database)
+            await manager.loadHighlights(forChapters: [first], translation: "HEB1")
+            manager.selectSet("verbs")
+            let before = manager.getHighlights(for: ref).map(\.sc)
+            try await door.close()
+
+            // Both draw at once. The second names a mark not saved yet.
+            let kept = try manager.addHighlight(ref: ref, startChar: 3, endChar: 5, style: .highlight, color: .pink,
+                                                to: manager.target)
+            let gone = try manager.addHighlight(ref: ref, startChar: 4, endChar: 6, style: .highlight, color: .blue,
+                                                to: manager.target)
+            XCTAssertLessThan(try XCTUnwrap(kept.id), 0, label)
+            try manager.removeHighlight(gone)
+            XCTAssertEqual(manager.getHighlights(for: ref).map(\.sc), before + [3], label)
+            while door.waitingCount == 0 { await Task.yield() }
+
+            if undone {
+                door.reopen()
+            } else {
+                door.commit()
+                NotificationCenter.default.post(name: .personalDataWiped, object: database)
+                XCTAssertTrue(manager.getHighlights(for: ref).isEmpty, label)
+            }
+            await manager.writeTail?.value
+            XCTAssertNil(manager.writeFailure, label)
+            let held = try await HighlightStore(database: database).marks(setId: "verbs", refs: [ref])
+            XCTAssertEqual(held[ref, default: []].map(\.sc).sorted(), (before + (undone ? [3] : [])).sorted(), label)
+        }
+    }
+
+    /// Words chosen before a wipe, their panel still up after it. The panel's
+    /// set is named as a new one would be.
+    func testAPanelOpenedBeforeAWipeMarksNothing() async throws {
+        let (database, _) = try UserModulesFixture.personal(in: self)
+        await flip(database)
+        let ref = UserModulesFixture.verse
+        let manager = HighlightManager(database: database)
+        await manager.loadHighlights(forChapters: [first], translation: "HEB1")
+        manager.selectSet("verbs")
+        let target = manager.target
+        let shown = try XCTUnwrap(manager.getHighlights(for: ref).first)
+        database.personalWrites.commit()
+        NotificationCenter.default.post(name: .personalDataWiped, object: database)
+        XCTAssertNil(manager.activeSetId)
+        await manager.pendingReload?.value
+        let before = try await HighlightStore(database: database).marks(setId: "verbs", refs: [ref])
+        for change in [
+            { _ = try manager.addHighlight(ref: ref, startChar: 3, endChar: 5, style: .highlight, color: .pink, to: target) },
+            { try manager.removeHighlight(shown, since: target.since) },
+            { try manager.updateHighlight(shown, newSc: 1, newEc: 2, since: target.since) },
+        ] {
+            XCTAssertThrowsError(try change()) {
+                XCTAssertEqual($0 as? PersonalWriteEnded, .wiped)
+                XCTAssertNil(HighlightPanelModel.saveErrorMessage($0))
+                manager.report($0)
+            }
+        }
+        XCTAssertNil(manager.writeFailure)
+        await manager.writeTail?.value
+        let after = try await HighlightStore(database: database).marks(setId: "verbs", refs: [ref])
+        XCTAssertEqual(after[ref]?.map(\.sc), before[ref]?.map(\.sc))
+    }
+
+    func testAMarkRefusedWhileAWipeIsUnfinishedIsNotDrawn() async throws {
+        let (database, _) = try UserModulesFixture.personal(in: self)
+        let ref = UserModulesFixture.verse
+        let manager = HighlightManager(database: database)
+        await manager.loadHighlights(forChapters: [first], translation: "HEB1")
+        manager.selectSet("verbs")
+        let before = manager.getHighlights(for: ref).map(\.sc)
+        database.personalWrites.leaveUnfinished()
+        XCTAssertThrowsError(try manager.addHighlight(ref: ref, startChar: 3, endChar: 5, style: .highlight,
+                                                      color: .pink, to: manager.target)) {
+            XCTAssertEqual(HighlightPanelModel.saveErrorMessage($0),
+                           "Couldn’t save the highlight. \(PersonalWriteEnded.unfinished.localizedDescription)")
+            manager.report($0)
+        }
+        XCTAssertEqual(manager.writeFailure, PersonalWriteEnded.unfinished.localizedDescription)
+        XCTAssertEqual(manager.getHighlights(for: ref).map(\.sc), before)
+    }
+
     private func flip(_ database: ModuleDatabase) async {
         await LibraryConversion(database: database, phone: database.phone,
                                 support: database.documentsURL.appendingPathComponent("Support"),

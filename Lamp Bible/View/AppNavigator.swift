@@ -1,3 +1,4 @@
+import Combine
 import LampCore
 import LampModuleKit
 import SwiftUI
@@ -118,6 +119,23 @@ final class AppNavigator {
 
     init(aiEnabled: @escaping @MainActor () -> Bool = { AIFeatures.shared.isEnabled }) {
         self.aiEnabled = aiEnabled
+        wiped = NotificationCenter.default.publisher(for: .personalDataWiped).sink { [weak self] _ in
+            MainActor.assumeIsolated { self?.closeWritings() }
+        }
+    }
+
+    @ObservationIgnored private var wiped: AnyCancellable?
+
+    /// A wipe took every writing. Those open close with no question; what's
+    /// open over or under them stays, Settings among it.
+    private func closeWritings() {
+        writingLoad?.cancel()
+        path.removeAll { if case .writing = $0 { true } else { false } }
+        for sheet in sheets {
+            guard case .writing = sheet.item else { continue }
+            sheets.removeAll { $0.id == sheet.id }
+            sheet.onClose()
+        }
     }
 
     func redirectDisabledChats() {

@@ -69,7 +69,7 @@ enum WritingDocuments {
     @MainActor
     static func save(
         _ text: String, writingID: String, name: String, opened: WritingDocumentContents?,
-        store: WritingStore = .shared
+        store: WritingStore = .shared, since: Int
     ) async throws -> WritingDocumentContents? {
         let files = OpenFiles.Hold(writing: writingID)
         defer { files.end() }
@@ -78,6 +78,8 @@ enum WritingDocuments {
             WritingReviewTexts.shared.remember(source.text, for: writingID, document: name)
         }
         let known = WritingReviewTexts.shared.known(for: writingID, document: name)
+        let write = try await store.database.personalWrites.entry(since: since)
+        defer { write.end() }
         let (written, carried) = try await Task.detached(priority: .userInitiated) {
             // Written and carried as one, under the lock a pass takes a
             // download in under: a body sync put in between would have its
@@ -109,14 +111,16 @@ enum WritingDocuments {
     @MainActor
     static func saveRestored(
         _ restored: String, writingID: String, name: String, opened: WritingDocumentContents,
-        plan: LampWritingReview.RestorePlan, base: String, known: [String], store: WritingStore = .shared
+        plan: LampWritingReview.RestorePlan, base: String, known: [String], store: WritingStore = .shared, since: Int
     ) async throws -> WritingDocumentContents? {
         let files = OpenFiles.Hold(writing: writingID)
         defer { files.end() }
+        let write = try await store.database.personalWrites.entry(since: since)
+        defer { write.end() }
         let written = try await Task.detached(priority: .userInitiated) {
             try writeRestored(
                 restored, writingID: writingID, name: name, opened: opened,
-                plan: plan, base: base, known: known, store: store
+                plan: plan, base: base, known: known, store: store, in: write
             ).map(WritingDocumentContents.init)
         }.value
         if written != nil {
@@ -131,7 +135,8 @@ enum WritingDocuments {
     /// The plain view also reports the error to the writer.
     fileprivate static func writeRestored(
         _ restored: String, writingID: String, name: String, opened: WritingDocumentContents,
-        plan: LampWritingReview.RestorePlan, base: String, known: [String], store: WritingStore
+        plan: LampWritingReview.RestorePlan, base: String, known: [String], store: WritingStore,
+        in write: PersonalWriteDoor.Entry
     ) throws -> Data? {
         let reviews = store.database.roots.reviewStore
         return try LibrarySyncPass.documentChanges.withLock {
@@ -161,10 +166,12 @@ enum WritingDocuments {
     @MainActor
     static func saveAsCopy(
         _ text: String, writingID: String, of name: String, source: LampWritingDocumentText,
-        store: WritingStore = .shared
+        store: WritingStore = .shared, since: Int
     ) async throws -> String {
         let files = OpenFiles.Hold(writing: writingID)
         defer { files.end() }
+        let write = try await store.database.personalWrites.entry(since: since)
+        defer { write.end() }
         let device = LibrarySyncPass.deviceName
         return try await Task.detached(priority: .userInitiated) {
             let documents = store.database.roots.documentStore
@@ -187,10 +194,12 @@ enum WritingDocuments {
     /// is returned.
     @MainActor
     static func delete(
-        writingID: String, name: String, seen: Data, store: WritingStore = .shared
+        writingID: String, name: String, seen: Data, store: WritingStore = .shared, since: Int
     ) async throws -> String? {
         let files = OpenFiles.Hold(writing: writingID)
         defer { files.end() }
+        let write = try await store.database.personalWrites.entry(since: since)
+        defer { write.end() }
         let source = libraryEndpoint(for: store.manager.getStorage())?.librarySource
         let device = LibrarySyncPass.deviceName
         let kept = try await Task.detached(priority: .userInitiated) {
@@ -226,6 +235,9 @@ struct WritingFilesSheet: View {
     /// The writing's reading size, which a file is read at too.
     let fontSize: CGFloat
     var store: WritingStore = .shared
+    /// What this device had ended before the writing was read. Everything
+    /// saved from here gives it.
+    let since: Int
     @Environment(\.dismiss) private var dismiss
     @State private var files: [WritingFile] = []
     @State private var loaded = false
@@ -283,7 +295,7 @@ struct WritingFilesSheet: View {
                     }
                     if canEdit {
                         Button {
-                            editing = WritingDocumentEditing(writingID: writingID, file: nil)
+                            editing = WritingDocumentEditing(writingID: writingID, file: nil, since: since)
                         } label: {
                             Label("Add File", systemImage: "doc.badge.plus")
                         }
@@ -312,7 +324,8 @@ struct WritingFilesSheet: View {
                         canEdit: canEdit,
                         showsMarks: showsMarks,
                         fontSize: fontSize,
-                        store: store
+                        store: store,
+                        since: since
                     )
                 } else {
                     WritingFileView(
@@ -323,13 +336,19 @@ struct WritingFilesSheet: View {
                         showsMarks: showsMarks,
                         fontSize: fontSize,
                         store: store,
-                        onEdit: { editing = WritingDocumentEditing(writingID: writingID, file: $0) },
+                        since: since,
+                        onEdit: { editing = WritingDocumentEditing(writingID: writingID, file: $0, since: since) },
                         onDelete: { deleting = $0 }
                     )
                 }
             }
         }
         .task { await reload() }
+        .onReceive(NotificationCenter.default.publisher(for: .personalDataWiped)) { _ in
+            editing = nil
+            files = []
+            dismiss()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .writingDocumentsDidChange)) { _ in
             Task { await reload() }
         }
@@ -435,10 +454,11 @@ struct WritingFilesSheet: View {
         do {
             // A copy sync brought in since it was shown is kept.
             if let kept = try await WritingDocuments.delete(
-                writingID: writingID, name: document.name, seen: document.data, store: store
+                writingID: writingID, name: document.name, seen: document.data, store: store, since: since
             ) {
                 notice = "It changed on another device meanwhile, so that version is kept as \(kept)."
             }
+        } catch PersonalWriteEnded.wiped {
         } catch {
             notice = error.localizedDescription
         }
@@ -518,7 +538,7 @@ struct WritingDocumentPage: View {
     @State private var held: WritingDocumentContents?
     private var opened: Data? { held?.bytes }
     private var storedText: String? { held?.decoded?.text }
-    private var editable: Bool { held?.editable(canEdit: canEdit) == true }
+    private var editable: Bool { ended == nil && held?.editable(canEdit: canEdit) == true }
     /// The editor's own Markdown for the copy it holds, untouched.
     @State private var baseline: String?
     @State private var editing = false
@@ -548,10 +568,15 @@ struct WritingDocumentPage: View {
     /// A restore written but not recorded (its record couldn't be saved):
     /// recorded with the first save that writes its text.
     @State private var unrecordedRestore: (plan: LampWritingReview.RestorePlan, base: String, restored: String, known: [String])?
+    /// What this device had ended before the file was read.
+    private let since: Int
+    /// Refused at the door. Nothing here is saved again, and the page can
+    /// be left with its text unsaved.
+    @State private var ended: PersonalWriteEnded?
 
     init(
         writingID: String, name: String, file: WritingFile?, canEdit: Bool, showsMarks: Bool, fontSize: CGFloat,
-        store: WritingStore = .shared
+        store: WritingStore = .shared, since: Int
     ) {
         self.writingID = writingID
         self.name = name
@@ -560,6 +585,7 @@ struct WritingDocumentPage: View {
         self.showsMarks = showsMarks
         self.fontSize = fontSize
         self.store = store
+        self.since = since
         _review = StateObject(wrappedValue: WritingReviewSession(store: store))
         // Taken from the file as it's opened: set here, not on appearing,
         // since the page isn't there to appear until they are.
@@ -672,8 +698,9 @@ struct WritingDocumentPage: View {
             }
         }
         .task(id: editable ? marksShown : nil) {
-            await review.follow(writingID: writingID, document: name, text: text, isShown: marksShown, hasMarks: editable)
+            await review.follow(writingID: writingID, document: name, text: text, isShown: marksShown, hasMarks: editable, since: since)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .personalDataWiped)) { _ in letGo() }
         .onAppear { SwipeBack.holds += 1 }
         .onDisappear { SwipeBack.holds = max(0, SwipeBack.holds - 1) }
         .confirmationDialog("Delete \(name)?", isPresented: $confirmingDelete, titleVisibility: .visible) {
@@ -815,7 +842,7 @@ struct WritingDocumentPage: View {
             defer { saving = false }
             let stored = try? await WritingDocuments.saveRestored(
                 restored, writingID: writingID, name: name, opened: from,
-                plan: plan, base: base, known: known, store: store
+                plan: plan, base: base, known: known, store: store, since: since
             )
             if let stored {
                 held = stored
@@ -863,12 +890,24 @@ struct WritingDocumentPage: View {
         guard editable, !keeping, let opened = held, !changedMeanwhile, restoreBase == nil else { return }
         // One at a time: the next waits, and saves what's there then.
         guard !saving else { return scheduleSave() }
+        // Through the door before `saving`, which others inside wait on.
+        let door = store.database.personalWrites
+        let write: PersonalWriteDoor.Entry
+        do { write = try await door.entry(since: since) } catch { return refused(error) }
+        await door.run(as: write) { await save(over: opened) }
+    }
+
+    private func save(over opened: WritingDocumentContents) async {
+        guard editable, !keeping, held?.bytes == opened.bytes, !changedMeanwhile, restoreBase == nil, !saving
+        else { return scheduleSave() }
         let writing = text
         guard isEdit(writing) else { return }
         saving = true
         defer { saving = false }
         do {
-            if let stored = try await WritingDocuments.save(writing, writingID: writingID, name: name, opened: opened, store: store) {
+            if let stored = try await WritingDocuments.save(
+                writing, writingID: writingID, name: name, opened: opened, store: store, since: since
+            ) {
                 held = stored
                 baseline = writing
                 // Saved here while Delete was being asked: still what was seen.
@@ -885,8 +924,35 @@ struct WritingDocumentPage: View {
         }
     }
 
+    /// Not a failure: nothing to try again, and the page can be left.
+    private func refused(_ error: Error) {
+        guard let why = error as? PersonalWriteEnded else {
+            problem = error.localizedDescription
+            return
+        }
+        guard ended == nil else { return }
+        ended = why
+        saveTask?.cancel()
+        editing = false
+        if why == .unfinished { problem = "\(why.localizedDescription) Copy your text before leaving." }
+    }
+
+    /// A wipe took the file.
+    private func letGo() {
+        ended = .wiped
+        saveTask?.cancel()
+        editing = false
+        editingSource = nil
+        unrecordedRestore = nil
+        nextIncoming = nil
+        held = nil
+        baseline = nil
+        text = ""
+        dismiss()
+    }
+
     /// Everything typed, reported or not, saved now. True where nothing's
-    /// left unsaved.
+    /// left unsaved, or nothing can be.
     @discardableResult
     private func saveEverything() async -> Bool {
         saveTask?.cancel()
@@ -895,7 +961,7 @@ struct WritingDocumentPage: View {
         while saving || restoreBase != nil { try? await Task.sleep(for: .milliseconds(50)) }
         guard edited || isEdit(text) else { return true }
         await save()
-        return !isEdit(text)
+        return ended != nil || !isEdit(text)
     }
 
     /// Saves everything typed, then goes back to the files; a save refused
@@ -938,6 +1004,9 @@ struct WritingDocumentPage: View {
         let name = name
         let files = OpenFiles.Hold(writing: writingID)
         defer { files.end() }
+        // Part of the save that wrote the text.
+        guard let write = store.database.personalWrites.handOn() else { return }
+        defer { write.end() }
         _ = await Task.detached(priority: .userInitiated) { [store] in
             try? store.database.roots.reviewStore.update(writingID: writingID, document: name) {
                 $0.restoringWording(pending.plan, from: pending.base, to: pending.restored, carryingFrom: pending.known)
@@ -954,7 +1023,7 @@ struct WritingDocumentPage: View {
         guard let stored = await WritingDocuments.load(writingID: writingID, store: store).first(where: { $0.id == name }) else { return }
         guard stored.contents.decoded != nil else { return await incoming(stored.contents) }
         guard editable else { return }
-        editingSource = WritingDocumentEditing(writingID: writingID, file: stored)
+        editingSource = WritingDocumentEditing(writingID: writingID, file: stored, since: since)
     }
 
     /// A copy stored elsewhere: taken in, or, with typing here unsaved, the
@@ -976,6 +1045,7 @@ struct WritingDocumentPage: View {
     }
 
     private func takeIncoming(_ stored: WritingDocumentContents) async {
+        guard ended != .wiped else { return }
         while restoreBase != nil || saving { try? await Task.sleep(for: .milliseconds(50)) }
         guard stored.bytes != opened else { return }
         guard let coordinator, editable else {
@@ -1040,13 +1110,13 @@ struct WritingDocumentPage: View {
         coordinator?.setMode(DevotionalViewMode.read.rawValue)
         if let live = await pageText() { text = live }
         do {
-            _ = try await WritingDocuments.saveAsCopy(text, writingID: writingID, of: name, source: source, store: store)
+            _ = try await WritingDocuments.saveAsCopy(text, writingID: writingID, of: name, source: source, store: store, since: since)
             await store.manager.scheduleLibraryPass()
             NotificationCenter.default.post(name: .writingDocumentsDidChange, object: nil)
             if file == nil { return dismiss() }
             await takeStored()
         } catch {
-            problem = error.localizedDescription
+            refused(error)
         }
     }
 
@@ -1060,11 +1130,12 @@ struct WritingDocumentPage: View {
         guard let opened = deleteSeen ?? opened else { return }
         do {
             // A copy sync brought in while this one was open is kept.
-            if let kept = try await WritingDocuments.delete(writingID: writingID, name: name, seen: opened, store: store) {
+            if let kept = try await WritingDocuments.delete(writingID: writingID, name: name, seen: opened, store: store, since: since) {
                 problem = "It changed on another device while open, so that version is kept as \(kept)."
             }
             NotificationCenter.default.post(name: .writingDocumentsDidChange, object: nil)
             dismiss()
+        } catch PersonalWriteEnded.wiped {
         } catch {
             problem = error.localizedDescription
         }
@@ -1128,6 +1199,8 @@ struct WritingFileView: View {
     let showsMarks: Bool
     let fontSize: CGFloat
     var store: WritingStore = .shared
+    /// What this device had ended before the file was read.
+    let since: Int
     let onEdit: (WritingFile) -> Void
     let onDelete: (WritingDocument) -> Void
     @Environment(\.dismiss) private var dismiss
@@ -1330,11 +1403,19 @@ struct WritingFileView: View {
         working = true
         let files = OpenFiles.Hold(writing: writingID)
         Task {
-            defer { files.end() }
+            defer {
+                files.end()
+                working = false
+            }
+            let write: PersonalWriteDoor.Entry
+            do { write = try await store.database.personalWrites.entry(since: since) } catch {
+                // The mark is still there; nothing says it was read.
+                return
+            }
+            defer { write.end() }
             await Task.detached(priority: .userInitiated) { [store] in
                 _ = try? store.database.roots.reviewStore.update(writingID: writingID, document: name) { edit($0, known) }
             }.value
-            working = false
             WritingReviewMarks.marksChanged(store.manager)
             // The list's counts read again too.
             NotificationCenter.default.post(name: .writingReviewsDidChange, object: nil)
@@ -1361,6 +1442,12 @@ struct WritingFileView: View {
         defer { working = false }
         let files = OpenFiles.Hold(writing: writingID)
         defer { files.end() }
+        let write: PersonalWriteDoor.Entry
+        do { write = try await store.database.personalWrites.entry(since: since) } catch {
+            if error as? PersonalWriteEnded != .wiped { refusal = error.localizedDescription }
+            return
+        }
+        defer { write.end() }
         let outcome: Result<String, RestoreRefused> = await Task.detached(priority: .userInitiated) { [store] in
             let reviews = store.database.roots.reviewStore
             guard let review = try? reviews.review(writingID: writingID, document: name) else {
@@ -1376,7 +1463,7 @@ struct WritingFileView: View {
             do {
                 guard try WritingDocuments.writeRestored(
                     restored, writingID: writingID, name: name, opened: opened,
-                    plan: plan, base: text, known: known, store: store
+                    plan: plan, base: text, known: known, store: store, in: write
                 ) != nil else { return .failure(.with(WritingRestoreRefusal.moved)) }
                 return .success(restored)
             } catch {
@@ -1773,11 +1860,14 @@ struct WritingDocumentEditing: Identifiable {
     let file: WritingFile?
     var document: WritingDocument? { file?.document }
     var source: LampWritingDocumentText? { file?.contents.decoded }
+    /// What this device had ended before the file, or its writing, was read.
+    let since: Int
 
-    init?(writingID: String, file: WritingFile?) {
+    init?(writingID: String, file: WritingFile?, since: Int) {
         guard file == nil || file?.contents.decoded != nil else { return nil }
         self.writingID = writingID
         self.file = file
+        self.since = since
     }
 }
 
@@ -1859,6 +1949,11 @@ struct WritingDocumentEditor: View {
             }
         }
         .interactiveDismissDisabled(isEdited)
+        .onReceive(NotificationCenter.default.publisher(for: .personalDataWiped)) { _ in
+            text = ""
+            changedMeanwhile = false
+            dismiss()
+        }
         .onAppear { text = editing.source?.text ?? "" }
         .onChange(of: current?.document.data) { _, _ in
             guard !isNew, let current, current.contents.decoded == nil else { return }
@@ -1889,7 +1984,8 @@ struct WritingDocumentEditor: View {
         defer { working = false }
         do {
             if try await WritingDocuments.save(
-                text, writingID: editing.writingID, name: fileName, opened: editing.file?.contents, store: store
+                text, writingID: editing.writingID, name: fileName, opened: editing.file?.contents, store: store,
+                since: editing.since
             ) != nil {
                 onChange()
                 dismiss()
@@ -1898,8 +1994,16 @@ struct WritingDocumentEditor: View {
             } else {
                 changedMeanwhile = true
             }
-        } catch {
-            problem = error.localizedDescription
+        } catch { refused(error) }
+    }
+
+    /// A file in the store's way is a problem to say; a wipe that took this
+    /// one isn't, and one unfinished leaves only the text to copy.
+    private func refused(_ error: Error) {
+        switch error as? PersonalWriteEnded {
+        case .wiped: dismiss()
+        case .unfinished: problem = "\(error.localizedDescription) Copy your text before leaving."
+        case nil: problem = error.localizedDescription
         }
     }
 
@@ -1909,14 +2013,13 @@ struct WritingDocumentEditor: View {
         defer { working = false }
         do {
             _ = try await WritingDocuments.saveAsCopy(
-                text, writingID: editing.writingID, of: document.name, source: source, store: store
+                text, writingID: editing.writingID, of: document.name, source: source, store: store,
+                since: editing.since
             )
             await store.manager.scheduleLibraryPass()
             onChange()
             dismiss()
-        } catch {
-            problem = error.localizedDescription
-        }
+        } catch { refused(error) }
     }
 
     private func delete() async {
@@ -1926,13 +2029,16 @@ struct WritingDocumentEditor: View {
         do {
             // A copy sync brought in while this one was open is kept.
             if let kept = try await WritingDocuments.delete(
-                writingID: editing.writingID, name: document.name, seen: document.data, store: store
+                writingID: editing.writingID, name: document.name, seen: document.data, store: store,
+                since: editing.since
             ) {
                 onChange()
                 problem = "It changed on another device while open, so that version is kept as \(kept)."
                 return
             }
             onChange()
+            dismiss()
+        } catch PersonalWriteEnded.wiped {
             dismiss()
         } catch {
             problem = error.localizedDescription

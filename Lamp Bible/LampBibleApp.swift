@@ -905,10 +905,11 @@ struct StudyUITestLibrary {
         }
 
         let writings = WritingStore.shared
-        try await writings.ensureMyWriting()
+        let since = store.personalWrites.count
+        try await writings.ensureMyWriting(since: since)
         let writing = Devotional(meta: DevotionalMeta(title: "In the garden"),
                                  markdownContent: "God planted a garden in Eden.")
-        try await writings.saveNew(writing, moduleId: WritingCollection.id, publishing: false)
+        try await writings.saveNew(writing, moduleId: WritingCollection.id, publishing: false, since: since)
 
         let marks = ProcessInfo.processInfo.environment["LAMP_TEST_MARKS"]
         if marks == "empty" { return }
@@ -917,15 +918,17 @@ struct StudyUITestLibrary {
         let base = try await notes.chapter(scope, creatingMyNotes: true)
         let link = "[Read about Eden](lampbible://dictionary?module=places&entry=eden)"
         if marks == "both" {
-            try await notes.saveChapter([.verse(1, content: link)], base: base, in: scope)
+            try await notes.saveChapter([.verse(1, content: link)], base: base, in: scope, since: since)
             let highlights = HighlightStore(database: store)
-            let set = try await highlights.makeSet(name: "Creation", description: nil, translationId: "BSB")
+            let set = try await highlights.makeSet(name: "Creation", description: nil, translationId: "BSB", since: since)
             let mark = HighlightEntry(setId: set.id, ref: 1_001_003, sc: 0, ec: 12)
-            if try highlights.writeHere(.add(mark)) == nil {
-                try await highlights.writeLibrary(.add(mark))
+            let write = try await store.personalWrites.entry(since: since)
+            defer { write.end() }
+            if try highlights.writeHere(.add(mark), in: write) == nil {
+                try await highlights.writeLibrary(.add(mark), in: write)
             }
         } else {
-            try await notes.saveChapter([.general(content: link)], base: base, in: scope)
+            try await notes.saveChapter([.general(content: link)], base: base, in: scope, since: since)
         }
     }
 }

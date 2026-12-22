@@ -8,6 +8,7 @@
 // A verse preview still draws text or nothing when its passage can't be
 // read, as in ToolPanelView, ReadingsView and ReaderView.
 
+import Combine
 import SwiftUI
 import LampCore
 import GRDB
@@ -100,6 +101,16 @@ struct SearchHistoryEntry: Codable, Equatable {
 /// Manages search state to persist across navigation
 class SearchStateManager: ObservableObject {
     static let shared = SearchStateManager()
+    private var wiped: AnyCancellable?
+
+    init() {
+        // Kept while Search is closed, words and all.
+        wiped = NotificationCenter.default.publisher(for: .personalDataWiped).sink { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.moduleSearchResults.removeAll { [.notes, .devotional, .highlights].contains($0.moduleType) }
+            }
+        }
+    }
 
     // Bible search state
     @Published var bibleSearchText: String = ""
@@ -962,6 +973,12 @@ struct SearchView: View {
                 }
             }
             // Otherwise, previous results are already preserved in stateManager
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .personalDataWiped)) { _ in
+            selectedNote = nil
+            selectedDevotional = nil
+            // One under way may have read what went.
+            if searchScope == .modules, stateManager.moduleResultsVisible { submitSearch() }
         }
         .onDisappear {
             searchTask?.cancel()

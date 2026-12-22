@@ -17,12 +17,15 @@ struct HighlightThemeEditorSheet: View {
     let color: HighlightColor
     let style: HighlightStyle
     let existingTheme: HighlightTheme?
-    let onSave: (HighlightTheme) -> Void
+    /// The theme, and what this device had ended as the sheet opened.
+    let onSave: (HighlightTheme, Int) -> Void
+    @State private var since = HighlightManager.shared.since
 
     @State private var name: String = ""
     @State private var themeDescription: String = ""
 
-    init(setId: String, color: HighlightColor, style: HighlightStyle, existingTheme: HighlightTheme? = nil, onSave: @escaping (HighlightTheme) -> Void) {
+    init(setId: String, color: HighlightColor, style: HighlightStyle, existingTheme: HighlightTheme? = nil,
+         onSave: @escaping (HighlightTheme, Int) -> Void) {
         self.setId = setId
         self.color = color
         self.style = style
@@ -90,6 +93,7 @@ struct HighlightThemeEditorSheet: View {
                 }
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .personalDataWiped)) { _ in dismiss() }
     }
 
     private func saveTheme() {
@@ -100,13 +104,13 @@ struct HighlightThemeEditorSheet: View {
             name: name.trimmingCharacters(in: .whitespaces),
             description: themeDescription.trimmingCharacters(in: .whitespaces).isEmpty ? nil : themeDescription.trimmingCharacters(in: .whitespaces)
         )
-        onSave(theme)
+        onSave(theme, since)
         dismiss()
     }
 
     private func deleteTheme() {
         if let existing = existingTheme {
-            HighlightManager.shared.changeTheme(existing, removing: true)
+            HighlightManager.shared.changeTheme(existing, removing: true, since: since)
         }
         dismiss()
     }
@@ -118,7 +122,9 @@ struct HighlightThemeEditorSheet: View {
 struct HighlightThemesListView: View {
     let set: HighlightSet
 
+    @Environment(\.dismiss) private var dismiss
     @ObservedObject private var manager = HighlightManager.shared
+    @State private var since = HighlightManager.shared.since
     private var themes: [HighlightTheme] { manager.themes(for: set.id) }
     @State private var showingAddTheme = false
     @State private var selectedColorForNew: HighlightColor = .yellow
@@ -166,6 +172,7 @@ struct HighlightThemesListView: View {
                 }
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .personalDataWiped)) { _ in dismiss() }
         .sheet(isPresented: $showingAddTheme) {
             AddThemeSheet(setId: set.id) { theme in
                 saveTheme(theme)
@@ -177,19 +184,19 @@ struct HighlightThemesListView: View {
                 color: theme.highlightColor,
                 style: theme.highlightStyle,
                 existingTheme: theme
-            ) { updatedTheme in
+            ) { updatedTheme, _ in
                 saveTheme(updatedTheme)
             }
         }
     }
 
     private func saveTheme(_ theme: HighlightTheme) {
-        manager.changeTheme(theme)
+        manager.changeTheme(theme, since: since)
     }
 
     private func deleteThemes(at offsets: IndexSet) {
         let shown = themes
-        for index in offsets { manager.changeTheme(shown[index], removing: true) }
+        for index in offsets { manager.changeTheme(shown[index], removing: true, since: since) }
     }
 }
 

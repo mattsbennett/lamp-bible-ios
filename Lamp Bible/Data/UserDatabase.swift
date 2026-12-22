@@ -1067,6 +1067,12 @@ class UserDatabase {
 
         let previous: SyncSettings
         var phase = Phase.asked
+
+        /// Written by a build that knows more phases than this one. There was
+        /// a wipe, and how far it got can't be told.
+        struct UnknownPhase: LocalizedError {
+            var errorDescription: String? { "A newer version of Lamp Bible started it." }
+        }
     }
 
     func backendTransition() throws -> BackendTransition? {
@@ -1076,7 +1082,7 @@ class UserDatabase {
             guard let stored = try String.fetchOne(db, sql: "SELECT phase FROM sync_backend_transition WHERE id = 1")
             else { return BackendTransition(previous: previous) }
             guard let phase = BackendTransition.Phase(rawValue: stored) else {
-                throw DatabaseError(message: "Unknown provider switch phase")
+                throw BackendTransition.UnknownPhase()
             }
             return BackendTransition(previous: previous, phase: phase)
         }

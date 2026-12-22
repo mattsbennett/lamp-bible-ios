@@ -32,6 +32,9 @@ final class ModuleDocument: @unchecked Sendable {
     let id: String
     let type: ModuleType
     let body: Body
+    /// What this device had ended before the file was read. One read before
+    /// a wipe isn't taken in after it.
+    let since: Int
     /// The temporary folder holding the unpacked database.
     private let folder: URL?
 
@@ -39,11 +42,12 @@ final class ModuleDocument: @unchecked Sendable {
     /// plan's 6 GiB (its D4).
     static let maximumExpandedBytes: Int64 = 6 << 30
 
-    init(source: URL, id: String, type: ModuleType, body: Body, folder: URL?) {
+    init(source: URL, id: String, type: ModuleType, body: Body, folder: URL?, since: Int) {
         self.source = source
         self.id = id
         self.type = type
         self.body = body
+        self.since = since
         self.folder = folder
     }
 
@@ -257,6 +261,34 @@ class ModuleSyncManager: ObservableObject {
         }
     }
 
+    /// What this device had ended as the conflicts on screen were read.
+    @MainActor private var conflictsRead = 0
+
+    /// A wipe took both copies of every one.
+    @MainActor func forgetConflicts() {
+        conflictModuleId = nil
+        devotionalConflictModuleId = nil
+        pendingConflicts = []
+        pendingDevotionalConflicts = []
+    }
+
+    /// A choice goes through the door before it joins the line: a file being
+    /// taken in is inside already, and waits in line for the list.
+    @MainActor private func enqueueChoice(_ work: @escaping @MainActor (Result<Void, Error>) async throws -> Void) {
+        let door = database.personalWrites
+        switch door.enter(since: conflictsRead) {
+        case .enter(let entry): enqueueConflictWork { try await door.run(as: entry) { try await work(.success(())) } }
+        case .refused(let why): enqueueConflictWork { try await work(.failure(why)) }
+        case .wait:
+            Task { [since = conflictsRead] in
+                do {
+                    let entry = try await door.entry(since: since)
+                    enqueueConflictWork { try await door.run(as: entry) { try await work(.success(())) } }
+                } catch { enqueueConflictWork { try await work(.failure(error)) } }
+            }
+        }
+    }
+
     // Serialize reads with choices, including the very first read. Otherwise
     // an older list can land after a newer one and undo a resolution on screen.
     @MainActor @discardableResult
@@ -282,15 +314,19 @@ class ModuleSyncManager: ObservableObject {
     @concurrent nonisolated private func loadConflicts() async throws {
         // Publish each successful read even when the other kind is unreadable.
         // Report the error after updating the lists, retaining the failed list.
+        let since = database.personalWrites.count
         let notes: Result<(moduleId: String, conflicts: [NoteConflict])?, Error>
         do {
-            notes = .success(try await notesStore.conflicts(droppingSettled: dropsSettledConflicts))
+            notes = .success(try await notesStore.conflicts(droppingSettled: dropsSettledConflicts, since: since))
         } catch { notes = .failure(error) }
         let devotionals: Result<(moduleId: String, conflicts: [DevotionalConflict])?, Error>
         do {
-            devotionals = .success(try await writingStore.conflicts(droppingSettled: dropsSettledConflicts))
+            devotionals = .success(try await writingStore.conflicts(droppingSettled: dropsSettledConflicts, since: since))
         } catch { devotionals = .failure(error) }
         await MainActor.run {
+            // Read before a wipe that has since committed: it empties both.
+            guard since == database.personalWrites.count else { return }
+            conflictsRead = since
             if case .success(let list) = notes {
                 self.conflictModuleId = list?.moduleId
                 // Resolve All has already taken the remaining choices off screen.
@@ -357,7 +393,10 @@ class ModuleSyncManager: ObservableObject {
     ///
     /// Throws `ModuleDocumentError.notAModule` for a `.lamp` that isn't a
     /// module's (a shared writing, which is JSON or a ZIP).
-    @concurrent nonisolated static func readDocument(at url: URL) async throws -> ModuleDocument {
+    @concurrent nonisolated static func readDocument(
+        at url: URL, for database: ModuleDatabase = .shared
+    ) async throws -> ModuleDocument {
+        let since = database.personalWrites.count
         let accessing = url.startAccessingSecurityScopedResource()
         defer { if accessing { url.stopAccessingSecurityScopedResource() } }
 
@@ -385,7 +424,8 @@ class ModuleSyncManager: ObservableObject {
                     )
                 }
                 return ModuleDocument(
-                    source: url, id: descriptor.id, type: .book, body: .bookJSON(snapshot: snapshot), folder: folder
+                    source: url, id: descriptor.id, type: .book, body: .bookJSON(snapshot: snapshot), folder: folder,
+                    since: since
                 )
             }
 
@@ -408,7 +448,7 @@ class ModuleSyncManager: ObservableObject {
                     snapshot: snapshot, databaseURL: databaseURL,
                     digest: try LampSyncContentRevision.digest(forFileAt: snapshot), inspected: inspected
                 ),
-                folder: folder
+                folder: folder, since: since
             )
         } catch {
             try? FileManager.default.removeItem(at: folder)
@@ -2294,10 +2334,15 @@ class ModuleSyncManager: ObservableObject {
         resolving[module, default: []].insert(key)
         pendingConflicts.remove(at: index)
 
-        enqueueConflictWork { [self] in
+        let since = conflictsRead
+        enqueueChoice { [self] door in
             var last: Bool?
             do {
-                last = try await notesStore.resolve(conflict, in: moduleId, keeping: resolution)
+                try door.get()
+                last = try await notesStore.resolve(conflict, in: moduleId, keeping: resolution, since: since)
+            } catch PersonalWriteEnded.wiped {
+                resolving[module] = nil
+                return
             } catch {
                 print("[NoteSync] Failed to resolve conflict: \(error)")
             }
@@ -2440,15 +2485,20 @@ class ModuleSyncManager: ObservableObject {
         resolvingWritings[module, default: []].insert(key)
         pendingDevotionalConflicts.remove(at: index)
 
-        enqueueConflictWork { [self] in
+        let since = conflictsRead
+        enqueueChoice { [self] door in
             var last: Bool?
             var refusal: String?
             do {
+                try door.get()
                 // Resolve All hides queued choices before writing any of them.
                 let lastShown = pendingDevotionalConflicts.isEmpty && resolvingWritings[module]?.count == 1
                 last = try await writingStore.resolve(
-                    conflict, in: moduleId, keeping: resolution, lastShown: lastShown
+                    conflict, in: moduleId, keeping: resolution, lastShown: lastShown, since: since
                 )
+            } catch PersonalWriteEnded.wiped {
+                resolvingWritings[module] = nil
+                return
             } catch {
                 if conflict.libraryID != nil { refusal = error.localizedDescription }
                 print("[DevotionalSync] Failed to resolve conflict: \(error)")
@@ -2598,6 +2648,7 @@ class ModuleSyncManager: ObservableObject {
         defer { database.conversionGate.endEdit(document.type) }
         // The document's own folder, which it removes when it is let go.
         let folder = snapshot.deletingLastPathComponent()
+        let since = document.since
         let fileName = "\(document.id).lamp"
         let fileInfo = ModuleFileInfo(
             id: document.id,
@@ -2614,13 +2665,17 @@ class ModuleSyncManager: ObservableObject {
         }
         let carried: CarriedMediaImport
         if [.notes, .devotional].contains(document.type), database.isClaimed(document.type) {
-            carried = try await installAndAdopt(id: document.id, kind: document.type, install)
+            carried = try await installAndAdopt(id: document.id, kind: document.type, since: since, install)
+        } else if PersonalConversionPreflight.kinds.contains(document.type) {
+            carried = try await database.personalWrites.write(since: since) { try await install() }
         } else {
             carried = try await install()
         }
 
         guard database.isAppDatabase else { return carried.report }
         if let endpoint = libraryEndpoint(for: await getStorage()), await LibrarySyncPass.isInUse(at: endpoint) {
+            // Sent from here, not by a pass: a wipe since took what it says.
+            if PersonalConversionPreflight.kinds.contains(document.type) { try database.personalWrites.check(since: since) }
             try await publishImportedFile(type: document.type, moduleId: document.id, fileName: fileName, to: endpoint) {
                 let published = try Self.libraryCopy(of: snapshot, carried: carried, in: folder)
                 return try Data(contentsOf: published, options: .mappedIfSafe)
@@ -2635,13 +2690,17 @@ class ModuleSyncManager: ObservableObject {
 
     // Keep a pass from seeing the dated hand pick before it becomes editable.
     @MainActor private func installAndAdopt(
-        id: String, kind: ModuleType, _ install: () async throws -> CarriedMediaImport
+        id: String, kind: ModuleType, since: Int, _ install: () async throws -> CarriedMediaImport
     ) async throws -> CarriedMediaImport {
-        try await LibrarySyncPass.withPassGate(self, waiting: true, schedule: {
+        // The one write that waits for the gate, which a wipe holds while it
+        // waits for the door. Holding it keeps a wipe off, so it only asks.
+        assert(!database.personalWrites.isInside, "An import inside the door is waiting for the pass gate")
+        return try await LibrarySyncPass.withPassGate(self, waiting: true, schedule: {
             if database.isAppDatabase, let endpoint = libraryEndpoint(for: getStorage()) {
                 LibrarySyncPass.schedule(on: endpoint, after: 0)
             }
         }) {
+            try database.personalWrites.check(since: since)
             let path = try LampExactID(LampSyncFolderLayout.modulePath(kind: .init(kind), moduleID: id))
             let snapshot = try await database.notesOutsidePass(importing: path, kind: kind)
             let carried = try await install()

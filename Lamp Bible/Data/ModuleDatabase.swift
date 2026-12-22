@@ -508,6 +508,8 @@ class ModuleDatabase {
     /// their Unicode form are two writings to SQLite.
     private let writingsDeletedHere = OSAllocatedUnfairLock(initialState: [LampExactID: Int]())
     let writingChanges = WritingChangeLine()
+    /// The way in for every write of notes, writing and highlights outside a pass.
+    let personalWrites = PersonalWriteDoor()
 
     func wasDeletedHere(_ id: String, over second: Int) -> Bool {
         writingsDeletedHere.withLock { $0[LampExactID(id)].map { second <= $0 } ?? false }

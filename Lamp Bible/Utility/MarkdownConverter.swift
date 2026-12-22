@@ -109,8 +109,9 @@ struct MarkdownConverter {
 
     /// Import notes from markdown into a module
     /// Delegates to NotesImportExportManager for full footnote support
-    static func importNotesFromMarkdown(_ markdown: String, moduleId: String, store: NotesStore) async throws -> Int {
-        return try await NotesImportExportManager(store: store).importNotesFromMarkdownString(markdown, moduleId: moduleId)
+    static func importNotesFromMarkdown(_ markdown: String, moduleId: String, store: NotesStore, since: Int) async throws -> Int {
+        return try await NotesImportExportManager(store: store)
+            .importNotesFromMarkdownString(markdown, moduleId: moduleId, since: since)
     }
 
     // MARK: - Devotionals Export
@@ -174,7 +175,7 @@ struct MarkdownConverter {
 
     /// Import devotionals from markdown into a module
     @concurrent nonisolated static func importDevotionalsFromMarkdown(
-        _ markdown: String, moduleId: String, store: WritingStore
+        _ markdown: String, moduleId: String, store: WritingStore, since: Int
     ) async throws -> Int {
         let drafts = try LampPersonalMarkdownParser.devotionals(
             from: markdown, filename: "Writing"
@@ -215,7 +216,7 @@ struct MarkdownConverter {
                 },
                 markdownContent: body
             )
-            try await store.saveNew(devotional, moduleId: moduleId, publishing: false)
+            try await store.saveNew(devotional, moduleId: moduleId, publishing: false, since: since)
         }
         try await store.publish(moduleId: moduleId)
         return drafts.count

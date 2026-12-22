@@ -92,6 +92,8 @@ struct ContentView: View {
     @State private var selectedWritingModule: String?
     @State private var devotionalImportPreview: LampFilePreview?
     @State private var stagedDevotionalURL: URL?
+    /// What this device had ended before that file was read.
+    @State private var stagedSince = 0
     @State private var devotionalModules: [Module] = []
     @State private var showingDevotionalImport = false
     /// A finished import, said without an alert to dismiss.
@@ -119,7 +121,9 @@ struct ContentView: View {
                 }
                 Button("Discard") { unstored.remove(edit) }
             } message: { edit in
-                Text("“\(edit.writing.meta.title)” can no longer be edited in this module. You can still copy your text.")
+                Text(ModuleDatabase.shared.personalWrites.isUnfinished
+                    ? "Lamp hasn’t finished clearing this device, so your changes to “\(edit.writing.meta.title)” can’t be saved. You can still copy your text."
+                    : "“\(edit.writing.meta.title)” can no longer be edited in this module. You can still copy your text.")
             }
             // A writing put back with no writing view of it showing, which
             // would say so itself.
@@ -127,6 +131,14 @@ struct ContentView: View {
                 guard let id = note.userInfo?["id"] as? String, let title = note.userInfo?["title"] as? String,
                       DevotionalView.openWritings[LampExactID(id)] == nil else { return }
                 importToast = note.userInfo?["notice"] as? LampToast ?? DevotionalView.putBackNotice(title)
+            }
+            // Asked for by the person, so nothing's said or offered. Each
+            // window lets go of its own; the navigator closes its writings.
+            .onReceive(NotificationCenter.default.publisher(for: .personalDataWiped)) { _ in
+                unstored.forget()
+                dropFolderImport = nil
+                selectedWritingModule = nil
+                showingDevotionalImport = false
             }
             .onChange(of: deepLinkManager.moduleFileDelivery, initial: true) { _, _ in
                 Task { await drainImports() }
@@ -210,6 +222,7 @@ struct ContentView: View {
                                 if WritingImporter.isComplete(result) { WritingDropFolder.reviewed(pending) }
                                 let summary = WritingImporter.summary(of: result)
                                 importToast = LampToast(title: summary.title, message: summary.message)
+                            } catch PersonalWriteEnded.wiped {
                             } catch {
                                 importAlertMessage = "Import failed: \(error.localizedDescription)"
                                 showingImportAlert = true
@@ -296,6 +309,7 @@ struct ContentView: View {
             return .imported(await ModuleSyncManager.shared.existingModuleName(of: document), type: document.type.displayName, media: media)
         } catch ModuleDocumentError.notAModule {
             do {
+                let since = ModuleDatabase.shared.personalWrites.count
                 let preview = try DevotionalSharingManager.shared.previewFile(url)
                 guard preview.devotionalCount > 0 else { return .failed("Could not read .lamp file.") }
                 // Stage while access is held. Only this copy outlives the read.
@@ -303,6 +317,7 @@ struct ContentView: View {
                 let staged = try DevotionalSharingManager.shared.stageForImport(url)
                 devotionalImportPreview = preview
                 stagedDevotionalURL = staged
+                stagedSince = since
                 // A different sheet may have opened while loading destinations.
                 showingDevotionalImport = !anotherPresentation
                 return .writingShown
@@ -412,7 +427,8 @@ struct ContentView: View {
 
     @concurrent nonisolated private static func writingDestinations() async throws -> [Module] {
         do {
-            try await WritingStore.shared.ensureMyWriting()
+            let since = ModuleDatabase.shared.personalWrites.count
+            do { try await WritingStore.shared.ensureMyWriting(since: since) } catch is PersonalWriteEnded {}
             return try await WritingStore.shared.modules()
         } catch {
             if WritingStore.shared.usesLibrary { throw error }
@@ -428,14 +444,17 @@ struct ContentView: View {
         stagedDevotionalURL = nil
         selectedWritingModule = nil
         devotionalImportPreview = nil
+        let since = stagedSince
 
         Task {
             if let selection {
                 let id = selection.isEmpty ? defaultDevotionalModuleId : selection
                 let name = devotionalModules.first(where: { LampExactID.same($0.id, id) })?.name
                 do {
-                    let imported = try await DevotionalSharingManager.shared.importAndSave(staged, moduleId: id)
+                    let imported = try await DevotionalSharingManager.shared.importAndSave(staged, moduleId: id, since: since)
                     deepLinkManager.moduleImports.writingDismissed(imported: imported.count, into: name)
+                } catch PersonalWriteEnded.wiped {
+                    deepLinkManager.moduleImports.writingDismissed()
                 } catch {
                     deepLinkManager.moduleImports.writingDismissed(failure: error.localizedDescription)
                 }

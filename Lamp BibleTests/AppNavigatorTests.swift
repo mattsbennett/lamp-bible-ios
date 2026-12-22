@@ -358,6 +358,23 @@ final class AppNavigatorTests: XCTestCase {
         XCTAssertEqual(revision, 2)
     }
 
+    /// Two windows, each with a writing open in its own way.
+    func testAWipeClosesTheWritingsInEveryWindow() {
+        let linked = LinkedWriting(devotional: Devotional(meta: .init(id: "a", title: "Dawn")), moduleId: "test")
+        let first = AppNavigator(), second = AppNavigator()
+        first.open(.writing(.init(linked: linked)))
+        second.open(.settingsPage(.modules))
+        var closed = 0
+        second.present(.writing(linked)) { closed += 1 }
+        XCTAssertNotNil(second.presented)
+        let settings = second.path
+        NotificationCenter.default.post(name: .personalDataWiped, object: nil)
+        XCTAssertFalse(first.path.contains { if case .writing = $0 { true } else { false } })
+        XCTAssertNil(second.presented)
+        XCTAssertEqual(closed, 1)
+        XCTAssertEqual(second.path, settings, "Settings, where it was asked for")
+    }
+
     func testContinueKeepsTheCurrentWritingOnlyForTheSameExactID() {
         func writing(_ id: String) -> AppNavigator.Screen {
             let piece = Devotional(meta: .init(id: id, title: "Writing", created: 1, lastModified: 1))

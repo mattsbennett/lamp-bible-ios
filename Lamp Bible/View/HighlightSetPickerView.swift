@@ -88,11 +88,13 @@ struct HighlightSetPickerView: View {
     }
 
     private func deleteSet(_ set: HighlightSet) {
+        let since = highlightManager.since
         Task {
             do {
-                try await highlightManager.deleteHighlightSet(id: set.id)
+                try await highlightManager.deleteHighlightSet(id: set.id, since: since)
             } catch {
                 print("[HighlightSetPicker] Error deleting set: \(error)")
+                highlightManager.report(error)
             }
         }
     }
@@ -196,6 +198,8 @@ struct NewHighlightSetSheet: View {
     @State private var description: String = ""
     @State private var errorMessage: String?
     @State private var creation: Task<Void, Never>?
+    /// What this device had ended as the sheet opened.
+    @State private var since = HighlightManager.shared.since
 
     var body: some View {
         NavigationView {
@@ -214,6 +218,7 @@ struct NewHighlightSetSheet: View {
             }
             .disabled(creation != nil)
             .onDisappear { creation?.cancel() }
+            .onReceive(NotificationCenter.default.publisher(for: .personalDataWiped)) { _ in dismiss() }
             .navigationTitle("New Highlight Set")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -240,8 +245,10 @@ struct NewHighlightSetSheet: View {
         do {
             _ = try await highlightManager.createHighlightSet(
                 name: name.isEmpty ? nil : name,
-                description: description.isEmpty ? nil : description
+                description: description.isEmpty ? nil : description, since: since
             )
+            dismiss()
+        } catch PersonalWriteEnded.wiped {
             dismiss()
         } catch {
             guard !Task.isCancelled else { return }

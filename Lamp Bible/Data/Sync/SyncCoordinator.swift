@@ -400,11 +400,14 @@ class SyncCoordinator: ObservableObject {
                 }
             }
             checkedLegacyJournal = true
+            // From launch too, before anything here can be saved.
+            if pending?.phase == .erasing { database.personalWrites.leaveUnfinished() }
             guard let pending else {
                 // An earlier build cleared its journal before removing these.
                 do { try Self.settle(Self.writingFolders(in: database), restoring: false) } catch {
                     throw WipeUnfinished(underlying: error, erased: true)
                 }
+                reopenDoor()
                 return nil
             }
             guard pending.phase == .asked else {
@@ -415,12 +418,31 @@ class SyncCoordinator: ObservableObject {
             try await Task.detached { [userDatabase] in
                 try userDatabase.clearPendingBackendTransition(restoring: true)
             }.value
+            reopenDoor()
             return pending.previous
+        } catch is UserDatabase.BackendTransition.UnknownPhase {
+            // It says there was a wipe. One that can't be read at all says
+            // nothing, and the door stays as it is.
+            Logger().error("Unknown provider switch phase: nothing personal can be saved")
+            database.personalWrites.leaveUnfinished()
+            throw await stopSync(nil, error: WipeUnfinished(
+                underlying: UserDatabase.BackendTransition.UnknownPhase(), erased: false
+            ))
         } catch {
+            if pending == nil, !(error is WipeUnfinished) {
+                Logger().error("""
+                    Provider switch journal not read, so saves go on (\(PhoneLibrary.errorCase(error), privacy: .public))
+                    """)
+            }
             // A persisted target is never usable until recovery succeeds
             // (`pendingMarkerSuspendsNewBackend`).
             throw await stopSync(pending, error: error)
         }
+    }
+
+    /// Recovery found nothing left to erase. A wipe under way opens its own.
+    private func reopenDoor() {
+        if database.personalWrites.isUnfinished { database.personalWrites.reopen() }
     }
 
     private func savedSettings() async -> SyncSettings? {
@@ -473,17 +495,16 @@ class SyncCoordinator: ObservableObject {
     }
 
     static func wipePersonalData(
-        in database: ModuleDatabase, manager: ModuleSyncManager,
+        in database: ModuleDatabase, manager: ModuleSyncManager, patience: Duration = .seconds(30),
         schedule: () -> Void, hook: (ModuleDatabase.WipeStep) async throws -> Void = { _ in }
     ) async throws {
         try await LibrarySyncPass.withPassGate(manager, waiting: true, schedule: schedule) {
             // The gate holds off passes and the move for the whole wipe,
-            // undone or not. It does not hold off an editor's saves.
+            // undone or not, and the door everything else that writes here.
+            let door = database.personalWrites
+            try await door.close(patience: patience)
             let folders = Self.writingFolders(in: database)
             var moved: [WritingFolder] = []
-            // A mark's queued save can make its file again after its writing
-            // is gone. Let it finish before moving either folder.
-            await WritingReviewMarks.work.drained()
             do {
                 for folder in folders where FileManager.default.fileExists(atPath: folder.live.path) {
                     // Recovery has removed or put back every earlier one, so
@@ -492,16 +513,22 @@ class SyncCoordinator: ObservableObject {
                     moved.append(folder)
                 }
                 try await database.wipeAllSyncableData(hook: hook) {
+                    commitWipe(of: database, manager: manager)
                     try Self.settle(folders, restoring: false)
                 }
             } catch {
                 // Report what stopped the wipe. The journal still says what
                 // to put back if this can't.
                 let phase = try? await Task.detached { try database.userDatabase.backendTransition()?.phase }.value
-                if phase == .asked {
+                switch phase {
+                case .asked:
                     do { try Self.settle(moved, restoring: true) } catch {
                         Logger().error("Writing files stay set aside (\(PhoneLibrary.errorCase(error), privacy: .public))")
                     }
+                    door.reopen()
+                // Committed, and open again.
+                case .erased: break
+                case .erasing, nil: door.leaveUnfinished()
                 }
                 throw error
             }
@@ -517,21 +544,39 @@ class SyncCoordinator: ObservableObject {
         try await LibrarySyncPass.withPassGate(manager, waiting: true, schedule: {
             Task { await manager.scheduleLibraryPass() }
         }) {
-            // As in `wipePersonalData`, an editor can still save here, and
-            // from `erasing` what it saves is erased with the rest.
             let folders = Self.writingFolders(in: database)
             if phase == .erasing {
-                await WritingReviewMarks.work.drained()
-                // Files saved since the wipe stopped, whose rows go now.
+                // Shut already, but for a write that was inside as it shut.
+                database.personalWrites.leaveUnfinished()
+                try await database.personalWrites.close()
+                // Files an earlier build saved since the wipe stopped, whose
+                // rows go now.
                 for folder in folders where FileManager.default.fileExists(atPath: folder.live.path) {
                     try FileManager.default.removeItem(at: folder.live)
                 }
             }
             try await database.wipeAllSyncableData(from: phase, hook: hook) {
+                // From `erased`, what's here now was saved since.
+                if phase == .erasing { commitWipe(of: database, manager: manager) }
                 try Self.settle(folders, restoring: false)
             }
         }
         await reloadConflicts(manager)
+    }
+
+    /// The erase is done and the journal says so. One turn on the main actor,
+    /// which waits for nothing: no tap falls between the new count and a
+    /// screen still showing what went.
+    private static func commitWipe(of database: ModuleDatabase, manager: ModuleSyncManager) {
+        database.personalWrites.commit()
+        manager.forgetConflicts()
+        NotificationCenter.default.post(name: .personalDataWiped, object: database)
+        // What only lists them reads again.
+        database.personalMarksDidChange()
+        guard database.isAppDatabase else { return }
+        NotificationCenter.default.post(name: .libraryModulesDidChange, object: nil, userInfo: [
+            LibraryModulesChange.typesKey: Set([ModuleType.notes, .devotional, .highlights])
+        ])
     }
 
     /// The conflicts on screen went with the wipe. It has committed, so a
@@ -1015,14 +1060,15 @@ class SyncCoordinator: ObservableObject {
 /// A wipe past its commit that couldn't finish. Sync stays off until it has.
 struct WipeUnfinished: LocalizedError {
     let underlying: Error
-    /// Whether what's added now is kept. Until the erase is known to have
-    /// finished, it's repeated, along with anything added since.
+    /// Whether anything can be added now. Until the erase is known to have
+    /// finished it's repeated, so nothing is let in for it to take.
     let erased: Bool
 
     var errorDescription: String? {
-        "Lamp couldn’t finish clearing this device (\(underlying.localizedDescription)), so sync is off. "
+        // The reason is a sentence of its own, inside this one.
+        "Lamp couldn’t finish clearing this device (\(underlying.localizedDescription.trimmingCharacters(in: CharacterSet(charactersIn: ".")))), so sync is off. "
             + (erased ? "What you add now is kept. "
-                : "Don’t add notes, writing or highlights until it has finished: they would be erased too. ")
+                : "You can’t add notes, writing or highlights until it has finished. ")
             + "Lamp tries again each time you open the app or Settings."
     }
 }

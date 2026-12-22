@@ -176,7 +176,7 @@ struct NotesImportExportManager {
         LampPersonalMarkdownWriter.noteHeading(reference: sv, endReference: ev)
     }
 
-    @concurrent nonisolated func importNotesFromMarkdownString(_ content: String, moduleId: String) async throws -> Int {
+    @concurrent nonisolated func importNotesFromMarkdownString(_ content: String, moduleId: String, since: Int) async throws -> Int {
         let books = try parsedMarkdownBooks(content: content, filename: "import")
         for book in books {
             var notes: [NotesStore.Imported] = []
@@ -202,7 +202,7 @@ struct NotesImportExportManager {
                     ))
                 }
             }
-            _ = try await store.importNotes(notes, into: moduleId, named: book.meta.name ?? "My Notes")
+            _ = try await store.importNotes(notes, into: moduleId, named: book.meta.name ?? "My Notes", since: since)
         }
         // The import summary counts headings even when an introduction
         // has no body to save.

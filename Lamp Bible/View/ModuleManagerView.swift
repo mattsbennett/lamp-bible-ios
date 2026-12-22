@@ -369,6 +369,9 @@ struct ModuleLibrarySnapshot {
     var bundledQuizzes: [QuizModule] = []
     var userQuizzes: [QuizModule] = []
     var missing: [String: MissingModule] = [:]
+    /// What this device had ended before it was read. What's asked of a row
+    /// gives it.
+    var since = 0
 
     /// The list and the outgoing batch walk the same sections in the same order.
     func sections(type: ModuleType? = nil, source: ModuleSource = .all) -> [ModuleListSection] {
@@ -506,6 +509,8 @@ struct ModuleDeletion: Sendable {
         for target in targets {
             do {
                 try await delete(target)
+            } catch PersonalWriteEnded.wiped {
+                // Gone already, with everything else.
             } catch {
                 failures.append("Couldn't delete “\(target.name)”: \(error.localizedDescription)")
             }
@@ -515,11 +520,11 @@ struct ModuleDeletion: Sendable {
 
     /// Shared by the row menus and the selection. The caller reloads once
     /// after the last target. Only the storage lookup needs the main actor.
-    fileprivate func perform() async throws {
+    fileprivate func perform(since count: Int) async throws {
         let sync = ModuleSyncManager.shared
         let storage = await sync.getStorage()
         let source = type == .highlights ? await LibrarySyncPass.activeSource(for: storage) : nil
-        try await perform(in: .shared, source: source, removedID: { moduleID, stamp in
+        try await perform(in: .shared, source: source, since: count, removedID: { moduleID, stamp in
             await sync.removeFromLibrary(type: type, moduleId: moduleID, storage: storage, removalStamp: stamp)
         })
     }
@@ -530,11 +535,15 @@ struct ModuleDeletion: Sendable {
         LampExactID.same(translations.held(stored), moduleID)
     }
 
-    func perform(in database: ModuleDatabase, removed: () async -> Void) async throws {
-        try await perform(in: database, removedID: { _, _ in await removed() })
-    }
-
-    func perform(in database: ModuleDatabase, source: String? = nil, removedID: (String, Int64?) async -> Void) async throws {
+    func perform(
+        in database: ModuleDatabase, source: String? = nil, since count: Int,
+        removedID: (String, Int64?) async -> Void
+    ) async throws {
+        // A set goes through the door in its store. What a deletion asks of
+        // the server comes after, outside it.
+        let write = [.notes, .devotional].contains(type)
+            ? try await database.personalWrites.entry(since: count) : nil
+        defer { write?.end() }
         try database.conversionGate.beginEdit(type)
         defer { database.conversionGate.endEdit(type) }
         switch type {
@@ -563,12 +572,12 @@ struct ModuleDeletion: Sendable {
             let paths: [String]
             if let librarySetID {
                 // Use the current names even if the list predates a fold.
-                guard let deleted = try await store.deleteSet(id: librarySetID, source: source) else {
+                guard let deleted = try await store.deleteSet(id: librarySetID, source: source, since: count) else {
                     throw ModuleSyncError.moduleNotFound(librarySetID)
                 }
                 paths = deleted.moduleIDs
             } else {
-                paths = try await store.deleteModule(id: moduleID, source: source)
+                paths = try await store.deleteModule(id: moduleID, source: source, since: count)
             }
             for id in paths { await removedID(id, nil) }
             return
@@ -592,6 +601,7 @@ struct ModuleDeletion: Sendable {
                 throw error
             }
             database.finishModuleDeletion(moduleID, succeeded: true)
+            write?.end()
             await removedID(moduleID, stamp)
             if type == .notes { await database.refreshNotesList() }
             else { await database.refreshWritingList() }
@@ -614,6 +624,7 @@ struct ModuleDeletion: Sendable {
             }
             removed = true
         }
+        write?.end()
         await removedID(moduleID, nil)
     }
 }
@@ -772,6 +783,14 @@ struct ModuleManagerView: View {
             .onReceive(DeepLinkManager.shared.moduleImportsFinished) {
                 Task { await loadModules() }
             }
+            // What these were filled in from is gone; the list is read again.
+            .onReceive(NotificationCenter.default.publisher(for: .personalDataWiped)) { _ in
+                moduleToEdit = nil
+                showingCreateModule = false
+                showingImportSheet = false
+                pendingMarkdownContent = ""
+                Task { await loadModules() }
+            }
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase == .active {
                     // Refresh modules when app becomes active (catches external imports)
@@ -836,8 +855,9 @@ struct ModuleManagerView: View {
                     },
                     onImportMarkdown: { moduleId, moduleType, content in
                         pendingMarkdownContent = content
+                        let since = library.since
                         Task {
-                            await importMarkdownToModule(moduleId: moduleId, type: moduleType)
+                            await importMarkdownToModule(moduleId: moduleId, type: moduleType, since: since)
                         }
                     },
                     onImportComplete: {
@@ -901,8 +921,9 @@ struct ModuleManagerView: View {
             .sheet(isPresented: $showingCreateModule) {
                 CreateModuleView(
                     onCreate: { newModule in
+                        let since = library.since
                         Task {
-                            await createModule(newModule)
+                            await createModule(newModule, since: since)
                         }
                     },
                     onCreateHighlightSet: { _ in
@@ -1004,6 +1025,7 @@ struct ModuleManagerView: View {
                 } catch {
                     url.stopAccessingSecurityScopedResource()
                     print("[ModuleManagerView] Failed to import .lamp module: \(error)")
+                    if error as? PersonalWriteEnded == .wiped { return }
                     alertMessage = "Failed to import module: \(error.localizedDescription)"
                     showingAlert = true
                 }
@@ -1086,6 +1108,7 @@ struct ModuleManagerView: View {
                 let name = await syncManager.existingModuleName(of: document)
                 await loadModules()
                 announceImport(name: name, type: document.type, replaced: true, media: media)
+            } catch PersonalWriteEnded.wiped {
             } catch {
                 alertMessage = "Failed to import module: \(error.localizedDescription)"
                 showingAlert = true
@@ -1268,7 +1291,8 @@ struct ModuleManagerView: View {
         .dictionaryBrowseSheet($selectedDictionary)
         .sheet(item: $moduleToEdit) { edit in
             ModuleEditSheet(module: edit.module) { updatedModule in
-                Task { await saveModuleMetadata(updatedModule, librarySetID: edit.librarySetID) }
+                let since = library.since
+                Task { await saveModuleMetadata(updatedModule, librarySetID: edit.librarySetID, since: since) }
             }
         }
     }
@@ -1392,12 +1416,14 @@ struct ModuleManagerView: View {
         if library.modules.isEmpty { isLoading = true }
 
         let database = self.database
+        let since = database.personalWrites.count
         let missing = SyncCoordinator.shared.missingModules
         let missingIDs = SyncCoordinator.shared.missingModuleIDs
         let storage = SyncCoordinator.shared.activeStorage
         libraryRead?.cancel()
         let read = Task.detached(priority: .userInitiated) {
             var snapshot = await Self.readLibrary(database: database)
+            snapshot.since = since
             snapshot.missing = MissingModule.index(missing, moduleIDs: missingIDs, storage: storage)
             return snapshot
         }
@@ -1697,9 +1723,10 @@ struct ModuleManagerView: View {
         libraryRead?.cancel()
         loadGeneration &+= 1  // Discard any read started before the deletion.
         let selectionID = selection?.id
+        let since = library.since
         Task {
             let failures = await Task.detached(priority: .userInitiated) {
-                await ModuleDeletion.run(targets) { try await $0.perform() }
+                await ModuleDeletion.run(targets) { try await $0.perform(since: since) }
             }.value
 
             // After a failure the rows that stay stay checked, to try again.
@@ -1719,50 +1746,61 @@ struct ModuleManagerView: View {
     }
 
     private func resetModule(_ module: Module) async {
+        let since = library.since
         do {
             // Every entry goes, each as its own deletion; the module stays.
             if module.type == .devotional {
                 let store = WritingStore(database: database, manager: syncManager)
-                try await store.reset(moduleId: module.id)
-                try await store.publish(moduleId: module.id)
+                try await database.personalWrites.write(since: since) {
+                    try await store.reset(moduleId: module.id, since: since)
+                    try await store.publish(moduleId: module.id)
+                }
             } else if module.type == .notes {
                 let store = NotesStore(database: database, manager: syncManager)
-                try await store.reset(moduleId: module.id)
-                try await store.publish(moduleId: module.id)
+                try await database.personalWrites.write(since: since) {
+                    try await store.reset(moduleId: module.id, since: since)
+                    try await store.publish(moduleId: module.id)
+                }
             }
 
             await loadModules()
             alertMessage = "Module reset successfully"
             showingAlert = true
+        } catch PersonalWriteEnded.wiped {
         } catch {
             alertMessage = "Failed to reset: \(error.localizedDescription)"
             showingAlert = true
         }
     }
 
-    private func saveModuleMetadata(_ module: Module, librarySetID: String?) async {
+    private func saveModuleMetadata(_ module: Module, librarySetID: String?, since: Int) async {
         do {
             print("[ModuleManager] Saving module metadata: id=\(module.id), name=\(module.name), description=\(module.description ?? "nil")")
 
             if module.type == .highlights {
                 let store = HighlightStore(database: database)
-                try await store.rename(module, librarySetID: librarySetID)
+                try await store.rename(module, librarySetID: librarySetID, since: since)
                 try await store.sync(moduleID: module.id, using: syncManager)
             } else if module.type == .devotional {
                 let store = WritingStore(database: database, manager: syncManager)
-                try await store.updateModule(module)
-                try await store.publish(moduleId: module.id)
+                try await database.personalWrites.write(since: since) {
+                    try await store.updateModule(module, since: since)
+                    try await store.publish(moduleId: module.id)
+                }
             } else if module.type == .notes, database.isClaimed(.notes) {
-                try await database.updateNotesModule(module)
+                try await database.updateNotesModule(module, since: since)
                 await syncManager.scheduleLibraryPass()
             } else {
                 let database = self.database
-                try await Task.detached { try database.saveModule(module) }.value
-                try await syncManager.exportModule(id: module.id)
+                try await database.personalWrites.write(since: since) {
+                    try await Task.detached { try database.saveModule(module) }.value
+                    try await syncManager.exportModule(id: module.id)
+                }
             }
 
             await loadModules()
             print("[ModuleManager] Module metadata saved successfully")
+        } catch PersonalWriteEnded.wiped {
         } catch {
             print("[ModuleManager] Failed to save module metadata: \(error)")
             alertMessage = "Failed to save: \(error.localizedDescription)"
@@ -1770,23 +1808,28 @@ struct ModuleManagerView: View {
         }
     }
 
-    private func createModule(_ module: Module) async {
+    private func createModule(_ module: Module, since: Int) async {
         do {
             if module.type == .devotional {
                 let store = WritingStore(database: database, manager: syncManager)
-                let created = try await store.createModule(module)
-                try await store.publish(moduleId: created)
+                try await database.personalWrites.write(since: since) {
+                    let created = try await store.createModule(module, since: since)
+                    try await store.publish(moduleId: created)
+                }
             } else if module.type == .notes, database.isClaimed(.notes) {
-                try await database.createNotesModule(module)
+                try await database.createNotesModule(module, since: since)
                 await syncManager.scheduleLibraryPass()
             } else {
-                try await database.insertModule(module)
-                try await syncManager.exportModule(id: module.id)
+                try await database.personalWrites.write(since: since) {
+                    try await database.insertModule(module)
+                    try await syncManager.exportModule(id: module.id)
+                }
             }
 
             await loadModules()
             alertMessage = "Created module: \(module.name)"
             showingAlert = true
+        } catch PersonalWriteEnded.wiped {
         } catch {
             alertMessage = "Failed to create module: \(error.localizedDescription)"
             showingAlert = true
@@ -1795,19 +1838,23 @@ struct ModuleManagerView: View {
 
     // MARK: - Markdown Import/Export
 
-    private func importMarkdownToModule(moduleId: String, type: ModuleType) async {
+    private func importMarkdownToModule(moduleId: String, type: ModuleType, since: Int) async {
         do {
             let count: Int
             switch type {
             case .notes:
                 let store = NotesStore(database: database, manager: syncManager)
-                count = try await MarkdownConverter.importNotesFromMarkdown(
-                    pendingMarkdownContent, moduleId: moduleId, store: store
-                )
-                try await store.publish(moduleId: moduleId)
+                count = try await database.personalWrites.write(since: since) {
+                    let count = try await MarkdownConverter.importNotesFromMarkdown(
+                        pendingMarkdownContent, moduleId: moduleId, store: store, since: since
+                    )
+                    try await store.publish(moduleId: moduleId)
+                    return count
+                }
             case .devotional:
                 count = try await MarkdownConverter.importDevotionalsFromMarkdown(
-                    pendingMarkdownContent, moduleId: moduleId, store: WritingStore(database: database, manager: syncManager)
+                    pendingMarkdownContent, moduleId: moduleId, store: WritingStore(database: database, manager: syncManager),
+                    since: since
                 )
             default:
                 alertMessage = "Markdown import not supported for this module type"
@@ -1818,6 +1865,7 @@ struct ModuleManagerView: View {
             await loadModules()
             alertMessage = "Imported \(count) entries"
             showingAlert = true
+        } catch PersonalWriteEnded.wiped {
         } catch {
             alertMessage = "Import failed: \(error.localizedDescription)"
             showingAlert = true
@@ -2664,6 +2712,8 @@ struct MarkdownImportModuleSelectorView: View {
     let markdownContent: String
     let modules: [Module]
     var onImport: ((String, ModuleType) -> Void)?
+    /// What this device had ended as the sheet opened.
+    @State private var since = ModuleDatabase.shared.personalWrites.count
 
     @Environment(\.dismiss) private var dismiss
     @State private var selectedModuleId: String = ""
@@ -2772,13 +2822,13 @@ struct MarkdownImportModuleSelectorView: View {
             do {
                 if module.type == .devotional {
                     let store = WritingStore(database: database, manager: .shared)
-                    let createdID = try await store.createModule(module)
+                    let createdID = try await store.createModule(module, since: since)
                     onImport?(createdID, newModuleType)
                 } else if module.type == .notes, database.isClaimed(.notes) {
-                    let createdID = try await database.createNotesModule(module)
+                    let createdID = try await database.createNotesModule(module, since: since)
                     onImport?(createdID, newModuleType)
                 } else {
-                    try await database.insertModule(module)
+                    _ = try await database.personalWrites.write(since: since) { try await database.insertModule(module) }
                     onImport?(module.id, newModuleType)
                 }
             } catch {
@@ -3221,6 +3271,8 @@ struct DictionaryModuleRow: View {
 struct CreateModuleView: View {
     var onCreate: ((Module) -> Void)?
     var onCreateHighlightSet: ((HighlightSet) -> Void)?
+    /// What this device had ended as the sheet opened.
+    @State private var since = ModuleDatabase.shared.personalWrites.count
 
     @Environment(\.dismiss) private var dismiss
     @State private var moduleName: String = ""
@@ -3390,13 +3442,15 @@ struct CreateModuleView: View {
             if request.type == .highlights {
                 let set = try await HighlightManager.shared.createHighlightSet(
                     name: request.name, description: request.description.isEmpty ? nil : request.description,
-                    translationId: selectedTranslationId
+                    translationId: selectedTranslationId, since: since
                 )
                 onCreateHighlightSet?(set)
             } else {
                 let module = try await request.checkedModule(database: .shared) { draft }
                 onCreate?(module)
             }
+            dismiss()
+        } catch PersonalWriteEnded.wiped {
             dismiss()
         } catch {
             guard !Task.isCancelled else { return }

@@ -57,7 +57,8 @@ struct WritingStore {
         return folder
     }
 
-    func ensureMediaFolder(writingId: String, moduleId: String) throws {
+    // The files' writers are given the write they are part of.
+    func ensureMediaFolder(writingId: String, moduleId: String, in write: PersonalWriteDoor.Entry) throws {
         let folder = try mediaFolder(writingId: writingId, moduleId: moduleId)
         if !FileManager.default.fileExists(atPath: folder.path) {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -75,11 +76,15 @@ struct WritingStore {
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
-    func saveImage(_ image: UIImage, id: String, writingId: String, moduleId: String) throws -> DevotionalMediaReference {
+    func saveImage(
+        _ image: UIImage, id: String, writingId: String, moduleId: String, in write: PersonalWriteDoor.Entry
+    ) throws -> DevotionalMediaReference {
         try media.saveImage(image, id: id, into: mediaFolder(writingId: writingId, moduleId: moduleId))
     }
 
-    func saveAudio(from url: URL, id: String, writingId: String, moduleId: String) throws -> DevotionalMediaStorage.SavedAudio {
+    func saveAudio(
+        from url: URL, id: String, writingId: String, moduleId: String, in write: PersonalWriteDoor.Entry
+    ) throws -> DevotionalMediaStorage.SavedAudio {
         try media.saveAudio(from: url, id: id, into: mediaFolder(writingId: writingId, moduleId: moduleId))
     }
 
@@ -106,7 +111,7 @@ struct WritingStore {
 
     /// Keeping edits may bypass the held save when the newer copy is
     /// already known. Bring over the original's pictures before changing IDs.
-    func sourceFolder(for draft: Devotional, moduleId: String) throws -> URL {
+    func sourceFolder(for draft: Devotional, moduleId: String, in write: PersonalWriteDoor.Entry) throws -> URL {
         let folder = try mediaFolder(writingId: draft.id, moduleId: moduleId)
         if usesLibrary {
             try copyEarlierMedia(Self.libraryWriting(draft, moduleId: moduleId, moduleName: moduleId), moduleId: moduleId)
@@ -401,16 +406,21 @@ struct WritingStore {
         return categories
     }
 
-    @concurrent nonisolated func ensureMyWriting() async throws {
-        if !usesLibrary { try await manager.ensureDefaultDevotionalsModule() }
+    @concurrent nonisolated func ensureMyWriting(since count: Int) async throws {
+        if !usesLibrary {
+            try await database.personalWrites.write(since: count) { try await manager.ensureDefaultDevotionalsModule() }
+        }
         await afterRead()
     }
 
     // A claim can commit after this choice but before the old write.
     // Only the old transaction's ownership refusal retries on the library.
+    // It goes through the door before joining `writingChanges`.
     private func write<T>(
-        legacy: () async throws -> T, claimed: () async throws -> T
+        since count: Int, legacy: () async throws -> T, claimed: () async throws -> T
     ) async throws -> T {
+        let write = try await database.personalWrites.entry(since: count)
+        defer { write.end() }
         let inLibrary = usesLibrary
         try await beforeWrite()
         if !inLibrary {
@@ -432,9 +442,9 @@ struct WritingStore {
     /// A new writing or an import. A batch publishes once after its last save.
     @discardableResult
     @concurrent nonisolated func saveNew(
-        _ devotional: Devotional, moduleId: String, publishing: Bool = true
+        _ devotional: Devotional, moduleId: String, publishing: Bool = true, since count: Int
     ) async throws -> Int {
-        try await write {
+        try await write(since: count) {
             let saved = try database.saveNewDevotionalEntry(DevotionalEntry(from: devotional, moduleId: moduleId))
             if publishing { exportInBackground(moduleId) }
             return saved
@@ -450,9 +460,9 @@ struct WritingStore {
 
     /// A kept copy that changed or went away is left alone.
     @concurrent nonisolated func saveKeptCopy(
-        _ devotional: Devotional, moduleId: String, over second: Int, publishing: Bool = true
+        _ devotional: Devotional, moduleId: String, over second: Int, publishing: Bool = true, since count: Int
     ) async throws -> Int? {
-        try await write {
+        try await write(since: count) {
             let stored = try database.saveKeptCopyEntry(DevotionalEntry(from: devotional, moduleId: moduleId), over: second)
             if stored != nil, publishing { exportInBackground(moduleId) }
             return stored
@@ -468,9 +478,9 @@ struct WritingStore {
     }
 
     @concurrent nonisolated func saveHeld(
-        _ devotional: Devotional, moduleId: String, over base: Int?
+        _ devotional: Devotional, moduleId: String, over base: Int?, since count: Int
     ) async throws -> ModuleDatabase.HeldWritingSave {
-        try await write {
+        try await write(since: count) {
             let result = try database.saveHeldDevotionalEntry(DevotionalEntry(from: devotional, moduleId: moduleId), over: base)
             switch result {
             case .saved, .putBack: exportInBackground(moduleId)
@@ -511,7 +521,7 @@ struct WritingStore {
     /// Only the loss of the draft's own editable module permits a rescue.
     /// A stale editor must never turn a local removal into a new writing.
     @concurrent nonisolated func recover(
-        _ draft: Devotional, moduleId: String, over base: Int?, openedAfter deletions: Int,
+        _ draft: Devotional, moduleId: String, over base: Int?, openedAfter deletions: Int, since count: Int,
         after error: Error, stopped: @MainActor @Sendable (StopReason) async -> Void = { _ in },
         reserving reserve: @Sendable (String) async -> Bool
     ) async throws -> LampWritingRecovery? {
@@ -529,6 +539,8 @@ struct WritingStore {
             empty = true
         default: throw error
         }
+        let write = try await database.personalWrites.entry(since: count)
+        defer { write.end() }
         let result: LampWritingRecovery? = try await database.writingChanges.run {
             guard try await library.editableModule(id: missing) == nil else { throw error }
             if try await library.installedModules().contains(where: { LampExactID.same($0.id, missing) }) {
@@ -555,8 +567,8 @@ struct WritingStore {
         return result
     }
 
-    @concurrent nonisolated func delete(id: String, moduleId: String, copySavedAt: Int?) async throws {
-        try await write {
+    @concurrent nonisolated func delete(id: String, moduleId: String, copySavedAt: Int?, since count: Int) async throws {
+        try await write(since: count) {
             try database.deleteDevotionalEntry(id: id, copySavedAt: copySavedAt)
             try await exportLegacy(moduleId)
         } claimed: {
@@ -583,9 +595,9 @@ struct WritingStore {
         if deleted { await manager.scheduleLibraryPass() }
     }
 
-    @concurrent nonisolated func createModule(_ module: Module) async throws -> String {
+    @concurrent nonisolated func createModule(_ module: Module, since count: Int) async throws -> String {
         guard module.type == .devotional else { throw ModuleSyncError.moduleNotEditable(module.id) }
-        return try await write {
+        return try await write(since: count) {
             try await database.insertModule(module)
             return module.id
         } claimed: {
@@ -598,9 +610,9 @@ struct WritingStore {
         }
     }
 
-    @concurrent nonisolated func updateModule(_ module: Module) async throws {
+    @concurrent nonisolated func updateModule(_ module: Module, since count: Int) async throws {
         guard module.type == .devotional else { throw ModuleSyncError.moduleNotEditable(module.id) }
-        try await write {
+        try await write(since: count) {
             try database.saveModule(module)
         } claimed: {
             guard try await library.editableModule(id: module.id)?.kind == .devotional else {
@@ -615,20 +627,18 @@ struct WritingStore {
     }
 
     @concurrent nonisolated func publish(moduleId: String) async throws {
-        try await write {
-            try await exportLegacy(moduleId)
-        } claimed: {
-            await manager.scheduleLibraryPass()
-        }
+        let inLibrary = usesLibrary
+        try await beforeWrite()
+        if inLibrary { await manager.scheduleLibraryPass() } else { try await exportLegacy(moduleId) }
     }
 
     @concurrent nonisolated func importStore(
-        newWritingsInto moduleId: String, planned: [String: Data]? = nil
+        newWritingsInto moduleId: String, planned: [String: Data]? = nil, since count: Int
     ) async throws -> ImportStore {
         let old = usesLibrary ? nil : try PhoneWritingImportStore(
             store: self, newWritingModuleID: moduleId, planned: planned
         )
-        return ImportStore(store: self, legacy: old, destination: moduleId)
+        return ImportStore(store: self, legacy: old, destination: moduleId, since: count)
     }
 
     /// A plan or an apply owns one adapter. Core calls it serially. A
@@ -638,12 +648,16 @@ struct WritingStore {
         let legacy: PhoneWritingImportStore?
         private let claimed: any LampWritingImportStore
         private var changedLibrary = false
+        /// What this device had ended before the plan was read. Each write is
+        /// one of its own, so a long import doesn't outlast a wipe's patience.
+        private let since: Int
         // A picture goes in before the writing it's for, whose ID can be one
         // deleted before.
         private var files: [LampExactID: OpenFiles.Hold] = [:]
 
-        fileprivate init(store: WritingStore, legacy: PhoneWritingImportStore?, destination: String) {
+        fileprivate init(store: WritingStore, legacy: PhoneWritingImportStore?, destination: String, since: Int) {
             self.store = store
+            self.since = since
             self.legacy = legacy
             claimed = store.library.writingImportStore(
                 newWritingsInto: WritingStore.libraryID(destination), supportingDecks: false
@@ -701,6 +715,8 @@ struct WritingStore {
         @concurrent nonisolated func saveImportedWriting(
             _ writing: LampDevotional, expecting current: LampDevotional?
         ) async throws -> LampDevotional? {
+            let write = try await store.database.personalWrites.entry(since: since)
+            defer { write.end() }
             if let legacy, !store.usesLibrary {
                 do { return try legacy.saveImportedWriting(writing, expecting: current) }
                 catch ModuleDatabase.PersonalWriteError.claimed(.devotional) {}
@@ -712,10 +728,14 @@ struct WritingStore {
         }
 
         func recordWritingsPresent(_ ids: [String]) async throws {
+            let write = try await store.database.personalWrites.entry(since: since)
+            defer { write.end() }
             try await active.recordWritingsPresent(ids)
         }
 
         @concurrent nonisolated func deleteImportedWriting(id: String, expecting current: LampDevotional) async throws -> Bool {
+            let write = try await store.database.personalWrites.entry(since: since)
+            defer { write.end() }
             if let legacy, !store.usesLibrary {
                 do { return try legacy.deleteImportedWriting(id: id, expecting: current) }
                 catch ModuleDatabase.PersonalWriteError.claimed(.devotional) {}
@@ -732,11 +752,15 @@ struct WritingStore {
         }
 
         @concurrent nonisolated func storeImportedMedia(from url: URL, writingID: String) async throws -> String {
+            let write = try await store.database.personalWrites.entry(since: since)
+            defer { write.end() }
             if files[LampExactID(writingID)] == nil { files[LampExactID(writingID)] = .init(writing: writingID) }
             return try await active.storeImportedMedia(from: url, writingID: writingID)
         }
 
         @concurrent nonisolated func removeImportedMedia(writingID: String, filename: String) async throws {
+            let write = try await store.database.personalWrites.entry(since: since)
+            defer { write.end() }
             if try legacy?.removePendingMedia(writingID: writingID, filename: filename) == true { return }
             try await active.removeImportedMedia(writingID: writingID, filename: filename)
         }
@@ -753,8 +777,8 @@ struct WritingStore {
         }
     }
 
-    @concurrent nonisolated func reset(moduleId: String) async throws {
-        try await write {
+    @concurrent nonisolated func reset(moduleId: String, since count: Int) async throws {
+        try await write(since: count) {
             try database.resetPersonalModule(moduleId: moduleId)
         } claimed: {
             let owner = Self.libraryID(moduleId)
@@ -766,9 +790,14 @@ struct WritingStore {
         }
     }
 
+    /// Settled conflicts are dropped as the list is read, but never waited
+    /// for: a file being taken in can be waiting for the list.
     @concurrent nonisolated func conflicts(
-        droppingSettled: Bool
+        droppingSettled asked: Bool, since count: Int
     ) async throws -> (moduleId: String, conflicts: [DevotionalConflict])? {
+        let sweep = asked ? database.personalWrites.sweep(since: count) : nil
+        defer { sweep?.end() }
+        let droppingSettled = sweep != nil
         let list: (moduleId: String, conflicts: [DevotionalConflict])?
         do {
             list = usesLibrary
@@ -802,9 +831,9 @@ struct WritingStore {
     /// manager reload it instead of guessing which pair the reader saw.
     @concurrent nonisolated func resolve(
         _ conflict: DevotionalConflict, in moduleId: String, keeping choice: DevotionalConflictResolution,
-        lastShown: Bool = true
+        lastShown: Bool = true, since count: Int
     ) async throws -> Bool {
-        try await write {
+        try await write(since: count) {
             try manager.resolveOldWritingConflict(conflict, in: moduleId, keeping: choice)
         } claimed: {
             let owner = Self.libraryID(moduleId)

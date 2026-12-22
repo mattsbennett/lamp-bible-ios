@@ -22,13 +22,14 @@ enum WritingImporter {
         _ urls: [URL], sourceName: String? = nil, access: SecurityScopedAccess? = nil
     ) async throws -> PendingWritingImport {
         let name = sourceName ?? Self.sourceName(of: urls)
+        let since = WritingStore.shared.database.personalWrites.count
         let (plan, planned) = try await Task.detached(priority: .userInitiated) {
             let files = try urls.flatMap { try LampWritingImport.files(at: $0) }
-            let store = try await WritingStore.shared.importStore(newWritingsInto: WritingCollection.id)
+            let store = try await WritingStore.shared.importStore(newWritingsInto: WritingCollection.id, since: since)
             let plan = try await LampWritingImport.plan(files, in: store, workspace: LampWritingImportNoWorkspace(), comparingWithLibrary: true)
             return (plan, store.seen)
         }.value
-        return PendingWritingImport(sourceName: name, plan: plan, planned: planned, access: access)
+        return PendingWritingImport(sourceName: name, plan: plan, planned: planned, access: access, since: since)
     }
 
     /// Writes the chosen items, new writings into `moduleID`, and publishes
@@ -38,7 +39,9 @@ enum WritingImporter {
         _ pending: PendingWritingImport, selecting itemIDs: Set<String>, into moduleID: String
     ) async throws -> LampWritingImportResult {
         let plan = pending.plan
-        let store = try await WritingStore.shared.importStore(newWritingsInto: moduleID, planned: pending.planned)
+        let store = try await WritingStore.shared.importStore(
+            newWritingsInto: moduleID, planned: pending.planned, since: pending.since
+        )
         let outcome: Result<LampWritingImportResult, Error> = await Task.detached(priority: .userInitiated) {
             do {
                 return .success(try await LampWritingImport.apply(
@@ -50,6 +53,9 @@ enum WritingImporter {
         }.value
         // Held to here: the files chosen stay open until their media is in.
         withExtendedLifetime(pending.access) {}
+        // Core gives a file it couldn't write a reason of its own. A wipe
+        // isn't one: what went in before it went with the rest.
+        try WritingStore.shared.database.personalWrites.check(since: pending.since)
         // Each writing is saved as it goes, so what went in before a later
         // file failed is published too.
         await store.publishChanges()
@@ -112,6 +118,7 @@ enum WritingDropFolder {
         in folder: URL, earlierFolder: URL? = nil, defaults: UserDefaults = .standard
     ) async -> PendingWritingImport? {
         let reviewed = defaults.string(forKey: reviewedKey)
+        let since = WritingStore.shared.database.personalWrites.count
         return await Task.detached(priority: .utility) { () -> PendingWritingImport? in
             let fileManager = FileManager.default
             var folder = folder
@@ -131,11 +138,14 @@ enum WritingDropFolder {
             guard let files = try? LampWritingImport.files(at: folder), !files.isEmpty else { return nil }
             let fingerprint = Self.fingerprint(of: files) + (downloading ? "+downloading" : "")
             guard fingerprint != reviewed,
-                  let store = try? await WritingStore.shared.importStore(newWritingsInto: WritingCollection.id),
+                  let store = try? await WritingStore.shared.importStore(
+                      newWritingsInto: WritingCollection.id, since: since
+                  ),
                   let plan = try? await LampWritingImport.plan(files, in: store, workspace: LampWritingImportNoWorkspace(), comparingWithLibrary: true)
             else { return nil }
             let pending = PendingWritingImport(
-                sourceName: "Import Folder", plan: plan, planned: store.seen, dropFolderFingerprint: fingerprint
+                sourceName: "Import Folder", plan: plan, planned: store.seen, dropFolderFingerprint: fingerprint,
+                since: since
             )
             guard pending.offersAnything else {
                 if !downloading { defaults.set(fingerprint, forKey: reviewedKey) }

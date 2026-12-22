@@ -3,6 +3,7 @@
 //  Lamp Bible
 //
 
+import Combine
 import ObjectiveC
 import SwiftUI
 import UIKit
@@ -408,6 +409,16 @@ final class TipTapPagePool {
     var verseCatalog: (String) async -> String? = { await VerseCatalog.json(for: $0) }
     /// The typeface and spacing a note is typed in.
     var toolText: () -> LampToolText = { .current }
+    private var wiped: AnyCancellable?
+
+    init() {
+        wiped = NotificationCenter.default.publisher(for: .personalDataWiped).sink { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.forgetDocuments { _ in true }
+                self?.idle = [:]
+            }
+        }
+    }
 
     /// Loads a page ahead of need, so the first editor opened is warm.
     func warmUp(_ kind: TipTapPage.Kind) {

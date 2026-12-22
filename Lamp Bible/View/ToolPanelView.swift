@@ -1454,6 +1454,8 @@ struct NotesLoad {
     private(set) var scope: NotesScope?
     private(set) var isReadOnly = false
     private(set) var source: NotesStore.DraftSource?
+    /// What this device had ended before the chapter was read.
+    private(set) var since = 0
     /// Tells one load from the next, for an editor drawn from an earlier one.
     private(set) var number = 0
     var savedSections: [NoteSection] = []
@@ -1479,6 +1481,7 @@ struct NotesLoad {
             savedSections = fresh.sections
             isReadOnly = fresh.isReadOnly
             source = fresh.source
+            since = fresh.since
             scope = asked
         case .failure(let error):
             print("[Notes] Failed to load notes: \(error)")
@@ -1486,6 +1489,14 @@ struct NotesLoad {
             source = nil
             isReadOnly = false
         }
+    }
+
+    mutating func clear() {
+        number &+= 1
+        scope = nil
+        source = nil
+        isReadOnly = false
+        savedSections = []
     }
 
     static func sections(_ entries: [NoteEntry]) -> [NoteSection] {
@@ -1577,6 +1588,28 @@ final class NotesPane {
         }
     }
     private(set) var recovery: RecoveryNotice?
+
+    /// Why nothing can be written here, while a wipe is unfinished.
+    private(set) var stopped: String?
+    var isReadOnly: Bool { load.isReadOnly || stopped != nil }
+
+    func refused(_ why: PersonalWriteEnded, holdingText: Bool) {
+        guard why == .unfinished else { return }
+        stopped = PersonalWriteEnded.notice(holdingText: holdingText)
+    }
+
+    /// A wipe took the notes. What was on its way to them goes too.
+    func forget() {
+        saveTask?.cancel()
+        saveTask = nil
+        hasUnsavedNotes = false
+        pendingEditorEdits = []
+        deletionAsked = nil
+        recovery = nil
+        stopped = nil
+        sections = []
+        load.clear()
+    }
 
     private var notesPickerGeneration = 0
     private(set) var modules: [(id: String, name: String)] = []
@@ -1691,6 +1724,7 @@ final class NotesPane {
         let source: NotesStore.DraftSource?
         let section: NoteSection
         let content: String
+        let since: Int
     }
     private(set) var pendingEditorEdits: [PendingEditorEdit] = []
 
@@ -1704,8 +1738,13 @@ final class NotesPane {
     func editing(
         _ section: NoteSection, store: NotesStore, didSave: @escaping @MainActor () -> Void = {}
     ) -> Editing {
-        Editing(scope: load.scope) { [self, scope = load.scope, number = load.number, source = load.source] in
-            noteEditorWrote($0, section: section, in: scope, load: number, source: source, store: store, didSave: didSave)
+        Editing(scope: load.scope) { [
+            self, scope = load.scope, number = load.number, source = load.source, since = load.since
+        ] in
+            noteEditorWrote(
+                $0, section: section, in: scope, load: number, source: source, store: store, since: since,
+                didSave: didSave
+            )
         }
     }
 
@@ -1715,23 +1754,24 @@ final class NotesPane {
     /// typed in. `number` is the load the editor's section was drawn from.
     func noteEditorWrote(
         _ content: String, section: NoteSection, in scope: NotesScope?, load number: Int,
-        source: NotesStore.DraftSource?, store: NotesStore, didSave: @escaping @MainActor () -> Void = {}
+        source: NotesStore.DraftSource?, store: NotesStore, since: Int,
+        didSave: @escaping @MainActor () -> Void = {}
     ) {
         guard let scope else { return }
-        if scope == load.scope, (source?.localDeletions ?? 0) == (load.source?.localDeletions ?? 0),
+        if scope == load.scope, since == load.since, (source?.localDeletions ?? 0) == (load.source?.localDeletions ?? 0),
            let index = Self.index(of: section, in: sections),
            number == load.number || Self.same(sections[index], section) {
             guard sections[index].content != content else { return }
             sections[index].content = content
             scheduleSave(store: store, didSave: didSave)
         } else {
-            save(in: scope, store: store, lateEdit: (section, content), heldSource: source, didSave: didSave)
+            save(in: scope, store: store, lateEdit: (section, content), heldSource: source, since: since, didSave: didSave)
         }
     }
 
     func scheduleSave(store: NotesStore, didSave: @escaping @MainActor () -> Void = {}) {
         // A sheet can still call back after a failed load leaves no chapter to save.
-        guard let scope = load.scope, !load.isReadOnly else { return }
+        guard let scope = load.scope, !isReadOnly else { return }
         saveTask?.cancel()
         hasUnsavedNotes = true
         // The editor can hand back its last keystrokes as the pane closes.
@@ -1758,14 +1798,14 @@ final class NotesPane {
         if !isSaving {
             for edit in pendingEditorEdits {
                 save(in: edit.scope, store: store, lateEdit: (edit.section, edit.content),
-                     heldSource: edit.source, didSave: didSave)
+                     heldSource: edit.source, since: edit.since, didSave: didSave)
             }
         }
         guard hasUnsavedNotes, let scope = load.scope else { return }
         saveTask?.cancel()
         saveTask = nil
         hasUnsavedNotes = false
-        save(in: scope, store: store, didSave: didSave)
+        save(in: scope, store: store, since: load.since, didSave: didSave)
     }
 
     /// `lateEdit`: an editor's last keystrokes, handed back after its section
@@ -1775,7 +1815,7 @@ final class NotesPane {
     func save(
         in scope: NotesScope, store: NotesStore,
         lateEdit: (section: NoteSection, content: String)? = nil, heldSource: NotesStore.DraftSource? = nil,
-        didSave: @escaping @MainActor () -> Void = {}
+        since: Int, didSave: @escaping @MainActor () -> Void = {}
     ) -> Task<Void, Never> {
         revision &+= 1
         let ticket = revision
@@ -1814,11 +1854,13 @@ final class NotesPane {
                     if store.deletedHere(scope, since: localDeletions) {
                         throw ModuleSyncError.moduleNotEditable(scope.moduleId)
                     }
-                    kept = try await store.saveChapter(draft, base: base, in: scope, localDeletions: localDeletions)
+                    kept = try await store.saveChapter(draft, base: base, in: scope, localDeletions: localDeletions, since: since)
                     if recovery != nil, scope == load.scope { recovery = nil }
+                } catch let ended as PersonalWriteEnded {
+                    throw ended
                 } catch where store.claimed {
                     if let result = try await store.recoverChapter(
-                        draft, base: base, in: scope, source: source, after: error
+                        draft, base: base, in: scope, source: source, after: error, since: since
                     ) {
                         let notice = RecoveryNotice(scope: scope, caption: result.caption(source?.name))
                         if let current = load.scope, current == scope || notice.belongs(to: current) {
@@ -1838,13 +1880,16 @@ final class NotesPane {
                     }
                     if isUnseen { unseenNotes += 1 }
                 }
+            } catch PersonalWriteEnded.wiped {
+                return
             } catch {
                 if lateEdit == nil, scope == load.scope { hasUnsavedNotes = true }
+                if let ended = error as? PersonalWriteEnded { refused(ended, holdingText: true) }
                 if let lateEdit, store.claimed {
                     let deletions = store.database.moduleDeletions(scope.moduleId)
                     if deletions.pending > 0 || deletions.completed != localDeletions {
                         pendingEditorEdits.append(.init(scope: scope, source: source, section: lateEdit.section,
-                                                        content: lateEdit.content))
+                                                        content: lateEdit.content, since: since))
                     }
                 }
                 print("[Notes] Failed to save notes: \(error)")
@@ -1932,7 +1977,11 @@ final class NotesPane {
             let before = revision
             let result = await NotesLoad.read(asked, store: store)
             guard request == generation, before == revision else { continue }
+            let door = store.database.personalWrites
+            // Read before a wipe that has since committed.
+            if case .success(let chapter) = result, chapter.since != door.count { continue }
             isLoading = false
+            stopped = door.isUnfinished ? PersonalWriteEnded.notice(holdingText: false) : nil
             load.apply(result, for: asked)
             if let recovery, !recovery.belongs(to: asked) { self.recovery = nil }
             guard load.scope != nil else { return false }
@@ -2443,7 +2492,7 @@ struct ToolPanelView: View {
     }
 
     private var deletionScope: NotesScope? {
-        guard !isLoading, !notesPane.load.isReadOnly, loadedNotes == requestedNotes else { return nil }
+        guard !isLoading, !notesPane.isReadOnly, loadedNotes == requestedNotes else { return nil }
         return loadedNotes
     }
 
@@ -2933,6 +2982,15 @@ struct ToolPanelView: View {
     private var panelBody: some View {
         panelWithSheets
         .task { await loadNote() }
+        .onReceive(NotificationCenter.default.publisher(for: .personalDataWiped)) { _ in
+            notesPane.forget()
+            editingSection = nil
+            showingFootnoteEditor = false
+            showingAddVerseSheet = false
+            showingNotePicturePicker = false
+            showingConflictSheet = false
+            Task { await loadNote() }
+        }
         .onChange(of: noteToDelete != nil && noteToDelete?.index(in: sections, scope: deletionScope) == nil) { _, invalid in
             if invalid { noteToDelete = nil }
         }
@@ -3134,7 +3192,7 @@ struct ToolPanelView: View {
                 .frame(width: 22, height: 22)
                 .contentShape(Circle())
         }
-        .disabled(isLoading || loadedNotes != requestedNotes || notesPane.load.isReadOnly)
+        .disabled(isLoading || loadedNotes != requestedNotes || notesPane.isReadOnly)
         .accessibilityLabel("Add a note")
         .buttonBorderShape(.circle)
         .modifier(ConditionalGlassButtonStyle())
@@ -3269,11 +3327,11 @@ struct ToolPanelView: View {
             .centeredInVisibleSpace()
         } else {
             let items = notesListItems
-            let readOnly = notesPane.load.isReadOnly
+            let readOnly = notesPane.isReadOnly
 
-            let caption = readOnly
+            let caption = notesPane.stopped ?? (readOnly
                 ? (addNoteBlocked ? "Can’t add a note. This module is read-only." : "Read-only")
-                : (NoteMedia.isKeptByVerse(notesModuleId) ? notesPane.recovery?.caption : nil)
+                : (NoteMedia.isKeptByVerse(notesModuleId) ? notesPane.recovery?.caption : nil))
             let rescue = moduleSyncManager.rescueNotice
             VStack(spacing: 0) {
                 if let caption {
@@ -4371,7 +4429,7 @@ struct ToolPanelView: View {
     private func noteSectionCell(_ data: NoteSectionData, maximized: Bool) -> NoteSectionCell {
         let scope = loadedNotes
         let sectionId = data.section.id
-        let readOnly = notesPane.load.isReadOnly
+        let readOnly = notesPane.isReadOnly
         let target = NoteDeletion(scope: requestedNotes, sectionID: sectionId, maximized: maximized)
         return NoteSectionCell(
             data: data,
@@ -4447,13 +4505,44 @@ struct ToolPanelView: View {
     /// Puts a picture in the note open in the editor, at its caret: kept in
     /// the note's own folder, named in its media, and linked in its text.
     private func addPicture(_ image: UIImage) {
+        writeFiles { addPicture(image, in: $0) }
+    }
+
+    /// Runs a change to the notes' pictures, once a wipe under way has let
+    /// it in.
+    private func writeFiles(_ body: @escaping (PersonalWriteDoor.Entry) -> Void) {
+        let door = notesStore.database.personalWrites
+        let since = notesPane.load.since
+        switch door.enter(since: since) {
+        case .enter(let write):
+            defer { write.end() }
+            body(write)
+        case .refused(let why):
+            notesPane.refused(why, holdingText: notesPane.hasEditsNotYetStored)
+        case .wait:
+            Task {
+                do {
+                    let write = try await door.entry(since: since)
+                    defer { write.end() }
+                    body(write)
+                } catch {
+                    guard let why = error as? PersonalWriteEnded else { return }
+                    notesPane.refused(why, holdingText: notesPane.hasEditsNotYetStored)
+                }
+            }
+        }
+    }
+
+    private func addPicture(_ image: UIImage, in write: PersonalWriteDoor.Entry) {
         guard let scope = loadedNotes, let id = pictureSectionId,
               let index = sections.firstIndex(where: { $0.id == id }) else { return }
         let verseId = scope.verseId(sections[index].verseStart ?? 0)
         do {
-            let ref = try notesStore.savePicture(image, moduleId: scope.moduleId, verseId: verseId)
+            let ref = try notesStore.savePicture(image, moduleId: scope.moduleId, verseId: verseId, in: write)
             let json = try NoteMedia.appending(ref, to: sections[index].mediaJson)
-            let media = try notesStore.picturesAfterAdding(ref, to: json, moduleId: scope.moduleId, verseId: verseId)
+            let media = try notesStore.picturesAfterAdding(
+                ref, to: json, moduleId: scope.moduleId, verseId: verseId, in: write
+            )
             sections[index].mediaJson = json
             guard media[ref.id] != nil else { return }
             pictureInserted = true
@@ -4503,7 +4592,7 @@ struct ToolPanelView: View {
         guard let verse = requestAddNoteForVerse, !isLoading,
               loadedNotes == requestedNotes else { return }
         requestAddNoteForVerse = nil
-        addNoteBlocked = notesPane.load.isReadOnly
+        addNoteBlocked = notesPane.isReadOnly
         guard !addNoteBlocked else { return }
         openNote(forVerse: verse)
     }
@@ -4838,6 +4927,10 @@ struct ToolPanelView: View {
     }
 
     private func saveEditedVerseRange() {
+        writeFiles { saveEditedVerseRange(in: $0) }
+    }
+
+    private func saveEditedVerseRange(in write: PersonalWriteDoor.Entry) {
         guard let index = editingSectionIndex, index < sections.count else { return }
         let start = editVerseStart
         let end = editVerseEnd ?? start
@@ -4849,7 +4942,8 @@ struct ToolPanelView: View {
            notesStore.claimed || !notesStore.pictures(mediaJson, moduleId: scope.moduleId, verseId: scope.verseId(oldStart)).isEmpty {
             do {
                 try notesStore.movePictures(
-                    moduleId: scope.moduleId, from: scope.verseId(oldStart), to: scope.verseId(start), mediaJson: mediaJson
+                    moduleId: scope.moduleId, from: scope.verseId(oldStart), to: scope.verseId(start), mediaJson: mediaJson,
+                    in: write
                 )
             } catch {
                 print("[Notes] Failed to move a note's pictures: \(error)")

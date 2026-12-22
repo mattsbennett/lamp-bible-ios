@@ -1847,7 +1847,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
         XCTAssertFalse(assignments.isEmpty)
         for assignment in assignments {
             let rhs = assignment[1].filter { !$0.isWhitespace }
-            XCTAssertTrue(["WritingDocumentContents(written)", "stored", "file?.contents"].contains(rhs), assignment[0])
+            XCTAssertTrue(["WritingDocumentContents(written)", "stored", "file?.contents", "nil"].contains(rhs), assignment[0])
         }
     }
 

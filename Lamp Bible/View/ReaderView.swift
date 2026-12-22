@@ -1761,7 +1761,7 @@ struct ChapterTextView: UIViewRepresentable {
         /// (supports partial removal with whitespace trimming): the highlights
         /// the panel showed when it opened, and no other beneath or beside
         /// them, whichever set the reader shows by now
-        private func removeHighlights(in selections: [(ref: Int, text: [Character], sc: Int, ec: Int)], of shown: [HighlightEntry]) {
+        private func removeHighlights(in selections: [(ref: Int, text: [Character], sc: Int, ec: Int)], of shown: [HighlightEntry], since: Int) {
             Task { @MainActor in
                 for selection in selections {
                     let verseText = selection.text
@@ -1790,22 +1790,22 @@ struct ChapterTextView: UIViewRepresentable {
                             if coversStart && coversEnd {
                                 // Selection covers entire highlight → remove
                                 print("[Highlight] Removing entire highlight id=\(highlightId)")
-                                try HighlightManager.shared.removeHighlight(highlight)
+                                try HighlightManager.shared.removeHighlight(highlight, since: since)
                             } else if coversStart {
                                 // Selection covers start → shrink highlight to start after selection
                                 if let after {
-                                    try HighlightManager.shared.updateHighlight(highlight, newSc: after.start, newEc: highlight.ec)
+                                    try HighlightManager.shared.updateHighlight(highlight, newSc: after.start, newEc: highlight.ec, since: since)
                                 } else {
                                     // Nothing left after trimming
-                                    try HighlightManager.shared.removeHighlight(highlight)
+                                    try HighlightManager.shared.removeHighlight(highlight, since: since)
                                 }
                             } else if coversEnd {
                                 // Selection covers end → shrink highlight to end before selection
                                 if let before {
-                                    try HighlightManager.shared.updateHighlight(highlight, newSc: highlight.sc, newEc: before.end)
+                                    try HighlightManager.shared.updateHighlight(highlight, newSc: highlight.sc, newEc: before.end, since: since)
                                 } else {
                                     // Nothing left after trimming
-                                    try HighlightManager.shared.removeHighlight(highlight)
+                                    try HighlightManager.shared.removeHighlight(highlight, since: since)
                                 }
                             } else {
                                 // Selection in middle → split into two highlights
@@ -1813,9 +1813,9 @@ struct ChapterTextView: UIViewRepresentable {
 
                                 // Update or remove the "before" part
                                 if let before {
-                                    try HighlightManager.shared.updateHighlight(highlight, newSc: highlight.sc, newEc: before.end)
+                                    try HighlightManager.shared.updateHighlight(highlight, newSc: highlight.sc, newEc: before.end, since: since)
                                 } else {
-                                    try HighlightManager.shared.removeHighlight(highlight)
+                                    try HighlightManager.shared.removeHighlight(highlight, since: since)
                                 }
 
                                 // Create the "after" part, in the highlight's own set
@@ -1826,12 +1826,13 @@ struct ChapterTextView: UIViewRepresentable {
                                         endChar: highlight.ec,
                                         style: highlight.highlightStyle,
                                         color: highlight.highlightColor,
-                                        to: HighlightManager.Target(setId: highlight.setId, translationId: nil)
+                                        to: HighlightManager.Target(setId: highlight.setId, translationId: nil, since: since)
                                     )
                                 }
                             }
                         } catch {
                             print("[Highlight] Error modifying highlight: \(error)")
+                            HighlightManager.shared.report(error)
                         }
                     }
                 }
@@ -1887,7 +1888,7 @@ struct ChapterTextView: UIViewRepresentable {
                 spans: [HighlightSpan(ref: highlight.ref, sc: highlight.sc, ec: highlight.ec)],
                 texts: [highlight.ref: verse.text],
                 // Its own set, which a change of mark stays in
-                target: HighlightManager.Target(setId: highlight.setId, translationId: manager.currentTranslationId),
+                target: HighlightManager.Target(setId: highlight.setId, translationId: manager.currentTranslationId, since: manager.since),
                 current: [highlight],
                 removing: [(ref: highlight.ref, text: verse.text, sc: highlight.sc, ec: highlight.ec)],
                 lookUp: word,
@@ -1928,7 +1929,7 @@ struct ChapterTextView: UIViewRepresentable {
                 let lookUp = parent.onShowStrongs
                 model.onLookUp = { lookUp(PhoneWordLookup(word: word)) }
             }
-            model.onRemove = { [weak self] in self?.removeHighlights(in: removing, of: current) }
+            model.onRemove = { [weak self] in self?.removeHighlights(in: removing, of: current, since: target.since) }
             model.onNameTheme = parent.onEditTheme
             present(HighlightPanel(model: model), from: rect(for: range, in: textView), in: textView, model: model)
         }
@@ -4114,8 +4115,8 @@ struct ReaderView: View {
                         color: color,
                         style: themeEditStyle,
                         existingTheme: themeEditExisting
-                    ) { theme in
-                        highlightManager.changeTheme(theme)
+                    ) { theme, since in
+                        highlightManager.changeTheme(theme, since: since)
                     }
                 }
             }

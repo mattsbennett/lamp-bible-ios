@@ -17,9 +17,24 @@ final class WritingReviewTexts {
 
     /// Kept by core, by writing and document (`LampWritingReviewTexts`).
     fileprivate let texts = LampWritingReviewTexts()
+    /// What has been remembered here, for a wipe to forget.
+    private var places: Set<LampWritingReviewPlace> = []
+    private var wiped: AnyCancellable?
+
+    private init() {
+        wiped = NotificationCenter.default.publisher(for: .personalDataWiped).sink { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                for place in self.places { self.texts.forget(place) }
+                self.places = []
+            }
+        }
+    }
 
     func remember(_ text: String, for writingID: String, document: String? = nil) {
-        texts.remember(text, for: LampWritingReviewPlace(writingID: writingID, document: document))
+        let place = LampWritingReviewPlace(writingID: writingID, document: document)
+        places.insert(place)
+        texts.remember(text, for: place)
     }
 
     func known(for writingID: String, document: String? = nil) -> [String] {
@@ -43,6 +58,22 @@ enum WritingReviewMarks {
 
     nonisolated static func revisionReader(_ store: WritingStore) -> @Sendable (String) async -> Int? {
         { try? await store.storedSecond(id: $0) }
+    }
+
+    /// A save's carry, its place in line taken now. The save's write goes on
+    /// until the marks are written too.
+    static func reserveCarry(
+        for writingID: String, in write: PersonalWriteDoor.Entry
+    ) -> LampWritingReviewWork.Carry {
+        let carry = saves.reserveCarry(for: writingID)
+        hold(write)
+        return carry
+    }
+
+    /// Keeps a write going until the marks asked for so far are written.
+    static func hold(_ write: PersonalWriteDoor.Entry) {
+        guard let held = write.handOn() else { return }
+        work.run { held.end() }
     }
 
     /// Holds the writing's files until the marks asked for so far are written.
@@ -126,6 +157,9 @@ final class WritingRestoreObligations {
         /// Its passages not yet recorded, by mark: a save may hold some and
         /// not others, and each is written down as one holds it.
         var pending: Set<UUID>
+        /// What this device had ended as it was made: a wipe since took the
+        /// writing, and no save of another is to record it.
+        let since: Int
     }
 
     /// Passages of a restore a save holds, to write down.
@@ -135,6 +169,18 @@ final class WritingRestoreObligations {
     }
 
     private var owed: [String: [Owed]] = [:]
+    private var wiped: AnyCancellable?
+
+    private init() {
+        wiped = NotificationCenter.default.publisher(for: .personalDataWiped).sink { [weak self] _ in
+            MainActor.assumeIsolated { self?.forget() }
+        }
+    }
+
+    private func forget() {
+        for restore in owed.values.joined() { restore.place?.giveUp() }
+        owed = [:]
+    }
 
     /// A clear can land while the page is still applying the edit, before
     /// anything is owed. Each editor's press has its own start.
@@ -163,7 +209,7 @@ final class WritingRestoreObligations {
     func owe(
         _ plan: LampWritingReview.RestorePlan, from base: String, to restored: String,
         carryingFrom known: [String], in place: LampWritingReviewWork.Reservation?, for writingID: String,
-        clearedSince: Bool = false
+        clearedSince: Bool = false, since: Int
     ) -> UUID {
         let marks = Set(plan.marks)
         var pending = owed[writingID, default: []]
@@ -175,7 +221,7 @@ final class WritingRestoreObligations {
         pending.removeAll { $0.pending.isEmpty }
         let restore = Owed(
             id: UUID(), plan: plan, base: base, restored: restored, known: known, place: place,
-            clearedSince: clearedSince, pending: marks
+            clearedSince: clearedSince, pending: marks, since: since
         )
         pending.append(restore)
         for dropped in pending.dropLast(Self.kept) { dropped.place?.giveUp() }
@@ -213,8 +259,12 @@ final class WritingRestoreObligations {
     /// writing still does, or that the words can't answer for, waits; one in
     /// neither the writer has undone, and is owed no longer
     /// (`RestorePlan.settlement`). Returns once a place is filled, so the
-    /// save made for a restore knows when it returns.
-    func settle(writingID: String, saved: String, current: String? = nil, owedThen: Set<UUID>? = nil) async {
+    /// save made for a restore knows when it returns. `write`, the save's,
+    /// goes on until what it records is written.
+    func settle(
+        writingID: String, saved: String, current: String? = nil, owedThen: Set<UUID>? = nil,
+        in write: PersonalWriteDoor.Entry
+    ) async {
         // One at a time, in the order the saves asked: one finishing its
         // comparison first could drop a restore an earlier save holds.
         // Those owed as this save committed (`owedThen`, where the caller
@@ -226,7 +276,7 @@ final class WritingRestoreObligations {
         let settlement = Task { [previous] in
             defer { files.end() }
             await previous?.value
-            await self.settleNow(writingID: writingID, saved: saved, current: current, eligible: eligible)
+            await self.settleNow(writingID: writingID, saved: saved, current: current, eligible: eligible, in: write)
             WritingReviewMarks.holdFiles(of: writingID)
         }
         settling = settlement
@@ -241,8 +291,12 @@ final class WritingRestoreObligations {
         Set(owed[writingID, default: []].map(\.id))
     }
 
-    private func settleNow(writingID: String, saved: String, current: String?, eligible: Set<UUID>) async {
-        guard let pending = owed[writingID]?.filter({ eligible.contains($0.id) }), !pending.isEmpty else { return }
+    private func settleNow(
+        writingID: String, saved: String, current: String?, eligible: Set<UUID>, in write: PersonalWriteDoor.Entry
+    ) async {
+        guard let pending = owed[writingID]?.filter({ eligible.contains($0.id) && $0.since == write.count }),
+              !pending.isEmpty else { return }
+        defer { WritingReviewMarks.hold(write) }
         let store = LibrarySyncPass.reviewStore
         // Asked off the main actor: the whole writing is compared.
         let decided = await Task.detached(priority: .userInitiated) {
@@ -387,7 +441,7 @@ final class WritingReviewSession: ObservableObject {
     /// Saves the writing now, the restore in it: false where it couldn't be
     /// saved. A save that commits records the restore if it holds it
     /// (`WritingRestoreObligations`).
-    var saveRestored: (@MainActor () async -> Bool)?
+    var saveRestored: (@MainActor (PersonalWriteDoor.Entry) async -> Bool)?
     /// For one of a writing's files instead (`document`): writes the
     /// restored text over the file and records the restore with it, as one,
     /// since a file is written as it's saved, not through the writing's
@@ -403,26 +457,33 @@ final class WritingReviewSession: ObservableObject {
     private let root: URL
     private let work: LampWritingReviewWork
     private let texts: LampWritingReviewTexts
+    private let door: PersonalWriteDoor
+    /// What this device had ended before the text followed was read, which
+    /// its clears and restores give.
+    private var since = 0
     private let notices: AnyCancellable
+    private var wiped: AnyCancellable?
     private var status: LampWritingReviewSession.ReadStatus = .off
 
     convenience init(store: WritingStore = .shared) {
         self.init(
             root: store.database.roots.reviewStore.rootURL, work: WritingReviewMarks.work,
             texts: WritingReviewTexts.shared.texts, cleared: WritingRestoreObligations.shared.cleared(for:),
-            onWrite: { WritingReviewMarks.marksChanged(store.manager) }
+            door: store.database.personalWrites, onWrite: { WritingReviewMarks.marksChanged(store.manager) }
         )
     }
 
     init(
         root: URL, work: LampWritingReviewWork, texts: LampWritingReviewTexts,
-        cleared: @escaping @MainActor (String) -> Void, onWrite: @escaping @MainActor () -> Void,
+        cleared: @escaping @MainActor (String) -> Void, door: PersonalWriteDoor,
+        onWrite: @escaping @MainActor () -> Void,
         hold: @escaping LampWritingReviewSession.Hold = WritingReviewMarks.hold,
         sleep: @escaping LampWritingReviewSession.Sleep = { try await Task.sleep(for: $0) }
     ) {
         self.root = root
         self.work = work
         self.texts = texts
+        self.door = door
         engine = LampWritingReviewSession(
             work: work, texts: texts, hold: hold,
             clearing: { place, _ in
@@ -454,11 +515,17 @@ final class WritingReviewSession: ObservableObject {
                 }
             }
         engine.onShown = { [weak self] in self?.publish($0) }
+        wiped = NotificationCenter.default.publisher(for: .personalDataWiped).sink { [weak self] _ in
+            MainActor.assumeIsolated {
+                if let self, let place = self.engine.key { texts.forget(place) }
+            }
+        }
     }
 
     func follow(
-        writingID: String, document: String? = nil, text: String, isShown: Bool, hasMarks: Bool = true
+        writingID: String, document: String? = nil, text: String, isShown: Bool, hasMarks: Bool = true, since: Int
     ) async {
+        self.since = since
         await engine.follow(
             writingID: writingID, document: document, text: text, libraryRootURL: root, isShown: isShown, hasMarks: hasMarks
         )
@@ -508,12 +575,51 @@ final class WritingReviewSession: ObservableObject {
     func clear(
         markedMarkdown marked: String, pageText: String? = nil, answersPage: Bool = false, wholeBlock: Bool = false
     ) -> LampWritingReviewSession.Write? {
-        engine.clear(markedMarkdown: marked, pageText: pageText, wholeBlock: wholeBlock, answersPage: answersPage)
+        clearing { [engine] in
+            engine.clear(markedMarkdown: marked, pageText: pageText, wholeBlock: wholeBlock, answersPage: answersPage)
+        }
     }
 
     @discardableResult
     func clearAll() -> LampWritingReviewSession.Write? {
-        engine.clearAll()
+        clearing { [engine] in engine.clearAll() }
+    }
+
+    /// Through the door before the engine takes a place on the line. With a
+    /// wipe under way the clear waits for how it ends, and goes with the
+    /// marks if it commits.
+    private func clearing(
+        _ clear: @escaping @MainActor () -> LampWritingReviewSession.Write?
+    ) -> LampWritingReviewSession.Write? {
+        switch door.enter(since: since) {
+        case .enter(let write): return Self.clearing(in: write, clear)
+        case .refused:
+            // The page took the marks off as it was pressed.
+            engine.marksStale()
+            return nil
+        case .wait:
+            let place = engine.key
+            Task { [door, since, weak self] in
+                guard let write = try? await door.entry(since: since) else { return }
+                guard let self, engine.key == place else { return write.end() }
+                _ = Self.clearing(in: write, clear)
+            }
+            return nil
+        }
+    }
+
+    private static func clearing(
+        in write: PersonalWriteDoor.Entry, _ clear: @MainActor () -> LampWritingReviewSession.Write?
+    ) -> LampWritingReviewSession.Write? {
+        guard let cleared = clear() else {
+            write.end()
+            return nil
+        }
+        Task {
+            _ = await cleared.value
+            write.end()
+        }
+        return cleared
     }
 
     // MARK: - Restoring
@@ -599,6 +705,14 @@ final class WritingReviewSession: ObservableObject {
         press: WritingRestoreObligations.Press?,
         applyRestore: @MainActor (String, String) async -> String?
     ) async {
+        // Before a place in line, and held until its own save is done, which
+        // it's handed to.
+        let write: PersonalWriteDoor.Entry
+        do { write = try await door.entry(since: since) } catch {
+            if error as? PersonalWriteEnded != .wiped, engine.key == key { refuseRestore(error.localizedDescription) }
+            return
+        }
+        defer { write.end() }
         let writingID = key.writingID
         let base = restore.base
         let plan = restore.plan
@@ -618,8 +732,9 @@ final class WritingReviewSession: ObservableObject {
         else { texts.remember(restored, for: key) }
         if key.document != nil {
             let saved = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
-                let filled = place.fill {
-                    let done = await save?(plan, base, restored, known) ?? false
+                let filled = place.fill { [door] in
+                    // The line runs on its own, as no part of this write.
+                    let done = await door.run(as: write) { await save?(plan, base, restored, known) ?? false }
                     continuation.resume(returning: done)
                 }
                 if !filled { continuation.resume(returning: false) }
@@ -632,9 +747,9 @@ final class WritingReviewSession: ObservableObject {
         // are turned off meanwhile, since the edit is made.
         let owed = WritingRestoreObligations.shared.owe(
             plan, from: base, to: restored, carryingFrom: known, in: place, for: writingID,
-            clearedSince: press?.cleared ?? false
+            clearedSince: press?.cleared ?? false, since: write.count
         )
-        let saved = await saveProse?() ?? false
+        let saved = await saveProse?(write) ?? false
         guard WritingRestoreObligations.shared.isOwed(owed, for: writingID) else { return }
         // Not recorded by its own save: the line doesn't wait on it.
         WritingRestoreObligations.shared.release(owed, for: writingID)

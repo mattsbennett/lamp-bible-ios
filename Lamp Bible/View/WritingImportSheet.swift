@@ -23,6 +23,8 @@ struct PendingWritingImport: Identifiable {
     /// Files chosen in the picker, open until the import is done with, since
     /// their pictures are copied in only as it's applied.
     var access: SecurityScopedAccess?
+    /// What this device had ended before the library was read for the plan.
+    let since: Int
 
     /// Whether there is anything to choose: a folder of unchanged and
     /// unreadable files only is not worth a sheet.

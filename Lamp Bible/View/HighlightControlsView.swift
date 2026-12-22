@@ -128,8 +128,8 @@ struct HighlightColorPickerView: View {
                     color: color,
                     style: highlightManager.selectedStyle,
                     existingTheme: existingTheme
-                ) { theme in
-                    highlightManager.changeTheme(theme)
+                ) { theme, since in
+                    highlightManager.changeTheme(theme, since: since)
                 }
             }
         }
@@ -788,7 +788,8 @@ final class HighlightPanelModel: ObservableObject {
         return themes.first { $0.highlightColor == color && $0.highlightStyle == style }
     }
 
-    static func saveErrorMessage(_ error: Error) -> String {
+    static func saveErrorMessage(_ error: Error) -> String? {
+        if error as? PersonalWriteEnded == .wiped { return nil }
         if error is ModuleDatabase.PersonalWriteError { return error.localizedDescription }
         return "Couldn’t save the highlight. \(error.localizedDescription)"
     }
@@ -850,14 +851,15 @@ final class HighlightPanelModel: ObservableObject {
     /// The set new marks go to from here on.
     func useSet(_ setId: String) {
         HighlightManager.shared.selectSet(setId)
-        target = HighlightManager.Target(setId: setId, translationId: target.translationId)
+        target = HighlightManager.Target(setId: setId, translationId: target.translationId, since: target.since)
         themes = Self.themes(setId: setId)
     }
 
     func remove() {
         if madeHere {
             do {
-                for highlight in current { try HighlightManager.shared.removeHighlight(highlight) }
+                for highlight in current { try HighlightManager.shared.removeHighlight(highlight, since: target.since) }
+            } catch PersonalWriteEnded.wiped {
             } catch {
                 highlightError = "Couldn’t remove the highlight. \(error.localizedDescription)"
                 return
@@ -929,6 +931,7 @@ struct HighlightPanel: View {
         .padding(16)
         .frame(width: 304)
         .disabled(model.creatingSet)
+        .onReceive(NotificationCenter.default.publisher(for: .personalDataWiped)) { _ in model.dismiss(nil) }
     }
 
     private var styleRow: some View {

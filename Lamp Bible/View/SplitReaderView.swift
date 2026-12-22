@@ -617,7 +617,9 @@ struct SplitReaderView: View {
             pendingAddNoteVerse = verse
         case .highlight:
             // Highlight the verse with the current/default color
-            HighlightManager.shared.highlightEntireVerse(verse) { highlightError = $0.localizedDescription }
+            HighlightManager.shared.highlightEntireVerse(verse) {
+                if $0 as? PersonalWriteEnded != .wiped { highlightError = $0.localizedDescription }
+            }
         }
     }
 }

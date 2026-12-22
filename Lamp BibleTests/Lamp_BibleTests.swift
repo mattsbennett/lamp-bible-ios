@@ -8128,7 +8128,40 @@ final class PersonalLibraryTests: XCTestCase {
                 .markingAssistantChange(from: "Earlier words.", to: "Revised words."))
         }
         XCTAssertEqual(try reviews.paths().count, 2)
+        // Only a store with the sync claim has a pass to run.
+        guard claimed else { return store }
+        left = LibraryServer()
+        try await passAtTheLibraryLeft(store)
+        let sent = await left.writes
+        for path in try reviews.paths() { XCTAssertTrue(sent.contains(path), path) }
         return store
+    }
+
+    /// The library a marked writing synced with before its wipe.
+    private var left = LibraryServer()
+
+    private func passAtTheLibraryLeft(_ store: ModuleDatabase) async throws {
+        let source = UserModulesFixture.source
+        var pass = LibrarySyncPass(storage: LibraryServerStorage(librarySource: source, server: left), source: source,
+                                   database: store, defaults: wipeDefaults.defaults)
+        pass.patience = .immediate
+        _ = try await synced(pass)
+    }
+
+    /// A device back at the library it left holds little of what's there,
+    /// and none of that is a deletion.
+    private func expectNoDeleteAtTheLibraryLeft(
+        _ store: ModuleDatabase, file: StaticString = #filePath, line: UInt = #line
+    ) async throws {
+        let reopened = try await Task.detached { try ModuleDatabase(at: store.fileURL) }.value
+        try await reopened.phone.load()
+        XCTAssertTrue(reopened.isSyncClaimed, file: file, line: line)
+        await left.resetLog()
+        try await passAtTheLibraryLeft(reopened)
+        let seen = await requests(left)
+        XCTAssertFalse(seen.isEmpty, file: file, line: line)
+        let deletes = await left.deleteAttempts
+        XCTAssertEqual(deletes, [], file: file, line: line)
     }
 
     private func reviewDiscard(_ store: ModuleDatabase) -> URL {
@@ -8160,6 +8193,7 @@ final class PersonalLibraryTests: XCTestCase {
             XCTAssertFalse(FileManager.default.fileExists(atPath: discard.path))
             let held = try await store.phone.library.heldWriting(id: "w")
             XCTAssertNil(held)
+            if claimed { try await expectNoDeleteAtTheLibraryLeft(store) }
         }
     }
 
@@ -8181,6 +8215,7 @@ final class PersonalLibraryTests: XCTestCase {
         XCTAssertEqual(try store.readRoots.reviewStore.paths().count, 2)
         let held = try await store.phone.library.heldWriting(id: "w")
         XCTAssertNotNil(held)
+        try await expectNoDeleteAtTheLibraryLeft(store)
     }
 
     func testFailedEraseRestoresMarksBeforeReleasingGate() async throws {
@@ -8200,6 +8235,7 @@ final class PersonalLibraryTests: XCTestCase {
         } catch is Interrupted {}
         XCTAssertTrue(restoredAtRelease)
         XCTAssertFalse(FileManager.default.fileExists(atPath: reviewDiscard(store).path))
+        try await expectNoDeleteAtTheLibraryLeft(store)
     }
 
     func testKilledWipeRestoresExactReviewBytesOnlyBeforeTheErase() async throws {
@@ -8228,6 +8264,7 @@ final class PersonalLibraryTests: XCTestCase {
                     XCTAssertEqual(try? Data(contentsOf: url), stop == .forgotRecords ? bytes : nil, "\(stop)")
                 }
                 XCTAssertFalse(FileManager.default.fileExists(atPath: reviewDiscard(store).path))
+                if claimed { try await expectNoDeleteAtTheLibraryLeft(store) }
             }
         }
     }
@@ -8247,6 +8284,7 @@ final class PersonalLibraryTests: XCTestCase {
         XCTAssertTrue(recovered)
         XCTAssertFalse(FileManager.default.fileExists(atPath: discard.path))
         XCTAssertTrue(try reviews.paths().isEmpty)
+        try await expectNoDeleteAtTheLibraryLeft(store)
     }
 
     func testRecoveryMergesMarksWrittenSinceTheWipeStopped() async throws {
@@ -8269,6 +8307,7 @@ final class PersonalLibraryTests: XCTestCase {
             XCTAssertEqual(merged.marks.count, 2)
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: reviewDiscard(store).path))
+        try await expectNoDeleteAtTheLibraryLeft(store)
     }
 
     func testUnreadableReviewKeepsDiscardAndJournalForRetry() async throws {
@@ -8296,7 +8335,6 @@ final class PersonalLibraryTests: XCTestCase {
     func testNextEndpointReceivesNoReviewOfWipedWriting() async throws {
         for claimed in [false, true] {
             let store = try await markedWriting(claimed: claimed)
-            let paths = try store.readRoots.reviewStore.paths()
             if claimed {
                 XCTAssertTrue(try store.readRoots.documentStore.write(
                     Data("Revised words.".utf8), writingID: "w", name: "outline.md", replacing: nil
@@ -8308,13 +8346,7 @@ final class PersonalLibraryTests: XCTestCase {
                 pass.patience = .immediate
                 _ = try await synced(pass)
             }
-            let old = LibraryServer()
-            // Only a store with the sync claim has a pass to run.
-            if claimed {
-                try await runPass(UserModulesFixture.source, old)
-                let sent = await old.writes
-                for path in paths { XCTAssertTrue(sent.contains(path), path) }
-            }
+            if claimed { try await passAtTheLibraryLeft(store) }
             try await prepareSwitch(in: store)
             try await SyncCoordinator.wipePersonalData(in: store, manager: .forPass(in: store), schedule: {})
             if !claimed {
@@ -8326,8 +8358,7 @@ final class PersonalLibraryTests: XCTestCase {
             let attempts = await next.attempts
             XCTAssertTrue(attempts.contains(LampSyncSettingsStore.path))
             XCTAssertFalse(attempts.contains { LampSyncFolderLayout.kind(of: $0) == .writingReview })
-            let deletes = await old.deleteAttempts + next.deleteAttempts
-            XCTAssertEqual(deletes, [])
+            if claimed { try await expectNoDeleteAtTheLibraryLeft(store) }
         }
     }
 
@@ -8338,7 +8369,10 @@ final class PersonalLibraryTests: XCTestCase {
         let manager = ModuleSyncManager.forPass(in: store)
         try await prepareSwitch(in: store)
         // Hold a save in line until the wipe has entered the gate.
+        let write = try await store.personalWrites.entry(since: 0)
         let save = WritingReviewMarks.work.reserve()
+        WritingReviewMarks.hold(write)
+        write.end()
         let wipe = Task.immediate {
             try await SyncCoordinator.wipePersonalData(in: store, manager: manager, schedule: {})
         }
@@ -8351,10 +8385,394 @@ final class PersonalLibraryTests: XCTestCase {
         try await wipe.value
         await WritingReviewMarks.work.drained()
         XCTAssertTrue(try reviews.paths().isEmpty)
+        try await expectNoDeleteAtTheLibraryLeft(store)
     }
 
     private func prepareSwitch(in store: ModuleDatabase) async throws {
         try await Task.detached { try store.userDatabase.prepareBackendTransition(previousSettings: .default) }.value
+    }
+
+    // MARK: The door
+
+    private func wipe(_ store: ModuleDatabase, undone: Bool = false) async throws {
+        try await prepareSwitch(in: store)
+        try await finishWipe(store, undone: undone)
+    }
+
+    private func finishWipe(_ store: ModuleDatabase, undone: Bool) async throws {
+        do {
+            try await SyncCoordinator.wipePersonalData(in: store, manager: .forPass(in: store), schedule: {}) { _ in
+                if undone { throw Interrupted() }
+            }
+            XCTAssertFalse(undone)
+        } catch is Interrupted { XCTAssertTrue(undone) }
+        try await Task.detached { [undone] in
+            if undone { try store.userDatabase.clearPendingBackendTransition() }
+        }.value
+    }
+
+    /// Until the door is shut, or the wipe has gone past it.
+    private func untilShut(_ door: PersonalWriteDoor) async {
+        let count = door.count
+        while !door.isClosing, door.count == count { await Task.yield() }
+    }
+
+    private func refused(_ why: PersonalWriteEnded, line: UInt = #line, _ write: () async throws -> Void) async {
+        do {
+            try await write()
+            XCTFail("Written", line: line)
+        } catch { XCTAssertEqual(error as? PersonalWriteEnded, why, "\(error)", line: line) }
+    }
+
+    private func saveDraft(in writings: WritingStore, since count: Int) async throws {
+        let draft = Devotional(meta: DevotionalMeta(title: "New"), markdownContent: "Words")
+        try await writings.saveNew(draft, moduleId: WritingCollection.id, publishing: false, since: count)
+    }
+
+    /// A prose clear runs on its own, off the work line.
+    func testAWipeWaitsForAProseClearHeldAtItsFile() async throws {
+        for undone in [false, true] {
+            let store = try await markedWriting(claimed: true)
+            let door = store.personalWrites
+            let reviews = store.readRoots.reviewStore
+            let file = try reviews.url(writingID: "w")
+            let discarded = reviewDiscard(store).appendingPathComponent(file.lastPathComponent)
+            let session = WritingReviewSession(
+                root: reviews.rootURL, work: LampWritingReviewWork(), texts: LampWritingReviewTexts(), cleared: { _ in }, door: door,
+                onWrite: {}, sleep: { _ in throw CancellationError() }
+            )
+            await session.follow(writingID: "w", text: "Revised words.", isShown: true, since: door.count)
+            await session.engine.drawn()
+            XCTAssertEqual(session.count, 1)
+            // Between a read and a write of the same file, so the clear
+            // can't get as far as its own.
+            let go = DispatchSemaphore(value: 0)
+            await withCheckedContinuation { holding in
+                DispatchQueue.global().async {
+                    _ = try? reviews.update(writingID: "w") {
+                        holding.resume()
+                        go.wait()
+                        return $0
+                    }
+                }
+            }
+            // Nothing else is at the door: this looks for settled conflicts.
+            let manager = ModuleSyncManager.forPass(in: store)
+            await manager.initialConflictLoad?.value
+            let clear = try XCTUnwrap(session.clearAll())
+            try await prepareSwitch(in: store)
+            var bytes: Data?
+            let wipe = Task {
+                do {
+                    try await SyncCoordinator.wipePersonalData(in: store, manager: manager, schedule: {}) { _ in
+                        if bytes == nil { bytes = try Data(contentsOf: discarded) }
+                        if undone { throw Interrupted() }
+                    }
+                } catch is Interrupted {}
+            }
+            await untilShut(door)
+            XCTAssertEqual(door.insideCount, 1, "The wipe has nothing to wait for")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+            go.signal()
+            let cleared = await clear.value
+            XCTAssertTrue(cleared)
+            try await wipe.value
+            if undone {
+                XCTAssertNotNil(bytes)
+                XCTAssertEqual(try Data(contentsOf: file), bytes)
+                XCTAssertTrue(try reviews.review(writingID: "w").marks.isEmpty)
+            } else {
+                XCTAssertTrue(try reviews.paths().isEmpty)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+            }
+            try await expectNoDeleteAtTheLibraryLeft(store)
+        }
+    }
+
+    /// An editor open as the wipe runs: its autosave, a document and a
+    /// restore it made are all still to come.
+    func testWhatAnEditorHadToSaveIsNotWrittenAfterAWipe() async throws {
+        for undone in [false, true] {
+            let store = try await markedWriting(claimed: true)
+            let door = store.personalWrites
+            let writings = await writings(store)
+            let id = "wiped-\(UUID().uuidString)"
+            let shared = LibrarySyncPass.reviewStore
+            defer { try? shared.remove(writingID: id) }
+            try await store.phone.library.savePersonalDevotional(writing(id))
+            let opened = try await writings.storedSecond(id: id)
+            let since = door.count
+            let line = WritingSaveLine(moduleId: WritingCollection.id, writingID: id, store: writings, since: since)
+
+            let before = "One two.", typed = "One alpha two."
+            let marked = LampWritingReview(writingID: id).markingAssistantChange(from: before, to: typed)
+            let range = try XCTUnwrap(marked.highlightedRanges(in: typed).first)
+            let plan = try XCTUnwrap(marked.restorePlan(for: range, in: typed))
+            let restored = plan.applied(to: typed)
+            let obligations = WritingRestoreObligations.shared
+            func owe() {
+                obligations.owe(plan, from: typed, to: restored, carryingFrom: [], in: nil, for: id, since: since)
+            }
+            owe()
+            let draft = Devotional(meta: DevotionalMeta(id: id, title: id, created: 1, lastModified: opened),
+                                   markdownContent: restored)
+            let edit = WritingSaveLine.Edit(writing: draft, markdown: restored)
+            func save(_ line: WritingSaveLine) async -> DevotionalView.WriteOutcome {
+                let write: PersonalWriteDoor.Entry
+                do { write = try await line.enter() } catch { return line.refused(error) }
+                return await door.run(as: write) {
+                    let saved = try? await line.saveHeld(
+                        edit, moduleId: WritingCollection.id, over: line.base(over: opened), snapshot: line.takeSnapshot(),
+                        store: writings
+                    )
+                    await obligations.settle(writingID: id, saved: restored, in: write)
+                    guard case .saved(let second) = saved else { return .failed }
+                    return .saved(second)
+                }
+            }
+            // In line behind another save as the wipe comes and goes.
+            let (stream, go) = AsyncStream.makeStream(of: Void.self)
+            let ahead = line.enqueue {
+                for await _ in stream { break }
+                return .failed
+            }
+            let queued = line.enqueue { await save(line) }
+            let unstored = WritingSaveLine.Unstored()
+            let leaving = unstored.retainIfStopped(line, dirty: true, departure: .init(edit))
+            try await wipe(store, undone: undone)
+            go.finish()
+            _ = await ahead.value
+            let outcome = await queued.value
+            await leaving?.value
+            let row = try await store.phone.library.heldWriting(id: id)
+            let documents = store.readRoots.documentStore
+            await WritingReviewMarks.work.drained()
+            if undone {
+                guard case .saved = outcome else { return XCTFail("\(outcome)") }
+                XCTAssertEqual(row?.content, restored)
+                _ = try await WritingDocuments.save(
+                    "Words", writingID: id, name: "later.md", opened: nil, store: writings, since: since
+                )
+                XCTAssertEqual(try documents.documents(writingID: id).map(\.text), ["Words"])
+                XCTAssertEqual(try shared.review(writingID: id).restorations.count, 1)
+            } else {
+                XCTAssertEqual(outcome, .ended)
+                XCTAssertNil(row)
+                await refused(.wiped) {
+                    _ = try await WritingDocuments.save(
+                        "Words", writingID: id, name: "later.md", opened: nil, store: writings, since: since
+                    )
+                }
+                XCTAssertEqual(try documents.documents(writingID: id).count, 0)
+                XCTAssertTrue(try store.readRoots.reviewStore.paths().isEmpty)
+                XCTAssertTrue(line.access.isOver)
+                XCTAssertNil(line.access.message)
+                XCTAssertTrue(unstored.edits.isEmpty)
+                // One the restore came to owe only now, which the wipe's
+                // notice missed. A new writing's save doesn't record it.
+                owe()
+                try await door.now { await obligations.settle(writingID: id, saved: restored, in: $0) }
+                await WritingReviewMarks.work.drained()
+                XCTAssertTrue(try shared.review(writingID: id).restorations.isEmpty)
+            }
+            try await expectNoDeleteAtTheLibraryLeft(store)
+        }
+    }
+
+    /// The Files sheet with words typed on a document's page.
+    func testAWipeEmptiesAnOpenDocumentAndItsWordsAreNotSaved() async throws {
+        let store = try await markedWriting(claimed: true)
+        let documents = store.readRoots.documentStore
+        XCTAssertTrue(try documents.write(Data("Draft".utf8), writingID: "w", name: "outline.md", replacing: nil))
+        let shown = Hosted(FilesHost(shown: ShownWriting("w"), store: await writings(store)))
+        defer { shown.close() }
+        try await shown.openFile(0, of: 1)
+        try await shown.eventually("the page") { await shown.pageText()?.contains("Draft") == true }
+        try await shown.press("Edit")
+        try await shown.eventually("editing") { await shown.pageTakesTyping() == true }
+        // The wipe is at the door before the page can save, and has
+        // committed before the save's pause is over.
+        try await prepareSwitch(in: store)
+        try await shown.typeOnPage(9)
+        try await finishWipe(store, undone: false)
+        try await shown.eventually("the words to go") { await shown.pageText()?.contains("Draft") != true }
+        XCTAssertNil(shown.alert)
+        XCTAssertEqual(try documents.documents(writingID: "w").count, 0)
+        try await expectNoDeleteAtTheLibraryLeft(store)
+    }
+
+    /// A notes pane the wipe's notice never reached.
+    func testAPaneTheWipeMissedCannotSaveItsNote() async throws {
+        for undone in [false, true] {
+            let (store, server, _, notes, pane, _) = try await notePane()
+            let scope = try XCTUnwrap(pane.load.scope)
+            let index = try XCTUnwrap(pane.sections.firstIndex { !$0.isGeneral })
+            pane.sections[index].content = "Typed as it was wiped"
+            pane.scheduleSave(store: notes)
+            try await wipe(store, undone: undone)
+            pane.flushNotes(store: notes)
+            await pane.waitForSaves()
+            XCTAssertFalse(pane.hasUnsavedNotes)
+            XCTAssertNil(pane.stopped)
+            XCTAssertNil(pane.recovery)
+            XCTAssertTrue(pane.pendingEditorEdits.isEmpty)
+            let kept = try await store.phone.library.verseNotes().map(\.content)
+            XCTAssertEqual(kept.contains("Typed as it was wiped"), undone)
+            if !undone {
+                XCTAssertEqual(kept, [])
+                // An editor closing late, on a chapter read again since.
+                let editing = pane.editing(pane.sections[index], store: notes)
+                let loaded = await pane.loadNote(scope, store: notes)
+                XCTAssertTrue(loaded)
+                editing.wrote("Handed back late")
+                await pane.waitForSaves()
+                pane.flushNotes(store: notes)
+                await pane.waitForSaves()
+                let after = try await store.phone.library.verseNotes().map(\.content)
+                XCTAssertEqual(after, [])
+            }
+            let deletes = await server.deleteAttempts
+            XCTAssertEqual(deletes, [])
+        }
+    }
+
+    func testAPaneSaysWhyNothingSavesWhileAWipeIsUnfinished() async throws {
+        let (store, _, _, notes, pane, _) = try await notePane()
+        let scope = try XCTUnwrap(pane.load.scope)
+        let index = try XCTUnwrap(pane.sections.firstIndex { !$0.isGeneral })
+        pane.sections[index].content = "Typed too late"
+        store.personalWrites.leaveUnfinished()
+        await pane.save(in: scope, store: notes, since: pane.load.since).value
+        XCTAssertEqual(pane.stopped, PersonalWriteEnded.notice(holdingText: true))
+        XCTAssertTrue(pane.isReadOnly)
+        XCTAssertEqual(pane.sections[index].content, "Typed too late")
+        XCTAssertFalse(pane.isSaving, "Trying again on its own")
+        // A chapter opened meanwhile has nothing of anyone's to copy.
+        let fresh = NotesPane()
+        let loaded = await fresh.loadNote(scope, store: notes)
+        XCTAssertTrue(loaded)
+        XCTAssertEqual(fresh.stopped, PersonalWriteEnded.notice(holdingText: false))
+        store.personalWrites.commit()
+        pane.forget()
+        XCTAssertNil(pane.stopped)
+        XCTAssertTrue(pane.sections.isEmpty)
+    }
+
+    /// The journal still says `erasing` as the app starts, or something this
+    /// build doesn't know.
+    func testNothingIsSavedFromLaunchUntilTheEraseHasFinished() async throws {
+        for phaseName in ["erasing", "a later build's"] {
+            let (store, server, pass) = try await UserModulesFixture.agreedPersonal(in: self, myNotesOnly: true)
+            try await ask(store, from: Self.fixtureProvider, to: .default)
+            try await Task.detached {
+                let user = try DatabaseQueue(path: store.documentsURL.appendingPathComponent("UserData/user.db").path)
+                try user.write { try $0.execute(sql: "UPDATE sync_backend_transition SET phase = ?", arguments: [phaseName]) }
+                try store.write { db in
+                    try db.execute(sql: """
+                        CREATE TRIGGER refuse_erase BEFORE DELETE ON highlight_sets
+                        BEGIN SELECT RAISE(ABORT, 'the disk is full'); END
+                        """)
+                }
+            }.value
+            let (reopened, checks) = try await relaunch(store.fileURL, defaults: pass.defaults)
+            XCTAssertNotNil(checks.wipeNotice)
+            XCTAssertNil(checks.activeSession)
+            let door = reopened.personalWrites
+            XCTAssertTrue(door.isUnfinished, phaseName)
+            let writings = await writings(reopened)
+            await refused(.unfinished) { try await saveDraft(in: writings, since: door.count) }
+            if phaseName == "erasing" {
+                try await Task.detached { try reopened.write { try $0.execute(sql: "DROP TRIGGER refuse_erase") } }.value
+                let since = door.count
+                await checks.prepareForSettings()
+                XCTAssertNil(checks.wipeNotice)
+                XCTAssertFalse(door.isUnfinished)
+                // What was open before recovery finished is refused by it.
+                await refused(.wiped) { try await saveDraft(in: writings, since: since) }
+                try await saveDraft(in: writings, since: door.count)
+            }
+            let seen = await requests(server)
+            XCTAssertEqual(seen, [])
+        }
+    }
+
+    /// A journal that can't be read says nothing of a wipe.
+    func testAnUnreadableJournalLeavesTheDoorOpen() async throws {
+        let (store, _, pass) = try await settledNotes()
+        try await Task.detached {
+            let user = store.userDatabase
+            try user.prepareBackendTransition(previousSettings: .default)
+            let file = try DatabaseQueue(path: store.documentsURL.appendingPathComponent("UserData/user.db").path)
+            try file.write {
+                try $0.execute(sql: "UPDATE sync_backend_transition SET previous_settings_json = 'nonsense'")
+            }
+        }.value
+        let (reopened, checks) = try await relaunch(store.fileURL, defaults: pass.defaults)
+        XCTAssertNil(checks.activeSession)
+        XCTAssertNil(checks.wipeNotice)
+        XCTAssertFalse(reopened.personalWrites.isUnfinished)
+        try await reopened.personalWrites.write(since: 0) {}
+    }
+
+    /// A first run that stops past its commit turns away what it held.
+    func testAWipeStoppedPastItsCommitRefusesTheSavesItHeld() async throws {
+        let store = try await markedWriting(claimed: true)
+        let writings = await writings(store)
+        let door = store.personalWrites
+        try await prepareSwitch(in: store)
+        var held: Task<Void, Error>?
+        do {
+            try await SyncCoordinator.wipePersonalData(in: store, manager: .forPass(in: store), schedule: {}) { step in
+                if held == nil {
+                    held = Task { try await saveDraft(in: writings, since: 0) }
+                    while door.waitingCount == 0 { await Task.yield() }
+                }
+                if step == .erasedLibrary { throw Interrupted() }
+            }
+            XCTFail("Expected the wipe to stop")
+        } catch is Interrupted {}
+        await refused(.unfinished) { try await held?.value }
+        XCTAssertTrue(door.isUnfinished)
+        let recovered = try await recoverWipe(store)
+        XCTAssertTrue(recovered)
+        try await expectNoDeleteAtTheLibraryLeft(store)
+    }
+
+    func testAWriteThatNeverEndsStopsTheWipeWithNothingDeleted() async throws {
+        let store = try await markedWriting(claimed: true)
+        let door = store.personalWrites
+        let stuck = try await door.entry(since: 0)
+        defer { stuck.end() }
+        try await prepareSwitch(in: store)
+        do {
+            try await SyncCoordinator.wipePersonalData(
+                in: store, manager: .forPass(in: store), patience: .milliseconds(50), schedule: {}
+            ) { _ in XCTFail("Erased with a write under way") }
+            XCTFail("Wiped with a write under way")
+        } catch let error as PersonalWritesBusy {
+            XCTAssertTrue(error.nothingCleared)
+        }
+        let row = try await store.phone.library.heldWriting(id: "w")
+        XCTAssertNotNil(row)
+        XCTAssertEqual(try store.readRoots.reviewStore.paths().count, 2)
+        try await door.write(since: 0) {}
+        try await expectNoDeleteAtTheLibraryLeft(store)
+    }
+
+    /// A module file read before a wipe, its question answered after it.
+    func testAnImportReadBeforeAWipeIsNotTakenIn() async throws {
+        let store = try await emptyClaimedNotes()
+        let file = try await studyFile(in: store)
+        let manager = ModuleSyncManager.forPass(in: store)
+        let document = try await ModuleSyncManager.readDocument(at: file, for: store)
+        store.personalWrites.commit()
+        await refused(.wiped) { try await manager.importDocument(document) }
+        let missing = try await store.phone.library.editableModule(id: "study")
+        XCTAssertNil(missing)
+        let again = try await ModuleSyncManager.readDocument(at: file, for: store)
+        try await manager.importDocument(again)
+        let taken = try await store.phone.library.verseNotes(moduleID: "study").map(\.content)
+        XCTAssertEqual(taken, ["Study note"])
     }
 
     func testWipeWithNoMarksLeavesTheSameStoreFreeToClaim() async throws {
@@ -8386,6 +8804,7 @@ final class PersonalLibraryTests: XCTestCase {
         let recovered = try await recoverWipe(store)
         XCTAssertTrue(recovered)
         XCTAssertFalse(FileManager.default.fileExists(atPath: discard(store).path))
+        try await expectNoDeleteAtTheLibraryLeft(store)
     }
 
     private static let fixtureProvider = SyncSettings(
@@ -8990,7 +9409,7 @@ final class PersonalLibraryTests: XCTestCase {
                 } catch let error as WipeUnfinished {
                     XCTAssertFalse(error.erased)
                     XCTAssertTrue(error.localizedDescription.contains("the disk is full"), error.localizedDescription)
-                    XCTAssertTrue(error.localizedDescription.contains("Don’t add notes, writing or highlights until it has finished"))
+                    XCTAssertTrue(error.localizedDescription.contains("You can’t add notes, writing or highlights until it has finished"))
                     XCTAssertEqual(checks.wipeNotice, error.localizedDescription)
                 }
                 let phase = try await phase(store)
@@ -8998,7 +9417,9 @@ final class PersonalLibraryTests: XCTestCase {
                 XCTAssertNil(checks.activeSession)
                 let kept = try await rows()
                 XCTAssertGreaterThan(kept, 0)
+                XCTAssertTrue(store.personalWrites.isUnfinished)
                 await checks.prepareForSettings()
+                XCTAssertFalse(store.personalWrites.isUnfinished)
                 XCTAssertNil(checks.wipeNotice)
             }
             XCTAssertEqual(checks.settings.backend, .none)
@@ -15254,7 +15675,8 @@ final class WritingReviewSessionTests: XCTestCase {
         let clock = Clock()
         let session = WritingReviewSession(
             root: store.rootURL, work: work ?? WritingReviewMarks.work, texts: texts,
-            cleared: WritingRestoreObligations.shared.cleared(for:), onWrite: onWrite, hold: hold, sleep: clock.sleep
+            cleared: WritingRestoreObligations.shared.cleared(for:), door: ModuleDatabase.shared.personalWrites,
+            onWrite: onWrite, hold: hold, sleep: clock.sleep
         )
         var remaining = steps[...]
         clock.onPoll = {
@@ -15610,7 +16032,7 @@ final class WritingReviewSessionTests: XCTestCase {
             handed.append((text, expected))
             return text
         }
-        session.saveRestored = {
+        session.saveRestored = { _ in
             await WritingRestoreObligations.shared.settle(writingID: id, saved: old)
             return true
         }
@@ -15650,7 +16072,7 @@ final class WritingReviewSessionTests: XCTestCase {
             restored = text
             return text
         }
-        session.saveRestored = {
+        session.saveRestored = { _ in
             // The save in flight, of the text before the restore, the
             // writer's text by then holding it.
             await WritingRestoreObligations.shared.settle(writingID: id, saved: saved, current: restored)
@@ -15692,7 +16114,7 @@ final class WritingReviewSessionTests: XCTestCase {
             handed.append(text)
             return text
         }
-        session.saveRestored = { false }
+        session.saveRestored = { _ in false }
         let change = try XCTUnwrap(session.markedChanges.first??.id)
         let restore = try XCTUnwrap(session.restore(changeID: change, pageText: saved))
         await restore.value
@@ -15727,7 +16149,7 @@ final class WritingReviewSessionTests: XCTestCase {
             XCTAssertEqual(session.count, 0)
             return restored
         }
-        session.saveRestored = {
+        session.saveRestored = { _ in
             await WritingRestoreObligations.shared.settle(writingID: id, saved: first)
             return true
         }
@@ -15762,7 +16184,7 @@ final class WritingReviewSessionTests: XCTestCase {
 
         let session = await follow(id, saved)
         session.applyRestore = { text, _ in text }
-        session.saveRestored = { [unowned session] in
+        session.saveRestored = { [unowned session] _ in
             let written = await session.clearAll()?.value
             XCTAssertEqual(written, true)
             await session.engine.drawn()
@@ -15818,7 +16240,7 @@ final class WritingReviewSessionTests: XCTestCase {
 
         let session = await follow(id, saved)
         session.applyRestore = { text, _ in text }
-        session.saveRestored = { false }
+        session.saveRestored = { _ in false }
         let change = try XCTUnwrap(session.markedChanges.first??.id)
         let restore = try XCTUnwrap(session.restore(changeID: change, pageText: saved))
         await restore.value
@@ -16214,7 +16636,7 @@ final class WritingDocumentMarksTests: XCTestCase {
         let files = await WritingDocuments.load(writingID: id)
         let file = try XCTUnwrap(files.first)
         XCTAssertNil(file.contents.decoded)
-        XCTAssertNil(WritingDocumentEditing(writingID: id, file: file))
+        XCTAssertNil(WritingDocumentEditing(writingID: id, file: file, since: 0))
         let session = WritingReviewSession()
         await session.follow(
             writingID: id, document: name, text: "", isShown: false, hasMarks: file.contents.editable(canEdit: true)
@@ -21624,6 +22046,8 @@ final class LibraryPassControllerTests: XCTestCase {
         try await f.run()
         let after = await f.server.file(notes)
         XCTAssertEqual(after?.data, before?.data)
+        let deletes = await f.server.deleteAttempts
+        XCTAssertEqual(deletes, [])
         // Core may re-offer the merged bytes under a fresh revision.
         let retired = try await f.library.pendingErasure()
         XCTAssertTrue(retired.paths.isEmpty)

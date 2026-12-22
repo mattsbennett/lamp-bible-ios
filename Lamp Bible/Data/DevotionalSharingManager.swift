@@ -303,14 +303,14 @@ class DevotionalSharingManager {
     /// ID from `newID`, before any of its files are copied in.
     func importFromFile(
         _ fileURL: URL, moduleId: String = WritingCollection.id, store: WritingStore = .shared,
-        newID: () -> String = { UUID().uuidString }
+        newID: () -> String = { UUID().uuidString }, in write: PersonalWriteDoor.Entry
     ) throws -> [Devotional] {
         let format = detectFileFormat(fileURL)
 
         switch format {
         case .bundle:
             // The bundle format wraps exactly one devotional plus its media
-            return [try importFromBundle(fileURL, moduleId: moduleId, store: store, newID: newID)]
+            return [try importFromBundle(fileURL, moduleId: moduleId, store: store, newID: newID, in: write)]
         case .plainJSON:
             return try importFromJSON(fileURL, newID: newID)
         }
@@ -371,7 +371,7 @@ class DevotionalSharingManager {
 
     /// Import from bundled .lamp file (ZIP with media)
     private func importFromBundle(
-        _ fileURL: URL, moduleId: String, store: WritingStore, newID: () -> String
+        _ fileURL: URL, moduleId: String, store: WritingStore, newID: () -> String, in write: PersonalWriteDoor.Entry
     ) throws -> Devotional {
         // Extract to temp directory
         let tempDir = fileManager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -392,7 +392,7 @@ class DevotionalSharingManager {
         // Import media files
         let sourceMediaDir = root.appendingPathComponent("media")
         if fileManager.fileExists(atPath: sourceMediaDir.path), let media = devotional.media {
-            try store.ensureMediaFolder(writingId: newId, moduleId: moduleId)
+            try store.ensureMediaFolder(writingId: newId, moduleId: moduleId, in: write)
             let destMediaDir = try store.mediaFolder(writingId: newId, moduleId: moduleId)
 
             // Portable and metadata links can point at the same file.
@@ -422,7 +422,18 @@ class DevotionalSharingManager {
     /// iCloud like any other devotional edit. Returns all entries that were saved.
     @discardableResult
     func importAndSave(
-        _ fileURL: URL, moduleId: String = WritingCollection.id, store: WritingStore = .shared
+        _ fileURL: URL, moduleId: String = WritingCollection.id, store: WritingStore = .shared, since: Int
+    ) async throws -> [Devotional] {
+        // One write: the pictures go in before their writings do.
+        let door = store.database.personalWrites
+        let write = try await door.entry(since: since)
+        return try await door.run(as: write) {
+            try await importAndSave(fileURL, moduleId: moduleId, store: store, in: write)
+        }
+    }
+
+    private func importAndSave(
+        _ fileURL: URL, moduleId: String, store: WritingStore, in write: PersonalWriteDoor.Entry
     ) async throws -> [Devotional] {
         let imported: [Devotional]
         // Each writing's pictures go in before the writing does.
@@ -437,7 +448,7 @@ class DevotionalSharingManager {
         if fileURL.pathExtension.lowercased() == "md" {
             imported = [try importFromMarkdown(fileURL, newID: newID)]
         } else {
-            imported = try importFromFile(fileURL, moduleId: moduleId, store: store, newID: newID)
+            imported = try importFromFile(fileURL, moduleId: moduleId, store: store, newID: newID, in: write)
         }
 
         guard !imported.isEmpty else {
@@ -445,7 +456,7 @@ class DevotionalSharingManager {
         }
 
         for devotional in imported {
-            try await store.saveNew(devotional, moduleId: moduleId)
+            try await store.saveNew(devotional, moduleId: moduleId, since: write.count)
         }
 
         return imported

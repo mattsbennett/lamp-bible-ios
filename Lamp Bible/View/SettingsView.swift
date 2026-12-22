@@ -1180,6 +1180,14 @@ struct MigrationProgressView: View {
                             Text("Switch Didn't Finish")
                                 .font(.title2)
                                 .fontWeight(.semibold)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal)
+                            // No file failed, and the reason is what to do next:
+                            // all of it shows, scrolled only if it has to be.
+                            ViewThatFits(in: .vertical) {
+                                wipeReason
+                                ScrollView { wipeReason }
+                            }
                         } else if switched {
                             Text("Switched to \(destination.displayName)")
                                 .font(.title2)
@@ -1196,7 +1204,7 @@ struct MigrationProgressView: View {
                                 .multilineTextAlignment(.center)
                         }
 
-                        if !result.failedFiles.isEmpty {
+                        if !wipeUnfinished, !result.failedFiles.isEmpty {
                             List {
                                 Section(result.failedFiles.count == 1 ? "Error" : "Failed Files") {
                                     ForEach(result.failedFiles, id: \.fileName) { failure in
@@ -1252,6 +1260,14 @@ struct MigrationProgressView: View {
             .navigationTitle("Switching Sync")
             .navigationBarTitleDisplayMode(.inline)
         }
+    }
+
+    private var wipeReason: some View {
+        Text(result?.failedFiles.first?.error ?? "")
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal)
     }
 }
 

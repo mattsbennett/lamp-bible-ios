@@ -295,11 +295,12 @@ final class PhoneStudyPane {
 extension LampPinnedItem {
     @concurrent nonisolated func loadWriting(store: WritingStore = .shared) async -> LinkedWriting? {
         let files = OpenFiles.Hold(writing: key)
+        let since = store.database.personalWrites.count
         guard kind == .writing,
               let entry = try? await store.writing(id: key, in: moduleID),
               LampExactID.same(entry.moduleId, moduleID), LampExactID.same(entry.id, key),
               let whole = entry.toDevotional() else { return nil }
-        return LinkedWriting(devotional: whole, moduleId: entry.moduleId, files: files)
+        return LinkedWriting(devotional: whole, moduleId: entry.moduleId, files: files, since: since)
     }
 
     var articlePlace: DictionaryArticlePlace {
@@ -671,6 +672,12 @@ struct PhonePinnedWriting: View {
             if notice.object as? LampPinnedItem.ID == item.id { revision &+= 1 }
         }
         .onReceive(NotificationCenter.default.publisher(for: .writingsDidChange)) { _ in revision &+= 1 }
+        .onReceive(NotificationCenter.default.publisher(for: .personalDataWiped)) { _ in
+            loaded = nil
+            image = nil
+            audio.stop()
+            revision &+= 1
+        }
         .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { notice in
             if LibraryModulesChange.types(in: notice).contains(.devotional) { revision &+= 1 }
         }

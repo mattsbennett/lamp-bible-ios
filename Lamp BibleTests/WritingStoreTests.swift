@@ -142,8 +142,9 @@ final class ShownWriting: ObservableObject {
 struct FilesHost: View {
     @ObservedObject var shown: ShownWriting
     let store: WritingStore
+    var since = 0
     var body: some View {
-        WritingFilesSheet(writingID: shown.id, writingTitle: "Writing", canEdit: true, fontSize: 16, store: store)
+        WritingFilesSheet(writingID: shown.id, writingTitle: "Writing", canEdit: true, fontSize: 16, store: store, since: since)
     }
 }
 
@@ -678,7 +679,7 @@ final class WritingStoreTests: XCTestCase {
         let canEdit = try await store.canEdit(moduleId: "journal")
         let file = try XCTUnwrap(documents.documents(writingID: id).first.map(WritingFile.init))
         let page = WritingDocumentPage(writingID: id, name: name, file: file,
-                                       canEdit: canEdit, showsMarks: true, fontSize: 18, store: store)
+                                       canEdit: canEdit, showsMarks: true, fontSize: 18, store: store, since: 0)
         XCTAssertTrue(page.marksShown)
         let read = try XCTUnwrap(file.contents.decoded?.text)
         func count(_ text: String) -> Int? {
@@ -1351,7 +1352,7 @@ final class WritingStoreTests: XCTestCase {
         let (store, manager) = await paused(try await claimedStore())
         defer { manager.paused = false }
         let shown = Hosted(WritingDocumentEditor(
-            editing: try XCTUnwrap(WritingDocumentEditing(writingID: "kept", file: nil)), current: nil, store: store
+            editing: try XCTUnwrap(WritingDocumentEditing(writingID: "kept", file: nil, since: 0)), current: nil, store: store
         ) {})
         defer { shown.close() }
         try await shown.eventually("the editor") { shown.find(UITextView.self) != nil && shown.find(UITextField.self) != nil }
@@ -1375,7 +1376,7 @@ final class WritingStoreTests: XCTestCase {
         let file = WritingFile(try XCTUnwrap(documents.documents(writingID: "kept").first))
         XCTAssertTrue(try documents.write(Data("Second".utf8), writingID: "kept", name: "outline.md", replacing: file.document.data))
         let shown = Hosted(WritingDocumentEditor(
-            editing: try XCTUnwrap(WritingDocumentEditing(writingID: "kept", file: file)), current: file, store: store
+            editing: try XCTUnwrap(WritingDocumentEditing(writingID: "kept", file: file, since: 0)), current: file, store: store
         ) {})
         defer { shown.close() }
         try await shown.eventually("the editor") { shown.find(UITextView.self)?.text == "First" }
@@ -1400,7 +1401,7 @@ final class WritingStoreTests: XCTestCase {
         XCTAssertTrue(try documents.write(Data("Second".utf8), writingID: "kept", name: "outline.md", replacing: file.document.data))
         let shown = Hosted(NavigationStack {
             WritingDocumentPage(writingID: "kept", name: "outline.md", file: file, canEdit: true, showsMarks: false,
-                                fontSize: 16, store: store)
+                                fontSize: 16, store: store, since: 0)
         })
         defer { shown.close() }
         try await shown.eventually("the page") {
