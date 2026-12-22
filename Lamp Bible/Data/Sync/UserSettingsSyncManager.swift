@@ -354,7 +354,10 @@ class UserSettingsSyncManager {
                 merged[keyPath: field] = local[keyPath: field]
             }
         }
-        take(\.selectedPlanIds)
+        // Keep remote order. Only a plan held at the base can have been
+        // dropped here, and only a new choice here can extend the list.
+        for id in base.planIds where !local.isPlanSelected(id) { merged.removePlan(id) }
+        for id in local.planIds where !base.isPlanSelected(id) { merged.addPlan(id) }
         take(\.planInAppBible)
         take(\.planExternalBible)
         take(\.planWpm)

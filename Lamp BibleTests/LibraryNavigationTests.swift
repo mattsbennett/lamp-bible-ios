@@ -253,6 +253,81 @@ final class LibraryNavigationTests: XCTestCase {
         XCTAssertEqual(try db.syncSnapshot().settings.continueKeeps, "")
     }
 
+    @MainActor
+    func testPlanChoicesMergeAndSettleRegardlessOfWhichRowIsLater() throws {
+        // Both phones start with a,b. Include equal rows and each side
+        // unchanged so the planner also takes whole rows in both directions.
+        for (here, there, expected) in [
+            ("a,b,x", "a,b,y", "a,b,y,x"),
+            ("a,b,x", "a", "a,x"),
+            ("a", "a,b,y", "a,y"),
+            ("a", "a", "a"),
+            ("a", "a,b", "a"),
+            ("a,b", "a", "a"),
+            ("a,b,x", "a,b", "a,b,x"),
+            ("a,b", "a,b,y", "a,b,y")
+        ] {
+            for offset in [-60.0, 60.0] {
+                let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                defer { try? FileManager.default.removeItem(at: root) }
+                let a = UserDatabase(directory: root.appendingPathComponent("a"))
+                let b = UserDatabase(directory: root.appendingPathComponent("b"))
+                var seed = LampSyncPlanProgress()
+                for id in ["a", "b"] { seed.recordSelection(id, at: 1) }
+                for phone in [a, b] { try phone.applyPlanProgress(joining: [seed]) }
+                let agreed = try a.syncSnapshot().settings
+                try a.updateSettings { $0.selectedPlanIds = here }
+                try b.updateSettings { $0.selectedPlanIds = there }
+                var remote = try b.syncSnapshot().settings
+                remote.updatedAt = try a.syncSnapshot().settings.updatedAt.addingTimeInterval(offset)
+
+                func receive(_ row: UserSettings, since base: UserSettings, on phone: UserDatabase) throws -> Bool {
+                    try UserSettingsSyncManager.shared.mergeRemoteRows(
+                        row, readings: [], base: .init(source: "test", token: nil, readingIDs: [], settings: base),
+                        into: phone
+                    ).needsPublish
+                }
+                let context = "local \(here), remote \(there), offset \(offset)"
+                XCTAssertEqual(try receive(remote, since: agreed, on: a), expected != there, context)
+                let published = try a.syncSnapshot().settings
+                XCTAssertEqual(published.selectedPlanIds, expected, context)
+                let choices = Set(published.planIds)
+                XCTAssertEqual(try a.planProgress()?.selectedPlanIDs, choices, context)
+                XCTAssertFalse(try a.applyPlanProgress(joining: [XCTUnwrap(b.planProgress())]), context)
+
+                // B already published its own row. It takes A's result without echoing it.
+                XCTAssertFalse(try receive(published, since: remote, on: b), context)
+                XCTAssertFalse(try b.applyPlanProgress(joining: [XCTUnwrap(a.planProgress())]), context)
+                for (phone, peer) in [(a, b), (b, a)] {
+                    let before = try phone.syncSnapshot().settings
+                    XCTAssertEqual(before.selectedPlanIds, expected, context)
+                    XCTAssertFalse(try receive(published, since: published, on: phone), context)
+                    XCTAssertFalse(try phone.applyPlanProgress(joining: [XCTUnwrap(peer.planProgress())]), context)
+                    XCTAssertEqual(try phone.syncSnapshot().settings, before, context)
+                    XCTAssertEqual(try phone.planProgress(), try peer.planProgress(), context)
+                }
+            }
+        }
+    }
+
+    func testContinueShowsCalendarDayWhileReadingsKeepTheLeapDaySlot() throws {
+        let plan = Plan(id: "p", name: "Plan", duration: 366)
+        for (year, day) in [(2025, 60), (2024, 61)] {
+            let date = try XCTUnwrap(Calendar.iso8601.date(from: DateComponents(year: year, month: 3, day: 1)))
+            let metadata = PlanMetaData(id: plan.id, plan: plan, date: date, userSettings: UserSettings()) { id, index in
+                XCTAssertEqual(index, 61)
+                return PlanDay(planId: id, day: index, readingsJson: #"[{"sv":1001001,"ev":1001001}]"#)
+            }
+            let card = try XCTUnwrap(ContinueCard.reading(in: [metadata], completed: []))
+            XCTAssertEqual(card.detail, "Day \(day) · 1 to go")
+        }
+        let short = PlanMetaData(id: "s", plan: Plan(id: "s", name: "Short", duration: 30), date: Date(),
+                                 userSettings: UserSettings()) { id, index in
+            PlanDay(planId: id, day: index, readingsJson: #"[{"sv":1001001,"ev":1001001}]"#)
+        }
+        XCTAssertEqual(ContinueCard.reading(in: [short], completed: [])?.detail, "1 to go")
+    }
+
     func testReadingThenKeptThenRecentWithoutDuplicates() {
         let reading = ReadingMetaData(id: "p", index: 0, readingTime: 1, description: "John 11",
                                       genre: "", sv: 43_011_001, ev: 43_011_057, chapterVerseCounts: [57])

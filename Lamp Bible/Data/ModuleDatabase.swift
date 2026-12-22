@@ -3494,9 +3494,8 @@ class ModuleDatabase {
         note.content.isEmpty && (note.footnotes ?? []).isEmpty
     }
 
-    /// Core takes an edit of only white space as a deletion, and records one
-    /// even for a verse that never held a note. So a new note like that is
-    /// not saved yet, and a stored one is deleted, as if it were emptied.
+    /// With no footnotes, white space alone empties a stored note.
+    /// Core records no deletion for a verse that never held a note.
     static func isEmptied(_ note: NoteEntry) -> Bool {
         (note.footnotes ?? []).isEmpty
             && note.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

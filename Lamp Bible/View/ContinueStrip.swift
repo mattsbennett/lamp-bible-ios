@@ -59,9 +59,10 @@ struct ContinueCard: Identifiable {
         for plan in plans {
             let unread = plan.readingMetaData.filter { !completed.contains(LampExactID($0.id)) }
             guard let next = unread.first ?? plan.readingMetaData.first else { continue }
+            let day = plan.displayDay.map { "Day \($0) · " } ?? ""
             let card = ContinueCard(
                 target: .reading(next, planID: plan.id), title: next.description,
-                detail: unread.isEmpty ? "All read" : "Day \(plan.plan.getPlanDay(date: plan.date)) · \(unread.count) to go"
+                detail: unread.isEmpty ? "All read" : "\(day)\(unread.count) to go"
             )
             if !unread.isEmpty { return card }
             if finished == nil { finished = card }

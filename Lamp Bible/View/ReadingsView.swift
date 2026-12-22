@@ -207,8 +207,7 @@ struct ReadingsView: View {
     private var heroEyebrow: String {
         let calendar = Calendar.current
         let date = planMetaData.date
-        guard let duration = planMetaData.plan.duration, duration >= 365,
-              let day = calendar.ordinality(of: .day, in: .year, for: date),
+        guard let day = planMetaData.displayDay,
               let days = calendar.range(of: .day, in: .year, for: date)?.count
         else {
             return date.formatted(.dateTime.weekday(.wide).month(.wide).day()).uppercased()
