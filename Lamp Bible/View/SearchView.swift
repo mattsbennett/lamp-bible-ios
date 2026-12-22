@@ -1787,12 +1787,10 @@ struct SearchView: View {
         case .dictionary:
             if let place = result.articlePlace {
                 selectedArticle = place
-            } else if let lookup = result.lexiconLookup(query: currentSearchText) {
-                if result.isLexiconHit(in: availableModules) {
-                    readerLexicon.open(lookup, leaving: StudySheetExit(dismissView)) { selectedLexiconEntry = lookup }
-                } else {
-                    selectedLexiconEntry = lookup
-                }
+            } else if var lookup = result.lexiconLookup(query: currentSearchText) {
+                lookup.isHeadword = !result.isLexiconHit(in: availableModules)
+                lookup.sourceTranslationID = translationId
+                readerLexicon.open(lookup, leaving: StudySheetExit(dismissView)) { selectedLexiconEntry = lookup }
             }
         case .devotional:
             selectedDevotional = result
@@ -3854,15 +3852,10 @@ struct CommentaryEntrySheet: View {
         }
         // Strong's lexicon sheet
         .sheet(item: $strongsKey) { key in
-            LexiconSearchSheet(
-                strongsNum: key,
-                translationId: translationId,
-                fontSize: 17,
-                onNavigateToVerse: { _ in }  // No navigation from preview sheet
-            )
-            .presentationDetents([.fraction(0.4), .medium, .large])
-            .presentationDragIndicator(.visible)
-            .presentationContentInteraction(.scrolls)
+            PhoneWordLookup.strongs(key, translationID: translationId).view(translationID: reader.translationID)
+                .presentationDetents([.fraction(0.4), .medium, .large])
+                .presentationDragIndicator(.visible)
+                .presentationContentInteraction(.scrolls)
         }
         // Footnote sheet
         .sheet(item: $footnoteItem) { footnote in

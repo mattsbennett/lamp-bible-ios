@@ -101,6 +101,7 @@ struct ModuleSettingsView: View {
 
     var body: some View {
         Form {
+            SettingsPageTitle("Translations & Lexicons")
             // MARK: - Translations Section
             Section {
                 TranslationList(
@@ -174,11 +175,7 @@ struct ModuleSettingsView: View {
                 Text("Drag to reorder. Swipe to hide.")
             }
         }
-        .lampScreenBar {
-            LampScreenHeader(backTo: "Settings") {
-                LampHeaderTitle("Translations & Lexicons")
-            } actions: { EmptyView() }
-        }
+        .settingsPage { EmptyView() }
         .task { await loadModules() }
         .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { notification in
             if !LibraryModulesChange.types(in: notification).isDisjoint(with: [.commentary, .dictionary]) {

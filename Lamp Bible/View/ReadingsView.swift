@@ -20,13 +20,11 @@ import LampModuleKit
 /// marks it read, so the passage's name, what people tap, opens it rather
 /// than ticking it off.
 struct ReadingsView: View {
-    @State private var userSettings: UserSettings = UserDatabase.shared.getSettings()
-    @State private var completedReadingIds: Set<String> = CompletedReadingsCache.ids
-    @State private var syncGeneration = 0
-    @State private var readerCount: Int = UserDatabase.shared.getSettings().planReaderCount
-    /// The opening verse of the next reading not yet read, for the card
-    /// that invites the reader in.
-    @State private var upNext: (ref: Int, text: String)?
+    let userSettings: UserSettings
+    @Binding var completed: Set<LampExactID>
+    @Binding var readerCount: Int
+    let externalApp: ExternalBibleApp?
+    let upNext: [Int: PreviewVerse]
     /// The day card folded to a band, for those who go straight to the
     /// readings below it: kept on this device, for every plan.
     @AppStorage("plans.cardCollapsed") private var isCardCollapsed = false
@@ -35,20 +33,12 @@ struct ReadingsView: View {
 
     private var readings: [ReadingMetaData] { planMetaData.readingMetaData }
 
-    /// The Bible app chosen in Settings to open readings in, if one is and
-    /// it's still installed: one removed since would leave buttons that do
-    /// nothing.
-    private var externalApp: ExternalBibleApp? {
-        guard let name = userSettings.planExternalBible else { return nil }
-        return externalBibleApps.first { $0.name == name && $0.isInstalled }
-    }
-
     /// Whether the readings are read aloud in turns, as Settings sets: one
     /// reader, the usual case, shows nothing of it.
     private var sharesAmongReaders: Bool { readerCount > 1 }
 
     private func isRead(_ reading: ReadingMetaData) -> Bool {
-        completedReadingIds.contains(reading.id)
+        completed.contains(LampExactID(reading.id))
     }
 
     var body: some View {
@@ -80,20 +70,6 @@ struct ReadingsView: View {
                 .clipShape(RoundedRectangle(cornerRadius: LampTheme.Radius.panel, style: .continuous))
                 .shadow(color: .black.opacity(0.08), radius: 14, y: 6)
             }
-        }
-        .task(id: readings.first(where: { !isRead($0) })?.sv) {
-            await loadUpNext()
-        }
-        .onAppear {
-            Task { await syncFromDatabase() }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .userDatabaseDidChange)) { _ in
-            Task { await syncFromDatabase() }
-        }
-        .onChange(of: readerCount) { _, newValue in
-            // Guard against writing back a value we just read from the database
-            guard newValue != userSettings.planReaderCount else { return }
-            try? UserDatabase.shared.updateSettings { $0.planReaderCount = newValue }
         }
     }
 
@@ -139,8 +115,8 @@ struct ReadingsView: View {
             progressBar(readCount: readCount)
                 .padding(.top, 14)
             if let reading = readings.first(where: { !isRead($0) }),
-               let upNext, upNext.ref == reading.sv {
-                upNextExcerpt(reading: reading, text: upNext.text)
+               let verse = upNext[reading.sv] {
+                upNextExcerpt(verse)
                     .padding(.top, 18)
             }
             readThroughButton
@@ -301,13 +277,13 @@ struct ReadingsView: View {
 
     /// The next reading's opening words, set in the reader's serif, so the
     /// day opens on the text itself rather than only a list of it.
-    private func upNextExcerpt(reading: ReadingMetaData, text: String) -> some View {
+    private func upNextExcerpt(_ verse: PreviewVerse) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("UP NEXT · \(verseReference(reading.sv).uppercased())")
+            Text("UP NEXT · \(verse.reference.uppercased())")
                 .font(.caption2.weight(.bold))
                 .tracking(1.0)
                 .foregroundStyle(.white.opacity(0.78))
-            Text(Self.excerpt(text))
+            Text(verse.excerpt)
                 .font(.system(size: 18, weight: .regular, design: .serif))
                 .lineSpacing(3)
                 .foregroundStyle(.white)
@@ -320,7 +296,7 @@ struct ReadingsView: View {
 
     /// A verse cut where it pauses, not mid-word: at the last sentence end
     /// that fits, or else the last clause, so the card holds three lines.
-    static func excerpt(_ text: String, limit: Int = 150) -> String {
+    nonisolated static func excerpt(_ text: String, limit: Int = 150) -> String {
         guard text.count > limit else { return text }
         let head = String(text.prefix(limit))
         let minimum = limit / 3
@@ -344,32 +320,17 @@ struct ReadingsView: View {
         return head.trimmingCharacters(in: .whitespaces) + "…"
     }
 
-    /// "Hosea 3:1"
-    private func verseReference(_ ref: Int) -> String {
-        let book = ref / 1_000_000
-        let chapter = (ref % 1_000_000) / 1_000
-        let verse = ref % 1_000
-        return "\(BookOsisCache.shared.displayName(for: book)) \(chapter):\(verse)"
-    }
+    struct PreviewVerse: Sendable {
+        let reference: String
+        let excerpt: String
 
-    /// Reads the verse off the main thread: it's a database query, and this
-    /// runs whenever the next reading changes.
-    private func loadUpNext() async {
-        guard let reading = readings.first(where: { !isRead($0) }) else {
-            upNext = nil
-            return
-        }
-        if upNext?.ref == reading.sv { return }
-        let translationId = userSettings.readerTranslation
-        let ref = reading.sv
-        let text = await Task.detached(priority: .utility) {
-            (try? TranslationDatabase.shared.getVerse(translationId: translationId, ref: ref))?.text
-        }.value
-        guard !Task.isCancelled else { return }
-        if let text, !text.isEmpty {
-            upNext = (ref, text.trimmingCharacters(in: .whitespacesAndNewlines))
-        } else {
-            upNext = nil
+        nonisolated static func read(_ ref: Int, translation: String) -> Self? {
+            guard let text = (try? TranslationDatabase.shared.getVerse(translationId: translation, ref: ref))?.text,
+                  !text.isEmpty else { return nil }
+            let book = BookOsisCache.shared.displayName(for: ref / 1_000_000)
+            let chapter = ref % 1_000_000 / 1_000
+            return Self(reference: "\(book) \(chapter):\(ref % 1_000)",
+                        excerpt: ReadingsView.excerpt(text.trimmingCharacters(in: .whitespacesAndNewlines)))
         }
     }
 
@@ -543,65 +504,24 @@ struct ReadingsView: View {
     // MARK: - Actions
 
     private func toggleRead(_ reading: ReadingMetaData) {
-        if completedReadingIds.contains(reading.id) {
+        if completed.contains(LampExactID(reading.id)) {
             try? UserDatabase.shared.removeCompletedReading(reading.id)
-            completedReadingIds.remove(reading.id)
+            completed.remove(LampExactID(reading.id))
         } else {
             try? UserDatabase.shared.addCompletedReading(reading.id)
-            completedReadingIds.insert(reading.id)
+            completed.insert(LampExactID(reading.id))
         }
-        CompletedReadingsCache.ids = completedReadingIds
         WidgetDataService.shared.refreshWidget()
     }
 
     private func openExternally(_ reading: ReadingMetaData, in app: ExternalBibleApp) {
-        guard let url = app.getFullUrl(sv: reading.sv, ev: reading.ev),
-              UIApplication.shared.canOpenURL(url) else { return }
-        UIApplication.shared.open(url)
-        if !completedReadingIds.contains(reading.id) {
+        Task {
+            let url = await Task.detached { app.getFullUrl(sv: reading.sv, ev: reading.ev) }.value
+            guard let url, await UIApplication.shared.open(url), !isRead(reading) else { return }
             try? UserDatabase.shared.addCompletedReading(reading.id)
-            completedReadingIds.insert(reading.id)
-            CompletedReadingsCache.ids = completedReadingIds
+            completed.insert(LampExactID(reading.id))
             WidgetDataService.shared.refreshWidget()
         }
-    }
-
-    /// The settings (held in memory) at once, and the ticks read off the
-    /// main actor: the whole completed-readings table, for each plan's view.
-    /// A read that a later one overtakes is dropped.
-    private func syncFromDatabase() async {
-        let settings = UserDatabase.shared.getSettings()
-        userSettings = settings
-        // Keep every plan's control in step — each ReadingsView holds its own copy
-        readerCount = settings.planReaderCount
-        syncGeneration &+= 1
-        let generation = syncGeneration
-        let ids = await Task.detached(priority: .userInitiated) {
-            UserDatabase.shared.getCompletedReadingIds()
-        }.value
-        guard generation == syncGeneration else { return }
-        CompletedReadingsCache.ids = ids
-        completedReadingIds = ids
-    }
-}
-
-/// The ticks last read, which a new ReadingsView starts from. PlanView makes
-/// one for each plan with every render of its own, and each read the whole
-/// completed-readings table as it was made. The table is read here only the
-/// first time, so the first view's readings aren't shown unticked until the
-/// read in `syncFromDatabase` lands; after that it is kept by those reads.
-@MainActor
-enum CompletedReadingsCache {
-    private static var cached: Set<String>?
-
-    static var ids: Set<String> {
-        get {
-            if let cached { return cached }
-            let ids = UserDatabase.shared.getCompletedReadingIds()
-            cached = ids
-            return ids
-        }
-        set { cached = newValue }
     }
 }
 

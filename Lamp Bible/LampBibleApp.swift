@@ -832,6 +832,13 @@ struct StudyUITestLibrary {
                         let frame = view.convert(rect, to: window)
                         if !frame.isEmpty && visible.contains(CGPoint(x: frame.midX, y: frame.midY)) {
                             frames[key] = frame
+                            // Check the rendered attributes, independently of the pane's selection.
+                            let attributes = text.attributes(at: range.location, effectiveRange: nil)
+                            if attributes[.underlineStyle] as? Int == NSUnderlineStyle.thick.rawValue,
+                               attributes[.backgroundColor] != nil,
+                               attributes[.underlineColor] as? UIColor == .lampOriginalLanguage {
+                                frames["marked." + key] = frame
+                            }
                         }
                     }
                 }
@@ -891,6 +898,10 @@ struct StudyUITestLibrary {
             try user.updateSettings { settings in
                 for plan in plans { settings.addPlan(plan.id) }
             }
+        }
+
+        if ProcessInfo.processInfo.arguments.contains("-lamp-continue-fixture") {
+            for id in ["books", "writing", "decks"] { try user.setKept(true, id: id) }
         }
 
         let writings = WritingStore.shared

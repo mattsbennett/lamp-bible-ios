@@ -342,7 +342,7 @@ final class ReaderMarkerDrawingTests: XCTestCase {
         let reader = ChapterTextView(
             verses: verses, headings: [], fontSize: 22, bookName: "John", chapter: verses[0].chapter,
             showBookTitle: false, showStrongsHints: true, highlightsByVerse: highlights,
-            onAddNote: { _ in }, onShowStrongs: onShowStrongs,
+            onAddNote: { _ in }, onShowStrongs: { onShowStrongs($0.word) },
             scrollToVerseId: .constant(nil), positionTracker: VersePositionTracker(),
             onScrollToPosition: nil, onPositionsCalculated: onPositionsCalculated, isUserScrolling: false,
             markers: markers, showsCrossReferenceMarkers: showsCrossReferences
@@ -888,6 +888,28 @@ final class ReaderMarkerDrawingTests: XCTestCase {
         }
 
         override func location(in view: UIView?) -> CGPoint { point }
+    }
+
+    func testMarkFollowsTheSameLookupIntoThePaneOnly() async throws {
+        let passage = verse(1, "God")
+        let (window, textView, coordinator) = try await host([passage], markers: [:])
+        defer { window.isHidden = true }
+        let range = try XCTUnwrap(coordinator.verseTextRanges[passage.ref])
+        func underline() -> Int? {
+            textView.textStorage.attribute(.underlineStyle, at: range.location, effectiveRange: nil) as? Int
+        }
+        let original = underline()
+        let suite = TemporaryDefaults()
+        let pane = PhoneStudyPane(defaults: suite.defaults, aiEnabled: false)
+        let route = PhoneLexiconRoute(pane: pane)
+        let lookup = PhoneWordLookup.strongs("H430")
+        coordinator.markLookedUpWord(range, lookupID: lookup.id)
+        route.openInPane(lookup, leaving: StudySheetExit {})
+        XCTAssertEqual(underline(), NSUnderlineStyle.thick.rawValue)
+        NotificationCenter.default.post(name: .lampLookedUpWordDismissed, object: route.paneWordID)
+        XCTAssertEqual(underline(), NSUnderlineStyle.thick.rawValue)
+        pane.lookUp(.strongs("H430"))
+        XCTAssertEqual(underline(), original)
     }
 
     /// A lookup over several words is marked whole from any of its words

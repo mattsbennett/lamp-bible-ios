@@ -15,7 +15,7 @@ final class LampScreenHeaderTests: XCTestCase {
     }
 
     func testTitleStaysCentredBetweenUnequalEnds() {
-        for (left, right) in [(89, 44), (44, 89), (120, 96), (0, 0)] {
+        for (left, right) in [(44, 0), (44, 96), (120, 96), (0, 0)] {
             let frame = LampHeaderGeometry.titleFrame(width: 393, leading: CGFloat(left),
                                                       trailing: CGFloat(right), ideal: 71)
             XCTAssertEqual(frame.midX, 196.5)
@@ -24,14 +24,14 @@ final class LampScreenHeaderTests: XCTestCase {
     }
 
     func testLongTitleTruncatesBeforeItCanMove() {
-        let frame = LampHeaderGeometry.titleFrame(width: 393, leading: 89, trailing: 44, ideal: 400)
-        XCTAssertEqual(frame.width, 167)
+        let frame = LampHeaderGeometry.titleFrame(width: 393, leading: 44, trailing: 44, ideal: 400)
+        XCTAssertEqual(frame.width, 257)
         XCTAssertEqual(frame.midX, 196.5)
-        XCTAssertEqual(frame.minX, 16 + 89 + 8)
+        XCTAssertEqual(frame.minX, 16 + 44 + 8)
     }
 
     func testPlanTitleClearsReadAloudAndMore() {
-        let frame = LampHeaderGeometry.titleFrame(width: 393, leading: 89, trailing: 44 + 8 + 44, ideal: 400)
+        let frame = LampHeaderGeometry.titleFrame(width: 393, leading: 44, trailing: 44 + 8 + 44, ideal: 400)
         XCTAssertEqual(frame.width, 153)
         XCTAssertEqual(frame.midX, 196.5)
         XCTAssertEqual(frame.maxX, 281 - 8)
@@ -45,7 +45,6 @@ final class LampScreenHeaderTests: XCTestCase {
         XCTAssertEqual(LampHeaderHistory(nav).backLabel, "Back to John 11")
         nav.updatePassage(at: 43_012_001)
         XCTAssertEqual(LampHeaderHistory(nav).backLabel, "Back to John 12")
-        XCTAssertEqual(LampHeaderHistory.libraryLabel, "Library")
     }
 
     func testLongPressListsTheNavigatorsStepsNearestFirst() throws {

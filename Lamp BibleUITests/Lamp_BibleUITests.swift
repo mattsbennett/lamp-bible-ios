@@ -1,4 +1,5 @@
 import XCTest
+import UIKit
 
 // The app launches outside the XCTest host and shares the simulator's container.
 private func lampApplication() -> XCUIApplication {
@@ -28,10 +29,69 @@ final class Lamp_BibleUITests: XCTestCase {
         let app = launchOnToday()
         assertBar(app, selected: "Today")
         app.buttons["lamp.bar.Settings"].tap()
-        XCTAssertTrue(app.staticTexts["Settings"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["lamp.header.title"].firstMatch.wait(for: \.label, toEqual: "Settings", timeout: 5))
         assertBar(app, selected: "Settings")
         XCTAssertFalse(app.buttons["lamp.header.back"].exists)
-        XCTAssertFalse(app.buttons["lamp.header.library"].exists)
+        XCTAssertEqual(app.buttons.matching(NSPredicate(format: "label == 'Library'")).count, 1)
+    }
+
+    /// UIKit draws the bar, and its accessibility state is Lamp's own, so
+    /// only the pixels show a title left out or a lens left on an action.
+    @MainActor func testTheBarDrawsEveryTitleAndKeepsItsLensOnTheTab() throws {
+        let app = launchOnToday()
+        let titles = ["Today", "Read", "Library", "Search", "Settings"]
+        func bar(_ title: String) -> XCUIElement { app.buttons["lamp.bar.\(title)"] }
+        func drawnSelection() throws -> [String: Bool?] {
+            let shot = XCUIScreen.main.screenshot().image
+            let image = try XCTUnwrap(shot.cgImage)
+            return try Dictionary(uniqueKeysWithValues: titles.map { title in
+                // The title's line, a few points above the home indicator.
+                let strip = CGRect(x: bar(title).frame.midX - 16, y: shot.size.height - 45, width: 32, height: 14)
+                    .applying(CGAffineTransform(scaleX: shot.scale, y: shot.scale)).integral
+                let crop = try XCTUnwrap(image.cropping(to: strip))
+                var bytes = [UInt8](repeating: 0, count: crop.width * crop.height * 4)
+                let context = try XCTUnwrap(CGContext(
+                    data: &bytes, width: crop.width, height: crop.height, bitsPerComponent: 8,
+                    bytesPerRow: crop.width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+                context.draw(crop, in: CGRect(x: 0, y: 0, width: crop.width, height: crop.height))
+                var dark = 0, red = 0
+                for i in stride(from: 0, to: bytes.count, by: 4) {
+                    let (r, g, b) = (Int(bytes[i]), Int(bytes[i + 1]), Int(bytes[i + 2]))
+                    if r < 90, g < 90, b < 90 { dark += 1 }
+                    if r > 150, r - g > 80, r - b > 80 { red += 1 }
+                }
+                return (title, max(dark, red) < 20 ? nil : red > dark)
+            })
+        }
+        func check(_ selected: String, _ when: String, line: UInt = #line) throws {
+            _ = bar(selected).wait(for: \.isHittable, toEqual: true, timeout: 10)
+            let expected = Dictionary(uniqueKeysWithValues: titles.map { ($0, Optional($0 == selected)) })
+            let settled = expectation(for: NSPredicate { _, _ in (try? drawnSelection()) == expected },
+                                      evaluatedWith: nil)
+            let result = XCTWaiter.wait(for: [settled], timeout: 10)
+            keepScreenshot("bar-\(when)")
+            let drawn = try drawnSelection()
+            XCTAssertEqual(result, .completed, "\(when): \(drawn)", line: line)
+        }
+
+        XCTAssertTrue(bar("Today").waitForExistence(timeout: 20))
+        try check("Today", "launch")
+        bar("Library").tap()
+        XCTAssertTrue(app.navigationBars["Library"].waitForExistence(timeout: 10))
+        app.buttons["Close"].firstMatch.tap()
+        try check("Today", "library")
+        bar("Settings").tap()
+        try check("Settings", "settings")
+        bar("Today").tap()
+        try check("Today", "today")
+        let center = CGVector(dx: 0.5, dy: 0.5)
+        bar("Today").coordinate(withNormalizedOffset: center).press(
+            forDuration: 0.15, thenDragTo: bar("Library").coordinate(withNormalizedOffset: center),
+            withVelocity: 300, thenHoldForDuration: 0.2)
+        XCTAssertTrue(app.navigationBars["Library"].waitForExistence(timeout: 10))
+        app.buttons["Close"].firstMatch.tap()
+        try check("Today", "drag")
     }
 
     func testOnlyOneBarOnEachTab() {
@@ -404,6 +464,7 @@ final class Lamp_BibleUITests: XCTestCase {
         let browse = study.app.buttons["lamp.dictionary.browse"].firstMatch
         XCTAssertTrue(browse.waitForExistence(timeout: 12))
         study.tapLink("God in Genesis")
+        study.moveWordToPane("H430")
         XCTAssertTrue(browse.waitForNonExistence(timeout: 10), "Local dictionary stayed open")
         study.checkLexiconPane("H430")
         study.tap("Back")
@@ -414,10 +475,29 @@ final class Lamp_BibleUITests: XCTestCase {
     func testReaderWordOpensLexiconInPane() {
         let study = StudyReaderUI()
         study.launchWithWords()
+        let references = "OpenBible.info Bible Cross References"
+        study.tap("lamp.study.tools")
+        study.tap(references)
+        XCTAssertTrue(study.showsCommentary(references))
+        keepScreenshot("refine-1-commentary")
         study.tapReaderWord("H430")
+        study.checkWordSheet("H430")
+        keepScreenshot("refine-1-word-sheet")
+        study.tap("lamp.lexicon.close")
+        XCTAssertTrue(study.showsCommentary(references))
+        study.tapReaderWord("H430")
+        study.checkWordSheet("H430")
+        study.tap("lamp.lexicon.more")
+        XCTAssertTrue(study.app.buttons["Open in Tool Pane"].waitForExistence(timeout: 5))
+        keepScreenshot("refine-1-word-menu")
+        study.tap("Open in Tool Pane")
         study.checkLexiconPane("H430")
+        keepScreenshot("refine-1-lexicon-pane")
+        XCTAssertTrue(study.readerWordIsMarked("H430"))
         study.tapReaderWord("H7225")
         study.checkLexiconPane("H7225")
+        XCTAssertFalse(study.readerWordIsMarked("H430"))
+        XCTAssertTrue(study.readerWordIsMarked("H7225"))
         XCTAssertTrue(study.app.staticTexts["lamp.lexicon.key.H430"].firstMatch.waitForNonExistence(timeout: 6))
     }
 
@@ -426,6 +506,8 @@ final class Lamp_BibleUITests: XCTestCase {
         let study = StudyReaderUI()
         study.launchWithWords()
         study.hideToolsAndOpenWord()
+        study.moveWordToPane("H430")
+        study.checkLexiconPane("H430")
     }
 
     @MainActor
@@ -435,6 +517,7 @@ final class Lamp_BibleUITests: XCTestCase {
         XCTAssertTrue(study.app.buttons["Lexicon"].firstMatch.exists)
         study.chooseVerse()
         study.tap("lamp.verse.word.0")
+        study.moveWordToPane("H7225")
         study.checkLexiconPane("H7225")
     }
 
@@ -546,17 +629,123 @@ final class Lamp_BibleUITests: XCTestCase {
     }
     #endif
 
+    #if DEBUG && targetEnvironment(simulator)
+    @MainActor func testRefinementsNativeBar() {
+        let study = StudyReaderUI()
+        let app = study.app
+        app.launchArguments += ["-lamp-study-today", "-lamp-today-plans", "-lamp-continue-fixture",
+                                "-library.showUpgradeNote", "NO"]
+        study.launch()
+        let books = app.buttons["lamp.continue.books"].firstMatch
+        XCTAssertTrue(books.wait(for: \.isHittable, toEqual: true, timeout: 45))
+        XCTAssertGreaterThanOrEqual(books.frame.height, 44)
+        XCTAssertLessThanOrEqual(books.frame.height, 60)
+        XCTAssertTrue(app.staticTexts["The Bible Companion"].firstMatch.waitForExistence(timeout: 15))
+        XCTAssertFalse(app.staticTexts["Continue"].exists)
+        XCTAssertFalse(app.buttons["lamp.continue.reading"].exists)
+        XCTAssertEqual(books.value as? String, "Kept")
+        assertBar(app, selected: "Today")
+        keepScreenshot("refine-3-today")
+        study.tap("lamp.bar.Library")
+        XCTAssertTrue(app.navigationBars["Library"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Continue"].waitForExistence(timeout: 10))
+        let reading = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "TODAY’S READING")).firstMatch
+        XCTAssertTrue(reading.waitForExistence(timeout: 10))
+        keepScreenshot("refine-3-library")
+        study.tap("Close")
+        XCTAssertTrue(app.navigationBars["Library"].waitForNonExistence(timeout: 10))
+        assertBar(app, selected: "Today")
+        keepBarCrop(app, after: "Library")
+        study.tap("lamp.bar.Settings")
+        let title = app.staticTexts["lamp.header.title"].firstMatch
+        XCTAssertTrue(title.wait(for: \.label, toEqual: "Settings", timeout: 10))
+        XCTAssertFalse(app.buttons["lamp.header.back"].exists)
+        assertBar(app, selected: "Settings")
+        keepScreenshot("refine-2-settings")
+        app.swipeUp()
+        XCTAssertFalse(title.exists && title.isHittable)
+        keepScreenshot("refine-4-settings-scrolled")
+        for _ in 0..<5 where !app.buttons["Manager"].isHittable { app.swipeDown() }
+        study.tap("Manager")
+        XCTAssertTrue(title.wait(for: \.label, toEqual: "Modules", timeout: 10))
+        let back = app.buttons["lamp.header.back"].firstMatch
+        XCTAssertTrue(back.wait(for: \.isHittable, toEqual: true, timeout: 10))
+        XCTAssertEqual(back.label, "Back to Settings")
+        XCTAssertEqual(back.frame.width, 44, accuracy: 1)
+        XCTAssertGreaterThanOrEqual(title.frame.minY, back.frame.maxY)
+        XCTAssertTrue(app.buttons["More"].firstMatch.isHittable)
+        keepScreenshot("refine-4-modules")
+        app.swipeUp()
+        XCTAssertFalse(title.exists && title.isHittable)
+        XCTAssertTrue(back.isHittable)
+        XCTAssertTrue(app.buttons["More"].firstMatch.isHittable)
+        keepScreenshot("refine-4-modules-scrolled")
+        back.tap()
+        XCTAssertTrue(app.buttons["Manager"].wait(for: \.isHittable, toEqual: true, timeout: 10))
+        study.tap("Manager")
+        XCTAssertTrue(title.wait(for: \.label, toEqual: "Modules", timeout: 10))
+        study.dragArticle(from: 0.005, to: 0.91)
+        XCTAssertTrue(app.buttons["Manager"].wait(for: \.isHittable, toEqual: true, timeout: 10))
+        let translations = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Translations & Lexicons")).firstMatch
+        XCTAssertTrue(translations.waitForExistence(timeout: 10))
+        translations.tap()
+        XCTAssertTrue(title.wait(for: \.label, toEqual: "Translations & Lexicons", timeout: 10))
+        app.swipeUp()
+        XCTAssertFalse(title.exists && title.isHittable)
+        XCTAssertTrue(back.isHittable)
+        keepScreenshot("refine-4-translations-scrolled")
+        back.tap()
+        XCTAssertTrue(app.buttons["Manager"].wait(for: \.isHittable, toEqual: true, timeout: 10))
+        study.tap("lamp.bar.Today")
+        XCTAssertTrue(books.wait(for: \.isHittable, toEqual: true, timeout: 10))
+        assertBar(app, selected: "Today")
+        for action in ["Search", "Read"] {
+            study.tap("lamp.bar.\(action)")
+            XCTAssertTrue(back.wait(for: \.isHittable, toEqual: true, timeout: 15))
+            XCTAssertFalse(app.buttons["lamp.bar.Today"].exists)
+            XCTAssertFalse(app.buttons["Library"].exists)
+            if action == "Read" {
+                back.press(forDuration: 1)
+                let library = app.buttons["Library"].firstMatch
+                XCTAssertTrue(library.waitForExistence(timeout: 5))
+                XCTAssertLessThan(app.buttons["Today"].firstMatch.frame.midY, library.frame.midY)
+                keepScreenshot("refine-5-back-menu")
+                library.tap()
+                XCTAssertTrue(app.navigationBars["Library"].waitForExistence(timeout: 10))
+                study.tap("Close")
+            }
+            study.tap("lamp.header.back")
+            XCTAssertTrue(books.wait(for: \.isHittable, toEqual: true, timeout: 10))
+            assertBar(app, selected: "Today")
+            keepBarCrop(app, after: action)
+        }
+    }
+
+    @MainActor private func keepBarCrop(_ app: XCUIApplication, after action: String) {
+        let screenshot = XCUIScreen.main.screenshot().image
+        let top = max(0, app.buttons["lamp.bar.Today"].frame.minY - 12)
+        let region = CGRect(x: 0, y: top, width: screenshot.size.width, height: screenshot.size.height - top)
+            .applying(CGAffineTransform(scaleX: screenshot.scale, y: screenshot.scale))
+        guard let crop = screenshot.cgImage?.cropping(to: region.integral) else {
+            return XCTFail("Missing bar crop after \(action)")
+        }
+        let shot = XCTAttachment(image: UIImage(cgImage: crop))
+        shot.name = "refine-2-after-\(action.lowercased())"
+        shot.lifetime = .keepAlways
+        add(shot)
+    }
+    #endif
+
     func testSettingsOpensTheModuleManager() {
         let app = launchOnToday()
         app.buttons["lamp.bar.Settings"].tap()
-        XCTAssertTrue(app.staticTexts["Settings"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["lamp.header.title"].firstMatch.wait(for: \.label, toEqual: "Settings", timeout: 5))
         keepScreenshot("settings")
         let manager = app.buttons["Manager"]
         XCTAssertTrue(manager.waitForExistence(timeout: 5))
         manager.tap()
         let title = app.descendants(matching: .any)["lamp.header.title"].firstMatch
         XCTAssertTrue(title.wait(for: \.label, toEqual: "Modules", timeout: 10))
-        Thread.sleep(forTimeInterval: 0.5)
         XCTAssertEqual(title.label, "Modules")
         XCTAssertFalse(manager.exists, "Settings is still in front")
         keepScreenshot("module-manager")
@@ -607,7 +796,8 @@ final class Lamp_BibleUITests: XCTestCase {
         Thread.sleep(forTimeInterval: 0.5)
         XCTAssertTrue(lemma.exists)
         XCTAssertFalse(search.exists)
-        XCTAssertTrue(app.buttons["lamp.header.library"].exists)
+        XCTAssertTrue(app.buttons["lamp.header.back"].exists)
+        XCTAssertFalse(app.buttons["Library"].exists)
         XCTAssertTrue(app.buttons["lamp.dictionary.browse"].exists)
     }
 
@@ -717,6 +907,17 @@ struct StudyReaderUI {
         resizeTools(to: 0.48)
     }
 
+    func readerWordIsMarked(_ key: String) -> Bool {
+        let probe = app.descendants(matching: .any)["lamp.reader.wordFrames"].firstMatch
+        guard let value = probe.value as? String,
+              let frames = try? JSONDecoder().decode([String: CGRect].self, from: Data(value.utf8)),
+              let frame = frames[key] else {
+            XCTFail("Missing visible reader word " + key)
+            return false
+        }
+        return frames["marked." + key] == frame
+    }
+
     func tapReaderWord(_ key: String) {
         let probe = app.descendants(matching: .any)["lamp.reader.wordFrames"].firstMatch
         let deadline = Date().addingTimeInterval(12)
@@ -733,6 +934,18 @@ struct StudyReaderUI {
             RunLoop.current.run(until: Date().addingTimeInterval(0.1))
         } while Date() < deadline
         XCTFail("No stable visible frame for reader word \(key)")
+    }
+
+    func checkWordSheet(_ key: String) {
+        XCTAssertTrue(app.buttons["lamp.lexicon.close"].firstMatch.wait(for: \.isHittable, toEqual: true, timeout: 10))
+        XCTAssertTrue(app.staticTexts["lamp.lexicon.key.\(key)"].firstMatch.wait(for: \.isHittable, toEqual: true, timeout: 12))
+    }
+
+    func moveWordToPane(_ key: String) {
+        checkWordSheet(key)
+        tap("lamp.lexicon.more")
+        tap("Open in Tool Pane")
+        XCTAssertTrue(app.buttons["lamp.lexicon.close"].firstMatch.waitForNonExistence(timeout: 10))
     }
 
     func checkLexiconPane(_ key: String) {
@@ -865,7 +1078,7 @@ struct StudyReaderUI {
     }
 
     func openAndCloseLibraryAfterScrolling() {
-        tapHeader("lamp.header.library")
+        openLibraryFromBack()
         let library = app.navigationBars["Library"].firstMatch
         XCTAssertTrue(library.waitForExistence(timeout: 10), "Library must open after scrolling")
         tap("Close")
@@ -962,10 +1175,21 @@ struct StudyReaderUI {
         }
     }
 
+    func openLibraryFromBack() {
+        let back = app.buttons["lamp.header.back"].firstMatch
+        XCTAssertTrue(back.waitForExistence(timeout: 10))
+        back.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).press(forDuration: 1)
+        tap("Library")
+    }
+
     private func chooseLibraryPlace(_ place: String, title: String?) {
-        let library = app.buttons.matching(NSPredicate(format: "label == 'Library'")).firstMatch
-        XCTAssertTrue(library.waitForExistence(timeout: 45))
-        library.tap()
+        let library = app.buttons["lamp.bar.Library"].firstMatch
+        if app.buttons["lamp.header.back"].firstMatch.exists {
+            openLibraryFromBack()
+        } else {
+            XCTAssertTrue(library.waitForExistence(timeout: 45))
+            library.tap()
+        }
         XCTAssertTrue(app.navigationBars["Library"].waitForExistence(timeout: 10))
         let row = app.buttons["lamp.library.\(place)"].firstMatch
         for _ in 0..<5 where !row.isHittable {
@@ -1001,7 +1225,7 @@ struct StudyReaderUI {
         XCTAssertTrue(app.buttons["lamp.commentaries.beginnings"].firstMatch.waitForExistence(timeout: 15))
     }
 
-    private func showsCommentary(_ name: String) -> Bool {
+    func showsCommentary(_ name: String) -> Bool {
         let selected = NSPredicate(format: "identifier == %@ AND value == %@", "lamp.study.tools", name)
         return app.buttons.matching(selected).firstMatch.waitForExistence(timeout: 15)
     }

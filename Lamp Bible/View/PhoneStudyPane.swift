@@ -10,6 +10,9 @@ struct PhoneWordLookup: Identifiable {
     var query: String?
     /// Commentary can count uses in a different translation from the reader's.
     var sourceTranslationID: String?
+    var initialLexicon: String?
+    /// A Bible dictionary can reuse the sheet to show senses for a headword.
+    var isHeadword = false
     let id = UUID()
 
     static func strongs(_ key: String, translationID: String? = nil) -> Self {
@@ -19,26 +22,46 @@ struct PhoneWordLookup: Identifiable {
 
     @MainActor
     func view(translationID: String, inPane: Bool = false, navigate: ((Int) -> Void)? = nil) -> LexiconSheetView {
-        LexiconSheetView(word: word.text, strongs: word.strongs, morphology: word.morphology,
-                         gloss: word.gloss, subKeys: word.subKeys, translationId: sourceTranslationID ?? translationID,
+        LexiconSheetView(lookup: self, translationId: sourceTranslationID ?? translationID,
                          onNavigateToVerse: navigate, readerTranslationId: sourceTranslationID == nil ? nil : translationID,
-                         restrictToLexicon: lexicon, searchQuery: query, inPane: inPane)
+                         inPane: inPane)
     }
 }
 
-/// Only a visible reader pane takes over a lookup from its host.
+/// Only a visible, uncovered Lexicon follows taps. A closed pane is still
+/// available to the explicit action on the sheet.
 struct PhoneLexiconRoute {
-    private var pane: PhoneStudyPane?
+    private let pane: PhoneStudyPane?
+    private let visible: Bool
 
     init(pane: PhoneStudyPane? = nil, visible: Bool = false) {
-        self.pane = visible ? pane : nil
+        self.pane = pane
+        self.visible = visible
+    }
+
+    /// A sheet can hand the exact lookup to the pane before it disappears.
+    @MainActor var paneWordID: UUID? {
+        guard let pane, pane.mode == .lexicon, !pane.study.isChatOpen,
+              case .word(let lookup) = pane.lexicon else { return nil }
+        return lookup.id
+    }
+
+    func canOpenInPane(_ lookup: PhoneWordLookup) -> Bool {
+        pane != nil && !lookup.isHeadword
     }
 
     @MainActor
     func open(_ lookup: PhoneWordLookup, leaving sheet: StudySheetExit? = nil, otherwise present: () -> Void) {
-        guard let pane else { return present() }
+        guard visible, canOpenInPane(lookup), let pane, pane.mode == .lexicon, !pane.study.isChatOpen else { return present() }
         sheet?.dismiss()
         pane.lookUp(lookup)
+    }
+
+    @MainActor
+    func openInPane(_ lookup: PhoneWordLookup, leaving sheet: StudySheetExit) {
+        guard canOpenInPane(lookup), let pane else { return }
+        sheet.dismiss()
+        pane.showLexicon(lookup)
     }
 }
 
@@ -168,8 +191,13 @@ final class PhoneStudyPane {
         }
     }
 
+    func showLexicon(_ lookup: PhoneWordLookup) {
+        lookUp(lookup)
+        revealPanel()
+    }
+
     func lookUp(_ lookup: PhoneWordLookup) {
-        NotificationCenter.default.post(name: .lampLookedUpWordDismissed, object: nil)
+        NotificationCenter.default.post(name: .lampLookedUpWordDismissed, object: lookup.id)
         lexicon = .word(lookup)
         mode = .lexicon
     }
@@ -580,6 +608,8 @@ struct PhonePinnedWriting: View {
     @State private var revision = 0
     @State private var page = UUID()
     @State private var places = ModulePlaceOpener()
+    @Environment(\.readerLexicon) private var readerLexicon
+    @State private var sheetWord: PhoneWordLookup?
     @State private var lexicon: DictionaryArticlePlace?
     @State private var preview: PreviewSheetState?
     @State private var image: FullScreenImageItem?
@@ -608,6 +638,9 @@ struct PhonePinnedWriting: View {
         .sheet(item: $preview) { state in
             PreviewSheet(state: $preview, translationId: state.currentItem.translationId ?? translationID,
                          onNavigateToVerse: onNavigateToVerse, namedByLamp: true)
+        }
+        .sheet(item: $sheetWord) { lookup in
+            lookup.view(translationID: translationID, navigate: onNavigateToVerse)
         }
         .dictionaryArticleSheet($lexicon, translationID: translationID, onNavigateToVerse: onNavigateToVerse)
         .onReceive(NotificationCenter.default.publisher(for: .writingPageSaved)) { notice in
@@ -670,7 +703,8 @@ struct PhonePinnedWriting: View {
         }
         switch link {
         case .strongs(let key):
-            pane.lookUp(.strongs(key, translationID: translationID))
+            let lookup = PhoneWordLookup.strongs(key, translationID: translationID)
+            readerLexicon.open(lookup) { sheetWord = lookup }
         case .writing(let id):
             followTask = Task {
                 guard let next = await LinkedWriting.load(id: id), !Task.isCancelled,

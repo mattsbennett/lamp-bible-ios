@@ -131,11 +131,11 @@ final class PhoneStudyPaneTests: XCTestCase {
 
     func testSheetStrongsLinkDismissesBeforeShowingWord() {
         let pane = PhoneStudyPane(defaults: defaults, aiEnabled: false)
-        pane.mode = .notes
+        pane.mode = .lexicon
         let route = PhoneLexiconRoute(pane: pane, visible: true)
         var dismissed = false
         let exit = StudySheetExit {
-            XCTAssertEqual(pane.mode, .notes)
+            XCTAssertEqual(pane.mode, .lexicon)
             dismissed = true
         }
         route.open(.strongs("G26", translationID: "KJV"), leaving: exit) { XCTFail("Unexpected sheet") }
@@ -159,6 +159,7 @@ final class PhoneStudyPaneTests: XCTestCase {
 
     func testLocalDictionaryExitLeavesBookOpen() throws {
         let pane = PhoneStudyPane(defaults: defaults, aiEnabled: false)
+        pane.mode = .lexicon
         let local = AppNavigator()
         local.open(.dictionaryEntry(village.articlePlace))
         var bookOpen = true
@@ -198,9 +199,76 @@ final class PhoneStudyPaneTests: XCTestCase {
         XCTAssertEqual(PhoneVerseTool.wordColor("love"), .primary)
     }
 
-    func testReaderWordSelectsLexiconWithoutReplacingPin() {
+    func testHeadwordSensesStayOnTheirSheetEvenBesideLexicon() {
+        let pane = PhoneStudyPane(defaults: defaults, aiEnabled: false)
+        pane.mode = .lexicon
+        let route = PhoneLexiconRoute(pane: pane, visible: true)
+        var senses = PhoneWordLookup.strongs("light")
+        senses.isHeadword = true
+        var presented = false
+        route.open(senses) { presented = true }
+        XCTAssertTrue(presented)
+        XCTAssertFalse(route.canOpenInPane(senses))
+        XCTAssertNil(pane.lexicon)
+    }
+
+    func testTapsLeaveOtherToolsPinsAndCoveringChatAlone() {
+        let pane = PhoneStudyPane(defaults: defaults, aiEnabled: true)
+        pane.apply(.pin(greek))
+        let route = PhoneLexiconRoute(pane: pane, visible: true)
+        for mode in [ToolPanelMode.pinned, .commentary, .notes, .verse, .lexicon] {
+            pane.mode = mode
+            if mode == .lexicon { pane.showChat() }
+            let before = pane.study
+            var sheets = 0
+            route.open(.strongs("G26"), leaving: StudySheetExit { XCTFail("Left host") }) { sheets += 1 }
+            XCTAssertEqual(sheets, 1)
+            XCTAssertEqual(pane.study, before)
+            XCTAssertNil(pane.lexicon)
+        }
+    }
+
+    func testOpenInToolPaneRevealsTheReaderAndKeepsTheWholeLookup() {
+        let pane = PhoneStudyPane(defaults: defaults, aiEnabled: true)
+        pane.apply(.pin(greek))
+        pane.showChat()
+        defaults.set(false, forKey: "notesPanelVisible")
+        let route = PhoneLexiconRoute(pane: pane, visible: false)
+        var lookup = PhoneWordLookup.strongs("H430", translationID: "KJV")
+        XCTAssertFalse(PhoneLexiconRoute().canOpenInPane(lookup))
+        XCTAssertTrue(route.canOpenInPane(lookup))
+        lookup.lexicon = "strongs"
+        lookup.query = "god*"
+        lookup.initialLexicon = "strongs"
+        var dismissed = false
+        route.openInPane(lookup, leaving: StudySheetExit {
+            XCTAssertTrue(pane.study.isChatOpen)
+            dismissed = true
+        })
+        XCTAssertTrue(dismissed)
+        XCTAssertTrue(defaults.bool(forKey: "notesPanelVisible"))
+        XCTAssertFalse(pane.study.isChatOpen)
+        XCTAssertEqual(pane.mode, .lexicon)
+        XCTAssertEqual(pane.study.pinned, greek)
+        guard case .word(let shown) = pane.lexicon else { return XCTFail("Missing word") }
+        XCTAssertEqual(shown.id, lookup.id)
+        XCTAssertEqual(route.paneWordID, lookup.id)
+        pane.lookUp(.strongs("H430"))
+        XCTAssertNotEqual(route.paneWordID, lookup.id, "Even the same key can be a different word")
+        pane.mode = .commentary
+        XCTAssertNil(route.paneWordID)
+        XCTAssertEqual(shown.initialLexicon, "strongs")
+        let view = shown.view(translationID: "BSB", inPane: true)
+        XCTAssertEqual(view.translationId, "KJV")
+        XCTAssertEqual(view.readerTranslationId, "BSB")
+        XCTAssertEqual(view.restrictToLexicon, "strongs")
+        XCTAssertEqual(view.searchQuery, "god*")
+    }
+
+    func testReaderWordUpdatesVisibleLexiconWithoutReplacingPin() {
         let pane = PhoneStudyPane(defaults: defaults, aiEnabled: false)
         pane.apply(.pin(greek))
+        pane.mode = .lexicon
         let route = PhoneLexiconRoute(pane: pane, visible: true)
         let lookup = PhoneWordLookup.strongs("H430")
         route.open(lookup) { XCTFail("Unexpected sheet") }
@@ -224,14 +292,14 @@ final class PhoneStudyPaneTests: XCTestCase {
 
     func testHiddenPaneLeavesWordToSheet() {
         let pane = PhoneStudyPane(defaults: defaults, aiEnabled: true)
-        pane.mode = .notes
+        pane.mode = .lexicon
         let route = PhoneLexiconRoute(pane: pane, visible: false)
         var presented = false
         var left = false
         route.open(.strongs("G26"), leaving: StudySheetExit { left = true }) { presented = true }
         XCTAssertTrue(presented)
         XCTAssertFalse(left)
-        XCTAssertEqual(pane.mode, .notes)
+        XCTAssertEqual(pane.mode, .lexicon)
         XCTAssertNil(pane.lexicon)
     }
 
@@ -255,6 +323,7 @@ final class PhoneStudyPaneTests: XCTestCase {
 
     func testReaderSearchReleasesSheetAndKeepsLexiconAndQuery() throws {
         let pane = PhoneStudyPane(defaults: defaults, aiEnabled: false)
+        pane.mode = .lexicon
         let result = ModuleSearchResult(id: "1", moduleId: "strongs_hebrew", moduleName: "Hebrew",
                                         moduleType: .dictionary, title: "אֱלֹהִים\u{200E} (H430)", snippet: "",
                                         verseId: nil, rank: 0, strongsKey: "H430", bundledLexiconKey: "strongs")

@@ -2238,6 +2238,17 @@ struct ToolPanelView: View {
     private let scrollCoordinator = ScrollSyncCoordinator.shared
 
     var pane = PhoneStudyPane.shared
+    @Environment(\.readerLexicon) private var readerLexicon
+    @State private var sheetWord: PhoneWordLookup?
+    @State private var maximizedWord: PhoneWordLookup?
+    @State private var footnoteWord: PhoneWordLookup?
+
+    private func wordSheet(_ lookup: PhoneWordLookup) -> some View {
+        lookup.view(translationID: readerTranslationId ?? panelTranslation, navigate: onNavigateToVerse)
+            .presentationDetents([.medium, .large])
+            .presentationBackground(LampTheme.sheetBackground)
+    }
+
     private var panelMode: ToolPanelMode {
         get { pane.mode }
         nonmutating set { pane.mode = newValue }
@@ -2599,7 +2610,10 @@ struct ToolPanelView: View {
                 } else if panelMode == .verse {
                     PhoneVerseTool(
                         source: verseSource, visible: book * 1_000_000 + chapter * 1_000 + currentVerse,
-                        text: toolText, openWord: { pane.lookUp(PhoneWordLookup(word: $0)) },
+                        text: toolText, openWord: { word in
+                            let lookup = PhoneWordLookup(word: word, sourceTranslationID: readerTranslationId)
+                            readerLexicon.open(lookup) { sheetWord = lookup }
+                        },
                         openPassage: { verseSource.destination = $0 }
                     )
                 } else if panelMode == .notes {
@@ -2737,8 +2751,10 @@ struct ToolPanelView: View {
             commentaryNumberingGeneration += 1
             settingsRevision &+= 1
         }
+        .sheet(item: $sheetWord, content: wordSheet)
         .sheet(isPresented: $isMaximized) {
             maximizedNotesSheet
+                .sheet(item: $maximizedWord, content: wordSheet)
                 .dictionaryArticleSheet($maximizedArticle, translationID: panelTranslation,
                                         readerTranslationID: readerTranslationId, onNavigateToVerse: onNavigateToVerse)
                 .environment(\.leaveStudySheet, StudySheetExit { isMaximized = false })
@@ -3299,6 +3315,8 @@ struct ToolPanelView: View {
         }
         .sheet(item: $commentaryFootnote) { footnote in
             commentaryFootnoteSheetContent(footnote: footnote)
+                .sheet(item: $footnoteWord, content: wordSheet)
+                .environment(\.leaveStudySheet, StudySheetExit { commentaryFootnote = nil })
         }
         .onChange(of: commentaryRequest) { commentaryPlaces.cancelDictionary() }
         .onDisappear { commentaryPlaces.cancel() }
@@ -3335,7 +3353,8 @@ struct ToolPanelView: View {
                         openCommentaryReference(sv: sv, ev: ev, at: nil)
                     },
                     onStrongsTap: { strongsKey in
-                        pane.lookUp(.strongs(strongsKey, translationID: panelTranslation))
+                        let lookup = PhoneWordLookup.strongs(strongsKey, translationID: panelTranslation)
+                        readerLexicon.open(lookup) { sheetWord = lookup }
                     },
                     onFootnoteTap: { _, footnote in
                         commentaryFootnote = footnote
@@ -3911,8 +3930,10 @@ struct ToolPanelView: View {
                             commentaryPreviewState = PreviewSheetState(currentItem: item, allItems: [item])
                         },
                         onStrongsTap: { strongsKey in
-                            commentaryFootnote = nil
-                            pane.lookUp(.strongs(strongsKey, translationID: panelTranslation))
+                            let lookup = PhoneWordLookup.strongs(strongsKey, translationID: panelTranslation)
+                            readerLexicon.open(lookup, leaving: StudySheetExit { commentaryFootnote = nil }) {
+                                footnoteWord = lookup
+                            }
                         }
                     )
                 }
@@ -4267,8 +4288,11 @@ struct ToolPanelView: View {
                 else { noteArticle = place }
             },
             onStrongs: { key in
-                isMaximized = false
-                pane.lookUp(.strongs(key, translationID: panelTranslation))
+                let lookup = PhoneWordLookup.strongs(key, translationID: panelTranslation)
+                readerLexicon.open(lookup, leaving: StudySheetExit { isMaximized = false }) {
+                    if isMaximized { maximizedWord = lookup }
+                    else { sheetWord = lookup }
+                }
             },
             onEditVerseRange: { sectionIndex in
                 if sectionIndex < sections.count && !sections[sectionIndex].isGeneral {

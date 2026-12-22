@@ -60,18 +60,12 @@ struct DictionaryArticleSheet: View {
     @Environment(\.readerLexicon) private var readerLexicon
     @State private var revision = 0
 
-    private struct Lookup: Identifiable {
-        let key: String
-        var lexicon: String?
-        let id = UUID()
-    }
-
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @SceneStorage("readerTranslationId") private var windowTranslation = ""
     @State private var path: [DictionaryArticlePlace] = []
     @State private var preview: PreviewSheetState?
-    @State private var lookup: Lookup?
+    @State private var lookup: PhoneWordLookup?
     @State private var linkedBook: BookLinkedBook?
     @State private var commentary: CommentaryLinkPage?
     @State private var alert: BookPlaceAlert?
@@ -111,13 +105,12 @@ struct DictionaryArticleSheet: View {
         }
         .sheet(item: $lookup) { item in
             LexiconSheetView(
-                word: "", strongs: [item.key], morphology: nil, translationId: translationID,
-                onNavigateToVerse: navigate,
+                lookup: item, translationId: translationID, onNavigateToVerse: navigate,
                 readerTranslationId: PreviewSheet.departureTranslation(
                     host: readerTranslationID, window: windowTranslation, preview: translationID
-                ),
-                restrictToLexicon: item.lexicon
+                )
             )
+            .environment(\.leaveStudySheet, lookupExit)
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
@@ -142,6 +135,13 @@ struct DictionaryArticleSheet: View {
         .onDisappear { places.cancel() }
     }
 
+    private var lookupExit: StudySheetExit {
+        StudySheetExit {
+            if !inline { dismiss() }
+            leaveStudySheet?.dismiss()
+        }
+    }
+
     private var navigate: ((Int) -> Void)? {
         onNavigateToVerse.map { navigate in
             { verse in
@@ -162,7 +162,10 @@ struct DictionaryArticleSheet: View {
             back: path.isEmpty ? nil : { _ = path.popLast() }
         ) { entry in
             places.cancel()
-            lookup = Lookup(key: entry.key, lexicon: "user-\(entry.moduleID)")
+            var word = PhoneWordLookup.strongs(entry.key, translationID: translationID)
+            word.lexicon = "user-\(entry.moduleID)"
+            word.isHeadword = true
+            lookup = word
         }
         .id(place)
         .id(text.size)
@@ -220,11 +223,8 @@ struct DictionaryArticleSheet: View {
                 preview = PreviewSheetState(currentItem: item, allItems: [item])
             }
         case .strongs(let key):
-            let exit = StudySheetExit {
-                if !inline { dismiss() }
-                leaveStudySheet?.dismiss()
-            }
-            readerLexicon.open(.strongs(key, translationID: translationID), leaving: exit) { lookup = Lookup(key: key) }
+            let word = PhoneWordLookup.strongs(key, translationID: translationID)
+            readerLexicon.open(word, leaving: lookupExit) { lookup = word }
         case .bookPlace(let place):
             places.books.open(place) { opening in
                 guard origin == path else { return }

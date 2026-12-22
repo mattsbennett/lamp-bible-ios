@@ -147,9 +147,7 @@ struct CommentaryLinkSheet: View {
             set: { strongsKey = $0?.key }
         )) { item in
             LexiconSheetView(
-                word: "",
-                strongs: [item.key],
-                morphology: nil,
+                lookup: .strongs(item.key, translationID: translationID),
                 translationId: translationID,
                 onNavigateToVerse: onNavigateToVerse.map { navigate in
                     { verse in
@@ -160,6 +158,7 @@ struct CommentaryLinkSheet: View {
                 },
                 readerTranslationId: arrowTranslationID
             )
+            .environment(\.leaveStudySheet, leaveStudySheet ?? StudySheetExit { dismiss() })
             .presentationDetents([.fraction(0.325), .medium, .large])
             .presentationDragIndicator(.visible)
             .presentationContentInteraction(.scrolls)

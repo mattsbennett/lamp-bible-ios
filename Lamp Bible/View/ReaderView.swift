@@ -435,7 +435,7 @@ struct ChapterTextView: UIViewRepresentable {
     let showStrongsHints: Bool
     let highlightsByVerse: [Int: [HighlightEntry]]  // Highlights keyed by verse ref
     let onAddNote: (TranslationVerse) -> Void
-    let onShowStrongs: (AnnotatedWord) -> Void
+    let onShowStrongs: (PhoneWordLookup) -> Void
     var onSearchText: ((String) -> Void)?
     /// Names a colour and style as a theme of the set shown.
     var onEditTheme: ((HighlightColor, HighlightStyle, HighlightTheme?) -> Void)? = nil
@@ -1338,12 +1338,13 @@ struct ChapterTextView: UIViewRepresentable {
         /// are what the lexicon answers and the accent among scripture's
         /// words reads as part of the words of Christ (ColorRules.md).
         private var lookedUpWordRange: NSRange?
+        private var markedLookupID: UUID?
         private var clearLookedUpObserver: NSObjectProtocol?
 
         /// The word's attributes before it was marked, put back afterwards.
         private var lookedUpWordOriginal: NSAttributedString?
 
-        func markLookedUpWord(_ range: NSRange) {
+        func markLookedUpWord(_ range: NSRange, lookupID: UUID? = nil) {
             guard let textView, range.location != NSNotFound, range.length > 0,
                   range.location + range.length <= textView.textStorage.length else { return }
             clearLookedUpWord()
@@ -1355,10 +1356,13 @@ struct ChapterTextView: UIViewRepresentable {
                 .underlineColor: UIColor.lampOriginalLanguage,
             ], range: range)
             lookedUpWordRange = range
+            markedLookupID = lookupID
             if clearLookedUpObserver == nil {
                 clearLookedUpObserver = NotificationCenter.default.addObserver(
                     forName: .lampLookedUpWordDismissed, object: nil, queue: .main
-                ) { [weak self] _ in
+                ) { [weak self] note in
+                    // Changing the host of the same lookup keeps its original range.
+                    if let retained = note.object as? UUID, retained == self?.markedLookupID { return }
                     self?.clearLookedUpWord()
                 }
             }
@@ -1367,6 +1371,7 @@ struct ChapterTextView: UIViewRepresentable {
         func clearLookedUpWord() {
             guard let textView, let range = lookedUpWordRange, let original = lookedUpWordOriginal else { return }
             lookedUpWordRange = nil
+            markedLookupID = nil
             lookedUpWordOriginal = nil
             let storage = textView.textStorage
             // Only if the text is still the one marked: a rebuild replaces it.
@@ -1548,8 +1553,10 @@ struct ChapterTextView: UIViewRepresentable {
 
             // Check if tapped on a Strong's annotated word
             if let annotatedWord = attributes[.strongsWord] as? AnnotatedWord {
-                parent.onShowStrongs(annotatedWord)
-                markLookedUpWord(wholeWord(annotatedWord, around: wordRange, in: textView.attributedText))
+                let lookup = PhoneWordLookup(word: annotatedWord)
+                parent.onShowStrongs(lookup)
+                markLookedUpWord(wholeWord(annotatedWord, around: wordRange, in: textView.attributedText),
+                                 lookupID: lookup.id)
                 return
             }
 
@@ -1919,7 +1926,7 @@ struct ChapterTextView: UIViewRepresentable {
             }
             if let word {
                 let lookUp = parent.onShowStrongs
-                model.onLookUp = { lookUp(word) }
+                model.onLookUp = { lookUp(PhoneWordLookup(word: word)) }
             }
             model.onRemove = { [weak self] in self?.removeHighlights(in: removing, of: current) }
             model.onNameTheme = parent.onEditTheme
@@ -2034,7 +2041,7 @@ enum VerseTextOffsets {
 
 // Custom attribute keys for verse IDs and Strong's annotations
 extension Notification.Name {
-    /// The marked word or note is no longer showing.
+    /// Clear marks except the lookup still showing, if its UUID is supplied.
     static let lampLookedUpWordDismissed = Notification.Name("LampLookedUpWordDismissed")
 }
 
@@ -3650,8 +3657,7 @@ struct ReaderView: View {
                                 onAddNote: { (verse: TranslationVerse) -> Void in
                                     onVerseAction?(verse.verse, .addNote)
                                 },
-                                onShowStrongs: { (annotatedWord: AnnotatedWord) -> Void in
-                                    let lookup = PhoneWordLookup(word: annotatedWord)
+                                onShowStrongs: { lookup in
                                     readerLexicon.open(lookup) { sheetWord = lookup }
                                 },
                                 onSearchText: { (text: String) -> Void in
@@ -4052,7 +4058,7 @@ struct ReaderView: View {
                 if asked { showingSearch = true }
             }
             .sheet(item: $sheetWord, onDismiss: {
-                NotificationCenter.default.post(name: .lampLookedUpWordDismissed, object: nil)
+                NotificationCenter.default.post(name: .lampLookedUpWordDismissed, object: readerLexicon.paneWordID)
             }) { lookup in
                 lookup.view(translationID: translationId) { verseId in
                     requestScrollAnimated = false

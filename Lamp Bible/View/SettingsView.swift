@@ -12,14 +12,62 @@ import AVFoundation
 import LampCore
 import LampModuleKit
 
+struct SettingsPageTitle: View {
+    let title: String
+    init(_ title: String) { self.title = title }
+
+    var body: some View {
+        Text(title)
+            .font(.largeTitle.bold())
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .listRowBackground(Color.clear)
+            .listRowInsets(EdgeInsets())
+            .listRowSeparator(.hidden)
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityIdentifier("lamp.header.title")
+    }
+}
+
+/// The title belongs to the list. Only the controls float above it.
+struct SettingsControls<Actions: View>: View {
+    @State private var window = WindowControlsInsets()
+    @ViewBuilder let actions: () -> Actions
+
+    var body: some View {
+        HStack {
+            LampBackButton(inSettings: true).padding(.leading, window.leading)
+            Spacer()
+            actions().padding(.trailing, window.trailing)
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 16)
+        .frame(minHeight: LampHeaderGeometry.expandedHeight)
+        .background(WindowControlsInsetReader(insets: $window))
+    }
+}
+
+extension View {
+    /// Keep controls outside the list's scroll-edge bar. The margin scrolls
+    /// away with the title, while the buttons hit-test above every row.
+    func settingsPage<Actions: View>(@ViewBuilder actions: @escaping () -> Actions) -> some View {
+        navigationBarBackButtonHidden(true)
+            .toolbar(.hidden, for: .navigationBar)
+            .contentMargins(.top, LampHeaderGeometry.expandedHeight, for: .scrollContent)
+            .overlay(alignment: .top) {
+                SettingsControls(actions: actions).zIndex(1)
+            }
+    }
+}
+
 struct SettingsView: View {
     /// "1.2.0 (1)": the marketing version and the build.
-    static var appVersion: String {
+    static let appVersion: String = {
         let info = Bundle.main.infoDictionary
         let version = info?["CFBundleShortVersionString"] as? String ?? "?"
         let build = info?["CFBundleVersion"] as? String ?? "?"
         return "\(version) (\(build))"
-    }
+    }()
 
     /// How many modules and translations the library holds, for the sync
     /// section. It fetches every row of both, so it runs off the main actor.
@@ -86,21 +134,23 @@ struct SettingsView: View {
     @Environment(\.horizontalSizeClass) var horizontalSizeClass
     @AppStorage("notesPanelOrientation") private var notesPanelOrientation: String = "bottom"
     @AppStorage("readerSimplifiedText") private var readerSimplifiedText: Bool = false
-    let externalApps: [ExternalBibleApp]
+    let installedApps: Set<ExternalBibleApp>
 
     init(
-        externalApps: [ExternalBibleApp],
+        installedApps: Set<ExternalBibleApp>,
         userSettings: Binding<UserSettings>,
         planViewRefreshId: Binding<UUID>
     ) {
-        self.externalApps = externalApps
+        self.installedApps = installedApps
+        _syncBackend = State(initialValue: SyncCoordinator.shared.settings.backend)
         _userSettings = userSettings
         _planViewRefreshID = planViewRefreshId
     }
 
     @ViewBuilder
     private var readAloudSection: some View {
-        ReadAloudSettingsSection(translationId: userSettings.readerTranslation)
+        ReadAloudSettingsSection(translationId: userSettings.readerTranslationId)
+            .id(userSettings.readerTranslationId)
     }
 
     func scheduleRecurringNotification(at date: Date) {
@@ -191,10 +241,8 @@ struct SettingsView: View {
     }
 
     var body: some View {
-        ZStack {
-            if settingsReady { settingsForm }
-            else { ProgressView() }
-        }
+        settingsForm
+        .toolbar(.hidden, for: .navigationBar)
         .task(id: savedExceptions) {
             let data = savedExceptions
             let value = await Task.detached { try? JSONDecoder().decode(LibraryExceptions.self, from: data) }.value
@@ -211,14 +259,17 @@ struct SettingsView: View {
             settingsReady = true
         }
         .task {
-            await syncCoordinator.reloadSettings()
+            // The live coordinator owns provider changes. Opening Settings
+            // must not reconfigure storage or reread its credentials on main.
+            await syncCoordinator.launchTask?.value
+            let password = await Task.detached { KeychainHelper.getWebDAVPassword() }.value
             guard !Task.isCancelled else { return }
             let settings = syncCoordinator.settings
             syncBackend = settings.backend
             previousBackend = settings.backend
             webdavURL = settings.webdavURL ?? ""
             webdavUsername = settings.webdavUsername ?? ""
-            webdavPassword = KeychainHelper.getWebDAVPassword() ?? ""
+            webdavPassword = password ?? ""
             hasLoadedSettings = true
 
             let available = await syncCoordinator.isAvailable
@@ -238,8 +289,7 @@ struct SettingsView: View {
     private var settingsForm: some View {
         Group {
             Form {
-                let generator = UINotificationFeedbackGenerator()
-
+                SettingsPageTitle("Settings")
                 Section {
                     SettingsIdentityCard(
                         moduleCount: moduleCount,
@@ -272,6 +322,130 @@ struct SettingsView: View {
                     Text("Modules").lampSectionHeader()
                 }
 
+                // The title, identity and module links can draw immediately.
+                // Append the editable sections once their values are in hand.
+                if settingsReady {
+                    preferenceSections
+                }
+            }
+            // Even room between groups, so a footer never sits against the
+            // next group's header.
+            .listSectionSpacing(20)
+            .contentMargins(.top, 0, for: .scrollContent)
+            .navigationBarTitleDisplayMode(.inline)
+            // Migration confirmation dialog
+            .alert("Migrate Data?", isPresented: $showingMigrationDialog) {
+                Button("Migrate") {
+                    Task {
+                        await performSwitch(migrateData: true)
+                    }
+                }
+                Button("Switch Only", role: .destructive) {
+                    // Show secondary confirmation about data wipe
+                    // Dismiss migration dialog first to prevent it from re-appearing
+                    showingMigrationDialog = false
+                    showingWipeConfirmation = true
+                }
+                Button("Cancel", role: .cancel) {
+                    pendingBackendChange = nil
+                }
+            } message: {
+                if let newBackend = pendingBackendChange {
+                    Text(newBackend.usesRemoteStorage
+                         ? "Switching from \(syncBackend.displayName) to \(newBackend.displayName).\n\n'Migrate' keeps this device's library and syncs it there, merged with any library already there.\n'Switch Only' starts fresh (wipes local data)."
+                         : "Switching from \(syncBackend.displayName) to \(newBackend.displayName).\n\n'Migrate' keeps your library on this device.\n'Switch Only' starts fresh (wipes local data).")
+                } else {
+                    Text("Would you like to migrate your data to the new storage?")
+                }
+            }
+            // Wipe confirmation dialog (secondary confirmation for Switch Only)
+            .alert("Wipe Local Data?", isPresented: $showingWipeConfirmation) {
+                Button("Wipe & Switch", role: .destructive) {
+                    Task {
+                        await performSwitch(migrateData: false)
+                    }
+                }
+                Button("Cancel", role: .cancel) {
+                    pendingBackendChange = nil
+                }
+            } message: {
+                Text("This will permanently delete all your notes, writing, and highlights from this device.\n\nThis cannot be undone.")
+            }
+            // Migration progress sheet
+            .sheet(isPresented: $isMigrating) {
+                MigrationProgressView(
+                    progress: nil,
+                    result: migrationResult,
+                    destination: switchTarget,
+                    wipedLocal: switchWipesLocal,
+                    switched: syncBackend == switchTarget,
+                    onDismiss: {
+                        isMigrating = false
+                        migrationResult = nil
+                    }
+                )
+                .interactiveDismissDisabled(migrationResult == nil)
+            }
+            // WebDAV setup sheet
+            .sheet(isPresented: $showingWebDAVSetup, onDismiss: {
+                // The switch starts once the sheet is gone, so its progress
+                // sheet can show. Swiped away with no choice is a cancel.
+                if let migrates = webDAVSetupMigrates {
+                    webDAVSetupMigrates = nil
+                    Task { await performSwitch(migrateData: migrates) }
+                } else {
+                    pendingBackendChange = nil
+                }
+            }) {
+                WebDAVSetupSheet(
+                    sourceBackend: syncBackend,
+                    webdavURL: $webdavURL,
+                    webdavUsername: $webdavUsername,
+                    webdavPassword: $webdavPassword,
+                    onCancel: {
+                        showingWebDAVSetup = false
+                        pendingBackendChange = nil
+                    },
+                    onSwitchOnly: {
+                        // Wipe confirmed in the sheet.
+                        webDAVSetupMigrates = false
+                        showingWebDAVSetup = false
+                    },
+                    onMigrate: {
+                        webDAVSetupMigrates = true
+                        showingWebDAVSetup = false
+                    }
+                )
+            }
+            // WebDAV configuration sheet (for editing existing config)
+            .sheet(isPresented: $showingWebDAVConfig) {
+                WebDAVConfigSheet(
+                    webdavURL: $webdavURL,
+                    webdavUsername: $webdavUsername,
+                    webdavPassword: $webdavPassword,
+                    onDone: { success in
+                        showingWebDAVConfig = false
+                        if success {
+                            Task {
+                                iCloudAvailable = await SyncCoordinator.shared.isAvailable
+                            }
+                        }
+                    }
+                )
+            }
+            .sheet(isPresented: $showingNoteConflicts) {
+                NoteConflictView()
+            }
+            .sheet(isPresented: $showingDevotionalConflicts) {
+                DevotionalConflictView()
+            }
+        }
+    }
+
+    @ViewBuilder private var preferenceSections: some View {
+        let generator = UINotificationFeedbackGenerator()
+        Group {
+            Group {
                 // MARK: - Sync Settings
                 Section {
                     Picker(selection: $syncBackend) {
@@ -288,7 +462,7 @@ struct SettingsView: View {
                     // One switch at a time: a second pick while the first
                     // still syncs would skip its setup and show a provider
                     // that isn't in use.
-                    .disabled(pendingBackendChange != nil)
+                    .disabled(!hasLoadedSettings || pendingBackendChange != nil)
                     .onChange(of: syncBackend) { oldValue, newValue in
                         // Ignore initial load, changes while handling a
                         // pending switch, and the picker being set to the
@@ -406,6 +580,7 @@ struct SettingsView: View {
                                 }
                             }
                             .buttonStyle(.plain)
+                            .disabled(!hasLoadedSettings)
                         }
 
                         // Manual sync button
@@ -551,6 +726,8 @@ struct SettingsView: View {
                     }
                 }
 
+            }
+            Group {
                 // MARK: - Reading Plan Settings
                 Section {
                     Toggle(isOn: Binding(
@@ -600,8 +777,8 @@ struct SettingsView: View {
                 Section {
                     // Apps that can be chosen get rows; those not installed are
                     // named once, in a line, rather than as rows that do nothing.
-                    let choosable = externalApps.filter { $0.application == nil || $0.isInstalled }
-                    let uninstalled = externalApps.filter { $0.application != nil && !$0.isInstalled }
+                    let choosable = externalBibleApps.filter { $0.application == nil || installedApps.contains($0) }
+                    let uninstalled = externalBibleApps.filter { $0.application != nil && !installedApps.contains($0) }
                     ForEach(choosable) { app in
                         let chosen = userSettings.planExternalBible == app.name
                             || (userSettings.planExternalBible == nil && app.name == "None")
@@ -841,118 +1018,6 @@ struct SettingsView: View {
                     Text("This will delete all writing and user-created content. This cannot be undone.")
                 }
 #endif
-            }
-            // Even room between groups, so a footer never sits against the
-            // next group's header.
-            .listSectionSpacing(20)
-            .lampScreenBar {
-                LampScreenHeader(showsDeparture: false) { LampHeaderTitle("Settings") } actions: { EmptyView() }
-            }
-            // Migration confirmation dialog
-            .alert("Migrate Data?", isPresented: $showingMigrationDialog) {
-                Button("Migrate") {
-                    Task {
-                        await performSwitch(migrateData: true)
-                    }
-                }
-                Button("Switch Only", role: .destructive) {
-                    // Show secondary confirmation about data wipe
-                    // Dismiss migration dialog first to prevent it from re-appearing
-                    showingMigrationDialog = false
-                    showingWipeConfirmation = true
-                }
-                Button("Cancel", role: .cancel) {
-                    pendingBackendChange = nil
-                }
-            } message: {
-                if let newBackend = pendingBackendChange {
-                    Text(newBackend.usesRemoteStorage
-                         ? "Switching from \(syncBackend.displayName) to \(newBackend.displayName).\n\n'Migrate' keeps this device's library and syncs it there, merged with any library already there.\n'Switch Only' starts fresh (wipes local data)."
-                         : "Switching from \(syncBackend.displayName) to \(newBackend.displayName).\n\n'Migrate' keeps your library on this device.\n'Switch Only' starts fresh (wipes local data).")
-                } else {
-                    Text("Would you like to migrate your data to the new storage?")
-                }
-            }
-            // Wipe confirmation dialog (secondary confirmation for Switch Only)
-            .alert("Wipe Local Data?", isPresented: $showingWipeConfirmation) {
-                Button("Wipe & Switch", role: .destructive) {
-                    Task {
-                        await performSwitch(migrateData: false)
-                    }
-                }
-                Button("Cancel", role: .cancel) {
-                    pendingBackendChange = nil
-                }
-            } message: {
-                Text("This will permanently delete all your notes, writing, and highlights from this device.\n\nThis cannot be undone.")
-            }
-            // Migration progress sheet
-            .sheet(isPresented: $isMigrating) {
-                MigrationProgressView(
-                    progress: nil,
-                    result: migrationResult,
-                    destination: switchTarget,
-                    wipedLocal: switchWipesLocal,
-                    switched: syncBackend == switchTarget,
-                    onDismiss: {
-                        isMigrating = false
-                        migrationResult = nil
-                    }
-                )
-                .interactiveDismissDisabled(migrationResult == nil)
-            }
-            // WebDAV setup sheet
-            .sheet(isPresented: $showingWebDAVSetup, onDismiss: {
-                // The switch starts once the sheet is gone, so its progress
-                // sheet can show. Swiped away with no choice is a cancel.
-                if let migrates = webDAVSetupMigrates {
-                    webDAVSetupMigrates = nil
-                    Task { await performSwitch(migrateData: migrates) }
-                } else {
-                    pendingBackendChange = nil
-                }
-            }) {
-                WebDAVSetupSheet(
-                    sourceBackend: syncBackend,
-                    webdavURL: $webdavURL,
-                    webdavUsername: $webdavUsername,
-                    webdavPassword: $webdavPassword,
-                    onCancel: {
-                        showingWebDAVSetup = false
-                        pendingBackendChange = nil
-                    },
-                    onSwitchOnly: {
-                        // Wipe confirmed in the sheet.
-                        webDAVSetupMigrates = false
-                        showingWebDAVSetup = false
-                    },
-                    onMigrate: {
-                        webDAVSetupMigrates = true
-                        showingWebDAVSetup = false
-                    }
-                )
-            }
-            // WebDAV configuration sheet (for editing existing config)
-            .sheet(isPresented: $showingWebDAVConfig) {
-                WebDAVConfigSheet(
-                    webdavURL: $webdavURL,
-                    webdavUsername: $webdavUsername,
-                    webdavPassword: $webdavPassword,
-                    onDone: { success in
-                        showingWebDAVConfig = false
-                        if success {
-                            Task {
-                                iCloudAvailable = await SyncCoordinator.shared.isAvailable
-                            }
-                        }
-                    }
-                )
-            }
-            .sheet(isPresented: $showingNoteConflicts) {
-                NoteConflictView()
-            }
-            .sheet(isPresented: $showingDevotionalConflicts) {
-                DevotionalConflictView()
             }
         }
     }
@@ -1544,7 +1609,10 @@ private struct ReadAloudSettingsSection: View {
 
     @AppStorage("readAloudFollowsText") private var followsText: Bool = true
     @AppStorage(LampPronunciation.GreekReading.preferenceKey) private var greekReading = ""
-    @State private var hasGreekVoice = WordSpeaker.hasGreekVoice
+    @State private var hasGreekVoice = false
+    @State private var automaticVoice: AVSpeechSynthesisVoice?
+    @State private var voiceRevision = 0
+    @State private var loaded = false
     @State private var languageCode: String?
     @State private var voices: [AVSpeechSynthesisVoice] = []
     @State private var selectedVoiceId: String = ""
@@ -1565,7 +1633,14 @@ private struct ReadAloudSettingsSection: View {
             }
             .tint(.accentColor)
 
-            if voices.isEmpty {
+            .task(id: voiceRevision) { await load() }
+            .onReceive(NotificationCenter.default.publisher(for: AVSpeechSynthesizer.availableVoicesDidChangeNotification)) { _ in
+                voiceRevision &+= 1
+            }
+
+            if !loaded {
+                ProgressView()
+            } else if voices.isEmpty {
                 Text(noVoiceText)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -1619,7 +1694,7 @@ private struct ReadAloudSettingsSection: View {
                 }
             }
             .disabled(!hasGreekVoice)
-            if !hasGreekVoice {
+            if loaded && !hasGreekVoice {
                 Text("Modern Greek needs a Greek voice. Add one in \(SpeechVoiceCatalog.voicesSettingsPath).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -1636,18 +1711,6 @@ private struct ReadAloudSettingsSection: View {
             }
             .foregroundStyle(LampTheme.caption)
         }
-        .task(id: translationId) {
-            load()
-        }
-        // A voice downloaded in Settings while Lamp waits is listed, and
-        // chosen automatically, as soon as it arrives.
-        .onReceive(NotificationCenter.default.publisher(for: AVSpeechSynthesizer.availableVoicesDidChangeNotification)) { _ in
-            load()
-        }
-    }
-
-    private var automaticVoice: AVSpeechSynthesisVoice? {
-        SpeechVoiceCatalog.automaticVoice(for: languageCode)
     }
 
     /// The voice reading aloud now: the one chosen, else the automatic one.
@@ -1663,13 +1726,21 @@ private struct ReadAloudSettingsSection: View {
         return "No \(languageName) voice is installed, so this translation can't be read aloud. \(howToFix)"
     }
 
-    private func load() {
-        hasGreekVoice = WordSpeaker.hasGreekVoice
-        let language = (try? TranslationDatabase.shared.getTranslation(id: translationId))?.language
+    private func load() async {
+        let revision = voiceRevision
+        let (language, greek, available, automatic, chosen) = await Task.detached { [translationId] in
+            let language = (try? TranslationDatabase.shared.getTranslation(id: translationId))?.language
+            return (language, WordSpeaker.hasGreekVoice, SpeechVoiceCatalog.voices(for: language),
+                    SpeechVoiceCatalog.automaticVoice(for: language),
+                    SpeechVoiceCatalog.preferredVoiceIdentifier(for: language))
+        }.value
+        guard !Task.isCancelled, revision == voiceRevision else { return }
         languageCode = language
-        voices = SpeechVoiceCatalog.voices(for: language)
+        hasGreekVoice = greek
+        voices = available
+        automaticVoice = automatic
+        loaded = true
         // The voice chosen, where it is still installed; otherwise Automatic.
-        let chosen = SpeechVoiceCatalog.preferredVoiceIdentifier(for: language)
         selectedVoiceId = voices.contains { $0.identifier == chosen } ? chosen ?? "" : ""
     }
 }
@@ -1800,7 +1871,7 @@ struct SettingsViewPreview: View {
 
     var body: some View {
         SettingsView(
-            externalApps: externalBibleApps,
+            installedApps: [],
             userSettings: $settings,
             planViewRefreshId: $previewUUID
         )

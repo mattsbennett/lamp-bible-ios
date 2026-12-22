@@ -25,8 +25,6 @@ struct LampHeaderHistory {
     var backLabel: String {
         steps.first.map { "Back to \($0.displayName)" } ?? "Back"
     }
-
-    static let libraryLabel = LampLibraryPlaces.title
 }
 
 /// The title gets a finite proposal so even a menu label can truncate.
@@ -53,16 +51,11 @@ private struct HeaderLayout: Layout {
 }
 
 struct LampScreenHeader<Title: View, Actions: View>: View {
-    @Environment(AppNavigator.self) private var navigator: AppNavigator?
-    @Environment(\.dismiss) private var dismiss
     @State private var windowControls = WindowControlsInsets()
 
     var compact = false
-    var showsDeparture = true
     /// A picker or preview presented over a screen leaves its host in place.
     var close: (() -> Void)? = nil
-    /// A Settings sub-page dismisses within its tab.
-    var backTo: String? = nil
     @ViewBuilder let title: () -> Title
     @ViewBuilder let actions: () -> Actions
 
@@ -77,7 +70,7 @@ struct LampScreenHeader<Title: View, Actions: View>: View {
     private var bar: some View {
         HeaderLayout(height: compact ? LampHeaderGeometry.compactHeight : LampHeaderGeometry.expandedHeight) {
             HStack(spacing: 0) {
-                if !compact && showsDeparture { departure }
+                if !compact { departure }
             }
             .padding(.leading, windowControls.leading)
 
@@ -102,33 +95,44 @@ struct LampScreenHeader<Title: View, Actions: View>: View {
             Button(action: close) { LampHeaderIcon("xmark") }
                 .accessibilityLabel("Close")
                 .modifier(HeaderGlass(shape: Circle()))
-        } else if let navigator {
+        } else {
+            LampBackButton()
+        }
+    }
+}
+
+struct LampBackButton: View {
+    @Environment(AppNavigator.self) private var navigator: AppNavigator?
+    @Environment(\.dismiss) private var dismiss
+    var inSettings = false
+
+    var body: some View {
+        if let navigator {
             let history = LampHeaderHistory(navigator)
-            HStack(spacing: 0) {
-                Menu {
-                    if let backTo {
-                        Button(backTo) { dismiss() }
-                    }
+            Menu {
+                if inSettings {
+                    Button("Settings") { dismiss() }
+                } else {
                     ForEach(history.steps, id: \.self) { step in
                         Button(step.displayName) { navigator.pop(to: step) }
                     }
-                } label: {
-                    LampHeaderIcon("chevron.backward")
-                } primaryAction: {
-                    if backTo != nil { dismiss() }
-                    else if let step = history.steps.first { navigator.pop(to: step) }
                 }
-                .menuStyle(.button)
-                .menuIndicator(.hidden)
-                .frame(width: 44, height: 44)
-                .accessibilityLabel(backTo.map { "Back to \($0)" } ?? history.backLabel)
-                .accessibilityIdentifier("lamp.header.back")
-                Rectangle().fill(.secondary.opacity(0.3)).frame(width: 1, height: 24)
-                Button(action: navigator.libraryTapped) { LampHeaderIcon(LampLibraryPlaces.systemImage) }
-                    .accessibilityLabel(LampHeaderHistory.libraryLabel)
-                    .accessibilityIdentifier("lamp.header.library")
+                Divider()
+                Button(LampLibraryPlaces.title, systemImage: LampLibraryPlaces.systemImage,
+                       action: navigator.libraryTapped)
+            } label: {
+                LampHeaderIcon("chevron.backward")
+            } primaryAction: {
+                if inSettings { dismiss() }
+                else if let step = history.steps.first { navigator.pop(to: step) }
             }
-            .modifier(HeaderGlass(shape: Capsule()))
+            .menuOrder(.fixed)
+            .menuStyle(.button)
+            .menuIndicator(.hidden)
+            .frame(width: 44, height: 44)
+            .accessibilityLabel(inSettings ? "Back to Settings" : history.backLabel)
+            .accessibilityIdentifier("lamp.header.back")
+            .modifier(HeaderGlass(shape: Circle()))
         } else {
             Button { dismiss() } label: { LampHeaderIcon("chevron.backward") }
                 .accessibilityLabel("Back")

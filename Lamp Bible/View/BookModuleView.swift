@@ -762,6 +762,8 @@ struct BookModuleView: View {
     @State private var loadError: String?
     @State private var showingContents = false
     @State private var showingTextSettings = false
+    @Environment(\.readerLexicon) private var readerLexicon
+    @Environment(\.leaveStudySheet) private var leaveStudySheet
     @State private var selectedStrongs: BookStrongsDestination?
     @State private var selectedFootnote: BookFootnote?
     @State private var preview: PreviewSheetState?
@@ -831,9 +833,7 @@ struct BookModuleView: View {
         }
         .sheet(item: $selectedStrongs) { destination in
             LexiconSheetView(
-                word: destination.key,
-                strongs: [destination.key],
-                morphology: nil,
+                lookup: destination.lookup(translationID),
                 translationId: translationID
             )
         }
@@ -1176,7 +1176,8 @@ struct BookModuleView: View {
         case .commentaryPlace(let place):
             openCommentaryPlace(place)
         case .strongs(let key):
-            selectedStrongs = BookStrongsDestination(key: key)
+            let destination = BookStrongsDestination(key: key)
+            readerLexicon.open(destination.lookup(translationID), leaving: leaveStudySheet) { selectedStrongs = destination }
         case .writing, .nothing:
             // A book can't name one reader's own writing.
             break
@@ -1425,6 +1426,11 @@ private struct BookPendingBlock: Equatable {
 }
 
 private struct BookStrongsDestination: Identifiable {
+    func lookup(_ translationID: String) -> PhoneWordLookup {
+        PhoneWordLookup(word: AnnotatedWord(text: key, strongs: [key], morphology: nil, isAnnotated: true),
+                        sourceTranslationID: translationID)
+    }
+
     let key: String
     var id: String { key }
 }
@@ -2690,6 +2696,8 @@ private struct BookFootnoteSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var preview: PreviewSheetState?
+    @Environment(\.readerLexicon) private var readerLexicon
+    @Environment(\.leaveStudySheet) private var leaveStudySheet
     @State private var strongs: BookStrongsDestination?
     @State private var places = ModulePlaceOpener()
     /// The note sheet a commentary link in the footnote opened, over it.
@@ -2741,7 +2749,8 @@ private struct BookFootnoteSheet: View {
                     }
                 }
             case .strongs(let key):
-                strongs = BookStrongsDestination(key: key)
+                let destination = BookStrongsDestination(key: key)
+                readerLexicon.open(destination.lookup(translationID), leaving: leaveStudySheet) { strongs = destination }
             case .footnote, .writing, .nothing:
                 // A marker for another footnote, inside this one, goes nowhere.
                 break
@@ -2760,9 +2769,7 @@ private struct BookFootnoteSheet: View {
         .bookPlaceAlert($placeAlert)
         .sheet(item: $strongs) { destination in
             LexiconSheetView(
-                word: destination.key,
-                strongs: [destination.key],
-                morphology: nil,
+                lookup: destination.lookup(translationID),
                 translationId: translationID
             )
         }

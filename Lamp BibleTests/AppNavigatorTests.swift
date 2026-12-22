@@ -1,10 +1,67 @@
 import XCTest
+import UIKit
 import LampCore
 import LampModuleKit
 @testable import Lamp_Bible
 
 @MainActor
 final class AppNavigatorTests: XCTestCase {
+    func testPlanBarActionsNeverBecomeTabs() {
+        XCTAssertEqual(PlanBarItem.allCases.map(\.tab), [.today, nil, nil, nil, .settings])
+        XCTAssertEqual(PlanBarItem.allCases.map(\.identifier),
+                       ["lamp.bar.Today", "lamp.bar.Read", "lamp.bar.Library", "lamp.bar.Search", "lamp.bar.Settings"])
+        for tab in [PlanBarItem.today, .settings] {
+            let nav = AppNavigator()
+            tab.perform(in: nav)
+            PlanBarItem.library.perform(in: nav)
+            XCTAssertTrue(nav.showingLibrary)
+            XCTAssertEqual(nav.selectedTab, tab.tab)
+            nav.libraryDidDismiss()
+            PlanBarItem.read.perform(in: nav)
+            XCTAssertEqual(nav.currentPlace, .reader)
+            XCTAssertEqual(nav.selectedTab, tab.tab)
+            nav.pop()
+            PlanBarItem.search.perform(in: nav)
+            XCTAssertEqual(nav.currentPlace, .search)
+            XCTAssertEqual(nav.selectedTab, tab.tab)
+        }
+    }
+
+    @available(iOS 26, *)
+    func testNativeBarActivatesEachButtonWithoutSelectingAnAction() throws {
+        let controls = PlanBarControls()
+        controls.frame = CGRect(x: 0, y: 0, width: 402, height: controls.fittingHeight(402))
+        controls.layoutIfNeeded()
+        let buttons = try XCTUnwrap(controls.accessibilityElements as? [UIButton])
+        XCTAssertEqual(buttons.count, 5)
+        XCTAssertTrue(controls.bar.accessibilityElementsHidden)
+        var fired: [PlanBarItem] = []
+        controls.activate = { fired.append($0) }
+        for tab in [PlanBarItem.today, .settings] {
+            controls.select(try XCTUnwrap(tab.tab))
+            for (item, button) in zip(PlanBarItem.allCases, buttons) {
+                XCTAssertEqual(button.accessibilityIdentifier, item.identifier)
+                XCTAssertEqual(button.accessibilityLabel, item.title)
+                XCTAssertEqual(button.accessibilityUserInputLabels, [item.title])
+                XCTAssertTrue(button.isAccessibilityElement)
+                XCTAssertTrue(button.accessibilityTraits.contains(.button))
+                XCTAssertGreaterThanOrEqual(button.frame.height, 44)
+                if item.tab == nil {
+                    XCTAssertTrue(controls.hitTest(button.center, with: nil) === button)
+                }
+                fired.removeAll()
+                XCTAssertTrue(button.accessibilityActivate())
+                button.sendActions(for: .primaryActionTriggered)
+                XCTAssertEqual(fired, [item, item])
+                let selected = item.tab == nil ? tab : item
+                XCTAssertEqual(controls.bar.selectedItem?.tag, selected.rawValue)
+                XCTAssertEqual(buttons.filter { $0.accessibilityTraits.contains(.selected) }.map(\.accessibilityLabel),
+                               [selected.title])
+                controls.select(try XCTUnwrap(tab.tab))
+            }
+        }
+    }
+
     func testReselectingATabPopsToItsRoot() {
         let nav = AppNavigator()
         let settings = nav.stack(for: .settings)

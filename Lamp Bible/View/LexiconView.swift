@@ -3883,21 +3883,21 @@ enum LexiconSearchMarks {
 }
 
 struct LexiconSheetView: View {
-    let word: String
-    let strongs: [String]
-    let morphology: String?
-    /// The word's English in this verse, where the text gives it.
-    var gloss: String? = nil
-    /// The word's lettered numbers (H1254A): where each page opens.
-    var subKeys: [String] = []
+    let lookup: PhoneWordLookup
+    var word: String { lookup.word.text }
+    var strongs: [String] { lookup.word.strongs }
+    var morphology: String? { lookup.word.morphology }
+    var gloss: String? { lookup.word.gloss }
+    var subKeys: [String] { lookup.word.subKeys }
     let translationId: String  // GRDB translation ID
     var onNavigateToVerse: ((Int) -> Void)? = nil
     /// The translation the reader `onNavigateToVerse` moves shows, where the
     /// host knows it differs from `translationId`: a verse from the
     /// analysis is mapped into it.
     var readerTranslationId: String? = nil
-    var restrictToLexicon: String? = nil  // If set, only show this specific lexicon (no pagination)
-    var searchQuery: String? = nil  // If set, highlight search terms and scroll to first match
+    var restrictToLexicon: String? { lookup.lexicon }
+    var searchQuery: String? { lookup.query }
+    @Environment(\.readerLexicon) private var readerLexicon
     var inPane = false
     @Environment(\.leaveStudySheet) private var leaveStudySheet
     @Environment(\.dismiss) private var dismiss
@@ -3938,7 +3938,8 @@ struct LexiconSheetView: View {
     }
 
     func sheetExit<Item>(for item: Binding<Item?>) -> StudySheetExit? {
-        inPane ? StudySheetExit { item.wrappedValue = nil } : leaveStudySheet
+        if inPane { return StudySheetExit { item.wrappedValue = nil } }
+        return leaveStudySheet ?? StudySheetExit { dismiss() }
     }
 
     /// Opens search sheet for the given Strong's number
@@ -3972,6 +3973,24 @@ struct LexiconSheetView: View {
                             Button("Close", systemImage: "xmark") { dismiss() }
                                 .labelStyle(.iconOnly)
                                 .accessibilityIdentifier("lamp.lexicon.close")
+                        }
+                        if readerLexicon.canOpenInPane(lookup) {
+                            ToolbarItem(placement: .topBarTrailing) {
+                                Menu {
+                                    Button("Open in Tool Pane", systemImage: "rectangle.split.1x2") {
+                                        var target = lookup
+                                        target.sourceTranslationID = translationId
+                                        if loader.cachedLexicons.indices.contains(currentPage) {
+                                            target.initialLexicon = loader.cachedLexicons[currentPage]
+                                        }
+                                        readerLexicon.openInPane(target, leaving: StudySheetExit {
+                                            dismiss()
+                                            leaveStudySheet?.dismiss()
+                                        })
+                                    }
+                                } label: { Label("More", systemImage: "ellipsis") }
+                                .accessibilityIdentifier("lamp.lexicon.more")
+                            }
                         }
                     }
             }
@@ -4083,6 +4102,12 @@ struct LexiconSheetView: View {
                     subKeys: subKeys,
                     lexiconsOnly: inPane
                 )
+            }
+            .onChange(of: loader.cachedLexicons) { _, keys in
+                guard let initial = lookup.initialLexicon,
+                      let index = keys.firstIndex(where: { LampExactID.same($0, initial) }) else { return }
+                currentPage = index
+                settledPage = index
             }
             .sheet(item: $searchItem) { item in
                 LexiconSearchSheet(

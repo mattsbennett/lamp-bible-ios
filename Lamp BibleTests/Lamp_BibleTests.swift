@@ -20770,7 +20770,7 @@ final class ReaderTaggedWordTests: XCTestCase {
         ChapterTextView(
             verses: verses, headings: [], fontSize: 22, bookName: "Genesis", chapter: 1,
             showBookTitle: false, showStrongsHints: true, highlightsByVerse: [:],
-            onAddNote: { _ in }, onShowStrongs: onShowStrongs,
+            onAddNote: { _ in }, onShowStrongs: { onShowStrongs($0.word) },
             scrollToVerseId: .constant(nil), positionTracker: VersePositionTracker(),
             onScrollToPosition: nil, onPositionsCalculated: nil, isUserScrolling: false
         )

@@ -630,7 +630,7 @@ struct ModuleManagerView: View {
     }
 
     var initialAction: Action? = nil
-    var backTo: String? = nil
+    var inSettings = false
     @State private var opening = InitialAction()
     @Environment(AppNavigator.self) private var navigator: AppNavigator?
     @Environment(\.scenePhase) private var scenePhase
@@ -706,89 +706,30 @@ struct ModuleManagerView: View {
         // would take the pushed screen away as it appeared.
         Group {
             VStack(spacing: 0) {
-                // Filter controls in one row: where from (a menu), then what kind.
-                VStack(spacing: 10) {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            Menu {
-                                Picker("Source", selection: $selectedSource) {
-                                    ForEach(ModuleSource.allCases, id: \.self) { source in
-                                        Text(source.title).tag(source)
-                                    }
-                                }
-                            } label: {
-                                FilterChipLabel(
-                                    title: selectedSource == .all ? "Any Source" : selectedSource.title,
-                                    systemImage: "line.3.horizontal.decrease",
-                                    isSelected: selectedSource != .all,
-                                    showsMenuIndicator: true
-                                )
-                            }
-                            .accessibilityLabel("Source")
-                            .accessibilityValue(selectedSource.title)
-
-                            Rectangle()
-                                .fill(LampTheme.hairline)
-                                .frame(width: 1, height: 22)
-                                .accessibilityHidden(true)
-
-                            FilterChip(title: "All", isSelected: selectedType == nil) {
-                                selectedType = nil
-                            }
-                            ForEach(ModuleType.allCases, id: \.self) { type in
-                                FilterChip(title: type.displayName, isSelected: selectedType == type) {
-                                    selectedType = type
-                                }
-                            }
-                        }
-                        .padding(.horizontal)
-                    }
-                    // Fade the trailing edge, so chips past it read as more to scroll to.
-                    .mask {
-                        HStack(spacing: 0) {
-                            Color.black
-                            LinearGradient(colors: [.black, .black.opacity(0)], startPoint: .leading, endPoint: .trailing)
-                                .frame(width: 28)
-                        }
-                    }
-
-                }
-                .padding(.top, 4)
-                .padding(.bottom, 10)
-
-                if library.commentaryLoadFailed && !isLoading {
-                    Button("Retry Loading Commentaries") { Task { await loadModules() } }
-                }
-                if isLoading {
-                    Spacer()
-                    ProgressView()
-                    Spacer()
-                } else if sections.isEmpty {
-                    // Pulled, as the list is, to fetch modules from another device.
-                    VStack(spacing: 0) { emptyStateView }
-                        .scrollableForPull()
-                        .refreshableBySync { await loadModules() }
+                if inSettings {
+                    modulesList(sections, settingsTitle: batch?.title ?? "Modules")
+                        .settingsPage { moduleActions }
                 } else {
-                    modulesList(sections)
-                }
-            }
-            .lampScreenBar {
-                LampScreenHeader(backTo: backTo) {
-                    LampHeaderTitle(batch?.title ?? "Modules")
-                } actions: {
-                    if batch != nil {
-                        Button("Cancel") { selection = nil }.foregroundStyle(Color.accentColor)
-                    } else {
-                        LampHeaderMore {
-                            Button("Select", systemImage: "checkmark.circle") { selection = ModuleShareSelection() }
-                                .disabled(isLoading || !library.sections().contains { $0.rows.contains(where: \.isSelectable) })
-                            Button("Import Module", systemImage: "square.and.arrow.down") { showingImportSheet = true }
-                            Button("Create New Module", systemImage: "plus.square") { showingCreateModule = true }
-                            Button(isSyncing ? "Syncing…" : "Sync", systemImage: "arrow.triangle.2.circlepath") {
-                                syncAllModules()
-                            }
-                            .disabled(isSyncing)
+                    VStack(spacing: 0) {
+                        filters
+                        if isLoading {
+                            Spacer()
+                            ProgressView()
+                            Spacer()
+                        } else if sections.isEmpty {
+                            // Pulled, as the list is, to fetch modules from another device.
+                            VStack(spacing: 0) { emptyStateView }
+                                .scrollableForPull()
+                                .refreshableBySync { await loadModules() }
+                        } else {
+                            modulesList(sections)
+                                .contentMargins(.top, 0, for: .scrollContent)
                         }
+                    }
+                    .lampScreenBar {
+                        LampScreenHeader {
+                            LampHeaderTitle(batch?.title ?? "Modules")
+                        } actions: { moduleActions }
                     }
                 }
             }
@@ -1173,19 +1114,114 @@ struct ModuleManagerView: View {
         Spacer()
     }
 
-    private func modulesList(_ sections: [ModuleListSection]) -> some View {
+    @ViewBuilder private var filters: some View {
+        // Filter controls in one row: where from (a menu), then what kind.
+        VStack(spacing: 10) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    Menu {
+                        Picker("Source", selection: $selectedSource) {
+                            ForEach(ModuleSource.allCases, id: \.self) { source in
+                                Text(source.title).tag(source)
+                            }
+                        }
+                    } label: {
+                        FilterChipLabel(
+                            title: selectedSource == .all ? "Any Source" : selectedSource.title,
+                            systemImage: "line.3.horizontal.decrease",
+                            isSelected: selectedSource != .all,
+                            showsMenuIndicator: true
+                        )
+                    }
+                    .accessibilityLabel("Source")
+                    .accessibilityValue(selectedSource.title)
+
+                    Rectangle()
+                        .fill(LampTheme.hairline)
+                        .frame(width: 1, height: 22)
+                        .accessibilityHidden(true)
+
+                    FilterChip(title: "All", isSelected: selectedType == nil) {
+                        selectedType = nil
+                    }
+                    ForEach(ModuleType.allCases, id: \.self) { type in
+                        FilterChip(title: type.displayName, isSelected: selectedType == type) {
+                            selectedType = type
+                        }
+                    }
+                }
+                .padding(.horizontal)
+            }
+            // Fade the trailing edge, so chips past it read as more to scroll to.
+            .mask {
+                HStack(spacing: 0) {
+                    Color.black
+                    LinearGradient(colors: [.black, .black.opacity(0)], startPoint: .leading, endPoint: .trailing)
+                        .frame(width: 28)
+                }
+            }
+
+        }
+        .padding(.top, 4)
+        .padding(.bottom, 10)
+
+        if library.commentaryLoadFailed && !isLoading {
+            Button("Retry Loading Commentaries") { Task { await loadModules() } }
+        }
+    }
+
+    @ViewBuilder private var moduleActions: some View {
+        if selection != nil {
+            Button("Cancel") { selection = nil }.foregroundStyle(Color.accentColor)
+        } else {
+            LampHeaderMore {
+                Button("Select", systemImage: "checkmark.circle") { selection = ModuleShareSelection() }
+                    .disabled(isLoading || !library.sections().contains { $0.rows.contains(where: \.isSelectable) })
+                Button("Import Module", systemImage: "square.and.arrow.down") { showingImportSheet = true }
+                Button("Create New Module", systemImage: "plus.square") { showingCreateModule = true }
+                Button(isSyncing ? "Syncing…" : "Sync", systemImage: "arrow.triangle.2.circlepath") {
+                    syncAllModules()
+                }
+                .disabled(isSyncing)
+            }
+        }
+    }
+
+    private func modulesList(_ sections: [ModuleListSection], settingsTitle: String? = nil) -> some View {
         List {
+            if let settingsTitle {
+                SettingsPageTitle(settingsTitle)
+                    .padding(.horizontal, 16)
+                filters
+                    .listRowInsets(EdgeInsets())
+                    .listRowSeparator(.hidden)
+                    .buttonStyle(.plain)
+                if isLoading {
+                    ProgressView().frame(maxWidth: .infinity)
+                } else if sections.isEmpty {
+                    VStack { emptyStateView }.frame(maxWidth: .infinity)
+                }
+            }
             ForEach(sections, id: \.title) { section in
-                Section(header: Text(section.title).lampSectionHeader()) {
+                Section {
+                    // A plain list pins its headers, which would hold them
+                    // under Settings' floating Back. There they are rows.
+                    if settingsTitle != nil {
+                        Text(section.title).lampSectionHeader()
+                            .accessibilityAddTraits(.isHeader)
+                            .listRowSeparator(.hidden)
+                            .padding(.top, 16)
+                    }
                     ForEach(Array(section.rows.enumerated()), id: \.element.id) { index, row in
                         listRow(row)
                             .listRowSeparator(index == section.rows.count - 1 ? .hidden : .visible, edges: .bottom)
                     }
+                } header: {
+                    if settingsTitle == nil { Text(section.title).lampSectionHeader() }
                 }
             }
         }
         .listStyle(.plain)
-        .contentMargins(.top, 0, for: .scrollContent)
         // Pulling asks the library for what other devices changed first.
         .refreshableBySync { await loadModules() }
         .sheet(item: $selectedCommentarySeries) { series in
