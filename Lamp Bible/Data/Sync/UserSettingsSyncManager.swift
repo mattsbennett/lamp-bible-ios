@@ -336,6 +336,18 @@ class UserSettingsSyncManager {
         let readings: [CompletedReading]
         var readingIDs: [String] { readings.map(\.id) }
         let needsPublish: Bool
+        /// The plans the other device's row follows.
+        var remotePlanIDs: [String] = []
+
+        /// Whether the ledger beside the other device's row recorded the
+        /// choices this merge takes from it, so their own times decide when
+        /// the ledgers join. A build without the ledger can write the row, or
+        /// leave its row beside a ledger that knows nothing of its change.
+        nonisolated func accounts(for held: [String], in ledger: LampSyncPlanProgress?) -> Bool {
+            guard let ledger, ledger.selectedPlanIDs == Set(remotePlanIDs) else { return false }
+            let dropped = Set(held).subtracting(settings?.planIds ?? held)
+            return dropped.allSatisfy { ledger.selections[$0]?.deletedAt != nil }
+        }
     }
 
     /// Each setting from the device that changed it since `base`. One both
@@ -484,14 +496,15 @@ class UserSettingsSyncManager {
             settings: settings,
             joining: base == nil,
             readings: corePlan.readingIDs.sorted().compactMap { corePlan.readings[$0] },
-            needsPublish: corePlan.needsPublish || keepsLocalSettings
+            needsPublish: corePlan.needsPublish || keepsLocalSettings,
+            remotePlanIDs: remoteSettings.planIds
         )
     }
 
     /// The saved base identifies deletions. Without it, reading rows must
     /// already agree after a guarded first upload or fresh installation.
     private nonisolated func mergeRemoteData(
-        _ remoteData: Data,
+        _ remoteData: Data, planLedger: LampSyncPlanProgress?,
         base: SettingsSyncBase?, into database: UserDatabase
     ) throws -> MergeResult {
         let tempURL = FileManager.default.temporaryDirectory
@@ -515,14 +528,17 @@ class UserSettingsSyncManager {
             try UserSettings.fetchOne(db, key: 1)
         }
         guard let remoteSettings else { throw ModuleStorageError.invalidData }
-        return try mergeRemoteRows(remoteSettings, readings: remoteReadings, base: base, into: database)
+        return try mergeRemoteRows(
+            remoteSettings, readings: remoteReadings, planLedger: planLedger, base: base, into: database
+        )
     }
 
     nonisolated func mergeRemoteRows(
         _ remoteSettings: UserSettings, readings remoteReadings: [CompletedReading],
+        planLedger: LampSyncPlanProgress? = nil,
         base: SettingsSyncBase?, into database: UserDatabase
     ) throws -> MergeResult {
-        let plan = try database.mergeSettings { local, readings in
+        let plan = try database.mergeSettings(planLedger: planLedger) { local, readings in
             try self.planSettingsMerge(
                 localSettings: local, localReadings: readings,
                 remoteSettings: remoteSettings, remoteReadings: remoteReadings, base: base
@@ -830,15 +846,17 @@ extension UserSettingsSyncManager {
     ) throws -> BundleSettingsParticipant {
         let remote = bundle?.userSettings
         var merged: MergeResult?
+        func merge(_ bundle: LampSyncSettingsBundle, base: SettingsSyncBase?) throws -> MergeResult? {
+            guard let data = bundle.userSettings else { return nil }
+            return try mergeRemoteData(
+                data, planLedger: LampSyncBundleLedgers.planProgress(in: bundle), base: base, into: database
+            )
+        }
         if versions.isEmpty {
-            if let remote {
-                merged = try mergeRemoteData(remote, base: base, into: database)
-            }
+            merged = try bundle.flatMap { try merge($0, base: base) }
         } else {
-            for version in versions {
-                if let data = version.userSettings { _ = try mergeRemoteData(data, base: nil, into: database) }
-            }
-            if let remote { merged = try mergeRemoteData(remote, base: nil, into: database) }
+            for version in versions { _ = try merge(version, base: nil) }
+            merged = try bundle.flatMap { try merge($0, base: nil) }
         }
         // Plan progress after the settings database, which carries what
         // phones without it changed, and before that database is copied to

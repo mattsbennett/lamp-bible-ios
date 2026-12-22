@@ -782,8 +782,10 @@ class UserDatabase {
 
     /// A keep can change on a background task. Plan and apply under one
     /// write so a later edit can't land between the snapshot and the merge.
+    /// `planLedger` is the plan ledger that came with the other row, if any.
     @discardableResult
     func mergeSettings(
+        planLedger: LampSyncPlanProgress? = nil,
         _ makePlan: @Sendable (UserSettings, [CompletedReading]) throws -> UserSettingsSyncManager.SettingsMergePlan
     ) throws -> UserSettingsSyncManager.SettingsMergePlan {
         guard let dbQueue else { throw DatabaseError(message: "Database not initialized") }
@@ -861,7 +863,7 @@ class UserDatabase {
                 if remote.continueKeeps != nil { try Self.clearContinueUpgrade(in: db) }
                 // With a base, edits from older phones reach the ledger here.
                 // On first join, applyPlanProgress seeds undated plans at zero.
-                if !plan.joining {
+                if !plan.joining, !plan.accounts(for: local.planIds, in: planLedger) {
                     try Self.recordPlanChoices(from: local.planIds, to: remote.planIds, in: db)
                 }
             }

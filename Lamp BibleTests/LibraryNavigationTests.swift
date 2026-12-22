@@ -310,6 +310,126 @@ final class LibraryNavigationTests: XCTestCase {
         }
     }
 
+    /// A phone syncing its plans through a bundle held in the test.
+    @MainActor
+    private final class PlanPhone {
+        let database: UserDatabase
+        private let suite = TemporaryDefaults()
+        private let part: PhoneSettingsPart
+        private static var revision = 0
+
+        init(_ name: String, in root: URL) {
+            database = UserDatabase(directory: root.appendingPathComponent(name))
+            part = PhoneSettingsPart(source: "plans-\(name)", defaults: suite.defaults, database: database,
+                                     reading: BookReadingState.store(defaults: suite.defaults))
+        }
+
+        var plans: [String] { get throws { try database.syncSnapshot().settings.planIds } }
+
+        func sync(_ bundle: inout LampSyncSettingsBundle) async throws {
+            Self.revision += 1
+            try await part.receive(.init(bundle: bundle, revision: "read-\(Self.revision)"))
+            try part.contribute(&bundle)
+            try part.committed(.init(bundle: bundle, revision: "written-\(Self.revision)"))
+            try await part.finish()
+        }
+
+        /// Chosen or dropped, later than anything done before it.
+        func follow(_ plan: String, _ follows: Bool) async throws {
+            try await Task.sleep(for: .milliseconds(5))
+            try database.updateSettings { if follows { $0.addPlan(plan) } else { $0.removePlan(plan) } }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
+    /// The phones named, all following a and p and agreed on it.
+    @MainActor
+    private func planPhones(_ names: [String]) async throws -> ([PlanPhone], LampSyncSettingsBundle) {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let phones = names.map { PlanPhone($0, in: root) }
+        var bundle = LampSyncSettingsBundle()
+        for plan in ["a", "p"] { try await phones[0].follow(plan, true) }
+        for phone in phones + phones { try await phone.sync(&bundle) }
+        for phone in phones { XCTAssertEqual(try phone.plans, ["a", "p"]) }
+        return (phones, bundle)
+    }
+
+    /// An older build's write: its own row, and no plan ledger.
+    private func olderBuildDrops(_ plan: String, in bundle: inout LampSyncSettingsBundle) throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".db")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try XCTUnwrap(bundle.userSettings).write(to: file)
+        let queue = try DatabaseQueue(path: file.path)
+        try queue.write { db in
+            var row = try XCTUnwrap(UserSettings.fetchOne(db, key: 1))
+            row.removePlan(plan)
+            row.updatedAt = Date()
+            try row.update(db)
+        }
+        try queue.close()
+        bundle.userSettings = try Data(contentsOf: file)
+        bundle.planProgress = nil
+    }
+
+    @MainActor
+    func testAPlanFlippedTwiceHereAndOnceThereEndsAsTheLastFlipLeftIt() async throws {
+        // Dropped there between a drop and a choice here, then the reverse.
+        for keeps in [true, false] {
+            var (phones, bundle) = try await planPhones(["one", "two"])
+            let one = phones[0], two = phones[1]
+            if !keeps {
+                try await one.follow("p", false)
+                for phone in [one, two, one] { try await phone.sync(&bundle) }
+            }
+            try await one.follow("p", !keeps)
+            try await two.follow("p", !keeps)
+            try await one.follow("p", keeps)
+            for phone in [two, one, two, one] { try await phone.sync(&bundle) }
+            for phone in phones {
+                XCTAssertEqual(try phone.plans.contains("p"), keeps)
+                XCTAssertTrue(try phone.plans.contains("a"))
+            }
+        }
+    }
+
+    @MainActor
+    func testAThirdPhonePassingAPlanOnDoesNotDateItAnew() async throws {
+        var (phones, bundle) = try await planPhones(["one", "two", "three"])
+        let one = phones[0], two = phones[1], three = phones[2]
+        try await one.follow("p", false)
+        try await two.follow("p", false)
+        try await one.follow("p", true)
+        // The third takes the second's drop before the first has synced.
+        for phone in [two, three] { try await phone.sync(&bundle) }
+        XCTAssertEqual(try three.plans, ["a"])
+        XCTAssertEqual(try three.database.planProgress()?.selections["p"],
+                       try two.database.planProgress()?.selections["p"])
+        for phone in [one, two, three, one] { try await phone.sync(&bundle) }
+        for phone in phones { XCTAssertEqual(Set(try phone.plans), ["a", "p"]) }
+    }
+
+    @MainActor
+    func testAnOlderBuildsDropIsStillRecorded() async throws {
+        // The bundle as that build leaves it, with a ledger another device
+        // has put back since that still follows the plan, and with one from
+        // a device that never heard of it.
+        var stranger = LampSyncPlanProgress()
+        stranger.recordSelection("a", at: 1)
+        for ledger in ["none", "following", "stranger"] {
+            var (phones, bundle) = try await planPhones(["one", "two"])
+            let before = bundle.planProgress
+            try olderBuildDrops("p", in: &bundle)
+            if ledger == "following" { bundle.planProgress = before }
+            if ledger == "stranger" { bundle.planProgress = try stranger.encoded() }
+            for phone in phones + phones { try await phone.sync(&bundle) }
+            for phone in phones {
+                XCTAssertEqual(try phone.plans, ["a"], ledger)
+                XCTAssertNotNil(try phone.database.planProgress()?.selections["p"]?.deletedAt, ledger)
+            }
+        }
+    }
+
     /// The device's calendar for as long as `body` runs.
     private func withDeviceCalendar(_ identifier: String, _ body: () throws -> Void) rethrows {
         let defaults = UserDefaults.standard
