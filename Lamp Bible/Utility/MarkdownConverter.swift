@@ -55,7 +55,7 @@ struct MarkdownConverter {
             }
 
             // Entry
-            let endReference = entry.verseRefs?.filter { $0 >= entry.verseId }.max()
+            let endReference = entry.verseId - entry.verse + entry.endVerse
             let heading = LampPersonalMarkdownWriter.noteHeading(
                 reference: entry.verseId, endReference: endReference
             )

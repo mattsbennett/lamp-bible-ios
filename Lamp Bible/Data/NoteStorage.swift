@@ -88,6 +88,41 @@ enum NoteMedia {
 
 // MARK: - Note Section Model
 
+enum NoteRange {
+    static func endVerse(reference: Int, references: [Int]?) -> Int {
+        let start = reference % 1_000
+        guard start > 0 else { return 0 }
+        return (references ?? []).reduce(start) { end, value in
+            guard value < 1_000 || value / 1_000 == reference / 1_000 else { return end }
+            return max(end, value % 1_000)
+        }
+    }
+
+    static func references(from reference: Int, through end: Int) -> [Int] {
+        let start = reference % 1_000
+        guard start > 0, end > start, end < 1_000 else { return [reference] }
+        return Array(reference...(reference - start + end))
+    }
+}
+
+extension NoteEntry {
+    var endVerse: Int {
+        NoteRange.endVerse(reference: verseId, references: verseRefs)
+    }
+
+    var titleForEditing: String? {
+        guard let title else { return nil }
+        if verse == 0 { return title == "General Notes" ? nil : title }
+        if title == "v.\(verse)" && endVerse == verse { return nil }
+        if title == "vv.\(verse)-\(endVerse)" && endVerse > verse { return nil }
+        // Keeping both copies can reorder the references behind an old label.
+        let prefix = "vv.\(verse)-"
+        if title.hasPrefix(prefix), let raw = Int(title.dropFirst(prefix.count)), raw >= 1_000,
+           title == "\(prefix)\(raw)", verseRefs?.contains(raw) == true { return nil }
+        return title
+    }
+}
+
 /// A section of notes within a chapter (introduction, verse-specific, or verse range)
 struct NoteSection: Identifiable {
     let id: String  // "general" or "v3" or "v16-17"
@@ -95,17 +130,41 @@ struct NoteSection: Identifiable {
     let verseEnd: Int?
     var content: String
     var footnotes: [UserNotesFootnote]?  // Optional footnotes for this section
-    /// The note's pictures as stored, carried from load to save: the chapter
-    /// is saved by writing its notes again, so a note that dropped this
-    /// would lose its pictures at the next keystroke.
     var mediaJson: String? = nil
+
+    // A stored note can have no references. Only a new note lacks this snapshot.
+    struct Stored: Equatable {
+        let chapterReference: Int
+        let title: String?
+        var references: [Int]?
+        let isLabel: Bool
+
+        init(entry: NoteEntry) {
+            chapterReference = entry.verseId - entry.verse
+            title = entry.title
+            references = entry.verseRefs
+            isLabel = title != nil && entry.titleForEditing == nil
+        }
+    }
+    var stored: Stored?
+
+    func changingVerses(start: Int, end: Int) -> NoteSection {
+        var section: NoteSection = end > start
+            ? .verseRange(start: start, end: end, content: content, footnotes: footnotes, mediaJson: mediaJson)
+            : .verse(start, content: content, footnotes: footnotes, mediaJson: mediaJson)
+        section.stored = stored
+        if section.id != id, let chapter = stored?.chapterReference {
+            section.stored?.references = NoteRange.references(from: chapter + start, through: end)
+        }
+        return section
+    }
 
     var displayTitle: String {
         if let start = verseStart {
             if let end = verseEnd, end != start {
-                return "vv.\(start)-\(end)"
+                return "vv. \(start)–\(end)"
             }
-            return "v.\(start)"
+            return "v. \(start)"
         }
         return "General Notes"
     }

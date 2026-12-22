@@ -1482,14 +1482,19 @@ struct NotesLoad {
 
     static func sections(_ entries: [NoteEntry]) -> [NoteSection] {
         entries.sorted { $0.verse < $1.verse }.map { entry in
+            let end = entry.endVerse
+            var section: NoteSection
             if entry.verse == 0 {
-                return .general(content: entry.content, footnotes: entry.footnotes, mediaJson: entry.mediaJson)
+                section = .general(content: entry.content)
+            } else if end > entry.verse {
+                section = .verseRange(start: entry.verse, end: end, content: entry.content)
+            } else {
+                section = .verse(entry.verse, content: entry.content)
             }
-            if let end = entry.verseRefs?.first, end != entry.verse {
-                return .verseRange(start: entry.verse, end: end, content: entry.content,
-                                   footnotes: entry.footnotes, mediaJson: entry.mediaJson)
-            }
-            return .verse(entry.verse, content: entry.content, footnotes: entry.footnotes, mediaJson: entry.mediaJson)
+            section.footnotes = entry.footnotes
+            section.mediaJson = entry.mediaJson
+            section.stored = .init(entry: entry)
+            return section
         }
     }
 }
@@ -1555,6 +1560,7 @@ final class NotesPane {
     ) -> Bool {
         guard chapter.isReadOnly != load.isReadOnly ||
                 chapter.source != load.source ||
+                chapter.sections.map(\.stored) != load.savedSections.map(\.stored) ||
                 noteFingerprint(chapter.sections) != noteFingerprint(load.savedSections) else { return false }
         beforeReplacing()
         load.apply(.success(chapter), for: scope)
@@ -1583,7 +1589,7 @@ final class NotesPane {
         guard let scope else { return }
         let sectionId = section.id
         if scope == load.scope, (source?.localDeletions ?? 0) == (load.source?.localDeletions ?? 0),
-           let index = sections.firstIndex(where: { $0.id == sectionId }) {
+           let index = sections.firstIndex(where: { $0.verseStart == section.verseStart }) {
             guard sections[index].content != content else { return }
             sections[index].content = content
             scheduleSave(store: store, didSave: didSave)
@@ -1723,14 +1729,13 @@ final class NotesPane {
         _ edit: (id: String, content: String), in base: [NoteSection]
     ) -> [NoteSection]? {
         var stored = base
-        if let index = stored.firstIndex(where: { $0.id == edit.id }) {
+        guard let section = NoteSection(id: edit.id, content: edit.content) else { return nil }
+        if let index = stored.firstIndex(where: { $0.verseStart == section.verseStart }) {
             guard stored[index].content != edit.content else { return nil }
             stored[index].content = edit.content
-        } else if let section = NoteSection(id: edit.id, content: edit.content) {
+        } else {
             stored.append(section)
             stored.sort { ($0.verseStart ?? 0) < ($1.verseStart ?? 0) }
-        } else {
-            return nil
         }
         return stored
     }
@@ -4607,17 +4612,8 @@ struct ToolPanelView: View {
         guard let index = editingSectionIndex, index < sections.count else { return }
         let start = editVerseStart
         let end = editVerseEnd ?? start
-        let content = sections[index].content
-        let footnotes = sections[index].footnotes
         let mediaJson = sections[index].mediaJson
-
-        // Create updated section
-        let updatedSection: NoteSection
-        if end != start && end > start {
-            updatedSection = .verseRange(start: start, end: end, content: content, footnotes: footnotes, mediaJson: mediaJson)
-        } else {
-            updatedSection = .verse(start, content: content, footnotes: footnotes, mediaJson: mediaJson)
-        }
+        let updatedSection = sections[index].changingVerses(start: start, end: end)
 
         // Its pictures are filed under the verse it starts at.
         if let scope = loadedNotes, let oldStart = sections[index].verseStart, oldStart != start,

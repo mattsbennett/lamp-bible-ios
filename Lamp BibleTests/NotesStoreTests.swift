@@ -35,6 +35,149 @@ final class NotesStoreTests: XCTestCase {
         return conflict
     }
 
+    func testNoteRangeLabelsAndSectionIDs() throws {
+        let r = 62_004_001
+        for (refs, end, label) in [
+            ([r], 1, "v. 1"),
+            ([r, r + 1, r + 2], 3, "vv. 1–3"),
+            ([3], 3, "vv. 1–3"),
+            ([r + 1_005, r + 1_000_006], 1, "v. 1"),
+            ([r + 2, 2, r + 1_005, r], 3, "vv. 1–3")
+        ] {
+            let entry = NoteEntry(moduleId: "notes", verseId: r, content: "Text", verseRefs: refs)
+            let section = try XCTUnwrap(NotesLoad.sections([entry]).first)
+            XCTAssertEqual(section.verseEnd, end)
+            XCTAssertEqual(section.displayTitle, label)
+            XCTAssertEqual(section.id, end == 1 ? "v1" : "v1-3")
+            XCTAssertEqual(NoteSection(id: section.id, content: "")?.displayTitle, label)
+        }
+    }
+
+    func testNewPhoneNotesExportFullRangeWithoutLabelTitles() async throws {
+        let store = try await claimedNotes()
+        let library = store.database.phone.library
+        try await store.saveChapter([
+            .general(content: "Opening"), .verseRange(start: 1, end: 3, content: "Range"),
+            .verse(4, content: "Single")
+        ], base: [], in: scope)
+        let rows = try await library.verseNotes()
+        XCTAssertEqual(rows.map(\.verseReferences), [
+            [scope.verseId(0)], (1...3).map(scope.verseId), [scope.verseId(4)]
+        ])
+        XCTAssertTrue(rows.allSatisfy { $0.title == nil })
+        let file = store.database.documentsURL.appendingPathComponent("notes.md")
+        try await library.exportPersonalModule(.notes, format: .markdown, to: file)
+        let markdown = try String(contentsOf: file, encoding: .utf8)
+        XCTAssertTrue(markdown.contains("#### 1:1-3\n\nRange"))
+        XCTAssertFalse(markdown.contains("**Title:**"))
+    }
+
+    func testTextEditKeepsMacMetadataAndLeavesNeighboursAlone() async throws {
+        for claimed in [false, true] {
+            let store = claimed ? try await claimedNotes() : try fixture()
+            let refs = (1...3).map(scope.verseId)
+            _ = try await store.importNotes([
+                .init(verseId: scope.verseId(1), title: "Beginning", content: "Mac", verseRefs: refs, lastModified: 101),
+                .init(verseId: scope.verseId(4), title: "v.4", content: "Phone", verseRefs: [], lastModified: 102),
+                .init(verseId: scope.verseId(5), title: "Five", content: "Other", verseRefs: [scope.verseId(5)], lastModified: 103)
+            ], into: "notes", named: "Study")
+            let base = try await store.chapter(scope, creatingMyNotes: false)
+            var draft = base
+            draft[0].content = "Changed"
+            try await store.saveChapter(draft, base: base, in: scope)
+            let rows = try await store.all(moduleId: "notes")
+            XCTAssertEqual(rows.map(\.content), ["Changed", "Phone", "Other"])
+            XCTAssertEqual(rows.map(\.title), ["Beginning", "v.4", "Five"])
+            XCTAssertEqual(rows.map(\.verseRefs), [refs, [], [scope.verseId(5)]])
+            XCTAssertEqual(rows.dropFirst().map(\.lastModified), [102, 103])
+            XCTAssertEqual(base[1].stored?.title, "v.4")
+            XCTAssertEqual(base[1].stored?.references, [])
+            draft[0] = draft[0].changingVerses(start: 2, end: 3)
+            let saved = try await store.chapter(scope, creatingMyNotes: false)
+            try await store.saveChapter(draft, base: saved, in: scope)
+            let moved = try await store.all(moduleId: "notes")
+            XCTAssertEqual(moved.first?.title, "Beginning")
+            XCTAssertEqual(moved.first?.verseRefs, [scope.verseId(2), scope.verseId(3)])
+        }
+    }
+
+    func testPhoneMarkdownUsesOnlyOwnChapterAndReadsBareEnd() async throws {
+        let store = try fixture()
+        _ = try await store.importNotes([
+            .init(verseId: scope.verseId(1), content: "Old", verseRefs: [3]),
+            .init(verseId: scope.verseId(4), content: "Other", verseRefs: [1_002_009])
+        ], into: "notes", named: "Study")
+        let text = try await MarkdownConverter.exportNotesToMarkdown(moduleId: "notes", store: store)
+        XCTAssertTrue(text.contains("#### 1:1-3\n"))
+        XCTAssertTrue(text.contains("#### 1:4\n"))
+    }
+
+    @MainActor func testSyncRefreshesReferencesEvenWhenVisibleRangeIsUnchanged() {
+        let pane = NotesPane()
+        let r = scope.verseId(1)
+        func chapter(_ refs: [Int]) -> NotesStore.Chapter {
+            let entry = NoteEntry(moduleId: "notes", verseId: r, content: "Same", verseRefs: refs)
+            return .init(sections: NotesLoad.sections([entry]), isReadOnly: false)
+        }
+        pane.load.apply(.success(chapter([3])), for: scope)
+        pane.sections = pane.load.displaySections
+        let synced = chapter([r, r + 1, r + 2])
+        XCTAssertTrue(pane.takeInSyncedNotes(synced, for: scope, beforeReplacing: {}))
+        XCTAssertEqual(pane.sections.first?.stored?.references, [r, r + 1, r + 2])
+        XCTAssertFalse(pane.takeInSyncedNotes(synced, for: scope, beforeReplacing: {}))
+    }
+
+    func testReturningToAnEarlierRangeWritesFullReferences() async throws {
+        let store = try fixture()
+        let r = scope.verseId(1)
+        _ = try await store.importNotes([
+            .init(verseId: r, title: "v.7", content: "Same", verseRefs: [3])
+        ], into: "notes", named: "Study")
+        var base = try await store.chapter(scope, creatingMyNotes: false)
+        for end in [4, 3] {
+            let draft = [base[0].changingVerses(start: 1, end: end)]
+            try await store.saveChapter(draft, base: base, in: scope)
+            let rows = try await store.all(moduleId: "notes")
+            XCTAssertEqual(rows.first?.verseRefs, (1...end).map(scope.verseId))
+            XCTAssertEqual(rows.first?.title, "v.7")
+            base = draft
+        }
+    }
+
+    func testSearchNeverUsesRawPhoneRangeAsTitle() {
+        let r = scope.verseId(1)
+        let hit = LampModuleSearchResult(
+            id: "notes:notes:one", kind: .notes, moduleID: "notes", moduleName: "Notes",
+            title: "vv.1-\(r)", snippet: "Same", startReference: r
+        )
+        XCTAssertEqual(ModuleSearch.noteResult(hit).title, LampBibleReferenceFormatter.describeRange(from: r, to: r))
+        let entry = NoteEntry(moduleId: "notes", verseId: r, title: hit.title, content: "Same", verseRefs: [3, r])
+        XCTAssertNil(entry.titleForEditing)
+    }
+
+    @MainActor func testLateTextUsesTheSavedRangeAfterItsIDChanges() async throws {
+        let store = try await claimedNotes()
+        let r = scope.verseId(1)
+        _ = try await store.importNotes([
+            .init(verseId: r, title: "Words", content: "Before", verseRefs: [r, r + 1, r + 2])
+        ], into: "notes", named: "Study")
+        let pane = NotesPane()
+        await pane.save(in: scope, store: store, lateEdit: ("v1", "After")).value
+        let rows = try await store.all(moduleId: "notes")
+        XCTAssertEqual(rows.map(\.content), ["After"])
+        XCTAssertEqual(rows.first?.verseRefs, [r, r + 1, r + 2])
+        XCTAssertEqual(rows.first?.title, "Words")
+    }
+
+    func testMarkdownImportStoresFullReferences() async throws {
+        let store = try fixture()
+        let markdown = "## Genesis\n### Chapter 1\n#### Introduction\nIntro\n#### 1:1-3\nRange\n#### 1:4\nLast"
+        _ = try await MarkdownConverter.importNotesFromMarkdown(markdown, moduleId: "notes", store: store)
+        let rows = try await store.all(moduleId: "notes")
+        XCTAssertEqual(rows.map(\.verseRefs), [[scope.verseId(0)], (1...3).map(scope.verseId), [scope.verseId(4)]])
+        XCTAssertTrue(rows.allSatisfy { $0.title == nil })
+    }
+
     func testChapterWritePostsPersonalMarksChanged() async throws {
         let store = try fixture()
         let other = try UserModulesFixture.empty(in: self)
@@ -959,7 +1102,7 @@ final class NotesStoreTests: XCTestCase {
         XCTAssertEqual(try revision(), before + 1)
         let rows = try await library.verseNotes()
         XCTAssertEqual(rows.map(\.content), ["edited", "two", "arrived"])
-        XCTAssertEqual(rows.first?.verseReferences, [])
+        XCTAssertEqual(rows.first?.verseReferences, [scope.verseId(1)])
         XCTAssertEqual(rows.first?.footnotes, [])
         XCTAssertGreaterThan(try XCTUnwrap(rows.first?.lastModified.timeIntervalSince1970), 101)
         XCTAssertEqual(rows.first { $0.content == "two" }?.lastModified.timeIntervalSince1970, 102)

@@ -3506,7 +3506,9 @@ struct NoteEntrySheet: View {
         if entry.verse == 0 {
             return "\(bookName) \(entry.chapter)"
         }
-        return "\(bookName) \(entry.chapter):\(entry.verse)"
+        let end = entry.endVerse
+        let suffix = end > entry.verse ? "–\(end)" : ""
+        return "\(bookName) \(entry.chapter):\(entry.verse)\(suffix)"
     }
 
     private var hasSearchTerms: Bool {
@@ -3547,7 +3549,7 @@ struct NoteEntrySheet: View {
                                     .foregroundStyle(.secondary)
                             }
 
-                            if let title = entry.title, !title.isEmpty {
+                            if let title = entry.titleForEditing, !title.isEmpty {
                                 Text(title)
                                     .font(.title2)
                                     .fontWeight(.bold)

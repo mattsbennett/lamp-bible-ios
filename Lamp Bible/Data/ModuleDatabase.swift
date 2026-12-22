@@ -3471,7 +3471,7 @@ class ModuleDatabase {
                 if note.mediaJson == nil { note.mediaJson = current.mediaJson }
                 // The panel names a note by its verses; a title another app
                 // gave it stays.
-                if let title = current.title, !LampNotesAndHighlights.isVerseLabel(title) { note.title = title }
+                note.title = current.titleForEditing
                 // Dated after every row on the verse, since it takes the place
                 // of the newest, under one id.
                 try Self.saveNote(db, &note, datedAfter: rows.compactMap(\.lastModified).max())
@@ -3490,8 +3490,7 @@ class ModuleDatabase {
         note.content.isEmpty && (note.footnotes ?? []).isEmpty
     }
 
-    /// Whether a note says something different. Not its title, which the
-    /// panel only ever sets to its verses.
+    /// The panel does not edit titles.
     static func noteChanged(from current: NoteEntry, to note: NoteEntry, exactFootnoteIDs: Bool) -> Bool {
         // The old panel compares both fields as text. Library IDs are byte keys.
         func sameFootnote(_ a: UserNotesFootnote, _ b: UserNotesFootnote) -> Bool {

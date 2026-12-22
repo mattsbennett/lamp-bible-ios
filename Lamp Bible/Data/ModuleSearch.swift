@@ -1207,13 +1207,20 @@ class ModuleSearch {
     }
 
     static func noteResult(_ hit: LampModuleSearchResult) -> ModuleSearchResult {
-        ModuleSearchResult(
+        let title: String
+        if let reference = hit.startReference, LampNotesAndHighlights.isVerseLabel(hit.title),
+           hit.title == "v.\(reference % 1_000)" || hit.title.hasPrefix("vv.\(reference % 1_000)-") {
+            title = LampBibleReferenceFormatter.describeRange(from: reference, to: reference)
+        } else {
+            title = hit.title
+        }
+        return ModuleSearchResult(
             // The note, as its sheet opens it.
             id: String(hit.id.dropFirst("notes:\(hit.moduleID):".count)),
             moduleId: hit.moduleID,
             moduleName: hit.moduleName,
             moduleType: .notes,
-            title: hit.title,
+            title: title,
             snippet: hit.snippet,
             verseId: hit.startReference,
             rank: 0,

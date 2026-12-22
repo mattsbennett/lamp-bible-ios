@@ -182,15 +182,22 @@ struct NotesImportExportManager {
             var notes: [NotesStore.Imported] = []
             for chapter in book.chapters {
                 if let intro = chapter.introduction, !intro.isEmpty {
+                    let reference = book.bookNumber * 1_000_000 + chapter.chapter * 1_000
                     notes.append(.init(
-                        verseId: book.bookNumber * 1_000_000 + chapter.chapter * 1000,
-                        title: "Introduction", content: intro.plainText,
+                        verseId: reference, content: intro.plainText, verseRefs: [reference],
                         footnotes: chapter.footnotes.flatMap { $0.isEmpty ? nil : $0 }
                     ))
                 }
                 for verse in chapter.verses ?? [] {
+                    let references: [Int]
+                    if let end = verse.ev, end / 1_000 != verse.sv / 1_000 {
+                        // Keep the imported endpoint even when the panel cannot display it.
+                        references = [end]
+                    } else {
+                        references = NoteRange.references(from: verse.sv, through: (verse.ev ?? verse.sv) % 1_000)
+                    }
                     notes.append(.init(
-                        verseId: verse.sv, content: verse.plainText, verseRefs: verse.ev.map { [$0] },
+                        verseId: verse.sv, content: verse.plainText, verseRefs: references,
                         lastModified: verse.lastModified, footnotes: verse.footnotes
                     ))
                 }

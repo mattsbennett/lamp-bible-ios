@@ -391,7 +391,7 @@ struct NotesStore {
                 entries = try await libraryChapter(scope)
                 if let localDeletions {
                     let titles = entries.compactMap { entry -> (Int, String)? in
-                        guard let title = entry.title, !LampNotesAndHighlights.isVerseLabel(title) else { return nil }
+                        guard let title = entry.titleForEditing else { return nil }
                         return (entry.verseId, title)
                     }
                     source = DraftSource(localDeletions: localDeletions, name: module?.name,
@@ -470,7 +470,7 @@ struct NotesStore {
     ) async throws {
         let useLibrary = claimed
         try await beforeWrite()
-        let entries = convertSectionsToEntries(sections, in: scope)
+        let entries = convertSectionsToEntries(sections, in: scope, base: base)
         let original = convertSectionsToEntries(base, in: scope)
         if !useLibrary {
             do {
@@ -500,8 +500,8 @@ struct NotesStore {
         let stored = Dictionary(uniqueKeysWithValues: current.map { ($0.verseId, $0) })
         var operations: [LampLibrary.VerseNoteOperation] = []
         for var note in changes.saved {
-            if let title = stored[note.verseId]?.title, !LampNotesAndHighlights.isVerseLabel(title) {
-                note.title = title
+            if let current = stored[note.verseId] {
+                note.title = current.titleForEditing
             }
             // The claim may also have landed during the pane's debounce,
             // after savePicture wrote the file but before this call began.
@@ -559,7 +559,7 @@ struct NotesStore {
         guard deletions.completed == (source?.localDeletions ?? 0) else { return nil }
 
         let changes = ModuleDatabase.chapterChanges(
-            convertSectionsToEntries(sections, in: scope), base: convertSectionsToEntries(base, in: scope),
+            convertSectionsToEntries(sections, in: scope, base: base), base: convertSectionsToEntries(base, in: scope),
             exactFootnoteIDs: true
         )
         guard !changes.saved.isEmpty else { return nil }
@@ -569,7 +569,7 @@ struct NotesStore {
             #if DEBUG
             try await beforeRecovery?(entry.verseId)
             #endif
-            entry.title = source?.titles[entry.verseId]
+            entry.title = entry.title ?? source?.titles[entry.verseId]
             let key = LampLibrary.noteID(moduleID: id, reference: entry.verseId)
             let draft = entry.libraryCopy(id: key, owner: id)
             // Only core can check whether My Notes has changed since a previous recovery.
@@ -589,49 +589,31 @@ struct NotesStore {
         if !operations.isEmpty { database.personalMarksDidChange() }
     }
 
-    private func convertSectionsToEntries(_ sections: [NoteSection], in scope: NotesScope) -> [NoteEntry] {
-        var entries: [NoteEntry] = []
-
-        for section in sections {
-            let verse: Int
-            let endVerse: Int?
-            let content = section.content
-
-            if section.isGeneral {
-                verse = 0
-                endVerse = nil
-            } else if let start = section.verseStart {
-                verse = start
-                if let end = section.verseEnd, end != start {
-                    endVerse = end
-                } else {
-                    endVerse = nil
-                }
+    private func convertSectionsToEntries(
+        _ sections: [NoteSection], in scope: NotesScope, base: [NoteSection] = []
+    ) -> [NoteEntry] {
+        let originals = Dictionary(base.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return sections.map { section in
+            let verseId = scope.verseId(section.verseStart ?? 0)
+            let stored = section.stored ?? originals[section.id]?.stored
+            let references: [Int]?
+            if let stored {
+                references = stored.references
             } else {
-                verse = 0
-                endVerse = nil
+                references = NoteRange.references(from: verseId, through: section.verseEnd ?? 0)
             }
-
-            let verseId = scope.book * 1000000 + scope.chapter * 1000 + verse
-
-            // Generate stable ID based on module + verse
-            let entryId = NoteEntry.panelID(moduleId: scope.moduleId, verseId: verseId)
-
-            let entry = NoteEntry(
-                id: entryId,
+            return NoteEntry(
+                id: NoteEntry.panelID(moduleId: scope.moduleId, verseId: verseId),
                 moduleId: scope.moduleId,
                 verseId: verseId,
-                title: section.displayTitle.isEmpty ? nil : section.displayTitle,
-                content: content,
-                verseRefs: endVerse.map { [$0] },
+                title: stored?.isLabel == true ? nil : stored?.title,
+                content: section.content,
+                verseRefs: references,
                 lastModified: Int(Date().timeIntervalSince1970),
                 footnotes: section.footnotes,
                 mediaJson: section.mediaJson
             )
-            entries.append(entry)
         }
-
-        return entries
     }
 
     struct Imported {
