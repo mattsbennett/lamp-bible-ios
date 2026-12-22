@@ -30,7 +30,8 @@ enum LibraryConversionPreflight {
     }
 
     static func capacity(at url: URL) -> Int64? {
-        try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        // A URL can keep its first answer. The callers hold theirs until the app closes.
+        try? URL(fileURLWithPath: url.path).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
             .volumeAvailableCapacityForImportantUsage
     }
 

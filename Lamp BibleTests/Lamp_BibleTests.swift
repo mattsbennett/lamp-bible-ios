@@ -5299,6 +5299,18 @@ final class LibrarySyncPathTests: XCTestCase {
         XCTAssertEqual(info.details.first { $0.label == "Library Path" }?.value, path)
     }
 
+    // Off the main thread nothing clears what a URL already answered.
+    func testAModulesFileSizeIsReadAgainFromAKeptURL() async throws {
+        let url = try temporaryDirectory().appendingPathComponent("usermodules.db")
+        try Data(count: 10).write(to: url)
+        let sizes = try await Task.detached {
+            let first = ModuleInfo.file(at: url).byteCount
+            try Data(count: 99).write(to: URL(fileURLWithPath: url.path))
+            return [first, ModuleInfo.file(at: url).byteCount]
+        }.value
+        XCTAssertEqual(sizes, [10, 99])
+    }
+
     func testModuleInfoFindsOnlyTheExactBookPath() throws {
         let folder = try temporaryDirectory()
         let database = try ModuleDatabase(at: folder.appendingPathComponent("usermodules.db"))
@@ -9107,6 +9119,24 @@ final class NoteEditorPageTests: XCTestCase {
         XCTAssertEqual(leaked as? Bool, false)
     }
 
+    func testANoteDrawnClosedTakesItsTypographyFromThePool() throws {
+        // The opposite of the app's own setting, so reading that would show.
+        let own = LampToolText.current
+        let face: LampProseTypeface = own.isSerif ? .sansSerif : .serif
+        TipTapPagePool.shared.toolText = { LampToolText(size: 16, typeface: face.rawValue, lineSpacing: 7) }
+        let expected = LampToolText(size: 16, typeface: face.rawValue, lineSpacing: 7).uiFont().familyName
+        XCTAssertNotEqual(expected, own.uiFont().familyName)
+        let text = "Plain words \(UUID().uuidString)"
+        for drawn in [NoteContentRenderer.render(text, fontSize: 16), NoteContentRenderer.cached(text, fontSize: 16)] {
+            let font = drawn.attributedString.attribute(.font, at: 0, effectiveRange: nil) as? UIFont
+            XCTAssertEqual(try XCTUnwrap(font).familyName, expected)
+        }
+        // The cache has to tell the two typefaces apart as well.
+        TipTapPagePool.shared.toolText = { own }
+        let again = NoteContentRenderer.cached(text, fontSize: 16).attributedString
+        XCTAssertEqual((again.attribute(.font, at: 0, effectiveRange: nil) as? UIFont)?.familyName, own.uiFont().familyName)
+    }
+
     func testAnOpenedSectionReportsItsHeightAndItsEdits() async {
         let view = host()
         var heights: [CGFloat] = []
@@ -10040,6 +10070,26 @@ final class PlanProgressTests: XCTestCase {
             let stored = try queue.read { try CompletedReading.fetchOne($0, key: row.id) }
             XCTAssertEqual(stored.map { UserDatabase.milliseconds($0.completedAt) }, at)
         }
+    }
+
+    /// Two plans can share the first word of their IDs, which is all the
+    /// stored `plan_id` holds.
+    func testAPlansTicksAreFoundByItsWholeID() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        let database = UserDatabase(directory: folder)
+        let long = ["the_long_plan_1_0_2025", "the_long_plan_2_0_2026"]
+        // An older Mac wrote an "r" before the index.
+        let short = ["the_1_0_2026", "the_1_r1_2026"]
+        for id in long + short { try database.addCompletedReading(id) }
+        func ticks(_ plan: String, year: Int? = nil) -> [String] {
+            database.getCompletedReadings(forPlan: plan, year: year).map(\.id).sorted()
+        }
+        XCTAssertEqual(ticks("the_long_plan"), long)
+        XCTAssertEqual(ticks("the"), short)
+        XCTAssertEqual(ticks("the_long_plan", year: 2026), [long[1]])
+        XCTAssertEqual(ticks("the_long"), [])
+        XCTAssertEqual(database.getCompletedReadings().count, 4)
     }
 
     @MainActor
@@ -11224,7 +11274,7 @@ final class NewPlanTests: XCTestCase {
         form.tracks = [PlanFormTrack(passages: "Romans 1–8")]
         form.readingDays = 8
         form.start = date(2026, 11, 1)
-        let id = UUID().uuidString
+        let id = "\(UUID().uuidString)_plan"
         let draft = try form.request().draft(id: id)
 
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("plan-test-\(id)", isDirectory: true)
@@ -11246,12 +11296,14 @@ final class NewPlanTests: XCTestCase {
 
         // Deleted, it is no longer followed, nor its readings ticked.
         try UserDatabase.shared.updateSettings { $0.addPlan(id) }
-        try UserDatabase.shared.addCompletedReading("\(id)_306_r0_2026")
-        XCTAssertEqual(UserDatabase.shared.getCompletedReadings(forPlan: id).count, 1)
+        let own = "\(id)_306_0_2026", other = "\(id)_two_306_0_2026"
+        for reading in [own, other] { try UserDatabase.shared.addCompletedReading(reading) }
+        defer { try? UserDatabase.shared.removeCompletedReading(other) }
         try await ReadingPlanLibrary.delete(planId: id)
         XCTAssertFalse(ReadingPlanLibrary.allPlans().contains { $0.id == id })
         XCTAssertFalse(UserDatabase.shared.getSettings().isPlanSelected(id))
-        XCTAssertTrue(UserDatabase.shared.getCompletedReadings(forPlan: id).isEmpty)
+        XCTAssertFalse(UserDatabase.shared.isReadingCompleted(own))
+        XCTAssertTrue(UserDatabase.shared.isReadingCompleted(other), "Another plan's")
     }
 
     func testThePreviewSaysWhatIsReadAndOnWhichDays() {
@@ -18920,6 +18972,27 @@ final class LibraryConversionPreflightTests: XCTestCase {
         backend: .webdav, webdavURL: "https://fixture.invalid/Lamp", webdavUsername: "reader"
     )
 
+    // The same URL leads to a volume with room, then to one without.
+    // Off the main thread nothing clears what a URL already answered.
+    func testFreeSpaceIsAskedAgainForAKeptURL() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        let disk = folder.appendingPathComponent("disk")
+        try FileManager.default.createDirectory(at: disk, withIntermediateDirectories: true)
+        try Data().write(to: disk.appendingPathComponent("null"))
+        let link = folder.appendingPathComponent("volume")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: disk)
+        let kept = link.appendingPathComponent("null")
+        let answers = try await Task.detached {
+            let first = Preflight.capacity(at: kept)
+            try FileManager.default.removeItem(at: link)
+            try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "/dev")
+            return [first, Preflight.capacity(at: kept)]
+        }.value
+        XCTAssertGreaterThan(try XCTUnwrap(answers[0]), 0)
+        XCTAssertEqual(answers[1] ?? 0, 0)
+    }
+
     private func launch(_ modules: URL, with settings: SyncSettings) -> [Preflight.LogLine] {
         var lines: [Preflight.LogLine] = []
         Preflight.atLaunch(modules: modules, settings: settings, availableBytes: { _ in .max },
@@ -19723,27 +19796,39 @@ final class LibraryPassControllerTests: XCTestCase {
         XCTAssertTrue(tally.recent.isEmpty)
     }
 
-    func testClaimedTallyChecksTaskForURLCancellation() async throws {
+    // The system can cancel a request with no task cancelled, and WebDAV wraps the error.
+    func testClaimedTallyCountsACancelledRequestAsCancelled() async throws {
         let f = try await fixture()
-        await ClaimedPassTally.Attempt().finish(f.pass, error: URLError(.cancelled))
-        let failed = try f.tally()
-        XCTAssertEqual(failed.failed, 1)
-        XCTAssertEqual(failed.cancelled, 0)
-        XCTAssertEqual(failed.lastOutcome, .failed)
-        let task = Task { @MainActor in
-            await ClaimedPassTally.Attempt().finish(f.pass, error: URLError(.cancelled))
+        try await f.run()
+        let before = try f.tally()
+        XCTAssertEqual(before.lastOutcome, .ok)
+        let wrapped = WebDAVError.networkError(URLError(.cancelled))
+        for error in [URLError(.cancelled), wrapped, CancellationError()] as [Error] {
+            await ClaimedPassTally.Attempt().finish(f.pass, error: error)
         }
+        let task = Task { @MainActor in await ClaimedPassTally.Attempt().finish(f.pass, error: wrapped) }
         task.cancel()
         await task.value
         let tally = try f.tally()
-        XCTAssertEqual(tally.cancelled, 1)
-        XCTAssertEqual(tally.passes, 1)
-        XCTAssertEqual(tally.failed, 1)
-        XCTAssertEqual(tally.lastOutcome, .failed)
-        XCTAssertEqual(tally.lastAt, failed.lastAt)
+        XCTAssertEqual(tally.cancelled, 4)
+        XCTAssertEqual(tally.passes, before.passes)
+        XCTAssertEqual(tally.failed, 0)
+        XCTAssertEqual(tally.lastOutcome, .ok)
+        XCTAssertEqual(tally.lastAt, before.lastAt)
+        XCTAssertEqual(tally.recent.count, before.recent.count)
         var lines: [LibraryConversionPreflight.LogLine] = []
         await ClaimedPassTally.atLaunch(f.store, defaults: f.suite.defaults, log: { lines.append($0) })
-        XCTAssertTrue(try XCTUnwrap(lines.first).publicText.contains("cancelled=1 last=failed"))
+        XCTAssertTrue(try XCTUnwrap(lines.first).publicText.contains("cancelled=4 last=ok"))
+    }
+
+    func testClaimedTallyCountsOtherNetworkErrorsAsFailed() async throws {
+        let f = try await fixture()
+        for error in [URLError(.timedOut), WebDAVError.networkError(URLError(.networkConnectionLost))] as [Error] {
+            await ClaimedPassTally.Attempt().finish(f.pass, error: error)
+        }
+        XCTAssertEqual(try f.tally().failed, 2)
+        XCTAssertEqual(try f.tally().cancelled, 0)
+        XCTAssertEqual(try f.tally().lastOutcome, .failed)
     }
 
     func testClaimedTallyKeepsIncompleteFailureDespiteCancellation() async throws {

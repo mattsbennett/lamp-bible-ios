@@ -1602,6 +1602,18 @@ final class WritingStoreTests: XCTestCase {
         override var temporaryDirectory: URL { temporary ?? super.temporaryDirectory }
     }
 
+    /// The device fills up as the picture is copied.
+    private final class RefusingFiles: FixtureFiles, @unchecked Sendable {
+        var foldersMade = 0
+        override func createDirectory(
+            at url: URL, withIntermediateDirectories: Bool, attributes: [FileAttributeKey: Any]? = nil
+        ) throws {
+            foldersMade += 1
+            try super.createDirectory(at: url, withIntermediateDirectories: withIntermediateDirectories, attributes: attributes)
+        }
+        override func copyItem(at source: URL, to destination: URL) throws { throw CocoaError(.fileWriteOutOfSpace) }
+    }
+
     /// Asks whether a writing is held as its picture is copied in: the one
     /// named, or the one whose folder the copy goes to.
     private final class CopyWatch: FixtureFiles, @unchecked Sendable {
@@ -1652,6 +1664,23 @@ final class WritingStoreTests: XCTestCase {
         XCTAssertFalse(OpenFiles.writings.contains(try XCTUnwrap(files.copies.last).id))
         XCTAssertEqual(manager.held.count, 1)
         XCTAssertEqual(try leftovers(), [bundle.lastPathComponent])
+    }
+
+    @MainActor func testAFailedExportLeavesNothingInTheTemporaryFolder() async throws {
+        let store = try await claimedStore()
+        var shared = draft("Shared", id: "shared-out")
+        shared.media = [.init(id: "map", type: .image, filename: "map.png", mimeType: "image/png")]
+        try store.ensureMediaFolder(writingId: shared.id, moduleId: "journal")
+        try Data([1]).write(to: store.mediaFolder(writingId: shared.id, moduleId: "journal").appendingPathComponent("map.png"))
+        let temporary = store.database.documentsURL.appendingPathComponent("Temporary")
+        try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: false)
+        let files = RefusingFiles()
+        files.temporary = temporary
+        XCTAssertThrowsError(
+            try DevotionalSharingManager(fileManager: files).exportForSharing(shared, moduleId: "journal", store: store)
+        ) { XCTAssertEqual(($0 as? CocoaError)?.code, .fileWriteOutOfSpace) }
+        XCTAssertEqual(files.foldersMade, 2, "The working folder and its media folder")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: temporary.path), [])
     }
 
     @MainActor func testEveryWritingInASharedFileIsHeldUntilTheLastIsSaved() async throws {

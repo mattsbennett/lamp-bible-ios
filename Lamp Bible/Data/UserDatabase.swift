@@ -542,13 +542,16 @@ class UserDatabase {
         do {
             return try dbQueue.read { db in
                 var query = CompletedReading.all()
-                if let planId = planId {
-                    query = query.filter(Column("plan_id") == planId)
-                }
                 if let year = year {
                     query = query.filter(Column("year") == year)
                 }
-                return try query.fetchAll(db)
+                let readings = try query.fetchAll(db)
+                guard let planId else { return readings }
+                // The stored plan ID is only the first word of one with
+                // underscores. Keep it for an ID core can't take apart.
+                return readings.filter {
+                    LampExactID.same(LampSyncPlanProgress.readingParts(of: $0.id)?.planID ?? $0.planId, planId)
+                }
             }
         } catch {
             print("[UserDB] Failed to fetch completed readings: \(error)")

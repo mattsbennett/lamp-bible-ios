@@ -78,6 +78,7 @@ class DevotionalSharingManager {
     private func exportAsBundle(_ devotional: Devotional, moduleId: String, store: WritingStore) throws -> URL {
         let tempDir = fileManager.temporaryDirectory
         let bundleDir = tempDir.appendingPathComponent(UUID().uuidString)
+        defer { try? fileManager.removeItem(at: bundleDir) }
         try fileManager.createDirectory(at: bundleDir, withIntermediateDirectories: true)
 
         // Write manifest
@@ -121,9 +122,6 @@ class DevotionalSharingManager {
 
         // Create ZIP archive using native API
         try createZipArchive(from: bundleDir, to: zipURL)
-
-        // Cleanup temp directory
-        try? fileManager.removeItem(at: bundleDir)
 
         return zipURL
     }

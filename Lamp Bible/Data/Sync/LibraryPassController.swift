@@ -213,13 +213,19 @@ struct ClaimedPassTally: Codable {
         var recordsError: Cause?
 
         func finish(_ pass: LibrarySyncPass, error: Error? = nil) async {
-            // An endpoint can cancel a request independently. A completed pass or
-            // an incomplete pass with transfer failures keeps its own result.
-            let cancelled = Task.isCancelled && (error is CancellationError || (error as? URLError)?.code == .cancelled)
+            // The system can cancel a request while this task runs on. A completed pass
+            // or an incomplete pass with transfer failures keeps its own result.
+            let cancelled = error.map(Self.isCancellation) ?? false
             let claimLost = !pass.database.isSyncClaimed || (error == nil && report == nil)
             await record(defaults: pass.defaults, report: report, recordsError: recordsError,
                          failure: claimLost ? "claimLost" : error?.localizedDescription,
                          cancelled: cancelled && !claimLost)
+        }
+
+        // WebDAVClient wraps what URLSession throws.
+        private static func isCancellation(_ error: Error) -> Bool {
+            if case WebDAVError.networkError(let cause) = error { return isCancellation(cause) }
+            return error is CancellationError || (error as? URLError)?.code == .cancelled
         }
     }
 

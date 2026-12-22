@@ -256,8 +256,9 @@ struct ModuleInfo {
         return LampModuleRecord(module: installed, storage: .shared(database: file(at: database.fileURL)), tables: tables)
     }
 
-    private nonisolated static func file(at url: URL) -> LampModuleRecord.File {
-        let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+    nonisolated static func file(at url: URL) -> LampModuleRecord.File {
+        // The shared database's URL lives as long as the app and can keep its first answer.
+        let values = try? URL(fileURLWithPath: url.path).resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
         return LampModuleRecord.File(url: url, byteCount: values?.fileSize, modifiedAt: values?.contentModificationDate, sha256: nil)
     }
 

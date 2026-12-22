@@ -5481,7 +5481,7 @@ class VerseReferenceParser {
 private let NoteTappableIndexKey = NSAttributedString.Key("noteTappableIndex")
 
 /// Renders note content to NSAttributedString with tappable verse references and styled footnotes
-struct NoteContentRenderer {
+@MainActor struct NoteContentRenderer {
     static let dictionaryKey = NSAttributedString.Key("noteDictionaryPlace")
     static let strongsKey = NSAttributedString.Key("noteStrongs")
 
@@ -5500,7 +5500,7 @@ struct NoteContentRenderer {
         let pictures = media.cacheKey
         // The panel's typeface and spacing are part of what a note looks
         // like, so of what is cached for it.
-        let text = LampToolText.current
+        let text = TipTapPagePool.shared.toolText()
         let key = "\(fontSize)|\(text.typeface.rawValue)|\(text.lineSpacing)|\(pictures)|\(content)" as NSString
         if let hit = cache.object(forKey: key) { return hit.result }
         let result = render(content, fontSize: fontSize, media: media)
@@ -5513,7 +5513,7 @@ struct NoteContentRenderer {
     /// footnote markers as superscript.
     static func render(_ content: String, fontSize: CGFloat, media: NotePictureMap = [:]) -> RenderResult {
         // In the panel's typeface, at its line spacing, as the rest of it is.
-        let toolText = LampToolText.current
+        let toolText = TipTapPagePool.shared.toolText()
         let rendered = NoteMarkdown.render(
             content, fontSize: fontSize, serif: toolText.isSerif, lineSpacing: toolText.lineSpacing, media: media, linksTapped: true
         )
