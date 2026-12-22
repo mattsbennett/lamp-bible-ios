@@ -2787,23 +2787,25 @@ final class TemporaryFileSweeperTests: XCTestCase {
             // import the app was killed during (ModuleDocument).
             "lamp-module-import-\(UUID().uuidString)",
             "lamp-settings-\(UUID().uuidString)",
+            "run-\(UUID().uuidString)",
             UUID().uuidString,
             "NSIRD_Lamp Bible_Mn4EJg",
         ]
         for name in leftovers {
-            try make(name, folder: name.hasPrefix("lamp-") || name.hasPrefix("NSIRD") || UUID(uuidString: name) != nil, modified: earlier)
+            try make(name, folder: name.hasPrefix("lamp-") || name.hasPrefix("run-") || name.hasPrefix("NSIRD") || UUID(uuidString: name) != nil, modified: earlier)
         }
         let kept = [
             "WebKit", "com.apple.WebKit.Networking",
             "\(UUID().uuidString).m4a",  // an audio file a sheet is still holding
-            "notes.db", "lamp-archive-install-unfinished",
+            "notes.db", "lamp-archive-install-unfinished", "run-unfinished",
         ]
         for name in kept {
             try make(name, folder: !name.contains("."), modified: earlier)
         }
         // Made by a pass that started after launch: not this sweep's to take.
-        let current = "\(UUID().uuidString).db"
+        let current = "\(UUID().uuidString).db", running = "run-\(UUID().uuidString)"
         try make(current, modified: launch.addingTimeInterval(1))
+        try make(running, folder: true, modified: launch.addingTimeInterval(1))
 
         // Everything here was put in the directory just now, so it is aged
         // by what each was dated, as if left by an earlier run.
@@ -2811,7 +2813,7 @@ final class TemporaryFileSweeperTests: XCTestCase {
             try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
         }
 
-        XCTAssertEqual(try remaining(), Set(kept + [current]))
+        XCTAssertEqual(try remaining(), Set(kept + [current, running]))
         XCTAssertEqual(result.removed, leftovers.count)
         XCTAssertGreaterThanOrEqual(result.bytes, Int64(leftovers.count * 4096))
     }
@@ -26469,7 +26471,7 @@ final class FinalConversionTests: XCTestCase {
     }
 
     private func fixture(claims: [ModuleType] = [], server: LibraryServer = LibraryServer(),
-                         existing: ModuleDatabase? = nil) async throws -> Fixture {
+                         existing: ModuleDatabase? = nil, listed: Bool = true) async throws -> Fixture {
         let store = try await Task.detached { [self] in
             if let existing { return existing }
             let store = try UserModulesFixture.empty(in: self)
@@ -26478,7 +26480,7 @@ final class FinalConversionTests: XCTestCase {
             }
             return store
         }.value
-        try await store.phone.load()
+        if listed { try await store.phone.load() }
         let suite = TemporaryDefaults()
         let user = await Task.detached { store.userDatabase }.value
         let checks = SyncCoordinator(database: store, userDatabase: user, defaults: suite.defaults)
@@ -28485,5 +28487,288 @@ extension CollectionMatrixTests {
         XCTAssertEqual(Set(items.map(\.name)), ["Marks", "NUL"])
         let sets = try await store.phone.library.highlightSets()
         XCTAssertTrue(sets.isEmpty)
+    }
+}
+
+/// What the app's screens are told after a pass through core.
+extension FinalConversionTests {
+    @MainActor private final class Notices {
+        var names: [Notification.Name] = []
+        /// Each translation notice's object, and what the library lists then.
+        var translations: [(id: String?, listed: [String])] = []
+        func take() -> [Notification.Name] {
+            defer { names = [] }
+            return names
+        }
+    }
+
+    @MainActor private func claimedFixture(plan: Bool = false) async throws -> (Fixture, Notices) {
+        let f = try await fixture(claims: ModuleType.allCases)
+        if plan {
+            _ = try await f.library.install(from: compiled("start", """
+                {"meta":{"schemaVersion":"1.0","id":"start","type":"plan","name":"Beginnings"},
+                 "days":[{"day":1,"readings":[{"sv":1001001,"ev":1001001}]}]}
+                """, in: f))
+        }
+        try await f.seed(.init())
+        try await f.move()
+        XCTAssertTrue(f.store.isSyncClaimed)
+        let (watched, notices) = watching(f)
+        try await watched.sync()
+        try await watched.quiet()
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        _ = notices.take()
+        notices.translations = []
+        return (watched, notices)
+    }
+
+    @MainActor private func watching(_ f: Fixture) -> (Fixture, Notices) {
+        let notices = Notices()
+        var pass = f.pass
+        pass.postNotice = { name, _ in notices.names.append(name) }
+        let watched = Fixture(store: f.store, server: f.server, suite: f.suite, manager: f.manager, checks: f.checks, pass: pass)
+        let phone = f.store.phone
+        let token = NotificationCenter.default.addObserver(forName: .translationsDidChange, object: nil, queue: nil) { notice in
+            let id = notice.object as? String
+            guard id != nil || notice.object == nil || notice.object as AnyObject === phone else { return }
+            MainActor.assumeIsolated {
+                notices.translations.append((id, phone.installedModuleFiles?.map(\.module.name).sorted() ?? []))
+            }
+        }
+        addTeardownBlock { NotificationCenter.default.removeObserver(token) }
+        return (watched, notices)
+    }
+
+    @MainActor private func compiled(_ id: String, _ json: String, in f: Fixture) async throws -> URL {
+        let url = f.store.documentsURL.appendingPathComponent("\(id).lamp")
+        return try await Task.detached {
+            try? FileManager.default.removeItem(at: url)
+            return try LampModuleCompiler().compile(data: Data(json.utf8), sourceFilename: "\(id).json", destinationURL: url).outputURL
+        }.value
+    }
+
+    private func translation(_ id: String, _ name: String, _ verses: [String], in f: Fixture) async throws -> Data {
+        let rows = verses.enumerated().map { #"{"v":\#($0.offset + 1),"content":"\#($0.element)"}"# }.joined(separator: ",")
+        return try Data(contentsOf: await compiled(id, """
+            {"meta":{"schemaVersion":"1.0","type":"translation","id":"\(id)","name":"\(name)",
+             "abbreviation":"\(id)","language":"en"},
+             "books":[{"number":1,"id":"Gen","name":"Genesis","testament":"OT","chapters":[
+             {"chapter":1,"verses":[\(rows)]}]}]}
+            """, in: f))
+    }
+
+    /// Another device's write of each file, or its deletion where nil.
+    private func arrive(_ files: [String: Data?], in f: Fixture) async throws {
+        let held = await f.server.file(bundle)
+        var settings = try LampSyncSettingsBundle.decode(XCTUnwrap(held).data)
+        let now = Int64(Date().timeIntervalSince1970 * 1_000) + 1
+        for (path, data) in files {
+            let old = await f.server.file(path)?.revision
+            if let data {
+                let revision = await f.server.seed(path, data)
+                settings.manifest = try settings.manifest.recordingWrite(path, revision: revision, replacing: old, at: now)
+            } else {
+                try await f.server.delete(path, condition: .unconditional)
+                settings.manifest = try settings.manifest.removing(path, at: now, revision: old)
+            }
+        }
+        await f.server.seed(bundle, try settings.encoded())
+    }
+
+    @MainActor private func metadata(in f: Fixture) async throws -> PlanMetaData {
+        let store = f.store
+        let date = try XCTUnwrap(Calendar.iso8601.date(from: DateComponents(year: 2026, month: 1, day: 1)))
+        return try await Task.detached {
+            var settings = UserSettings()
+            settings.readerTranslationId = "WEB1"
+            settings.planWpm = 1
+            let plan = try XCTUnwrap(store.plans.getPlan(id: "start"))
+            let built = store.phone.planMetadata.metaData(
+                for: plan, date: date, userSettings: settings,
+                translations: TranslationDatabase(userDb: store), readDay: store.plans.getPlanDay)
+            XCTAssertTrue(built.isFullyResolved)
+            return built
+        }.value
+    }
+
+    @MainActor func testACorePassTellsScreensOfAReplacedTranslationOnce() async throws {
+        let (f, notices) = try await claimedFixture(plan: true)
+        let store = f.store
+        let path = "Translations/WEB1.lamp"
+        func reading() async throws -> (minutes: Int, verses: [Int]) {
+            let minutes = try await metadata(in: f).readingTime
+            return try await Task.detached {
+                (minutes, try TranslationDatabase(userDb: store).getVerseNumbers(translationId: "WEB1", book: 1, chapter: 1))
+            }.value
+        }
+        func pass(_ files: [String: Data?]) async throws -> [(id: String?, listed: [String])] {
+            try await arrive(files, in: f)
+            notices.translations = []
+            try await f.sync()
+            // A translation's notice is posted in a turn of its own.
+            await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+            XCTAssertEqual(notices.take(), [.libraryModulesDidChange])
+            return notices.translations
+        }
+        var told = try await pass([path: translation("WEB1", "First", ["One two three"], in: f)])
+        XCTAssertEqual(told.map(\.id), [nil])
+        XCTAssertEqual(told.first?.listed, ["Beginnings", "First"])
+        var read = try await reading()
+        XCTAssertEqual(read.minutes, 3)
+        XCTAssertEqual(read.verses, [1])
+
+        told = try await pass([path: translation("WEB1", "Second", ["One word", "More"], in: f)])
+        XCTAssertEqual(told.map(\.id), ["WEB1"])
+        XCTAssertEqual(told.first?.listed, ["Beginnings", "Second"])
+        read = try await reading()
+        XCTAssertEqual(read.minutes, 2)
+        XCTAssertEqual(read.verses, [1, 2])
+
+        told = try await pass([path: translation("WEB1", "Third", ["One"], in: f),
+                               "Translations/WEB2.lamp": translation("WEB2", "Other", ["One"], in: f)])
+        XCTAssertEqual(told.map(\.id), [nil])
+        XCTAssertEqual(told.first?.listed, ["Beginnings", "Other", "Third"])
+        read = try await reading()
+        XCTAssertEqual(read.minutes, 1)
+
+        notices.translations = []
+        try await f.quiet()
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        XCTAssertTrue(notices.translations.isEmpty)
+        XCTAssertEqual(notices.take(), [])
+    }
+
+    /// At a cold launch the pass can begin before the library is first listed.
+    @MainActor func testACorePassBegunBeforeTheFirstListingTellsScreensOfAReplacedTranslation() async throws {
+        let (old, _) = try await claimedFixture(plan: true)
+        let path = "Translations/WEB1.lamp"
+        try await arrive([path: translation("WEB1", "First", ["One two three"], in: old),
+                          "Translations/WEB2.lamp": translation("WEB2", "Other", ["One"], in: old)], in: old)
+        try await old.sync()
+        try await arrive([path: translation("WEB1", "Second", ["One word"], in: old)], in: old)
+
+        let reopened = try await Task.detached { [store = old.store] in try ModuleDatabase(at: store.fileURL) }.value
+        let (f, notices) = watching(try await fixture(server: old.server, existing: reopened, listed: false))
+        XCTAssertTrue(f.store.isSyncClaimed)
+        await f.server.whileFetching(path) { @MainActor in
+            XCTAssertNil(f.store.phone.translationFiles)
+            do {
+                let early = try await self.metadata(in: f)
+                XCTAssertEqual(early.readingTime, 3)
+            } catch { XCTFail("\(error)") }
+            // The first listing has a notice of its own.
+            await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+            XCTAssertEqual(notices.translations.count, 1)
+            notices.translations = []
+        }
+        let report = try await f.sync()
+        XCTAssertEqual(report.broughtDown, [path])
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        XCTAssertEqual(notices.translations.map(\.id), [nil])
+        XCTAssertEqual(notices.translations.first?.listed, ["Beginnings", "Other", "Second"])
+        let read = try await metadata(in: f)
+        XCTAssertEqual(read.readingTime, 2)
+    }
+
+    @MainActor func testACorePassTellsScreensOfAWritingsFilesArrivingAlone() async throws {
+        let (f, notices) = try await claimedFixture()
+        let document = try LampWritingWorkspaceLayout.documentPath(writingID: "writer", name: "outline.md")
+        let accented = try LampWritingWorkspaceLayout.documentPath(writingID: "writer", name: "Caf\u{e9}.md")
+        let marks = try LampSyncFolderLayout.writingReviewPath(writingID: "writer", document: nil)
+        let record = try LampWritingReview(writingID: "writer").markingAssistantChange(from: "Notes.", to: "Notes, kept.").encoded()
+        for (path, data, name) in [(document, Data("Outline".utf8), Notification.Name.writingDocumentsDidChange),
+                                   (accented, Data("Notes".utf8), .writingDocumentsDidChange),
+                                   (marks, record, .writingReviewsDidChange)] {
+            for data in [data, nil] {
+                try await arrive([path: data], in: f)
+                try await f.sync()
+                XCTAssertEqual(notices.take(), [name], "\(path) \(data == nil ? "deleted" : "arrived")")
+                try await f.quiet()
+                XCTAssertEqual(notices.take(), [], path)
+            }
+        }
+        XCTAssertTrue(notices.translations.isEmpty)
+
+        // The app's screens hear only of the app's own library.
+        let observers = [Notification.Name.writingDocumentsDidChange, .writingReviewsDidChange].map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { _ in XCTFail("Posted \(name.rawValue)") }
+        }
+        defer { for observer in observers { NotificationCenter.default.removeObserver(observer) } }
+        var pass = f.pass
+        pass.postNotice = nil
+        try await arrive([document: Data("Again".utf8), marks: record], in: f)
+        let report = try await Fixture(store: f.store, server: f.server, suite: f.suite, manager: f.manager,
+                                       checks: f.checks, pass: pass).sync()
+        XCTAssertEqual(Set(report.broughtDown), [document, marks])
+    }
+
+    @MainActor func testACorePassThatThrowsTellsScreensOnlyWhatItChanged() async throws {
+        let (f, notices) = try await claimedFixture(plan: true)
+        let path = try LampWritingWorkspaceLayout.documentPath(writingID: "writer", name: "outline.md")
+        let marks = try LampSyncFolderLayout.writingReviewPath(writingID: "writer", document: nil)
+        try await arrive(["Translations/WEB1.lamp": translation("WEB1", "First", ["One two three"], in: f)], in: f)
+        try await f.sync()
+        let before = try await metadata(in: f)
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        _ = notices.take()
+        notices.translations = []
+
+        // Stopped at its first read, and by a folder that won't list once
+        // the bundle has been taken in. Nothing here has changed.
+        let held = await f.server.file(bundle)
+        let good = try XCTUnwrap(held)
+        await f.server.seed(bundle, Data("unreadable".utf8))
+        do {
+            _ = try await f.pass.runCore()
+            XCTFail("The pass should have stopped")
+        } catch {}
+        await f.server.restore(bundle, good)
+        await f.server.failNextListing("Translations/")
+        do {
+            try await f.sync()
+            XCTFail("The pass should have stopped")
+        } catch {}
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        XCTAssertEqual(notices.take(), [.libraryModulesDidChange, .libraryModulesDidChange])
+        XCTAssertTrue(notices.translations.isEmpty)
+        let kept = try await metadata(in: f)
+        XCTAssertTrue(kept === before)
+
+        let record = try LampWritingReview(writingID: "writer").markingAssistantChange(from: "Notes.", to: "Notes, kept.").encoded()
+        try await arrive([path: Data("Outline".utf8), marks: record,
+                          "Translations/WEB1.lamp": translation("WEB1", "Second", ["One word"], in: f)], in: f)
+        await f.server.whileFetching(path) { [server = f.server, bundle] in
+            await server.seed(bundle, Data("unreadable".utf8))
+        }
+        do {
+            try await f.sync()
+            XCTFail("The pass should have stopped")
+        } catch {}
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        XCTAssertEqual(try f.store.roots.documentStore.held().count, 1)
+        XCTAssertEqual(notices.take(), [.libraryModulesDidChange, .writingDocumentsDidChange, .writingReviewsDidChange])
+        XCTAssertEqual(notices.translations.map(\.id), ["WEB1"])
+        let read = try await metadata(in: f)
+        XCTAssertEqual(read.readingTime, 2)
+    }
+
+    /// The folder core stages a pass in, by the name core gives it.
+    @MainActor func testTheLaunchSweepKnowsACorePassesFolder() async throws {
+        let (f, _) = try await claimedFixture()
+        let path = "Translations/WEB1.lamp"
+        try await arrive([path: translation("WEB1", "First", ["One"], in: f)], in: f)
+        let started = Date()
+        let seen = OSAllocatedUnfairLock(initialState: [URL: Date]())
+        await f.server.whileFetching(path) {
+            let held = (try? FileManager.default.contentsOfDirectory(
+                at: FileManager.default.temporaryDirectory, includingPropertiesForKeys: nil)) ?? []
+            for url in held where url.lastPathComponent.hasPrefix("run-") {
+                seen.withLock { $0[url] = TemporaryFileSweeper.arrival(of: url) }
+            }
+        }
+        try await f.sync()
+        let running = seen.withLock { $0 }.filter { $0.value >= started }
+        XCTAssertEqual(running.count, 1)
+        for url in running.keys { XCTAssertTrue(TemporaryFileSweeper.isLeftover(named: url.lastPathComponent)) }
     }
 }

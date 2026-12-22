@@ -134,14 +134,16 @@ enum TemporaryFileSweeper {
 
     /// Names the app and its sync code give their own scratch files:
     /// `<UUID>.db` and SQLite's companions to it, `lamp-<purpose>-<UUID>`
-    /// files and folders, bare UUID folders, and the replacement folders
-    /// Foundation leaves when a swap is cut short.
+    /// files and folders, the `run-<UUID>` folder core's pass stages in,
+    /// bare UUID folders, and the replacement folders Foundation leaves when
+    /// a swap is cut short.
     static func isLeftover(named name: String) -> Bool {
         if name.hasPrefix("NSIRD_") { return true }
         if name.hasPrefix("lamp-") {
             let stem = (name as NSString).deletingPathExtension
             return UUID(uuidString: String(stem.suffix(36))) != nil
         }
+        if name.hasPrefix("run-") { return UUID(uuidString: String(name.dropFirst(4))) != nil }
         for suffix in [".db", ".db-wal", ".db-shm", ".db-journal"] where name.hasSuffix(suffix) {
             return UUID(uuidString: String(name.dropLast(suffix.count))) != nil
         }

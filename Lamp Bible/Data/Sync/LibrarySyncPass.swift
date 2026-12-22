@@ -212,6 +212,9 @@ struct LibrarySyncPass {
     var coordinator: SyncCoordinator?
     var noticeManager: ModuleSyncManager?
     var highlightManager: HighlightManager?
+    /// Takes what the app's screens are told, in place of the app's own
+    /// notification centre, which only its own library posts to.
+    var postNotice: (@MainActor (Notification.Name, [AnyHashable: Any]?) -> Void)?
     var onSettled: ((LampSyncLibraryManifest) -> Void)?
     var claimedAttempt: ClaimedPassTally.Attempt?
     var finalMode = LibraryConversion.finalEnabled

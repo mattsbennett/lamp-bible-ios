@@ -863,6 +863,16 @@ extension LibrarySyncPass {
         LampSyncLocalWork.marks(inLibraryAt: database.phone.library.rootURL, includingWorkspaceFiles: false)
     }
 
+    /// The writings' documents and review marks here, by their paths in sync.
+    @concurrent private static func writingFiles(_ database: ModuleDatabase) async -> [LampExactID: LampFileIdentity] {
+        let documents = database.roots.documentStore, reviews = database.roots.reviewStore
+        var files = (try? documents.held()) ?? [:]
+        for path in (try? reviews.paths()) ?? [] { files[path] = reviews.rootURL.appendingPathComponent(path) }
+        return Dictionary(uniqueKeysWithValues: files.compactMap { path, url in
+            (try? LampFileIdentity(regularFileAt: url)).map { (LampExactID(path), $0) }
+        })
+    }
+
     @concurrent private static func settingsDatabase(_ database: ModuleDatabase) async -> UserDatabase {
         database.userDatabase
     }
@@ -894,6 +904,8 @@ extension LibrarySyncPass {
         let library = database.phone.library
         let stamp = try await library.personalChangeStamp()
         let marks = await Self.localMarks(database)
+        let translations = database.phone.translationFiles
+        let writing = await Self.writingFiles(database)
         let reading = BookReadingState.store(defaults: defaults)
         let preferenceSource = UserSettingsSyncManager.shared.bundleSource(for: storage)
         let part = PhoneSettingsPart(source: preferenceSource, defaults: defaults,
@@ -935,10 +947,10 @@ extension LibrarySyncPass {
         } catch {
             try? await part.finish()
             // An install, deletion or fold may already have committed.
-            await refreshAfterCorePass(nil)
+            await refreshAfterCorePass(nil, translations: translations, writing: writing)
             throw error
         }
-        await refreshAfterCorePass(result)
+        await refreshAfterCorePass(result, translations: translations, writing: writing)
         let outcome = result.outcome
         let report = Report(outcome, preferred: Set(result.keptLocal))
         claimedAttempt?.report = report
@@ -967,7 +979,13 @@ extension LibrarySyncPass {
         return .synced(bundleRevision: written.revision, report: report)
     }
 
-    private func refreshAfterCorePass(_ result: LampSyncLibraryPass.Result?) async {
+    /// `translations` and `writing` are from before the pass. A pass can stop
+    /// partway, and be tried again every poll: what's here now tells what it
+    /// changed, so one that changed nothing leaves an open screen alone.
+    private func refreshAfterCorePass(
+        _ result: LampSyncLibraryPass.Result?, translations: [LampExactID: LampFileIdentity]?,
+        writing: [LampExactID: LampFileIdentity]
+    ) async {
         var changed = Set<ModuleType>()
         if let result {
             let paths = result.broughtDown + result.outcome.deletedLocally + result.outcome.changedDuringPass
@@ -983,13 +1001,23 @@ extension LibrarySyncPass {
             // Refresh all claimed lists so a partial pass cannot leave stale rows.
             changed = database.claimedKinds
         }
-        if !changed.isEmpty { await database.phone.refreshAfterChange() }
+        // A pass at launch can begin before the library is first listed. With
+        // no list to compare, any translation may have changed.
+        if !changed.isEmpty { await database.phone.refreshAfterChange(since: translations ?? [:]) }
         if (try? await database.phone.refreshEditableNotes()) == true { changed.insert(.notes) }
         if (try? await database.phone.refreshEditableWriting()) == true { changed.insert(.devotional) }
-        if database.isAppDatabase, !changed.isEmpty {
-            NotificationCenter.default.post(name: .libraryModulesDidChange, object: nil,
-                                            userInfo: [LibraryModulesChange.typesKey: changed])
-        }
+        if !changed.isEmpty { post(.libraryModulesDidChange, [LibraryModulesChange.typesKey: changed]) }
+        let now = await Self.writingFiles(database)
+        let files = Set(Set(writing.keys).union(now.keys).filter { writing[$0] != now[$0] }
+            .compactMap { LampSyncFolderLayout.kind(of: $0.string) })
+        if files.contains(.writingDocument) { post(.writingDocumentsDidChange) }
+        if files.contains(.writingReview) { post(.writingReviewsDidChange) }
+    }
+
+    private func post(_ name: Notification.Name, _ info: [AnyHashable: Any]? = nil) {
+        if let postNotice { return postNotice(name, info) }
+        guard database.isAppDatabase else { return }
+        NotificationCenter.default.post(name: name, object: nil, userInfo: info)
     }
 
     func mirrorDecks(_ written: LampSyncSettingsStore.Snapshot, failures: inout [String]) async {

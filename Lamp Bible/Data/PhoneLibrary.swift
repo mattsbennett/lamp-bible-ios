@@ -491,10 +491,15 @@ final class PhoneLibrary: Sendable {
 
     /// The install already committed. Leave the next reader able to retry
     /// a failed refresh instead of reporting that the import failed.
-    func refreshAfterChange() async {
+    ///
+    /// `before` is `translationFiles` from before a pass. Screens hear of a
+    /// translation whose file differs since, and of a change to the list, in
+    /// one notice, once what they'll read again is here.
+    func refreshAfterChange(since before: [LampExactID: LampFileIdentity]? = nil) async {
         let published = state.withLock { $0.published }
+        var relisted = false
         do {
-            try await load()
+            relisted = try await load(announcing: before == nil)
         } catch {
             state.withLock {
                 if $0.published == published {
@@ -505,17 +510,32 @@ final class PhoneLibrary: Sendable {
             }
             Self.logger.error("PhoneLibrary refresh failed: \(Self.errorCase(error), privacy: .public)")
         }
+        guard let before else { return }
+        let now = translationFiles ?? [:]
+        let changed = Set(before.keys).union(now.keys).filter { before[$0] != now[$0] }
+        guard relisted || !changed.isEmpty else { return }
+        planMetadata.invalidate(translationID: !relisted && changed.count == 1 ? changed.first?.string : nil)
+    }
+
+    /// Each installed translation's file, as last listed. Nil before then.
+    var translationFiles: [LampExactID: LampFileIdentity]? {
+        state.withLock { $0.listing?.locations.filter { $0.value.kind == .translation }.mapValues(\.listedIdentity) }
     }
 
     /// Refresh after installs and removals. Only a successful refresh can
     /// supersede an earlier one. Keep serving the last snapshot during I/O.
-    func load() async throws {
-        try await load { [library] in try await library.installedModuleFiles() }
+    /// Returns whether this load changed the list of translations.
+    @discardableResult
+    func load(announcing: Bool = true) async throws -> Bool {
+        try await load(announcing: announcing) { [library] in try await library.installedModuleFiles() }
     }
 
-    func load(files: @escaping @Sendable () async throws -> [LampInstalledModuleFile]) async throws {
-        let task = state.withLock { startLoad(&$0, files: files) }
-        try await task.value
+    @discardableResult
+    func load(
+        announcing: Bool = true, files: @escaping @Sendable () async throws -> [LampInstalledModuleFile]
+    ) async throws -> Bool {
+        let task = state.withLock { startLoad(&$0, announcing: announcing, files: files) }
+        return try await task.value
     }
 
     /// Posted with this library as its object: readers treat any object
@@ -528,8 +548,9 @@ final class PhoneLibrary: Sendable {
     }
 
     private func startLoad(
-        _ state: inout State, files: @escaping @Sendable () async throws -> [LampInstalledModuleFile]
-    ) -> Task<Void, Error> {
+        _ state: inout State, announcing: Bool = true,
+        files: @escaping @Sendable () async throws -> [LampInstalledModuleFile]
+    ) -> Task<Bool, Error> {
         state.retryTask?.cancel()
         state.retryTask = nil
         state.absence = .init(initialState: [:])
@@ -549,7 +570,8 @@ final class PhoneLibrary: Sendable {
             } catch {
                 result = .failure(error)
             }
-            self.state.withLock { current in
+            let relisted = self.state.withLock { current in
+                var relisted = false
                 current.pending -= 1
                 switch result {
                 case .success(let listing) where generation > current.published:
@@ -564,10 +586,9 @@ final class PhoneLibrary: Sendable {
                     }
                     // A persistently unreadable file must not drive a loop
                     // of notifications and retries. Signal new answers only.
-                    if current.listing?.translations.keys != listing.translations.keys ||
-                        current.listing?.unavailable != listing.unavailable {
-                        announceTranslations()
-                    }
+                    relisted = current.listing?.translations.keys != listing.translations.keys ||
+                        current.listing?.unavailable != listing.unavailable
+                    if relisted, announcing { announceTranslations() }
                     current.absence = .init(initialState: [:])
                     current.published = generation
                     current.listing = listing
@@ -585,8 +606,10 @@ final class PhoneLibrary: Sendable {
                     current.firstLoad = nil
                 }
                 if current.awaitingTranslations { requestCatalog(&current) }
+                return relisted
             }
             _ = try result.get()
+            return relisted
         }
     }
 
