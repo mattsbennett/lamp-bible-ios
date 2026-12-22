@@ -136,6 +136,7 @@ class ModuleSyncManager: ObservableObject {
         let file = database.phone.library.rootURL.appendingPathComponent("UserData.sqlite")
         var config = Configuration()
         config.readonly = true
+        config.busyMode = .timeout(5)
         let queue = try DatabaseQueue(path: file.path, configuration: config)
         let copies = String(decoding: try JSONEncoder().encode(notice.writingIDs), as: UTF8.self)
         let originals = try await queue.read { db in

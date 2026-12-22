@@ -383,6 +383,44 @@ final class PersonalConversionTests: XCTestCase {
         try await verify(reopened, kind: .notes)
     }
 
+    func testReadsWaitForAnotherConnectionsCommit() async throws {
+        for kind in PersonalConversionPreflight.kinds {
+            // Each step comes just before one of the reads of the library's file.
+            for moment in [Step.preflight, .personalStaged, .beforeFlip] {
+                let store = try personal()
+                let file = store.phone.library.rootURL.appendingPathComponent("UserData.sqlite")
+                var conversion = job(store, kind)
+                var deferred: [String] = []
+                conversion.logDeferred = { deferred.append($0.publicText) }
+                conversion.hook = { step in
+                    guard step == moment else { return }
+                    // Even a sweep that deletes nothing locks out readers as it commits.
+                    let writer = try DatabaseQueue(path: file.path)
+                    let locked = DispatchSemaphore(value: 0)
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        do {
+                            try writer.writeWithoutTransaction { db in
+                                try db.inTransaction(.exclusive) {
+                                    locked.signal()
+                                    Thread.sleep(forTimeInterval: 0.5)
+                                    return .commit
+                                }
+                            }
+                        } catch {
+                            XCTFail("\(kind) \(moment): \(error)")
+                            locked.signal()
+                        }
+                    }
+                    locked.wait()
+                }
+                let pause = await conversion.run(nil)
+                XCTAssertNil(pause, "\(kind) \(moment)")
+                XCTAssertEqual(deferred, [], "\(kind) \(moment)")
+                try await verify(store, kind: kind)
+            }
+        }
+    }
+
     private func repeatedFootnotes(_ store: ModuleDatabase) throws {
         try store.write {
             try $0.execute(sql: """

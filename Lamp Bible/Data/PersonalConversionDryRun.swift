@@ -359,6 +359,10 @@ struct PersonalConversion {
     func readOnly<T>(_ file: URL, _ body: (Database) throws -> T) throws -> T {
         var config = Configuration()
         config.readonly = true
+        // The app has its own connection to the library's UserData.sqlite.
+        // Each of its commits briefly locks out readers, even with no rows
+        // changed. Wait, as core's own connections to that file do.
+        config.busyMode = .timeout(5)
         let queue = try DatabaseQueue(path: file.path, configuration: config)
         return try queue.read(body)
     }
