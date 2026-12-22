@@ -1573,6 +1573,76 @@ final class NotesPane {
         return true
     }
 
+    /// Deletes a verse note; the chapter note is emptied, as it is always
+    /// there. A warm editor page can still hold its text, and gives none back.
+    func deleteSection(at index: Int) {
+        if let scope = load.scope { TipTapPagePool.shared.discardDocument(scope.editorKey(sections[index].id)) }
+        guard sections[index].isGeneral else {
+            sections.remove(at: index)
+            return
+        }
+        sections[index].content = ""
+        sections[index].footnotes = nil
+        sections[index].mediaJson = nil
+        sections[index].stored = nil
+    }
+
+    /// Changes a section's text from outside its editor. The section then
+    /// loads afresh when it opens, not from a page still holding it as it was.
+    func rewriteText(ofSectionAt index: Int, _ change: (inout String) -> Void) {
+        let before = sections[index].content
+        change(&sections[index].content)
+        if sections[index].content != before { forgetPage(of: sections[index].id) }
+    }
+
+    func forgetPage(of sectionId: String) {
+        guard let key = load.scope?.editorKey(sectionId) else { return }
+        TipTapPagePool.shared.forgetDocuments { $0 == key }
+    }
+
+    /// Deletes a footnote and its markers, and numbers the rest again.
+    func deleteFootnote(id: String, fromSectionAt index: Int) {
+        let kept = (sections[index].footnotes ?? []).filter { $0.id != id }
+        sections[index].footnotes = kept.isEmpty ? nil : kept.enumerated().map { i, footnote in
+            UserNotesFootnote(id: String(i + 1), content: footnote.content, type: footnote.type)
+        }
+        rewriteText(ofSectionAt: index) { Self.removeFootnoteMarker(id, from: &$0) }
+    }
+
+    private static func removeFootnoteMarker(_ deletedId: String, from content: inout String) {
+        // Remove the deleted footnote's marker
+        content = content.replacingOccurrences(of: "[^\(deletedId)]", with: "")
+
+        // Renumber remaining markers to match new footnote IDs
+        // Old IDs that were higher than deleted get decremented
+        if let deletedNum = Int(deletedId) {
+            // Find all markers with numbers higher than deleted and decrement them
+            let pattern = #"\[\^(\d+)\]"#
+            if let regex = try? NSRegularExpression(pattern: pattern) {
+                let nsContent = content as NSString
+                let matches = regex.matches(in: content, range: NSRange(location: 0, length: nsContent.length))
+
+                // Process matches in reverse order to avoid range shifting issues
+                for match in matches.reversed() {
+                    if let numRange = Range(match.range(at: 1), in: content) {
+                        if let num = Int(content[numRange]), num > deletedNum {
+                            let newNum = num - 1
+                            let fullRange = Range(match.range, in: content)!
+                            content.replaceSubrange(fullRange, with: "[^\(newNum)]")
+                        }
+                    }
+                }
+            }
+        }
+
+        // Clean up double spaces
+        while content.contains("  ") {
+            content = content.replacingOccurrences(of: "  ", with: " ")
+        }
+
+        content = content.trimmingCharacters(in: .whitespaces)
+    }
+
     // A closing editor may no longer have a visible draft. Keep its last edit
     // separate so retrying it cannot dirty a replacement with the same scope.
     struct PendingEditorEdit {
@@ -1709,8 +1779,11 @@ final class NotesPane {
                         // The chapter was read afresh for this edit and can hold
                         // notes this pane hasn't shown. Taken into the base,
                         // they'd look deleted here at the next save.
+                        // One that wrote nothing leaves the base as it was.
                         if let section = NoteSection(id: lateEdit.id, content: ""),
-                           let index = Self.index(of: section, in: draft) {
+                           let index = Self.index(of: section, in: draft),
+                           Self.holdsText(draft[index])
+                            || Self.index(of: section, in: base).map({ !base[$0].content.isEmpty || base[$0].hasFootnotes }) == true {
                             if let saved = Self.index(of: section, in: load.savedSections) {
                                 load.savedSections[saved] = Self.saved([draft[index]], over: base)[0]
                             } else if let heldSection, heldSection.stored == nil,
@@ -1745,6 +1818,10 @@ final class NotesPane {
         return task
     }
 
+    private static func holdsText(_ section: NoteSection) -> Bool {
+        section.hasFootnotes || !section.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     /// The base after a save. White space typed over a note stores nothing, so
     /// the base holds nothing there either. Otherwise clearing it later would
     /// delete a note that arrived on that verse meanwhile. For the same reason
@@ -1753,8 +1830,7 @@ final class NotesPane {
     private static func saved(_ draft: [NoteSection], over base: [NoteSection]) -> [NoteSection] {
         draft.map { section in
             var section = section
-            guard !section.hasFootnotes,
-                  section.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            guard !holdsText(section) else {
                 if let start = section.verseStart, let chapter = section.stored?.chapterReference {
                     section.stored?.reference = chapter + start
                 }
@@ -4171,8 +4247,7 @@ struct ToolPanelView: View {
     /// still holding one of them must load it afresh, not carry its older
     /// text back as an edit.
     private func forgetPooledNotes(in scope: NotesScope) {
-        let prefix = "\(scope.moduleId)|\(scope.book)|\(scope.chapter)|"
-        TipTapPagePool.shared.forgetDocuments { $0.hasPrefix(prefix) }
+        TipTapPagePool.shared.forgetDocuments { $0.hasPrefix(scope.editorKeyPrefix) }
     }
 
     private func checkSyncStatus() async {
@@ -4439,26 +4514,18 @@ struct ToolPanelView: View {
         editingNoteSectionId = sectionId
     }
 
-    /// Deletes a verse note; the chapter note is emptied, as it is always there.
     private func deleteNote(_ target: NoteDeletion) {
         noteToDelete = nil
         guard target.maximized == isMaximized,
               let index = target.index(in: sections, scope: deletionScope) else { return }
         if sections[index].id == editingNoteSectionId { editingNoteSectionId = nil }
-        if sections[index].isGeneral {
-            sections[index].content = ""
-            sections[index].footnotes = nil
-            sections[index].mediaJson = nil
-            sections[index].stored = nil
-        } else {
-            sections.remove(at: index)
-        }
+        notesPane.deleteSection(at: index)
         scheduleSave()
     }
 
     /// Names a section to the editor, across rebuilds of the list.
     private func editorKey(for sectionId: String) -> String {
-        "\(loadedNotes?.moduleId ?? "")|\(loadedNotes?.book ?? 0)|\(loadedNotes?.chapter ?? 0)|\(sectionId)"
+        loadedNotes?.editorKey(sectionId) ?? sectionId
     }
 
     private func addVerseSection() {
@@ -4766,6 +4833,7 @@ struct ToolPanelView: View {
         }
 
         // Remove old section
+        notesPane.forgetPage(of: sections[index].id)
         sections.remove(at: index)
 
         // Insert in sorted order
@@ -4788,7 +4856,8 @@ struct ToolPanelView: View {
 
     private func deleteEditingSection() {
         guard let index = editingSectionIndex, index < sections.count else { return }
-        sections.remove(at: index)
+        if sections[index].id == editingNoteSectionId { editingNoteSectionId = nil }
+        notesPane.deleteSection(at: index)
         scheduleSave()
 
         editingSection = nil
@@ -4921,16 +4990,16 @@ struct ToolPanelView: View {
         if footnoteGoesThroughEditor {
             noteEditor.insertFootnoteRef(footnoteId)
         } else if let cursor = pendingFootnoteInsertCursor {
-            var content = sections[sectionIndex].content
-            let insertIndex = content.index(content.startIndex, offsetBy: min(cursor, content.count))
-            content.insert(contentsOf: marker, at: insertIndex)
-            sections[sectionIndex].content = content
+            notesPane.rewriteText(ofSectionAt: sectionIndex) { content in
+                let insertIndex = content.index(content.startIndex, offsetBy: min(cursor, content.count))
+                content.insert(contentsOf: marker, at: insertIndex)
+            }
         } else {
             // Append to end
-            if !sections[sectionIndex].content.isEmpty && !sections[sectionIndex].content.hasSuffix(" ") {
-                sections[sectionIndex].content += " "
+            notesPane.rewriteText(ofSectionAt: sectionIndex) { content in
+                if !content.isEmpty && !content.hasSuffix(" ") { content += " " }
+                content += marker
             }
-            sections[sectionIndex].content += marker
         }
 
         scheduleSave()
@@ -4981,22 +5050,7 @@ struct ToolPanelView: View {
 
     private func deleteFootnote(id: String, fromSectionAt index: Int) {
         guard index < sections.count else { return }
-
-        var footnotes = sections[index].footnotes ?? []
-        footnotes.removeAll { $0.id == id }
-
-        // Re-number remaining footnotes
-        var renumbered: [UserNotesFootnote] = []
-        for (i, footnote) in footnotes.enumerated() {
-            let newId = String(i + 1)
-            renumbered.append(UserNotesFootnote(id: newId, content: footnote.content, type: footnote.type))
-        }
-
-        sections[index].footnotes = renumbered.isEmpty ? nil : renumbered
-
-        // Update footnote markers in content (remove deleted, renumber remaining)
-        updateFootnoteMarkersInContent(sectionIndex: index, deletedId: id)
-
+        notesPane.deleteFootnote(id: id, fromSectionAt: index)
         scheduleSave()
     }
 
@@ -5029,15 +5083,15 @@ struct ToolPanelView: View {
             if footnoteGoesThroughEditor {
                 noteEditor.insertFootnoteRef(newId)
             } else if let cursor = pendingFootnoteInsertCursor {
-                var content = sections[sectionIndex].content
-                let insertIndex = content.index(content.startIndex, offsetBy: min(cursor, content.count))
-                content.insert(contentsOf: marker, at: insertIndex)
-                sections[sectionIndex].content = content
-            } else {
-                if !sections[sectionIndex].content.isEmpty && !sections[sectionIndex].content.hasSuffix(" ") {
-                    sections[sectionIndex].content += " "
+                notesPane.rewriteText(ofSectionAt: sectionIndex) { content in
+                    let insertIndex = content.index(content.startIndex, offsetBy: min(cursor, content.count))
+                    content.insert(contentsOf: marker, at: insertIndex)
                 }
-                sections[sectionIndex].content += marker
+            } else {
+                notesPane.rewriteText(ofSectionAt: sectionIndex) { content in
+                    if !content.isEmpty && !content.hasSuffix(" ") { content += " " }
+                    content += marker
+                }
             }
         }
 
@@ -5056,44 +5110,6 @@ struct ToolPanelView: View {
         selectedExistingFootnoteId = nil
         pendingFootnoteInsertCursor = nil
         footnoteGoesThroughEditor = false
-    }
-
-    private func updateFootnoteMarkersInContent(sectionIndex: Int, deletedId: String) {
-        guard sectionIndex < sections.count else { return }
-
-        var content = sections[sectionIndex].content
-
-        // Remove the deleted footnote's marker
-        content = content.replacingOccurrences(of: "[^\(deletedId)]", with: "")
-
-        // Renumber remaining markers to match new footnote IDs
-        // Old IDs that were higher than deleted get decremented
-        if let deletedNum = Int(deletedId) {
-            // Find all markers with numbers higher than deleted and decrement them
-            let pattern = #"\[\^(\d+)\]"#
-            if let regex = try? NSRegularExpression(pattern: pattern) {
-                let nsContent = content as NSString
-                let matches = regex.matches(in: content, range: NSRange(location: 0, length: nsContent.length))
-
-                // Process matches in reverse order to avoid range shifting issues
-                for match in matches.reversed() {
-                    if let numRange = Range(match.range(at: 1), in: content) {
-                        if let num = Int(content[numRange]), num > deletedNum {
-                            let newNum = num - 1
-                            let fullRange = Range(match.range, in: content)!
-                            content.replaceSubrange(fullRange, with: "[^\(newNum)]")
-                        }
-                    }
-                }
-            }
-        }
-
-        // Clean up double spaces
-        while content.contains("  ") {
-            content = content.replacingOccurrences(of: "  ", with: " ")
-        }
-
-        sections[sectionIndex].content = content.trimmingCharacters(in: .whitespaces)
     }
 
     // MARK: - Gap Calculation

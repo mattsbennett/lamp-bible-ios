@@ -281,6 +281,11 @@ struct NotesScope: Equatable {
     func verseId(_ verse: Int) -> Int {
         book * 1_000_000 + chapter * 1000 + verse
     }
+
+    /// Names a section to the editor, across rebuilds of the list.
+    func editorKey(_ sectionId: String) -> String { editorKeyPrefix + sectionId }
+    /// What the keys of the chapter's sections begin with.
+    var editorKeyPrefix: String { "\(moduleId)|\(book)|\(chapter)|" }
 }
 
 /// Callers name a verse in a module. Only this adapter needs to know
@@ -500,9 +505,22 @@ struct NotesStore {
         let stored = Dictionary(uniqueKeysWithValues: current.map { ($0.verseId, $0) })
         let before = Dictionary(original.map { ($0.verseId, $0) }, uniquingKeysWith: { first, _ in first })
         var operations: [LampLibrary.VerseNoteOperation] = []
+        let shown = Dictionary(base.compactMap { section in section.stored.map { ($0.reference, $0) } },
+                               uniquingKeysWith: { first, _ in first })
+        let drafts = Dictionary(sections.map { (scope.verseId($0.verseStart ?? 0), $0) },
+                                uniquingKeysWith: { first, _ in first })
         for var note in changes.saved {
-            if let current = stored[note.verseId] {
+            let current = stored[note.verseId]
+            let section = drafts[note.verseId]?.stored
+            // A new or moved note in the place of one the pane showed there
+            // has its own title, not that one's.
+            if let was = shown[note.verseId], section?.reference != note.verseId,
+               current == nil || LampExactID.same(current?.title, was.title) {
+                note.title = section?.isLabel == true ? nil : section?.title
+            } else if let current {
                 note.title = current.titleForEditing
+            }
+            if let current {
                 note.keepRange(of: current, unlessChangedFrom: before[note.verseId])
             }
             // The claim may also have landed during the pane's debounce,
@@ -514,11 +532,12 @@ struct NotesStore {
         for was in changes.removed where !ModuleDatabase.isBlank(was) && stored[was.verseId] != nil {
             operations.append(.delete(reference: was.verseId))
         }
-        for verse in Self.emptyRowsTakenOut(from: base, to: sections)
-        where !changes.saved.contains(where: { $0.verseId == verse }) {
-            // Words another device put there since were never shown here.
-            guard let current = stored[verse], ModuleDatabase.isEmptied(current) else { continue }
-            operations.append(.delete(reference: verse))
+        for row in Self.emptyRowsTakenOut(from: base, to: sections)
+        where !changes.saved.contains(where: { $0.verseId == row.reference }) {
+            // Words or another title put there since were never shown here.
+            guard let current = stored[row.reference], ModuleDatabase.isEmptied(current),
+                  LampExactID.same(current.title, row.title) else { continue }
+            operations.append(.delete(reference: row.reference))
         }
         try checkSource()
         try await applyVerseNoteOperations(operations, moduleID: Self.owner(scope.moduleId))
@@ -528,11 +547,11 @@ struct NotesStore {
     /// deleted: a section loaded from such a row is gone from the draft. A
     /// blank section with no row behind it is only a place to type, and one
     /// moved to other verses still has its row at the old ones.
-    private static func emptyRowsTakenOut(from base: [NoteSection], to draft: [NoteSection]) -> [Int] {
+    private static func emptyRowsTakenOut(from base: [NoteSection], to draft: [NoteSection]) -> [NoteSection.Stored] {
         let kept = Set(draft.compactMap { $0.stored?.reference })
         return base.compactMap { section in
             guard section.content.isEmpty, !section.hasFootnotes,
-                  let row = section.stored?.reference, !kept.contains(row) else { return nil }
+                  let row = section.stored, !kept.contains(row.reference) else { return nil }
             return row
         }
     }

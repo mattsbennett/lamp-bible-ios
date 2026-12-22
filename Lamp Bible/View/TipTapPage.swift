@@ -37,7 +37,7 @@ final class TipTapPage: NSObject, WKScriptMessageHandler, WKNavigationDelegate, 
     /// What the host called the document loaded last, so a host given the
     /// page back for the same document can carry on without reloading it.
     private(set) var documentKey: String?
-    private var loaded = LoadedText(markdown: "")
+    private var loaded = LoadedText(markdown: "", key: nil)
 
     /// A document as it was handed to the editor, and as the editor writes it
     /// back untouched. The two differ when another app wrote the Markdown
@@ -45,14 +45,21 @@ final class TipTapPage: NSObject, WKScriptMessageHandler, WKNavigationDelegate, 
     /// nobody's edit.
     private final class LoadedText {
         let markdown: String
+        let key: String?
         var writtenBack: String?
+        /// The section was deleted: nothing the editor still says of it counts.
+        var isDiscarded = false
 
-        init(markdown: String) { self.markdown = markdown }
+        init(markdown: String, key: String?) {
+            self.markdown = markdown
+            self.key = key
+        }
 
         /// The document's Markdown, for what the editor wrote: its own as
         /// loaded while it stands untouched, or an edit to it is undone.
-        func text(for written: String) -> String {
-            written == writtenBack ? markdown : written
+        func text(for written: String) -> String? {
+            if isDiscarded { return nil }
+            return written == writtenBack ? markdown : written
         }
     }
 
@@ -137,11 +144,19 @@ final class TipTapPage: NSObject, WKScriptMessageHandler, WKNavigationDelegate, 
         documentKey = nil
     }
 
+    /// Forgets the document if it is the deleted section's, along with any
+    /// text of it an editor closing now has yet to hand back.
+    func discardDocument(_ key: String) {
+        guard loaded.key == key else { return }
+        loaded.isDiscarded = true
+        documentKey = nil
+    }
+
     /// Hands the page to another document. `then` runs once it is in place.
     func load(_ markdown: String, key: String?, then done: (() -> Void)? = nil) {
         token = UUID().uuidString
         documentKey = key
-        let loaded = LoadedText(markdown: markdown)
+        let loaded = LoadedText(markdown: markdown, key: key)
         self.loaded = loaded
         // Loaded and read back in one step, before anything can be typed.
         run("""
@@ -177,11 +192,11 @@ final class TipTapPage: NSObject, WKScriptMessageHandler, WKNavigationDelegate, 
     /// reported as an edit.
     func content(_ done: @escaping (String?) -> Void) {
         let loaded = loaded
-        run("window.editorAPI.getContent()") { done(($0 as? String).map(loaded.text)) }
+        run("window.editorAPI.getContent()") { done(($0 as? String).flatMap(loaded.text)) }
     }
 
     /// The document's Markdown, from what the editor reported of an edit.
-    func text(reported written: String) -> String { loaded.text(for: written) }
+    func text(reported written: String) -> String? { loaded.text(for: written) }
 
     static func literal(_ string: String) -> String {
         let data = (try? JSONSerialization.data(withJSONObject: [string])) ?? Data("[\"\"]".utf8)
@@ -407,6 +422,11 @@ final class TipTapPagePool {
         for page in Array(idle.values) + live.allObjects {
             if let key = page.documentKey, isStale(key) { page.forgetDocument() }
         }
+    }
+
+    /// A section was deleted: no page brings its text back.
+    func discardDocument(_ key: String) {
+        for page in Array(idle.values) + live.allObjects { page.discardDocument(key) }
     }
 
     func giveBack(_ page: TipTapPage) {

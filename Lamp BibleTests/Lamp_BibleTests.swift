@@ -4943,6 +4943,31 @@ final class CanonicalModuleIDTests: XCTestCase {
         }
     }
 
+    func testAnUntickRemovesOneSpellingAndClearsTheMarkOnlyOnceBothAreGone() throws {
+        let rows = ids.map { CompletedReading(id: "\($0)_1_r0_2026", completedAt: Date(timeIntervalSince1970: 10)) }
+        // The spellings share a mark, so a ledger that dates one dates both.
+        var dated = LampSyncPlanProgress()
+        dated.recordCompletion(rows[1].id, at: 20_000)
+        for ledger in [nil, dated] {
+            for dropped in rows {
+                let queue = try DatabaseQueue()
+                try UserDatabase.migrator.migrate(queue)
+                try queue.write { db in
+                    XCTAssertTrue(try UserDatabase.syncCompletedReadings(with: rows, in: db))
+                    let kept = rows.filter { !LampExactID.same($0.id, dropped.id) }
+                    XCTAssertEqual(kept.count, 1)
+                    XCTAssertTrue(try UserDatabase.syncCompletedReadings(with: kept, unlessIn: ledger, in: db))
+                    XCTAssertEqual(try CompletedReading.fetchAll(db).map { LampExactID($0.id) }, kept.map { LampExactID($0.id) })
+                    XCTAssertNil(try UserDatabase.planProgress(in: db)?.readings[dropped.id]?.deletedAt)
+
+                    XCTAssertTrue(try UserDatabase.syncCompletedReadings(with: [], unlessIn: ledger, in: db))
+                    XCTAssertEqual(try CompletedReading.fetchCount(db), 0)
+                    XCTAssertEqual(try UserDatabase.planProgress(in: db)?.readings[dropped.id]?.deletedAt == nil, ledger != nil)
+                }
+            }
+        }
+    }
+
     @MainActor
     func testSyncedReadingIDsSurviveTheBaseAndCanBeDeletedSeparately() throws {
         let settings = UserSettings()
@@ -13607,6 +13632,130 @@ final class NoteEditorPageTests: XCTestCase {
         view.detach()
         await eventually("the edit") { reports().last?.contains("[^7]") == true }
         XCTAssertEqual(reports().last?.contains("arrived"), true)
+    }
+
+    func testAnEditMadeStraightAfterOpeningIsNotTakenForTheUntouchedNote() async throws {
+        let (warm, _) = await open("foreign|warm", "Warm")
+        warm.detach()
+        let view = host()
+        var contents: [String] = []
+        view.onContent = { contents.append($0) }
+        view.attach(key: "foreign|at-once", markdown: foreign, fontSize: 16)
+        run("insertFootnoteRef('8')", on: view)
+        await settle()
+        view.detach()
+        await eventually("the edit") { contents.last?.contains("[^8]") == true }
+    }
+
+    // MARK: Text changed in the list while a page still holds the note
+
+    private final class FixtureManager: ModuleSyncManager {
+        override func scheduleLibraryPass() async {}
+    }
+
+    private let chapter = NotesScope(moduleId: "notes", book: 1, chapter: 1)
+
+    private func pane(_ sections: [NoteSection]) async throws -> (NotesPane, NotesStore) {
+        let database = try UserModulesFixture.empty(in: self)
+        try database.saveModule(Module(id: "notes", type: .notes, name: "Study", filePath: "notes.lamp", isEditable: true))
+        try database.write { try database.recordClaim(.notes, in: $0) }
+        let manager = FixtureManager(database: database)
+        await manager.initialConflictLoad?.value
+        let store = NotesStore(database: database, manager: manager)
+        try await store.saveChapter(sections, base: [], in: chapter)
+        let pane = NotesPane()
+        pane.load.apply(.success(try await store.readChapter(chapter, creatingMyNotes: false)), for: chapter)
+        pane.sections = pane.load.displaySections
+        return (pane, store)
+    }
+
+    /// The section's editor, wired to the pane as the list wires it.
+    private func openEditor(on id: String, of pane: NotesPane, _ store: NotesStore) async throws -> NoteEditorHostView {
+        let section = try XCTUnwrap(pane.sections.first { $0.id == id })
+        let view = host()
+        view.onContent = { [chapter, source = pane.load.source] in
+            pane.noteEditorWrote($0, section: section, in: chapter, source: source, store: store)
+        }
+        view.attach(key: chapter.editorKey(id), markdown: section.content, fontSize: 16)
+        await eventually("the editor") { view.isShowingDocument }
+        return view
+    }
+
+    private func saved(_ pane: NotesPane, _ store: NotesStore) async throws -> [String] {
+        pane.scheduleSave(store: store)
+        pane.flushNotes(store: store)
+        await pane.waitForSaves()
+        return try await store.all(moduleId: "notes").map(\.content)
+    }
+
+    func testADeletedNotesTextDoesNotReturnWhenItsPlaceIsOpenedAgain() async throws {
+        for section in [NoteSection.general(content: "Old"), .verse(3, content: "Old")] {
+            let (pane, store) = try await pane([section])
+            try await openEditor(on: section.id, of: pane, store).detach()
+            await settle()
+            pane.deleteSection(at: 0)
+            if !section.isGeneral { pane.sections = [.verse(3, content: "")] }
+            let again = try await openEditor(on: section.id, of: pane, store)
+            await settle()
+            again.detach()
+            await settle()
+            XCTAssertEqual(pane.sections.map(\.content), [""], section.id)
+            let rows = try await saved(pane, store)
+            XCTAssertEqual(rows, [], section.id)
+        }
+    }
+
+    func testAnEditorStillClosingDoesNotBringADeletedNoteBack() async throws {
+        for section in [NoteSection.general(content: "Old"), .verse(3, content: "Old")] {
+            // Deleted while its editor is open, then while it is closing.
+            for closing in [false, true] {
+                let (pane, store) = try await pane([section])
+                let view = try await openEditor(on: section.id, of: pane, store)
+                run("insertFootnoteRef('9')", on: view)
+                if closing { view.detach() }
+                pane.deleteSection(at: 0)
+                let first = try await saved(pane, store)
+                XCTAssertEqual(first, [])
+                if !closing { view.detach() }
+                await settle()
+                XCTAssertEqual(pane.sections.map(\.content), section.isGeneral ? [""] : [], section.id)
+                let rows = try await saved(pane, store)
+                XCTAssertEqual(rows, [], "\(section.id), closing: \(closing)")
+            }
+        }
+    }
+
+    func testADeletedFootnotesMarkersStayAwayWhenItsNoteIsOpenedAgain() async throws {
+        let notes = ["1", "2"].map { UserNotesFootnote(id: $0, content: .text("Footnote " + $0)) }
+        let (pane, store) = try await pane([.verse(3, content: "One[^1] two[^2]", footnotes: notes)])
+        try await openEditor(on: "v3", of: pane, store).detach()
+        await settle()
+        pane.deleteFootnote(id: "1", fromSectionAt: 0)
+        XCTAssertEqual(pane.sections[0].content, "One two[^1]")
+        XCTAssertEqual(pane.sections[0].footnotes?.map(\.content.plainText), ["Footnote 2"])
+        let again = try await openEditor(on: "v3", of: pane, store)
+        await settle()
+        again.detach()
+        await settle()
+        let rows = try await saved(pane, store)
+        XCTAssertEqual(rows, ["One two[^1]"])
+    }
+
+    func testDeletingOneNoteLeavesAnothersPageAsItWas() async throws {
+        let (pane, store) = try await pane([.verse(3, content: "Three"), .verse(5, content: "Five")])
+        let view = try await openEditor(on: "v5", of: pane, store)
+        run("insertFootnoteRef('9')", on: view)
+        view.detach()
+        await settle()
+        pane.deleteSection(at: 0)
+        let again = try await openEditor(on: "v5", of: pane, store)
+        let undone = try await ask("""
+            const { editor } = document.querySelector('.ProseMirror');
+            editor.commands.undo();
+            return window.editorAPI.getContent();
+            """, of: again) as? String
+        XCTAssertEqual(undone, "Five")
+        again.detach()
     }
 }
 
