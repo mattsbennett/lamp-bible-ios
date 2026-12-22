@@ -390,7 +390,6 @@ class ModuleDatabase {
                     try db.execute(sql: "COMMIT")
                     let elapsed = DispatchTime.now().uptimeNanoseconds - start
                     state.syncClaimed = true
-                    phone.setSyncClaimed(true)
                     return elapsed / 1_000_000
                 }
             } catch {
@@ -548,9 +547,9 @@ class ModuleDatabase {
 
     /// Diagnostics use the pass's queries on their own queue. Never create,
     /// migrate or recover a database just to inspect it.
-    init(readOnlyAt url: URL, phone: PhoneLibrary? = nil) throws {
+    init(readOnlyAt url: URL) throws {
         fileURL = url
-        self.phone = phone ?? Self.phoneLibrary(for: url)
+        phone = Self.phoneLibrary(for: url)
         readOnly = true
         isAppDatabase = false
         repairDefaults = nil
@@ -683,9 +682,6 @@ class ModuleDatabase {
             $0.claims = claims
             $0.syncClaimed = syncClaimed
             $0.resolvedRoots = nil
-            // A diagnostic shares the app's library, and what it read can be
-            // from before a claim the app has made since.
-            if !readOnly { phone.setSyncClaimed(syncClaimed) }
         }
         // Connection-local guards also cover raw SQL, cascades and GRDB
         // saves. Check the durable claim inside the writer's transaction,
@@ -723,10 +719,7 @@ class ModuleDatabase {
 
         // A late commit from the old queue cannot claim the new file.
         // Open editors remember local deletions across a change of file.
-        ownership.withLock {
-            $0 = Ownership(moduleDeletions: $0.moduleDeletions)
-            phone.setSyncClaimed(false)
-        }
+        ownership.withLock { $0 = Ownership(moduleDeletions: $0.moduleDeletions) }
         dbQueue = try DatabaseQueue(path: fileURL.path, configuration: config)
         try dbQueue.writeWithoutTransaction { db in
             try db.execute(sql: "PRAGMA journal_mode = WAL")

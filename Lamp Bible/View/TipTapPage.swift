@@ -66,6 +66,9 @@ final class TipTapPage: NSObject, WKScriptMessageHandler, WKNavigationDelegate, 
     /// Messages about the current document, by type, for whoever holds it.
     var onMessage: ((String, [String: Any]) -> Void)?
 
+    /// Requests for the document's text the page has yet to answer.
+    private var awaiting: [UUID: (String?) -> Void] = [:]
+
     /// The translation whose verses the editor marks references by.
     private var verseCatalogTranslation: String?
 
@@ -189,10 +192,16 @@ final class TipTapPage: NSObject, WKScriptMessageHandler, WKNavigationDelegate, 
     }
 
     /// The document as it stands, including what the editor has not yet
-    /// reported as an edit.
+    /// reported as an edit. Always answered, and once: with nothing where the
+    /// page never opened to type in, or its process ends first.
     func content(_ done: @escaping (String?) -> Void) {
+        guard isReady, !isDead else { return done(nil) }
         let loaded = loaded
-        run("window.editorAPI.getContent()") { done(($0 as? String).flatMap(loaded.text)) }
+        let request = UUID()
+        awaiting[request] = done
+        run("window.editorAPI.getContent()") { [self] in
+            awaiting.removeValue(forKey: request)?(($0 as? String).flatMap(loaded.text))
+        }
     }
 
     /// The document's Markdown, from what the editor reported of an edit.
@@ -246,6 +255,9 @@ final class TipTapPage: NSObject, WKScriptMessageHandler, WKNavigationDelegate, 
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         isDead = true
+        let unanswered = awaiting
+        awaiting = [:]
+        for done in unanswered.values { done(nil) }
         onMessage?("terminated", [:])
     }
 

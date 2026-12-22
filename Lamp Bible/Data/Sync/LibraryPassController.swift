@@ -44,12 +44,7 @@ enum OpenFiles {
     }
     typealias Read = @MainActor @Sendable () -> Held
 
-    private struct Entry {
-        let owner: ObjectIdentifier?
-        let read: Read
-    }
-
-    private static let holds = OSAllocatedUnfairLock(initialState: [UUID: Entry]())
+    private static let holds = OSAllocatedUnfairLock(initialState: [UUID: Read]())
 
     /// Ends when told to, or with its last owner. A view owns one through
     /// `holdsOpenFiles`. Work that can outlast its view takes its own before
@@ -58,11 +53,9 @@ enum OpenFiles {
         private let key = UUID()
 
         /// Read on every ask, as an open view moves between chapters or a
-        /// recovery gives a writing a new ID. An editor takes all of its own
-        /// in the name of its save line, which `held` must keep alive.
-        init(owner: AnyObject? = nil, _ held: @escaping Read) {
-            let entry = Entry(owner: owner.map(ObjectIdentifier.init), read: held)
-            OpenFiles.holds.withLock { $0[key] = entry }
+        /// recovery gives a writing a new ID.
+        init(_ held: @escaping Read) {
+            OpenFiles.holds.withLock { $0[key] = held }
         }
 
         convenience init(writing id: String) { self.init(writings: [id]) }
@@ -85,25 +78,16 @@ enum OpenFiles {
         deinit { end() }
     }
 
-    @MainActor private static func held(besides owner: AnyObject? = nil) -> [Held] {
-        let other = owner.map(ObjectIdentifier.init)
-        return holds.withLock { $0.values.filter { other == nil || $0.owner != other } }.map { $0.read() }
-    }
-
-    /// Whether anything but `owner` holds the writing: another window, a
-    /// pinned page, or work under way on its files.
-    @MainActor static func holdsWriting(_ id: String, besides owner: AnyObject) -> Bool {
-        // As a pass matches them.
-        let key = LampBookMediaFiles.fileSystemKey(id)
-        return held(besides: owner).contains { $0.writings.contains { LampBookMediaFiles.fileSystemKey($0) == key } }
+    @MainActor private static var held: [Held] {
+        holds.withLock { Array($0.values) }.map { $0() }
     }
 
     @MainActor static var writings: Set<String> {
-        held().reduce(into: []) { $0.formUnion($1.writings) }
+        held.reduce(into: []) { $0.formUnion($1.writings) }
     }
 
     @MainActor static var notes: LampSyncOpenNotes {
-        LampSyncOpenNotes(chapters: held().reduce(into: []) { $0.formUnion($1.chapters) })
+        LampSyncOpenNotes(chapters: held.reduce(into: []) { $0.formUnion($1.chapters) })
     }
 }
 
@@ -113,9 +97,9 @@ private struct OpenFilesHold: ViewModifier {
     @StateObject private var hold: OpenFiles.Hold
     private let opening: OpenFiles.Hold?
 
-    init(owner: AnyObject?, after opening: OpenFiles.Hold?, _ held: @escaping OpenFiles.Read) {
+    init(after opening: OpenFiles.Hold?, _ held: @escaping OpenFiles.Read) {
         self.opening = opening
-        _hold = StateObject(wrappedValue: OpenFiles.Hold(owner: owner, held))
+        _hold = StateObject(wrappedValue: OpenFiles.Hold(held))
     }
 
     func body(content: Content) -> some View {
@@ -129,10 +113,8 @@ private struct OpenFilesHold: ViewModifier {
 extension View {
     /// Holds the files `held` names for as long as this view exists, shown
     /// or covered. It takes over from `opening`, the hold they were read under.
-    func holdsOpenFiles(
-        owner: AnyObject? = nil, after opening: OpenFiles.Hold? = nil, _ held: @escaping OpenFiles.Read
-    ) -> some View {
-        modifier(OpenFilesHold(owner: owner, after: opening, held))
+    func holdsOpenFiles(after opening: OpenFiles.Hold? = nil, _ held: @escaping OpenFiles.Read) -> some View {
+        modifier(OpenFilesHold(after: opening, held))
     }
 }
 

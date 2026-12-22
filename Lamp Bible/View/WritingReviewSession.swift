@@ -80,8 +80,8 @@ enum WritingReviewMarks {
     }
 
     /// Marks changed here go to the other devices with the next pass.
-    static func marksChanged() {
-        Task { await ModuleSyncManager.shared.scheduleLibraryPass() }
+    static func marksChanged(_ manager: ModuleSyncManager = .shared) {
+        Task { await manager.scheduleLibraryPass() }
     }
 }
 
@@ -406,11 +406,11 @@ final class WritingReviewSession: ObservableObject {
     private let notices: AnyCancellable
     private var status: LampWritingReviewSession.ReadStatus = .off
 
-    convenience init() {
+    convenience init(store: WritingStore = .shared) {
         self.init(
-            root: LibrarySyncPass.reviewStore.rootURL, work: WritingReviewMarks.work,
+            root: store.database.roots.reviewStore.rootURL, work: WritingReviewMarks.work,
             texts: WritingReviewTexts.shared.texts, cleared: WritingRestoreObligations.shared.cleared(for:),
-            onWrite: WritingReviewMarks.marksChanged
+            onWrite: { WritingReviewMarks.marksChanged(store.manager) }
         )
     }
 

@@ -538,9 +538,8 @@ final class WritingStoreTests: XCTestCase {
 
         let canEdit = try await store.canEdit(moduleId: "journal")
         let file = try XCTUnwrap(documents.documents(writingID: id).first.map(WritingFile.init))
-        let saves = WritingFileSaves(line: WritingSaveLine(moduleId: "journal", writingID: id, store: store), store: store) { .failed }
-        let page = WritingDocumentPage(writingID: id, saves: saves, name: name, file: file,
-                                       canEdit: canEdit, showsMarks: true, fontSize: 18)
+        let page = WritingDocumentPage(writingID: id, name: name, file: file,
+                                       canEdit: canEdit, showsMarks: true, fontSize: 18, store: store)
         XCTAssertTrue(page.marksShown)
         let read = try XCTUnwrap(file.contents.decoded?.text)
         func count(_ text: String) -> Int? {
@@ -1332,21 +1331,6 @@ final class WritingStoreTests: XCTestCase {
         let refused = await save()
         XCTAssertThrowsError(try refused.get(), "Saved \(name) again")
         XCTAssertEqual(try Data(contentsOf: folder), Data([1]))
-    }
-
-    /// Until sync is claimed no pass sweeps a writing's files, and a save
-    /// asks nothing first.
-    @MainActor func testBeforeTheClaimAFileIsStoredWithoutItsWriting() async throws {
-        let store = try await claimedStore()
-        XCTAssertFalse(store.database.isSyncClaimed)
-        let line = WritingSaveLine(moduleId: "journal", writingID: "never", store: store)
-        let saves = WritingFileSaves(line: line, store: store) {
-            XCTFail("Put a writing back")
-            return .failed
-        }
-        let saved = try await saves.save("Words", name: "outline.md", opened: nil)
-        XCTAssertEqual(saved?.decoded?.text, "Words")
-        XCTAssertEqual(try store.database.roots.documentStore.documents(writingID: "never").count, 1)
     }
 
     /// What reads a writing to show it holds its files first, and hands that

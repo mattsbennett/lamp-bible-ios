@@ -1345,10 +1345,10 @@ struct RescueNoticeBanner: View {
     @State private var bookNames: [Int: String] = [:]
 
     var message: String {
-        Self.message(notice)
+        Self.message(notice, phoneWorkspace: manager.phoneWorkspaceNoticeID == notice.id)
     }
 
-    static func message(_ notice: LampRescueNotice) -> String {
+    static func message(_ notice: LampRescueNotice, phoneWorkspace: Bool = false) -> String {
         var message = "“\(notice.moduleName)” was deleted on another device. "
         if notice.noteCount > 0 {
             message += notice.noteCount == 1
@@ -1364,8 +1364,8 @@ struct RescueNoticeBanner: View {
             let one = titles.count == 1
             message += titles.formatted(.list(type: .and)) + " hadn’t synced, so "
                 + (one ? "it was kept in My Writing." : "they were kept in My Writing.")
-            if notice.workspaceStayedUnderOldID {
-                message += (one ? " Its" : " Their") + " sources and chats stay with the deleted module."
+            if notice.workspaceStayedUnderOldID || phoneWorkspace {
+                message += (one ? " Its" : " Their") + " documents, review marks, sources and chats stay with the deleted module."
             }
         }
         if notice.droppedPictures { message += " Some pictures could not be kept." }

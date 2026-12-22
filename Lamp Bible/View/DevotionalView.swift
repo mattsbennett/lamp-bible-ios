@@ -240,53 +240,8 @@ final class WritingSaveLine {
 
     /// For work that can go on after the view closes.
     func holdFiles() -> OpenFiles.Hold {
-        OpenFiles.Hold(owner: self) { self.openFiles }
+        OpenFiles.Hold { self.openFiles }
     }
-
-    /// Why a file wasn't stored beside a writing that has gone.
-    struct FileRefused: LocalizedError {
-        let errorDescription: String?
-    }
-
-    /// The ID the writing had before a recovery here, whose files may still
-    /// be waiting to move.
-    var movedFrom: String? { recovery == nil ? nil : writingID }
-
-    /// Stores a file beside the writing, in its turn after the saves before
-    /// it, so none of them can move the writing meanwhile. With the writing
-    /// gone the next pass would sweep the file, so `putBack` first saves the
-    /// writing, as an edit of it would be. `store` is given the ID the
-    /// writing has by then.
-    func storeFile<T: Sendable>(
-        in writings: WritingStore = .shared,
-        putBack: @escaping @MainActor () async -> DevotionalView.WriteOutcome,
-        _ store: @escaping @MainActor (String) async throws -> T
-    ) async throws -> T {
-        let stored: Task<Result<T, Error>, Never> = schedule {
-            do {
-                if writings.database.isSyncClaimed, try await writings.storedSecond(id: self.fileOwner) == nil {
-                    switch await putBack() {
-                    case .saved, .keptCopy: break
-                    case .deletedHere, .failed:
-                        throw FileRefused(errorDescription: self.access.stopped
-                            ?? "This writing is no longer here and couldn’t be put back, so the file wasn’t saved. Copy your text before leaving.")
-                    }
-                }
-                return .success(try await store(self.fileOwner))
-            } catch { return .failure(error) }
-        }
-        return try await stored.value.get()
-    }
-
-    /// The same turn, for a change that never brings the writing back.
-    func changeFiles<T: Sendable>(_ change: @escaping @MainActor (String) async throws -> T) async throws -> T {
-        let changed: Task<Result<T, Error>, Never> = schedule {
-            do { return .success(try await change(self.fileOwner)) } catch { return .failure(error) }
-        }
-        return try await changed.value.get()
-    }
-
-    private var fileOwner: String { recovery?.writing.id ?? writingID ?? "" }
 
     init(moduleId: String? = nil, writingID: String? = nil, store: WritingStore = .shared) {
         self.writingID = writingID
@@ -362,7 +317,6 @@ final class WritingSaveLine {
                     await beforeStop()
                     self.access.stop(reason)
                 },
-                isHeldElsewhere: { OpenFiles.holdsWriting($0, besides: self) },
                 reserving: { id in await self.reserve(id) }
             )
             guard let saved = recovered else {
@@ -836,7 +790,7 @@ struct DevotionalView: View {
         .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
         .background(Self.pageColor.ignoresSafeArea())
         .lampToast($putBackToast)
-        .holdsOpenFiles(owner: saveLine, after: openingFiles) { [saveLine] in saveLine.openFiles }
+        .holdsOpenFiles(after: openingFiles) { [saveLine] in saveLine.openFiles }
         .onReceive(NotificationCenter.default.publisher(for: .writingPutBack)) { note in
             guard let title = note.userInfo?["title"] as? String,
                   let id = note.userInfo?["id"] as? String,
@@ -920,7 +874,6 @@ struct DevotionalView: View {
             WritingFilesSheet(
                 writingID: devotional.meta.id,
                 writingTitle: devotional.meta.title,
-                saves: WritingFileSaves(line: saveLine, putBack: putWritingBack),
                 canEdit: writingIsEditable,
                 showsMarks: marksReviewable,
                 fontSize: fontSize
@@ -2261,14 +2214,6 @@ struct DevotionalView: View {
               mode == .edit, editMode == .markdown, live != markdownContent else { return }
         markdownContent = saveLine.pageText(live)
         hasUnsavedChanges = true
-    }
-
-    /// Saves the writing as it is here, for a file stored in the same turn
-    /// after the writing itself has gone.
-    @MainActor
-    private func putWritingBack() async -> WriteOutcome {
-        hasUnsavedChanges = true
-        return await performSave()
     }
 
     /// One save, in its turn on the line.

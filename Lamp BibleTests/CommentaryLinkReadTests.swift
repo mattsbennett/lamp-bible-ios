@@ -362,66 +362,46 @@ final class CommentaryLinkReadTests: XCTestCase {
         XCTAssertNotEqual(landings.pending?.serial, serial, "the panel in Notes never settled the commentary's away")
     }
 
-    /// A sync pass asks what is open. Each of these screens says so for as
-    /// long as it exists, and no longer.
+    /// A sync pass asks what is open. A screen says so for as long as it
+    /// exists, and no longer, and takes over from the hold it was opened with.
     @MainActor
-    func testOpenNotesAndWritingHoldTheirFilesUntilTheyClose() async throws {
+    func testAScreenHoldsItsFilesUntilItCloses() async throws {
         func wait(_ what: String, for condition: () -> Bool) async throws {
             let deadline = Date().addingTimeInterval(10)
             while !condition(), Date() < deadline { try await Task.sleep(for: .milliseconds(50)) }
             XCTAssertTrue(condition(), what)
         }
-        func show(_ screen: some View) -> UIWindow {
-            let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
-            let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: UIScreen.main.bounds)
-            window.frame = CGRect(x: 0, y: 0, width: 390, height: 600)
-            let hosting = UIHostingController(rootView: screen)
-            window.rootViewController = hosting
-            window.makeKeyAndVisible()
-            hosting.view.layoutIfNeeded()
-            return window
-        }
-        func close(_ window: UIWindow) {
-            window.isHidden = true
-            window.rootViewController = nil
-        }
-        let suite = TemporaryDefaults()
-        defer { withExtendedLifetime(suite) {} }
-        let pane = PhoneStudyPane(defaults: suite.defaults, aiEnabled: false)
-        pane.mode = .notes
-        let verse = 31_001_003
-        XCTAssertFalse(OpenFiles.notes.holds(verse))
-        var window = show(ToolPanelView(
-            verseSource: PhoneVerseSource(), book: 31, chapter: 1, currentVerse: 1, readerTranslationId: "KJV",
-            toolbarsHidden: .constant(false), toolbarsCollapsed: .constant(false),
-            requestAddNoteForVerse: .constant(nil), pane: pane
-        ))
-        try await wait("The panel never held its chapter") { OpenFiles.notes.holds(verse) }
-        close(window)
-        try await wait("The closed panel still holds its chapter") { !OpenFiles.notes.holds(verse) }
-
+        let database = try UserModulesFixture.empty(in: self)
+        let manager = ModuleSyncManager(database: database)
+        await manager.initialConflictLoad?.value
         let id = "open-files-\(UUID().uuidString)"
-        let writing = Devotional(meta: DevotionalMeta(id: id, title: "Open", created: 1, lastModified: 42),
-                                 markdownContent: "Words")
-        for mode in [DevotionalViewMode.read, .edit] {
-            window = show(DevotionalView(devotional: writing, moduleId: WritingCollection.id, initialMode: mode))
-            try await wait("The writing was never held") { OpenFiles.writings.contains(id) }
-            // Long enough for the editor's page to take the view's callbacks.
-            try await Task.sleep(for: .seconds(1))
-            close(window)
-            try await wait("The closed writing is still held") { !OpenFiles.writings.contains(id) }
-        }
-
-        // The view takes over from the hold it was read under, which would
-        // otherwise outlast it in the navigator's path.
-        let reading = OpenFiles.Hold { .init(writings: ["reading-\(id)"]) }
-        let linked = LinkedWriting(devotional: writing, moduleId: WritingCollection.id, files: reading)
-        window = show(DevotionalView(linked: linked))
+        let line = WritingSaveLine(moduleId: "journal", writingID: id, store: WritingStore(database: database, manager: manager))
+        let reading = OpenFiles.Hold(writing: "reading-\(id)")
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: UIScreen.main.bounds)
+        window.rootViewController = UIHostingController(rootView: Text("Words").holdsOpenFiles(after: reading) { line.openFiles })
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
         try await wait("The writing was never held") { OpenFiles.writings.contains(id) }
         try await wait("The view never took over") { !OpenFiles.writings.contains("reading-\(id)") }
-        close(window)
+        XCTAssertTrue(OpenFiles.writings.contains(id))
+        window.rootViewController = nil
         try await wait("The closed writing is still held") { !OpenFiles.writings.contains(id) }
-        withExtendedLifetime(linked) {}
+        withExtendedLifetime(reading) {}
+    }
+
+    /// By the type of each screen's body. Shown, the writing and the notes
+    /// panel would read the app's own library.
+    @MainActor
+    func testEveryScreenOverAWritingsOrANotesFilesHoldsThem() {
+        func holds<V: View>(_ screen: V.Type) -> Bool { String(reflecting: V.Body.self).contains("OpenFilesHold") }
+        XCTAssertTrue(holds(DevotionalView.self))
+        XCTAssertTrue(holds(ToolPanelView.self))
+        XCTAssertTrue(holds(PhonePinnedWriting.self))
+        XCTAssertTrue(holds(WritingDocumentPage.self))
+        XCTAssertTrue(holds(WritingFileView.self))
+        XCTAssertTrue(holds(WritingDocumentEditor.self))
+        XCTAssertFalse(holds(LinkedWritingSheet.self))
     }
 
     /// The pinned page shows the writing's pictures, and lets go of a
