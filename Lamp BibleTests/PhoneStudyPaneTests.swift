@@ -316,13 +316,15 @@ final class PhoneStudyPaneTests: XCTestCase {
             XCTAssertTrue(left)
             opened = verse
         }
-        let sheet = CommentaryEntrySheet(moduleId: "test", entryId: "note", verseId: nil,
+        var sheet = CommentaryEntrySheet(moduleId: "test", entryId: "note", verseId: nil,
                                          translationId: "KJV", reader: reader)
         var deferred: (() -> Void)?
-        let lookup = sheet.lexicon(for: "G26", leaving: StudySheetExit { left = true }) { open in
+        sheet.schedule = { delay, open in
             XCTAssertTrue(left)
+            XCTAssertEqual(delay, 0.3)
             deferred = open
         }
+        let lookup = sheet.lexicon(for: "G26", leaving: StudySheetExit { left = true })
         XCTAssertEqual(lookup.translationId, "KJV")
         XCTAssertEqual(lookup.readerTranslationId, "BSB")
         lookup.onNavigateToVerse?(1_001_001)

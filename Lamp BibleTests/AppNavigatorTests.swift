@@ -205,7 +205,9 @@ final class AppNavigatorTests: XCTestCase {
                 button.sendActions(for: .primaryActionTriggered)
                 XCTAssertEqual(fired, [item, item])
                 fired.removeAll()
-                delegate.largeContentViewerInteraction?(viewer, didEndOn: button, at: button.center)
+                let target = delegate.largeContentViewerInteraction?(viewer, itemAt: button.center)
+                XCTAssertTrue(target === button)
+                delegate.largeContentViewerInteraction?(viewer, didEndOn: target, at: button.center)
                 XCTAssertEqual(fired, [item])
                 let selected = item.tab == nil ? tab : item
                 XCTAssertEqual(controls.bar.selectedItem?.tag, selected.rawValue)

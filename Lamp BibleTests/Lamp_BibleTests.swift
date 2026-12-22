@@ -5691,6 +5691,38 @@ extension UserModulesFixture {
 }
 
 final class ModuleSettingsTests: XCTestCase {
+    @MainActor
+    func testVisibilityWritesAndReloadWaitForEarlierSwipes() async throws {
+        guard #available(iOS 26, *) else { throw XCTSkip("Task.immediate needs iOS 26") }
+        let store = try UserModulesFixture.empty(in: self)
+        let user = store.userDatabase
+        var displayed = UserSettings()
+        let gate = AsyncStream<Void>.makeStream()
+        let blocker = Task.immediate { for await _ in gate.stream {} }
+        defer { gate.continuation.finish() }
+        var writes = ModuleSettingsView.VisibilityWrites(pending: blocker)
+        let installed = ["first", "second", "last"]
+        for id in installed.prefix(2) {
+            writes.submit(.init(field: \.hiddenTranslations, installed: installed, id: id, hide: true),
+                          to: &displayed, in: user)
+        }
+        XCTAssertEqual(displayed.hiddenTranslations, "first,second")
+        var reloaded: String?
+        let reload = Task.immediate {
+            await writes.reload { reloaded = try? user.storedSettings().hiddenTranslations }
+        }
+        XCTAssertNil(reloaded)
+        let written = XCTestExpectation(description: "Second swipe finished")
+        let second = writes.pending
+        Task { await second?.value; written.fulfill() }
+        let result = await XCTWaiter.fulfillment(of: [written], timeout: 0.2)
+        XCTAssertEqual(result, .timedOut)
+        XCTAssertEqual(try user.storedSettings().hiddenTranslations, "")
+        gate.continuation.finish()
+        await reload.value
+        XCTAssertEqual(reloaded, "first,second")
+    }
+
     func testQuickSwipesMergeWithSyncAndKeepTheLastVisibleRow() async throws {
         let store = try UserModulesFixture.empty(in: self)
         let user = store.userDatabase
@@ -5705,16 +5737,17 @@ final class ModuleSettingsTests: XCTestCase {
             var displayed = UserSettings()
             displayed[keyPath: field] = "first"
             try user.updateSettings { $0[keyPath: field] = "first,synced" }
-            let first = edit("first", hide: false).submit(to: &displayed, after: nil, in: user)
+            var writes = ModuleSettingsView.VisibilityWrites()
+            writes.submit(edit("first", hide: false), to: &displayed, in: user)
             XCTAssertEqual(displayed[keyPath: field], "")
-            let second = edit("second", hide: true).submit(to: &displayed, after: first, in: user)
+            writes.submit(edit("second", hide: true), to: &displayed, in: user)
             XCTAssertEqual(displayed[keyPath: field], "second")
-            await second.value
+            await writes.pending?.value
             XCTAssertEqual(try user.storedSettings()[keyPath: field], "synced,second")
 
-            let hide = edit("first", hide: true).submit(to: &displayed, after: second, in: user)
-            let last = edit("last", hide: true).submit(to: &displayed, after: hide, in: user)
-            await last.value
+            writes.submit(edit("first", hide: true), to: &displayed, in: user)
+            writes.submit(edit("last", hide: true), to: &displayed, in: user)
+            await writes.pending?.value
             XCTAssertEqual(try user.storedSettings()[keyPath: field], "synced,second,first")
         }
     }

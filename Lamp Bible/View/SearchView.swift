@@ -3650,16 +3650,19 @@ struct CommentaryEntrySheet: View {
         readerLexicon.open(.strongs(key, translationID: translationId), leaving: leaveStudySheet) { strongsKey = key }
     }
 
-    func lexicon(
-        for key: String, leaving commentary: StudySheetExit,
-        afterDismissal: @escaping (@escaping () -> Void) -> Void = { open in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { open() }
-        }
-    ) -> LexiconSheetView {
+    var schedule: (TimeInterval, @escaping () -> Void) -> Void = { delay, open in
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { open() }
+    }
+
+    private func openVerse(_ verse: Int, leaving commentary: StudySheetExit) {
+        commentary.dismiss()
+        schedule(0.3) { reader.open(verse) }
+    }
+
+    func lexicon(for key: String, leaving commentary: StudySheetExit) -> LexiconSheetView {
         PhoneWordLookup.strongs(key, translationID: translationId)
             .view(translationID: reader.translationID) { verse in
-                commentary.dismiss()
-                afterDismissal { reader.open(verse) }
+                openVerse(verse, leaving: commentary)
             }
     }
 
@@ -3852,9 +3855,10 @@ struct CommentaryEntrySheet: View {
         .dictionaryArticleSheet(
             $articlePlace, translationID: translationId, readerTranslationID: reader.translationID
         ) { verse in
-            articlePlace = nil
-            dismiss()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { reader.open(verse) }
+            openVerse(verse, leaving: StudySheetExit {
+                articlePlace = nil
+                dismiss()
+            })
         }
         // Scripture reference sheet
         .sheet(item: $previewState) { _ in

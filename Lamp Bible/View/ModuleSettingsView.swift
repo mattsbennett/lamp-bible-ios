@@ -11,7 +11,7 @@ import LampModuleKit
 
 struct ModuleSettingsView: View {
     @State var userSettings: UserSettings
-    @State private var pendingWrite: Task<Void, Never>?
+    @State private var writes = VisibilityWrites()
 
     private let generator = UINotificationFeedbackGenerator()
 
@@ -52,15 +52,6 @@ struct ModuleSettingsView: View {
         let hide: Bool
         var aliases: [String: String] = [:]
 
-        func submit(to displayed: inout UserSettings, after previous: Task<Void, Never>?,
-                    in database: UserDatabase? = nil) -> Task<Void, Never> {
-            apply(to: &displayed)
-            return Task.detached {
-                await previous?.value
-                try? (database ?? .shared).updateSettingsIfChanged(apply)
-            }
-        }
-
         /// Apply the same swipe to the row on screen and to the row inside
         /// the write. An older translation spelling can hide the same ID.
         func apply(to settings: inout UserSettings) {
@@ -79,13 +70,31 @@ struct ModuleSettingsView: View {
         }
     }
 
+    struct VisibilityWrites {
+        var pending: Task<Void, Never>?
+
+        mutating func submit(_ edit: VisibilityEdit, to displayed: inout UserSettings,
+                             in database: UserDatabase? = nil) {
+            edit.apply(to: &displayed)
+            pending = Task.detached { [previous = pending] in
+                await previous?.value
+                try? (database ?? .shared).updateSettingsIfChanged(edit.apply)
+            }
+        }
+
+        @MainActor func reload(_ read: () async -> Void) async {
+            await pending?.value
+            await read()
+        }
+    }
+
     private func editVisibility(
         _ field: WritableKeyPath<UserSettings, String> & Sendable, installed: [String]
     ) -> (String, Bool) -> Void {
         { id, hide in
             let edit = VisibilityEdit(field: field, installed: installed, id: id, hide: hide,
                                       aliases: field == \.hiddenTranslations ? translationAliases : [:])
-            pendingWrite = edit.submit(to: &userSettings, after: pendingWrite)
+            writes.submit(edit, to: &userSettings)
             loadGeneration &+= 1
         }
     }
@@ -239,7 +248,10 @@ struct ModuleSettingsView: View {
 
     private func loadModules() async {
         let generation = loadGeneration
-        await pendingWrite?.value
+        await writes.reload { await readModules(generation: generation) }
+    }
+
+    private func readModules(generation: Int) async {
         guard !Task.isCancelled, generation == loadGeneration else { return }
         let listed = await Task.detached(priority: .userInitiated) {
             ListedModules(

@@ -91,6 +91,8 @@ struct PlanView: View {
     @State private var completed: Set<LampExactID> = []
     @Environment(\.scenePhase) private var scenePhase
     @State private var apps = BibleAppScan()
+    /// Room an iPad window's controls take from the date bar.
+    @State private var window = WindowControlsInsets()
 
     /// One excerpt per distinct next verse, retained only for this day's
     /// cards. Remounting Today must restore the same card heights.
@@ -137,7 +139,7 @@ struct PlanView: View {
                                 PlanDateToolbarView(
                                     date: $date,
                                     showingDatePicker: $showingDatePicker,
-                                    availableWidth: geometry.size.width
+                                    availableWidth: geometry.size.width - window.leading - window.trailing
                                 )
                             }
                     }
@@ -148,6 +150,7 @@ struct PlanView: View {
                     }
                 }
             }
+            .background(WindowControlsInsetReader(insets: $window))
             .planBottomBar(isVisible: navigator.planBarVisible) { PlanBottomBar(mount: tabMount) }
             .simultaneousGesture(TapGesture().onEnded { navigator.resetPendingLibrary() },
                                  isEnabled: navigator.libraryIsUp)
@@ -1046,6 +1049,12 @@ final class PlanBarControls: UIView, UITabBarDelegate, UILargeContentViewerInter
             button.frame = CGRect(x: area.minX + CGFloat(slot) * width, y: bounds.minY,
                                   width: width, height: bounds.height)
         }
+    }
+
+    func largeContentViewerInteraction(
+        _ interaction: UILargeContentViewerInteraction, itemAt point: CGPoint
+    ) -> UILargeContentViewerItem? {
+        buttons.first { $0.frame.contains(point) }
     }
 
     func largeContentViewerInteraction(

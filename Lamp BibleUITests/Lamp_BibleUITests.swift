@@ -588,6 +588,31 @@ final class Lamp_BibleUITests: XCTestCase {
     }
 
     @MainActor
+    func testLexiconPaneRestoresSwipedPageAfterChangingTools() {
+        let study = StudyReaderUI()
+        study.launchWithWords()
+        study.tapReaderWord("H430")
+        study.moveWordToPane("H430")
+        study.checkLexiconPane("H430")
+
+        let heading = study.app.staticTexts["BROWN-DRIVER-BRIGGS HEBREW AND ENGLISH LEXICON"].firstMatch
+        XCTAssertFalse(heading.isHittable)
+        let chip = study.app.staticTexts["lamp.lexicon.key.H430"].firstMatch
+        let start = study.app.coordinate(withNormalizedOffset: .zero)
+        let width = study.app.frame.width
+        start.withOffset(CGVector(dx: width * 0.8, dy: chip.frame.midY))
+            .press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: width * 0.2, dy: chip.frame.midY)))
+        XCTAssertTrue(heading.wait(for: \.isHittable, toEqual: true, timeout: 10))
+        study.tap("lamp.study.tools")
+        study.tap("Verse")
+        XCTAssertTrue(heading.waitForNonExistence(timeout: 10))
+        study.tap("lamp.study.tools")
+        study.tap("Lexicon")
+        study.checkLexiconPane("H430")
+        XCTAssertTrue(heading.wait(for: \.isHittable, toEqual: true, timeout: 10))
+    }
+
+    @MainActor
     func testReaderWordOpensSheetWithToolsHidden() {
         let study = StudyReaderUI()
         study.launchWithWords()

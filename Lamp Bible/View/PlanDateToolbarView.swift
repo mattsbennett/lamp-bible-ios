@@ -10,7 +10,7 @@ import SwiftUI
 struct PlanDateToolbarView: ToolbarContent {
     @Binding var date: Date
     @Binding var showingDatePicker: Bool
-    /// Full width of the screen, from the enclosing `GeometryReader`. A principal
+    /// The bar's width, less any iPad window controls. A principal
     /// `ToolbarItem` is laid out at its ideal size, so the stepper can only claim
     /// the bar if it is given an explicit width.
     let availableWidth: CGFloat

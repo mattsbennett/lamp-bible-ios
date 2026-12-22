@@ -708,6 +708,7 @@ struct ModuleManagerView: View {
     }
 
     private func beginSelection() {
+        pendingDeletion = nil
         let next = ModuleShareSelection()
         if inSettings { navigator?.beginSettingsModuleSelection(next.id) }
         localSelection = next
@@ -754,6 +755,7 @@ struct ModuleManagerView: View {
                 }
             }
             .toolbar { moduleToolbar(batch) }
+            .onChange(of: selection?.id) { pendingDeletion = nil }
             .lampToast($toast)
             .task {
                 await loadModules()
