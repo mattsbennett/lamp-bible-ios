@@ -398,6 +398,7 @@ struct SettingsView: View {
                     destination: switchTarget,
                     wipedLocal: switchWipesLocal,
                     switched: syncBackend == switchTarget,
+                    wipeUnfinished: syncCoordinator.wipeNotice != nil,
                     onDismiss: {
                         isMigrating = false
                         migrationResult = nil
@@ -482,6 +483,12 @@ struct SettingsView: View {
                     // still syncs would skip its setup and show a provider
                     // that isn't in use.
                     .disabled(!provider.canSwitch(loaded: loadedProvider, pending: pendingBackendChange))
+
+                    if let notice = syncCoordinator.wipeNotice {
+                        Label(notice, systemImage: "exclamationmark.triangle")
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                    }
 
                     // Backend-specific status
                     switch syncBackend {
@@ -1142,6 +1149,8 @@ struct MigrationProgressView: View {
     var wipedLocal: Bool = false
     /// Whether the switch took effect, even if its first sync then failed.
     var switched: Bool = false
+    /// Whether sync is off until the wipe has finished, as the error says.
+    var wipeUnfinished: Bool = false
     let onDismiss: () -> Void
 
     var body: some View {
@@ -1167,7 +1176,11 @@ struct MigrationProgressView: View {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 60))
                             .foregroundStyle(.orange)
-                        if switched {
+                        if wipeUnfinished {
+                            Text("Switch Didn't Finish")
+                                .font(.title2)
+                                .fontWeight(.semibold)
+                        } else if switched {
                             Text("Switched to \(destination.displayName)")
                                 .font(.title2)
                                 .fontWeight(.semibold)

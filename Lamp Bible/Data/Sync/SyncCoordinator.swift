@@ -165,7 +165,14 @@ class SyncCoordinator: ObservableObject {
 
     /// The active storage provider (iCloud Documents or WebDAV)
     private var storage: ModuleStorage?
-    private var backendRecoveryError: Error?
+    private var backendRecoveryError: Error? {
+        didSet {
+            let notice = (backendRecoveryError as? WipeUnfinished)?.errorDescription
+            if wipeNotice != notice { wipeNotice = notice }
+        }
+    }
+    /// What a wipe still has to do, while it keeps sync off.
+    @Published private(set) var wipeNotice: String?
     private var backendTransitionInProgress = false
     private var syncOperationInProgress = false
     /// Something asked for a pass while one ran, which may have read before
@@ -203,10 +210,10 @@ class SyncCoordinator: ObservableObject {
     private func loadProvider() async {
         let storedSettings: SyncSettings?
         do {
-            if let restored = try await restoreIfNeeded() {
-                storedSettings = restored
+            if let recovered = try await recoverSwitch() {
+                storedSettings = recovered
             } else {
-                storedSettings = await Task.detached { [userDatabase] in userDatabase.getSyncSettings() }.value
+                storedSettings = await savedSettings()
             }
         } catch {
             print("[SyncCoordinator] Backend recovery pending: \(error)")
@@ -290,9 +297,9 @@ class SyncCoordinator: ObservableObject {
     }
 
     /// Settles documents a switch set aside: back in place when the switch
-    /// is being undone, gone when it committed. Throws where they can't all
-    /// be put back, leaving them set aside, so the switch's record, which
-    /// says to put them back, is kept until they are.
+    /// is being undone, gone when it committed. Throws where any are left
+    /// set aside, so the switch's record, which says where they go, is kept
+    /// until none is.
     private static func settleSetAsideDocuments(_ database: ModuleDatabase, restoring: Bool) throws {
         let fileManager = FileManager.default
         // A pending provider transition blocks the claim until recovery
@@ -301,8 +308,7 @@ class SyncCoordinator: ObservableObject {
         let setAside = setAsideDocumentsURL(selected)
         guard fileManager.fileExists(atPath: setAside.path) else { return }
         guard restoring else {
-            try? fileManager.removeItem(at: setAside)
-            return
+            return try fileManager.removeItem(at: setAside)
         }
         let documents = selected.documentStore.rootURL
         guard fileManager.fileExists(atPath: documents.path) else {
@@ -332,40 +338,70 @@ class SyncCoordinator: ObservableObject {
 
     /// The new row wins if a kill left both. Keep the decoded choice
     /// available for display even if the carry fails. Retire the old row
-    /// before restoring so it can never trigger a second recovery.
-    private func restoreIfNeeded() async throws -> SyncSettings? {
-        var pending: SyncSettings?
+    /// before recovering so it can never trigger a second recovery.
+    ///
+    /// The provider a switch that stopped ends on, or nil with none pending.
+    private func recoverSwitch() async throws -> SyncSettings? {
+        var pending: UserDatabase.BackendTransition?
         do {
-            pending = try await Task.detached { [userDatabase] in try userDatabase.pendingBackendTransition() }.value
+            pending = try await Task.detached { [userDatabase] in try userDatabase.backendTransition() }.value
             if !checkedLegacyJournal {
-                if pending == nil {
-                    pending = try await Task.detached { [database] in try database.legacyBackendTransition() }.value
-                    if let pending {
-                        try await Task.detached { [userDatabase] in
-                            try userDatabase.prepareBackendTransition(previousSettings: pending)
-                        }.value
-                    }
+                if pending == nil,
+                   let previous = try await Task.detached(operation: { [database] in try database.legacyBackendTransition() }).value {
+                    pending = .init(previous: previous)
+                    try await Task.detached { [userDatabase] in
+                        try userDatabase.prepareBackendTransition(previousSettings: previous)
+                    }.value
                 }
                 if pending != nil {
                     try await Task.detached { [database] in try database.clearLegacyBackendTransition() }.value
                 }
             }
             checkedLegacyJournal = true
-            try Self.settleSetAsideDocuments(database, restoring: pending != nil)
-            if pending != nil {
-                try await Task.detached { [userDatabase] in
-                    try userDatabase.clearPendingBackendTransition(restoring: true)
-                }.value
+            guard let pending else {
+                // An earlier build cleared its journal before removing these.
+                do { try Self.settleSetAsideDocuments(database, restoring: false) } catch {
+                    throw WipeUnfinished(underlying: error, erased: true)
+                }
+                return nil
             }
-            return pending
+            guard pending.phase == .asked else {
+                try await Self.finishWipe(in: database, manager: .forPass(in: database), from: pending.phase)
+                return await savedSettings() ?? .default
+            }
+            try Self.settleSetAsideDocuments(database, restoring: true)
+            try await Task.detached { [userDatabase] in
+                try userDatabase.clearPendingBackendTransition(restoring: true)
+            }.value
+            return pending.previous
         } catch {
             // A persisted target is never usable until recovery succeeds
             // (`pendingMarkerSuspendsNewBackend`).
-            if let pending { settings = pending }
-            backendRecoveryError = error
-            storage = nil
-            throw error
+            throw await stopSync(pending, error: error)
         }
+    }
+
+    private func savedSettings() async -> SyncSettings? {
+        await Task.detached { [userDatabase] in userDatabase.getSyncSettings() }.value
+    }
+
+    /// Keeps sync off until recovery succeeds, showing the provider it will
+    /// end on. The error to report is `error`, with what it leaves undone.
+    private func stopSync(_ pending: UserDatabase.BackendTransition?, error: Error) async -> Error {
+        var reported = error
+        storage = nil
+        if let pending {
+            // Finishing a wipe can move the journal on before it fails.
+            let phase = try? await Task.detached { [userDatabase] in try userDatabase.backendTransition()?.phase }.value
+            switch phase ?? pending.phase {
+            case .asked: settings = pending.previous
+            case .erasing: reported = WipeUnfinished(underlying: error, erased: false)
+            case .erased: reported = WipeUnfinished(underlying: error, erased: true)
+            }
+            if reported is WipeUnfinished { settings = await savedSettings() ?? .default }
+        }
+        backendRecoveryError = reported
+        return reported
     }
 
     // A settings edit can arrive during a pass. Serialize only the local
@@ -384,11 +420,10 @@ class SyncCoordinator: ObservableObject {
     }
 
     private func recoverPendingBackendTransition() async throws {
-        if let previous = try await restoreIfNeeded() {
-            settings = previous
+        if let recovered = try await recoverSwitch() {
+            settings = recovered
         } else if let backendRecoveryError {
-            let saved = await Task.detached { [userDatabase] in userDatabase.getSyncSettings() }.value
-            guard let saved else { throw backendRecoveryError }
+            guard let saved = await savedSettings() else { throw backendRecoveryError }
             settings = saved
         } else { return }
         backendRecoveryError = nil
@@ -400,22 +435,66 @@ class SyncCoordinator: ObservableObject {
         schedule: () -> Void, hook: (ModuleDatabase.WipeStep) async throws -> Void = { _ in }
     ) async throws {
         try await LibrarySyncPass.withPassGate(manager, waiting: true, schedule: schedule) {
-            // The pass gate excludes the move for the whole wipe, including rollback.
+            // The gate holds off passes and the move for the whole wipe,
+            // undone or not. It does not hold off an editor's saves.
             let selected = database.readRoots
             let fileManager = FileManager.default
             let documents = selected.documentStore.rootURL
-            let setAside = Self.setAsideDocumentsURL(selected)
-            if fileManager.fileExists(atPath: setAside.path) { try fileManager.removeItem(at: setAside) }
-            if fileManager.fileExists(atPath: documents.path) {
-                try fileManager.moveItem(at: documents, to: setAside)
-            }
+            var setAside = false
             do {
-                try await database.wipeAllSyncableData(hook: hook)
+                if fileManager.fileExists(atPath: documents.path) {
+                    // Recovery has removed or put back every earlier one, so
+                    // one here already isn't this switch's to replace.
+                    try fileManager.moveItem(at: documents, to: Self.setAsideDocumentsURL(selected))
+                    setAside = true
+                }
+                try await database.wipeAllSyncableData(hook: hook) {
+                    try Self.settleSetAsideDocuments(database, restoring: false)
+                }
             } catch {
-                try? Self.settleSetAsideDocuments(database, restoring: true)
+                // Report what stopped the wipe. The journal still says what
+                // to put back if this can't.
+                let phase = try? await Task.detached { try database.userDatabase.backendTransition()?.phase }.value
+                if setAside, phase == .asked {
+                    do { try Self.settleSetAsideDocuments(database, restoring: true) } catch {
+                        Logger().error("Documents stay set aside (\(PhoneLibrary.errorCase(error), privacy: .public))")
+                    }
+                }
                 throw error
             }
-            try? Self.settleSetAsideDocuments(database, restoring: false)
+        }
+    }
+
+    /// Takes a wipe that stopped past its commit to its end. Nothing it set
+    /// aside comes back, and the new provider stays.
+    static func finishWipe(
+        in database: ModuleDatabase, manager: ModuleSyncManager, from phase: UserDatabase.BackendTransition.Phase,
+        hook: (ModuleDatabase.WipeStep) async throws -> Void = { _ in }
+    ) async throws {
+        try await LibrarySyncPass.withPassGate(manager, waiting: true, schedule: {
+            Task { await manager.scheduleLibraryPass() }
+        }) {
+            // As in `wipePersonalData`, an editor can still save here, and
+            // from `erasing` what it saves is erased with the rest.
+            if phase == .erasing {
+                // Documents saved since the wipe stopped, whose rows go now.
+                let documents = database.readRoots.documentStore.rootURL
+                if FileManager.default.fileExists(atPath: documents.path) {
+                    try FileManager.default.removeItem(at: documents)
+                }
+            }
+            try await database.wipeAllSyncableData(from: phase, hook: hook) {
+                try Self.settleSetAsideDocuments(database, restoring: false)
+            }
+        }
+        await reloadConflicts(manager)
+    }
+
+    /// The conflicts on screen went with the wipe. It has committed, so a
+    /// list that can't be read keeps for the next load.
+    private static func reloadConflicts(_ manager: ModuleSyncManager) async {
+        do { try await manager.reloadPendingModuleConflicts() } catch {
+            Logger().error("Conflicts not reloaded after a wipe (\(PhoneLibrary.errorCase(error), privacy: .public))")
         }
     }
 
@@ -438,6 +517,7 @@ class SyncCoordinator: ObservableObject {
         try await withRecoveredProvider()
         guard settings.backend != backend else { return }
 
+        let manager = ModuleSyncManager.forPass(in: database)
         do {
             // Nothing is copied between providers: this device holds its
             // library, and the first pass at the new endpoint publishes it
@@ -479,26 +559,19 @@ class SyncCoordinator: ObservableObject {
                     return (previous: previousSettings, selected: selectedSettings)
                 },
                 wipeLocal: {
-                    let manager = ModuleSyncManager.forPass(in: self.database)
                     try await Self.wipePersonalData(in: self.database, manager: manager, schedule: {
                         Task { await manager.scheduleLibraryPass() }
                     })
-                    try await manager.reloadPendingModuleConflicts()
                 },
-                rollbackBackend: { selection in
+                rollbackBackend: { [userDatabase] _ in
+                    // The erase is the commit: past it there is nothing to go
+                    // back to, and recovery finishes the wipe.
+                    let phase = try await Task.detached { try userDatabase.backendTransition()?.phase }.value
+                    guard phase == .asked else { return }
                     // Documents set aside go back before the switch's record
                     // goes; where they can't, it stays, and recovery tries again.
-                    if self.database.isAppDatabase || self.database.isSyncClaimed {
-                        try Self.settleSetAsideDocuments(self.database, restoring: true)
-                    }
-                    try await Task.detached { [userDatabase = self.userDatabase] in
-                        if try userDatabase.pendingBackendTransition() != nil {
-                            try userDatabase.clearPendingBackendTransition(restoring: true)
-                        } else {
-                            // Refreshing conflicts can fail after the wipe committed.
-                            try userDatabase.saveSyncSettings(selection.previous)
-                        }
-                    }.value
+                    try Self.settleSetAsideDocuments(self.database, restoring: true)
+                    try await Task.detached { try userDatabase.clearPendingBackendTransition(restoring: true) }.value
                 },
                 activateBackend: { selection in
                     self.settings = selection.selected
@@ -506,23 +579,19 @@ class SyncCoordinator: ObservableObject {
                 }
             )
         } catch {
-            // A remaining record means the wipe never committed, or it
-            // committed and clearing the marker failed. The rollback covers
-            // both. A failed rollback must not expose the newly persisted
-            // provider to sync.
+            // With a record left, recovery has yet to undo or finish the
+            // wipe, and neither provider may sync until it does.
+            let pending: UserDatabase.BackendTransition?
             do {
-                let pending = try await Task.detached { [userDatabase] in try userDatabase.pendingBackendTransition() }.value
-                if let previous = pending {
-                    settings = previous
-                    backendRecoveryError = error
-                    storage = nil
-                }
+                pending = try await Task.detached { [userDatabase] in try userDatabase.backendTransition() }.value
             } catch {
-                backendRecoveryError = error
-                storage = nil
+                throw await stopSync(nil, error: error)
             }
+            if let pending { throw await stopSync(pending, error: error) }
+            if let saved = await savedSettings() { settings = saved }
             throw error
         }
+        if !migrateData { await Self.reloadConflicts(manager) }
         // The library goes to the new endpoint by the first pass there.
         guard backend.usesRemoteStorage else { return }
         backendTransitionInProgress = false
@@ -897,6 +966,21 @@ class SyncCoordinator: ObservableObject {
         try KeychainHelper.saveWebDAVPassword(password)
     }
 
+}
+
+/// A wipe past its commit that couldn't finish. Sync stays off until it has.
+struct WipeUnfinished: LocalizedError {
+    let underlying: Error
+    /// Whether what's added now is kept. Until the erase is known to have
+    /// finished, it's repeated, along with anything added since.
+    let erased: Bool
+
+    var errorDescription: String? {
+        "Lamp couldn’t finish clearing this device (\(underlying.localizedDescription)), so sync is off. "
+            + (erased ? "What you add now is kept. "
+                : "Don’t add notes, writing or highlights until it has finished: they would be erased too. ")
+            + "Lamp tries again each time you open the app or Settings."
+    }
 }
 
 // MARK: - Migration Types

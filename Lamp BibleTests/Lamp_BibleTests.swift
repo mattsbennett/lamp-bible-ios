@@ -5946,6 +5946,43 @@ final class BackendJournalTests: XCTestCase {
         try await checkRecovery(both: true)
     }
 
+    func testJournalFromAnEarlierBuildMeansNothingIsErased() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let folder = store.documentsURL.appendingPathComponent("UserData")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let previous = SyncSettings(backend: .webdav, webdavUsername: "previous", backendSelectionWasExplicit: true)
+        let json = String(decoding: try JSONEncoder().encode(previous), as: UTF8.self)
+        let earlier = try DatabaseQueue(path: folder.appendingPathComponent("user.db").path)
+        try UserDatabase.migrator.migrate(earlier, upTo: "v14_continue_keeps")
+        try await earlier.write {
+            try $0.execute(sql: "INSERT INTO sync_backend_transition (id, previous_settings_json) VALUES (1, ?)", arguments: [json])
+        }
+        try earlier.close()
+        let user = store.userDatabase
+        XCTAssertEqual(try user.backendTransition()?.phase, .asked)
+        let coordinator = await SyncCoordinator(database: store, userDatabase: user)
+        await coordinator.launchTask?.value
+        let restored = await coordinator.settings
+        XCTAssertEqual(restored.webdavUsername, "previous")
+        XCTAssertNil(try user.backendTransition())
+    }
+
+    func testJournalIsMadeAgainWhereAPortableCopyDroppedIt() throws {
+        let folder = try UserModulesFixture.empty(in: self).documentsURL.appendingPathComponent("UserData")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let copy = try DatabaseQueue(path: folder.appendingPathComponent("user.db").path)
+        try UserDatabase.migrator.migrate(copy, upTo: "v14_continue_keeps")
+        try copy.write { try $0.execute(sql: "DROP TABLE sync_backend_transition") }
+        try copy.close()
+        let user = UserDatabase(directory: folder)
+        XCTAssertThrowsError(try user.moveBackendTransition(to: .erasing))
+        try user.prepareBackendTransition(previousSettings: .default)
+        for phase in [UserDatabase.BackendTransition.Phase.erasing, .erased, .asked] {
+            try user.moveBackendTransition(to: phase)
+            XCTAssertEqual(try user.backendTransition()?.phase, phase)
+        }
+    }
+
     func testOpeningSettingsDuringPassKeepsProviderEdits() async throws {
         let store = try UserModulesFixture.empty(in: self)
         let user = store.userDatabase
@@ -8150,7 +8187,7 @@ final class PersonalLibraryTests: XCTestCase {
         }
     }
 
-    func testKilledProviderWipeRestoresProviderAndServerCollectionsAtEveryStep() async throws {
+    func testKilledProviderWipeRestoresProviderBeforeTheEraseAndFinishesAfterIt() async throws {
         struct Interrupted: Error {}
         for stop in ModuleDatabase.WipeStep.allCases {
             let (store, server, original) = try await settledNotes()
@@ -8181,15 +8218,19 @@ final class PersonalLibraryTests: XCTestCase {
             XCTAssertTrue(reopened.isSyncClaimed)
             try await reopened.phone.load()
             let pending = try await reopened.phone.library.pendingErasure()
-            if stop != .forgotRecords { XCTAssertTrue(pending.paths.contains("Highlights/"), "\(stop)") }
+            if ![.forgotRecords, .startedErasing].contains(stop) { XCTAssertTrue(pending.paths.contains("Highlights/"), "\(stop)") }
             let coordinator = SyncCoordinator(database: reopened, userDatabase: user, defaults: original.defaults)
             await coordinator.launchTask?.value
-            let source = try XCTUnwrap(LibraryConversionPreflight.librarySource(for: coordinator.settings))
-            XCTAssertEqual(source, UserModulesFixture.source)
+            let undone = stop == .forgotRecords
+            let source = UserModulesFixture.source
+            XCTAssertEqual(LibraryConversionPreflight.librarySource(for: coordinator.settings), undone ? source : nil, "\(stop)")
             try await Task.detached {
                 XCTAssertNil(try user.pendingBackendTransition())
-                XCTAssertEqual(user.getSyncSettings()?.backend, .webdav)
+                XCTAssertEqual(user.getSyncSettings()?.backend, undone ? .webdav : SyncBackend.none, "\(stop)")
             }.value
+            let kept = try await reopened.phone.library.highlightSets()
+            XCTAssertEqual(kept.isEmpty, !undone, "\(stop)")
+            // Undone, or a switch back later, the pass brings back what's missing.
             let pass = LibrarySyncPass(storage: LibraryServerStorage(server: server), source: source,
                                        database: reopened, defaults: original.defaults)
             let report = try await synced(pass)
@@ -8323,8 +8364,441 @@ final class PersonalLibraryTests: XCTestCase {
             XCTFail("Wipe accepted a different owner")
         } catch LibraryConversion.ClaimChange.userData {}
         XCTAssertTrue(queued)
-        let marker = try await Task.detached { try store.userDatabase.pendingBackendTransition() }.value
-        XCTAssertNotNil(marker)
+        let user = await Task.detached { store.userDatabase }.value
+        let marker = try await Task.detached { try user.backendTransition() }.value
+        XCTAssertEqual(marker?.phase, .erasing)
+        // Recovery reads the claims afresh, so one attempt is enough.
+        let checks = SyncCoordinator(database: store, userDatabase: user, defaults: conversionDefaults())
+        await checks.launchTask?.value
+        let left = try await Task.detached { try user.backendTransition() }.value
+        XCTAssertNil(left)
+    }
+
+    // MARK: Where a wipe can stop
+
+    private let outline = Data("Outline of the draft.\n".utf8)
+
+    /// Asks for a switch as the app does, up to the wipe.
+    private func ask(_ store: ModuleDatabase, from previous: SyncSettings, to selected: SyncSettings) async throws {
+        try await Task.detached {
+            let user = store.userDatabase
+            try user.saveSyncSettings(previous)
+            try user.prepareBackendTransition(previousSettings: previous)
+            try user.saveSyncSettings(selected)
+        }.value
+    }
+
+    private func phase(_ store: ModuleDatabase) async throws -> UserDatabase.BackendTransition.Phase? {
+        try await Task.detached { try store.userDatabase.backendTransition()?.phase }.value
+    }
+
+    /// A launch on the same files.
+    private func relaunch(_ file: URL, defaults: UserDefaults) async throws -> (ModuleDatabase, SyncCoordinator) {
+        let store = try await Task.detached { try ModuleDatabase(at: file) }.value
+        try await store.phone.load()
+        let user = await Task.detached { store.userDatabase }.value
+        let checks = SyncCoordinator(database: store, userDatabase: user, defaults: defaults)
+        await checks.launchTask?.value
+        return (store, checks)
+    }
+
+    private func files(in folder: URL) throws -> [String: Data] {
+        let names = FileManager.default.enumerator(atPath: folder.path)?.allObjects as? [String] ?? []
+        return try names.reduce(into: [:]) { found, name in
+            let url = folder.appendingPathComponent(name)
+            if try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true { found[name] = try Data(contentsOf: url) }
+        }
+    }
+
+    private func discard(_ store: ModuleDatabase) -> URL {
+        store.readRoots.documentStore.rootURL.deletingLastPathComponent()
+            .appendingPathComponent("WritingWorkspaces-discarding", isDirectory: true)
+    }
+
+    /// A document whose folder a wipe can set aside but not remove.
+    private func stickDocument(in store: ModuleDatabase) throws -> () throws -> Void {
+        let documents = store.readRoots.documentStore
+        XCTAssertTrue(try documents.write(outline, writingID: "stuck", name: "outline.md", replacing: nil))
+        let live = documents.folderURL(writingID: "stuck")
+        let aside = discard(store).appendingPathComponent(live.lastPathComponent)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: live.path)
+        let free = {
+            for url in [live, aside] where FileManager.default.fileExists(atPath: url.path) {
+                try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+            }
+        }
+        addTeardownBlock { try free() }
+        return free
+    }
+
+    func testWipeKilledAtAnyStepIsUndoneOrFinishedNeverMixed() async throws {
+        let elsewhere = SyncSettings(backend: .webdav, webdavURL: "https://archive.invalid/Lamp",
+                                     webdavUsername: "reader", backendSelectionWasExplicit: true)
+        for (previous, selected, claimed) in [(Self.fixtureProvider, SyncSettings.default, true),
+                                              (.default, elsewhere, true), (Self.fixtureProvider, .default, false)] {
+            let (store, server, pass) = claimed ? try await settledNotes()
+                : try await UserModulesFixture.agreedPersonal(in: self, myNotesOnly: true)
+            XCTAssertEqual(store.isSyncClaimed, claimed)
+            let documents = store.readRoots.documentStore
+            XCTAssertTrue(try documents.write(outline, writingID: "w", name: "outline.md", replacing: nil))
+            let before = try files(in: documents.rootURL)
+            XCTAssertFalse(before.isEmpty)
+            func rows(_ store: ModuleDatabase) async throws -> [Int] {
+                let library = store.phone.library
+                let held = try await [library.verseNotes().count, library.highlightSets().count]
+                return try await Task.detached {
+                    try held + store.read { db in
+                        try ["note_entries", "devotional_entries", "highlights"].map {
+                            // Claimed kinds leave frozen rows, which no one reads.
+                            store.isSyncClaimed ? 0 : try Int.fetchOne(db, sql: "SELECT count(*) FROM \($0)") ?? 0
+                        }
+                    }
+                }.value
+            }
+            let held = try await rows(store)
+            XCTAssertGreaterThan(held.reduce(0, +), 0)
+            try await ask(store, from: previous, to: selected)
+
+            // The files as a kill at each step would leave them.
+            let folder = store.documentsURL
+            var stops: [(ModuleDatabase.WipeStep, URL)] = []
+            try await SyncCoordinator.wipePersonalData(in: store, manager: .forPass(in: store), schedule: {}) { step in
+                let copy = folder.deletingLastPathComponent().appendingPathComponent(UUID().uuidString, isDirectory: true)
+                try FileManager.default.copyItem(at: folder, to: copy)
+                stops.append((step, copy.appendingPathComponent(store.fileURL.lastPathComponent)))
+            }
+            addTeardownBlock { [stops] in
+                for (_, file) in stops { try FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+            }
+            XCTAssertEqual(stops.map(\.0), ModuleDatabase.WipeStep.allCases)
+            let after = try await rows(store)
+            XCTAssertEqual(after.reduce(0, +), 0)
+
+            for (stop, file) in stops {
+                let label = "\(stop) claimed=\(claimed) from=\(previous.backend)"
+                let undone = stop == .forgotRecords
+                let (reopened, checks) = try await relaunch(file, defaults: pass.defaults)
+                XCTAssertEqual(checks.settings.webdavURL, (undone ? previous : selected).webdavURL, label)
+                XCTAssertEqual(checks.settings.backend, (undone ? previous : selected).backend, label)
+                XCTAssertNil(checks.wipeNotice, label)
+                let left = try await phase(reopened)
+                XCTAssertNil(left, label)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: discard(reopened).path), label)
+                let now = try files(in: reopened.readRoots.documentStore.rootURL)
+                XCTAssertEqual(now, undone ? before : [:], label)
+                let recovered = try await rows(reopened)
+                XCTAssertEqual(recovered, undone ? held : after, label)
+            }
+            let deletes = await server.deleteAttempts
+            XCTAssertEqual(deletes, [])
+        }
+    }
+
+    func testRecoveryFromErasingTakesWhatWasSavedSinceWithIt() async throws {
+        struct Interrupted: Error {}
+        let (store, server, pass) = try await settledNotes()
+        let documents = store.readRoots.documentStore
+        XCTAssertTrue(try documents.write(outline, writingID: "w", name: "outline.md", replacing: nil))
+        try await ask(store, from: Self.fixtureProvider, to: .default)
+        do {
+            try await SyncCoordinator.wipePersonalData(in: store, manager: .forPass(in: store), schedule: {}) {
+                if $0 == .erasedLibrary { throw Interrupted() }
+            }
+            XCTFail("Expected the wipe to stop")
+        } catch is Interrupted {}
+        XCTAssertTrue(FileManager.default.fileExists(atPath: discard(store).path), "Put back past the erase")
+        try await store.phone.library.setPersonalVerseNote(reference: 1_001_009, content: "Too soon")
+        XCTAssertTrue(try documents.write(outline, writingID: "w", name: "later.md", replacing: nil))
+        let (reopened, checks) = try await relaunch(store.fileURL, defaults: pass.defaults)
+        XCTAssertEqual(checks.settings.backend, .none)
+        let notes = try await reopened.phone.library.verseNotes()
+        XCTAssertTrue(notes.isEmpty)
+        XCTAssertEqual(try files(in: documents.rootURL), [:])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: discard(store).path))
+        let seen = await requests(server)
+        XCTAssertEqual(seen, [])
+    }
+
+    func testUnreadableConflictListLeavesTheSwitchCommitted() async throws {
+        let (store, server, pass) = try await settledNotes()
+        let checks = try await provider(store, defaults: pass.defaults)
+        let library = try DatabaseQueue(path: store.phone.library.rootURL.appendingPathComponent("UserData.sqlite").path)
+        try await library.write { try $0.execute(sql: "ALTER TABLE sync_conflicts RENAME COLUMN detected TO hidden") }
+        let manager = ModuleSyncManager.forPass(in: store)
+        do {
+            try await manager.reloadPendingModuleConflicts()
+            XCTFail("Expected an unreadable list")
+        } catch {}
+        try await checks.switchBackend(to: .none, migrateData: false)
+        XCTAssertEqual(checks.settings.backend, .none)
+        XCTAssertNil(checks.wipeNotice)
+        let saved = await Task.detached { store.userDatabase.getSyncSettings()?.backend }.value
+        XCTAssertEqual(saved, SyncBackend.none)
+        let left = try await phase(store)
+        XCTAssertNil(left)
+        do {
+            _ = try await LibrarySyncPass.atActiveEndpoint(
+                LibraryServerStorage(server: server), modules: manager, checks: checks, ready: {}, schedule: {}
+            ) { try await pass.run() }
+            XCTFail("A pass ran at the provider left")
+        } catch is CancellationError {}
+        let seen = await requests(server)
+        XCTAssertEqual(seen, [])
+    }
+
+    func testDocumentsThatCannotBeRemovedHoldTheSyncClaim() async throws {
+        let store = try await Task.detached { [self] in
+            let store = try UserModulesFixture.empty(in: self)
+            try claimCollections(store)
+            return store
+        }.value
+        try await store.phone.load()
+        let suite = TemporaryDefaults()
+        let free = try stickDocument(in: store)
+        let checks = try await provider(store, defaults: suite.defaults)
+        do {
+            try await checks.switchBackend(to: .none, migrateData: false)
+            XCTFail("Reported a finished wipe")
+        } catch let error as WipeUnfinished {
+            XCTAssertTrue(error.erased)
+            XCTAssertEqual(checks.wipeNotice, error.localizedDescription)
+        }
+        XCTAssertEqual(checks.settings.backend, .none)
+        XCTAssertTrue(checks.wipeNotice?.contains("so sync is off. What you add now is kept.") == true)
+
+        let (stuck, again) = try await relaunch(store.fileURL, defaults: suite.defaults)
+        XCTAssertNotNil(again.wipeNotice)
+        var lines: [String] = []
+        try await attemptRecordsMove(stuck, source: UserModulesFixture.source, suite: suite, log: { lines.append($0) })
+        XCTAssertEqual(lines, ["LIBRARY MOVE sync deferred=switchPending"])
+        XCTAssertFalse(stuck.isSyncClaimed)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: discard(stuck).path))
+
+        try free()
+        await again.prepareForSettings()
+        XCTAssertNil(again.wipeNotice)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: discard(stuck).path))
+        try await attemptRecordsMove(stuck, source: UserModulesFixture.source, suite: suite)
+        XCTAssertTrue(stuck.isSyncClaimed)
+    }
+
+    func testRecoveryFromErasedKeepsEverythingSavedSince() async throws {
+        let kinds: [ModuleType] = [.notes, .devotional, .highlights]
+        for claims in [[], [.devotional], [.notes, .highlights]] as [[ModuleType]] {
+            let store = try await Task.detached { [self] in
+                let store = try UserModulesFixture.empty(in: self)
+                try store.write { db in for kind in claims { try store.recordClaim(kind, in: db) } }
+                return store
+            }.value
+            try await store.phone.load()
+            let library = store.phone.library
+            func save(_ id: String, verse: Int) async throws {
+                if claims.contains(.notes) { try await library.setPersonalVerseNote(reference: verse, content: id) }
+                if claims.contains(.devotional) { try await library.savePersonalDevotional(writing(id)) }
+                if claims.contains(.highlights) {
+                    try await library.saveHighlightSet(.init(id: id, name: id, translationID: "HEB1"))
+                }
+                try await Task.detached {
+                    if !claims.contains(.notes) {
+                        try store.saveModule(Module(id: "notes", type: .notes, name: "Notes", filePath: "notes.lamp", isEditable: true))
+                        try store.saveImportedNoteEntry(NoteEntry(moduleId: "notes", verseId: verse, content: id))
+                    }
+                    if !claims.contains(.devotional) {
+                        try store.saveModule(Module(id: "writing", type: .devotional, name: "Writing",
+                                                    filePath: "writing.lamp", isEditable: true))
+                        _ = try store.saveNewDevotionalEntry(DevotionalEntry(id: id, moduleId: "writing", title: id, content: id))
+                    }
+                    if !claims.contains(.highlights) {
+                        try store.saveModule(Module(id: id, type: .highlights, name: id, filePath: "\(id).lamp", isEditable: true))
+                        try store.saveHighlightSet(HighlightSet(id: id, moduleId: id, name: id, translationId: "HEB1"))
+                    }
+                }.value
+            }
+            func held() async throws -> [String] {
+                var found: [String] = []
+                if claims.contains(.notes) { found += try await library.verseNotes().map { "note \($0.content)" } }
+                if claims.contains(.devotional) {
+                    for id in ["before", "since"] where try await library.heldWriting(id: id) != nil { found.append("writing \(id)") }
+                }
+                if claims.contains(.highlights) { found += try await library.highlightSets().map { "set \($0.id)" } }
+                return try await Task.detached { [found] in
+                    try found + store.read { db in
+                        try (claims.contains(.notes) ? [] : String.fetchAll(db, sql: "SELECT 'note ' || content FROM note_entries"))
+                            + (claims.contains(.devotional) ? [] : String.fetchAll(db, sql: "SELECT 'writing ' || id FROM devotional_entries"))
+                            + (claims.contains(.highlights) ? [] : String.fetchAll(db, sql: "SELECT 'set ' || id FROM highlight_sets"))
+                    }
+                }.value.sorted()
+            }
+            try await save("before", verse: 1_001_001)
+            let first = try await held()
+            XCTAssertEqual(first, ["note before", "set before", "writing before"])
+            let suite = TemporaryDefaults()
+            let free = try stickDocument(in: store)
+            var checks = try await provider(store, defaults: suite.defaults)
+            do {
+                try await checks.switchBackend(to: .none, migrateData: false)
+                XCTFail("Reported a finished wipe")
+            } catch is WipeUnfinished {}
+            let cleared = try await held()
+            XCTAssertEqual(cleared, [], "\(claims)")
+
+            try await save("since", verse: 1_001_002)
+            let documents = store.readRoots.documentStore
+            XCTAssertTrue(try documents.write(outline, writingID: "since", name: "outline.md", replacing: nil))
+            func check(_ line: UInt = #line) async throws {
+                let kept = try await held()
+                XCTAssertEqual(kept, ["note since", "set since", "writing since"], "\(claims)", line: line)
+                XCTAssertEqual(try documents.documents(writingID: "since").count, 1, line: line)
+            }
+            for _ in 0..<2 {
+                checks = try await relaunch(store.fileURL, defaults: suite.defaults).1
+                try await check()
+                await checks.prepareForSettings()
+                try await check()
+                let phase = try await phase(store)
+                XCTAssertEqual(phase, .erased)
+                XCTAssertNil(checks.activeSession)
+            }
+            try free()
+            await checks.prepareForSettings()
+            let phase = try await phase(store)
+            XCTAssertNil(phase)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: discard(store).path))
+            try await check()
+        }
+        XCTAssertEqual(Set(kinds), Set(PersonalConversionPreflight.kinds))
+    }
+
+    func testOldRowsThatWillNotGoAreTriedTwiceThenLeftToRecovery() async throws {
+        for refusals in [1, 2] {
+            let (store, server, pass) = try await UserModulesFixture.agreedPersonal(in: self, myNotesOnly: true)
+            let checks = try await provider(store, defaults: pass.defaults)
+            let left = OSAllocatedUnfairLock(initialState: refusals)
+            try await Task.detached {
+                try store.write { db in
+                    db.add(function: DatabaseFunction("refuse_erase", argumentCount: 0) { _ in
+                        let refuse = left.withLock { count in
+                            defer { count = max(0, count - 1) }
+                            return count > 0
+                        }
+                        if refuse { throw DatabaseError(message: "the disk is full") }
+                        return nil
+                    })
+                    // The highlights go last, so a refusal there has to
+                    // take back every earlier delete too.
+                    try db.execute(sql: """
+                        CREATE TEMP TRIGGER refuse_erase BEFORE DELETE ON main.highlight_sets
+                        BEGIN SELECT refuse_erase(); END
+                        """)
+                }
+            }.value
+            func rows() async throws -> Int {
+                try await Task.detached {
+                    try store.read { try Int.fetchOne($0, sql: "SELECT count(*) FROM note_entries") ?? 0 }
+                }.value
+            }
+            if refusals == 1 {
+                try await checks.switchBackend(to: .none, migrateData: false)
+                XCTAssertNil(checks.wipeNotice)
+            } else {
+                do {
+                    try await checks.switchBackend(to: .none, migrateData: false)
+                    XCTFail("Reported a finished wipe")
+                } catch let error as WipeUnfinished {
+                    XCTAssertFalse(error.erased)
+                    XCTAssertTrue(error.localizedDescription.contains("the disk is full"), error.localizedDescription)
+                    XCTAssertTrue(error.localizedDescription.contains("Don’t add notes, writing or highlights until it has finished"))
+                    XCTAssertEqual(checks.wipeNotice, error.localizedDescription)
+                }
+                let phase = try await phase(store)
+                XCTAssertEqual(phase, .erasing)
+                XCTAssertNil(checks.activeSession)
+                let kept = try await rows()
+                XCTAssertGreaterThan(kept, 0)
+                await checks.prepareForSettings()
+                XCTAssertNil(checks.wipeNotice)
+            }
+            XCTAssertEqual(checks.settings.backend, .none)
+            let phase = try await phase(store)
+            XCTAssertNil(phase)
+            let after = try await rows()
+            XCTAssertEqual(after, 0)
+            let seen = await requests(server)
+            XCTAssertEqual(seen, [])
+        }
+    }
+
+    func testRefusedEraseIsUndoneAndReportedOverALaterFailure() async throws {
+        enum After: CaseIterable { case undone, restoreFails, journalFails }
+        for after in After.allCases {
+            let (store, server, pass) = try await settledNotes()
+            let documents = store.readRoots.documentStore
+            XCTAssertTrue(try documents.write(outline, writingID: "w", name: "outline.md", replacing: nil))
+            let before = try files(in: documents.rootURL)
+            let notes = try await store.phone.library.verseNotes()
+            XCTAssertFalse(notes.isEmpty)
+            let library = try DatabaseQueue(path: store.phone.library.rootURL.appendingPathComponent("UserData.sqlite").path)
+            try await library.write {
+                try $0.execute(sql: "CREATE TRIGGER refuse BEFORE DELETE ON personal_notes BEGIN SELECT RAISE(ABORT, 'first failure'); END")
+            }
+            let checks: SyncCoordinator
+            switch after {
+            case .undone, .journalFails:
+                checks = try await provider(store, defaults: pass.defaults)
+                let journal = try DatabaseQueue(path: store.userDatabase.databaseURL.path)
+                if after == .journalFails {
+                    try await journal.write {
+                        try $0.execute(sql: """
+                            CREATE TRIGGER refuse BEFORE UPDATE OF phase ON sync_backend_transition WHEN new.phase = 'asked'
+                            BEGIN SELECT RAISE(ABORT, 'second failure'); END
+                            """)
+                    }
+                }
+                do {
+                    try await checks.switchBackend(to: .none, migrateData: false)
+                    XCTFail("Expected the erase to be refused")
+                } catch {
+                    XCTAssertTrue(error.localizedDescription.contains("first failure"), "\(error)")
+                    XCTAssertFalse(error.localizedDescription.contains("second failure"), "\(error)")
+                    XCTAssertEqual(error is WipeUnfinished, after == .journalFails)
+                }
+            case .restoreFails:
+                try await ask(store, from: Self.fixtureProvider, to: .default)
+                let folder = documents.folderURL(writingID: "w")
+                do {
+                    try await SyncCoordinator.wipePersonalData(in: store, manager: .forPass(in: store), schedule: {}) { step in
+                        guard step == .startedErasing else { return }
+                        // A file where a folder has to go back.
+                        try FileManager.default.createDirectory(at: documents.rootURL, withIntermediateDirectories: true)
+                        try Data().write(to: folder)
+                    }
+                    XCTFail("Expected the erase to be refused")
+                } catch {
+                    XCTAssertTrue(error.localizedDescription.contains("first failure"), "\(error)")
+                }
+                let phase = try await phase(store)
+                XCTAssertEqual(phase, .asked)
+                XCTAssertEqual(try files(in: discard(store)), before)
+                try FileManager.default.removeItem(at: folder)
+                checks = try await relaunch(store.fileURL, defaults: pass.defaults).1
+            }
+            try await library.write { try $0.execute(sql: "DROP TRIGGER refuse") }
+            let undone = after != .journalFails
+            if !undone {
+                // Nothing on disk tells this from an erase that committed.
+                XCTAssertTrue(FileManager.default.fileExists(atPath: discard(store).path))
+                await checks.prepareForSettings()
+            }
+            let phase = try await phase(store)
+            XCTAssertNil(phase, "\(after)")
+            XCTAssertEqual(checks.settings.backend, undone ? .webdav : SyncBackend.none, "\(after)")
+            XCTAssertEqual(try files(in: documents.rootURL), undone ? before : [:], "\(after)")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: discard(store).path), "\(after)")
+            let kept = try await store.phone.library.verseNotes()
+            XCTAssertEqual(kept.map(\.id), undone ? notes.map(\.id) : [], "\(after)")
+            let deletes = await server.deleteAttempts
+            XCTAssertEqual(deletes, [])
+        }
     }
 
 }

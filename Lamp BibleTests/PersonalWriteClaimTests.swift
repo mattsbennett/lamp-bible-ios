@@ -183,6 +183,7 @@ final class PersonalWriteClaimTests: XCTestCase {
                 }
             }
             let before = try counts()
+            try wipe.userDatabase.prepareBackendTransition(previousSettings: .default)
             try await wipe.wipeAllSyncableData()
             let after = try counts()
             XCTAssertEqual(after[kind], before[kind])

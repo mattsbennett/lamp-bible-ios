@@ -4472,7 +4472,9 @@ class ModuleDatabase {
         }
     }
 
-    enum WipeStep: CaseIterable { case forgotRecords, erasedLibrary, clearedLocalRows }
+    enum WipeStep: CaseIterable {
+        case forgotRecords, startedErasing, erasedLibrary, clearedLocalRows, markedErased, removedSetAsides
+    }
 
     private static func forgetRecords(in db: Database, matching matches: (String) -> Bool) throws {
         let paths = try String.fetchAll(db, sql: "SELECT DISTINCT path FROM sync_file_records")
@@ -4505,56 +4507,103 @@ class ModuleDatabase {
         }
     }
 
+    private static func retryingOnce(_ step: String, _ work: () throws -> Void) throws {
+        do { try work() } catch {
+            Logger().error("Wipe retrying \(step, privacy: .public) (\(PhoneLibrary.errorCase(error), privacy: .public))")
+            try work()
+        }
+    }
+
     /// Forget agreements before either store loses its copy. After an interruption
-    /// the provider marker survives and the next pass compares the files by value.
+    /// the next pass compares the files by value.
+    ///
+    /// `phase` is where the switch's journal says an earlier run stopped. A
+    /// first run that throws while the journal still says `asked` erased
+    /// nothing. Any later throw leaves the rest to recovery.
     @concurrent
-    func wipeAllSyncableData(defaults: UserDefaults? = nil, hook: (WipeStep) async throws -> Void = { _ in }) async throws {
-        let generation = self.generation
-        let claims = try write { db in
-            if !isSyncClaimed { try Self.forgetPersonalRecords(in: db) }
-            return try Self.personalClaims(in: db)
+    func wipeAllSyncableData(
+        from phase: UserDatabase.BackendTransition.Phase = .asked, defaults: UserDefaults? = nil,
+        hook: (WipeStep) async throws -> Void = { _ in }, removingSetAsides: () async throws -> Void = {}
+    ) async throws {
+        let journal = userDatabase
+        let claims: Set<ModuleType>
+        if phase == .erased {
+            // Rows here now were saved since the erase, so this never deletes one.
+            claims = try read(Self.personalClaims(in:))
+        } else {
+            let generation = self.generation
+            claims = try write { db in
+                if !isSyncClaimed { try Self.forgetPersonalRecords(in: db) }
+                return try Self.personalClaims(in: db)
+            }
+            let passDefaults = defaults ?? (isAppDatabase ? UserDefaults.standard : nil)
+            passDefaults?.removeObject(forKey: LibrarySyncPass.rejectedHighlightsKey)
+            try await hook(.forgotRecords)
+            if phase == .asked { try journal.moveBackendTransition(to: .erasing) }
+            try await hook(.startedErasing)
+            if !claims.isEmpty {
+                let groups: Set<LampPersonalDataKind> = Set(claims.map {
+                    $0 == .highlights ? .highlights : $0 == .notes ? .notes : .writing
+                })
+                do {
+                    // In recovery this erases everything here, including
+                    // anything saved since the wipe stopped. Nothing tells
+                    // those rows from ones the stopped erase never reached.
+                    try await phone.library.erasePersonalData(kinds: groups, includingLedger: false, keepingModules: true)
+                } catch {
+                    // Core throws having erased nothing, so a first run can
+                    // still be undone. The run before a recovery may have
+                    // committed, so recovery stays on its way forward.
+                    if phase == .asked {
+                        do { try journal.moveBackendTransition(to: .asked) } catch {
+                            Logger().error("Wipe stays unfinished (\(PhoneLibrary.errorCase(error), privacy: .public))")
+                        }
+                    }
+                    throw error
+                }
+            }
+            try await hook(.erasedLibrary)
+            // Failing here leaves recovery to erase again, along with anything
+            // saved meanwhile, so each of these gets a second try.
+            try Self.retryingOnce("clearedLocalRows") {
+                try write { db in
+                    guard self.generation == generation, try Self.personalClaims(in: db) == claims else {
+                        throw LibraryConversion.ClaimChange.userData
+                    }
+                    let unclaimed = PersonalConversionPreflight.kinds.filter { !claims.contains($0) }
+                    for kind in unclaimed { try Self.requireUnclaimed(kind, in: db) }
+                    let frozen = claims.map(\.rawValue)
+                    let placeholders = frozen.map { _ in "?" }.joined(separator: ",")
+                    try db.execute(sql: "DELETE FROM sync_pending_module_conflicts WHERE type NOT IN (\(placeholders))",
+                                   arguments: StatementArguments(frozen))
+                    if !isSyncClaimed {
+                        try db.execute(sql: "DELETE FROM sync_pending_module_publications WHERE type NOT IN (\(placeholders))",
+                                       arguments: StatementArguments(frozen))
+                    }
+                    if !claims.contains(.notes) { try db.execute(sql: "DELETE FROM note_entries") }
+                    if !claims.contains(.devotional) { try db.execute(sql: "DELETE FROM devotional_entries") }
+                    if !claims.contains(.highlights) {
+                        try db.execute(sql: "DELETE FROM highlights")
+                        try db.execute(sql: "DELETE FROM highlight_themes")
+                        try db.execute(sql: "DELETE FROM highlight_sets")
+                    }
+                    for kind in unclaimed {
+                        try db.execute(sql: "UPDATE modules SET file_hash = NULL, last_synced = NULL WHERE type = ?",
+                                       arguments: [kind.rawValue])
+                    }
+                    if !isSyncClaimed { try Self.forgetPersonalRecords(in: db) }
+                }
+            }
+            try await hook(.clearedLocalRows)
+            try Self.retryingOnce("markedErased") { try journal.moveBackendTransition(to: .erased) }
+            try await hook(.markedErased)
         }
-        let passDefaults = defaults ?? (isAppDatabase ? UserDefaults.standard : nil)
-        passDefaults?.removeObject(forKey: LibrarySyncPass.rejectedHighlightsKey)
-        try await hook(.forgotRecords)
-        if !claims.isEmpty {
-            let groups: Set<LampPersonalDataKind> = Set(claims.map {
-                $0 == .highlights ? .highlights : $0 == .notes ? .notes : .writing
-            })
-            try await phone.library.erasePersonalData(kinds: groups, includingLedger: false, keepingModules: true)
-        }
-        try await hook(.erasedLibrary)
-        try write { db in
-            guard self.generation == generation, try Self.personalClaims(in: db) == claims else {
-                throw LibraryConversion.ClaimChange.userData
-            }
-            let unclaimed = PersonalConversionPreflight.kinds.filter { !claims.contains($0) }
-            for kind in unclaimed { try Self.requireUnclaimed(kind, in: db) }
-            let frozen = claims.map(\.rawValue)
-            let placeholders = frozen.map { _ in "?" }.joined(separator: ",")
-            try db.execute(sql: "DELETE FROM sync_pending_module_conflicts WHERE type NOT IN (\(placeholders))",
-                           arguments: StatementArguments(frozen))
-            if !isSyncClaimed {
-                try db.execute(sql: "DELETE FROM sync_pending_module_publications WHERE type NOT IN (\(placeholders))",
-                               arguments: StatementArguments(frozen))
-            }
-            if !claims.contains(.notes) { try db.execute(sql: "DELETE FROM note_entries") }
-            if !claims.contains(.devotional) { try db.execute(sql: "DELETE FROM devotional_entries") }
-            if !claims.contains(.highlights) {
-                try db.execute(sql: "DELETE FROM highlights")
-                try db.execute(sql: "DELETE FROM highlight_themes")
-                try db.execute(sql: "DELETE FROM highlight_sets")
-            }
-            for kind in unclaimed {
-                try db.execute(sql: "UPDATE modules SET file_hash = NULL, last_synced = NULL WHERE type = ?",
-                               arguments: [kind.rawValue])
-            }
-            if !isSyncClaimed { try Self.forgetPersonalRecords(in: db) }
-        }
-        // Last step of the switch. Until it commits, recovery restores the
-        // previous provider and the erase list still guards its next pass.
-        try await hook(.clearedLocalRows)
-        try userDatabase.clearPendingBackendTransition()
+        // The journal stays until the folders are gone: it keeps sync off and
+        // the library where it is, so none is stranded or taken for a later
+        // switch's.
+        try await removingSetAsides()
+        try await hook(.removedSetAsides)
+        try journal.clearPendingBackendTransition()
 
         // The provider wipe holds the pass gate through cleanup. No pass can
         // still publish a pre-wipe export, so once every source has forgotten

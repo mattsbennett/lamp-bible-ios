@@ -398,6 +398,22 @@ class UserDatabase {
             }
         }
 
+        // How far a switch's wipe has gone (`BackendTransition.Phase`): NULL,
+        // as an earlier build leaves it, before anything is erased.
+        migrator.registerMigration("v15_backend_transition_phase") { db in
+            // A database restored from a portable copy has no journal.
+            guard try db.tableExists("sync_backend_transition") else {
+                return try db.create(table: "sync_backend_transition") { t in
+                    t.column("id", .integer).primaryKey()
+                    t.column("previous_settings_json", .text).notNull()
+                    t.column("phase", .text)
+                }
+            }
+            try db.alter(table: "sync_backend_transition") { t in
+                t.add(column: "phase", .text)
+            }
+        }
+
         return migrator
     }
 
@@ -1033,6 +1049,47 @@ class UserDatabase {
             try db.tableExists("sync_backend_transition")
                 && Bool.fetchOne(db, sql: "SELECT EXISTS (SELECT 1 FROM sync_backend_transition)") == true
         }
+    }
+
+    /// A switch of provider that wipes this device, not finished yet.
+    struct BackendTransition {
+        /// Core's erase is the commit. Before it begins the switch can be
+        /// undone, and from then on it only goes forward.
+        enum Phase: String {
+            /// Nothing is erased: put back what was set aside, and the provider.
+            case asked
+            /// The erase may have committed: erase again, whatever is here.
+            case erasing
+            /// The rows are gone, and any here now were saved since. Only the
+            /// folders set aside are left to remove.
+            case erased
+        }
+
+        let previous: SyncSettings
+        var phase = Phase.asked
+    }
+
+    func backendTransition() throws -> BackendTransition? {
+        guard let dbQueue else { throw DatabaseError(message: "Database not initialized") }
+        return try dbQueue.read { db in
+            guard let previous = try Self.pendingBackendTransition(in: db) else { return nil }
+            guard let stored = try String.fetchOne(db, sql: "SELECT phase FROM sync_backend_transition WHERE id = 1")
+            else { return BackendTransition(previous: previous) }
+            guard let phase = BackendTransition.Phase(rawValue: stored) else {
+                throw DatabaseError(message: "Unknown provider switch phase")
+            }
+            return BackendTransition(previous: previous, phase: phase)
+        }
+    }
+
+    /// Nothing is erased without a record to recover it by.
+    func moveBackendTransition(to phase: BackendTransition.Phase) throws {
+        guard let dbQueue else { throw DatabaseError(message: "Database not initialized") }
+        try dbQueue.write { db in
+            try db.execute(sql: "UPDATE sync_backend_transition SET phase = ? WHERE id = 1", arguments: [phase.rawValue])
+            guard db.changesCount == 1 else { throw DatabaseError(message: "Missing provider switch") }
+        }
+        markLocalWrite()
     }
 
     func pendingBackendTransition() throws -> SyncSettings? {
