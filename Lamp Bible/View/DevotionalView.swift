@@ -294,7 +294,12 @@ final class WritingSaveLine {
         let revision = LampExactID.same(current.writing.id, edit.writing.id) ? base : storedRevision
         let result: ModuleDatabase.HeldWritingSave
         do {
-            result = try await store.saveHeld(current.writing, moduleId: owner, over: revision)
+            result = try await store.saveHeld(current.writing, moduleId: owner, over: revision,
+                                              openedAfter: recovery == nil ? openedAfter : nil)
+        } catch let error as WritingStore.ModuleDeletedHere {
+            await beforeStop()
+            access.stop(.moduleDeleted)
+            throw error
         } catch {
             defer {
                 if let reservation { Self.reserved.remove(reservation) }

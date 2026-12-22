@@ -1,3 +1,4 @@
+import SwiftUI
 import WebKit
 import AVFoundation
 import UIKit
@@ -1176,6 +1177,190 @@ final class WritingStoreTests: XCTestCase {
         } catch LampLibraryError.moduleNotFound("journal") {}
         let mine = try await store.database.phone.library.personalDevotionals()
         XCTAssertTrue(mine.isEmpty)
+    }
+
+    /// The module was deleted here and made again under the same name while
+    /// the writing was open.
+    @MainActor func testAStaleEditorPutsNothingIntoAModuleMadeAgain() async throws {
+        let store = try await claimedStore()
+        let library = store.database.phone.library
+        let line = WritingSaveLine(moduleId: "journal", writingID: "abc", store: store)
+        try await ModuleDeletion(type: .devotional, moduleID: "journal", name: "Journal")
+            .perform(in: store.database, removed: {})
+        _ = try await library.createEditableModule(kind: .devotional, name: "Journal", id: "journal")
+        let edit = WritingSaveLine.Edit(writing: draft(), markdown: "Text of Edited")
+        do {
+            _ = try await line.saveHeld(edit, moduleId: "journal", over: 42, snapshot: line.takeSnapshot(), store: store)
+            XCTFail("Put a writing deleted here into the new module")
+        } catch is WritingStore.ModuleDeletedHere {}
+        let stored = try await store.storedSecond(id: "abc")
+        XCTAssertNil(stored)
+        XCTAssertEqual(line.access.stopped?.contains("Copy your text"), true)
+        let unstored = WritingSaveLine.Unstored()
+        unstored.retainIfStopped(line, dirty: true, departure: .init(edit))
+        XCTAssertEqual(unstored.edits, [edit])
+
+        // One opened since is the new module's own, and is put back as ever.
+        let fresh = WritingSaveLine(moduleId: "journal", writingID: "abc", store: store)
+        let result = try await fresh.saveHeld(edit, moduleId: "journal", over: 43, snapshot: fresh.takeSnapshot(), store: store)
+        guard case .putBack = result else { return XCTFail("\(result)") }
+    }
+
+    /// Holds a save at its last step until it's let go.
+    private final class PausedManager: ModuleSyncManager {
+        @MainActor var paused = false
+        @MainActor var reached = false
+        override func scheduleLibraryPass() async { await wait() }
+        @MainActor private func wait() async {
+            reached = true
+            while paused { await Task.yield() }
+        }
+    }
+
+    @MainActor private func paused(_ store: WritingStore) async -> (WritingStore, PausedManager) {
+        let manager = PausedManager(database: store.database)
+        await manager.initialConflictLoad?.value
+        manager.paused = true
+        return (WritingStore(database: store.database, manager: manager), manager)
+    }
+
+    @MainActor private func show(_ view: some View) -> UIWindow {
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: UIScreen.main.bounds)
+        window.rootViewController = UIHostingController(rootView: view)
+        window.makeKeyAndVisible()
+        return window
+    }
+
+    @MainActor private func find<V: UIView>(_ type: V.Type, in view: UIView) -> V? {
+        (view as? V) ?? view.subviews.lazy.compactMap { self.find(type, in: $0) }.first
+    }
+
+    @MainActor private func eventually(_ what: String, _ condition: () async throws -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(20)
+        while try await !condition() {
+            guard Date() < deadline else {
+                XCTFail("timed out waiting for \(what)")
+                throw CancellationError()
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+    }
+
+    /// Presses a button in the top bar, once it's there to press.
+    @MainActor private func press(_ title: String, in window: UIWindow) async throws {
+        try await eventually(title) {
+            let top = find(UINavigationBar.self, in: window)?.topItem
+            let items = ((top?.trailingItemGroups ?? []) + (top?.leadingItemGroups ?? [])).flatMap(\.barButtonItems)
+            guard let item = items.first(where: { $0.title == title }), item.isEnabled,
+                  let target = item.target, let action = item.action else { return false }
+            _ = target.perform(action, with: item)
+            return true
+        }
+    }
+
+    /// Whether it has the keyboard, or a touch would give it.
+    @MainActor private func takesTyping(_ view: UIView) -> Bool {
+        let center = view.convert(CGPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+        return view.isFirstResponder || view.window?.hitTest(center, with: nil)?.isDescendant(of: view) == true
+    }
+
+    /// Chooses from the alert that is up.
+    @MainActor private func choose(
+        _ title: String, in window: UIWindow, justBefore: @MainActor () async throws -> Void = {}
+    ) async throws {
+        func alert(_ controller: UIViewController?) -> UIAlertController? {
+            guard let controller else { return nil }
+            return controller as? UIAlertController ?? alert(controller.presentedViewController)
+                ?? controller.children.lazy.compactMap(alert).first
+        }
+        try await eventually("the alert") { alert(window.rootViewController) != nil }
+        let shown = try XCTUnwrap(alert(window.rootViewController))
+        let action = try XCTUnwrap(shown.actions.first { $0.title == title })
+        typealias Handler = @convention(block) (UIAlertAction) -> Void
+        let handler = try XCTUnwrap(action.value(forKey: "handler"))
+        try await justBefore()
+        shown.dismiss(animated: false)
+        unsafeBitCast(handler as AnyObject, to: Handler.self)(action)
+    }
+
+    @MainActor func testANewFileCantBeTypedInWhileItSaves() async throws {
+        let (store, manager) = await paused(try await claimedStore())
+        defer { manager.paused = false }
+        let window = show(WritingDocumentEditor(
+            editing: try XCTUnwrap(WritingDocumentEditing(writingID: "kept", file: nil)), current: nil, store: store
+        ) {})
+        defer { window.isHidden = true; window.rootViewController = nil }
+        try await eventually("the editor") { find(UITextView.self, in: window) != nil && find(UITextField.self, in: window) != nil }
+        let name = try XCTUnwrap(find(UITextField.self, in: window)), text = try XCTUnwrap(find(UITextView.self, in: window))
+        XCTAssertTrue(takesTyping(name) && takesTyping(text))
+        name.becomeFirstResponder()
+        name.insertText("outline.md")
+        text.becomeFirstResponder()
+        text.insertText("Words")
+        try await press("Save", in: window)
+        try await eventually("the save") { manager.reached }
+        XCTAssertFalse(takesTyping(name))
+        XCTAssertFalse(takesTyping(text))
+    }
+
+    @MainActor func testAnEditedFileCantBeTypedInWhileACopyOfItIsKept() async throws {
+        let (store, manager) = await paused(try await claimedStore())
+        defer { manager.paused = false }
+        let documents = store.database.roots.documentStore
+        XCTAssertTrue(try documents.write(Data("First".utf8), writingID: "kept", name: "outline.md", replacing: nil))
+        let file = WritingFile(try XCTUnwrap(documents.documents(writingID: "kept").first))
+        XCTAssertTrue(try documents.write(Data("Second".utf8), writingID: "kept", name: "outline.md", replacing: file.document.data))
+        let window = show(WritingDocumentEditor(
+            editing: try XCTUnwrap(WritingDocumentEditing(writingID: "kept", file: file)), current: file, store: store
+        ) {})
+        defer { window.isHidden = true; window.rootViewController = nil }
+        try await eventually("the editor") { find(UITextView.self, in: window)?.text == "First" }
+        let text = try XCTUnwrap(find(UITextView.self, in: window))
+        text.becomeFirstResponder()
+        text.insertText("Mine ")
+        XCTAssertTrue(takesTyping(text))
+        try await press("Save", in: window)
+        try await choose("Keep Mine as a Copy", in: window)
+        try await eventually("the copy") { manager.reached }
+        XCTAssertFalse(takesTyping(text))
+        XCTAssertEqual(try documents.documents(writingID: "kept").count, 2)
+    }
+
+    /// The page reports typing a moment late.
+    @MainActor func testKeepingAPagesTextAsACopyStopsTheTypingAndTakesAllOfIt() async throws {
+        let (store, manager) = await paused(try await claimedStore())
+        defer { manager.paused = false }
+        let documents = store.database.roots.documentStore
+        XCTAssertTrue(try documents.write(Data("First".utf8), writingID: "kept", name: "outline.md", replacing: nil))
+        let file = WritingFile(try XCTUnwrap(documents.documents(writingID: "kept").first))
+        XCTAssertTrue(try documents.write(Data("Second".utf8), writingID: "kept", name: "outline.md", replacing: file.document.data))
+        let window = show(NavigationStack {
+            WritingDocumentPage(writingID: "kept", name: "outline.md", file: file, canEdit: true, showsMarks: false,
+                                fontSize: 16, store: store)
+        })
+        defer { window.isHidden = true; window.rootViewController = nil }
+        func editable() async -> Bool? {
+            try? await find(WKWebView.self, in: window)?
+                .evaluateJavaScript("document.querySelector('.ProseMirror')?.isContentEditable === true") as? Bool
+        }
+        func insert(_ id: Int) async throws {
+            _ = try await XCTUnwrap(find(WKWebView.self, in: window))
+                .evaluateJavaScript("window.editorAPI.insertFootnoteRef('\(id)'); true")
+        }
+        try await eventually("the page") {
+            try await find(WKWebView.self, in: window)?.evaluateJavaScript("window.editorAPI?.getContent()") as? String == "First"
+        }
+        try await press("Edit", in: window)
+        try await eventually("editing") { await editable() == true }
+        try await insert(1)
+        // Its save finds the other copy.
+        try await choose("Keep Mine as a Copy", in: window) { try await insert(2) }
+        try await eventually("the copy") { manager.reached }
+        let still = await editable()
+        XCTAssertEqual(still, false)
+        let kept = try XCTUnwrap(documents.documents(writingID: "kept").first { $0.name != "outline.md" }?.text)
+        XCTAssertTrue(kept.contains("[^1]") && kept.contains("[^2]"), kept)
     }
 
     func testLocalWritingDeletionThenModuleLossCannotRecover() async throws {

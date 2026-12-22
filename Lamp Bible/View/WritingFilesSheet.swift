@@ -569,6 +569,8 @@ struct WritingDocumentPage: View {
     @State private var coordinator: TipTapEditorCoordinator?
     @State private var saveTask: Task<Void, Never>?
     @State private var saving = false
+    /// The text is being kept as a copy, and the page can't be typed in.
+    @State private var keeping = false
     /// A restore under way: the copy it's made from, which its write
     /// replaces, and nothing else taken in until it's written.
     @State private var restoreBase: WritingDocumentContents?
@@ -625,7 +627,7 @@ struct WritingDocumentPage: View {
                     markdownContent: $text,
                     fontSize: fontSize,
                     editMode: .visual,
-                    viewMode: editable && editing ? .edit : .read,
+                    viewMode: editable && editing && !keeping ? .edit : .read,
                     header: nil,
                     showsHeader: false,
                     onCoordinatorReady: connect
@@ -904,7 +906,7 @@ struct WritingDocumentPage: View {
     }
 
     private func save() async {
-        guard editable, let opened = held, !changedMeanwhile, restoreBase == nil else { return }
+        guard editable, !keeping, let opened = held, !changedMeanwhile, restoreBase == nil else { return }
         // One at a time: the next waits, and saves what's there then.
         guard !saving else { return scheduleSave() }
         let writing = text
@@ -1077,7 +1079,12 @@ struct WritingDocumentPage: View {
     }
 
     private func keepAsCopy() async {
-        guard editable, let source = held?.decoded else { return }
+        guard editable, !keeping, let source = held?.decoded else { return }
+        keeping = true
+        defer { keeping = false }
+        // Read after the typing stops, for what the page had yet to report.
+        coordinator?.setMode(DevotionalViewMode.read.rawValue)
+        if let live = await pageText() { text = live }
         do {
             _ = try await WritingDocuments.saveAsCopy(text, writingID: writingID, of: name, source: source, store: store)
             await store.manager.scheduleLibraryPass()
@@ -1845,6 +1852,7 @@ struct WritingDocumentEditor: View {
             VStack(spacing: 0) {
                 if isNew {
                     TextField("File name", text: $name)
+                        .disabled(working)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .padding(.horizontal, 16)
@@ -1852,6 +1860,8 @@ struct WritingDocumentEditor: View {
                     Divider()
                 }
                 TextEditor(text: $text)
+                    // What's typed while it saves would go with the sheet.
+                    .disabled(working)
                     .font(.system(.body, design: isPlain ? .monospaced : .default))
                     .padding(.horizontal, 12)
                 if let problem {
