@@ -236,7 +236,7 @@ final class LibraryNavigationTests: XCTestCase {
         let db = UserDatabase(directory: root)
         func apply(_ row: UserSettings) throws {
             try db.mergeSettings { _, _ in
-                .init(settings: row, readings: [], needsPublish: false)
+                .init(settings: row, joining: false, readings: [], needsPublish: false)
             }
         }
         var row = try db.syncSnapshot().settings

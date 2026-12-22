@@ -1,5 +1,7 @@
 import XCTest
 import GRDB
+import LampCore
+import LampModuleKit
 import RealmSwift
 @testable import Lamp_Bible
 
@@ -25,7 +27,7 @@ final class RealmMigrationTests: XCTestCase {
     private func writeRealm(
         name: String = "v4.realm", plans: [Int] = [1, 3],
         ticks: [String] = ["1_10_0_2025", "1_10_1_2025", "3_2_0_2025", "3_3_0_2025", "1_1_0_2026"],
-        hasUser: Bool = true, translationID: String? = "KJV"
+        hasUser: Bool = true, translationID: String? = "KJV", fontSize: Float = 22
     ) throws {
         try autoreleasepool {
             let realm = try Realm(configuration: .init(
@@ -47,7 +49,7 @@ final class RealmMigrationTests: XCTestCase {
                 from: DateComponents(year: 2025, month: 1, day: 10, hour: 7, minute: 45)
             ))
             user.readerCrossReferenceSort = "v"
-            user.readerFontSize = 22
+            user.readerFontSize = fontSize
             if let translationID {
                 let translation = StoreTranslation()
                 translation.id = 7
@@ -72,6 +74,18 @@ final class RealmMigrationTests: XCTestCase {
         RealmMigrator.migrateIfNeeded(in: folder, database: database)
     }
 
+    func testHasLegacyFile() throws {
+        try Data().write(to: folder.appendingPathComponent("v4.realm.lock"))
+        XCTAssertFalse(RealmMigrator.hasLegacyFile(in: folder))
+        for name in ["default.realm", "v1.realm", "v2.realm", "v3.realm", "v4.realm"] {
+            let url = folder.appendingPathComponent(name)
+            try Data().write(to: url)
+            XCTAssertTrue(RealmMigrator.hasLegacyFile(in: folder), name)
+            try FileManager.default.removeItem(at: url)
+            XCTAssertFalse(RealmMigrator.hasLegacyFile(in: folder))
+        }
+    }
+
     func testStoreUpgrade() throws {
         try writeRealm()
         let queue = try DatabaseQueue(path: folder.appendingPathComponent("user.db").path)
@@ -90,7 +104,7 @@ final class RealmMigrationTests: XCTestCase {
         XCTAssertEqual(settings.planNotificationMinute, 45)
         XCTAssertEqual(settings.readerFontSize, 22)
         XCTAssertEqual(settings.readerCrossReferenceSort, "v")
-        XCTAssertEqual(settings.readerTranslationId, try RealmMigrator.resolveMigratedTranslationId("KJV", in: .shared))
+        XCTAssertEqual(settings.readerTranslationId, "KJV")
         XCTAssertNotEqual(settings.updatedAt, before.updatedAt)
         let expected: Set<String> = [
             "\(companion)_10_0_2025", "\(companion)_10_1_2025", "\(intermediate)_2_0_2025",
@@ -105,6 +119,105 @@ final class RealmMigrationTests: XCTestCase {
             XCTAssertEqual(progress.readings[row.id]?.presentSince, UserDatabase.milliseconds(row.completedAt))
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    func testOnlyImportedPlansHaveAnUnknownSelectionTime() throws {
+        try database.updateSettings { $0.addPlan(companion) }
+        let chosen = try XCTUnwrap(database.planProgress()?.selections[companion]?.presentSince)
+        XCTAssertGreaterThan(chosen, 0)
+        try writeRealm()
+        migrate()
+        let progress = try XCTUnwrap(database.planProgress())
+        XCTAssertEqual(progress.selections[companion]?.presentSince, chosen)
+        XCTAssertEqual(progress.selections[intermediate]?.presentSince, 0)
+        XCTAssertGreaterThan(try XCTUnwrap(progress.readings["\(companion)_10_0_2025"]?.presentSince), 0)
+    }
+
+    @MainActor
+    private func firstSync(remoteLater: Bool, progress: LampSyncPlanProgress = .init()) async throws {
+        let localTime = try database.syncSnapshot().settings.updatedAt
+        let remote = folder.appendingPathComponent("remote.db")
+        let queue = try DatabaseQueue(path: remote.path)
+        try UserDatabase.migrator.migrate(queue)
+        let plan = junior, time = localTime.addingTimeInterval(remoteLater ? 60 : -60)
+        try await queue.write { db in
+            try db.execute(sql: """
+                UPDATE user_settings SET selected_plan_ids = ?, reader_font_size = 25, updated_at = ?
+                """, arguments: [plan, time])
+        }
+        try queue.close()
+        var bundle = LampSyncSettingsBundle(
+            userSettings: try Data(contentsOf: remote), planProgress: try progress.encoded()
+        )
+        let suite = TemporaryDefaults()
+        let part = PhoneSettingsPart(
+            source: "realm-upgrade", defaults: suite.defaults, database: database,
+            reading: BookReadingState.store(defaults: suite.defaults)
+        )
+        try await part.receive(.init(bundle: bundle, revision: "first"))
+        try part.contribute(&bundle)
+        let published = try XCTUnwrap(LampSyncBundleLedgers.planProgress(in: bundle))
+        XCTAssertEqual(published.selectedPlanIDs, Set(try database.syncSnapshot().settings.planIds))
+    }
+
+    @MainActor
+    func testFirstSyncWithNewerImportKeepsLibraryPlansAndFont() async throws {
+        try writeRealm(ticks: [], fontSize: 16)
+        migrate()
+        try await firstSync(remoteLater: false)
+        let settings = try database.syncSnapshot().settings
+        XCTAssertEqual(settings.planIds, [junior, companion, intermediate])
+        XCTAssertEqual(settings.readerFontSize, 25)
+    }
+
+    @MainActor
+    func testFirstSyncWithNewerLibraryKeepsImportedPlans() async throws {
+        // Re-adding lost selections from the ledger would sort them by ID.
+        try writeRealm(plans: [3, 1], ticks: [])
+        migrate()
+        try await firstSync(remoteLater: true)
+        XCTAssertEqual(try database.syncSnapshot().settings.planIds, [junior, intermediate, companion])
+    }
+
+    @MainActor
+    func testFirstSyncHonorsPlansDroppedOnEitherDevice() async throws {
+        try writeRealm(ticks: [])
+        migrate()
+        var remote = LampSyncPlanProgress()
+        remote.recordDeselection(companion, at: 50)
+        var local = LampSyncPlanProgress()
+        local.recordDeselection(junior, at: 60)
+        try database.applyPlanProgress(joining: [local])
+        try await firstSync(remoteLater: false, progress: remote)
+        XCTAssertEqual(try database.syncSnapshot().settings.planIds, [intermediate])
+        XCTAssertEqual(try database.planProgress()?.selectedPlanIDs, [intermediate])
+    }
+
+    @MainActor
+    func testWithABaseAnOlderPhoneCanStillDropAPlan() throws {
+        try writeRealm(ticks: [])
+        migrate()
+        let agreed = try database.syncSnapshot().settings
+        var remote = agreed
+        remote.removePlan(companion)
+        _ = try UserSettingsSyncManager.shared.mergeRemoteRows(
+            remote, readings: [], base: .init(source: "test", token: nil, readingIDs: [], settings: agreed),
+            into: database
+        )
+        try database.applyPlanProgress(joining: [])
+        XCTAssertEqual(try database.syncSnapshot().settings.planIds, [intermediate])
+        XCTAssertNotNil(try database.planProgress()?.selections[companion]?.deletedAt)
+    }
+
+    func testOldDefaultFontUsesFactorySizeAndOtherSizesSurvive() throws {
+        try writeRealm(fontSize: 16)
+        migrate()
+        let settings = try database.syncSnapshot().settings
+        XCTAssertEqual(settings.readerFontSize, 18)
+        XCTAssertEqual(settings.readerTranslationId, "KJV")
+        try writeRealm(fontSize: 23)
+        migrate()
+        XCTAssertEqual(try database.syncSnapshot().settings.readerFontSize, 23)
     }
 
     private func failImport(on event: String) throws {
@@ -166,11 +279,31 @@ final class RealmMigrationTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
     }
 
-    func testUnreadableFileSurvives() throws {
-        let bytes = Data("invalid Realm".utf8)
-        try bytes.write(to: file)
+    func testRetryRespectsPlanAndTickRemovedAfterFailure() throws {
+        try writeRealm()
+        try failImport(on: "UPDATE ON user_settings")
+        let tick = "\(companion)_10_0_2025"
+        try database.updateSettings { $0.addPlan(companion) }
+        try database.addCompletedReading(tick)
+        try database.updateSettings { $0.removePlan(companion) }
+        try database.removeCompletedReading(tick)
+        let before = try XCTUnwrap(database.planProgress())
         migrate()
-        XCTAssertEqual(try Data(contentsOf: file), bytes)
+        XCTAssertEqual(try database.syncSnapshot().settings.planIds, [intermediate])
+        XCTAssertFalse(database.isReadingCompleted(tick))
+        XCTAssertEqual(database.getCompletedReadingIds().count, 4)
+        let after = try XCTUnwrap(database.planProgress())
+        XCTAssertEqual(after.selections[companion], before.selections[companion])
+        XCTAssertEqual(after.readings[tick], before.readings[tick])
+        XCTAssertFalse(RealmMigrator.hasLegacyFile(in: folder))
+    }
+
+    func testUnreadableFileSurvives() throws {
+        for bytes in [Data("invalid Realm".utf8), Data()] {
+            try bytes.write(to: file)
+            migrate()
+            XCTAssertEqual(try Data(contentsOf: file), bytes)
+        }
     }
 
     func testEmptyRealmIsRemovedWithoutWriting() throws {
@@ -199,6 +332,41 @@ final class RealmMigrationTests: XCTestCase {
         }
     }
 
+    func testSchemaZeroWithoutCompletedReadingsUpgradesOnlyACopy() throws {
+        let url = folder.appendingPathComponent("default.realm")
+        try autoreleasepool {
+            let realm = try Realm(configuration: .init(
+                fileURL: url, schemaVersion: 0,
+                objectTypes: [
+                    FirstStoreUser.self, StoreTranslation.self, StoreVerse.self, StorePlan.self,
+                    StorePlanDay.self, StoreReading.self, StoreReadingRange.self
+                ]
+            ))
+            let user = FirstStoreUser()
+            let plan = StorePlan()
+            plan.id = 2
+            user.plans.append(plan)
+            user.planWpm = 204
+            let translation = StoreTranslation()
+            translation.id = 7
+            translation.abbreviation = "KJV"
+            user.readerTranslation = translation
+            try realm.write { realm.add(user) }
+        }
+        let original = try Data(contentsOf: url)
+        let data = try XCTUnwrap(RealmMigrator.readLegacyData(at: url, schemaVersion: 1))
+        XCTAssertEqual(data.planIds, junior)
+        XCTAssertEqual(data.planWpm, 204)
+        XCTAssertEqual(data.readerTranslationId, "KJV")
+        XCTAssertTrue(data.completedReadingIds.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: url), original)
+        migrate()
+        let result = try database.syncSnapshot()
+        XCTAssertEqual(result.settings.planIds, [junior])
+        XCTAssertTrue(result.readings.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    }
+
     func testStoredNames() {
         XCTAssertEqual(LegacyUser._realmObjectName(), "User")
         XCTAssertEqual(LegacyTranslation._realmObjectName(), "Translation")
@@ -215,6 +383,30 @@ final class RealmMigrationTests: XCTestCase {
         XCTAssertEqual(result.settings.readerFontSize, 22)
         XCTAssertEqual(result.settings.readerTranslationId, try RealmMigrator.resolveMigratedTranslationId("BSBs", in: .shared))
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    func testEmptyCatalogKeepsThePreferredTranslation() throws {
+        final class EmptyCatalog: TranslationDatabase {
+            var missingBundle = false
+            override func getAllTranslations() throws -> [TranslationModule] { [] }
+            override func resolvedID(_ id: String) throws -> String? {
+                if missingBundle { throw PhoneLibrary.ReadError.unresolved }
+                return nil
+            }
+        }
+        let empty = EmptyCatalog(userDb: try UserModulesFixture.empty(in: self))
+        XCTAssertEqual(try RealmMigrator.resolveMigratedTranslationId("KJV", in: empty), "KJV")
+        empty.missingBundle = true
+        XCTAssertEqual(try RealmMigrator.resolveMigratedTranslationId("KJV", in: empty), "KJV")
+    }
+
+    func testKnownTranslationSurvivesAnUnavailableListing() throws {
+        final class FailedListing: TranslationDatabase {
+            override func getAllTranslations() throws -> [TranslationModule] { throw PhoneLibrary.ReadError.unresolved }
+            override func resolvedID(_ id: String) throws -> String? { id == "KJV" ? id : nil }
+        }
+        let catalog = FailedListing(userDb: try UserModulesFixture.empty(in: self))
+        XCTAssertEqual(try RealmMigrator.resolveMigratedTranslationId("KJV", in: catalog), "KJV")
     }
 
     func testRetiredLegacyTranslationSelectionFallsBackToBSB() throws {
@@ -312,6 +504,20 @@ class StoreReadingRange: RealmSwift.Object {
 class StoreCompletedReading: RealmSwift.Object {
     override class func _realmObjectName() -> String? { "CompletedReading" }
     @Persisted(primaryKey: true) var id: String
+}
+
+// The first releases had neither a completedReadings property nor its target table.
+class FirstStoreUser: RealmSwift.Object {
+    override class func _realmObjectName() -> String? { "User" }
+    @Persisted var plans: RealmSwift.List<StorePlan>
+    @Persisted var planInAppBible = true
+    @Persisted var planExternalBible: String?
+    @Persisted var planWpm: Double = 183
+    @Persisted var planNotification = false
+    @Persisted var planNotificationDate: Date = Date()
+    @Persisted var readerTranslation: StoreTranslation?
+    @Persisted var readerCrossReferenceSort = "r"
+    @Persisted var readerFontSize: Float = 16
 }
 
 class StoreUser: RealmSwift.Object {

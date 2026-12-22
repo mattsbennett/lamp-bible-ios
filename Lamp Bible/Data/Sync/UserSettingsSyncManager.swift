@@ -332,6 +332,7 @@ class UserSettingsSyncManager {
         /// The settings this device takes: the other device's, or both
         /// devices' edits merged. Nil when its own stand.
         let settings: UserSettings?
+        let joining: Bool
         let readings: [CompletedReading]
         var readingIDs: [String] { readings.map(\.id) }
         let needsPublish: Bool
@@ -458,6 +459,14 @@ class UserSettingsSyncManager {
         } catch LampSyncSettingsPlanner.MergeError.concurrentReading {
             throw settingsSyncConflict("a reading position moved on another device at the same time")
         }
+        if base == nil {
+            // Without a base, only the plan ledger can establish a removal.
+            // This also covers the planner's fallback if factory settings failed.
+            var joined = merged ?? (corePlan.settingsDecision == .remote ? remoteSettings : localSettings)
+            joined.selectedPlanIds = remoteSettings.selectedPlanIds
+            for id in localSettings.planIds { joined.addPlan(id) }
+            merged = joined
+        }
         let settings: UserSettings?
         if let merged {
             settings = comparableSettings(merged) == comparableSettings(localSettings) ? nil : merged
@@ -470,6 +479,7 @@ class UserSettingsSyncManager {
         } ?? false
         return SettingsMergePlan(
             settings: settings,
+            joining: base == nil,
             readings: corePlan.readingIDs.sorted().compactMap { corePlan.readings[$0] },
             needsPublish: corePlan.needsPublish || keepsLocalSettings
         )

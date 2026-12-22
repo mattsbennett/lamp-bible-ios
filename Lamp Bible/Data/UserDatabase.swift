@@ -492,7 +492,8 @@ class UserDatabase {
     }
 
     private func updateSettings(
-        onlyIfChanged: Bool = false, _ update: (inout UserSettings, Database) throws -> Void
+        onlyIfChanged: Bool = false, recordChoices: Bool = true,
+        _ update: (inout UserSettings, Database) throws -> Void
     ) throws {
         guard let dbQueue = dbQueue else {
             throw DatabaseError(message: "Database not initialized")
@@ -508,7 +509,9 @@ class UserDatabase {
             if settings.continueKeeps != previousKeeps { try Self.clearContinueUpgrade(in: db) }
             settings.updatedAt = Date()
             try settings.save(db)
-            try Self.recordPlanChoices(from: chosen, to: settings.planIds, in: db)
+            if recordChoices {
+                try Self.recordPlanChoices(from: chosen, to: settings.planIds, in: db)
+            }
             return settings
         }
 
@@ -581,12 +584,22 @@ class UserDatabase {
     }
 
     /// Use the settings transaction so the cache and observers see only the committed import.
-    func importRealm(readings: [String], update: (inout UserSettings) -> Void) throws {
-        try updateSettings { settings, db in
+    func importRealm(plans: [String], readings: [String], update: (inout UserSettings) -> Void) throws {
+        try updateSettings(recordChoices: false) { settings, db in
             update(&settings)
             var progress = try Self.planProgress(in: db)
+            // A retry must respect removals made since the failed launch.
+            var imported: [String: Int64] = [:]
+            for id in plans where !settings.isPlanSelected(id) {
+                if let mark = progress?.selections[id], !LampSyncPlanProgress.isSet(mark) { continue }
+                settings.addPlan(id)
+                imported[id] = 0
+            }
+            // Realm never dated a selection. Importing it isn't a new choice.
+            progress?.recordHeld(completed: [:], selected: imported)
             for id in readings {
                 guard try CompletedReading.fetchOne(db, key: id) == nil else { continue }
+                if let mark = progress?.readings[id], !LampSyncPlanProgress.isSet(mark) { continue }
                 try Self.insertCompletion(id, progress: &progress, in: db)
             }
             if let progress { try Self.save(progress, in: db) }
@@ -840,9 +853,11 @@ class UserDatabase {
                         remote.updatedAt
                     ])
                 if remote.continueKeeps != nil { try Self.clearContinueUpgrade(in: db) }
-                // Plans chosen on a phone without plan progress reach the
-                // ledger this way.
-                try Self.recordPlanChoices(from: local.planIds, to: remote.planIds, in: db)
+                // With a base, edits from older phones reach the ledger here.
+                // On first join, applyPlanProgress seeds undated plans at zero.
+                if !plan.joining {
+                    try Self.recordPlanChoices(from: local.planIds, to: remote.planIds, in: db)
+                }
             }
             // Apply readings last, since a change bumps the settings time.
             return (plan, try Self.syncCompletedReadings(with: plan.readings, in: db))
