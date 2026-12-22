@@ -720,7 +720,10 @@ class UserDatabase {
     }
 
     /// Apply the rows and update the plan ledger in the same transaction.
-    static func syncCompletedReadings(with remoteReadings: [CompletedReading], in db: Database) throws -> Bool {
+    /// `ledger` is the plan ledger that came with the rows, if any.
+    static func syncCompletedReadings(
+        with remoteReadings: [CompletedReading], unlessIn ledger: LampSyncPlanProgress? = nil, in db: Database
+    ) throws -> Bool {
         let localRows = CompletedReading.indexed(try CompletedReading.fetchAll(db))
         let remoteRows = CompletedReading.indexed(remoteReadings)
         let localIds = Set(localRows.keys)
@@ -758,9 +761,10 @@ class UserDatabase {
             )
         }
 
-        // A phone without plan progress ticked or unticked these, so
-        // the ledger learns of them here: a tick at its own time, an
-        // untick when it arrived, the only time known for it.
+        // The rows can come without a ledger, as from a migrated archive,
+        // so this device's learns of them here: a tick at its own time, an
+        // untick when it arrived, the only time known for it. An untick of a
+        // reading `ledger` dates is left to the ledgers' join.
         if var progress = try Self.planProgress(in: db) {
             // Core's ledger has one mark per String. Keep the
             // latest completion and never clear a spelling that
@@ -769,7 +773,7 @@ class UserDatabase {
             progress.recordHeld(completed: Self.completionTimes(changed.values), selected: [:])
             let now = Self.milliseconds(Date())
             let held = Set(remoteIds.map(\.string))
-            for id in toRemove.sorted() where !held.contains(id.string) {
+            for id in toRemove.sorted() where !held.contains(id.string) && !isDated(ledger?.readings[id.string]) {
                 progress.recordUncompletion(id.string, at: now)
             }
             try Self.save(progress, in: db)
@@ -861,14 +865,15 @@ class UserDatabase {
                         remote.updatedAt
                     ])
                 if remote.continueKeeps != nil { try Self.clearContinueUpgrade(in: db) }
-                // With a base, edits from older phones reach the ledger here.
+                // With a base, choices in a row that came without a ledger,
+                // as from a migrated archive, reach the ledger here.
                 // On first join, applyPlanProgress seeds undated plans at zero.
-                if !plan.joining, !plan.accounts(for: local.planIds, in: planLedger) {
-                    try Self.recordPlanChoices(from: local.planIds, to: remote.planIds, in: db)
+                if !plan.joining {
+                    try Self.recordPlanChoices(from: local.planIds, to: remote.planIds, unlessIn: planLedger, in: db)
                 }
             }
             // Apply readings last, since a change bumps the settings time.
-            return (plan, try Self.syncCompletedReadings(with: plan.readings, in: db))
+            return (plan, try Self.syncCompletedReadings(with: plan.readings, unlessIn: planLedger, in: db))
         }
         if readingsChanged || plan.settings != nil { notifySyncChange() }
         return plan
@@ -907,10 +912,20 @@ class UserDatabase {
         )
     }
 
-    /// Plans that joined or left the chosen ones, recorded now.
-    private static func recordPlanChoices(from before: [String], to after: [String], in db: Database) throws {
-        let chosen = Set(after).subtracting(before)
-        let dropped = Set(before).subtracting(after)
+    /// Whether a mark says when it was last set or cleared. Time zero is one
+    /// held since nobody knows when.
+    private static func isDated(_ mark: LampSyncPlanProgress.Mark?) -> Bool {
+        max(mark?.presentSince ?? 0, mark?.deletedAt ?? 0) > 0
+    }
+
+    /// Plans that joined or left the chosen ones, recorded now. A plan with a
+    /// dated choice in `ledger`, either way, is left to the ledgers' join: the
+    /// row beside it can be older, since the Mac writes the ledger alone.
+    private static func recordPlanChoices(
+        from before: [String], to after: [String], unlessIn ledger: LampSyncPlanProgress? = nil, in db: Database
+    ) throws {
+        let chosen = Set(after).subtracting(before).filter { !isDated(ledger?.selections[$0]) }
+        let dropped = Set(before).subtracting(after).filter { !isDated(ledger?.selections[$0]) }
         guard !chosen.isEmpty || !dropped.isEmpty,
               var progress = try planProgress(in: db) else { return }
         let now = milliseconds(Date())

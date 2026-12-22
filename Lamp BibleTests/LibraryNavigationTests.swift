@@ -325,6 +325,7 @@ final class LibraryNavigationTests: XCTestCase {
         }
 
         var plans: [String] { get throws { try database.syncSnapshot().settings.planIds } }
+        var readings: [String] { get throws { try database.syncSnapshot().readings.map(\.id) } }
 
         func sync(_ bundle: inout LampSyncSettingsBundle) async throws {
             Self.revision += 1
@@ -338,6 +339,13 @@ final class LibraryNavigationTests: XCTestCase {
         func follow(_ plan: String, _ follows: Bool) async throws {
             try await Task.sleep(for: .milliseconds(5))
             try database.updateSettings { if follows { $0.addPlan(plan) } else { $0.removePlan(plan) } }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+
+        /// Ticked or unticked, later than anything done before it.
+        func finish(_ reading: String, _ ticks: Bool) async throws {
+            try await Task.sleep(for: .milliseconds(5))
+            if ticks { try database.addCompletedReading(reading) } else { try database.removeCompletedReading(reading) }
             try await Task.sleep(for: .milliseconds(5))
         }
     }
@@ -355,21 +363,54 @@ final class LibraryNavigationTests: XCTestCase {
         return (phones, bundle)
     }
 
-    /// An older build's write: its own row, and no plan ledger.
-    private func olderBuildDrops(_ plan: String, in bundle: inout LampSyncSettingsBundle) throws {
+    /// Reads or changes the settings database the bundle carries.
+    @discardableResult
+    private func row<T>(in bundle: inout LampSyncSettingsBundle, _ body: (Database) throws -> T) throws -> T {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".db")
         defer { try? FileManager.default.removeItem(at: file) }
         try XCTUnwrap(bundle.userSettings).write(to: file)
         let queue = try DatabaseQueue(path: file.path)
-        try queue.write { db in
+        let (result, changed) = try queue.write { db in
+            let before = db.totalChangesCount
+            return (try body(db), db.totalChangesCount != before)
+        }
+        try queue.close()
+        if changed { bundle.userSettings = try Data(contentsOf: file) }
+        return result
+    }
+
+    private func rowPlans(in bundle: inout LampSyncSettingsBundle) throws -> [String] {
+        try row(in: &bundle) { try XCTUnwrap(UserSettings.fetchOne($0, key: 1)).planIds }
+    }
+
+    private func rowReadings(in bundle: inout LampSyncSettingsBundle) throws -> [String] {
+        try row(in: &bundle) { try CompletedReading.fetchAll($0).map(\.id) }
+    }
+
+    /// A row that came without a ledger, as from a migrated archive.
+    private func rowAlone(_ follows: Bool, _ plan: String, in bundle: inout LampSyncSettingsBundle) throws {
+        try row(in: &bundle) { db in
             var row = try XCTUnwrap(UserSettings.fetchOne(db, key: 1))
-            row.removePlan(plan)
+            if follows { row.addPlan(plan) } else { row.removePlan(plan) }
             row.updatedAt = Date()
             try row.update(db)
         }
-        try queue.close()
-        bundle.userSettings = try Data(contentsOf: file)
         bundle.planProgress = nil
+    }
+
+    /// The Mac's choice, which goes in the ledger and leaves the row alone.
+    private func macChooses(_ plan: String, _ follows: Bool, in bundle: inout LampSyncSettingsBundle) throws {
+        try macRecords(in: &bundle) {
+            if follows { $0.recordSelection(plan, at: $1) } else { $0.recordDeselection(plan, at: $1) }
+        }
+    }
+
+    private func macRecords(
+        in bundle: inout LampSyncSettingsBundle, _ change: (inout LampSyncPlanProgress, Int64) -> Void
+    ) throws {
+        var ledger = try XCTUnwrap(LampSyncBundleLedgers.planProgress(in: bundle))
+        change(&ledger, UserDatabase.milliseconds(Date()))
+        bundle.planProgress = try ledger.encoded()
     }
 
     @MainActor
@@ -410,24 +451,174 @@ final class LibraryNavigationTests: XCTestCase {
     }
 
     @MainActor
-    func testAnOlderBuildsDropIsStillRecorded() async throws {
-        // The bundle as that build leaves it, with a ledger another device
-        // has put back since that still follows the plan, and with one from
-        // a device that never heard of it.
+    func testADropInARowWithNoLedgerForThePlanIsRecorded() async throws {
+        // No ledger at all, and one from a device that never heard of the plan.
         var stranger = LampSyncPlanProgress()
         stranger.recordSelection("a", at: 1)
-        for ledger in ["none", "following", "stranger"] {
+        for ledger in ["none", "stranger"] {
             var (phones, bundle) = try await planPhones(["one", "two"])
-            let before = bundle.planProgress
-            try olderBuildDrops("p", in: &bundle)
-            if ledger == "following" { bundle.planProgress = before }
+            try rowAlone(false, "p", in: &bundle)
             if ledger == "stranger" { bundle.planProgress = try stranger.encoded() }
             for phone in phones + phones { try await phone.sync(&bundle) }
             for phone in phones {
                 XCTAssertEqual(try phone.plans, ["a"], ledger)
                 XCTAssertNotNil(try phone.database.planProgress()?.selections["p"]?.deletedAt, ledger)
             }
+            try await assertSettled(phones, bundle, ledger)
         }
+    }
+
+    /// Everyone syncs twice more, and nothing in the bundle changes.
+    @MainActor
+    private func assertSettled(_ phones: [PlanPhone], _ bundle: LampSyncSettingsBundle, _ what: String = "") async throws {
+        var after = bundle
+        for phone in phones + phones { try await phone.sync(&after) }
+        XCTAssertEqual(after, bundle, what)
+        let ledger = try XCTUnwrap(LampSyncBundleLedgers.planProgress(in: bundle))
+        for phone in phones {
+            XCTAssertEqual(try phone.database.planProgress(), ledger, what)
+            XCTAssertEqual(Set(try phone.plans), ledger.selectedPlanIDs, what)
+            XCTAssertEqual(Set(try phone.readings), Set(ledger.completedReadings.keys), what)
+        }
+    }
+
+    @MainActor
+    func testAReadingTheMacChangesBesideAnOlderRowStaysAsTheMacLeftIt() async throws {
+        let reading = "p_1_r0_2026"
+        for ticks in [true, false] {
+            let what = ticks ? "the Mac ticks" : "the Mac unticks"
+            var (phones, bundle) = try await planPhones(["one", "two"])
+            let one = phones[0], two = phones[1]
+            if ticks {
+                try await one.finish(reading, true)
+                for phone in phones + phones { try await phone.sync(&bundle) }
+            }
+            // One's change is in the row, and two hasn't taken it yet.
+            try await one.finish(reading, !ticks)
+            try await one.sync(&bundle)
+            XCTAssertEqual(try rowReadings(in: &bundle), ticks ? [] : [reading], what)
+            XCTAssertEqual(try two.readings, ticks ? [reading] : [], what)
+            try macRecords(in: &bundle) {
+                if ticks { $0.recordCompletion(reading, at: $1) } else { $0.recordUncompletion(reading, at: $1) }
+            }
+            let mark = try XCTUnwrap(LampSyncBundleLedgers.planProgress(in: bundle)?.readings[reading])
+
+            let expected = ticks ? [reading] : []
+            try await two.sync(&bundle)
+            XCTAssertEqual(try two.readings, expected, what)
+            XCTAssertEqual(try rowReadings(in: &bundle), expected, what)
+            for phone in [one, two] { try await phone.sync(&bundle) }
+            for phone in phones {
+                XCTAssertEqual(try phone.readings, expected, what)
+                XCTAssertEqual(try phone.database.planProgress()?.readings[reading], mark, what)
+            }
+            try await assertSettled(phones, bundle, what)
+        }
+    }
+
+    @MainActor
+    func testAnUntickInARowWithNoLedgerForTheReadingIsRecorded() async throws {
+        // No ledger at all, and one from a device that never heard of the reading.
+        let reading = "p_1_r0_2026"
+        var stranger = LampSyncPlanProgress()
+        stranger.recordCompletion("a_1_r0_2026", at: 1_000)
+        for ledger in [nil, stranger] {
+            let what = ledger == nil ? "none" : "stranger"
+            var (phones, bundle) = try await planPhones(["one", "two"])
+            try await phones[0].finish(reading, true)
+            for phone in phones + phones { try await phone.sync(&bundle) }
+            for phone in phones { XCTAssertEqual(try phone.readings, [reading], what) }
+            try row(in: &bundle) { _ = try CompletedReading.deleteOne($0, key: reading) }
+            bundle.planProgress = try ledger?.encoded()
+            for phone in phones + phones { try await phone.sync(&bundle) }
+            for phone in phones {
+                XCTAssertFalse(try phone.readings.contains(reading), what)
+                XCTAssertNotNil(try phone.database.planProgress()?.readings[reading]?.deletedAt, what)
+            }
+            try await assertSettled(phones, bundle, what)
+        }
+    }
+
+    @MainActor
+    func testAPlanTheMacFollowsLeavesOtherChoicesTheirOwnTimes() async throws {
+        var (phones, bundle) = try await planPhones(["one", "two"])
+        let one = phones[0], two = phones[1]
+        try await one.follow("p", false)
+        try await two.follow("p", false)
+        try await two.follow("p", true)
+        try await one.sync(&bundle)
+        try macChooses("q", true, in: &bundle)
+        for phone in [two, one, two, one] { try await phone.sync(&bundle) }
+        for phone in phones { XCTAssertEqual(Set(try phone.plans), ["a", "p", "q"]) }
+        try await assertSettled(phones, bundle)
+    }
+
+    @MainActor
+    func testAPlanTheMacChangesBesideAnOlderRowStaysAsTheMacLeftIt() async throws {
+        for follows in [false, true] {
+            let what = follows ? "the Mac follows" : "the Mac drops"
+            var (phones, bundle) = try await planPhones(["one", "two"])
+            let one = phones[0], two = phones[1]
+            if !follows {
+                try await one.follow("p", false)
+                for phone in phones + phones { try await phone.sync(&bundle) }
+            }
+            // One's change is in the row, and two hasn't taken it yet.
+            try await one.follow("p", !follows)
+            try await one.sync(&bundle)
+            XCTAssertEqual(try rowPlans(in: &bundle).contains("p"), !follows, what)
+            XCTAssertEqual(try two.plans.contains("p"), follows, what)
+            try macChooses("p", follows, in: &bundle)
+            let mark = try XCTUnwrap(LampSyncBundleLedgers.planProgress(in: bundle)?.selections["p"])
+
+            let expected: Set = follows ? ["a", "p"] : ["a"]
+            try await two.sync(&bundle)
+            XCTAssertEqual(Set(try two.plans), expected, what)
+            XCTAssertEqual(Set(try rowPlans(in: &bundle)), expected, what)
+            for phone in [one, two] { try await phone.sync(&bundle) }
+            for phone in phones {
+                XCTAssertEqual(Set(try phone.plans), expected, what)
+                XCTAssertEqual(try phone.database.planProgress()?.selections["p"], mark, what)
+            }
+            try await assertSettled(phones, bundle, what)
+        }
+    }
+
+    @MainActor
+    func testADropTheLedgerLacksIsDatedBesideAChoiceItHolds() async throws {
+        // One row carries both: the ledger dates q, and has nothing for p.
+        var (phones, bundle) = try await planPhones(["one", "two"])
+        let one = phones[0], two = phones[1]
+        try await one.follow("q", true)
+        try await one.sync(&bundle)
+        let first = try XCTUnwrap(LampSyncBundleLedgers.planProgress(in: bundle)?.selections["q"]?.presentSince)
+        var ledger = LampSyncPlanProgress()
+        ledger.recordSelection("q", at: first)
+        try rowAlone(false, "p", in: &bundle)
+        bundle.planProgress = try ledger.encoded()
+        for phone in [two, one, two, one] { try await phone.sync(&bundle) }
+        for phone in phones { XCTAssertEqual(Set(try phone.plans), ["a", "q"]) }
+        XCTAssertEqual(try one.database.planProgress()?.selections["q"]?.presentSince, first)
+        try await assertSettled(phones, bundle)
+    }
+
+    @MainActor
+    func testAJoiningPhonesSeedDoesNotHideAChoiceInARowAlone() async throws {
+        var (phones, bundle) = try await planPhones(["one", "two"])
+        let one = phones[0]
+        try await one.follow("p", false)
+        for phone in phones + phones { try await phone.sync(&bundle) }
+        XCTAssertEqual(try one.plans, ["a"])
+        try rowAlone(true, "p", in: &bundle)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let fresh = PlanPhone("fresh", in: root)
+        try await fresh.sync(&bundle)
+        XCTAssertEqual(LampSyncBundleLedgers.planProgress(in: bundle)?.selections["p"]?.presentSince, 0)
+        phones.append(fresh)
+        for phone in phones + phones { try await phone.sync(&bundle) }
+        for phone in phones { XCTAssertEqual(Set(try phone.plans), ["a", "p"]) }
+        try await assertSettled(phones, bundle)
     }
 
     /// The device's calendar for as long as `body` runs.

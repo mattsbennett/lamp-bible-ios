@@ -336,18 +336,6 @@ class UserSettingsSyncManager {
         let readings: [CompletedReading]
         var readingIDs: [String] { readings.map(\.id) }
         let needsPublish: Bool
-        /// The plans the other device's row follows.
-        var remotePlanIDs: [String] = []
-
-        /// Whether the ledger beside the other device's row recorded the
-        /// choices this merge takes from it, so their own times decide when
-        /// the ledgers join. A build without the ledger can write the row, or
-        /// leave its row beside a ledger that knows nothing of its change.
-        nonisolated func accounts(for held: [String], in ledger: LampSyncPlanProgress?) -> Bool {
-            guard let ledger, ledger.selectedPlanIDs == Set(remotePlanIDs) else { return false }
-            let dropped = Set(held).subtracting(settings?.planIds ?? held)
-            return dropped.allSatisfy { ledger.selections[$0]?.deletedAt != nil }
-        }
     }
 
     /// Each setting from the device that changed it since `base`. One both
@@ -496,8 +484,7 @@ class UserSettingsSyncManager {
             settings: settings,
             joining: base == nil,
             readings: corePlan.readingIDs.sorted().compactMap { corePlan.readings[$0] },
-            needsPublish: corePlan.needsPublish || keepsLocalSettings,
-            remotePlanIDs: remoteSettings.planIds
+            needsPublish: corePlan.needsPublish || keepsLocalSettings
         )
     }
 
