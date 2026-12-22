@@ -954,7 +954,8 @@ final class LibraryConversionTests: XCTestCase {
         let count = OSAllocatedUnfairLock(initialState: 0)
         let token = NotificationCenter.default.addObserver(forName: .translationsDidChange, object: nil, queue: nil) { notice in
             if let library {
-                guard notice.object as? PhoneLibrary === library else { return }
+                // A pass that changes the list names no one translation.
+                guard notice.object == nil || notice.object as? PhoneLibrary === library else { return }
             } else {
                 guard let id = notice.object as? String, LampExactID.same(id, "HEB1") else { return }
             }
@@ -1007,9 +1008,12 @@ final class LibraryConversionTests: XCTestCase {
         let bytes = try Data(contentsOf: replacementTranslation(in: store))
         let revision = await server.seed(translationPath, bytes)
         _ = try await recordReplacement(revision, at: translationPath, in: evidence.storage)
-        let report = try await runPass(store, server)
-        XCTAssertEqual(report.broughtDown, [translationPath])
-        XCTAssertEqual(report.sent, [])
+        let notices = try await translationNotices {
+            let report = try await runPass(store, server)
+            XCTAssertEqual(report.broughtDown, [translationPath])
+            XCTAssertEqual(report.sent, [])
+        }
+        XCTAssertEqual(notices, 1)
         XCTAssertEqual(try reader.getTranslation(id: "HEB1")?.name, "Revised Genesis")
         XCTAssertEqual(try reader.getVerseNumbers(translationId: "HEB1", book: 1, chapter: 1), [1, 2])
         XCTAssertEqual(try reader.getVerse(translationId: "HEB1", ref: 1_001_001)?.text, "One word")

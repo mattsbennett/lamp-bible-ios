@@ -21054,7 +21054,7 @@ extension FinalConversionTests {
         try await Task.detached { [store = f.store] in
             try store.userDatabase.saveSyncSettings(.default)
         }.value
-        await checks.reloadSettings()
+        await checks.takeSavedSettings()
         XCTAssertNil(checks.copyPause)
         XCTAssertTrue(checks.moveDue(at: deadline))
         checks.copyingFinished(source: source, message: "old server", started: deadline, now: deadline)
@@ -21498,7 +21498,7 @@ extension FinalConversionTests {
                 try store.userDatabase.saveSyncSettings(SyncSettings(backend: .webdav, webdavURL: "https://other.invalid",
                                                                      backendSelectionWasExplicit: true))
             }.value
-            await f.checks.reloadSettings()
+            await f.checks.takeSavedSettings()
             return .moving(.failed)
         }
         XCTAssertEqual(f.checks.settings.webdavURL, "https://other.invalid")
@@ -23793,7 +23793,7 @@ extension FinalConversionTests {
                     try store.userDatabase.saveSyncSettings(SyncSettings(backend: .webdav, webdavURL: "https://other.invalid",
                                                                          backendSelectionWasExplicit: true))
                 }.value
-                await f.checks.reloadSettings()
+                await f.checks.takeSavedSettings()
                 XCTAssertNotEqual(f.checks.moveSource.withLock { $0 }, source)
             }
             XCTAssertFalse(f.checks.libraryMovable)

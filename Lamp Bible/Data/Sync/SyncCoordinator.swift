@@ -240,6 +240,16 @@ class SyncCoordinator: ObservableObject {
 
     // MARK: - Configuration
 
+    #if DEBUG
+    /// Takes the saved provider as a change of provider would, for a test
+    /// that switches it without a server to switch to.
+    func takeSavedSettings() async {
+        let saved = await Task.detached { [userDatabase] in userDatabase.getSyncSettings() }.value
+        if let saved { settings = saved }
+        configureStorage()
+    }
+    #endif
+
     /// Configure storage provider based on current settings
     func configureStorage() {
         guard backendRecoveryError == nil && !backendTransitionInProgress else {
