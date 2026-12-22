@@ -42,6 +42,7 @@ class SyncCoordinator: ObservableObject {
     /// by a Mac that has not moved it yet. Nothing syncs until it does.
     @Published var libraryAwaitingMove = false
     @Published private(set) var conversionPause: String?
+    private var pausedThisPass = false
 
     func libraryMoving(source: String, name: String?, reason: String) {
         let message: String
@@ -59,7 +60,8 @@ class SyncCoordinator: ObservableObject {
         } else {
             message = "Lamp couldn’t finish moving your library"
         }
-        conversionPause = message
+        pausedThisPass = true
+        if conversionPause != message { conversionPause = message }
         libraryCheckFailed(source: source, reason: message)
         var pauses = storedPauses
         pauses[source] = message
@@ -693,7 +695,8 @@ class SyncCoordinator: ObservableObject {
 
     func recordsMoveCommitted(handedOver source: String? = nil) async {
         if let source { checkDefaults.set(true, forKey: LibraryRecordsMove.handOverKey(source)) }
-        if conversionPause != nil { conversionPause = nil }
+        // Online the pass still has to finish. Offline there is no pass.
+        if source == nil, conversionPause != nil { conversionPause = nil }
         for source in storedPauses.keys { clearPause(source: source) }
         pendingMoves.removeAll()
         checkDefaults.removeObject(forKey: Self.pendingMovesKey)
@@ -723,9 +726,14 @@ class SyncCoordinator: ObservableObject {
 
     func libraryCheckStarted(source: String) {
         if LampExactID.same(source, unreachableSource) { unreachableSource = nil }
+        pausedThisPass = false
+        checkedThisPass.remove(source)
+    }
+
+    func libraryCheckFinished(source: String) {
+        guard !pausedThisPass, !LibrarySyncPass.needsRelaunch(database) else { return }
         clearPause(source: source)
         if conversionPause != nil { conversionPause = nil }
-        checkedThisPass.remove(source)
     }
 
     /// A pass at `source` failed. Unless it had already checked the

@@ -26917,6 +26917,8 @@ extension FinalConversionTests {
         next.libraryCheckStarted(source: other)
         XCTAssertEqual(next.uncheckedLibraries[other], "Unreachable")
         next.libraryCheckStarted(source: source)
+        XCTAssertNotNil(next.uncheckedLibraries[source])
+        next.libraryCheckFinished(source: source)
         XCTAssertNil(next.uncheckedLibraries[source])
         await next.recordsMoveCommitted(handedOver: source)
         XCTAssertEqual(updates, 0)
@@ -26946,7 +26948,7 @@ extension FinalConversionTests {
         assertProblem(outcome, f, "Lamp couldn’t finish moving your library")
     }
 
-    func testFinalRestCapsSuspensionAndOnlySyncNowClearsIt() async throws {
+    func testOnlySyncNowClearsFinalRestsAndCounts() async throws {
         let f = try await fixture()
         let gate = f.store.conversionGate
         let now = ContinuousClock.now
@@ -26955,19 +26957,69 @@ extension FinalConversionTests {
         XCTAssertEqual(try gate.failed(.notes, endpoint: source, from: start, to: now, finalMode: true,
                                        listing: true), 60)
         XCTAssertEqual(try gate.failed(.book, endpoint: source, from: start, to: now, finalMode: true,
-                                       device: true), 60)
+                                       device: true), 300)
         // Local-only fixture exercises the real entry points without a live provider.
         XCTAssertEqual(f.checks.settings.backend, .none)
         try await f.checks.syncAll()
         for kind in [ModuleType.quiz, .notes, .book] {
             defer { gate.end() }
-            XCTAssertEqual(try gate.begin(kind, endpoint: source, at: now + .seconds(59))?.seconds, 1)
+            XCTAssertEqual(try gate.begin(kind, endpoint: source, at: now + .seconds(59))?.seconds,
+                           kind == .book ? 241 : 1)
         }
         try await f.checks.syncNow()
         for kind in [ModuleType.quiz, .notes, .book] {
             defer { gate.end() }
             XCTAssertNil(try gate.begin(kind, endpoint: source, at: now))
+            XCTAssertEqual(try gate.failed(kind, endpoint: source, from: start, to: now, finalMode: true,
+                                           listing: kind == .notes), 60)
         }
+    }
+
+    func testPreflightPauseStaysVisibleThroughRestAndClearsAfterQuietPass() async throws {
+        let (f, _) = try await quizFixture(claims: ModuleType.allCases.filter { $0 != .quiz })
+        try await f.seed(.init())
+        var job = f.job
+        let time = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
+        job.clock = { time.withLock { $0 } }
+        job.availableBytes = { _ in 0 }
+        let first = try await f.run(job)
+        let message = "Not enough free space to finish moving your library"
+        assertProblem(first, f, message)
+        var updates: [String?] = []
+        let observer = f.checks.$conversionPause.dropFirst().sink { updates.append($0) }
+        defer { observer.cancel() }
+        job.availableBytes = { _ in .max }
+        time.withLock { $0 += .seconds(30) }
+        let resting = try await f.run(job)
+        XCTAssertEqual(resting, first)
+        assertProblem(resting, f, message)
+        XCTAssertTrue(updates.isEmpty)
+        // Polling during the rest must not restart it.
+        time.withLock { $0 += .seconds(30) }
+        job.hook = { if $0 == .preflight { throw LibraryConversion.Failure.laterStart } }
+        let resumed = try await f.run(job)
+        assertQuietMove(resumed, f)
+        XCTAssertEqual(updates, [nil])
+    }
+
+    func testFirstPassFailureClearsTheOldPauseOnlyAfterThePass() async throws {
+        let f = try await fixture(claims: ModuleType.allCases)
+        let path = "Notes/class.lamp"
+        let bad = await f.server.seed(path, try UserModulesFixture.readOnlyNotes(id: "different"))
+        try await f.seed(LampSyncLibraryManifest().recordingWrite(path, revision: bad, replacing: nil, at: when))
+        f.checks.libraryMoving(source: source, name: nil, reason: "lowSpace")
+        let notice = try XCTUnwrap(f.checks.conversionPause)
+        await f.server.whileFetching(path) { [checks = f.checks] in
+            let visible = await checks.conversionPause
+            XCTAssertEqual(visible, notice)
+        }
+        do {
+            _ = try await f.sync()
+            XCTFail("Expected an incomplete first pass")
+        } catch LibrarySyncError.incomplete { }
+        XCTAssertTrue(f.store.isSyncClaimed)
+        XCTAssertNil(f.checks.conversionPause)
+        XCTAssertNotNil(f.checks.uncheckedLibraries[source])
     }
 
     func testListingFailureAfterBundleRead() async throws {
@@ -27085,6 +27137,10 @@ extension FinalConversionTests {
         let notice = "Close Lamp and open it again to finish moving your library. Sync is paused until then."
         assertProblem(outcome, f, notice)
         XCTAssertEqual(f.store.claimedKinds, Set(ModuleType.allCases))
+        let due = await f.pass.hasLocalWork()
+        XCTAssertFalse(due)
+        XCTAssertEqual(f.checks.conversionPause, notice)
+        XCTAssertEqual(f.checks.uncheckedLibraries[source], notice)
         let requests = await f.server.attempts
         XCTAssertTrue(requests.isEmpty)
 
@@ -27567,8 +27623,17 @@ extension FinalConversionTests {
         await f.server.restore(quiz, .init(data: bytes, revision: nil))
         try await f.seed(.init())
         let server = LibraryConversion.Server(source: source, storage: f.pass.storage, manifest: .init())
-        let pause = await f.job.run(server)
+        var job = f.job
+        let now = ContinuousClock.now
+        job.clock = { now }
+        let pause = await job.run(server)
         XCTAssertEqual(pause, .init(reason: "waitingForRevision", moduleID: "review"))
+        await f.server.resetLog()
+        job.clock = { now + .seconds(30) }
+        let resting = await job.run(server)
+        XCTAssertEqual(resting, pause)
+        let listings = await f.server.listings
+        XCTAssertFalse(listings.contains("Quizzes/"))
         XCTAssertFalse(f.store.isClaimed(.quiz))
         let files = try await f.library.installedModuleFiles()
         XCTAssertTrue(files.isEmpty)

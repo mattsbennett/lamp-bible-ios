@@ -3275,7 +3275,7 @@ final class LibraryConversionTests: XCTestCase {
         }
         XCTAssertEqual(budget.deadlines.last, budget.start + .seconds(307))
         XCTAssertEqual(lines, [.init(
-            publicText: "Library conversion quiz blocked: fetchTimedOut seconds=300 retryAfter=60", moduleID: "practice"
+            publicText: "Library conversion quiz blocked: fetchTimedOut seconds=300 retryAfter=300", moduleID: "practice"
         )])
         guard !ignoringCancellation else { return }
 
@@ -3289,7 +3289,7 @@ final class LibraryConversionTests: XCTestCase {
         }
         await conversion(reopened, budget: budget).synced(source: source, storage: probe, manifest: online.manifest)
         XCTAssertTrue(retried.withLock { $0 })
-        budget.advance(59)
+        budget.advance(299)
         let next = conversion(store, budget: budget)
         try await migrated(next, server)
         let early = await server.fetches.filter { $0.hasPrefix("Quizzes/") }
@@ -3304,6 +3304,85 @@ final class LibraryConversionTests: XCTestCase {
 
     func testReadBackstopAndCooldown() async throws {
         try await overrun(.read)
+    }
+
+    func testFinalConsecutiveFailuresDoubleThroughAnHour() async throws {
+        enum FailurePoint: CaseIterable { case listing, quick, timeout, device }
+        for point in FailurePoint.allCases {
+            let (store, server, online) = try await agreed()
+            let budget = Budget()
+            var job = conversion(store, budget: budget)
+            job.finalMode = true
+            let slow = SlowStore(server: server, delay: point == .listing ? .list : .read) {
+                switch point {
+                case .listing: budget.advance(30); throw URLError(.timedOut)
+                case .quick: budget.advance(2); throw URLError(.notConnectedToInternet)
+                case .timeout: budget.advance(45); throw URLError(.timedOut)
+                case .device: break
+                }
+            }
+            if point == .device {
+                job.hook = { if case .beforeInstall = $0 { throw CocoaError(.fileWriteOutOfSpace) } }
+            }
+            let remote = LibraryConversion.Server(source: source, storage: slow, manifest: online.manifest)
+            let rests: [Int]
+            switch point {
+            case .listing: rests = [60, 120, 240, 480, 960, 1920, 3600, 3600]
+            case .quick: rests = [20, 40, 80, 160, 320, 640, 1280, 2560, 3600, 3600]
+            case .timeout, .device: rests = [300, 600, 1200, 2400, 3600, 3600]
+            }
+            for rest in rests {
+                var failures: [String] = []
+                job.logDeferred = { failures.append($0.publicText) }
+                let pause = await job.run(remote)
+                XCTAssertNotNil(pause)
+                XCTAssertTrue(failures.last?.hasSuffix(" retryAfter=\(rest)") == true, "\(point) \(failures)")
+                budget.advance(rest - 1)
+                let resting = await job.run(remote)
+                XCTAssertEqual(resting, pause)
+                XCTAssertEqual(failures.count, 1)
+                budget.advance(1)
+            }
+        }
+    }
+
+    func testBackgroundSkipsDownloadAndInterruptedTimeoutDoesNotGrowRest() async throws {
+        let (store, server, online) = try await agreed()
+        let budget = Budget()
+        var job = conversion(store, budget: budget)
+        job.finalMode = true
+        let gate = store.conversionGate
+        gate.setBackground(true)
+        await job.run(online)
+        let reads = await server.fetches
+        XCTAssertTrue(reads.isEmpty)
+        gate.setBackground(false)
+        let cancelled = SlowStore(server: server, delay: .read) {
+            budget.advance(2)
+            throw URLError(.cancelled)
+        }
+        await job.run(.init(source: source, storage: cancelled, manifest: online.manifest))
+        let interrupted = SlowStore(server: server, delay: .read) {
+            gate.setBackground(true)
+            budget.advance(301)
+            gate.setBackground(false)
+        }
+        await job.run(.init(source: source, storage: interrupted, manifest: online.manifest))
+        let timeout = SlowStore(server: server, delay: .read) {
+            budget.advance(45)
+            throw URLError(.timedOut)
+        }
+        // An interruption before the next fetch doesn't excuse its timeout.
+        job.hook = { step in
+            if step == .preflight {
+                gate.setBackground(true)
+                gate.setBackground(false)
+            }
+        }
+        var errors: [String] = []
+        job.logDeferred = { errors.append($0.publicText) }
+        await job.run(.init(source: source, storage: timeout, manifest: online.manifest))
+        XCTAssertTrue(errors.last?.hasSuffix(" retryAfter=300") == true, "\(errors)")
     }
 
     func testListDeadline() async throws {
@@ -4502,6 +4581,7 @@ extension LibraryConversionTests {
         let folder = try XCTUnwrap(savedItems(store, .book).first)
         let copy = folder.appendingPathComponent("Rows.sqlite")
         let identity = try LampFileIdentity(regularFileAt: copy)
+        store.conversionGate.clearRests()
         job.hook = { step in
             guard step == .beforeFlip else { return }
             XCTAssertEqual(try LampFileIdentity(regularFileAt: copy), identity)
@@ -4510,6 +4590,7 @@ extension LibraryConversionTests {
         await job.run(nil)
         XCTAssertFalse(store.isClaimed(.book))
         XCTAssertEqual(try savedItems(store, .book), [folder])
+        store.conversionGate.clearRests()
         job.hook = { _ in }
         let pause = await job.run(nil)
         XCTAssertNil(pause)

@@ -428,6 +428,7 @@ extension LibrarySyncPass {
         precondition(conversion.database === database)
         // Scheduled and polled passes also refresh the missing-module marks.
         checks?.libraryCheckStarted(source: source)
+        defer { checks?.libraryCheckFinished(source: source) }
         var pass = self
         pass.finalMode = conversion.finalMode
         if database.isSyncClaimed { pass.claimedAttempt = ClaimedPassTally.Attempt() }
@@ -477,6 +478,7 @@ extension LibrarySyncPass {
     // The launch gate may run before a foreground pass can get to the roots.
     func resumeFinalMove(_ conversion: LibraryConversion) async throws {
         checks?.libraryCheckStarted(source: source)
+        defer { checks?.libraryCheckFinished(source: source) }
         do {
             if case .moving(let pause) = try await prepareFinal(conversion, knownArchiveRevision: nil) {
                 await reportMove(pause)
@@ -599,6 +601,11 @@ extension LibrarySyncPass {
         }
     }
 
+    // Once only the sync claim remains, pinned roots need a relaunch.
+    static func needsRelaunch(_ database: ModuleDatabase) -> Bool {
+        !database.isSyncClaimed && database.rootsResolved && database.claimedKinds.isSuperset(of: ModuleType.allCases)
+    }
+
     /// Whether this device holds anything the server has not seen: settings,
     /// a module waiting to go up, or a membership change.
     ///
@@ -609,7 +616,9 @@ extension LibrarySyncPass {
     /// they're cached, since a read elsewhere can fill that cache with a
     /// copy older than an edit saved meanwhile.
     static func hasLocalWork(at storage: any LibraryEndpoint) async -> Bool {
-        if LibraryConversion.finalEnabled, !ModuleDatabase.shared.isSyncClaimed { return true }
+        if LibraryConversion.finalEnabled, !ModuleDatabase.shared.isSyncClaimed {
+            return !needsRelaunch(.shared)
+        }
         let settings: UserSettings?
         if ModuleDatabase.shared.isSyncClaimed {
             // Read without filling the UI cache from a background task.
@@ -631,7 +640,7 @@ extension LibrarySyncPass {
 
     func hasLocalWork() async -> Bool {
         // The move itself is work, even when all local files agree.
-        if finalMode, !database.isSyncClaimed { return true }
+        if finalMode, !database.isSyncClaimed { return !Self.needsRelaunch(database) }
         if await hasPersonalWork() { return true }
         if database.isSyncClaimed {
             let marks = await Self.localMarks(database)

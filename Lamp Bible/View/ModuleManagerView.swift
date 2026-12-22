@@ -1680,7 +1680,7 @@ struct ModuleManagerView: View {
         isSyncing = true
         Task {
             do {
-                try await SyncCoordinator.shared.syncAll()
+                try await SyncCoordinator.shared.syncNow()
             } catch {
                 alertMessage = "Failed to sync: \(error.localizedDescription)"
                 showingAlert = true

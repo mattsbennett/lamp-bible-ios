@@ -236,11 +236,14 @@ class UserSettingsSyncManager {
             // own flush sends what's waiting), nor for a server no longer
             // synced with: either can happen while a check here waits.
             guard !Task.isCancelled, isActiveLibraryEndpoint(endpoint) else { return }
-            due = due || PresentationDeckSync.claimRetry()
+            // A refused claim itself flags the library. The folder probe
+            // would turn that flag back into a pass every two minutes.
+            let pinned = LibrarySyncPass.needsRelaunch(.shared)
+            if !pinned { due = due || PresentationDeckSync.claimRetry() }
             if !due {
                 due = (try? await LampSyncSettingsStore.hasChanged(since: revision, in: endpoint)) ?? true
             }
-            if !due {
+            if !due && !pinned {
                 // The bundle has not moved, but a module file can still have.
                 due = await listedFoldersHaveWork(at: endpoint)
             }

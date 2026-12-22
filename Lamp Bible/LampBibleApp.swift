@@ -1061,6 +1061,7 @@ struct LampBibleApp: App {
     }
 
     private static func cameToForeground() {
+        ModuleDatabase.shared.conversionGate.setBackground(false)
         WidgetDataService.shared.refreshWidget()
         // The subscription that tells of a finished turn by iCloud.
         AgentTurnPush.refresh()
@@ -1077,6 +1078,7 @@ struct LampBibleApp: App {
     }
 
     private static func wentToBackground() {
+        ModuleDatabase.shared.conversionGate.setBackground(true)
         // Refresh widget so any throttled reloads are picked up. Skips
         // the debounce and holds a background assertion so the write
         // survives suspension.
@@ -1087,7 +1089,9 @@ struct LampBibleApp: App {
         // The assertion is taken first: whether there is anything to send is
         // asked off the main thread, and the app is held awake for the
         // asking too.
-        guard let endpoint = libraryEndpoint(for: SyncCoordinator.shared.activeStorage),
+        // Until the sync claim lands there is nothing we can send.
+        guard ModuleDatabase.shared.isSyncClaimed,
+              let endpoint = libraryEndpoint(for: SyncCoordinator.shared.activeStorage),
               LibrarySyncPass.isInUse(at: endpoint) else { return }
         let app = UIApplication.shared
         var bgTaskId: UIBackgroundTaskIdentifier = .invalid
