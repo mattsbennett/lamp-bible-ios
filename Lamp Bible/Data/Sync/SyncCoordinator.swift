@@ -44,8 +44,12 @@ class SyncCoordinator: ObservableObject {
     @Published private(set) var moveProgress: MoveProgress?
     var conversionPause: String? { moveProgress?.notice(at: .now) }
 
+    // A complete pass records the first revision. Until then only an
+    // earlier library waits for consent or a move on the Mac.
+    var shouldTryFirstPass: Bool { !libraryAwaitingMove && !libraryMovable }
+
     func moveDue(at now: ContinuousClock.Instant = .now) -> Bool {
-        database.isSyncClaimed || moveProgress?.isDue(at: now) != false
+        database.isSyncClaimed ? shouldTryFirstPass : moveProgress?.isDue(at: now) != false
     }
 
     func setMove(_ next: MoveProgress?, source: String?) {
@@ -74,9 +78,16 @@ class SyncCoordinator: ObservableObject {
         }
     }
 
+    func earlierLibrary(at source: String, phone: Bool?) {
+        guard database.isSyncClaimed, LampExactID.same(source, moveSource.withLock({ $0 })) else { return }
+        if let phone { showEarlierLibrary(phone: phone) }
+        else if !shouldTryFirstPass { setMove(nil, source: source) }
+    }
+
     private func showEarlierLibrary(phone: Bool) {
         libraryMovable = phone
         libraryAwaitingMove = !phone
+        if !phone && libraryMoveOffered { libraryMoveOffered = false }
         if phone && !libraryMoveAsked {
             libraryMoveAsked = true
             libraryMoveOffered = true
@@ -107,9 +118,6 @@ class SyncCoordinator: ObservableObject {
 
     var uncheckedLibraries: [String: String] {
         var flags = failedChecks
-        if let source = moveSource.withLock({ $0 }), let conversionPause, flags[source] == storedPauses[source] {
-            flags[source] = conversionPause
-        }
         for source in pendingMoves {
             flags[source] = "Sync records haven’t moved. Lamp will try again at the next launch."
         }
@@ -129,8 +137,8 @@ class SyncCoordinator: ObservableObject {
                 defer { current = source }
                 return !LampExactID.same(current, source)
             }
-            if changed, !database.isSyncClaimed {
-                setMove(.due, source: nil)
+            if changed {
+                setMove(database.isSyncClaimed ? nil : .due, source: nil)
                 libraryMoveAsked = false
             }
         }
@@ -493,7 +501,7 @@ class SyncCoordinator: ObservableObject {
         guard backend.usesRemoteStorage else { return }
         backendTransitionInProgress = false
         configureStorage()
-        try await syncAll()
+        try await syncAll(waiting: false)
     }
 
     /// A storage instance for a backend, before it is the active one.
@@ -547,25 +555,22 @@ class SyncCoordinator: ObservableObject {
     private func retryMove() {
         guard !database.isSyncClaimed else { return }
         database.conversionGate.clearRests()
-        switch moveProgress {
-        case .resting(let until, let pause, let name, _, let retry):
-            setMove(.resting(until: until, pause: pause, name: name, streak: 0, retry: retry), source: nil)
-        case .needsRelaunch: setMove(.needsRelaunch(streak: 0), source: nil)
-        case .due, .awaitingServer, nil: break
-        }
+        if case .resting = moveProgress { setMove(.due, source: moveSource.withLock { $0 }) }
     }
 
     func syncNow() async throws {
-        try await withSyncOperation { try await runPass(begin: retryMove) }
+        try await syncAll(begin: retryMove)
     }
 
-    func syncAll() async throws {
-        try await withSyncOperation { try await runPass(begin: {}) }
+    func syncAll(waiting: Bool = true, begin: () -> Void = {}) async throws {
+        try await withSyncOperation(waiting: waiting) {
+            try await runPass(waiting: waiting && !database.isSyncClaimed, begin: begin)
+        }
     }
 
-    func withSyncOperation(_ pass: () async throws -> Void) async throws {
-        await launchTask?.value
-        while syncOperationInProgress && !database.isSyncClaimed {
+    func withSyncOperation(waiting: Bool = false, _ pass: () async throws -> Void) async throws {
+        if !syncOperationInProgress { await launchTask?.value }
+        while waiting && syncOperationInProgress && !database.isSyncClaimed {
             try await LibrarySyncPass.waitForRelease(of: self)
         }
         guard !backendTransitionInProgress && !syncOperationInProgress else {
@@ -577,17 +582,18 @@ class SyncCoordinator: ObservableObject {
             LibrarySyncPass.resumeWaiters(for: self)
             if syncAgainAfterPass {
                 syncAgainAfterPass = false
-                Task { if self.moveDue() { try? await self.syncAll() } }
+                Task { if self.moveDue() { try? await self.syncAll(waiting: false) } }
             }
         }
         try await withRecoveredProvider()
         try await pass()
     }
 
-    func runPass(begin: () -> Void) async throws {
+    func runPass(waiting: Bool, begin: () -> Void,
+                 sync: @escaping LibrarySyncPass.Run = LibrarySyncPass.runIfMigrated) async throws {
         guard settings.backend != .none else { return }
         guard let session = activeSession else {
-            await libraryUnreachable(storage: nil, begin: begin)
+            await libraryUnreachable(storage: nil, waiting: waiting, begin: begin)
             throw SyncError.notConfigured
         }
         let activeStorage = session.storage
@@ -599,21 +605,11 @@ class SyncCoordinator: ObservableObject {
         // this device, is offered the move here.
         guard let endpoint = libraryEndpoint(for: activeStorage) else {
             syncState = .idle
-            await libraryUnreachable(storage: activeStorage, begin: begin)
+            await libraryUnreachable(storage: activeStorage, waiting: waiting, begin: begin)
             throw SyncError.notConfigured
         }
         do {
-            let outcome = try await LibrarySyncPass.runIfMigrated(storage: endpoint, waiting: !database.isSyncClaimed,
-                                                                  begin: begin)
-            if database.isSyncClaimed {
-                switch outcome {
-                case .phoneLibrary: showEarlierLibrary(phone: true)
-                case .notMigrated: showEarlierLibrary(phone: false)
-                case .moving, .synced:
-                    libraryMovable = false
-                    libraryAwaitingMove = false
-                }
-            }
+            let outcome = try await sync(endpoint, waiting, begin)
             if case .synced = outcome {
                 var updatedSettings = settings
                 updatedSettings.lastSyncDate = Date()
@@ -627,18 +623,11 @@ class SyncCoordinator: ObservableObject {
         }
     }
 
-    /// A pass for a pull to refresh, waited for so the list read after it
-    /// has what other devices changed: one started now, or, while one runs
-    /// (a poll's, every 30 seconds), the one after it, since the one running
-    /// may have read the library before their change. Its own pass is waited
-    /// for as any sync asked for is; one queued after another, at most
-    /// `limit`, after which it still runs, and brings its changes in through
-    /// the sync notices. A pass that fails is not waited out again. With no
-    /// sync, `syncAll` returns at once, after trying a backend switch left
-    /// unfinished.
+    /// A pull asks for a fresh pass. If another one is running, queue a
+    /// follow-up and bound the wait for the changes it brings back.
     func syncForRefresh(waitingAtMost limit: Duration = .seconds(45)) async {
         await Self.passForRefresh(
-            run: { try await self.syncAll() },
+            run: { try await self.syncAll(waiting: false) },
             queueAnother: { self.syncAfterChange() },
             isRunning: { ModuleSyncManager.shared.isSyncing },
             passesEnded: { LibrarySyncPass.passesEnded },
@@ -688,7 +677,7 @@ class SyncCoordinator: ObservableObject {
             LibrarySyncPass.passAgainAfterThisOne()
             return
         }
-        Task { if moveDue() { try? await syncAll() } }
+        Task { if moveDue() { try? await syncAll(waiting: false) } }
     }
 
     /// The person agreed to move a library only this device kept.
@@ -697,18 +686,20 @@ class SyncCoordinator: ObservableObject {
         syncState = .syncing(progress: nil)
         do {
             try await LibrarySyncPass.movePhoneLibrary(storage: endpoint)
-            libraryMovable = false
-            libraryMoveOffered = false
+            clearMoveOffer(at: endpoint.librarySource)
             syncState = .idle
         } catch {
             // Moved, though its first sync failed: Sync Now is what's left.
-            if error is LibrarySyncPass.MovedButNotSynced {
-                libraryMovable = false
-                libraryMoveOffered = false
-            }
+            if error is LibrarySyncPass.MovedButNotSynced { clearMoveOffer(at: endpoint.librarySource) }
             syncState = .error(error as? SyncError ?? .unknown(error))
             throw error
         }
+    }
+
+    func clearMoveOffer(at source: String) {
+        guard LampExactID.same(source, moveSource.withLock({ $0 })) else { return }
+        libraryMovable = false
+        libraryMoveOffered = false
     }
 
     // MARK: - Availability
@@ -779,7 +770,7 @@ class SyncCoordinator: ObservableObject {
     /// A sync or a poll couldn't reach the library to try a pass at all.
     /// iCloud's library is named without its container, which is what can't
     /// be reached while signed out.
-    func libraryUnreachable(storage: ModuleStorage?, begin: () -> Void = {}) async {
+    func libraryUnreachable(storage: ModuleStorage?, waiting: Bool = false, begin: () -> Void = {}) async {
         let source: String
         let reason: String
         if settings.backend == .icloudDrive {
@@ -792,11 +783,12 @@ class SyncCoordinator: ObservableObject {
         } else {
             return
         }
-        await libraryUnreachable(source: source, reason: reason, conversion: nil, begin: begin)
+        await libraryUnreachable(source: source, reason: reason, conversion: nil, waiting: waiting, begin: begin)
     }
 
     func libraryUnreachable(
-        source: String, reason: String, conversion: LibraryConversion?, manager: ModuleSyncManager? = nil, begin: () -> Void = {}
+        source: String, reason: String, conversion: LibraryConversion?, manager: ModuleSyncManager? = nil,
+        waiting: Bool = false, begin: () -> Void = {}
     ) async {
         guard !Task.isCancelled else { return }
         unreachableSource = source
@@ -807,7 +799,7 @@ class SyncCoordinator: ObservableObject {
         let job = conversion ?? .live
         let modules = manager ?? ModuleSyncManager.shared
         do {
-            try await LibrarySyncPass.withPassGate(modules, waiting: true, schedule: {
+            try await LibrarySyncPass.withPassGate(modules, waiting: waiting, schedule: {
                 if let storage = libraryEndpoint(for: modules.getStorage()) {
                     LibrarySyncPass.schedule(on: storage, after: 0)
                 }

@@ -1091,8 +1091,9 @@ struct LampBibleApp: App {
         // asking too.
         // Until the sync claim lands there is nothing we can send.
         guard ModuleDatabase.shared.isSyncClaimed,
-              let endpoint = libraryEndpoint(for: SyncCoordinator.shared.activeStorage),
-              LibrarySyncPass.isInUse(at: endpoint) else { return }
+              let endpoint = libraryEndpoint(for: SyncCoordinator.shared.activeStorage) else { return }
+        let first = !LibrarySyncPass.isInUse(at: endpoint)
+        guard !first || SyncCoordinator.shared.shouldTryFirstPass else { return }
         let app = UIApplication.shared
         var bgTaskId: UIBackgroundTaskIdentifier = .invalid
         bgTaskId = app.beginBackgroundTask {
@@ -1105,7 +1106,8 @@ struct LampBibleApp: App {
                     app.endBackgroundTask(bgTaskId)
                 }
             }
-            guard await LibrarySyncPass.hasLocalWork(at: endpoint), isActiveLibraryEndpoint(endpoint) else { return }
+            if !first, !(await LibrarySyncPass.hasLocalWork(at: endpoint)) { return }
+            guard isActiveLibraryEndpoint(endpoint) else { return }
             _ = try? await LibrarySyncPass.runIfMigrated(storage: endpoint)
         }
     }

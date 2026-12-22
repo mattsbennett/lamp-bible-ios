@@ -308,12 +308,12 @@ enum MoveProgress: Equatable {
     case due
     case resting(until: ContinuousClock.Instant, pause: LibraryConversion.Pause, name: String?, streak: Int, retry: Bool)
     case awaitingServer(phone: Bool)
-    case needsRelaunch(streak: Int)
+    case needsRelaunch
 
     var streak: Int {
         switch self {
-        case .due, .awaitingServer: 0
-        case .resting(_, _, _, let count, _), .needsRelaunch(let count): count
+        case .due, .awaitingServer, .needsRelaunch: 0
+        case .resting(_, _, _, let count, _): count
         }
     }
 
@@ -327,11 +327,12 @@ enum MoveProgress: Equatable {
 
     static func settle(
         _ outcome: LibrarySyncPass.Outcome, claimed: Bool, advanced: Bool, pinned: Bool,
-        streak: Int, earliest: ContinuousClock.Instant?, now: ContinuousClock.Instant, name: String?
+        from previous: Self, started: ContinuousClock.Instant, earliest: ContinuousClock.Instant?,
+        now: ContinuousClock.Instant, name: String?
     ) -> Self? {
         if claimed { return nil }
         // The last kind can commit while an editor holds the roots. No further pass can move them.
-        if pinned { return .needsRelaunch(streak: streak) }
+        if pinned { return .needsRelaunch }
         if advanced { return .due }
         let pause: LibraryConversion.Pause
         switch outcome {
@@ -340,9 +341,15 @@ enum MoveProgress: Equatable {
         case .moving(let reason): pause = reason ?? .failed
         case .synced: pause = .failed
         }
+        // A forced pass can update the reason without moving the deadline.
+        let due = previous.isDue(at: started)
+        if !due, case .resting(let until, _, _, let streak, let retry) = previous {
+            return .resting(until: until, pause: pause, name: name, streak: streak, retry: retry)
+        }
+        let streak = previous.streak
         let step = streak == 0 ? 0 : min(3600, 60 << min(streak - 1, 6))
         let until = min(now + .seconds(3600), max(earliest ?? now, now + .seconds(step)))
-        return .resting(until: until, pause: pause, name: name, streak: streak + 1, retry: until >= now + .seconds(60))
+        return .resting(until: until, pause: pause, name: name, streak: due ? streak + 1 : streak, retry: until >= now + .seconds(60))
     }
 
     func notice(at now: ContinuousClock.Instant? = nil, date: Date = Date()) -> String? {
@@ -386,6 +393,8 @@ extension SyncCoordinator {
     ) async rethrows -> LibrarySyncPass.Outcome {
         let store = job.database
         guard job.finalMode, !store.isSyncClaimed else { return try await run() }
+        let previous = moveProgress ?? .due
+        let started = job.clock()
         let endpoint = source.map(job.endpoint)
         let gate = store.conversionGate
         let before = gate.progress(at: endpoint, excluding: store.claimedKinds).advances
@@ -403,7 +412,7 @@ extension SyncCoordinator {
             let next = MoveProgress.settle(
                 result, claimed: store.isSyncClaimed, advanced: progress.advances != before,
                 pinned: source != nil && store.rootsResolved && claims.isSuperset(of: ModuleType.allCases),
-                streak: moveProgress?.streak ?? 0, earliest: progress.earliest, now: job.clock(), name: name
+                from: previous, started: started, earliest: progress.earliest, now: job.clock(), name: name
             )
             setMove(next, source: source)
         }
@@ -412,7 +421,12 @@ extension SyncCoordinator {
             await finish(result)
             return result
         } catch {
-            if store.isSyncClaimed || !MoveProgress.interrupted(error) { await finish(.moving(.failure(error))) }
+            if store.isSyncClaimed || !MoveProgress.interrupted(error) {
+                await finish(.moving(.failure(error)))
+            } else if case SyncError.alreadyRunning = error, !Task.isCancelled,
+                      LampExactID.same(source, moveSource.withLock({ $0 })) {
+                setMove(.due, source: source)
+            }
             throw error
         }
     }
@@ -435,6 +449,7 @@ extension LibrarySyncPass {
     private static var passAgain = false
 
     #if DEBUG
+    static func hasWaiter(for owner: AnyObject) -> Bool { gateWaiters[ObjectIdentifier(owner)] != nil }
     static func resetPassAgainForTesting() { passAgain = false }
     #endif
 
@@ -486,8 +501,11 @@ extension LibrarySyncPass {
         return endpoint.librarySource
     }
 
-    static func shouldSchedule(at endpoint: any LibraryEndpoint, database: ModuleDatabase) -> Bool {
-        !database.isSyncClaimed || isInUse(at: endpoint)
+    static func shouldSchedule(at endpoint: any LibraryEndpoint, database: ModuleDatabase,
+                               checks coordinator: SyncCoordinator? = nil) -> Bool {
+        guard database.isSyncClaimed else { return true }
+        let checks = coordinator ?? .shared
+        return bundleRevision(for: endpoint.librarySource, defaults: checks.checkDefaults) != nil || checks.shouldTryFirstPass
     }
 
     static func isInUse(at storage: any LibraryEndpoint) -> Bool {
@@ -503,6 +521,8 @@ extension LibrarySyncPass {
               ) else { return nil }
         return state.revision
     }
+
+    typealias Run = @MainActor (any LibraryEndpoint, Bool, () -> Void) async throws -> Outcome
 
     /// An unclaimed device reads the endpoint first and finishes conversion
     /// before syncing. An earlier library waits for the Mac or for consent
@@ -709,7 +729,7 @@ extension LibrarySyncPass {
     static func movePhoneLibrary(
         storage: any LibraryEndpoint,
         claim: (any LibraryEndpoint) async throws -> Void = { _ = try await LampSyncSettingsStore.migratePhoneLibrary(in: $0) },
-        sync: (any LibraryEndpoint) async throws -> Outcome = { try await LibrarySyncPass.runIfMigrated(storage: $0) }
+        sync: Run = LibrarySyncPass.runIfMigrated
     ) async throws -> Outcome {
         do {
             try await claim(storage)
@@ -717,7 +737,7 @@ extension LibrarySyncPass {
             throw MovedButNotSynced(underlying: unconfirmed)
         }
         do {
-            return try await sync(storage)
+            return try await sync(storage, true, {})
         } catch {
             throw MovedButNotSynced(underlying: error)
         }
@@ -732,28 +752,12 @@ extension LibrarySyncPass {
         }
     }
 
-    /// Whether this device holds anything the server has not seen: settings,
-    /// a module waiting to go up, or a membership change.
-    ///
-    /// The database and every writing's documents and review marks are read
-    /// off the main thread: digesting them took about 20 ms on an iPhone 16
-    /// with a small library, which the poll every 30 seconds would take out
-    /// of scrolling anywhere in the app. The settings are asked here, where
-    /// they're cached, since a read elsewhere can fill that cache with a
-    /// copy older than an edit saved meanwhile.
+    /// Check a claimed library without filling the UI cache from a background task.
     static func hasLocalWork(at storage: any LibraryEndpoint) async -> Bool {
-        let settings: UserSettings?
-        if ModuleDatabase.shared.isSyncClaimed {
-            // Read without filling the UI cache from a background task.
-            guard let snapshot = try? await Task.detached(priority: .utility, operation: {
-                try UserDatabase.shared.syncSnapshot().settings
-            }).value else { return true }
-            if UserDatabase.hasUnsyncedChanges(in: snapshot) { return true }
-            settings = snapshot
-        } else {
-            if UserDatabase.shared.hasUnsyncedChanges { return true }
-            settings = nil
-        }
+        guard let settings = try? await Task.detached(priority: .utility, operation: {
+            try UserDatabase.shared.syncSnapshot().settings
+        }).value else { return true }
+        if UserDatabase.hasUnsyncedChanges(in: settings) { return true }
         if SharedPreferenceArchiveSync.hasLocalChanges(
             source: UserSettingsSyncManager.shared.bundleSource(for: storage), settings: settings
         ) { return true }
@@ -763,15 +767,8 @@ extension LibrarySyncPass {
 
     func hasLocalWork() async -> Bool {
         if await hasPersonalWork() { return true }
-        if database.isSyncClaimed {
-            let marks = await Self.localMarks(database)
-            return (defaults.dictionary(forKey: Self.marksKey)?[source] as? [String: Int64]) != marks
-        }
-        let librarySource = source
-        let database = database
-        return await Task.detached(priority: .utility) {
-            Self.hasStoredWork(librarySource: librarySource, database: database)
-        }.value
+        let marks = await Self.localMarks(database)
+        return (defaults.dictionary(forKey: Self.marksKey)?[source] as? [String: Int64]) != marks
     }
 
     static let personalStampsKey = "LibrarySync.personalStamps.v1"
@@ -992,7 +989,7 @@ extension LibrarySyncPass {
 // MARK: - The library's own records
 
 extension LibrarySyncPass {
-    private var checks: SyncCoordinator? { coordinator ?? (database.isAppDatabase ? .shared : nil) }
+    var checks: SyncCoordinator? { coordinator ?? (database.isAppDatabase ? .shared : nil) }
     private static let marksKey = "LibrarySync.localMarks.v1"
 
     #if DEBUG

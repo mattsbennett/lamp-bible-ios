@@ -9482,7 +9482,7 @@ final class SettledLibraryPassTests: XCTestCase {
         } catch LibrarySyncError.incomplete(let failures) {
             XCTAssertTrue(failures.contains { $0.contains(path) }, "\(failures)")
         }
-        let pending = await pass.hasLocalWork()
+        let pending = await pass.hasPersonalWork()
         XCTAssertFalse(pending)
     }
 
@@ -9496,7 +9496,7 @@ final class SettledLibraryPassTests: XCTestCase {
         } catch LibrarySyncError.incomplete(let failures) {
             XCTAssertTrue(failures.contains { $0.contains(path) }, "\(failures)")
         }
-        let pending = await pass.hasLocalWork()
+        let pending = await pass.hasPersonalWork()
         XCTAssertTrue(pending)
     }
 
@@ -9509,7 +9509,7 @@ final class SettledLibraryPassTests: XCTestCase {
         } catch LibrarySyncError.incomplete(let failures) {
             XCTAssertTrue(failures.contains { $0.contains(path) && $0.contains("already published as verbs") }, "\(failures)")
         }
-        let pending = await pass.hasLocalWork()
+        let pending = await pass.hasPersonalWork()
         XCTAssertFalse(pending)
         let record = try await Task.detached { try store.syncFileRecord(source: UserModulesFixture.source, path: path) }.value
         XCTAssertNil(record)
@@ -9535,7 +9535,7 @@ final class SettledLibraryPassTests: XCTestCase {
         let attempts = await server.attempts
         let reads = await server.fetches
         XCTAssertFalse((attempts + deletes + reads).contains { $0.hasPrefix("Highlights/") })
-        let pending = await pass.hasLocalWork()
+        let pending = await pass.hasPersonalWork()
         XCTAssertTrue(pending)
         let sets = try await store.phone.library.highlightSets()
         XCTAssertNil(sets.first { $0.id == "needs-name" }?.moduleID)
@@ -9570,7 +9570,7 @@ final class SettledLibraryPassTests: XCTestCase {
         XCTAssertEqual(reads, [known], "Discovery only, no install")
         let writes = await server.writes.filter { $0.hasPrefix("Highlights/") }
         XCTAssertEqual(writes, ["Highlights/empty.lamp"])
-        let pending = await pass.hasLocalWork()
+        let pending = await pass.hasPersonalWork()
         XCTAssertFalse(pending)
     }
 
@@ -13077,7 +13077,7 @@ final class ICloudLibraryPassTests: XCTestCase {
 
     @discardableResult
     private func movePhoneLibrary() async throws -> LibrarySyncPass.Outcome {
-        try await LibrarySyncPass.movePhoneLibrary(storage: storage, sync: { _ in
+        try await LibrarySyncPass.movePhoneLibrary(storage: storage, sync: { _, _, _ in
             try await self.fixturePass().run()
         })
     }
@@ -13133,7 +13133,7 @@ final class ICloudLibraryPassTests: XCTestCase {
         struct Offline: Error {}
 
         do {
-            try await LibrarySyncPass.movePhoneLibrary(storage: storage) { _ in throw Offline() }
+            try await LibrarySyncPass.movePhoneLibrary(storage: storage, sync: { _, _, _ in throw Offline() })
             XCTFail("expected the first sync's failure")
         } catch let error as LibrarySyncPass.MovedButNotSynced {
             XCTAssertTrue(error.underlying is Offline)
@@ -13151,7 +13151,7 @@ final class ICloudLibraryPassTests: XCTestCase {
             try await LibrarySyncPass.movePhoneLibrary(
                 storage: storage,
                 claim: { _ in throw LampSyncConditionalWrite.Unconfirmed(path: LampSyncSettingsStore.path) },
-                sync: { _ in XCTFail("no sync after an unconfirmed claim"); return .phoneLibrary }
+                sync: { _, _, _ in XCTFail("no sync after an unconfirmed claim"); return .phoneLibrary }
             )
             XCTFail("expected the claim's failure")
         } catch let error as LibrarySyncPass.MovedButNotSynced {
@@ -26446,11 +26446,11 @@ final class FinalConversionTests: XCTestCase {
 
     private final class PassChecks: SyncCoordinator {
         var pass: (() async throws -> Void)?
-        override func runPass(begin: () -> Void) async throws {
+        override func runPass(waiting: Bool, begin: () -> Void, sync: @escaping LibrarySyncPass.Run) async throws {
             if let pass {
                 begin()
                 try await pass()
-            } else { try await super.runPass(begin: begin) }
+            } else { try await super.runPass(waiting: waiting, begin: begin, sync: sync) }
         }
     }
 
@@ -26835,7 +26835,7 @@ extension FinalConversionTests {
         XCTAssertEqual(offered, .phoneLibrary)
         var job = f.job
         job.hook = { if $0 == .staged("review") { throw LibraryConversion.Failure.laterStart } }
-        let moving = try await LibrarySyncPass.movePhoneLibrary(storage: LibraryServerStorage(server: f.server), sync: { _ in
+        let moving = try await LibrarySyncPass.movePhoneLibrary(storage: LibraryServerStorage(server: f.server), sync: { _, _, _ in
             try await f.run(job)
         })
         assertQuietMove(moving, f)
@@ -26907,7 +26907,7 @@ extension FinalConversionTests {
     private func assertProblem(_ outcome: LibrarySyncPass.Outcome, _ f: Fixture, _ message: String) {
         guard case .moving(.some) = outcome else { return XCTFail("Missing pause in \(outcome)") }
         XCTAssertEqual(f.checks.moveProgress?.notice(), message)
-        XCTAssertEqual(f.checks.uncheckedLibraries[source], f.checks.conversionPause)
+        XCTAssertEqual(f.checks.uncheckedLibraries[source], message)
         XCTAssertFalse(f.store.isSyncClaimed)
     }
 
@@ -26980,7 +26980,7 @@ extension FinalConversionTests {
             _ = try await f.run(known: revision)
             XCTFail("Expected an endpoint failure")
         } catch {
-            XCTAssertEqual(f.checks.moveProgress?.streak, 1)
+            XCTAssertEqual(f.checks.moveProgress?.streak, 0)
             XCTAssertEqual(f.checks.conversionPause, "The server took too long to answer")
             XCTAssertFalse(f.checks.libraryAwaitingMove)
             XCTAssertTrue(f.checks.moveDue())
@@ -27072,7 +27072,7 @@ extension FinalConversionTests {
         let resting = try await f.run(job)
         XCTAssertEqual(resting, first)
         assertProblem(resting, f, message)
-        XCTAssertEqual(f.checks.moveProgress?.streak, 2)
+        XCTAssertEqual(f.checks.moveProgress?.streak, 1)
         time.withLock { $0 += .seconds(30) }
         job.hook = { if case .staged = $0 { throw LibraryConversion.Failure.laterStart } }
         let resumed = try await f.run(job)
@@ -27097,6 +27097,11 @@ extension FinalConversionTests {
         XCTAssertTrue(f.store.isSyncClaimed)
         XCTAssertNil(f.checks.conversionPause)
         XCTAssertNotNil(f.checks.uncheckedLibraries[source])
+        XCTAssertNil(LibrarySyncPass.bundleRevision(for: source, defaults: f.suite.defaults))
+        let due = await poll(f, at: .now)
+        XCTAssertTrue(due)
+        XCTAssertTrue(LibrarySyncPass.shouldSchedule(at: LibraryServerStorage(server: f.server),
+                                                     database: f.store, checks: f.checks))
     }
 
     func testListingFailureAfterBundleRead() async throws {
@@ -27164,11 +27169,12 @@ extension FinalConversionTests {
         XCTAssertEqual(downloads, [quiz])
     }
 
-    func testCancelledAndBusyPassKeepNoticeAndResume() async throws {
+    func testCancellationAndGateContentionKeepNoticeButBusyAttemptBecomesDue() async throws {
         let f = try await fixture(claims: ModuleType.allCases)
         await pauseMove(f)
+        await pauseMove(f)
         let previous = f.checks.moveProgress
-        await Task { @MainActor in
+        _ = await Task { @MainActor in
             await f.checks.attemptMove(f.job, source: f.source) {
                 withUnsafeCurrentTask { $0?.cancel() }
                 return .moving(nil)
@@ -27181,15 +27187,22 @@ extension FinalConversionTests {
             catch SyncError.alreadyRunning {}
         }
         XCTAssertTrue(queued)
-        for failure in [CancellationError() as Error, URLError(.cancelled), SyncError.alreadyRunning] {
+        XCTAssertEqual(f.checks.moveProgress, previous)
+        for failure in [CancellationError() as Error, URLError(.cancelled)] {
             do {
                 try await f.checks.attemptMove(f.job, source: source) { throw failure }
                 XCTFail("An interruption must reach the caller")
             } catch {}
             XCTAssertEqual(f.checks.moveProgress, previous)
         }
-        XCTAssertEqual(f.checks.moveProgress, previous)
         XCTAssertEqual(f.checks.uncheckedLibraries[source], previous?.notice())
+        XCTAssertFalse(f.checks.moveDue())
+        do {
+            try await f.checks.attemptMove(f.job, source: source) { throw SyncError.alreadyRunning }
+            XCTFail("Expected the attempt's error")
+        } catch SyncError.alreadyRunning {}
+        XCTAssertEqual(f.checks.moveProgress, .due)
+        XCTAssertNil(f.checks.uncheckedLibraries[source])
         XCTAssertTrue(f.checks.moveDue())
         try await f.sync()
         XCTAssertTrue(f.store.isSyncClaimed)
@@ -28904,12 +28917,13 @@ extension FinalConversionTests {
             func settle(_ outcome: LibrarySyncPass.Outcome, claimed: Bool = false, advanced: Bool = false,
                         pinned: Bool = false, rest: Int = 0, name: String? = nil) -> MoveProgress? {
                 MoveProgress.settle(outcome, claimed: claimed, advanced: advanced, pinned: pinned,
-                                    streak: count, earliest: now + .seconds(rest), now: now, name: name)
+                                    from: .resting(until: now, pause: .failed, name: nil, streak: count, retry: false),
+                                    started: now, earliest: now + .seconds(rest), now: now, name: name)
             }
             XCTAssertNil(settle(.moving(nil), claimed: true, advanced: true, pinned: true))
             XCTAssertEqual(settle(.phoneLibrary, advanced: true), .due)
-            XCTAssertEqual(settle(.moving(nil), advanced: true, pinned: true), .needsRelaunch(streak: count))
-            XCTAssertEqual(settle(.notMigrated(archiveRevision: nil), pinned: true), .needsRelaunch(streak: count))
+            XCTAssertEqual(settle(.moving(nil), advanced: true, pinned: true), .needsRelaunch)
+            XCTAssertEqual(settle(.notMigrated(archiveRevision: nil), pinned: true), .needsRelaunch)
             XCTAssertEqual(settle(.phoneLibrary), .awaitingServer(phone: true))
             XCTAssertEqual(settle(.notMigrated(archiveRevision: "r")), .awaitingServer(phone: false))
             let step = [0, 60, 120, 240, 480, 960, 1920, 3600][min(count, 7)]
@@ -28932,7 +28946,8 @@ extension FinalConversionTests {
         }
         let date = Date(timeIntervalSince1970: 1_800_000_000)
         let state = try XCTUnwrap(MoveProgress.settle(.moving(.timeout), claimed: false, advanced: false,
-            pinned: false, streak: 1, earliest: nil, now: now, name: nil))
+            pinned: false, from: .resting(until: now, pause: .failed, name: nil, streak: 1, retry: false),
+            started: now, earliest: nil, now: now, name: nil))
         let time = date.addingTimeInterval(60).formatted(date: .omitted, time: .shortened)
         let message = "The server took too long to answer. Lamp will try again at \(time), or tap Sync Now."
         XCTAssertEqual(state.notice(at: now, date: date), message)
@@ -28951,7 +28966,7 @@ extension FinalConversionTests {
             (.due, true), (.resting(until: now, pause: .failed, name: nil, streak: 2, retry: true), true),
             (.resting(until: now + .seconds(60), pause: .failed, name: nil, streak: 2, retry: true), false),
             (.awaitingServer(phone: true), false), (.awaitingServer(phone: false), false),
-            (.needsRelaunch(streak: 2), false)
+            (.needsRelaunch, false)
         ]
         f.checks.pass = { _ = try await f.run(job) }
         defer { f.checks.pass = nil }
@@ -28985,7 +29000,12 @@ extension FinalConversionTests {
                 XCTAssertEqual(reads, forced || due ? [bundle] : [], "\(state) \(trigger)")
                 let probes = await f.server.revisionLookups
                 XCTAssertTrue(probes.isEmpty)
-                if trigger == "now" { XCTAssertEqual(f.checks.moveProgress?.streak, 1) }
+                if trigger == "now" {
+                    switch state {
+                    case .awaitingServer, .needsRelaunch: XCTAssertEqual(f.checks.moveProgress?.streak, 0)
+                    case .resting, .due: XCTAssertEqual(f.checks.moveProgress?.streak, 1)
+                    }
+                }
             }
         }
     }
@@ -29081,7 +29101,7 @@ extension FinalConversionTests {
         XCTAssertNil(next.checks.conversionPause)
         XCTAssertNil(next.checks.uncheckedLibraries[source])
         let due = await poll(next, at: .now)
-        XCTAssertFalse(due)
+        XCTAssertTrue(due)
         let reads = await next.server.fetches + next.server.revisionLookups
         XCTAssertTrue(reads.isEmpty)
         try await next.sync()
@@ -29124,7 +29144,7 @@ extension FinalConversionTests {
         override var activeStorage: ModuleStorage? { offline }
     }
 
-    private func launchOffline(_ f: Fixture, starting state: MoveProgress = .due) async throws {
+    private func offlineChecks(_ f: Fixture) async throws -> OfflineChecks {
         let user = try await Task.detached { [store = f.store] in
             let user = store.userDatabase
             try user.saveSyncSettings(SyncSettings(backend: .webdav, webdavURL: "https://fixture.invalid/Lamp",
@@ -29135,6 +29155,165 @@ extension FinalConversionTests {
         await checks.launchTask?.value
         XCTAssertEqual(checks.settings.backend, .webdav)
         XCTAssertEqual(checks.moveSource.withLock { $0 }, source)
+        return checks
+    }
+
+    func testRunPassForwardsBeginToTheGate() async throws {
+        let f = try await fixture()
+        let checks = try await offlineChecks(f)
+        for wait in [true, false] {
+            var starts = 0
+            try await checks.runPass(waiting: wait, begin: { starts += 1 }) { endpoint, waiting, begin in
+                XCTAssertEqual(endpoint.librarySource, self.source)
+                XCTAssertEqual(waiting, wait)
+                XCTAssertEqual(starts, 0)
+                begin()
+                return .moving(nil)
+            }
+            XCTAssertEqual(starts, 1)
+        }
+    }
+
+    func testPollChecksMoveBeforeAvailability() async throws {
+        let f = try await fixture()
+        let checks = try await offlineChecks(f)
+        checks.setMove(.needsRelaunch, source: source)
+        await UserSettingsSyncManager.shared.pollForRemoteChanges(checks: checks)
+        XCTAssertEqual(checks.offline.reads.withLock { $0 }, 0)
+        checks.setMove(.due, source: source)
+        await UserSettingsSyncManager.shared.pollForRemoteChanges(checks: checks)
+        XCTAssertEqual(checks.offline.reads.withLock { $0 }, 1)
+    }
+
+    func testOverlappingOperationsWaitAndFinishInOrder() async throws {
+        guard #available(iOS 26, *) else { throw XCTSkip("Task.immediate needs iOS 26") }
+        let f = try await fixture()
+        var order = [String]()
+        var second: Task<Void, Error>?
+        try await f.checks.withSyncOperation(waiting: true) {
+            order.append("first")
+            second = Task.immediate { @MainActor in
+                try await f.checks.withSyncOperation(waiting: true) { order.append("second") }
+            }
+            XCTAssertTrue(LibrarySyncPass.hasWaiter(for: f.checks))
+            order.append("end")
+        }
+        XCTAssertFalse(LibrarySyncPass.hasWaiter(for: f.checks))
+        LibrarySyncPass.resumeWaiters(for: f.checks)
+        try await second?.value
+        XCTAssertEqual(order, ["first", "end", "second"])
+    }
+
+    func testBoundedCallersDoNotWaitForAnUnclaimedOperationOrGate() async throws {
+        guard #available(iOS 26, *) else { throw XCTSkip("Task.immediate needs iOS 26") }
+        let f = try await fixture()
+        var busy: Task<Void, Error>?
+        try await f.checks.withSyncOperation {
+            busy = Task.immediate { @MainActor in
+                do {
+                    try await f.checks.syncAll(waiting: false)
+                    XCTFail("Expected a busy operation")
+                } catch SyncError.backendTransitionInProgress {}
+            }
+            XCTAssertFalse(LibrarySyncPass.hasWaiter(for: f.checks))
+        }
+        try await busy?.value
+        var offline: Task<Void, Never>?
+        try await LibrarySyncPass.withPassGate(f.manager, schedule: {}) {
+            offline = Task.immediate { @MainActor in
+                await f.checks.libraryUnreachable(source: self.source, reason: "offline", conversion: f.job,
+                                                   manager: f.manager, begin: { XCTFail("Entered a busy gate") })
+            }
+            XCTAssertFalse(LibrarySyncPass.hasWaiter(for: f.manager))
+        }
+        await offline?.value
+    }
+
+    func testMoveLibraryWaitsForItsFollowUp() async throws {
+        let f = try await fixture()
+        let storage = LibraryServerStorage(server: f.server)
+        f.checks.setMove(.awaitingServer(phone: true), source: source)
+        f.checks.clearMoveOffer(at: UserModulesFixture.otherSource)
+        XCTAssertTrue(f.checks.libraryMovable)
+        XCTAssertTrue(f.checks.libraryMoveOffered)
+        var released = false
+        let result = try await LibrarySyncPass.movePhoneLibrary(storage: storage, claim: { _ in
+            LibrarySyncPass.takeGate(f.manager)
+        }) { _, waiting, _ in
+            XCTAssertTrue(waiting)
+            let release = Task { @MainActor in
+                released = true
+                LibrarySyncPass.releaseGate(f.manager, schedule: {})
+            }
+            let outcome = try await LibrarySyncPass.withPassGate(f.manager, waiting: waiting, schedule: {}) {
+                XCTAssertTrue(released)
+                return LibrarySyncPass.Outcome.moving(nil)
+            }
+            await release.value
+            return outcome
+        }
+        XCTAssertEqual(result, .moving(nil))
+        f.checks.clearMoveOffer(at: source)
+        XCTAssertFalse(f.checks.libraryMovable)
+        XCTAssertFalse(f.checks.libraryMoveOffered)
+    }
+
+    func testForcedAttemptCrossingDeadlineKeepsRestAndStreak() async throws {
+        let f = try await fixture()
+        let deadline = ContinuousClock.now + .seconds(60)
+        let time = OSAllocatedUnfairLock(initialState: deadline - .seconds(1))
+        var job = f.job
+        job.clock = { time.withLock { $0 } }
+        f.checks.setMove(.resting(until: deadline, pause: .failed, name: nil, streak: 3, retry: true), source: source)
+        await f.checks.attemptMove(job, source: source) {
+            time.withLock { $0 = deadline }
+            return .moving(.timeout)
+        }
+        XCTAssertEqual(f.checks.moveProgress, .resting(until: deadline, pause: .timeout, name: nil, streak: 3, retry: true))
+        await f.checks.attemptMove(job, source: source) { .moving(.failed) }
+        XCTAssertEqual(f.checks.moveProgress?.streak, 4)
+    }
+
+    func testClaimedPassStopsAutomaticRetriesOnlyForAnEarlierLibrary() async throws {
+        for mac in [false, true] {
+            let f = try await fixture(claims: ModuleType.allCases)
+            await f.claimOffline()
+            let storage = LibraryServerStorage(server: f.server)
+            _ = try await earlier(f, mac: mac)
+            _ = try await f.run()
+            XCTAssertEqual(f.checks.libraryMovable, !mac)
+            XCTAssertEqual(f.checks.libraryAwaitingMove, mac)
+            let due = await poll(f, at: .now)
+            XCTAssertFalse(due)
+            XCTAssertFalse(LibrarySyncPass.shouldSchedule(at: storage, database: f.store, checks: f.checks))
+            XCTAssertFalse(f.checks.moveDue())
+            if mac {
+                let path = "Notes/class.lamp"
+                let bad = await f.server.seed(path, try UserModulesFixture.readOnlyNotes(id: "different"))
+                try await f.seed(.init().recordingWrite(path, revision: bad, replacing: nil, at: when))
+                do {
+                    _ = try await f.sync()
+                    XCTFail("Expected an incomplete pass")
+                } catch LibrarySyncError.incomplete {}
+                let retry = await poll(f, at: .now)
+                XCTAssertTrue(retry)
+            } else {
+                try await Task.detached { [store = f.store] in
+                    try store.userDatabase.saveSyncSettings(SyncSettings(backend: .webdav, webdavURL: "https://other.invalid",
+                                                                         backendSelectionWasExplicit: true))
+                }.value
+                await f.checks.reloadSettings()
+                XCTAssertNotEqual(f.checks.moveSource.withLock { $0 }, source)
+            }
+            XCTAssertFalse(f.checks.libraryMovable)
+            XCTAssertFalse(f.checks.libraryAwaitingMove)
+            XCTAssertFalse(f.checks.libraryMoveOffered)
+            XCTAssertTrue(LibrarySyncPass.shouldSchedule(at: storage, database: f.store, checks: f.checks))
+        }
+    }
+
+    private func launchOffline(_ f: Fixture, starting state: MoveProgress = .due) async throws {
+        let checks = try await offlineChecks(f)
         checks.setMove(state, source: source)
         let (listing, release) = AsyncStream<Void>.makeStream()
         let pending = await LibraryRecordsMove.atLaunch(manager: f.manager, checks: checks, conversion: f.job,
@@ -29179,15 +29358,29 @@ extension FinalConversionTests {
             try fm.createDirectory(at: link.deletingLastPathComponent(), withIntermediateDirectories: true)
             try fm.createSymbolicLink(at: link, withDestinationURL: original)
         }
-        let image = old.pictures("guide", kind: .book, among: ["guide"]).install.appendingPathComponent("map.png")
-        try fm.createDirectory(at: image.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try body.write(to: image)
-        let target = new.pictures("guide", kind: .book, among: ["guide"]).install
-        try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try fm.createSymbolicLink(at: target, withDestinationURL: image.deletingLastPathComponent())
+        let folder = old.documentStore.folderURL(writingID: "linked")
+        let outside = f.store.documentsURL.appendingPathComponent("outside")
+        try fm.createDirectory(at: outside, withIntermediateDirectories: true)
+        let outline = outside.appendingPathComponent("outline.md")
+        try body.write(to: outline)
+        try fm.createSymbolicLink(at: folder, withDestinationURL: outside)
+        var originals = [doc, review, original, outline]
+        for kind in LampBookMediaFiles.Kind.allCases {
+            let cache = old.pictures("guide", kind: kind, among: ["guide"]).install
+            try fm.createDirectory(at: cache, withIntermediateDirectories: true)
+            let image = cache.appendingPathComponent("map.png")
+            try body.write(to: image)
+            originals.append(image)
+            let target = new.pictures("guide", kind: kind, among: ["guide"]).install
+            try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.createSymbolicLink(at: target, withDestinationURL: cache)
+        }
         let paths = try [LampWritingWorkspaceLayout.documentPath(writingID: "w", name: "letter.md"),
                          LampSyncFolderLayout.writingReviewPath(writingID: "w", document: "letter.md"),
-                         LampSyncFolderLayout.bookMediaPath(moduleID: "guide", path: "map.png")]
+                         LampWritingWorkspaceLayout.documentPath(writingID: "linked", name: "outline.md"),
+                         LampSyncFolderLayout.bookMediaPath(moduleID: "guide", path: "map.png"),
+                         LampSyncFolderLayout.commentaryMediaPath(moduleID: "guide", filename: "map.png"),
+                         LampSyncFolderLayout.dictionaryMediaPath(moduleID: "guide", filename: "map.png")]
         for path in paths { try await f.agree(path, revision: "held") }
         try await f.agree(book, revision: "keep")
         var lines = [String]()
@@ -29197,10 +29390,11 @@ extension FinalConversionTests {
             XCTAssertNil(pause)
         }
         XCTAssertTrue(f.store.isSyncClaimed)
-        XCTAssertTrue(lines.contains { $0.contains("sync commit") && $0.contains("skippedLinks=2 skippedPictures=1") })
+        XCTAssertTrue(lines.contains { $0.contains("sync commit") && $0.contains("skippedLinks=3 skippedPictures=3") })
         XCTAssertFalse(lines.contains { $0.contains("letter") || $0.contains("map.png") })
-        for file in [doc, review, original, image] { XCTAssertEqual(try Data(contentsOf: file), body) }
+        for file in originals { XCTAssertEqual(try Data(contentsOf: file), body) }
         XCTAssertFalse(fm.fileExists(atPath: try new.documentStore.url(writingID: "w", name: "letter.md").path))
+        XCTAssertFalse(fm.fileExists(atPath: new.documentStore.folderURL(writingID: "linked").path))
         let records = try await f.records()
         for path in paths { XCTAssertNil(records.record(path, in: source), path) }
         XCTAssertEqual(records.record(book, in: source)?.installedRevision, "keep")

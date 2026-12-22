@@ -187,7 +187,7 @@ struct DeckLibraryView: View {
         .refreshable {
             let sync = SyncCoordinator.shared
             guard sync.settings.backend != .none else { return await reload() }
-            do { try await sync.syncAll() } catch { await reload() }
+            do { try await sync.syncAll(waiting: false) } catch { await reload() }
         }
         .fullScreenCover(
             isPresented: Binding(

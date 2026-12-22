@@ -282,13 +282,15 @@ struct LibrarySyncPass {
                 from: storage, knownArchiveRevision: knownArchiveRevision, patience: patience
             )
         } catch LampSyncSettingsStore.StoreError.notMigrated(let revision) {
-            if try await Self.isThisDevicesOwnLibrary(in: storage, source: source, archiveRevision: revision, defaults: defaults) {
-                return .phoneLibrary
-            }
-            return .notMigrated(archiveRevision: revision)
+            let phone = try await Self.isThisDevicesOwnLibrary(in: storage, source: source,
+                                                               archiveRevision: revision, defaults: defaults)
+            checks?.earlierLibrary(at: source, phone: phone)
+            return phone ? .phoneLibrary : .notMigrated(archiveRevision: revision)
         }
 
         if database.isSyncClaimed {
+            // The bundle exists even if the handover or first transfer fails.
+            checks?.earlierLibrary(at: source, phone: nil)
             if finalMode { try await handOverQueuedDeletions() }
             return try await runCore()
         }

@@ -94,7 +94,7 @@ struct AskAssistantSheet: View {
     /// before the Mac is asked. Best effort: the Mac checks the writing's
     /// revision itself, pulls if it's behind, and says so if it still is.
     private func sendEdits() async {
-        guard SyncCoordinator.shared.settings.backend != .none else { return }
+        guard ModuleDatabase.shared.isSyncClaimed, SyncCoordinator.shared.settings.backend != .none else { return }
         defer { syncHeld = nil }
         // One deadline for all of it: best effort, the Mac checking the
         // revision it's sent in any case.
@@ -127,7 +127,7 @@ struct AskAssistantSheet: View {
             guard await writing.isWaitingToGoUp() else { return }
             syncHeld = AgentRemoteWritingSync.held(savedHere: writing.savedHere, judged: judged())
             do {
-                try await SyncCoordinator.shared.syncAll()
+                try await SyncCoordinator.shared.syncAll(waiting: false)
                 passes += 1
             } catch SyncError.alreadyRunning, SyncError.backendTransitionInProgress {
                 // The one running is followed by another, which has it.

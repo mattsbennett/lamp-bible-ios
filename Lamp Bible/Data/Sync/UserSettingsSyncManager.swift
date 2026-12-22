@@ -158,7 +158,7 @@ class UserSettingsSyncManager {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: UInt64(30 * 1_000_000_000))
                 guard !Task.isCancelled else { break }
-                await self?.pollForRemoteChanges()
+                await self?.pollForRemoteChanges(checks: .shared)
             }
         }
 
@@ -216,8 +216,7 @@ class UserSettingsSyncManager {
 
     // MARK: - Polling
 
-    private func pollForRemoteChanges() async {
-        let checks = SyncCoordinator.shared
+    func pollForRemoteChanges(checks: SyncCoordinator) async {
         guard checks.moveDue(), let storage = checks.activeStorage else { return }
         let source = checks.moveSource.withLock { $0 }
         let available = await storage.isAvailable()
@@ -240,7 +239,7 @@ class UserSettingsSyncManager {
                  now: ContinuousClock.Instant = .now) async -> Bool {
         if !database.isSyncClaimed { return checks.moveDue(at: now) }
         guard let revision = LibrarySyncPass.bundleRevision(for: endpoint.librarySource, defaults: checks.checkDefaults)
-        else { return false }
+        else { return checks.shouldTryFirstPass }
         let localWork = await LibrarySyncPass.hasLocalWork(at: endpoint)
         guard !Task.isCancelled, isActiveLibraryEndpoint(endpoint) else { return false }
         if localWork || PresentationDeckSync.claimRetry() { return true }
