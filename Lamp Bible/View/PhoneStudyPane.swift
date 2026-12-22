@@ -294,11 +294,12 @@ final class PhoneStudyPane {
 
 extension LampPinnedItem {
     @concurrent nonisolated func loadWriting(store: WritingStore = .shared) async -> LinkedWriting? {
+        let files = OpenFiles.Hold(writing: key)
         guard kind == .writing,
               let entry = try? await store.writing(id: key, in: moduleID),
               LampExactID.same(entry.moduleId, moduleID), LampExactID.same(entry.id, key),
               let whole = entry.toDevotional() else { return nil }
-        return LinkedWriting(devotional: whole, moduleId: entry.moduleId)
+        return LinkedWriting(devotional: whole, moduleId: entry.moduleId, files: files)
     }
 
     var articlePlace: DictionaryArticlePlace {
@@ -622,6 +623,7 @@ struct PhonePinnedWriting: View {
     let pane: PhoneStudyPane
     let text: LampToolText
     let translationID: String
+    var store: WritingStore = .shared
     var onNavigateToVerse: ((Int) -> Void)?
     @Environment(\.openURL) private var openURL
     @State private var loaded: LinkedWriting?
@@ -645,6 +647,7 @@ struct PhonePinnedWriting: View {
                 loaded.readingPage(size: text.size, image: showImage, audio: playAudio, follow: follow)
                     .id(page)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .holdsOpenFiles(after: loaded.files) { [key = item.key] in .init(writings: [key]) }
             } else if missing {
                 Text("This writing is unavailable.").foregroundStyle(.secondary).padding()
             } else {
@@ -673,10 +676,12 @@ struct PhonePinnedWriting: View {
         }
         .task(id: revision) {
             let request = revision
-            let writing = await item.loadWriting()
+            let writing = await item.loadWriting(store: store)
             guard !Task.isCancelled, request == revision, item.id == pane.study.pinned?.id else { return }
             if writing?.devotional != loaded?.devotional { page = UUID() }
             if let writing { pane.refreshWritingTitle(writing.pin) }
+            // Shown already, so held by the page.
+            if loaded != nil { writing?.files?.end() }
             loaded = writing
             missing = writing == nil
         }
@@ -689,7 +694,7 @@ struct PhonePinnedWriting: View {
 
     private func mediaURL(_ id: String) -> URL? {
         guard let ref = loaded?.devotional.media?.first(where: { LampExactID.same($0.id, id) }) else { return nil }
-        return try? WritingStore.shared.mediaURL(for: ref, writingId: item.key, moduleId: item.moduleID)
+        return try? store.mediaURL(for: ref, writingId: item.key, moduleId: item.moduleID)
     }
 
     private func playAudio(_ id: String) {

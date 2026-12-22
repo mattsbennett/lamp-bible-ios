@@ -170,6 +170,8 @@ class DevotionalImportExportManager {
 
     /// Export a single devotional to markdown (with media if present)
     func exportDevotional(_ devotional: Devotional, moduleId: String = WritingCollection.id) async throws -> URL {
+        let files = OpenFiles.Hold(writing: devotional.meta.id)
+        defer { files.end() }
         guard await SyncCoordinator.shared.settings.backend.usesICloudDocuments else {
             throw ExportError.directoryNotAvailable
         }
@@ -205,12 +207,16 @@ class DevotionalImportExportManager {
 
     // Folder exports have always put later dates first. Keep the store's
     // title order within a date, including the undated group at the end.
-    @concurrent nonisolated private func exportRows(moduleId: String) async throws -> [Devotional] {
-        try await WritingStore.shared.all(moduleId: moduleId).sorted { lhs, rhs in
+    @concurrent nonisolated func exportRows(
+        moduleId: String, store: WritingStore = .shared
+    ) async throws -> (writings: [Devotional], files: OpenFiles.Hold) {
+        let (rows, files) = try await store.allHeld(moduleId: moduleId)
+        let writings = rows.sorted { lhs, rhs in
             guard let left = lhs.date else { return false }
             guard let right = rhs.date else { return true }
             return right.utf8.lexicographicallyPrecedes(left.utf8)
         }.compactMap { $0.toDevotional() }
+        return (writings, files)
     }
 
     /// Export all devotionals from a module (with shared media folder)
@@ -221,11 +227,9 @@ class DevotionalImportExportManager {
         guard let exportDir = exportDirectoryURL else {
             throw ExportError.directoryNotAvailable
         }
-        return try exportAllDevotionals(
-            try await exportRows(moduleId: moduleId),
-            moduleId: moduleId,
-            to: exportDir
-        )
+        let (writings, files) = try await exportRows(moduleId: moduleId)
+        defer { files.end() }
+        return try exportAllDevotionals(writings, moduleId: moduleId, to: exportDir)
     }
 
     func exportAllDevotionals(
@@ -333,10 +337,9 @@ class DevotionalImportExportManager {
         guard let exportDir = exportDirectoryURL else {
             throw ExportError.directoryNotAvailable
         }
-        return try exportAllToSingleFile(
-            try await exportRows(moduleId: moduleId),
-            to: exportDir
-        )
+        let (writings, files) = try await exportRows(moduleId: moduleId)
+        defer { files.end() }
+        return try exportAllToSingleFile(writings, to: exportDir)
     }
 
     func exportAllToSingleFile(_ devotionals: [Devotional], to exportDir: URL) throws -> URL {

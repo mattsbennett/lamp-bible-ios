@@ -531,6 +531,8 @@ final class NoteEditorHostView: UIView {
     private static var keyboardFrame: CGRect = .null
 
     var onContent: ((String) -> Void)?
+    /// Holds the files of the notes `onContent` writes to.
+    var holdFiles: (() -> OpenFiles.Hold)?
     var onHeight: ((CGFloat) -> Void)?
     var onFormatting: ((NoteFormatting) -> Void)?
 
@@ -629,8 +631,12 @@ final class NoteEditorHostView: UIView {
         }
         let onContent = onContent
         let reported = lastReported
+        // The pane can go before the page answers. A save of the answer
+        // takes its own hold before this one ends.
+        let files = holdFiles?()
         page.content { text in
             if let text, text != reported { onContent?(text) }
+            files?.end()
         }
         // Not left focused for the next note, whose focus must be its own.
         page.run("window.editorAPI.blur()")
@@ -799,6 +805,7 @@ struct PooledNoteEditor: UIViewRepresentable {
     let fontSize: CGFloat
     let handle: NoteEditorHandle
     let onContent: (String) -> Void
+    var holdFiles: (() -> OpenFiles.Hold)? = nil
     let onHeight: (CGFloat) -> Void
     let onFootnote: () -> Void
     var media: NotePictureMap = [:]
@@ -853,6 +860,7 @@ struct PooledNoteEditor: UIViewRepresentable {
 
     private func wire(_ view: NoteEditorHostView) {
         view.onContent = onContent
+        view.holdFiles = holdFiles
         view.onHeight = onHeight
         view.onFormatting = { [weak handle] formatting in
             if handle?.formatting != formatting { handle?.formatting = formatting }
@@ -868,6 +876,8 @@ struct NoteSectionEditor: View {
     let fontSize: CGFloat
     @ObservedObject var handle: NoteEditorHandle
     let onContent: (String) -> Void
+    /// Holds the files of the notes `onContent` writes to.
+    var holdFiles: (() -> OpenFiles.Hold)? = nil
     let onFootnote: () -> Void
     /// Where the note's pictures are on this device, by id.
     var media: NotePictureMap = [:]
@@ -884,6 +894,7 @@ struct NoteSectionEditor: View {
             PooledNoteEditor(
                 key: key, markdown: content, fontSize: fontSize, handle: handle,
                 onContent: onContent,
+                holdFiles: holdFiles,
                 onHeight: { newHeight in
                     let fitted = max(newHeight, 44)
                     if abs(fitted - height) > 0.5 { height = fitted }

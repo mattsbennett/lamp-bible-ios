@@ -706,8 +706,7 @@ struct DevotionalPickerView: View {
                         let moduleId = selectedModuleId
                         opening = Task {
                             await Self.open(devotional, in: moduleId, missing: writingMissing,
-                                            failed: { openError = $0.localizedDescription }) { whole in
-                                let linked = LinkedWriting(devotional: whole, moduleId: moduleId)
+                                            failed: { openError = $0.localizedDescription }) { linked in
                                 if let onSelect {
                                     onSelect(linked)
                                 } else {
@@ -778,9 +777,10 @@ struct DevotionalPickerView: View {
     /// footnotes, media, summary and key scriptures.
     static func open(
         _ row: Devotional, in moduleId: String, store: WritingStore = .shared,
-        missing: () -> Void, failed: (Error) -> Void, show: (Devotional) -> Void
+        missing: () -> Void, failed: (Error) -> Void, show: (LinkedWriting) -> Void
     ) async {
         let start = DispatchTime.now().uptimeNanoseconds
+        let files = OpenFiles.Hold(writing: row.meta.id)
         do {
             let entry = try await store.writing(id: row.meta.id, in: moduleId)
             guard !Task.isCancelled else { return }
@@ -788,7 +788,7 @@ struct DevotionalPickerView: View {
             guard let whole = entry.toDevotional() else { return failed(CocoaError(.fileReadCorruptFile)) }
             let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
             WritingStore.logger.notice("WRITING OPEN store=\(store.usesLibrary ? "library" : "legacy", privacy: .public) ms=\(ms, format: .fixed(precision: 2), privacy: .public)")
-            show(whole)
+            show(LinkedWriting(devotional: whole, moduleId: moduleId, files: files))
         } catch {
             guard !Task.isCancelled else { return }
             failed(error)

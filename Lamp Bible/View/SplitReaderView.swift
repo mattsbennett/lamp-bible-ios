@@ -195,7 +195,7 @@ struct SplitReaderView: View {
         )) {
             NavigationStack {
                 if case .writing(let writing) = localStudy.path.last {
-                    DevotionalView(devotional: writing.linked.devotional, moduleId: writing.linked.moduleId,
+                    DevotionalView(linked: writing.linked,
                                    closeHost: { localStudy.pop(to: .today) })
                 } else {
                     localDictionaries

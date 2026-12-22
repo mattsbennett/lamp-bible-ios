@@ -2138,6 +2138,8 @@ struct NoteSectionCell: View {
     /// With where the section was tapped, for the caret.
     let onOpenEditor: ((CGPoint) -> Void)?
     let onEditorContent: ((String) -> Void)?
+    /// Holds the chapter's files for as long as the editor owes its text.
+    let holdFiles: (() -> OpenFiles.Hold)?
     let onNavigateToVerse: ((Int) -> Void)?
     let onNavigateToVerseId: ((Int) -> Void)?
     let onDictionary: (DictionaryArticlePlace) -> Void
@@ -2169,6 +2171,7 @@ struct NoteSectionCell: View {
                     fontSize: CGFloat(fontSize),
                     handle: noteEditor,
                     onContent: { onEditorContent?($0) },
+                    holdFiles: holdFiles,
                     onFootnote: { onShowFootnotePicker?(data.sectionIndex, nil) },
                     media: media,
                     onPicture: onAddPicture.map { add in { add(data.sectionIndex) } }
@@ -4373,6 +4376,7 @@ struct ToolPanelView: View {
                 notesPane.noteEditorWrote(content, section: data.section, in: scope, load: load,
                                           source: source, store: notesStore, didSave: notesDidSave)
             },
+            holdFiles: scope.map { scope in { OpenFiles.Hold(notes: scope) } },
             onNavigateToVerse: { verse in
                 if isMaximized { isMaximized = false }
                 let verseId = book * 1000000 + chapter * 1000 + verse

@@ -960,7 +960,7 @@ private struct StudyUITestReader: View {
                             } else if case .writings = screen {
                                 DevotionalPickerView(showNewProminent: true)
                             } else if case .writing(let writing) = screen {
-                                DevotionalView(devotional: writing.linked.devotional, moduleId: writing.linked.moduleId)
+                                DevotionalView(linked: writing.linked)
                             }
                         }
                 }

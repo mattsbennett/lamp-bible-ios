@@ -325,7 +325,7 @@ struct PlanView: View {
             BookModuleView(moduleId: id.string, initialSectionId: section?.string, initialPlace: place,
                            screenNavigator: navigator)
         case .writing(let writing):
-            DevotionalView(devotional: writing.linked.devotional, moduleId: writing.linked.moduleId)
+            DevotionalView(linked: writing.linked)
         case .dictionaries:
             DictionariesView()
         case .dictionaryEntry(let place, let selection):

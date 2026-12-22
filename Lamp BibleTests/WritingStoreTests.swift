@@ -538,7 +538,8 @@ final class WritingStoreTests: XCTestCase {
 
         let canEdit = try await store.canEdit(moduleId: "journal")
         let file = try XCTUnwrap(documents.documents(writingID: id).first.map(WritingFile.init))
-        let page = WritingDocumentPage(writingID: id, name: name, file: file,
+        let saves = WritingFileSaves(line: WritingSaveLine(moduleId: "journal", writingID: id, store: store), store: store) { .failed }
+        let page = WritingDocumentPage(writingID: id, saves: saves, name: name, file: file,
                                        canEdit: canEdit, showsMarks: true, fontSize: 18)
         XCTAssertTrue(page.marksShown)
         let read = try XCTUnwrap(file.contents.decoded?.text)
@@ -1308,18 +1309,95 @@ final class WritingStoreTests: XCTestCase {
 
     @MainActor func testADocumentSaveHoldsItsWritingHoweverItEnds() async throws {
         guard #available(iOS 26, *) else { throw XCTSkip("Task.immediate needs iOS 26") }
-        let id = "open-files-\(UUID().uuidString)"
-        let folder = LibrarySyncPass.documentStore.folderURL(writingID: id)
-        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = try await claimedStore()
+        let id = "abc"
+        let documents = store.database.roots.documentStore
         let source = try XCTUnwrap(LampWritingDocumentText(opening: Data("Words".utf8)))
-        for name in ["outline.md", "folder/outline.md"] {
+        func save() async -> Result<String, Error> {
             let save = Task.immediate {
-                try await WritingDocuments.saveAsCopy("Edited", writingID: id, of: name, source: source)
+                try await WritingDocuments.saveAsCopy("Edited", writingID: id, of: "outline.md", source: source, store: store)
             }
             XCTAssertTrue(OpenFiles.writings.contains(id))
-            _ = await save.result
+            let result = await save.result
             XCTAssertFalse(OpenFiles.writings.contains(id))
+            return result
         }
+        let name = try await save().get()
+        XCTAssertEqual(try documents.documents(writingID: id).map(\.text), ["Edited"])
+
+        // A file where the writing's folder goes: nothing can be written.
+        let folder = documents.folderURL(writingID: id)
+        try FileManager.default.removeItem(at: folder)
+        try Data([1]).write(to: folder)
+        let refused = await save()
+        XCTAssertThrowsError(try refused.get(), "Saved \(name) again")
+        XCTAssertEqual(try Data(contentsOf: folder), Data([1]))
+    }
+
+    /// Until sync is claimed no pass sweeps a writing's files, and a save
+    /// asks nothing first.
+    @MainActor func testBeforeTheClaimAFileIsStoredWithoutItsWriting() async throws {
+        let store = try await claimedStore()
+        XCTAssertFalse(store.database.isSyncClaimed)
+        let line = WritingSaveLine(moduleId: "journal", writingID: "never", store: store)
+        let saves = WritingFileSaves(line: line, store: store) {
+            XCTFail("Put a writing back")
+            return .failed
+        }
+        let saved = try await saves.save("Words", name: "outline.md", opened: nil)
+        XCTAssertEqual(saved?.decoded?.text, "Words")
+        XCTAssertEqual(try store.database.roots.documentStore.documents(writingID: "never").count, 1)
+    }
+
+    /// What reads a writing to show it holds its files first, and hands that
+    /// hold on with it.
+    @MainActor func testOpeningAWritingHoldsItsFilesFromBeforeItIsRead() async throws {
+        var store = try await claimedStore()
+        let held = OSAllocatedUnfairLock(initialState: [Bool]())
+        store.afterRead = {
+            let open = await OpenFiles.writings.contains("abc")
+            held.withLock { $0.append(open) }
+        }
+        let item = draft().writingPin(moduleID: "journal")
+        var linked = await LinkedWriting.load(id: "ABC", store: store)
+        XCTAssertEqual(linked?.id, "abc")
+        XCTAssertTrue(OpenFiles.writings.contains("abc"))
+        linked = nil
+        XCTAssertFalse(OpenFiles.writings.contains("abc"))
+        linked = await item.loadWriting(store: store)
+        XCTAssertNotNil(linked)
+        XCTAssertTrue(OpenFiles.writings.contains("abc"))
+        linked = nil
+        await DevotionalPickerView.open(draft(), in: "journal", store: store, missing: { XCTFail() },
+                                        failed: { XCTFail("\($0)") }, show: { linked = $0 })
+        XCTAssertNotNil(linked)
+        XCTAssertTrue(OpenFiles.writings.contains("abc"))
+        linked = nil
+        XCTAssertFalse(OpenFiles.writings.contains("abc"))
+        XCTAssertEqual(held.withLock { $0 }, [true, true, true])
+    }
+
+    /// An export copies the pictures of rows it has read, so they are held
+    /// from before that reading.
+    @MainActor func testAnExportHoldsItsWritingsFromBeforeTheyAreRead() async throws {
+        var store = try await claimedStore()
+        let library = store.database.phone.library
+        let held = OSAllocatedUnfairLock(initialState: [Set<String>]())
+        store.afterRead = {
+            let open = await OpenFiles.writings.intersection(["abc", "late"])
+            let read = held.withLock { $0.append(open); return $0.count }
+            // Another device's writing, brought by a sync after the first read.
+            guard read == 1 else { return }
+            _ = try? await library.savePersonalDevotional(
+                WritingStore.libraryWriting(Devotional(meta: DevotionalMeta(id: "late", title: "Late"), markdownContent: "Words"),
+                                            moduleId: "journal", moduleName: "Journal"))
+        }
+        let (writings, files) = try await DevotionalImportExportManager.shared.exportRows(moduleId: "journal", store: store)
+        XCTAssertEqual(Set(writings.map(\.id)), ["abc", "late"])
+        XCTAssertEqual(held.withLock { $0 }, [[], ["abc"], ["abc", "late"]])
+        XCTAssertTrue(OpenFiles.writings.isSuperset(of: ["abc", "late"]))
+        files.end()
+        XCTAssertTrue(OpenFiles.writings.isDisjoint(with: ["abc", "late"]))
     }
 
     @MainActor func testAViewHoldsTheIDARecoverySavedItsWritingUnder() async throws {
@@ -2036,8 +2114,8 @@ final class WritingStoreTests: XCTestCase {
         XCTAssertNil(row.footnotes)
         let events = OSAllocatedUnfairLock(initialState: [String]())
         store.afterRead = { events.withLock { $0.append("read") } }
-        func show(_ writing: Devotional) {
-            events.withLock { $0.append(writing.footnotes?.first?.plainText ?? "row") }
+        func show(_ linked: LinkedWriting) {
+            events.withLock { $0.append(linked.devotional.footnotes?.first?.plainText ?? "row") }
         }
         await DevotionalPickerView.open(row, in: "journal", store: store,
                                         missing: { XCTFail() }, failed: { XCTFail("\($0)") }, show: show)

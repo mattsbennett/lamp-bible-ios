@@ -128,20 +128,7 @@ class ModuleSyncManager: ObservableObject {
     @MainActor private var noticeRead = 0
 
     @concurrent func oldestRescueNotice() async throws -> LampRescueNotice? {
-        let library = database.phone.library
-        let notice = try await library.pendingRescueNotices().first { database.isClaimed($0.kind) }
-        // The notice opens the new copy. A rescue from before Lamp moved these
-        // files, or one whose move failed, still has them under the old ID,
-        // and with sync off no pass comes to move them.
-        if notice?.kind == .devotional {
-            do {
-                try await library.moveRescuedWritingFiles(device: LibrarySyncPass.deviceName, open: OpenFiles.writings)
-            } catch {
-                // This must never hide the rescue itself.
-                print("[Sync] Failed to move rescued writing files: \(PhoneLibrary.errorCase(error))")
-            }
-        }
-        return notice
+        try await database.phone.library.pendingRescueNotices().first { database.isClaimed($0.kind) }
     }
 
     @MainActor func readRescueNotices() async {

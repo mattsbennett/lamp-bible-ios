@@ -411,6 +411,63 @@ final class CommentaryLinkReadTests: XCTestCase {
             close(window)
             try await wait("The closed writing is still held") { !OpenFiles.writings.contains(id) }
         }
+
+        // The view takes over from the hold it was read under, which would
+        // otherwise outlast it in the navigator's path.
+        let reading = OpenFiles.Hold { .init(writings: ["reading-\(id)"]) }
+        let linked = LinkedWriting(devotional: writing, moduleId: WritingCollection.id, files: reading)
+        window = show(DevotionalView(linked: linked))
+        try await wait("The writing was never held") { OpenFiles.writings.contains(id) }
+        try await wait("The view never took over") { !OpenFiles.writings.contains("reading-\(id)") }
+        close(window)
+        try await wait("The closed writing is still held") { !OpenFiles.writings.contains(id) }
+        withExtendedLifetime(linked) {}
+    }
+
+    /// The pinned page shows the writing's pictures, and lets go of a
+    /// writing that has gone, whose files have somewhere to move.
+    @MainActor
+    func testAPinnedWritingHoldsItsFilesWhileItIsShown() async throws {
+        func wait(_ what: String, for condition: () -> Bool) async throws {
+            let deadline = Date().addingTimeInterval(10)
+            while !condition(), Date() < deadline { try await Task.sleep(for: .milliseconds(50)) }
+            XCTAssertTrue(condition(), what)
+        }
+        let database = try UserModulesFixture.empty(in: self)
+        try database.saveModule(Module(id: "journal", type: .devotional, name: "Journal",
+                                       filePath: "journal.lamp", isEditable: true))
+        let manager = ModuleSyncManager(database: database)
+        await manager.initialConflictLoad?.value
+        let id = "pinned-\(UUID().uuidString)"
+        let row = DevotionalEntry(id: id, moduleId: "journal", title: "Pinned", content: "Words", lastModified: 42)
+        try database.write { try row.insert($0) }
+        let suite = TemporaryDefaults()
+        defer { withExtendedLifetime(suite) {} }
+        let pane = PhoneStudyPane(defaults: suite.defaults, aiEnabled: false)
+        let item = try XCTUnwrap(row.toDevotional()).writingPin(moduleID: "journal")
+        pane.apply(.pin(item))
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: UIScreen.main.bounds)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 600)
+        func show() {
+            window.rootViewController = UIHostingController(rootView: PhonePinnedWriting(
+                item: item, pane: pane, text: .current, translationID: "KJV",
+                store: WritingStore(database: database, manager: manager)
+            ))
+            window.makeKeyAndVisible()
+        }
+        defer { window.isHidden = true }
+        show()
+        try await wait("The pinned writing was never held") { OpenFiles.writings.contains(id) }
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertTrue(OpenFiles.writings.contains(id), "Shown, and no longer held")
+        window.rootViewController = nil
+        try await wait("The closed pin is still held") { !OpenFiles.writings.contains(id) }
+        show()
+        try await wait("The pinned writing was never held") { OpenFiles.writings.contains(id) }
+        try database.write { _ = try DevotionalEntry.deleteOne($0, key: id) }
+        NotificationCenter.default.post(name: .writingsDidChange, object: nil)
+        try await wait("A writing that has gone is still held") { !OpenFiles.writings.contains(id) }
     }
 
     /// A commentary link from outside the app, handed to the deep-link

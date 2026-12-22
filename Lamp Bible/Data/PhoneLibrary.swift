@@ -21,6 +21,10 @@ final class PhoneLibrary: Sendable {
     /// Ask for this at each use: a sync claim changes it while the app runs.
     var library: LampLibrary { syncClaimed.withLock { $0 } ? movesWritingFiles : keepsWritingFiles }
 
+    /// For a recovery while something else still shows the writing's files.
+    /// Core keeps the move for a pass after they are let go.
+    var libraryKeepingWritingFiles: LampLibrary { keepsWritingFiles }
+
     /// `ModuleDatabase` says so as it takes, loads or loses the claim.
     func setSyncClaimed(_ claimed: Bool) { syncClaimed.withLock { $0 = claimed } }
 

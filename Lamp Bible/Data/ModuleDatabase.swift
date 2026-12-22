@@ -548,9 +548,9 @@ class ModuleDatabase {
 
     /// Diagnostics use the pass's queries on their own queue. Never create,
     /// migrate or recover a database just to inspect it.
-    init(readOnlyAt url: URL) throws {
+    init(readOnlyAt url: URL, phone: PhoneLibrary? = nil) throws {
         fileURL = url
-        phone = Self.phoneLibrary(for: url)
+        self.phone = phone ?? Self.phoneLibrary(for: url)
         readOnly = true
         isAppDatabase = false
         repairDefaults = nil
@@ -683,7 +683,9 @@ class ModuleDatabase {
             $0.claims = claims
             $0.syncClaimed = syncClaimed
             $0.resolvedRoots = nil
-            phone.setSyncClaimed(syncClaimed)
+            // A diagnostic shares the app's library, and what it read can be
+            // from before a claim the app has made since.
+            if !readOnly { phone.setSyncClaimed(syncClaimed) }
         }
         // Connection-local guards also cover raw SQL, cascades and GRDB
         // saves. Check the durable claim inside the writer's transaction,

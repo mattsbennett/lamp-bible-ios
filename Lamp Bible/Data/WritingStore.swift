@@ -377,6 +377,19 @@ struct WritingStore {
         return ordered
     }
 
+    /// One module's writings, with a hold on their files taken before the
+    /// rows were read, for an export that goes on to copy them.
+    @concurrent nonisolated func allHeld(moduleId: String) async throws -> (rows: [DevotionalEntry], files: OpenFiles.Hold) {
+        var ids: Set<String> = []
+        while true {
+            let files = OpenFiles.Hold(writings: ids)
+            let rows = try await all(moduleId: moduleId)
+            let read = Set(rows.map(\.id))
+            if read.isSubset(of: ids) { return (rows, files) }
+            ids.formUnion(read)
+        }
+    }
+
     @concurrent nonisolated func usedCategories() async throws -> [String] {
         let categories: [String]
         if usesLibrary {
@@ -500,6 +513,7 @@ struct WritingStore {
     @concurrent nonisolated func recover(
         _ draft: Devotional, moduleId: String, over base: Int?, openedAfter deletions: Int,
         after error: Error, stopped: @MainActor @Sendable (StopReason) async -> Void = { _ in },
+        isHeldElsewhere: @MainActor @Sendable (String) -> Bool = { _ in false },
         reserving reserve: @Sendable (String) async -> Bool
     ) async throws -> LampWritingRecovery? {
         let missing = Self.libraryID(moduleId)
@@ -536,6 +550,7 @@ struct WritingStore {
                 return nil
             }
             let writing = try prepared(draft, moduleId: moduleId, editor: true)
+            let library = await isHeldElsewhere(draft.id) ? database.phone.libraryKeepingWritingFiles : library
             return try await library.recoverWriting(writing, savedAt: base.map(Self.revision), reserving: reserve)
         }
         if result != nil { await manager.scheduleLibraryPass() }
