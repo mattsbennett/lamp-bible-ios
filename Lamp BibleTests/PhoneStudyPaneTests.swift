@@ -228,6 +228,18 @@ final class PhoneStudyPaneTests: XCTestCase {
         }
     }
 
+    func testPaneOpensTheDisplayedLexiconAndFollowsTheReadersTranslation() {
+        let lookup = PhoneWordLookup.strongs("G26")
+        let target = lookup.forPane(page: 1, in: ["first", "strongs"])
+        XCTAssertNil(target.sourceTranslationID)
+        XCTAssertEqual(target.initialPage(in: ["other", "first", "strongs"]), 2)
+        XCTAssertNil(target.initialPage(in: ["first"]))
+        XCTAssertEqual(target.view(translationID: "BSB", inPane: true).translationId, "BSB")
+        XCTAssertEqual(target.view(translationID: "KJV", inPane: true).translationId, "KJV")
+        let exact = lookup.forPane(page: 0, in: ["user-é"])
+        XCTAssertEqual(exact.initialPage(in: ["user-e\u{301}", "user-é"]), 1)
+    }
+
     func testOpenInToolPaneRevealsTheReaderAndKeepsTheWholeLookup() {
         let pane = PhoneStudyPane(defaults: defaults, aiEnabled: true)
         pane.apply(.pin(greek))
@@ -239,7 +251,7 @@ final class PhoneStudyPaneTests: XCTestCase {
         XCTAssertTrue(route.canOpenInPane(lookup))
         lookup.lexicon = "strongs"
         lookup.query = "god*"
-        lookup.initialLexicon = "strongs"
+        lookup = lookup.forPane(page: 0, in: ["strongs"])
         var dismissed = false
         route.openInPane(lookup, leaving: StudySheetExit {
             XCTAssertTrue(pane.study.isChatOpen)
@@ -279,6 +291,22 @@ final class PhoneStudyPaneTests: XCTestCase {
         XCTAssertTrue(pane.study.backSteps.isEmpty)
         pane.mode = .pinned
         XCTAssertEqual(pane.study.showing, .pinned(greek))
+    }
+
+    func testSearchCommentaryLexiconOpensTheVerseInTheReader() {
+        var left = false
+        var opened: Int?
+        let reader = ReaderDestination(translationID: "BSB") { verse in
+            XCTAssertTrue(left)
+            opened = verse
+        }
+        let sheet = CommentaryEntrySheet(moduleId: "test", entryId: "note", verseId: nil,
+                                         translationId: "KJV", reader: reader)
+        let lookup = sheet.lexicon(for: "G26", leaving: StudySheetExit { left = true })
+        XCTAssertEqual(lookup.translationId, "KJV")
+        XCTAssertEqual(lookup.readerTranslationId, "BSB")
+        lookup.onNavigateToVerse?(1_001_001)
+        XCTAssertEqual(opened, 1_001_001)
     }
 
     func testCommentaryLookupKeepsBothTranslationsForAnalysis() {

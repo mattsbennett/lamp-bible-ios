@@ -20,6 +20,17 @@ struct PhoneWordLookup: Identifiable {
              sourceTranslationID: translationID)
     }
 
+    func forPane(page: Int, in keys: [String]) -> Self {
+        var target = self
+        if keys.indices.contains(page) { target.initialLexicon = keys[page] }
+        return target
+    }
+
+    func initialPage(in keys: [String]) -> Int? {
+        guard let initialLexicon else { return nil }
+        return keys.firstIndex { LampExactID.same($0, initialLexicon) }
+    }
+
     @MainActor
     func view(translationID: String, inPane: Bool = false, navigate: ((Int) -> Void)? = nil) -> LexiconSheetView {
         LexiconSheetView(lookup: self, translationId: sourceTranslationID ?? translationID,

@@ -5738,7 +5738,36 @@ extension UserModulesFixture {
     }
 }
 
+final class ModuleSettingsTests: XCTestCase {
+    func testHiddenListSwipeCannotOverwriteASync() throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let user = store.userDatabase
+        for field in [\UserSettings.hiddenTranslations, \.hiddenGreekLexicons, \.hiddenHebrewLexicons] {
+            try user.updateSettings { $0[keyPath: field] = "first,synced" }
+            try ModuleSettingsView.saveHiddenList(field, displayed: "first", value: "", in: user)
+            XCTAssertEqual(user.getSettings()[keyPath: field], "first,synced")
+            try ModuleSettingsView.saveHiddenList(field, displayed: "first,synced", value: "synced", in: user)
+            XCTAssertEqual(user.getSettings()[keyPath: field], "synced")
+        }
+    }
+}
+
 final class BackendJournalTests: XCTestCase {
+    func testOpeningSettingsLeavesAHealthyProviderAlone() async throws {
+        let store = try UserModulesFixture.empty(in: self)
+        let user = store.userDatabase
+        try user.saveSyncSettings(.default)
+        let coordinator = await SyncCoordinator(database: store, userDatabase: user)
+        await coordinator.launchTask?.value
+        let original = await coordinator.settings
+        var changed = original
+        changed.webdavUsername = "unloaded"
+        try user.saveSyncSettings(changed)
+        await coordinator.prepareForSettings()
+        let current = await coordinator.settings
+        XCTAssertEqual(current.webdavUsername, original.webdavUsername)
+    }
+
     func testLegacyMarkerIsCarriedAndRestoredOnce() async throws {
         try await checkRecovery(both: false)
     }
@@ -5795,7 +5824,7 @@ final class BackendJournalTests: XCTestCase {
         // The settings write rolled back along with the refused retirement.
         XCTAssertEqual(user.getSyncSettings()?.backend, SyncBackend.none)
         try await faults.write { try $0.execute(sql: "DROP TRIGGER refuse_clear") }
-        await coordinator.reloadSettings()
+        await coordinator.prepareForSettings()
         XCTAssertEqual(user.getSyncSettings()?.webdavUsername, "previous")
         XCTAssertNil(try user.pendingBackendTransition())
     }

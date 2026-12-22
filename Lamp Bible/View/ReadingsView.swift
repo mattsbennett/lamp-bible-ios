@@ -23,7 +23,20 @@ struct ReadingsView: View {
     let userSettings: UserSettings
     @Binding var completed: Set<LampExactID>
     @Binding var readerCount: Int
-    let externalApp: ExternalBibleApp?
+    let installedApps: Set<ExternalBibleApp>?
+    private var externalApp: ExternalBibleApp? {
+        installedApps?.first { $0.name == userSettings.planExternalBible }
+    }
+
+    static func appAtTap(
+        named name: String?, installed: Set<ExternalBibleApp>?,
+        isInstalled: @MainActor (ExternalBibleApp) -> Bool = { $0.isInstalled }
+    ) -> ExternalBibleApp? {
+        if let installed { return installed.first { $0.name == name } }
+        guard let app = externalBibleApps.first(where: { $0.application != nil && $0.name == name }),
+              isInstalled(app) else { return nil }
+        return app
+    }
     let upNext: [Int: PreviewVerse]
     /// The day card folded to a band, for those who go straight to the
     /// readings below it: kept on this device, for every plan.
@@ -475,21 +488,18 @@ struct ReadingsView: View {
                 label()
             }
             .buttonStyle(.plain)
-        } else if let app = externalApp {
-            Button {
-                openExternally(reading, in: app)
-            } label: {
-                label()
-            }
-            .buttonStyle(.plain)
-            .accessibilityHint("Opens in \(app.name)")
         } else {
             Button {
-                toggleRead(reading)
+                if let app = Self.appAtTap(named: userSettings.planExternalBible, installed: installedApps) {
+                    openExternally(reading, in: app)
+                } else {
+                    toggleRead(reading)
+                }
             } label: {
                 label()
             }
             .buttonStyle(.plain)
+            .accessibilityHint(externalApp.map { Text("Opens in \($0.name)") } ?? Text(""))
         }
     }
 

@@ -6,6 +6,95 @@ import LampModuleKit
 
 @MainActor
 final class AppNavigatorTests: XCTestCase {
+    func testOnlyAnUnknownInstallationNeedsCheckingAtTheTap() throws {
+        let app = try XCTUnwrap(externalBibleApps.first { $0.application != nil })
+        var probes: [ExternalBibleApp] = []
+        func atTap(_ installed: Set<ExternalBibleApp>?, name: String?, available: Bool) -> ExternalBibleApp? {
+            ReadingsView.appAtTap(named: name, installed: installed) {
+                probes.append($0)
+                return available
+            }
+        }
+        XCTAssertEqual(atTap(nil, name: app.name, available: true), app)
+        XCTAssertNil(atTap(nil, name: app.name, available: false))
+        XCTAssertNil(atTap(nil, name: nil, available: true))
+        XCTAssertNil(atTap(nil, name: "None", available: true))
+        XCTAssertNil(atTap([], name: app.name, available: true))
+        XCTAssertEqual(atTap([app], name: app.name, available: false), app)
+        XCTAssertEqual(probes, [app, app])
+    }
+
+    func testProviderSwitchWaitsForTheCurrentSettings() {
+        let settings = SyncSettings(backend: .webdav, webdavURL: "https://fixture.invalid", webdavUsername: "first")
+        let displayed = SettingsView.Provider(settings)
+        XCTAssertFalse(displayed.canSwitch(loaded: nil, pending: nil))
+        XCTAssertTrue(displayed.canSwitch(loaded: displayed, pending: nil))
+        XCTAssertFalse(displayed.canSwitch(loaded: displayed, pending: .icloudDrive))
+        var changed = settings
+        changed.webdavUsername = "second"
+        XCTAssertFalse(SettingsView.Provider(changed).canSwitch(loaded: displayed, pending: nil))
+        changed = settings
+        changed.backend = .none
+        XCTAssertFalse(SettingsView.Provider(changed).canSwitch(loaded: displayed, pending: nil))
+    }
+
+    @available(iOS 26, *)
+    func testTabMountReleasesThePictureOnRefreshOrBarRemoval() {
+        final class Window: UIWindow {
+            let picture = UIView()
+            override func resizableSnapshotView(from rect: CGRect, afterScreenUpdates: Bool,
+                                                withCapInsets: UIEdgeInsets) -> UIView? { picture }
+        }
+        let window = Window(frame: CGRect(x: 0, y: 0, width: 400, height: 800))
+        let controls = PlanBarControls()
+        controls.frame = CGRect(x: 0, y: 720, width: 400, height: 80)
+        window.addSubview(controls)
+        let mount = TabMount()
+        controls.attach(to: mount)
+        defer { mount.cancel() }
+        let navigator = AppNavigator()
+        mount.select(.today, in: navigator)
+        XCTAssertNil(window.picture.superview)
+        mount.select(.settings, in: navigator)
+        XCTAssertTrue(window.picture.superview === window)
+        mount.didMount(.today)
+        mount.refresh()
+        XCTAssertTrue(window.picture.superview === window)
+        mount.didMount(.settings)
+        XCTAssertTrue(window.picture.superview === window)
+        mount.refresh()
+        XCTAssertNil(window.picture.superview)
+        mount.select(.today, in: navigator)
+        XCTAssertTrue(window.picture.superview === window)
+        controls.removeFromSuperview()
+        XCTAssertNil(window.picture.superview)
+    }
+
+    @available(iOS 26, *)
+    func testBarCentersAndMirrorsAllFiveSlots() throws {
+        let controls = PlanBarControls()
+        for width: CGFloat in [320, 402, 834, 1366] {
+            controls.frame = CGRect(x: 0, y: 0, width: width, height: controls.fittingHeight(width))
+            for direction in [UISemanticContentAttribute.forceLeftToRight, .forceRightToLeft] {
+                controls.semanticContentAttribute = direction
+                controls.setNeedsLayout()
+                controls.layoutIfNeeded()
+                let buttons = try XCTUnwrap(controls.accessibilityElements as? [UIButton])
+                XCTAssertEqual(buttons.count, 5)
+                XCTAssertEqual(controls.bar.frame.midX, width / 2, accuracy: 0.5)
+                XCTAssertEqual(controls.bar.frame.width, min(440, width))
+                let physical = buttons.sorted { $0.center.x < $1.center.x }
+                let expected = PlanBarItem.allCases.map(\.identifier)
+                XCTAssertEqual(physical.compactMap(\.accessibilityIdentifier),
+                               direction == .forceRightToLeft ? Array(expected.reversed()) : expected)
+                for button in buttons {
+                    XCTAssertTrue(controls.bar.frame.contains(button.center))
+                    XCTAssertTrue(controls.hitTest(button.center, with: nil) === button)
+                }
+            }
+        }
+    }
+
     func testPlanBarActionsNeverBecomeTabs() {
         XCTAssertEqual(PlanBarItem.allCases.map(\.tab), [.today, nil, nil, nil, .settings])
         XCTAssertEqual(PlanBarItem.allCases.map(\.identifier),
@@ -35,6 +124,7 @@ final class AppNavigatorTests: XCTestCase {
         let buttons = try XCTUnwrap(controls.accessibilityElements as? [UIButton])
         XCTAssertEqual(buttons.count, 5)
         XCTAssertTrue(controls.bar.accessibilityElementsHidden)
+        XCTAssertTrue(controls.interactions.contains { $0 is UILargeContentViewerInteraction })
         var fired: [PlanBarItem] = []
         controls.activate = { fired.append($0) }
         for tab in [PlanBarItem.today, .settings] {
@@ -42,6 +132,10 @@ final class AppNavigatorTests: XCTestCase {
             for (item, button) in zip(PlanBarItem.allCases, buttons) {
                 XCTAssertEqual(button.accessibilityIdentifier, item.identifier)
                 XCTAssertEqual(button.accessibilityLabel, item.title)
+                XCTAssertTrue(button.showsLargeContentViewer)
+                XCTAssertEqual(button.largeContentTitle, item.title)
+                XCTAssertNotNil(button.largeContentImage)
+                XCTAssertTrue(button.scalesLargeContentImage)
                 XCTAssertEqual(button.accessibilityUserInputLabels, [item.title])
                 XCTAssertTrue(button.isAccessibilityElement)
                 XCTAssertTrue(button.accessibilityTraits.contains(.button))

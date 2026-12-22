@@ -35,44 +35,114 @@ final class Lamp_BibleUITests: XCTestCase {
         XCTAssertEqual(app.buttons.matching(NSPredicate(format: "label == 'Library'")).count, 1)
     }
 
+    private struct DrawnTitle {
+        let center: CGPoint
+        let selected: Bool
+    }
+
+    /// Find the line of five labels between the taller symbols and the home
+    /// indicator. The labels' ink supplies both coordinates of each tap.
+    private static func drawnTitles(in crop: CGImage, scale: CGFloat) throws -> [DrawnTitle] {
+        let width = crop.width, height = crop.height
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8,
+            bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.draw(crop, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let bytes = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self)
+        defer { withExtendedLifetime(context) {} }
+        let darkBackground = bytes[1] < 128
+        var ink = [(x: Int, red: Bool)]()
+        var top = 0
+        for y in 0...height {
+            let before = ink.count
+            if y < height {
+                for x in 0..<width {
+                    let i = (y * width + x) * 4
+                    let (r, g, b) = (Int(bytes[i]), Int(bytes[i + 1]), Int(bytes[i + 2]))
+                    let red = r > 150 && r - g > 80 && r - b > 80
+                    let label = darkBackground ? min(r, g, b) > 170 : max(r, g, b) < 90
+                    if red || label { ink.append((x, red)) }
+                }
+            }
+            if ink.count > before {
+                if before == 0 { top = y }
+                continue
+            }
+            guard !ink.isEmpty else { continue }
+            defer { ink.removeAll(keepingCapacity: true) }
+            guard (5...15).contains(CGFloat(y - top) / scale) else { continue }
+            ink.sort { $0.x < $1.x }
+            var titles: [DrawnTitle] = []
+            var start = 0
+            for i in 1...ink.count where i == ink.count || CGFloat(ink[i].x - ink[i - 1].x) > 5 * scale {
+                let left = ink[start].x, right = ink[i - 1].x
+                if CGFloat(right - left) > 12 * scale {
+                    let red = ink[start..<i].filter(\.red).count
+                    let center = CGPoint(x: CGFloat(left + right) / (2 * scale), y: CGFloat(top + y) / (2 * scale))
+                    titles.append(DrawnTitle(center: center, selected: red * 2 > i - start))
+                }
+                start = i
+            }
+            if titles.count == 5 { return titles }
+        }
+        return []
+    }
+
     /// UIKit draws the bar, and its accessibility state is Lamp's own, so
     /// only the pixels show a title left out or a lens left on an action.
     @MainActor func testTheBarDrawsEveryTitleAndKeepsItsLensOnTheTab() throws {
+        try checkTheBar(launchOnToday())
+    }
+
+    @MainActor func testTheBarMatchesItsTitlesAcrossAWideIPad() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "The phone stays in portrait")
+        XCUIDevice.shared.orientation = .landscapeLeft
+        defer { XCUIDevice.shared.orientation = .portrait }
         let app = launchOnToday()
+        XCTAssertGreaterThan(app.frame.width, app.frame.height)
+        try checkTheBar(app)
+    }
+
+    @MainActor private func checkTheBar(_ app: XCUIApplication) throws {
         let titles = ["Today", "Read", "Library", "Search", "Settings"]
         func bar(_ title: String) -> XCUIElement { app.buttons["lamp.bar.\(title)"] }
-        func drawnSelection() throws -> [String: Bool?] {
-            let shot = XCUIScreen.main.screenshot().image
-            let image = try XCTUnwrap(shot.cgImage)
-            return try Dictionary(uniqueKeysWithValues: titles.map { title in
-                // The title's line, a few points above the home indicator.
-                let strip = CGRect(x: bar(title).frame.midX - 16, y: shot.size.height - 45, width: 32, height: 14)
-                    .applying(CGAffineTransform(scaleX: shot.scale, y: shot.scale)).integral
-                let crop = try XCTUnwrap(image.cropping(to: strip))
-                var bytes = [UInt8](repeating: 0, count: crop.width * crop.height * 4)
-                let context = try XCTUnwrap(CGContext(
-                    data: &bytes, width: crop.width, height: crop.height, bitsPerComponent: 8,
-                    bytesPerRow: crop.width * 4, space: CGColorSpaceCreateDeviceRGB(),
-                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
-                context.draw(crop, in: CGRect(x: 0, y: 0, width: crop.width, height: crop.height))
-                var dark = 0, red = 0
-                for i in stride(from: 0, to: bytes.count, by: 4) {
-                    let (r, g, b) = (Int(bytes[i]), Int(bytes[i + 1]), Int(bytes[i + 2]))
-                    if r < 90, g < 90, b < 90 { dark += 1 }
-                    if r > 150, r - g > 80, r - b > 80 { red += 1 }
-                }
-                return (title, max(dark, red) < 20 ? nil : red > dark)
-            })
+        func drawn() throws -> [String: DrawnTitle] {
+            let today = bar("Today").frame, settings = bar("Settings").frame
+            let region = today.union(settings)
+            let screen = XCUIScreen.main.screenshot().image
+            // A rotated screen's pixels are still in portrait order.
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = screen.scale
+            let shot = UIGraphicsImageRenderer(size: screen.size, format: format).image { _ in screen.draw(at: .zero) }
+            let rect = region.applying(CGAffineTransform(scaleX: shot.scale, y: shot.scale)).integral
+            let crop = try XCTUnwrap(shot.cgImage?.cropping(to: rect))
+            let labels = try Self.drawnTitles(in: crop, scale: shot.scale).map { label in
+                DrawnTitle(center: CGPoint(x: rect.minX / shot.scale + label.center.x,
+                                           y: rect.minY / shot.scale + label.center.y),
+                           selected: label.selected)
+            }
+            let order = today.midX < settings.midX ? titles : Array(titles.reversed())
+            return Dictionary(uniqueKeysWithValues: zip(order, labels))
+        }
+        func tapTitle(_ title: String) throws {
+            let label = try XCTUnwrap(drawn()[title])
+            let point = CGVector(dx: label.center.x - app.frame.minX, dy: label.center.y - app.frame.minY)
+            app.coordinate(withNormalizedOffset: .zero).withOffset(point).tap()
         }
         func check(_ selected: String, _ when: String, line: UInt = #line) throws {
-            _ = bar(selected).wait(for: \.isHittable, toEqual: true, timeout: 10)
-            let expected = Dictionary(uniqueKeysWithValues: titles.map { ($0, Optional($0 == selected)) })
-            let settled = expectation(for: NSPredicate { _, _ in (try? drawnSelection()) == expected },
+            XCTAssertTrue(bar(selected).wait(for: \.isHittable, toEqual: true, timeout: 10), line: line)
+            let expected = Dictionary(uniqueKeysWithValues: titles.map { ($0, $0 == selected) })
+            let settled = expectation(for: NSPredicate { _, _ in (try? drawn().mapValues(\.selected)) == expected },
                                       evaluatedWith: nil)
             let result = XCTWaiter.wait(for: [settled], timeout: 10)
             keepScreenshot("bar-\(when)")
-            let drawn = try drawnSelection()
-            XCTAssertEqual(result, .completed, "\(when): \(drawn)", line: line)
+            let labels = try drawn()
+            XCTAssertEqual(result, .completed, "\(when): \(labels)", line: line)
+            for title in titles {
+                let label = try XCTUnwrap(labels[title])
+                XCTAssertTrue(bar(title).frame.contains(label.center), title, line: line)
+            }
         }
 
         XCTAssertTrue(bar("Today").waitForExistence(timeout: 20))
@@ -81,10 +151,20 @@ final class Lamp_BibleUITests: XCTestCase {
         XCTAssertTrue(app.navigationBars["Library"].waitForExistence(timeout: 10))
         app.buttons["Close"].firstMatch.tap()
         try check("Today", "library")
-        bar("Settings").tap()
+        try tapTitle("Settings")
+        XCTAssertTrue(app.buttons["Manager"].waitForExistence(timeout: 10))
         try check("Settings", "settings")
-        bar("Today").tap()
+        try tapTitle("Today")
+        XCTAssertTrue(app.buttons["Reading Plan"].waitForExistence(timeout: 10))
         try check("Today", "today")
+        try tapTitle("Read")
+        XCTAssertTrue(readerTitle(containing: "Genesis 1", in: app).waitForExistence(timeout: 10))
+        let back = app.buttons["lamp.header.back"].firstMatch
+        XCTAssertTrue(back.waitForExistence(timeout: 10))
+        XCTAssertEqual(back.label, "Back to Today")
+        XCTAssertFalse(bar("Read").exists)
+        back.tap()
+        try check("Today", "read")
         let center = CGVector(dx: 0.5, dy: 0.5)
         bar("Today").coordinate(withNormalizedOffset: center).press(
             forDuration: 0.15, thenDragTo: bar("Library").coordinate(withNormalizedOffset: center),
@@ -630,6 +710,35 @@ final class Lamp_BibleUITests: XCTestCase {
     #endif
 
     #if DEBUG && targetEnvironment(simulator)
+    @MainActor func testSettingsModuleSelectionCountStaysBesideDelete() {
+        let study = StudyReaderUI()
+        let app = study.app
+        app.launchArguments += ["-lamp-study-today", "-library.showUpgradeNote", "NO"]
+        study.launch()
+        study.tap("lamp.bar.Settings")
+        study.tap("Manager")
+        study.tap("Source")
+        study.tap("Yours")
+        let places = NSPredicate(format: "label CONTAINS %@", "Places in Genesis")
+        XCTAssertTrue(app.descendants(matching: .any).matching(places).firstMatch.waitForExistence(timeout: 15))
+        study.tap("More")
+        study.tap("Select")
+        let row = app.buttons.matching(places).firstMatch
+        XCTAssertTrue(row.wait(for: \.isHittable, toEqual: true, timeout: 10))
+        row.tap()
+        let count = app.staticTexts["1 Selected"].firstMatch
+        XCTAssertTrue(count.waitForExistence(timeout: 10))
+        study.tap("Source")
+        study.tap("All")
+        app.swipeUp()
+        XCTAssertFalse(app.staticTexts["lamp.header.title"].firstMatch.isHittable)
+        let delete = app.buttons["Delete"].firstMatch
+        XCTAssertTrue(delete.isHittable)
+        XCTAssertTrue(count.isHittable)
+        XCTAssertEqual(count.frame.midY, delete.frame.midY, accuracy: 10)
+        keepScreenshot("modules-selection")
+    }
+
     @MainActor func testRefinementsNativeBar() {
         let study = StudyReaderUI()
         let app = study.app

@@ -503,6 +503,18 @@ class SyncCoordinator: ObservableObject {
         }
     }
 
+    /// A failed launch can leave the previous choice visible without a
+    /// usable provider. A healthy provider needs no work on opening Settings.
+    func prepareForSettings() async {
+        await launchTask?.value
+        guard !Task.isCancelled, backendRecoveryError != nil, !backendTransitionInProgress else { return }
+        do {
+            try await withRecoveredProvider()
+        } catch {
+            print("[SyncCoordinator] Backend recovery pending: \(error)")
+        }
+    }
+
     /// Reload settings saved elsewhere, including before coordinator startup.
     func reloadSettings() async {
         await launchTask?.value

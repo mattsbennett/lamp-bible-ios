@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import Combine
 import GRDB
 import LampCore
 import struct LampModuleKit.LampExactID
@@ -3978,11 +3979,7 @@ struct LexiconSheetView: View {
                             ToolbarItem(placement: .topBarTrailing) {
                                 Menu {
                                     Button("Open in Tool Pane", systemImage: "rectangle.split.1x2") {
-                                        var target = lookup
-                                        target.sourceTranslationID = translationId
-                                        if loader.cachedLexicons.indices.contains(currentPage) {
-                                            target.initialLexicon = loader.cachedLexicons[currentPage]
-                                        }
+                                        let target = lookup.forPane(page: currentPage, in: loader.cachedLexicons)
                                         readerLexicon.openInPane(target, leaving: StudySheetExit {
                                             dismiss()
                                             leaveStudySheet?.dismiss()
@@ -4103,9 +4100,8 @@ struct LexiconSheetView: View {
                     lexiconsOnly: inPane
                 )
             }
-            .onChange(of: loader.cachedLexicons) { _, keys in
-                guard let initial = lookup.initialLexicon,
-                      let index = keys.firstIndex(where: { LampExactID.same($0, initial) }) else { return }
+            .onReceive(loader.$cachedLexicons.dropFirst()) { keys in
+                guard let index = lookup.initialPage(in: keys) else { return }
                 currentPage = index
                 settledPage = index
             }

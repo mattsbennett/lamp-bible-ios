@@ -3650,6 +3650,14 @@ struct CommentaryEntrySheet: View {
         readerLexicon.open(.strongs(key, translationID: translationId), leaving: leaveStudySheet) { strongsKey = key }
     }
 
+    func lexicon(for key: String, leaving commentary: StudySheetExit) -> LexiconSheetView {
+        PhoneWordLookup.strongs(key, translationID: translationId)
+            .view(translationID: reader.translationID) { verse in
+                commentary.dismiss()
+                reader.open(verse)
+            }
+    }
+
     @State private var footnoteItem: CommentaryFootnote? = nil
 
     private let scrollCoordinateSpaceName = "commentaryScroll"
@@ -3852,7 +3860,10 @@ struct CommentaryEntrySheet: View {
         }
         // Strong's lexicon sheet
         .sheet(item: $strongsKey) { key in
-            PhoneWordLookup.strongs(key, translationID: translationId).view(translationID: reader.translationID)
+            lexicon(for: key, leaving: StudySheetExit {
+                strongsKey = nil
+                dismiss()
+            })
                 .presentationDetents([.fraction(0.4), .medium, .large])
                 .presentationDragIndicator(.visible)
                 .presentationContentInteraction(.scrolls)

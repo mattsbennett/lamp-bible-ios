@@ -25,14 +25,30 @@ struct ModuleSettingsView: View {
     @State private var loadGeneration = 0
 
     // Binding helpers that persist to database
-    private var hiddenTranslations: Binding<String> {
-        Binding(
-            get: { userSettings.hiddenTranslations },
-            set: { newValue in
-                userSettings.hiddenTranslations = newValue
-                try? UserDatabase.shared.updateSettings { $0.hiddenTranslations = newValue }
+    private func hiddenList(_ field: WritableKeyPath<UserSettings, String> & Sendable) -> Binding<String> {
+        let displayed = userSettings[keyPath: field]
+        return Binding(
+            get: { displayed },
+            set: { value in
+                Task {
+                    await Task.detached {
+                        try? Self.saveHiddenList(field, displayed: displayed, value: value, in: .shared)
+                    }.value
+                    loadGeneration &+= 1
+                }
             }
         )
+    }
+
+    /// A swipe is valid for the list it was offered on. A sync might have
+    /// changed even which item is the last visible one before the write.
+    nonisolated static func saveHiddenList(
+        _ field: WritableKeyPath<UserSettings, String>, displayed: String, value: String, in database: UserDatabase
+    ) throws {
+        try database.updateSettingsIfChanged { settings in
+            guard settings[keyPath: field].utf8.elementsEqual(displayed.utf8) else { return }
+            settings[keyPath: field] = value
+        }
     }
 
     private var showStrongsHints: Binding<Bool> {
@@ -79,26 +95,6 @@ struct ModuleSettingsView: View {
         )
     }
 
-    private var hiddenGreekLexicons: Binding<String> {
-        Binding(
-            get: { userSettings.hiddenGreekLexicons },
-            set: { newValue in
-                userSettings.hiddenGreekLexicons = newValue
-                try? UserDatabase.shared.updateSettings { $0.hiddenGreekLexicons = newValue }
-            }
-        )
-    }
-
-    private var hiddenHebrewLexicons: Binding<String> {
-        Binding(
-            get: { userSettings.hiddenHebrewLexicons },
-            set: { newValue in
-                userSettings.hiddenHebrewLexicons = newValue
-                try? UserDatabase.shared.updateSettings { $0.hiddenHebrewLexicons = newValue }
-            }
-        )
-    }
-
     var body: some View {
         Form {
             SettingsPageTitle("Translations & Lexicons")
@@ -107,7 +103,7 @@ struct ModuleSettingsView: View {
                 TranslationList(
                     translations: translations,
                     userSettings: $userSettings,
-                    hiddenString: hiddenTranslations,
+                    hiddenString: hiddenList(\.hiddenTranslations),
                     onSetDefault: { translationId in
                         setDefaultTranslation(translationId)
                     }
@@ -122,7 +118,7 @@ struct ModuleSettingsView: View {
             if commentaryLoadFailed || !commentarySeries.isEmpty {
                 Section {
                     if commentaryLoadFailed {
-                        Button("Retry Loading Commentaries") { Task { await loadModules() } }
+                        Button("Retry Loading Commentaries") { loadGeneration &+= 1 }
                     }
                     if !commentarySeries.isEmpty {
                         Picker("Default Commentary", selection: defaultCommentarySeries) {
@@ -155,7 +151,7 @@ struct ModuleSettingsView: View {
                 LexiconOrderListWithHiding(
                     allLexicons: greekLexicons,
                     orderString: greekLexiconOrder,
-                    hiddenString: hiddenGreekLexicons
+                    hiddenString: hiddenList(\.hiddenGreekLexicons)
                 )
             } header: {
                 Text("Greek Lexicons")
@@ -167,7 +163,7 @@ struct ModuleSettingsView: View {
                 LexiconOrderListWithHiding(
                     allLexicons: hebrewLexicons,
                     orderString: hebrewLexiconOrder,
-                    hiddenString: hiddenHebrewLexicons
+                    hiddenString: hiddenList(\.hiddenHebrewLexicons)
                 )
             } header: {
                 Text("Hebrew Lexicons")
@@ -176,21 +172,22 @@ struct ModuleSettingsView: View {
             }
         }
         .settingsPage { EmptyView() }
-        .task { await loadModules() }
+        .task(id: loadGeneration) { await loadModules() }
         .onReceive(NotificationCenter.default.publisher(for: .libraryModulesDidChange)) { notification in
             if !LibraryModulesChange.types(in: notification).isDisjoint(with: [.commentary, .dictionary]) {
-                Task { await loadModules() }
+                loadGeneration &+= 1
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .translationsDidChange)) { _ in
-            Task { await loadModules() }
+            loadGeneration &+= 1
         }
         .onReceive(NotificationCenter.default.publisher(for: .userDatabaseDidChange)) { _ in
-            Task { await loadModules() }
+            loadGeneration &+= 1
         }
     }
 
     private struct ListedModules {
+        let settings: UserSettings
         let translations: [TranslationModule]
         let greek: [(key: String, name: String)]
         let hebrew: [(key: String, name: String)]
@@ -198,17 +195,18 @@ struct ModuleSettingsView: View {
     }
 
     private func loadModules() async {
-        loadGeneration &+= 1
         let generation = loadGeneration
         let listed = await Task.detached(priority: .userInitiated) {
             ListedModules(
+                settings: UserDatabase.shared.getSettings(),
                 translations: (try? TranslationDatabase.shared.getAllTranslations()) ?? [],
                 greek: Self.lexicons(in: "greek"),
                 hebrew: Self.lexicons(in: "hebrew"),
                 commentaries: await ToolPanelView.commentarySeriesList(bundled: .shared, user: .shared)
             )
         }.value
-        guard generation == loadGeneration else { return }
+        guard !Task.isCancelled, generation == loadGeneration else { return }
+        userSettings = listed.settings
         translations = listed.translations
         greekLexicons = listed.greek
         hebrewLexicons = listed.hebrew

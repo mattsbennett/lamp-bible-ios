@@ -61,6 +61,23 @@ extension View {
 }
 
 struct SettingsView: View {
+    /// Sync timestamps change independently of the provider being edited.
+    struct Provider: Equatable {
+        let backend: SyncBackend
+        let url: String
+        let username: String
+
+        init(_ settings: SyncSettings) {
+            backend = settings.backend
+            url = settings.webdavURL ?? ""
+            username = settings.webdavUsername ?? ""
+        }
+
+        func canSwitch(loaded: Self?, pending: SyncBackend?) -> Bool {
+            loaded == self && pending == nil
+        }
+    }
+
     /// "1.2.0 (1)": the marketing version and the build.
     static let appVersion: String = {
         let info = Bundle.main.infoDictionary
@@ -99,20 +116,21 @@ struct SettingsView: View {
     @State private var countRevision = 0
     @State private var manualSyncError: String? = nil
     @State private var showingManualSyncError: Bool = false
-    @State private var syncBackend: SyncBackend = .none
+    @State private var window = WindowControlsInsets()
+    private var syncBackend: SyncBackend { syncCoordinator.settings.backend }
+    private var provider: Provider { Provider(syncCoordinator.settings) }
     @State private var webdavURL: String = ""
     @State private var webdavUsername: String = ""
     @State private var webdavPassword: String = ""
     @State private var isTestingConnection: Bool = false
     @State private var connectionTestResult: ConnectionTestResult? = nil
-    @State private var previousBackend: SyncBackend = .none
     @State private var showingMigrationDialog: Bool = false
     @State private var pendingBackendChange: SyncBackend? = nil
     @State private var isMigrating: Bool = false
     @State private var migrationResult: MigrationResult? = nil
     @State private var showingWebDAVSetup: Bool = false
     @State private var showingWebDAVConfig: Bool = false
-    @State private var hasLoadedSettings: Bool = false
+    @State private var loadedProvider: Provider?
     @State private var showingWipeConfirmation: Bool = false
     /// What the WebDAV setup sheet chose, acted on once the sheet is gone:
     /// true to keep this device's library, false to wipe it.
@@ -142,7 +160,6 @@ struct SettingsView: View {
         planViewRefreshId: Binding<UUID>
     ) {
         self.installedApps = installedApps
-        _syncBackend = State(initialValue: SyncCoordinator.shared.settings.backend)
         _userSettings = userSettings
         _planViewRefreshID = planViewRefreshId
     }
@@ -258,22 +275,21 @@ struct SettingsView: View {
             userSettings = settings
             settingsReady = true
         }
-        .task {
-            // The live coordinator owns provider changes. Opening Settings
-            // must not reconfigure storage or reread its credentials on main.
-            await syncCoordinator.launchTask?.value
+        .task(id: showingWebDAVConfig || showingWebDAVSetup ? nil : provider) { [provider] in
+            // Leave the fields alone while either sheet owns the draft.
+            guard !showingWebDAVConfig, !showingWebDAVSetup else { return }
+            loadedProvider = nil
+            await syncCoordinator.prepareForSettings()
+            guard !Task.isCancelled, provider == self.provider else { return }
             let password = await Task.detached { KeychainHelper.getWebDAVPassword() }.value
-            guard !Task.isCancelled else { return }
-            let settings = syncCoordinator.settings
-            syncBackend = settings.backend
-            previousBackend = settings.backend
-            webdavURL = settings.webdavURL ?? ""
-            webdavUsername = settings.webdavUsername ?? ""
+            guard !Task.isCancelled, provider == self.provider else { return }
+            webdavURL = provider.url
+            webdavUsername = provider.username
             webdavPassword = password ?? ""
-            hasLoadedSettings = true
+            loadedProvider = provider
 
             let available = await syncCoordinator.isAvailable
-            guard !Task.isCancelled, settings.backend == syncCoordinator.settings.backend else { return }
+            guard !Task.isCancelled, provider == self.provider else { return }
             iCloudAvailable = available
         }
         .task(id: countRevision) { [countRevision] in
@@ -290,6 +306,9 @@ struct SettingsView: View {
         Group {
             Form {
                 SettingsPageTitle("Settings")
+                    .padding(.leading, window.leading)
+                    .padding(.trailing, window.trailing)
+                    .background(WindowControlsInsetReader(insets: $window))
                 Section {
                     SettingsIdentityCard(
                         moduleCount: moduleCount,
@@ -448,7 +467,7 @@ struct SettingsView: View {
             Group {
                 // MARK: - Sync Settings
                 Section {
-                    Picker(selection: $syncBackend) {
+                    Picker(selection: Binding(get: { syncBackend }, set: requestSwitch)) {
                         ForEach(SyncBackend.allCases, id: \.self) { backend in
                             Text(backend.displayName).tag(backend)
                         }
@@ -462,29 +481,7 @@ struct SettingsView: View {
                     // One switch at a time: a second pick while the first
                     // still syncs would skip its setup and show a provider
                     // that isn't in use.
-                    .disabled(!hasLoadedSettings || pendingBackendChange != nil)
-                    .onChange(of: syncBackend) { oldValue, newValue in
-                        // Ignore initial load, changes while handling a
-                        // pending switch, and the picker being set to the
-                        // provider already in use.
-                        guard hasLoadedSettings, pendingBackendChange == nil,
-                              newValue != SyncCoordinator.shared.settings.backend
-                        else { return }
-
-                        // Any backend change should offer migrate/wipe options
-                        if oldValue != newValue {
-                            pendingBackendChange = newValue
-                            syncBackend = oldValue // Revert until user decides
-
-                            if newValue == .webdav {
-                                // Switching TO WebDAV - need to configure first
-                                showingWebDAVSetup = true
-                            } else {
-                                // Show migration dialog for all other switches
-                                showingMigrationDialog = true
-                            }
-                        }
-                    }
+                    .disabled(!provider.canSwitch(loaded: loadedProvider, pending: pendingBackendChange))
 
                     // Backend-specific status
                     switch syncBackend {
@@ -580,7 +577,7 @@ struct SettingsView: View {
                                 }
                             }
                             .buttonStyle(.plain)
-                            .disabled(!hasLoadedSettings)
+                            .disabled(loadedProvider != provider)
                         }
 
                         // Manual sync button
@@ -1091,6 +1088,17 @@ struct SettingsView: View {
         .accessibilityHint("Those \(kind)s sync once you choose which version to keep")
     }
 
+    private func requestSwitch(_ backend: SyncBackend) {
+        guard provider.canSwitch(loaded: loadedProvider, pending: pendingBackendChange),
+              backend != syncBackend else { return }
+        pendingBackendChange = backend
+        if backend == .webdav {
+            showingWebDAVSetup = true
+        } else {
+            showingMigrationDialog = true
+        }
+    }
+
     /// Switch to the pending backend, keeping or wiping this device's
     /// library, with the progress sheet up until the first sync there ends.
     private func performSwitch(migrateData: Bool) async {
@@ -1117,11 +1125,6 @@ struct SettingsView: View {
             )
         }
 
-        // Show the provider actually in use, whatever happened: the switch
-        // commits before the first sync there, which can still fail.
-        let current = SyncCoordinator.shared.settings.backend
-        syncBackend = current
-        previousBackend = current
         iCloudAvailable = await SyncCoordinator.shared.isAvailable
         countRevision &+= 1
         pendingBackendChange = nil

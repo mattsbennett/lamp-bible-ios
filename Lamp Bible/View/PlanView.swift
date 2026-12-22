@@ -71,7 +71,7 @@ struct PlanView: View {
     @State private var recentRevision = 0
     @State private var completed: Set<LampExactID> = []
     @Environment(\.scenePhase) private var scenePhase
-    @State private var installedApps: Set<ExternalBibleApp> = []
+    @State private var installedApps: Set<ExternalBibleApp>?
 
     /// One excerpt per distinct next verse, retained only for this day's
     /// cards. Remounting Today must restore the same card heights.
@@ -124,7 +124,7 @@ struct PlanView: View {
                     }
                 } else {
                     tabStack(.settings) {
-                        SettingsView(installedApps: installedApps, userSettings: $editableSettings,
+                        SettingsView(installedApps: installedApps ?? [], userSettings: $editableSettings,
                                      planViewRefreshId: $planViewRefreshId)
                     }
                 }
@@ -164,9 +164,10 @@ struct PlanView: View {
             }
             .onChange(of: aiFeatures.isEnabled, initial: true) { navigator.redirectDisabledChats() }
             .task(id: scenePhase) {
-                // canOpenURL is main-actor only. Check each scheme once per
-                // foreground session, shared by Settings and all plan cards.
+                // Share one scan per foreground session. A tap during the
+                // scan checks just the chosen scheme.
                 guard scenePhase == .active else { return }
+                installedApps = nil
                 var installed: Set<ExternalBibleApp> = []
                 for app in externalBibleApps where app.application != nil {
                     await Task.yield()
@@ -468,7 +469,7 @@ struct PlanView: View {
     /// Match the plan’s reading rows. With no Bible selected, tapping a
     /// reading marks it read or undoes its tick.
     private func openOutsideLamp(_ reading: ReadingMetaData, appName: String?) {
-        let app = installedApps.first { $0.name == appName }
+        let app = ReadingsView.appAtTap(named: appName, installed: installedApps)
         Task {
             if let app {
                 let url = await Task.detached { app.getFullUrl(sv: reading.sv, ev: reading.ev) }.value
@@ -683,7 +684,7 @@ struct PlanView: View {
                         try? UserDatabase.shared.updateSettings { $0.planReaderCount = count }
                     }
                 ),
-                externalApp: installedApps.first { $0.name == settings.planExternalBible },
+                installedApps: installedApps,
                 upNext: loadedPreview?.translation == LampExactID(settings.readerTranslationId)
                     && loadedPreview?.revision == translationRevision ? previews : [:],
                 planMetaData: planMetaData,
@@ -741,17 +742,25 @@ enum PlanBarItem: Int, CaseIterable {
 
 /// Start the lens in the bar's own transaction. The stack mounts on the
 /// next refresh, and a second tap can supersede the pending switch.
-@MainActor private final class TabMount {
+@MainActor final class TabMount {
     private var link: CADisplayLink?
     private var mount: (() -> Void)?
     weak var bar: UIView?
     private var outgoing: UIView?
     private var destination: AppNavigator.Tab?
+    private var expiry: Task<Void, Never>?
+
+    func select(_ tab: AppNavigator.Tab, in navigator: AppNavigator) {
+        // Navigation can overtake a tap while it waits for the refresh.
+        guard navigator.selectedTab != tab else { return }
+        holdPage(until: tab)
+        navigator.select(tab)
+    }
 
     /// Keep only pixels from the outgoing page through the incoming stack's
     /// first layout. A second live NavigationStack leaks into VoiceOver even
     /// when hidden. Exclude the bar so the lens keeps moving independently.
-    func holdPage(until tab: AppNavigator.Tab) {
+    private func holdPage(until tab: AppNavigator.Tab) {
         guard let bar, let window = bar.window else { return }
         var rect = window.bounds
         rect.size.height = bar.convert(bar.bounds, to: window).minY - rect.minY
@@ -764,6 +773,13 @@ enum PlanBarItem: Int, CaseIterable {
         window.addSubview(image)
         outgoing = image
         destination = tab
+        // A replacement route can prevent the destination from appearing
+        // even while the scene and its bar remain visible.
+        expiry = Task {
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled else { return }
+            removePage()
+        }
     }
 
     func didMount(_ tab: AppNavigator.Tab) {
@@ -786,6 +802,8 @@ enum PlanBarItem: Int, CaseIterable {
     }
 
     private func removePage() {
+        expiry?.cancel()
+        expiry = nil
         outgoing?.removeFromSuperview()
         outgoing = nil
         destination = nil
@@ -798,7 +816,7 @@ enum PlanBarItem: Int, CaseIterable {
         mount = nil
     }
 
-    @objc private func refresh() {
+    @objc func refresh() {
         link?.invalidate()
         link = nil
         let action = mount
@@ -810,6 +828,7 @@ enum PlanBarItem: Int, CaseIterable {
 private struct PlanBottomBar: View {
     private static let fallbackHeight: CGFloat = 58
     @Environment(AppNavigator.self) private var navigator
+    @Environment(\.scenePhase) private var scenePhase
     @State private var pending: AppNavigator.Tab?
     let mount: TabMount
 
@@ -824,8 +843,13 @@ private struct PlanBottomBar: View {
                             pending = nil
                             guard navigator.path.isEmpty, !navigator.libraryIsUp,
                                   navigator.cover == nil, navigator.presented == nil else { return }
-                            mount.holdPage(until: next)
-                            navigator.select(next)
+                            mount.select(next, in: navigator)
+                        }
+                    }
+                    .onChange(of: scenePhase) {
+                        if scenePhase != .active {
+                            mount.cancel()
+                            pending = nil
                         }
                     }
                     .onDisappear {
@@ -890,7 +914,7 @@ private struct NativePlanBar: UIViewRepresentable {
     func makeUIView(context: Context) -> PlanBarControls { PlanBarControls() }
 
     func updateUIView(_ view: PlanBarControls, context: Context) {
-        mount.bar = view
+        view.attach(to: mount)
         view.activate = activate
         view.bar.tintColor = UIColor(Color.accentColor)
         view.select(selected)
@@ -906,8 +930,17 @@ private struct NativePlanBar: UIViewRepresentable {
 /// three targets are siblings so even touch-down never reaches the lens.
 @available(iOS 26, *)
 final class PlanBarControls: UIView, UITabBarDelegate {
+    // Keep UIKit in the compact, stacked layout even in a wide window.
+    private static let maximumWidth: CGFloat = 440
     let bar = UITabBar()
     var activate: ((PlanBarItem) -> Void)?
+    private weak var mount: TabMount?
+
+    func attach(to mount: TabMount) {
+        self.mount = mount
+        mount.bar = self
+    }
+
     private final class TargetButton: UIButton {
         override func accessibilityActivate() -> Bool {
             sendActions(for: .primaryActionTriggered)
@@ -921,6 +954,8 @@ final class PlanBarControls: UIView, UITabBarDelegate {
 
     init() {
         super.init(frame: .zero)
+        bar.traitOverrides.horizontalSizeClass = .compact
+        bar.traitOverrides.verticalSizeClass = .regular
         bar.itemPositioning = .fill
         bar.unselectedItemTintColor = .label
         bar.items = PlanBarItem.allCases.map {
@@ -933,12 +968,17 @@ final class PlanBarControls: UIView, UITabBarDelegate {
         // and Voice Control. UIKit's copies would announce actions as tabs.
         bar.accessibilityElementsHidden = true
         accessibilityTraits.insert(.tabBar)
+        addInteraction(UILargeContentViewerInteraction())
         buttons = PlanBarItem.allCases.map { item in
             let button = TargetButton(frame: .zero)
             button.isAccessibilityElement = true
             button.accessibilityIdentifier = item.identifier
             button.accessibilityLabel = item.title
             button.accessibilityUserInputLabels = [item.title]
+            button.showsLargeContentViewer = true
+            button.largeContentTitle = item.title
+            button.largeContentImage = UIImage(systemName: item.symbol)
+            button.scalesLargeContentImage = true
             button.addAction(UIAction { [weak self] _ in
                 self?.perform(item)
             }, for: .primaryActionTriggered)
@@ -951,7 +991,7 @@ final class PlanBarControls: UIView, UITabBarDelegate {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     func fittingHeight(_ width: CGFloat) -> CGFloat {
-        bar.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+        bar.sizeThatFits(CGSize(width: min(width, Self.maximumWidth), height: .greatestFiniteMagnitude)).height
     }
 
     override var intrinsicContentSize: CGSize {
@@ -967,13 +1007,14 @@ final class PlanBarControls: UIView, UITabBarDelegate {
     override func layoutSubviews() {
         super.layoutSubviews()
         guard !bounds.isEmpty else { return }
-        bar.frame = bounds
+        let inset = max(0, (bounds.width - Self.maximumWidth) / 2)
+        bar.frame = bounds.insetBy(dx: inset, dy: 0)
         bar.layoutIfNeeded()
-        let area = bounds.inset(by: bar.layoutMargins)
+        let area = bar.frame.inset(by: bar.layoutMargins)
         let width = area.width / CGFloat(buttons.count)
         for (index, button) in buttons.enumerated() {
             let slot = effectiveUserInterfaceLayoutDirection == .rightToLeft ? buttons.count - 1 - index : index
-            button.frame = CGRect(x: area.minX + CGFloat(slot) * width, y: 0,
+            button.frame = CGRect(x: area.minX + CGFloat(slot) * width, y: bounds.minY,
                                   width: width, height: bounds.height)
         }
     }
@@ -981,9 +1022,10 @@ final class PlanBarControls: UIView, UITabBarDelegate {
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         let hit = super.hitTest(point, with: event)
         guard event?.type == .touches, !UIAccessibility.isReduceMotionEnabled,
+              !UILargeContentViewerInteraction.isEnabled,
               let button = hit as? UIButton,
               let index = buttons.firstIndex(of: button), PlanBarItem.allCases[index].tab != nil else { return hit }
-        return bar.hitTest(point, with: event) ?? hit
+        return bar.hitTest(convert(point, to: bar), with: event) ?? hit
     }
 
     func select(_ tab: AppNavigator.Tab) {
@@ -1045,6 +1087,7 @@ final class PlanBarControls: UIView, UITabBarDelegate {
     override func didMoveToWindow() {
         super.didMoveToWindow()
         if window == nil {
+            if mount?.bar === self { mount?.cancel() }
             returning?.cancel()
             returning = nil
         } else {

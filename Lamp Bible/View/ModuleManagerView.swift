@@ -707,7 +707,7 @@ struct ModuleManagerView: View {
         Group {
             VStack(spacing: 0) {
                 if inSettings {
-                    modulesList(sections, settingsTitle: batch?.title ?? "Modules")
+                    modulesList(sections, settingsTitle: "Modules")
                         .settingsPage { moduleActions }
                 } else {
                     VStack(spacing: 0) {
@@ -906,6 +906,11 @@ struct ModuleManagerView: View {
                 .disabled(!batch.canShare)
 
                 Spacer()
+
+                if inSettings {
+                    Text(batch.title)
+                    Spacer()
+                }
 
                 Button(role: .destructive) {
                     pendingDeletion = batch
