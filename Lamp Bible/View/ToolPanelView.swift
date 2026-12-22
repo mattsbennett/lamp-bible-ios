@@ -1594,7 +1594,7 @@ final class NotesPane {
         guard let scope else { return }
         let sectionId = section.id
         if scope == load.scope, (source?.localDeletions ?? 0) == (load.source?.localDeletions ?? 0),
-           let index = sections.firstIndex(where: { $0.verseStart == section.verseStart }) {
+           let index = Self.index(of: section, in: sections) {
             guard sections[index].content != content else { return }
             sections[index].content = content
             scheduleSave(store: store, didSave: didSave)
@@ -1705,7 +1705,22 @@ final class NotesPane {
                     }
                 }
                 if scope == load.scope, localDeletions == (load.source?.localDeletions ?? 0) {
-                    load.savedSections = draft
+                    if let lateEdit {
+                        // The chapter was read afresh for this edit and can hold
+                        // notes this pane hasn't shown. Taken into the base,
+                        // they'd look deleted here at the next save.
+                        if let section = NoteSection(id: lateEdit.id, content: ""),
+                           let index = Self.index(of: section, in: draft) {
+                            if let saved = Self.index(of: section, in: load.savedSections) {
+                                load.savedSections[saved] = draft[index]
+                            } else if let heldSection, heldSection.stored == nil,
+                                      Self.index(of: section, in: base) == nil {
+                                load.savedSections.append(draft[index])
+                            }
+                        }
+                    } else {
+                        load.savedSections = Self.saved(draft, over: base)
+                    }
                 }
             } catch {
                 if lateEdit == nil, scope == load.scope { hasUnsavedNotes = true }
@@ -1730,12 +1745,32 @@ final class NotesPane {
         return task
     }
 
+    /// The base after a save. White space typed over a note stores nothing, so
+    /// the base holds nothing there either. Otherwise clearing it later would
+    /// delete a note that arrived on that verse meanwhile.
+    private static func saved(_ draft: [NoteSection], over base: [NoteSection]) -> [NoteSection] {
+        draft.map { section in
+            guard !section.hasFootnotes,
+                  section.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  base.first(where: { $0.id == section.id })?.content != section.content else { return section }
+            var emptied = section
+            emptied.content = ""
+            return emptied
+        }
+    }
+
+    /// The section by its ID, or by its first verse once its range has changed.
+    private static func index(of section: NoteSection, in sections: [NoteSection]) -> Int? {
+        sections.firstIndex { $0.id == section.id }
+            ?? sections.firstIndex { $0.verseStart == section.verseStart }
+    }
+
     private static func edit(
         _ edit: (id: String, content: String), in base: [NoteSection]
     ) -> [NoteSection]? {
         var stored = base
         guard let section = NoteSection(id: edit.id, content: edit.content) else { return nil }
-        if let index = stored.firstIndex(where: { $0.verseStart == section.verseStart }) {
+        if let index = index(of: section, in: stored) {
             guard stored[index].content != edit.content else { return nil }
             stored[index].content = edit.content
         } else {
@@ -4370,7 +4405,6 @@ struct ToolPanelView: View {
 
     /// Deletes a verse note; the chapter note is emptied, as it is always there.
     private func deleteNote(_ target: NoteDeletion) {
-        guard noteToDelete == target else { return }
         noteToDelete = nil
         guard target.maximized == isMaximized,
               let index = target.index(in: sections, scope: deletionScope) else { return }
@@ -4379,6 +4413,7 @@ struct ToolPanelView: View {
             sections[index].content = ""
             sections[index].footnotes = nil
             sections[index].mediaJson = nil
+            sections[index].stored = nil
         } else {
             sections.remove(at: index)
         }

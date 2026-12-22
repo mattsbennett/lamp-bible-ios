@@ -498,10 +498,12 @@ struct NotesStore {
         }
         try checkSource()
         let stored = Dictionary(uniqueKeysWithValues: current.map { ($0.verseId, $0) })
+        let before = Dictionary(original.map { ($0.verseId, $0) }, uniquingKeysWith: { first, _ in first })
         var operations: [LampLibrary.VerseNoteOperation] = []
         for var note in changes.saved {
             if let current = stored[note.verseId] {
                 note.title = current.titleForEditing
+                note.keepRange(of: current, unlessChangedFrom: before[note.verseId])
             }
             // The claim may also have landed during the pane's debounce,
             // after savePicture wrote the file but before this call began.

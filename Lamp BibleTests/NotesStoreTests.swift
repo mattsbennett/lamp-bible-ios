@@ -163,6 +163,78 @@ final class NotesStoreTests: XCTestCase {
         }
     }
 
+    func testWhiteSpaceInANewNoteRecordsNoDeletion() async throws {
+        let store = try await claimedNotes()
+        try await store.saveChapter([.verse(3, content: " \n")], base: [], in: scope)
+        let ledger = try await store.database.phone.library.personalDeletionLedger()
+        XCTAssertTrue(ledger.isEmpty, "\(ledger)")
+
+        try await store.saveChapter([.verse(3, content: "Words")], base: [.verse(3, content: " \n")], in: scope)
+        let saved = try await store.chapter(scope, creatingMyNotes: false)
+        XCTAssertEqual(saved.map(\.content), ["Words"])
+        var draft = saved
+        draft[0].content = " "
+        try await store.saveChapter(draft, base: saved, in: scope)
+        let rows = try await store.all(moduleId: "notes")
+        XCTAssertTrue(rows.isEmpty)
+    }
+
+    func testTextEditKeepsARangeSetElsewhereMeanwhile() async throws {
+        for claimed in [false, true] {
+            let store = claimed ? try await claimedNotes() : try fixture()
+            let r = scope.verseId(1)
+            _ = try await store.importNotes([.init(verseId: r, content: "Before", verseRefs: [r])], into: "notes", named: "Study")
+            let base = try await store.chapter(scope, creatingMyNotes: false)
+            let arrived = [base[0].changingVerses(start: 1, end: 3)]
+            try await store.saveChapter(arrived, base: base, in: scope)
+            var draft = base
+            draft[0].content = "After"
+            try await store.saveChapter(draft, base: base, in: scope)
+            let rows = try await store.all(moduleId: "notes")
+            XCTAssertEqual(rows.map(\.content), ["After"])
+            XCTAssertEqual(rows.first?.verseRefs, [r, r + 1, r + 2])
+        }
+    }
+
+    @MainActor func testClearingWhiteSpaceKeepsANoteThatArrivedOnTheVerse() async throws {
+        for claimed in [false, true] {
+            let store = claimed ? try await claimedNotes() : try fixture()
+            let pane = NotesPane()
+            pane.load.apply(.success(.init(sections: [], isReadOnly: false)), for: scope)
+            pane.sections = [.verse(3, content: " ")]
+            pane.save(in: scope, store: store)
+            await pane.waitForSaves()
+            try await store.saveChapter([.verse(3, content: "Arrived")], base: [], in: scope)
+            pane.sections[0].content = ""
+            pane.save(in: scope, store: store)
+            await pane.waitForSaves()
+            let rows = try await store.all(moduleId: "notes")
+            XCTAssertTrue(rows.contains { $0.content == "Arrived" })
+        }
+    }
+
+    @MainActor func testLateTextLeavesNotesThatJustArrivedInPlace() async throws {
+        let store = try await claimedNotes()
+        _ = try await store.importNotes([
+            .init(verseId: scope.verseId(1), content: "Mine", verseRefs: [scope.verseId(1)])
+        ], into: "notes", named: "Study")
+        let pane = NotesPane()
+        let shown = try await store.readChapter(scope, creatingMyNotes: false)
+        pane.load.apply(.success(shown), for: scope)
+        pane.sections = pane.load.displaySections
+        let held = try XCTUnwrap(pane.sections.first)
+        // Another device's note reaches the store while the pane is busy.
+        try await store.saveChapter([.verse(9, content: "Arrived")], base: [], in: scope)
+        pane.sections.removeAll()
+        pane.noteEditorWrote("Mine, last key", section: held, in: scope, source: pane.load.source, store: store)
+        await pane.waitForSaves()
+        pane.scheduleSave(store: store)
+        pane.flushNotes(store: store)
+        await pane.waitForSaves()
+        let rows = try await store.all(moduleId: "notes")
+        XCTAssertEqual(rows.map(\.content), ["Arrived"])
+    }
+
     func testPhoneMarkdownUsesOnlyOwnChapterAndReadsBareEnd() async throws {
         let store = try fixture()
         _ = try await store.importNotes([
@@ -1960,7 +2032,8 @@ final class NotesStoreTests: XCTestCase {
         await gate.release()
         await pane.waitForSaves()
         XCTAssertFalse(pane.isSaving)
-        XCTAssertEqual(saved, [["first"], ["second"], ["second", "late"]])
+        // The pane never showed verse 2. In its base, the next save would delete it.
+        XCTAssertEqual(saved, [["first"], ["second"], ["second"]])
         let rows = try await store.all(moduleId: scope.moduleId)
         XCTAssertEqual(rows.map(\.content), ["second", "late"])
     }

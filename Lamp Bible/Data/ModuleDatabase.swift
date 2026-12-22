@@ -3410,18 +3410,15 @@ class ModuleDatabase {
         let before = Dictionary(base.map { ($0.verseId, $0) }, uniquingKeysWith: { first, _ in first })
         let after = Dictionary(notes.map { ($0.verseId, $0) }, uniquingKeysWith: { first, _ in first })
         var saved = notes.filter { note in
-            guard !isBlank(note) else { return false }
+            guard !isEmptied(note) else { return false }
             guard let was = before[note.verseId] else { return true }
             return noteChanged(from: was, to: note, exactFootnoteIDs: exactFootnoteIDs)
         }
-        for index in saved.indices {
-            let references = saved[index].verseRefs
-            let full = NoteRange.rewritingBareEnd(reference: saved[index].verseId, references: references)
-            if full != references { saved[index].verseRefsJson = full.flatMap { StoredJSON.string($0) } }
-        }
+        for index in saved.indices { saved[index].rewriteBareEnd() }
         let removed = before.values.filter { was in
             guard let note = after[was.verseId] else { return true }
-            return isBlank(note) && !isBlank(was)
+            return isEmptied(note) && !isBlank(was)
+                && noteChanged(from: was, to: note, exactFootnoteIDs: exactFootnoteIDs)
         }
         return (saved, removed)
     }
@@ -3451,6 +3448,7 @@ class ModuleDatabase {
         _ notes: [NoteEntry], base: [NoteEntry], moduleId: String, book: Int, chapter: Int
     ) throws {
         let changes = Self.chapterChanges(notes, base: base, exactFootnoteIDs: false)
+        let before = Dictionary(base.map { ($0.verseId, $0) }, uniquingKeysWith: { first, _ in first })
         try writePersonal(.notes) { db in
             var here = Dictionary(grouping: try NoteEntry
                 .filter(Column("module_id") == moduleId)
@@ -3477,6 +3475,7 @@ class ModuleDatabase {
                 // The panel names a note by its verses; a title another app
                 // gave it stays.
                 note.title = current.titleForEditing
+                note.keepRange(of: current, unlessChangedFrom: before[note.verseId])
                 // Dated after every row on the verse, since it takes the place
                 // of the newest, under one id.
                 try Self.saveNote(db, &note, datedAfter: rows.compactMap(\.lastModified).max())
@@ -3493,6 +3492,14 @@ class ModuleDatabase {
     /// A note with nothing in it, which the panel holds for a note taken out.
     static func isBlank(_ note: NoteEntry) -> Bool {
         note.content.isEmpty && (note.footnotes ?? []).isEmpty
+    }
+
+    /// Core takes an edit of only white space as a deletion, and records one
+    /// even for a verse that never held a note. So a new note like that is
+    /// not saved yet, and a stored one is deleted, as if it were emptied.
+    static func isEmptied(_ note: NoteEntry) -> Bool {
+        (note.footnotes ?? []).isEmpty
+            && note.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     /// The panel does not edit titles.

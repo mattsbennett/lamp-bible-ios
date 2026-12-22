@@ -117,6 +117,21 @@ extension NoteEntry {
         NoteRange.endVerse(reference: verseId, references: verseRefs)
     }
 
+    mutating func rewriteBareEnd() {
+        let full = NoteRange.rewritingBareEnd(reference: verseId, references: verseRefs)
+        if full != verseRefs { verseRefsJson = full.flatMap { StoredJSON.string($0) } }
+    }
+
+    /// A range another device set while this note was being written stays,
+    /// unless the range was changed here too.
+    mutating func keepRange(of current: NoteEntry, unlessChangedFrom base: NoteEntry?) {
+        guard var base else { return }
+        base.rewriteBareEnd()
+        guard verseRefs == base.verseRefs else { return }
+        verseRefsJson = current.verseRefsJson
+        rewriteBareEnd()
+    }
+
     var titleForEditing: String? {
         guard let title else { return nil }
         if verse == 0 { return title == "General Notes" ? nil : title }
