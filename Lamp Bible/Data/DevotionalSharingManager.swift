@@ -17,9 +17,9 @@ import Compression
 class DevotionalSharingManager {
     static let shared = DevotionalSharingManager()
 
-    private let fileManager = FileManager.default
+    private let fileManager: FileManager
 
-    private init() {}
+    init(fileManager: FileManager = .default) { self.fileManager = fileManager }
 
     // MARK: - Format Detection
 
@@ -44,10 +44,10 @@ class DevotionalSharingManager {
 
     /// Export a devotional to a temporary file for sharing
     /// Creates a bundle (ZIP) if devotional has media, otherwise plain JSON
-    func exportForSharing(_ devotional: Devotional, moduleId: String) throws -> URL {
+    func exportForSharing(_ devotional: Devotional, moduleId: String, store: WritingStore = .shared) throws -> URL {
         // Check if devotional has media
         if let media = devotional.media, !media.isEmpty {
-            return try exportAsBundle(devotional, moduleId: moduleId)
+            return try exportAsBundle(devotional, moduleId: moduleId, store: store)
         } else {
             return try exportAsJSON(devotional)
         }
@@ -75,7 +75,7 @@ class DevotionalSharingManager {
     }
 
     /// Export as bundled format (v2, with media)
-    private func exportAsBundle(_ devotional: Devotional, moduleId: String) throws -> URL {
+    private func exportAsBundle(_ devotional: Devotional, moduleId: String, store: WritingStore) throws -> URL {
         let tempDir = fileManager.temporaryDirectory
         let bundleDir = tempDir.appendingPathComponent(UUID().uuidString)
         try fileManager.createDirectory(at: bundleDir, withIntermediateDirectories: true)
@@ -100,7 +100,7 @@ class DevotionalSharingManager {
             // Portable and metadata links can point at the same file.
             var copied = Set<LampExactID>()
             for mediaRef in media where copied.insert(LampExactID(mediaRef.filename)).inserted {
-                if let sourceURL = try WritingStore.shared.mediaURL(
+                if let sourceURL = try store.mediaURL(
                     for: mediaRef,
                     writingId: devotional.meta.id,
                     moduleId: moduleId
@@ -301,37 +301,41 @@ class DevotionalSharingManager {
 
     /// Import the devotionals held in a .lamp file (handles both JSON and bundle
     /// formats). A shared single devotional yields one entry; a collection yields all
-    /// of them, so importing a collection never discards its contents.
-    func importFromFile(_ fileURL: URL, moduleId: String = WritingCollection.id) throws -> [Devotional] {
+    /// of them, so importing a collection never discards its contents. Each takes its
+    /// ID from `newID`, before any of its files are copied in.
+    func importFromFile(
+        _ fileURL: URL, moduleId: String = WritingCollection.id, store: WritingStore = .shared,
+        newID: () -> String = { UUID().uuidString }
+    ) throws -> [Devotional] {
         let format = detectFileFormat(fileURL)
 
         switch format {
         case .bundle:
             // The bundle format wraps exactly one devotional plus its media
-            return [try importFromBundle(fileURL, moduleId: moduleId)]
+            return [try importFromBundle(fileURL, moduleId: moduleId, store: store, newID: newID)]
         case .plainJSON:
-            return try importFromJSON(fileURL)
+            return try importFromJSON(fileURL, newID: newID)
         }
     }
 
     /// Import from plain JSON .lamp file
-    private func importFromJSON(_ fileURL: URL) throws -> [Devotional] {
+    private func importFromJSON(_ fileURL: URL, newID: () -> String) throws -> [Devotional] {
         let data = try Data(contentsOf: fileURL)
 
         // Try to decode as DevotionalShareData first
         if let shareData = try? JSONDecoder().decode(DevotionalShareData.self, from: data) {
-            return [imported(shareData.devotional)]
+            return [imported(shareData.devotional, newID())]
         }
 
         // Try as raw Devotional
         if let devotional = try? JSONDecoder().decode(Devotional.self, from: data) {
-            return [imported(devotional)]
+            return [imported(devotional, newID())]
         }
 
         // Try as DevotionalModuleFile - keep every entry, not just the first
         if let moduleFile = try? JSONDecoder().decode(DevotionalModuleFile.self, from: data),
            !moduleFile.entries.isEmpty {
-            return moduleFile.entries.map { imported($0) }
+            return moduleFile.entries.map { imported($0, newID()) }
         }
 
         throw ImportError.invalidFormat
@@ -350,25 +354,27 @@ class DevotionalSharingManager {
     /// parsed it into blocks on purpose, so there is nothing being mistaken for
     /// structure. Previewing skips this too, because a preview reads the blocks
     /// directly and never saves what it decoded.
-    private func imported(_ devotional: Devotional) -> Devotional {
-        withFreshIdentity(MarkdownDevotionalConverter.unwrappingAuthoredMarkdown(devotional))
+    private func imported(_ devotional: Devotional, _ id: String) -> Devotional {
+        withFreshIdentity(MarkdownDevotionalConverter.unwrappingAuthoredMarkdown(devotional), id)
     }
 
     /// Give an incoming devotional a new identity so importing never overwrites an
     /// existing entry. Saving upserts on `meta.id`, so a shared devotional that kept
     /// its original ID would silently replace the recipient's copy — and re-importing
     /// the same file would replace the previous import instead of adding a copy.
-    private func withFreshIdentity(_ devotional: Devotional) -> Devotional {
+    private func withFreshIdentity(_ devotional: Devotional, _ id: String) -> Devotional {
         var copy = devotional
         let now = Int(Date().timeIntervalSince1970)
-        copy.giveCopyIdentity(UUID().uuidString)
+        copy.giveCopyIdentity(id)
         copy.meta.created = now
         copy.meta.lastModified = now
         return copy
     }
 
     /// Import from bundled .lamp file (ZIP with media)
-    private func importFromBundle(_ fileURL: URL, moduleId: String) throws -> Devotional {
+    private func importFromBundle(
+        _ fileURL: URL, moduleId: String, store: WritingStore, newID: () -> String
+    ) throws -> Devotional {
         // Extract to temp directory
         let tempDir = fileManager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try fileManager.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -381,14 +387,14 @@ class DevotionalSharingManager {
         let devotionalURL = root.appendingPathComponent("devotional.json")
         let data = try Data(contentsOf: devotionalURL)
         let shareData = try JSONDecoder().decode(DevotionalShareData.self, from: data)
-        let devotional = imported(shareData.devotional)
+        let devotional = imported(shareData.devotional, newID())
         let newId = devotional.meta.id
 
         // Import media files
         let sourceMediaDir = root.appendingPathComponent("media")
         if fileManager.fileExists(atPath: sourceMediaDir.path), let media = devotional.media {
-            try WritingStore.shared.ensureMediaFolder(writingId: newId, moduleId: moduleId)
-            let destMediaDir = try WritingStore.shared.mediaFolder(writingId: newId, moduleId: moduleId)
+            try store.ensureMediaFolder(writingId: newId, moduleId: moduleId)
+            let destMediaDir = try store.mediaFolder(writingId: newId, moduleId: moduleId)
 
             // Portable and metadata links can point at the same file.
             var copied = Set<LampExactID>()
@@ -408,24 +414,34 @@ class DevotionalSharingManager {
     }
 
     /// Import a devotional from markdown
-    func importFromMarkdown(_ fileURL: URL) throws -> Devotional {
+    func importFromMarkdown(_ fileURL: URL, newID: () -> String = { UUID().uuidString }) throws -> Devotional {
         let content = try String(contentsOf: fileURL, encoding: .utf8)
         guard let devotional = MarkdownDevotionalConverter.parseMarkdown(content) else {
             throw ImportError.invalidFormat
         }
-        return withFreshIdentity(devotional)
+        return withFreshIdentity(devotional, newID())
     }
 
     /// Import and save every devotional in a file into the given module, exporting to
     /// iCloud like any other devotional edit. Returns all entries that were saved.
     @discardableResult
-    func importAndSave(_ fileURL: URL, moduleId: String = WritingCollection.id) async throws -> [Devotional] {
+    func importAndSave(
+        _ fileURL: URL, moduleId: String = WritingCollection.id, store: WritingStore = .shared
+    ) async throws -> [Devotional] {
         let imported: [Devotional]
+        // Each writing's pictures go in before the writing does.
+        var files: [OpenFiles.Hold] = []
+        defer { files.forEach { $0.end() } }
+        func newID() -> String {
+            let id = UUID().uuidString
+            files.append(OpenFiles.Hold(writing: id))
+            return id
+        }
 
         if fileURL.pathExtension.lowercased() == "md" {
-            imported = [try importFromMarkdown(fileURL)]
+            imported = [try importFromMarkdown(fileURL, newID: newID)]
         } else {
-            imported = try importFromFile(fileURL, moduleId: moduleId)
+            imported = try importFromFile(fileURL, moduleId: moduleId, store: store, newID: newID)
         }
 
         guard !imported.isEmpty else {
@@ -433,7 +449,7 @@ class DevotionalSharingManager {
         }
 
         for devotional in imported {
-            try await WritingStore.shared.saveNew(devotional, moduleId: moduleId)
+            try await store.saveNew(devotional, moduleId: moduleId)
         }
 
         return imported

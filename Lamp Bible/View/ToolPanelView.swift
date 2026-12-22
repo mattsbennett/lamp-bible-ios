@@ -1692,6 +1692,21 @@ final class NotesPane {
     }
     private(set) var pendingEditorEdits: [PendingEditorEdit] = []
 
+    /// What a section's editor is given: the chapter it writes to, whose
+    /// files it holds, and where its text goes.
+    struct Editing {
+        let scope: NotesScope?
+        var wrote: (String) -> Void
+    }
+
+    func editing(
+        _ section: NoteSection, store: NotesStore, didSave: @escaping @MainActor () -> Void = {}
+    ) -> Editing {
+        Editing(scope: load.scope) { [self, scope = load.scope, number = load.number, source = load.source] in
+            noteEditorWrote($0, section: section, in: scope, load: number, source: source, store: store, didSave: didSave)
+        }
+    }
+
     /// What the person typed in a section, from the editor. The editor hands
     /// back its last few keystrokes as it lets go, which can be after the
     /// notes on screen have changed; those are saved to the notes they were
@@ -2137,9 +2152,7 @@ struct NoteSectionCell: View {
     // Callbacks
     /// With where the section was tapped, for the caret.
     let onOpenEditor: ((CGPoint) -> Void)?
-    let onEditorContent: ((String) -> Void)?
-    /// Holds the chapter's files for as long as the editor owes its text.
-    let holdFiles: (() -> OpenFiles.Hold)?
+    let editing: NotesPane.Editing
     let onNavigateToVerse: ((Int) -> Void)?
     let onNavigateToVerseId: ((Int) -> Void)?
     let onDictionary: (DictionaryArticlePlace) -> Void
@@ -2170,8 +2183,8 @@ struct NoteSectionCell: View {
                     content: data.section.content,
                     fontSize: CGFloat(fontSize),
                     handle: noteEditor,
-                    onContent: { onEditorContent?($0) },
-                    holdFiles: holdFiles,
+                    onContent: editing.wrote,
+                    notes: editing.scope,
                     onFootnote: { onShowFootnotePicker?(data.sectionIndex, nil) },
                     media: media,
                     onPicture: onAddPicture.map { add in { add(data.sectionIndex) } }
@@ -4356,8 +4369,6 @@ struct ToolPanelView: View {
     private func noteSectionCell(_ data: NoteSectionData, maximized: Bool) -> NoteSectionCell {
         let scope = loadedNotes
         let sectionId = data.section.id
-        let load = notesPane.load.number
-        let source = notesPane.load.source
         let readOnly = notesPane.load.isReadOnly
         let target = NoteDeletion(scope: requestedNotes, sectionID: sectionId, maximized: maximized)
         return NoteSectionCell(
@@ -4372,11 +4383,7 @@ struct ToolPanelView: View {
                 noteEditor.focusOnOpen = point
                 editingNoteSectionId = sectionId
             },
-            onEditorContent: { content in
-                notesPane.noteEditorWrote(content, section: data.section, in: scope, load: load,
-                                          source: source, store: notesStore, didSave: notesDidSave)
-            },
-            holdFiles: scope.map { scope in { OpenFiles.Hold(notes: scope) } },
+            editing: notesPane.editing(data.section, store: notesStore, didSave: notesDidSave),
             onNavigateToVerse: { verse in
                 if isMaximized { isMaximized = false }
                 let verseId = book * 1000000 + chapter * 1000 + verse

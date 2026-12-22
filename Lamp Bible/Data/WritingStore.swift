@@ -467,11 +467,8 @@ struct WritingStore {
         }
     }
 
-    /// `deletions` is how many deletions of the module had finished here when
-    /// the editor opened. An editor that outlived one never puts its writing
-    /// into a module made again under the same name.
     @concurrent nonisolated func saveHeld(
-        _ devotional: Devotional, moduleId: String, over base: Int?, openedAfter deletions: Int? = nil
+        _ devotional: Devotional, moduleId: String, over base: Int?
     ) async throws -> ModuleDatabase.HeldWritingSave {
         try await write {
             let result = try database.saveHeldDevotionalEntry(DevotionalEntry(from: devotional, moduleId: moduleId), over: base)
@@ -482,7 +479,7 @@ struct WritingStore {
             return result
         } claimed: {
             let result = try await database.writingChanges.run {
-                try await saveLibraryEdit(devotional, moduleId: moduleId, over: base, openedAfter: deletions)
+                try await saveLibraryEdit(devotional, moduleId: moduleId, over: base)
             }
             switch result {
             case .saved, .putBack: await manager.scheduleLibraryPass()
@@ -493,7 +490,7 @@ struct WritingStore {
     }
 
     private func saveLibraryEdit(
-        _ draft: Devotional, moduleId: String, over base: Int?, openedAfter deletions: Int?
+        _ draft: Devotional, moduleId: String, over base: Int?
     ) async throws -> ModuleDatabase.HeldWritingSave {
         let writing = try prepared(draft, moduleId: moduleId, editor: true)
         let revision = Self.revision(base ?? 0)
@@ -501,10 +498,6 @@ struct WritingStore {
         case .saved(let saved): return .saved(Self.second(saved))
         case .newer: return .newer
         case .notStored:
-            if let deletions {
-                let local = database.moduleDeletions(moduleId)
-                guard local.pending == 0, local.completed == deletions else { throw ModuleDeletedHere() }
-            }
             guard !database.wasDeletedHere(writing.id, over: base ?? 0) else { return .notStored }
             await beforePutBack()
             guard let saved = try await library.savePersonalDevotional(writing, ifNotNewerThan: revision)
@@ -512,9 +505,6 @@ struct WritingStore {
             return .putBack(Self.second(saved))
         }
     }
-
-    /// The editor's module was deleted here, and one of the same name is there now.
-    struct ModuleDeletedHere: Error {}
 
     enum StopReason: Sendable { case readOnly, moduleDeleted, writingDeleted }
 

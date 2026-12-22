@@ -6826,11 +6826,22 @@ final class PersonalLibraryTests: XCTestCase {
         let line = WritingSaveLine(moduleId: "journal", writingID: "Paged", store: writings)
         let view = OpenFiles.Hold { line.openFiles }
         defer { view.end() }
+        // Its files are read under the new ID once the sheet and the page have it.
+        let recovered = OSAllocatedUnfairLock(initialState: false), reading = OSAllocatedUnfairLock(initialState: false)
+        let gate = AsyncStream<Void>.makeStream()
+        var files = writings
+        files.afterRead = {
+            guard recovered.withLock({ $0 }) else { return }
+            reading.withLock { $0 = true }
+            for await _ in gate.stream {}
+        }
         let writing = ShownWriting("Paged")
-        let shown = Hosted(FilesHost(shown: writing, store: writings))
-        defer { shown.close() }
+        let shown = Hosted(FilesHost(shown: writing, store: files))
+        defer { gate.continuation.finish(); shown.close() }
         try await shown.openFile(0, of: 1)
         try await shown.eventually("the page") { await shown.pageText()?.contains("Draft") == true }
+        try await shown.press("Edit")
+        try await shown.eventually("editing") { await shown.pageTakesTyping() == true }
 
         // Deleted elsewhere, the writing and its module.
         var ledger = LampPersonalDeletionLedger()
@@ -6842,17 +6853,21 @@ final class PersonalLibraryTests: XCTestCase {
         let copy = try await recover("Paged", line, writings)
         let documents = store.readRoots.documentStore
         let old = try documents.documents(writingID: "Paged").map(\.data)
+        recovered.withLock { $0 = true }
         writing.id = copy
+        try await shown.eventually("the new ID") { reading.withLock { $0 } }
         try await shown.typeOnPage(9)
+        gate.continuation.finish()
         try await shown.choose("Keep Mine as a Copy")
         try await shown.eventually("the copy") { try !documents.documents(writingID: copy).isEmpty }
         let kept = try documents.documents(writingID: copy).compactMap(\.text)
         XCTAssertEqual(kept.count, 1)
         XCTAssertTrue(kept[0].contains("[^9]") && kept[0].contains("Draft"), kept[0])
         XCTAssertEqual(try documents.documents(writingID: "Paged").map(\.data), old)
-        // Nothing here writes to the old folder any more, and a pass can clear it.
+        // Nothing here writes to the old folder any more.
+        XCTAssertFalse(OpenFiles.writings.contains("Paged"))
+        XCTAssertTrue(OpenFiles.writings.contains(copy))
         _ = try await synced(pass)
-        XCTAssertEqual(try documents.documents(writingID: "Paged").count, 0)
         XCTAssertEqual(try documents.documents(writingID: copy).compactMap(\.text), kept)
     }
 
@@ -6905,7 +6920,7 @@ final class PersonalLibraryTests: XCTestCase {
         let folder = writingPictures("open", in: store)
         try leavePicture(in: folder)
         _ = try workspace(store, "open")
-        let line = WritingSaveLine(writingID: "open")
+        let line = WritingSaveLine(writingID: "open", store: await writings(store))
         let view = OpenFiles.Hold { line.openFiles }
         _ = try await synced(pass)
         XCTAssertTrue(left(folder))
@@ -8761,17 +8776,21 @@ final class NoteMarkdownTests: XCTestCase {
 @MainActor
 final class NoteEditorPageTests: XCTestCase {
     private var window: UIWindow!
+    private var readerTranslation: (() -> String)!
 
     override func setUp() async throws {
         let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
         window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: UIScreen.main.bounds)
         window.frame = CGRect(x: 0, y: 0, width: 390, height: 800)
         window.makeKeyAndVisible()
+        readerTranslation = TipTapPagePool.shared.readerTranslation
+        TipTapPagePool.shared.readerTranslation = { "KJV" }
     }
 
     override func tearDown() async throws {
         window.isHidden = true
         window = nil
+        TipTapPagePool.shared.readerTranslation = readerTranslation
     }
 
     private func host() -> NoteEditorHostView {
@@ -9073,9 +9092,7 @@ final class NoteEditorPageTests: XCTestCase {
     private func openEditor(on id: String, of pane: NotesPane, _ store: NotesStore) async throws -> NoteEditorHostView {
         let section = try XCTUnwrap(pane.sections.first { $0.id == id })
         let view = host()
-        view.onContent = { [chapter, load = pane.load.number, source = pane.load.source] in
-            pane.noteEditorWrote($0, section: section, in: chapter, load: load, source: source, store: store)
-        }
+        view.onContent = pane.editing(section, store: store).wrote
         view.attach(key: chapter.editorKey(id), markdown: section.content, fontSize: 16)
         await eventually("the editor") { view.isShowingDocument }
         return view
@@ -9125,47 +9142,120 @@ final class NoteEditorPageTests: XCTestCase {
         }
     }
 
-    /// A closing editor owes its last words after the pane that held the
-    /// chapter can have gone.
-    func testAClosingEditorHoldsItsChapterUntilItsLastWordsAreSaved() async throws {
-        for deleting in [false, true] {
-            let (pane, store) = try await pane([.verse(3, content: "Old")])
-            let view = try await openEditor(on: "v3", of: pane, store)
-            let write = try XCTUnwrap(view.onContent)
-            view.holdFiles = { [chapter] in OpenFiles.Hold(notes: chapter) }
-            var answered = false
-            view.onContent = {
-                XCTAssertTrue(OpenFiles.notes.holds(1_001_003), "Before the reply is handled")
-                answered = true
-                write($0)
-                XCTAssertTrue(OpenFiles.notes.holds(1_001_003), "Before its save has ended")
-            }
-            run("insertFootnoteRef('9')", on: view)
-            XCTAssertFalse(OpenFiles.notes.holds(1_001_003))
-            view.detach()
-            XCTAssertTrue(OpenFiles.notes.holds(1_001_003), "While the page is asked")
-            // A reply about a deleted note is discarded, and ends it too.
-            if deleting { pane.deleteSection(at: 0) }
-            await eventually("the hold to end") { !OpenFiles.notes.holds(1_001_003) }
-            XCTAssertEqual(answered, !deleting)
-            await pane.waitForSaves()
-            let rows = try await store.all(moduleId: "notes").map(\.content)
-            XCTAssertEqual(rows.count, 1)
-            XCTAssertEqual(rows.first?.contains("[^9]"), !deleting)
+    /// A note as the pane's list draws it, open in its editor.
+    private final class OpenNote: ObservableObject {
+        @Published var section: NoteSection
+        @Published var editing: NotesPane.Editing
+        @Published var isOpen = true
+        init(_ section: NoteSection, _ editing: NotesPane.Editing) { (self.section, self.editing) = (section, editing) }
+    }
+
+    private struct NoteHost: View {
+        @ObservedObject var note: OpenNote
+        let handle: NoteEditorHandle
+        var body: some View {
+            NoteSectionCell(
+                data: .init(verse: 3, section: note.section, sectionIndex: 0), fontSize: 16, translationId: "KJV",
+                editorKey: note.editing.scope?.editorKey(note.section.id) ?? "", isEditorOpen: note.isOpen,
+                noteEditor: handle, passageReference: nil, onOpenEditor: nil, editing: note.editing,
+                onNavigateToVerse: nil, onNavigateToVerseId: nil, onDictionary: { _ in }, onStrongs: { _ in },
+                onEditVerseRange: nil, onShowFootnotePicker: nil, onEditFootnote: nil,
+                isDeleting: .constant(false), onDelete: {}, onShowPassage: nil
+            )
         }
     }
 
-    /// Closed while its page is still loading, an editor has nothing to ask it.
-    func testAPageThatNeverOpenedKeepsNoHold() async {
+    /// The ways an open note's editor goes.
+    private enum Leaving: CaseIterable { case closed, listGone, anotherNote, noteDeleted }
+
+    /// An editor owes its last words after the pane has gone to another
+    /// chapter, and nothing says SwiftUI takes it down before that.
+    func testAnOpenEditorHoldsItsOwnChapterUntilItsLastWordsAreSaved() async throws {
+        let next = NotesScope(moduleId: "notes", book: 1, chapter: 2)
+        for leaving in Leaving.allCases {
+            // The warm page can hold the note as the last one left it.
+            TipTapPagePool.shared.forgetDocuments { _ in true }
+            let (pane, store) = try await pane([.verse(3, content: "Old")])
+            try await store.saveChapter([.verse(3, content: "Next")], base: [], in: next)
+            func stored() async throws -> [String] { try await store.all(moduleId: "notes").map(\.content) }
+            let section = try XCTUnwrap(pane.sections.first { $0.id == "v3" })
+            var editing = pane.editing(section, store: store)
+            let write = editing.wrote
+            var replies = 0
+            editing.wrote = {
+                XCTAssertTrue(OpenFiles.notes.holds(1_001_003), "\(leaving), before the reply is handled")
+                replies += 1
+                write($0)
+                XCTAssertTrue(OpenFiles.notes.holds(1_001_003), "\(leaving), before its save has ended")
+            }
+            let note = OpenNote(section, editing)
+            let handle = NoteEditorHandle()
+            let shown = Hosted(NoteHost(note: note, handle: handle))
+            defer { shown.close() }
+            try await shown.eventually("the editor") { shown.find(NoteEditorHostView.self)?.isShowingDocument == true }
+            XCTAssertTrue(OpenFiles.notes.holds(1_001_003), "\(leaving), open")
+            if leaving != .noteDeleted {
+                let loaded = await pane.loadNote(next, store: store)
+                XCTAssertTrue(loaded)
+                await pane.waitForSaves()
+                XCTAssertEqual(pane.openFiles.chapters, [next.chapterKey])
+                XCTAssertTrue(OpenFiles.notes.holds(1_001_003), "\(leaving), the pane on another chapter")
+            }
+            handle.run("insertFootnoteRef('9')")
+            switch leaving {
+            case .closed: note.isOpen = false
+            case .listGone: shown.close()
+            case .anotherNote:
+                note.section = try XCTUnwrap(pane.sections.first { $0.id == "v3" })
+                note.editing = pane.editing(note.section, store: store)
+            case .noteDeleted:
+                pane.deleteSection(at: 0)
+                note.isOpen = false
+            }
+            try await shown.eventually("the hold to end") { !OpenFiles.notes.holds(1_001_003) }
+            let rows = try await stored()
+            XCTAssertEqual(replies, leaving == .noteDeleted ? 0 : 1)
+            XCTAssertEqual(rows.count, 2)
+            XCTAssertEqual(rows[0].contains("[^9]"), leaving != .noteDeleted, "\(leaving): \(rows)")
+            XCTAssertEqual(rows[1], "Next")
+            XCTAssertEqual(OpenFiles.notes.holds(1_002_003), leaving == .anotherNote)
+            shown.close()
+            try await shown.eventually("the next hold to end") { !OpenFiles.notes.holds(1_002_003) }
+        }
+    }
+
+    /// A new page takes the note over when its page's process ends.
+    func testAnEditorWhosePageEndsHoldsItsChapterUntilItCloses() async throws {
+        let (pane, store) = try await pane([.verse(3, content: "Old")])
+        let section = try XCTUnwrap(pane.sections.first { $0.id == "v3" })
+        let note = OpenNote(section, pane.editing(section, store: store))
+        let shown = Hosted(NoteHost(note: note, handle: NoteEditorHandle()))
+        defer { shown.close() }
+        func isShowing() -> Bool { shown.find(NoteEditorHostView.self)?.isShowingDocument == true }
+        try await shown.eventually("the editor") { isShowing() }
+        let page = try XCTUnwrap(shown.find(WKWebView.self))
+        page.navigationDelegate?.webViewWebContentProcessDidTerminate?(page)
+        XCTAssertTrue(OpenFiles.notes.holds(1_001_003), "Its page ended")
+        try await shown.eventually("another page") { shown.find(WKWebView.self) !== page && isShowing() }
+        XCTAssertTrue(OpenFiles.notes.holds(1_001_003), "On another page")
+        note.isOpen = false
+        try await shown.eventually("the hold to end") { !OpenFiles.notes.holds(1_001_003) }
+    }
+
+    /// Closed before it has a page, or while its page is still loading, an
+    /// editor owes nothing.
+    func testAnEditorClosedBeforeItOpensLetsGoAtOnce() async {
         // The pool can have one warm page. The second is new.
-        let first = host(), view = host()
+        let first = host(), view = host(), unattached = host()
         first.attach(key: "warm", markdown: "", fontSize: 16)
         view.attach(key: "cold", markdown: "Old", fontSize: 16)
         XCTAssertFalse(view.isShowingDocument)
-        view.holdFiles = { [chapter] in OpenFiles.Hold(notes: chapter) }
-        view.onContent = { XCTFail("Handed back \($0)") }
-        view.detach()
-        XCTAssertFalse(OpenFiles.notes.holds(1_001_003))
+        for view in [view, unattached] {
+            view.files = OpenFiles.Hold(notes: chapter)
+            view.onContent = { XCTFail("Handed back \($0)") }
+            view.detach()
+            XCTAssertFalse(OpenFiles.notes.holds(1_001_003))
+        }
         first.detach()
     }
 

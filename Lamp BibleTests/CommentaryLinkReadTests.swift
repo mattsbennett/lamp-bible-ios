@@ -393,23 +393,16 @@ final class CommentaryLinkReadTests: XCTestCase {
     /// By the type of each screen's body. Shown, the writing and the notes
     /// panel would read the app's own library.
     @MainActor
-    func testEveryScreenOverAWritingsOrANotesFilesHoldsThem() {
+    func testTheWritingAndTheNotesPanelHoldTheirFiles() {
         func holds<V: View>(_ screen: V.Type) -> Bool { String(reflecting: V.Body.self).contains("OpenFilesHold") }
         XCTAssertTrue(holds(DevotionalView.self))
         XCTAssertTrue(holds(ToolPanelView.self))
-        XCTAssertTrue(holds(PhonePinnedWriting.self))
-        XCTAssertFalse(holds(LinkedWritingSheet.self))
     }
 
     /// The pinned page shows the writing's pictures, and lets go of a
     /// writing that has gone, whose files have somewhere to move.
     @MainActor
     func testAPinnedWritingHoldsItsFilesWhileItIsShown() async throws {
-        func wait(_ what: String, for condition: () -> Bool) async throws {
-            let deadline = Date().addingTimeInterval(10)
-            while !condition(), Date() < deadline { try await Task.sleep(for: .milliseconds(50)) }
-            XCTAssertTrue(condition(), what)
-        }
         let database = try UserModulesFixture.empty(in: self)
         try database.saveModule(Module(id: "journal", type: .devotional, name: "Journal",
                                        filePath: "journal.lamp", isEditable: true))
@@ -423,28 +416,24 @@ final class CommentaryLinkReadTests: XCTestCase {
         let pane = PhoneStudyPane(defaults: suite.defaults, aiEnabled: false)
         let item = try XCTUnwrap(row.toDevotional()).writingPin(moduleID: "journal")
         pane.apply(.pin(item))
-        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
-        let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: UIScreen.main.bounds)
-        window.frame = CGRect(x: 0, y: 0, width: 390, height: 600)
-        func show() {
-            window.rootViewController = UIHostingController(rootView: PhonePinnedWriting(
+        func show() async throws -> Hosted {
+            let shown = Hosted(PhonePinnedWriting(
                 item: item, pane: pane, text: .current, translationID: "KJV",
                 store: WritingStore(database: database, manager: manager)
             ))
-            window.makeKeyAndVisible()
+            // The hold it was read under has ended by the time its page is up.
+            try await shown.eventually("the pinned writing") { await shown.pageText()?.contains("Words") == true }
+            XCTAssertTrue(OpenFiles.writings.contains(id), "Shown, and not held")
+            return shown
         }
-        defer { window.isHidden = true }
-        show()
-        try await wait("The pinned writing was never held") { OpenFiles.writings.contains(id) }
-        try await Task.sleep(for: .seconds(1))
-        XCTAssertTrue(OpenFiles.writings.contains(id), "Shown, and no longer held")
-        window.rootViewController = nil
-        try await wait("The closed pin is still held") { !OpenFiles.writings.contains(id) }
-        show()
-        try await wait("The pinned writing was never held") { OpenFiles.writings.contains(id) }
+        var shown = try await show()
+        shown.close()
+        try await shown.eventually("the closed pin to let go") { !OpenFiles.writings.contains(id) }
+        shown = try await show()
+        defer { shown.close() }
         try database.write { _ = try DevotionalEntry.deleteOne($0, key: id) }
         NotificationCenter.default.post(name: .writingsDidChange, object: nil)
-        try await wait("A writing that has gone is still held") { !OpenFiles.writings.contains(id) }
+        try await shown.eventually("a writing that has gone to be let go") { !OpenFiles.writings.contains(id) }
     }
 
     /// A commentary link from outside the app, handed to the deep-link

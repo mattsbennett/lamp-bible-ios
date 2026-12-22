@@ -403,6 +403,8 @@ final class TipTapPagePool {
     private var idle: [TipTapPage.Kind: TipTapPage] = [:]
     /// Every page handed out and not yet let go, idle or still held.
     private let live = NSHashTable<TipTapPage>.weakObjects()
+    /// Whose books and verses a page finds references by.
+    var readerTranslation: () -> String = { UserDatabase.shared.getSettings().readerTranslation }
 
     /// Loads a page ahead of need, so the first editor opened is warm.
     func warmUp(_ kind: TipTapPage.Kind) {
@@ -411,7 +413,7 @@ final class TipTapPagePool {
             live.add(page)
             idle[kind] = page
         }
-        idle[kind]?.useVerseCatalog(translationId: UserDatabase.shared.getSettings().readerTranslation)
+        idle[kind]?.useVerseCatalog(translationId: readerTranslation())
     }
 
     func take(_ kind: TipTapPage.Kind) -> TipTapPage {
@@ -543,8 +545,9 @@ final class NoteEditorHostView: UIView {
     private static var keyboardFrame: CGRect = .null
 
     var onContent: ((String) -> Void)?
-    /// Holds the files of the notes `onContent` writes to.
-    var holdFiles: (() -> OpenFiles.Hold)?
+    /// On the files of the note this edits, until its last words are handed
+    /// back. The pane can be on another chapter by then, or gone.
+    var files: OpenFiles.Hold?
     var onHeight: ((CGFloat) -> Void)?
     var onFormatting: ((NoteFormatting) -> Void)?
 
@@ -594,7 +597,7 @@ final class NoteEditorHostView: UIView {
         if page.documentKey != key { page.useMedia([:]) }
         page.useMedia(media)
         self.media = media
-        page.useVerseCatalog(translationId: UserDatabase.shared.getSettings().readerTranslation)
+        page.useVerseCatalog(translationId: TipTapPagePool.shared.readerTranslation())
         if let handle {
             page.showKeyboardBar(for: handle)
             handle.barIsOnKeyboard = page.hasKeyboardBar
@@ -635,7 +638,13 @@ final class NoteEditorHostView: UIView {
     /// report: a page reports edits a moment after them.
     @MainActor
     func detach() {
-        guard let page else { return }
+        // A save of the last words takes its own hold before this one ends.
+        let files = files
+        self.files = nil
+        guard let page else {
+            files?.end()
+            return
+        }
         if editorHasFocus {
             editorHasFocus = false
             NoteEditorFocus.shared.lastBlurredKey = key
@@ -643,9 +652,6 @@ final class NoteEditorHostView: UIView {
         }
         let onContent = onContent
         let reported = lastReported
-        // The pane can go before the page answers. A save of the answer
-        // takes its own hold before this one ends.
-        let files = holdFiles?()
         page.content { text in
             if let text, text != reported { onContent?(text) }
             files?.end()
@@ -817,7 +823,8 @@ struct PooledNoteEditor: UIViewRepresentable {
     let fontSize: CGFloat
     let handle: NoteEditorHandle
     let onContent: (String) -> Void
-    var holdFiles: (() -> OpenFiles.Hold)? = nil
+    /// The chapter of notes `onContent` writes to.
+    var notes: NotesScope? = nil
     let onHeight: (CGFloat) -> Void
     let onFootnote: () -> Void
     var media: NotePictureMap = [:]
@@ -826,6 +833,7 @@ struct PooledNoteEditor: UIViewRepresentable {
     func makeUIView(context: Context) -> NoteEditorHostView {
         let view = NoteEditorHostView()
         wire(view)
+        view.files = notes.map { OpenFiles.Hold(notes: $0) }
         let point = handle.focusOnOpen
         handle.focusOnOpen = nil
         handle.host = view
@@ -872,7 +880,6 @@ struct PooledNoteEditor: UIViewRepresentable {
 
     private func wire(_ view: NoteEditorHostView) {
         view.onContent = onContent
-        view.holdFiles = holdFiles
         view.onHeight = onHeight
         view.onFormatting = { [weak handle] formatting in
             if handle?.formatting != formatting { handle?.formatting = formatting }
@@ -888,8 +895,8 @@ struct NoteSectionEditor: View {
     let fontSize: CGFloat
     @ObservedObject var handle: NoteEditorHandle
     let onContent: (String) -> Void
-    /// Holds the files of the notes `onContent` writes to.
-    var holdFiles: (() -> OpenFiles.Hold)? = nil
+    /// The chapter of notes `onContent` writes to.
+    var notes: NotesScope? = nil
     let onFootnote: () -> Void
     /// Where the note's pictures are on this device, by id.
     var media: NotePictureMap = [:]
@@ -906,7 +913,7 @@ struct NoteSectionEditor: View {
             PooledNoteEditor(
                 key: key, markdown: content, fontSize: fontSize, handle: handle,
                 onContent: onContent,
-                holdFiles: holdFiles,
+                notes: notes,
                 onHeight: { newHeight in
                     let fitted = max(newHeight, 44)
                     if abs(fitted - height) > 0.5 { height = fitted }
@@ -915,6 +922,8 @@ struct NoteSectionEditor: View {
                 media: media,
                 onPicture: onPicture
             )
+            // An editor is one note's: what it still owes goes to that note.
+            .id(key)
             .frame(height: height)
             .background(Color(uiColor: .secondarySystemBackground).opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
         }

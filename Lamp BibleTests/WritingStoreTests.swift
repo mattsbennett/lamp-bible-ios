@@ -111,16 +111,16 @@ final class Hosted {
         return try? await page.evaluateJavaScript("window.editorAPI?.getContent()") as? String
     }
 
-    /// Typed on the page, which reports it a moment later. `then` runs
-    /// before it can.
-    func typeOnPage(_ mark: Int, then: @escaping @MainActor () -> Void = {}) async throws {
-        let page = try XCTUnwrap(find(WKWebView.self))
-        await withCheckedContinuation { continuation in
-            page.evaluateJavaScript("window.editorAPI.insertFootnoteRef('\(mark)'); true") { _, _ in
-                then()
-                continuation.resume()
-            }
-        }
+    /// Whether the document page can be typed in.
+    func pageTakesTyping() async -> Bool? {
+        try? await find(WKWebView.self)?
+            .evaluateJavaScript("document.querySelector('.ProseMirror')?.isContentEditable === true") as? Bool
+    }
+
+    /// Typed on the page, which reports it a moment later.
+    func typeOnPage(_ mark: Int) async throws {
+        _ = try await XCTUnwrap(find(WKWebView.self))
+            .evaluateJavaScript("window.editorAPI.insertFootnoteRef('\(mark)'); true")
     }
 }
 
@@ -134,10 +134,10 @@ final class ShownWriting: ObservableObject {
 struct FilesHost: View {
     @ObservedObject var shown: ShownWriting
     let store: WritingStore
-    var showsMarks = false
+    var didRead: ([String]) -> Void = { _ in }
     var body: some View {
-        WritingFilesSheet(writingID: shown.id, writingTitle: "Writing", canEdit: true, showsMarks: showsMarks,
-                          fontSize: 16, store: store)
+        WritingFilesSheet(writingID: shown.id, writingTitle: "Writing", canEdit: true, fontSize: 16, store: store,
+                          didRead: didRead)
     }
 }
 
@@ -806,6 +806,18 @@ final class WritingStoreTests: XCTestCase {
         }
     }
 
+    @MainActor func testAnEditorWithNoPicturesAsksForNoStore() throws {
+        let store = try fixture()
+        var asked = 0
+        func ask() -> WritingStore { asked += 1; return store }
+        for refs in [nil, []] as [[DevotionalMediaReference]?] {
+            let view = TipTapEditorView(markdownContent: .constant(""), fontSize: 16, editMode: .visual,
+                                        viewMode: .read, mediaRefs: refs, devotionalId: "abc", moduleId: "journal")
+            XCTAssertTrue(view.mediaMapKey(store: ask()).isEmpty)
+        }
+        XCTAssertEqual(asked, 0)
+    }
+
     @MainActor func testUnregisteredPictureRequestFails() throws {
         final class Request: NSObject, WKURLSchemeTask {
             let request = URLRequest(url: URL(string: "lamp-picture://image/\(UUID().uuidString)")!)
@@ -1311,33 +1323,6 @@ final class WritingStoreTests: XCTestCase {
         XCTAssertTrue(mine.isEmpty)
     }
 
-    /// The module was deleted here and made again under the same name while
-    /// the writing was open.
-    @MainActor func testAStaleEditorPutsNothingIntoAModuleMadeAgain() async throws {
-        let store = try await claimedStore()
-        let library = store.database.phone.library
-        let line = WritingSaveLine(moduleId: "journal", writingID: "abc", store: store)
-        try await ModuleDeletion(type: .devotional, moduleID: "journal", name: "Journal")
-            .perform(in: store.database, removed: {})
-        _ = try await library.createEditableModule(kind: .devotional, name: "Journal", id: "journal")
-        let edit = WritingSaveLine.Edit(writing: draft(), markdown: "Text of Edited")
-        do {
-            _ = try await line.saveHeld(edit, moduleId: "journal", over: 42, snapshot: line.takeSnapshot(), store: store)
-            XCTFail("Put a writing deleted here into the new module")
-        } catch is WritingStore.ModuleDeletedHere {}
-        let stored = try await store.storedSecond(id: "abc")
-        XCTAssertNil(stored)
-        XCTAssertEqual(line.access.stopped?.contains("Copy your text"), true)
-        let unstored = WritingSaveLine.Unstored()
-        unstored.retainIfStopped(line, dirty: true, departure: .init(edit))
-        XCTAssertEqual(unstored.edits, [edit])
-
-        // One opened since is the new module's own, and is put back as ever.
-        let fresh = WritingSaveLine(moduleId: "journal", writingID: "abc", store: store)
-        let result = try await fresh.saveHeld(edit, moduleId: "journal", over: 43, snapshot: fresh.takeSnapshot(), store: store)
-        guard case .putBack = result else { return XCTFail("\(result)") }
-    }
-
     /// Holds a save at its last step until it's let go.
     private final class PausedManager: ModuleSyncManager {
         @MainActor var paused = false
@@ -1412,24 +1397,16 @@ final class WritingStoreTests: XCTestCase {
                                 fontSize: 16, store: store)
         })
         defer { shown.close() }
-        func editable() async -> Bool? {
-            try? await shown.find(WKWebView.self)?
-                .evaluateJavaScript("document.querySelector('.ProseMirror')?.isContentEditable === true") as? Bool
-        }
-        func insert(_ id: Int) async throws {
-            _ = try await XCTUnwrap(shown.find(WKWebView.self))
-                .evaluateJavaScript("window.editorAPI.insertFootnoteRef('\(id)'); true")
-        }
         try await shown.eventually("the page") {
             try await shown.find(WKWebView.self)?.evaluateJavaScript("window.editorAPI?.getContent()") as? String == "First"
         }
         try await shown.press("Edit")
-        try await shown.eventually("editing") { await editable() == true }
-        try await insert(1)
+        try await shown.eventually("editing") { await shown.pageTakesTyping() == true }
+        try await shown.typeOnPage(1)
         // Its save finds the other copy.
-        try await shown.choose("Keep Mine as a Copy") { try await insert(2) }
+        try await shown.choose("Keep Mine as a Copy") { try await shown.typeOnPage(2) }
         try await shown.eventually("the copy") { manager.reached }
-        let still = await editable()
+        let still = await shown.pageTakesTyping()
         XCTAssertEqual(still, false)
         let kept = try XCTUnwrap(documents.documents(writingID: "kept").first { $0.name != "outline.md" }?.text)
         XCTAssertTrue(kept.contains("[^1]") && kept.contains("[^2]"), kept)
@@ -1474,7 +1451,8 @@ final class WritingStoreTests: XCTestCase {
         try await shown.eventually("the hold to end") { !OpenFiles.writings.contains("over") }
     }
 
-    /// A recovery gives the writing a new ID while its files are being read.
+    /// A recovery gives the writing a new ID while its files are being read
+    /// again, as after a sync.
     @MainActor func testALateReadOfTheFilesNeverLandsUnderAnotherID() async throws {
         var store = try await claimedStore()
         let documents = store.database.roots.documentStore
@@ -1482,24 +1460,26 @@ final class WritingStoreTests: XCTestCase {
         for name in ["one.md", "two.md"] {
             XCTAssertTrue(try documents.write(Data("New".utf8), writingID: "read-new", name: name, replacing: nil))
         }
-        // The first read is held back.
-        let started = OSAllocatedUnfairLock(initialState: 0), finished = OSAllocatedUnfairLock(initialState: 0)
+        // The first read is the sheet's own, which the new ID would cancel.
+        // The second isn't, and is held back.
+        let started = OSAllocatedUnfairLock(initialState: 0)
         let gate = AsyncStream<Void>.makeStream()
         store.afterRead = {
-            let first = started.withLock { $0 += 1; return $0 == 1 }
-            if first { for await _ in gate.stream {} }
-            finished.withLock { $0 += 1 }
+            let second = started.withLock { $0 += 1; return $0 == 2 }
+            if second { for await _ in gate.stream {} }
         }
+        var listed: [[String]] = []
         let writing = ShownWriting("read-old")
-        let shown = Hosted(FilesHost(shown: writing, store: store))
+        let shown = Hosted(FilesHost(shown: writing, store: store) { listed.append($0) })
         defer { gate.continuation.finish(); shown.close() }
-        try await shown.eventually("the first read") { started.withLock { $0 } == 1 }
+        try await shown.eventually("the first read") { listed == [["one.md"]] }
+        NotificationCenter.default.post(name: .writingDocumentsDidChange, object: nil)
+        try await shown.eventually("the second read") { started.withLock { $0 } == 2 }
         writing.id = "read-new"
-        try await shown.eventually("the new files") { shown.fileRows == 3 }
+        try await shown.eventually("the new files") { listed.count == 2 }
         gate.continuation.finish()
-        try await shown.eventually("the late read") { finished.withLock { $0 } == 2 }
-        for _ in 0..<20 { try await Task.sleep(for: .milliseconds(10)) }
-        XCTAssertEqual(shown.fileRows, 3)
+        try await shown.eventually("the late read") { listed.count == 3 }
+        XCTAssertEqual(listed, [["one.md"], ["one.md", "two.md"], ["one.md", "two.md"]])
     }
 
     func testLocalWritingDeletionThenModuleLossCannotRecover() async throws {
@@ -1628,6 +1608,74 @@ final class WritingStoreTests: XCTestCase {
         XCTAssertTrue(OpenFiles.writings.contains(id))
         await imports.publishChanges()
         XCTAssertFalse(OpenFiles.writings.contains(id))
+    }
+
+    /// What is held as each writing is saved.
+    private final class SavesManager: ModuleSyncManager {
+        @MainActor var held: [Set<String>] = []
+        override func scheduleLibraryPass() async { await note() }
+        @MainActor private func note() { held.append(OpenFiles.writings) }
+    }
+
+    /// Asks whether a writing is held as its picture is copied in.
+    private final class CopyWatch: FileManager, @unchecked Sendable {
+        @MainActor var copies: [(id: String, held: Bool)] = []
+        var refuses = false
+        override func copyItem(at source: URL, to destination: URL) throws {
+            let id = destination.deletingLastPathComponent().lastPathComponent
+            // The import runs off the main thread, which waits for it unblocked.
+            DispatchQueue.main.sync { copies.append((id, OpenFiles.writings.contains(id))) }
+            if refuses { throw CocoaError(.fileWriteOutOfSpace) }
+            try super.copyItem(at: source, to: destination)
+        }
+    }
+
+    /// A shared writing's pictures go in before it does, under an ID nothing
+    /// else names yet.
+    @MainActor func testASharedWritingIsHeldFromBeforeItsPicturesAreCopiedUntilItIsSaved() async throws {
+        let fixture = try await claimedStore()
+        let manager = SavesManager(database: fixture.database)
+        await manager.initialConflictLoad?.value
+        let store = WritingStore(database: fixture.database, manager: manager)
+        var shared = draft("Shared", id: "shared-out")
+        shared.media = [.init(id: "map", type: .image, filename: "map.png", mimeType: "image/png")]
+        try store.ensureMediaFolder(writingId: shared.id, moduleId: "journal")
+        try Data([1]).write(to: store.mediaFolder(writingId: shared.id, moduleId: "journal").appendingPathComponent("map.png"))
+        let bundle = try DevotionalSharingManager.shared.exportForSharing(shared, moduleId: "journal", store: store)
+        defer { try? FileManager.default.removeItem(at: bundle) }
+
+        let files = CopyWatch()
+        let saved = try await DevotionalSharingManager(fileManager: files).importAndSave(bundle, moduleId: "journal", store: store)
+        let id = try XCTUnwrap(saved.first).id
+        XCTAssertEqual(files.copies.map(\.id), [id])
+        XCTAssertEqual(files.copies.map(\.held), [true])
+        XCTAssertEqual(manager.held.map { $0.contains(id) }, [true])
+        XCTAssertFalse(OpenFiles.writings.contains(id))
+
+        files.refuses = true
+        do {
+            _ = try await DevotionalSharingManager(fileManager: files).importAndSave(bundle, moduleId: "journal", store: store)
+            XCTFail("Imported without its picture")
+        } catch is CocoaError {}
+        XCTAssertEqual(files.copies.map(\.held), [true, true])
+        XCTAssertFalse(OpenFiles.writings.contains(try XCTUnwrap(files.copies.last).id))
+        XCTAssertEqual(manager.held.count, 1)
+    }
+
+    @MainActor func testEveryWritingInASharedFileIsHeldUntilTheLastIsSaved() async throws {
+        let fixture = try await claimedStore()
+        let manager = SavesManager(database: fixture.database)
+        await manager.initialConflictLoad?.value
+        let store = WritingStore(database: fixture.database, manager: manager)
+        let file = store.database.documentsURL.appendingPathComponent("shared.lamp")
+        try JSONEncoder().encode(DevotionalModuleFile(
+            id: "shared", name: "Shared", entries: [draft("One", id: "one"), draft("Two", id: "two")]
+        )).write(to: file)
+        let saved = try await DevotionalSharingManager.shared.importAndSave(file, moduleId: "journal", store: store)
+        let ids = Set(saved.map(\.id))
+        XCTAssertEqual(ids.count, 2)
+        XCTAssertEqual(manager.held.map { $0.isSuperset(of: ids) }, [true, true])
+        XCTAssertTrue(OpenFiles.writings.isDisjoint(with: ids))
     }
 
     @MainActor func testADocumentSaveHoldsItsWritingHoweverItEnds() async throws {

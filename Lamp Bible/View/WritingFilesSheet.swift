@@ -228,6 +228,8 @@ struct WritingFilesSheet: View {
     /// The writing's reading size, which a file is read at too.
     let fontSize: CGFloat
     var store: WritingStore = .shared
+    /// Told what is listed once a read has been taken in, or dropped.
+    var didRead: ([String]) -> Void = { _ in }
     @Environment(\.dismiss) private var dismiss
     @State private var files: [WritingFile] = []
     @State private var loaded = false
@@ -416,6 +418,7 @@ struct WritingFilesSheet: View {
         countReads += 1
         let read = countReads
         let loaded = await WritingDocuments.load(writingID: writingID, store: store)
+        defer { didRead(files.map(\.id)) }
         guard read == countReads, !Task.isCancelled else { return }
         files = loaded
         self.loaded = true

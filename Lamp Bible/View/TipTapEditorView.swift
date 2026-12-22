@@ -456,11 +456,13 @@ struct TipTapEditorView<Header: View>: UIViewRepresentable {
 
     // MARK: - Helpers
 
-    func mediaMapKey(store: WritingStore = .shared) -> [String: EditorPicture] {
-        guard let refs = mediaRefs,
+    /// The store is asked for only where there are files to find.
+    func mediaMapKey(store: @autoclosure () -> WritingStore = .shared) -> [String: EditorPicture] {
+        guard let refs = mediaRefs, !refs.isEmpty,
               let devId = devotionalId,
               let modId = moduleId else { return [:] }
 
+        let store = store()
         var map: [String: EditorPicture] = [:]
         for ref in refs {
             if let url = try? store.mediaURL(for: ref, writingId: devId, moduleId: modId) {
