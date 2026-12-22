@@ -353,12 +353,16 @@ class ModuleDatabase {
         }
     }
 
-    // Reset and recovery replace ownership, including the old file's roots.
-    var roots: PhoneRoots {
+    // A read may span the claim. The move copies files and leaves the old
+    // folders in place. Editors pin their destinations until reset or relaunch.
+    var readRoots: PhoneRoots { roots(pinning: false) }
+    var roots: PhoneRoots { roots(pinning: true) }
+
+    private func roots(pinning: Bool) -> PhoneRoots {
         ownership.withLock { state in
             if let roots = state.resolvedRoots { return roots }
             let roots = PhoneRoots(documents: documentsURL, library: state.syncClaimed ? phone.library.rootURL : nil)
-            state.resolvedRoots = roots
+            if pinning { state.resolvedRoots = roots }
             return roots
         }
     }

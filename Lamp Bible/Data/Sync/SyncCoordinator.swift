@@ -45,7 +45,9 @@ class SyncCoordinator: ObservableObject {
 
     func libraryMoving(source: String, name: String?, reason: String) {
         let message: String
-        if reason == "lowSpace" {
+        if reason == "rootsInUse" {
+            message = "Close Lamp and open it again to finish moving your library. Sync is paused until then."
+        } else if reason == "lowSpace" {
             message = "Not enough free space to finish moving your library"
         } else if reason == "timeout" {
             message = "The server took too long to answer"
@@ -230,19 +232,16 @@ class SyncCoordinator: ObservableObject {
     /// says to put them back, is kept until they are.
     private static func settleSetAsideDocuments(_ database: ModuleDatabase, restoring: Bool) throws {
         let fileManager = FileManager.default
-        // Resolving roots pins them for this database generation. Leave
-        // the launch move free to claim them unless a switch needs us.
-        // Asking core for library workspaces can migrate an earlier folder.
-        // An unclaimed phone only ever set documents aside in Documents.
-        let selected = PhoneRoots(documents: database.documentsURL,
-                                  library: database.isSyncClaimed ? database.phone.library.rootURL : nil)
+        // A pending provider transition blocks the claim until recovery
+        // finishes. No editor retains these paths.
+        let selected = database.readRoots
         let setAside = setAsideDocumentsURL(selected)
         guard fileManager.fileExists(atPath: setAside.path) else { return }
         guard restoring else {
             try? fileManager.removeItem(at: setAside)
             return
         }
-        let documents = database.roots.documentStore.rootURL
+        let documents = selected.documentStore.rootURL
         guard fileManager.fileExists(atPath: documents.path) else {
             try fileManager.moveItem(at: setAside, to: documents)
             return
@@ -338,23 +337,22 @@ class SyncCoordinator: ObservableObject {
         schedule: () -> Void, hook: (ModuleDatabase.WipeStep) async throws -> Void = { _ in }
     ) async throws {
         try await LibrarySyncPass.withPassGate(manager, waiting: true, schedule: schedule) {
-            // A running pass can still read or install writing documents.
-            if database.isAppDatabase || database.isSyncClaimed {
-                let fileManager = FileManager.default
-                let documents = database.roots.documentStore.rootURL
-                let setAside = Self.setAsideDocumentsURL(database.roots)
-                if fileManager.fileExists(atPath: setAside.path) { try fileManager.removeItem(at: setAside) }
-                if fileManager.fileExists(atPath: documents.path) {
-                    try fileManager.moveItem(at: documents, to: setAside)
-                }
+            // The pass gate excludes the move for the whole wipe, including rollback.
+            let selected = database.readRoots
+            let fileManager = FileManager.default
+            let documents = selected.documentStore.rootURL
+            let setAside = Self.setAsideDocumentsURL(selected)
+            if fileManager.fileExists(atPath: setAside.path) { try fileManager.removeItem(at: setAside) }
+            if fileManager.fileExists(atPath: documents.path) {
+                try fileManager.moveItem(at: documents, to: setAside)
             }
             do {
                 try await database.wipeAllSyncableData(hook: hook)
             } catch {
-                if database.isAppDatabase || database.isSyncClaimed { try? Self.settleSetAsideDocuments(database, restoring: true) }
+                try? Self.settleSetAsideDocuments(database, restoring: true)
                 throw error
             }
-            if database.isAppDatabase || database.isSyncClaimed { try? Self.settleSetAsideDocuments(database, restoring: false) }
+            try? Self.settleSetAsideDocuments(database, restoring: false)
         }
     }
 
@@ -516,6 +514,13 @@ class SyncCoordinator: ObservableObject {
     }
 
     // MARK: - Sync Operations
+
+    // Only an explicit retry bypasses conversion back-off. Background
+    // flushes, foreground checks and queued follow-ups all use syncAll.
+    func syncNow() async throws {
+        if LibraryConversion.finalEnabled { database.conversionGate.clearRests() }
+        try await syncAll()
+    }
 
     /// Perform a full sync of all content
     /// Delegates to ModuleSyncManager with the configured storage provider

@@ -585,7 +585,7 @@ struct SettingsView: View {
                             Task {
                                 moduleSyncInProgress = true
                                 do {
-                                    try await syncCoordinator.syncAll()
+                                    try await syncCoordinator.syncNow()
                                     // A sync that went through means the server answers.
                                     iCloudAvailable = await syncCoordinator.isAvailable
                                     countRevision &+= 1

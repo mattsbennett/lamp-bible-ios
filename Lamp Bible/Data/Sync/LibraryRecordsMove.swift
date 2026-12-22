@@ -237,7 +237,7 @@ enum LibraryRecordsMove {
 
     @MainActor static func atLaunch() async {
         guard enabled, !ModuleDatabase.shared.isSyncClaimed else { return }
-        await atLaunch(manager: .shared, checks: .shared) {
+        await atLaunch(manager: .shared, checks: .shared, conversion: .live) {
             if let storage = libraryEndpoint(for: ModuleSyncManager.shared.getStorage()) {
                 LibrarySyncPass.schedule(on: storage, after: 0)
             }
@@ -245,15 +245,16 @@ enum LibraryRecordsMove {
     }
 
     /// Give the move first use of the roots. If the splash stops waiting,
-    /// claimSync still excludes a reader that got there first.
+    /// claimSync still excludes an editor that got there first.
     @MainActor @discardableResult
     static func atLaunch(
-        manager: ModuleSyncManager, checks: SyncCoordinator,
+        manager: ModuleSyncManager, checks: SyncCoordinator, conversion: LibraryConversion,
         listing: @escaping @MainActor () async -> Void = { await PhoneLibrary.launchTask.value },
         sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         schedule: @escaping @MainActor () -> Void
     ) async -> Task<Void, Never>? {
         let store = manager.database
+        precondition(conversion.database === store)
         guard !store.isSyncClaimed else { return nil }
         // A partial conversion is normal and needs no sync warning.
         let claims = await Task.detached { store.claimedKinds }.value
@@ -265,15 +266,20 @@ enum LibraryRecordsMove {
             do {
                 try await LibrarySyncPass.withPassGate(manager, waiting: true, schedule: schedule) {
                     guard !manager.database.isSyncClaimed else { return }
-                    if LibraryConversion.finalEnabled, checks.settings.backend != .none {
+                    if conversion.finalMode, checks.settings.backend == .none {
+                        await conversion.finishMove(manager: manager, checks: checks, source: nil)
+                    } else if conversion.finalMode {
                         // An editor may have deferred only the last claim.
                         // Give it first use of the roots, but still check the server.
                         guard let endpoint = libraryEndpoint(for: checks.activeStorage) else { return }
-                        let pass = LibrarySyncPass(storage: endpoint, source: endpoint.librarySource)
-                        try await pass.resumeFinalMove()
+                        var pass = LibrarySyncPass(storage: endpoint, source: endpoint.librarySource,
+                                                   database: store, defaults: checks.checkDefaults)
+                        pass.coordinator = checks
+                        pass.noticeManager = manager
+                        try await pass.resumeFinalMove(conversion)
                     } else {
                         await run(manager: manager, source: LibraryConversionPreflight.librarySource(for: checks.settings),
-                                  checks: checks)
+                                  checks: checks, finalMode: false)
                     }
                     if manager.database.isSyncClaimed {
                         LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE sync claimed ms=\(elapsedMS())").write()
@@ -281,7 +287,7 @@ enum LibraryRecordsMove {
                 }
             } catch {
                 // Waiting for the gate throws only on cancellation.
-                if !LibraryConversion.finalEnabled, !manager.database.isSyncClaimed, let source = LibraryConversionPreflight.librarySource(for: checks.settings) {
+                if !conversion.finalMode, !manager.database.isSyncClaimed, let source = LibraryConversionPreflight.librarySource(for: checks.settings) {
                     checks.recordsMoveDeferred(source: source)
                 }
                 LibraryConversionPreflight.LogLine(publicText: "LIBRARY MOVE sync deferred=\(PhoneLibrary.errorCase(error))").write()
@@ -337,7 +343,10 @@ enum LibraryRecordsMove {
                     checks.recordsMoveDeferred(source: source)
                 }
             }
-            if finalMode, !store.isSyncClaimed, (error as? Stop) != .rootsInUse {
+            if finalMode, !store.isSyncClaimed {
+                if (error as? Stop) == .rootsInUse {
+                    return source == nil ? nil : .init(reason: reason, moduleID: nil)
+                }
                 return .failure(error)
             }
         }

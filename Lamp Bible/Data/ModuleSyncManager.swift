@@ -145,14 +145,15 @@ class ModuleSyncManager: ObservableObject {
                 """, arguments: [LampModuleKind.devotional.rawValue, copies])
         }
         guard !originals.isEmpty else { return nil }
-        let documents = database.roots.documentStore
+        let roots = database.readRoots
+        let documents = roots.documentStore
         for id in originals {
             var folder: ObjCBool = false
             if FileManager.default.fileExists(atPath: documents.folderURL(writingID: id).path,
                                               isDirectory: &folder), folder.boolValue { return notice.id }
         }
         let ids = Set(originals.map(LampExactID.init))
-        let reviews = database.roots.reviewStore
+        let reviews = roots.reviewStore
         for (id, key) in try reviews.reviewed() where ids.contains(LampExactID(id)) {
             if let review = try? reviews.review(writingID: id, documentKey: key), !review.isEmpty { return notice.id }
         }
@@ -239,7 +240,7 @@ class ModuleSyncManager: ObservableObject {
     init(database source: ModuleDatabase, now: @escaping @Sendable () -> Date = { Date() }) {
         self.now = now
         database = source
-        moduleMedia = ModuleMediaStorage(database: source)
+        moduleMedia = ModuleMediaStorage(database: source, forInstallation: true)
         // The read-only launch diagnostic needs only the exporters.
         guard !source.readOnly else { return }
         initialConflictLoad = Task.detached { [weak self] in
@@ -1055,9 +1056,13 @@ class ModuleSyncManager: ObservableObject {
         libraryPaths: [String],
         claims: Set<ModuleType>? = nil,
         hasMediaFolder: Bool = true,
+        conversionCache: ModuleMediaStorage? = nil,
         stagingFolder: URL,
         placed: inout [LampModuleMedia.Placed]
     ) throws -> LampModuleMediaReport {
+        // Conversion owns the pass gate and stages in the old cache before
+        // the move copies it. An independent import must pin its destination.
+        let media = conversionCache ?? moduleMedia
         let destination: (String) -> URL?
         // A commentary's picture whose name another file in its folder holds
         // in another case is refused, as its pass refuses to fetch it there
@@ -1067,10 +1072,10 @@ class ModuleSyncManager: ObservableObject {
         switch type {
         case .book where hasMediaFolder:
             let otherModules = try database.moduleIDs(otherThan: .book, claims: claims)
-            destination = { [moduleMedia] path in
+            destination = { path in
                 guard let remotePath = try? LampSyncFolderLayout.bookMediaPath(moduleID: id, path: path) else { return nil }
                 return LampBookMediaFiles.installURL(
-                    forRemotePath: remotePath, folders: moduleMedia.bookFolders(for:),
+                    forRemotePath: remotePath, folders: media.bookFolders(for:),
                     otherModules: otherModules
                 )
             }
@@ -1081,12 +1086,12 @@ class ModuleSyncManager: ObservableObject {
                 commentaries: commentaries.contains(where: { $0.utf8.elementsEqual(id.utf8) }) ? commentaries : commentaries + [id],
                 remotePaths: libraryPaths
             )
-            destination = { [moduleMedia] path in
+            destination = { path in
                 guard let remotePath = try? LampSyncFolderLayout.commentaryMediaPath(moduleID: id, filename: path)
                 else { return nil }
                 return LampBookMediaFiles.installURL(
                     forCommentaryRemotePath: remotePath, ids: ids,
-                    folders: moduleMedia.commentaryFolders(for:among:)
+                    folders: media.commentaryFolders(for:among:)
                 )
             }
         default:

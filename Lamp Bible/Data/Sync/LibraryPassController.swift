@@ -3,7 +3,7 @@ import LampCore
 import LampModuleKit
 import os
 
-/// Resolved on first use per database generation. Fixtures have their own
+/// Pinned by the first editor per database generation. Fixtures have their own
 /// database and roots, so they never touch the app's files.
 struct PhoneRoots {
     let documents: URL
@@ -475,10 +475,10 @@ extension LibrarySyncPass {
     }
 
     // The launch gate may run before a foreground pass can get to the roots.
-    func resumeFinalMove() async throws {
+    func resumeFinalMove(_ conversion: LibraryConversion) async throws {
         checks?.libraryCheckStarted(source: source)
         do {
-            if case .moving(let pause) = try await prepareFinal(.live, knownArchiveRevision: nil) {
+            if case .moving(let pause) = try await prepareFinal(conversion, knownArchiveRevision: nil) {
                 await reportMove(pause)
             }
         } catch {
@@ -609,6 +609,7 @@ extension LibrarySyncPass {
     /// they're cached, since a read elsewhere can fill that cache with a
     /// copy older than an edit saved meanwhile.
     static func hasLocalWork(at storage: any LibraryEndpoint) async -> Bool {
+        if LibraryConversion.finalEnabled, !ModuleDatabase.shared.isSyncClaimed { return true }
         let settings: UserSettings?
         if ModuleDatabase.shared.isSyncClaimed {
             // Read without filling the UI cache from a background task.
@@ -629,6 +630,8 @@ extension LibrarySyncPass {
     }
 
     func hasLocalWork() async -> Bool {
+        // The move itself is work, even when all local files agree.
+        if finalMode, !database.isSyncClaimed { return true }
         if await hasPersonalWork() { return true }
         if database.isSyncClaimed {
             let marks = await Self.localMarks(database)
@@ -674,7 +677,7 @@ extension LibrarySyncPass {
     nonisolated static func hasUnsentDocuments(
         source: String, database: ModuleDatabase, records: @autoclosure () -> LampSyncFileRecords?
     ) -> Bool {
-        let documents = database.roots.documentStore
+        let documents = database.readRoots.documentStore
         guard let held = try? documents.held(), !held.isEmpty, let records = records() else { return false }
         return held.contains { path, url in
             guard let digest = try? LampSyncContentRevision.digest(forFileAt: url) else { return false }
@@ -693,7 +696,7 @@ extension LibrarySyncPass {
     nonisolated static func hasUnsentReviews(
         source: String, database: ModuleDatabase, records: @autoclosure () -> LampSyncFileRecords?
     ) -> Bool {
-        let reviews = database.roots.reviewStore
+        let reviews = database.readRoots.reviewStore
         guard let paths = try? reviews.paths(), !paths.isEmpty, let records = records() else { return false }
         return paths.contains { path in
             guard let digest = try? LampSyncContentRevision.digest(forFileAt: reviews.rootURL.appendingPathComponent(path))
@@ -732,7 +735,7 @@ extension LibrarySyncPass {
         // An installed writing has no editable export but can have local documents.
         func unsentDocuments() -> Bool {
             let folder = LampWritingWorkspaceLayout.directoryName(for: writingID)
-            guard let held = try? database.roots.documentStore.documents(writingID: writingID) else { return true }
+            guard let held = try? database.readRoots.documentStore.documents(writingID: writingID) else { return true }
             for document in held {
                 guard let path = try? LampWritingWorkspaceLayout.documentPath(folder: folder, name: document.name)
                 else { continue }

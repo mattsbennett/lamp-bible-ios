@@ -2001,7 +2001,7 @@ final class PersonalConversionTests: XCTestCase {
         await conversion.run(nil)
         store.conversionGate.endEdit(.highlights)
         XCTAssertEqual(attempts, 0)
-        _ = try store.conversionGate.failed(.highlights, endpoint: nil, from: start - .seconds(1), to: start)
+        _ = try store.conversionGate.failed(.highlights, endpoint: nil, from: start - .seconds(1), to: start, finalMode: false)
         await conversion.run(nil)
         XCTAssertEqual(attempts, 0)
         conversion.clock = { start + .seconds(11) }

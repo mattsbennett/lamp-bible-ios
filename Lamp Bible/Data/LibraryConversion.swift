@@ -195,9 +195,12 @@ struct LibraryConversion {
             state.withLock { $0.rests[Key(kind: kind, endpoint: endpoint)]?.failedListings = 0 }
         }
 
+        func clearRests() { state.withLock { $0.rests.removeAll() } }
+
         func failed(
             _ kind: ModuleType, endpoint: String?, from start: ContinuousClock.Instant,
-            to now: ContinuousClock.Instant, listing: Bool = false, device: Bool = false, pause: Pause = .failed
+            to now: ContinuousClock.Instant, finalMode: Bool, listing: Bool = false, device: Bool = false,
+            pause: Pause = .failed
         ) throws -> Int64 {
             try state.withLock {
                 try Task.checkCancellation()
@@ -205,7 +208,7 @@ struct LibraryConversion {
                 let starts = $0.rests[key]?.failedStarts ?? 0
                 let listings = $0.rests[key]?.failedListings ?? 0
                 let previous = listing ? listings : starts
-                let cap = Duration.seconds(3600)
+                let cap = Duration.seconds(finalMode ? 60 : 3600)
                 var delay = device ? cap : min(cap, start.duration(to: now) * 10)
                 // Even a one-attosecond attempt reaches the cap within 72 doublings.
                 for _ in 0..<previous where delay > .zero && delay < cap {
@@ -229,6 +232,7 @@ struct LibraryConversion {
 
     enum Failure: Error {
         case blocked, changed, identity, incomplete, counts, expired, unsupported, laterStart, waitingForRevision, missingOnRead
+        case replaced
     }
 
     enum ClaimChange: String, Error {
@@ -650,7 +654,7 @@ struct LibraryConversion {
             try checkCancellation(error)
             let now = clock()
             progress.retryAfter = try database.conversionGate.failed(
-                kind, endpoint: endpoint, from: start, to: now, listing: true, pause: .failure(error)
+                kind, endpoint: endpoint, from: start, to: now, finalMode: finalMode, listing: true, pause: .failure(error)
             )
             guard case Failure.expired = error else { throw error }
             let seconds = start.duration(to: now).components.seconds
@@ -705,7 +709,7 @@ struct LibraryConversion {
                 // Even a refusal before export can repeat a full scan every pass.
                 try checkCancellation(error)
                 progress.retryAfter = try database.conversionGate.failed(
-                    kind, endpoint: key, from: preparing, to: clock(), pause: .failure(error)
+                    kind, endpoint: key, from: preparing, to: clock(), finalMode: finalMode, pause: .failure(error)
                 )
                 throw error
             }
@@ -813,6 +817,9 @@ struct LibraryConversion {
         }
         var plans: [(id: String, path: String, revision: String?, method: Method, recorded: Bool)] = []
         var protect = Set<LampExactID>()
+        let rebuilt = Set((note.entries[kind.rawValue] ?? []).compactMap {
+            $0.rebuiltWithRecord == true && $0.endpoint == key ? LampExactID($0.path) : nil
+        })
         for module in report.modules {
             try Task.checkCancellation()
             progress.moduleID = module.id
@@ -828,7 +835,11 @@ struct LibraryConversion {
                 var listed = remote?.revision ?? (entry?.isMember == true ? entry?.revision : nil)
                 // Core cannot include a name without a revision in its
                 // listing. A rebuild could then look like a fresh upload.
-                if remote != nil, listed == nil {
+                // On resume the manifest can still name the old revision.
+                // Recheck a staged rebuild so a long replacement doesn't
+                // consume every pass's start budget ahead of the next file.
+                if let remote, remote.revision == nil,
+                   listed == nil || (rebuilt.contains(LampExactID(path)) && LampSyncConditionalWrite.namesSameRevision(listed, revision)) {
                     listed = try await makeDeadline(from: clock(), after: .seconds(60)).remote {
                         try await server.storage.revision(path: path)
                     }
@@ -985,7 +996,7 @@ struct LibraryConversion {
             }
             do {
                 do { try await install() }
-                catch where finalMode && entry.method == .fetched && Self.permanentShape(error) {
+                catch where finalMode && entry.method == .fetched && Self.shouldRebuild(error) {
                     if case Refusal.editableBook = error { throw error }
                     entry.method = .rebuilt
                     entry.rebuiltWithRecord = entry.recorded ? true : nil
@@ -1152,6 +1163,10 @@ struct LibraryConversion {
         installFailure(error) != .retryable
     }
 
+    private static func shouldRebuild(_ error: Error) -> Bool {
+        (error as? Failure) == .replaced || permanentShape(error)
+    }
+
     // Include installation, the digest and the durable staging note in one
     // attempt. A failure after accepting the download would repeat that
     // download on every pass, even when the failure itself is immediate.
@@ -1183,14 +1198,14 @@ struct LibraryConversion {
                     failure = error
                 }
             }
-            if finalMode, Self.permanentShape(failure) { throw failure }
+            if finalMode, Self.shouldRebuild(failure) { throw failure }
             let now = clock()
             // Bad bytes and permanent refusals belong to this revision.
-            // Device work (including saving either note) gets the full hour.
+            // Device work (including saving either note) gets the full rest.
             let contentFailure = failure is Refusal || failure is LampZlib.DecompressionError
             progress.retryAfter = try database.conversionGate.failed(
-                kind, endpoint: entry.endpoint, from: start, to: now, device: accepted && !contentFailure,
-                pause: .failure(failure)
+                kind, endpoint: entry.endpoint, from: start, to: now, finalMode: finalMode,
+                device: accepted && !contentFailure, pause: .failure(failure)
             )
             guard case Failure.expired = failure, !accepted, entry.method == .fetched else { throw failure }
             let elapsed = start.duration(to: now)
@@ -1201,13 +1216,24 @@ struct LibraryConversion {
         }
     }
 
-    private func download(_ path: String, revision: String?, from server: Server, to archive: URL) async throws {
+    private func download(
+        _ path: String, revision: String?, from server: Server, to archive: URL, confirmReplacement: Bool = false
+    ) async throws {
         let backstop = makeDeadline(from: clock(), after: .seconds(300))
         let body = try await backstop.remote { [storage = server.storage] in
             try await storage.read(path: path, into: archive)
         }
         guard let body else { throw Failure.missingOnRead }
-        guard let revision, LampSyncConditionalWrite.namesSameRevision(body.revision, revision) else {
+        guard let revision, let received = body.revision, !received.isEmpty else { throw Failure.waitingForRevision }
+        if !LampSyncConditionalWrite.namesSameRevision(received, revision) {
+            // A folder listing can repeat the manifest's old agreement. Only
+            // an independent probe matching the body confirms a replacement.
+            if confirmReplacement {
+                let current = try await backstop.remote { [storage = server.storage] in
+                    try await storage.revision(path: path)
+                }
+                if LampSyncConditionalWrite.namesSameRevision(received, current) { throw Failure.replaced }
+            }
             throw Failure.waitingForRevision
         }
     }
@@ -1241,7 +1267,8 @@ struct LibraryConversion {
         try await LampSyncScratchFile.with { scratch in
             let folder = scratch.deletingLastPathComponent()
             let archive = scratch.appendingPathExtension("lamp")
-            try await download(entry.path, revision: entry.revision, from: server, to: archive)
+            try await download(entry.path, revision: entry.revision, from: server, to: archive,
+                               confirmReplacement: finalMode)
             accepted = true
             // Canonical read-only .lamp files cannot use a filename fallback.
             // Inspect on disk so media preparation can use the same unpack.
@@ -1288,6 +1315,7 @@ struct LibraryConversion {
                 try Task.checkCancellation()
                 let report = try ModuleSyncManager.forPass(in: database).placeCarriedMedia(
                     prepared, of: entry.id, type: kind, libraryPaths: paths,
+                    conversionCache: ModuleMediaStorage(documentsURL: database.documentsURL),
                     stagingFolder: folder.appendingPathComponent("placing"), placed: &placed
                 )
                 for file in report.files {

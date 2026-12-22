@@ -20,18 +20,22 @@ class ModuleMediaStorage {
     private let documentsURL: URL?
 
     private let database: ModuleDatabase?
-    private var roots: PhoneRoots {
+    private let forInstallation: Bool
+    private func roots(writing: Bool = false) -> PhoneRoots {
         if let documentsURL { return PhoneRoots(documents: documentsURL, library: nil) }
-        return (database ?? .shared).roots
+        let store = database ?? .shared
+        return writing || forInstallation ? store.roots : store.readRoots
     }
 
-    init(database: ModuleDatabase) {
+    init(database: ModuleDatabase, forInstallation: Bool = false) {
         self.database = database
+        self.forInstallation = forInstallation
         documentsURL = nil
     }
 
     init(documentsURL: URL? = nil) {
         database = nil
+        forInstallation = false
         self.documentsURL = documentsURL
     }
 
@@ -40,11 +44,11 @@ class ModuleMediaStorage {
     /// The generic operations share the book import destination. Commentaries
     /// and dictionaries have their own folders, even for the same ID.
     func mediaDirectory(for moduleId: String) -> URL {
-        bookFolders(for: moduleId).install
+        roots(writing: true).pictures(moduleId, kind: .book, among: []).install
     }
 
     private func writableDirectory(for moduleId: String) throws -> URL {
-        let folders = bookFolders(for: moduleId)
+        let folders = roots(writing: true).pictures(moduleId, kind: .book, among: [])
         // With no valid ID, install is the parent shared by every module.
         guard !folders.read.isEmpty else { throw ModuleMediaError.invalidModuleID }
         return folders.install
@@ -63,12 +67,14 @@ class ModuleMediaStorage {
     /// Get the local file URL for a media reference
     /// Returns nil if the file doesn't exist locally
     func getMediaURL(for mediaRef: MediaReference, moduleId: String) -> URL? {
-        if roots.library != nil {
-            guard let url = bookMediaURL(for: mediaRef, moduleId: moduleId), url.isFileURL else { return nil }
+        let snapshot = roots()
+        let folders = snapshot.pictures(moduleId, kind: .book, among: [])
+        if snapshot.library != nil {
+            guard let url = LampBookMediaFiles.url(for: mediaRef.filename, in: folders), url.isFileURL else { return nil }
             return url
         }
         guard BookMediaPath.isSafeMediaPath(mediaRef.filename) else { return nil }
-        let fileURL = mediaDirectory(for: moduleId).appendingPathComponent(mediaRef.filename)
+        let fileURL = folders.install.appendingPathComponent(mediaRef.filename)
         if fileManager.fileExists(atPath: fileURL.path) {
             return fileURL
         }
@@ -88,7 +94,7 @@ class ModuleMediaStorage {
     /// Books use the shared cache before the sync claim. Afterwards core
     /// supplies the library's read order and book-only install directory.
     func bookFolders(for moduleId: String) -> LampBookMediaFiles.Folders {
-        roots.pictures(moduleId, kind: .book, among: [])
+        roots().pictures(moduleId, kind: .book, among: [])
     }
 
     // MARK: - Commentaries
@@ -96,7 +102,7 @@ class ModuleMediaStorage {
     /// A commentary always has its own kind's folder. Core excludes
     /// invalid IDs and folders shared by differently spelled IDs.
     func commentaryFolders(for moduleId: String, among otherCommentaries: [String]) -> LampBookMediaFiles.Folders {
-        roots.pictures(moduleId, kind: .commentary, among: otherCommentaries)
+        roots().pictures(moduleId, kind: .commentary, among: otherCommentaries)
     }
 
     /// Where a picture a commentary names is here, or nil: not here yet, or
@@ -108,7 +114,7 @@ class ModuleMediaStorage {
 
     /// Dictionary pictures have their own folder, even for a shared module ID.
     func dictionaryFolders(for moduleId: String, among dictionaries: [String]) -> LampBookMediaFiles.Folders {
-        roots.pictures(moduleId, kind: .dictionary, among: dictionaries)
+        roots().pictures(moduleId, kind: .dictionary, among: dictionaries)
     }
 
     /// Where a picture a book names is: here, or the web address it names.
@@ -120,7 +126,8 @@ class ModuleMediaStorage {
     /// finds it there; nil for a name sync can't carry, or that climbs out
     /// of the book's folder.
     func bookMediaInstallURL(for mediaRef: MediaReference, moduleId: String) -> URL? {
-        LampBookMediaFiles.installURL(forFilename: mediaRef.filename, in: bookFolders(for: moduleId))
+        let folders = roots(writing: true).pictures(moduleId, kind: .book, among: [])
+        return LampBookMediaFiles.installURL(forFilename: mediaRef.filename, in: folders)
     }
 
     /// A book's picture where `bookMediaURL` found it, read here or fetched
@@ -273,7 +280,7 @@ class ModuleMediaStorage {
     /// Delete a media file
     func deleteMedia(_ mediaRef: MediaReference, moduleId: String) throws {
         let url: URL
-        if roots.library != nil {
+        if roots(writing: true).library != nil {
             guard let destination = bookMediaInstallURL(for: mediaRef, moduleId: moduleId) else { return }
             url = destination
         } else {
@@ -299,7 +306,7 @@ class ModuleMediaStorage {
         mediaRefs: [MediaReference],
         moduleId: String
     ) throws {
-        if roots.library == nil { try ensureMediaDirectory(for: moduleId) }
+        if roots(writing: true).library == nil { try ensureMediaDirectory(for: moduleId) }
 
         for mediaRef in mediaRefs {
             guard let destURL = bookMediaInstallURL(for: mediaRef, moduleId: moduleId) else { continue }

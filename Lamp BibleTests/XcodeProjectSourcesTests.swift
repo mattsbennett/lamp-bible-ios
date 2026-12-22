@@ -649,7 +649,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
             "staticfuncatLaunch()async{guardenabled,!ModuleDatabase.shared.isSyncClaimedelse{return}"
         ))
         let app = try compact("LampBibleApp.swift")
-        XCTAssertTrue(app.contains("awaitSyncCoordinator.shared.launchTask?.valueawaitLibraryRecordsMove.atLaunch()LibraryOpening.open()"))
+        XCTAssertTrue(app.contains("awaitSyncCoordinator.shared.launchTask?.valueawaitSelf.realmMigration.valueawaitLibraryRecordsMove.atLaunch()LibraryOpening.open()"))
         let conversion = try compact("Data/LibraryConversion.swift")
         XCTAssertTrue(conversion.contains("guardfinalMode,!database.isSyncClaimed,database.claimedKinds.isSuperset"))
         XCTAssertFalse(conversion.contains("LibraryRecordsMove.atLaunch("))

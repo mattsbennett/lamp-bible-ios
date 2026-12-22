@@ -50,7 +50,7 @@ enum WritingDocuments {
     @MainActor
     static func load(writingID: String) async -> [WritingFile] {
         let files = await Task.detached(priority: .userInitiated) {
-            (try? LibrarySyncPass.documentStore.documents(writingID: writingID).map(WritingFile.init)) ?? []
+            (try? ModuleDatabase.shared.readRoots.documentStore.documents(writingID: writingID).map(WritingFile.init)) ?? []
         }.value
         for file in files {
             if let text = file.contents.decoded?.text {
@@ -457,7 +457,7 @@ struct WritingDocumentMarks: Equatable, Sendable {
     /// whole document is compared.
     nonisolated static func load(
         writingID: String, document: String, text: String, known: [String],
-        reviews: LampWritingReviewStore = LibrarySyncPass.reviewStore
+        reviews: LampWritingReviewStore = ModuleDatabase.shared.readRoots.reviewStore
     ) -> Self? {
         guard let review = try? reviews.review(writingID: writingID, document: document),
               !review.isEmpty else { return nil }

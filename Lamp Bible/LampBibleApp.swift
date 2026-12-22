@@ -428,10 +428,10 @@ private struct ContentBootstrapView: View {
                 return DispatchTime.now().uptimeNanoseconds - start
             }
             let personalNS = await personal.value
-            await Self.realmMigration.value
-            // Sync needs only this device's own: it, and the foreground's or
-            // background's work held meanwhile, needn't wait on the bundle.
+            // Persist the provider before a Realm import waits for the bundle.
+            // On relaunch even a just-created user.db looks like an upgrade.
             await SyncCoordinator.shared.launchTask?.value
+            await Self.realmMigration.value
             await LibraryRecordsMove.atLaunch()
             LibraryOpening.open()
 

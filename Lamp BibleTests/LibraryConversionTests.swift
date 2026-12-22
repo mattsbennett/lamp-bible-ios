@@ -3269,13 +3269,13 @@ final class LibraryConversionTests: XCTestCase {
         gate.endEdit(.quiz)
         guard call == .read else {
             XCTAssertEqual(budget.deadlines.last, budget.start + .seconds(67))
-            XCTAssertEqual(lines, [.init(publicText: "Library conversion quiz blocked: listTimedOut seconds=60 retryAfter=600")])
-            try await assertResting(store, server, online, budget, seconds: 600)
+            XCTAssertEqual(lines, [.init(publicText: "Library conversion quiz blocked: listTimedOut seconds=60 retryAfter=60")])
+            try await assertResting(store, server, online, budget, seconds: 60)
             return
         }
         XCTAssertEqual(budget.deadlines.last, budget.start + .seconds(307))
         XCTAssertEqual(lines, [.init(
-            publicText: "Library conversion quiz blocked: fetchTimedOut seconds=300 retryAfter=3000", moduleID: "practice"
+            publicText: "Library conversion quiz blocked: fetchTimedOut seconds=300 retryAfter=60", moduleID: "practice"
         )])
         guard !ignoringCancellation else { return }
 
@@ -3289,7 +3289,7 @@ final class LibraryConversionTests: XCTestCase {
         }
         await conversion(reopened, budget: budget).synced(source: source, storage: probe, manifest: online.manifest)
         XCTAssertTrue(retried.withLock { $0 })
-        budget.advance(2999)
+        budget.advance(59)
         let next = conversion(store, budget: budget)
         try await migrated(next, server)
         let early = await server.fetches.filter { $0.hasPrefix("Quizzes/") }
@@ -3979,7 +3979,10 @@ final class LibraryConversionTests: XCTestCase {
     }
 
     func testPlacedPictureRollsBackOnCancellationAndRetryVerifies() async throws {
-        let (store, server, online) = try await agreed()
+        let (original, server, online) = try await agreed()
+        // The fixture's old pass may have installed pictures. Start a new launch.
+        let store = try ModuleDatabase(at: original.fileURL)
+        try await store.phone.load()
         let path = "Books/guide.lamp"
         let cache = store.documentsURL.appendingPathComponent("ModuleMediaCache/guide/map.png")
         try FileManager.default.removeItem(at: cache)
@@ -4006,6 +4009,7 @@ final class LibraryConversionTests: XCTestCase {
         retry.hook = { if case .placingMedia = $0 { budget.advance(301) } }
         await retry.run(online)
         XCTAssertTrue(store.isClaimed(.book))
+        XCTAssertFalse(store.rootsResolved, "Placing carried pictures must leave the sync claim free")
         XCTAssertEqual(try Data(contentsOf: cache), Data("image".utf8))
         let installed = try XCTUnwrap(store.phone.installedModules().first { $0.module.id == "guide" })
         XCTAssertEqual(try store.syncFileRecord(source: source, path: path)?.uploadedDigest,
@@ -4224,6 +4228,23 @@ final class LibraryConversionTests: XCTestCase {
             _ = try await job.makeDeadline(from: job.clock(), after: .seconds(300)).remote { [practice] in try await store.read(path: practice) }
             XCTFail("Lost the store error")
         } catch is Stop {}
+    }
+
+    func testFinalBudgetResumesAfterRevisionlessReplacement() async throws {
+        let (store, server, evidence) = try await agreed()
+        let old = await server.file(practice)
+        await server.seed(practice, try XCTUnwrap(old).data)
+        await server.omitRevision(practice)
+        let budget = Budget()
+        var job = conversion(store, budget: budget)
+        job.finalMode = true
+        job.hook = { if $0 == .staged("practice") { budget.advance(20) } }
+        await job.run(evidence)
+        XCTAssertFalse(store.isClaimed(.quiz))
+        await job.run(evidence)
+        XCTAssertTrue(store.isClaimed(.quiz))
+        let all = await server.fetches
+        XCTAssertEqual(all, [practice, review])
     }
 
     func testBudgetResumesFromNote() async throws {
