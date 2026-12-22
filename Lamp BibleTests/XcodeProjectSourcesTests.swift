@@ -651,6 +651,7 @@ final class XcodeProjectSourcesTests: XCTestCase {
         let pass = try code("Data/Sync/LibraryPassController.swift")
         let run = try XCTUnwrap(capture(#"staticfuncrunIfMigrated\(storage:(.*?)privatestaticvargateWaiters"#,
                                         in: pass).first?[1])
+        XCTAssertTrue(run.contains("}begin()varpass="))
         XCTAssertTrue(run.contains("letarchiveRevision=storageisWebDAVModuleStorage&&!isInUse(at:storage)?knownArchiveRevision():nil"))
         XCTAssertTrue(run.contains("pass.runIfMigrated(conversion:.live,knownArchiveRevision:archiveRevision)"))
         let schedule = try XCTUnwrap(capture(#"staticfuncschedule\(onstorage:(.*?)staticfuncschedule\(after"#,
@@ -660,7 +661,13 @@ final class XcodeProjectSourcesTests: XCTestCase {
         XCTAssertTrue(agent.contains("funcsendEdits()async{guardModuleDatabase.shared.isSyncClaimed,"))
         XCTAssertTrue(agent.contains("tryawaitSyncCoordinator.shared.syncAll(waiting:false)"))
         XCTAssertTrue(try code("View/DeckLibraryView.swift").contains("tryawaitsync.syncAll(waiting:false)"))
-        XCTAssertTrue(try code("Data/Sync/SyncCoordinator.swift").contains("run:{tryawaitself.syncAll(waiting:false)}"))
+        let coordinator = try code("Data/Sync/SyncCoordinator.swift")
+        XCTAssertTrue(coordinator.contains("run:{tryawaitself.syncAll(waiting:false)}"))
+        XCTAssertTrue(coordinator.contains("funcsyncNow()asyncthrows{tryawaitsyncAll(begin:retryMove)}funcsyncAll(waiting:Bool=true,"))
+        XCTAssertTrue(coordinator.contains(
+            "withSyncOperation(waiting:waiting){tryawaitrunPass(waiting:waiting&&!database.isSyncClaimed,begin:begin)}"
+        ))
+        XCTAssertTrue(coordinator.contains("iferrorisLibrarySyncPass.MovedButNotSynced{clearMoveOffer(at:endpoint.librarySource)}"))
         let settings = try code("View/SettingsView.swift")
         XCTAssertTrue(settings.contains("Button{Task{moduleSyncInProgress=truedo{tryawaitsyncCoordinator.syncNow()"))
         let modules = try code("View/ModuleManagerView.swift")

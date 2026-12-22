@@ -29274,6 +29274,18 @@ extension FinalConversionTests {
         XCTAssertEqual(f.checks.moveProgress?.streak, 4)
     }
 
+    func testAMoveTheServerDidNotConfirmIsTriedAgain() async throws {
+        let f = try await fixture(claims: [.notes])
+        f.checks.setMove(.awaitingServer(phone: true), source: source)
+        XCTAssertFalse(f.checks.moveDue())
+        f.checks.clearMoveOffer(at: UserModulesFixture.otherSource)
+        XCTAssertTrue(f.checks.libraryMovable)
+        f.checks.clearMoveOffer(at: source)
+        XCTAssertFalse(f.checks.libraryMovable)
+        XCTAssertFalse(f.checks.libraryMoveOffered)
+        XCTAssertTrue(f.checks.moveDue())
+    }
+
     func testClaimedPassStopsAutomaticRetriesOnlyForAnEarlierLibrary() async throws {
         for mac in [false, true] {
             let f = try await fixture(claims: ModuleType.allCases)
@@ -29287,6 +29299,9 @@ extension FinalConversionTests {
             XCTAssertFalse(due)
             XCTAssertFalse(LibrarySyncPass.shouldSchedule(at: storage, database: f.store, checks: f.checks))
             XCTAssertFalse(f.checks.moveDue())
+            f.checks.earlierLibrary(at: UserModulesFixture.otherSource, phone: mac)
+            XCTAssertEqual(f.checks.libraryMovable, !mac)
+            XCTAssertEqual(f.checks.libraryAwaitingMove, mac)
             if mac {
                 let path = "Notes/class.lamp"
                 let bad = await f.server.seed(path, try UserModulesFixture.readOnlyNotes(id: "different"))

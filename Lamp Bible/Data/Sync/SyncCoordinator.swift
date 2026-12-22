@@ -686,7 +686,6 @@ class SyncCoordinator: ObservableObject {
         syncState = .syncing(progress: nil)
         do {
             try await LibrarySyncPass.movePhoneLibrary(storage: endpoint)
-            clearMoveOffer(at: endpoint.librarySource)
             syncState = .idle
         } catch {
             // Moved, though its first sync failed: Sync Now is what's left.
@@ -698,6 +697,8 @@ class SyncCoordinator: ObservableObject {
 
     func clearMoveOffer(at source: String) {
         guard LampExactID.same(source, moveSource.withLock({ $0 })) else { return }
+        // With no pass after the claim, the move still waits for the earlier library.
+        if case .awaitingServer = moveProgress { return setMove(.due, source: source) }
         libraryMovable = false
         libraryMoveOffered = false
     }
