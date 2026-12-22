@@ -35,6 +35,50 @@ final class NotesStoreTests: XCTestCase {
         return conflict
     }
 
+    func testDeleteNoteFollowsSectionAfterInsertion() throws {
+        let chosen = NoteSection.verseRange(start: 3, end: 5, content: "Chosen")
+        let prompt = NoteDeletion(scope: scope, sectionID: chosen.id, maximized: false)
+        var sections = [chosen]
+        XCTAssertEqual(prompt.index(in: sections, scope: scope), 0)
+        sections.insert(.verse(1, content: "New"), at: 0)
+        sections.remove(at: try XCTUnwrap(prompt.index(in: sections, scope: scope)))
+        XCTAssertEqual(sections.map(\.content), ["New"])
+    }
+
+    func testDeleteNoteDismissesWhenSectionDisappears() {
+        let prompt = NoteDeletion(scope: scope, sectionID: "v3", maximized: true)
+        let other = NoteSection.verse(4, content: "Keep")
+        XCTAssertEqual(prompt.index(in: [.verse(3, content: "Chosen"), other], scope: scope), 0)
+        XCTAssertNil(prompt.index(in: [other], scope: scope))
+        let general = NoteDeletion(scope: scope, sectionID: "general", maximized: false)
+        XCTAssertNil(general.index(in: [.general(content: "")], scope: scope))
+    }
+
+    func testDeleteNoteRejectsSameSectionInAnotherChapterOrModule() {
+        let prompt = NoteDeletion(scope: scope, sectionID: "v1", maximized: false)
+        let sections = [NoteSection.verse(1, content: "Keep")]
+        XCTAssertNil(prompt.index(in: sections, scope: NotesScope(moduleId: "notes", book: 1, chapter: 2)))
+        XCTAssertNil(prompt.index(in: sections, scope: NotesScope(moduleId: "other", book: 1, chapter: 1)))
+        XCTAssertNil(prompt.index(in: sections, scope: nil))
+        XCTAssertNil(prompt.index(in: sections + sections, scope: scope))
+    }
+
+    func testDeleteNoteMessageNamesOnlyWhatTheNoteContains() throws {
+        let json = try NoteMedia.appending(.init(id: "map", type: .image, filename: "map.jpg", mimeType: "image/jpeg"), to: nil)
+        var note = NoteSection.general(content: "Plain text")
+        XCTAssertNil(NoteDeletion.message(for: note))
+        note.footnotes = [UserNotesFootnote(id: "1", content: .text("Compare John."))]
+        XCTAssertEqual(NoteDeletion.message(for: note), "Its footnotes go with it.")
+        note.mediaJson = json
+        note.content = "![Map](media/map)"
+        XCTAssertEqual(NoteDeletion.message(for: note), "Its footnotes and pictures go with it.")
+        note.footnotes = []
+        note.content = "See ![Map](media/map) here."
+        XCTAssertEqual(NoteDeletion.message(for: note), "Its pictures go with it.")
+        note.content = "[Link](media/map) and ![Missing](media/other)"
+        XCTAssertNil(NoteDeletion.message(for: note))
+    }
+
     func testNoteRangeLabelsAndSectionIDs() throws {
         let r = 62_004_001
         for (refs, end, label) in [
@@ -98,6 +142,24 @@ final class NotesStoreTests: XCTestCase {
             let moved = try await store.all(moduleId: "notes")
             XCTAssertEqual(moved.first?.title, "Beginning")
             XCTAssertEqual(moved.first?.verseRefs, [scope.verseId(2), scope.verseId(3)])
+        }
+    }
+
+    func testEditingAnOldPhoneRangeStoresFullReferences() async throws {
+        for claimed in [false, true] {
+            let store = claimed ? try await claimedNotes() : try fixture()
+            _ = try await store.importNotes([
+                .init(verseId: scope.verseId(1), title: "vv.1-3", content: "Old", verseRefs: [3]),
+                .init(verseId: scope.verseId(5), title: "vv.5-6", content: "Untouched", verseRefs: [6], lastModified: 102)
+            ], into: "notes", named: "Study")
+            let base = try await store.chapter(scope, creatingMyNotes: false)
+            var draft = base
+            draft[0].content = "Edited"
+            try await store.saveChapter(draft, base: base, in: scope)
+            let rows = try await store.all(moduleId: "notes")
+            XCTAssertEqual(rows.map(\.verseRefs), [(1...3).map(scope.verseId), [6]])
+            XCTAssertEqual(rows.map(\.title), [nil, "vv.5-6"])
+            XCTAssertEqual(rows.last?.lastModified, 102)
         }
     }
 

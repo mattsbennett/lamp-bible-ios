@@ -3409,10 +3409,15 @@ class ModuleDatabase {
     ) -> (saved: [NoteEntry], removed: [NoteEntry]) {
         let before = Dictionary(base.map { ($0.verseId, $0) }, uniquingKeysWith: { first, _ in first })
         let after = Dictionary(notes.map { ($0.verseId, $0) }, uniquingKeysWith: { first, _ in first })
-        let saved = notes.filter { note in
+        var saved = notes.filter { note in
             guard !isBlank(note) else { return false }
             guard let was = before[note.verseId] else { return true }
             return noteChanged(from: was, to: note, exactFootnoteIDs: exactFootnoteIDs)
+        }
+        for index in saved.indices {
+            let references = saved[index].verseRefs
+            let full = NoteRange.rewritingBareEnd(reference: saved[index].verseId, references: references)
+            if full != references { saved[index].verseRefsJson = full.flatMap { StoredJSON.string($0) } }
         }
         let removed = before.values.filter { was in
             guard let note = after[was.verseId] else { return true }

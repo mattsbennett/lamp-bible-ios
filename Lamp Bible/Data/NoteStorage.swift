@@ -103,6 +103,13 @@ enum NoteRange {
         guard start > 0, end > start, end < 1_000 else { return [reference] }
         return Array(reference...(reference - start + end))
     }
+
+    /// Core's exports ignore a bare verse number, which is how this app used
+    /// to store a range's end. Any other list stays as another app wrote it.
+    static func rewritingBareEnd(reference: Int, references: [Int]?) -> [Int]? {
+        guard let references, references.contains(where: { $0 < 1_000 }) else { return references }
+        return Self.references(from: reference, through: endVerse(reference: reference, references: references))
+    }
 }
 
 extension NoteEntry {
@@ -130,6 +137,9 @@ struct NoteSection: Identifiable {
     let verseEnd: Int?
     var content: String
     var footnotes: [UserNotesFootnote]?  // Optional footnotes for this section
+    /// The note's pictures as stored, carried from load to save: the chapter
+    /// is saved by writing its notes again, so a note that dropped this
+    /// would lose its pictures at the next keystroke.
     var mediaJson: String? = nil
 
     // A stored note can have no references. Only a new note lacks this snapshot.

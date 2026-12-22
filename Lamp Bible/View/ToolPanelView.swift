@@ -689,6 +689,7 @@ struct UIKitVerseList<ItemData, CellContent: View>: UIViewControllerRepresentabl
     let items: [(verse: Int, data: ItemData)]
     let cellContent: (ItemData) -> CellContent
     let listId: String // Force recreation when this changes
+    var rowID: ((ItemData) -> String)? = nil
     var additionalTopOffset: CGFloat = 0  // Extra offset for collapsed header in horizontal split
     /// The height of the panel's header bar, which the list runs on beneath.
     /// SwiftUI doesn't pass a bar's inset through to a UIKit scroll view that
@@ -747,8 +748,12 @@ struct UIKitVerseList<ItemData, CellContent: View>: UIViewControllerRepresentabl
         // note's own page keeps its row through a change of typeface.
         if listChanged { context.coordinator.landedSerial = nil }
 
+        // Keep a visible note's menu in its cell when sync inserts a row above it.
+        var seen = Set<String>()
         let verseItems = items.enumerated().map { index, item in
-            VerseItem(verse: item.verse, id: "\(listId)_\(index)_\(item.verse)", endVerse: endVerse?(item.data))
+            let key = (rowID?(item.data)).flatMap { seen.insert($0).inserted ? $0 : nil }
+            let id = key ?? "\(index)_\(item.verse)"
+            return VerseItem(verse: item.verse, id: "\(listId)_\(id)", endVerse: endVerse?(item.data))
         }
         uiViewController.updateItems(verseItems, rawData: items.map { $0.data })
 
@@ -1805,6 +1810,13 @@ struct NoteSectionData: Equatable {
 enum NotesListItem: Equatable {
     case highlights([ChapterHighlightRow])
     case section(NoteSectionData)
+
+    var rowID: String {
+        switch self {
+        case .highlights: "highlights"
+        case .section(let data): data.section.id
+        }
+    }
 }
 
 /// A highlight of the chapter, as the notes list it: the words it marks,
@@ -1923,7 +1935,53 @@ struct ChapterHighlightsSection: View {
     }
 }
 
-/// Cell view for notes in UIKit list - creates binding from callbacks
+struct NoteDeletion: Equatable {
+    let scope: NotesScope
+    let sectionID: String
+    let maximized: Bool
+
+    func index(in sections: [NoteSection], scope current: NotesScope?) -> Int? {
+        guard scope == current,
+              let index = sections.firstIndex(where: { $0.id == sectionID }),
+              sections[index].canDelete,
+              !sections.dropFirst(index + 1).contains(where: { $0.id == sectionID }) else { return nil }
+        return index
+    }
+
+    static func message(for section: NoteSection) -> String? {
+        switch (section.hasFootnotes, pictureCount(in: section) > 0) {
+        case (true, true): "Its footnotes and pictures go with it."
+        case (true, false): "Its footnotes go with it."
+        case (false, true): "Its pictures go with it."
+        case (false, false): nil
+        }
+    }
+
+    static func pictureCount(in section: NoteSection) -> Int {
+        let images = DevotionalMediaReference.list(fromJSON: section.mediaJson).filter { $0.type == .image }
+        guard !images.isEmpty else { return 0 }
+        // Removing a picture in the editor can leave its entry in the media list.
+        let paths = Set(images.map { LampExactID("media/" + $0.id) })
+        var used = Set<LampExactID>()
+        for line in NoteMarkdown.lines(LampProse.blocks(section.content, options: .note)) {
+            switch line.content {
+            case .picture(let path, _):
+                used.insert(LampExactID(path))
+            case .text(let text):
+                for run in text.text.runs {
+                    if let url = run.imageURL { used.insert(LampExactID(url.relativeString)) }
+                }
+            default: break
+            }
+        }
+        return paths.intersection(used).count
+    }
+}
+
+private extension NoteSection {
+    var canDelete: Bool { !isGeneral || !content.isEmpty || hasFootnotes }
+}
+
 struct NoteSectionCell: View {
     let data: NoteSectionData
     let fontSize: Int
@@ -1948,7 +2006,8 @@ struct NoteSectionCell: View {
     let onEditVerseRange: ((Int) -> Void)?  // (sectionIndex)
     let onShowFootnotePicker: ((Int, Int?) -> Void)?  // (sectionIndex, cursorPosition?)
     let onEditFootnote: ((Int, UserNotesFootnote) -> Void)?  // (sectionIndex, footnote)
-    let onDelete: ((Int) -> Void)?  // (sectionIndex)
+    @Binding var isDeleting: Bool
+    let onDelete: () -> Void
     /// Opens the passage, with what surrounds it, in a sheet.
     let onShowPassage: ((Int) -> Void)?
     /// Where the note's pictures are on this device, by id.
@@ -2030,7 +2089,7 @@ struct NoteSectionCell: View {
             }
             Spacer(minLength: 0)
             // An empty chapter note has nothing to change or delete.
-            if onOpenEditor != nil, !data.section.isGeneral || !data.section.content.isEmpty || data.section.hasFootnotes {
+            if onOpenEditor != nil, data.section.canDelete {
                 Menu {
                     if !data.section.isGeneral {
                         Button {
@@ -2041,7 +2100,7 @@ struct NoteSectionCell: View {
                         Divider()
                     }
                     Button(role: .destructive) {
-                        onDelete?(data.sectionIndex)
+                        isDeleting = true
                     } label: {
                         Label("Delete Note", systemImage: "trash")
                     }
@@ -2053,6 +2112,15 @@ struct NoteSectionCell: View {
                 }
                 .tint(.secondary)
                 .accessibilityLabel("Note options")
+                .accessibilityIdentifier("lamp.note.options.\(data.section.id)")
+                .confirmationDialog("Delete this note?", isPresented: $isDeleting, titleVisibility: .visible) {
+                    Button("Delete Note", role: .destructive, action: onDelete)
+                } message: {
+                    if isDeleting, let message = NoteDeletion.message(for: data.section) {
+                        Text(message)
+                    }
+                }
+                .onDisappear { isDeleting = false }
             }
         }
         .padding(.leading, Self.textInset.leading)
@@ -2201,8 +2269,13 @@ struct ToolPanelView: View {
     /// A note's passage, open in a sheet.
     @State private var passagePreview: PreviewSheetState? = nil
     @AppStorage("notesPassageContext") private var notesPassageContext: SearchContextAmount = .threeVerses
-    /// A note waiting to be confirmed for deletion, by section index.
-    @State private var noteToDelete: Int? = nil
+    @State private var noteToDelete: NoteDeletion?
+
+    private var deletionScope: NotesScope? {
+        guard !isLoading, !notesPane.load.isReadOnly, loadedNotes == requestedNotes else { return nil }
+        return loadedNotes
+    }
+
     @State private var isProgrammaticScroll: Bool = false
 
     // Keyboard state (to disable scroll-linking while editing)
@@ -2495,7 +2568,7 @@ struct ToolPanelView: View {
                         openPassage: { verseSource.destination = $0 }
                     )
                 } else if panelMode == .notes {
-                    notesContent
+                    notesContent(maximized: false)
                         .dictionaryArticleSheet($noteArticle, translationID: panelTranslation,
                                                 readerTranslationID: readerTranslationId, onNavigateToVerse: onNavigateToVerse)
                 } else {
@@ -2675,23 +2748,15 @@ struct ToolPanelView: View {
         }) { _ in
             notePassageSheet
         }
-        .confirmationDialog(
-            "Delete this note?",
-            isPresented: Binding(get: { !isMaximized && noteToDelete != nil }, set: { if !$0 { noteToDelete = nil } }),
-            titleVisibility: .visible
-        ) {
-            Button("Delete Note", role: .destructive) {
-                if let index = noteToDelete { deleteNote(at: index) }
-                noteToDelete = nil
-            }
-        } message: {
-            Text("Its footnotes go with it.")
-        }
     }
 
     private var panelBody: some View {
         panelWithSheets
         .task { await loadNote() }
+        .onChange(of: noteToDelete != nil && noteToDelete?.index(in: sections, scope: deletionScope) == nil) { _, invalid in
+            if invalid { noteToDelete = nil }
+        }
+        .onChange(of: isMaximized) { noteToDelete = nil }
         .onChange(of: scenePhase) { _, phase in
             // Notes edited a moment ago are saved as the app leaves the
             // foreground, not after the pause: one closed from the switcher
@@ -2935,7 +3000,7 @@ struct ToolPanelView: View {
 
     private var maximizedNotesSheet: some View {
         NavigationStack {
-            notesContent
+            notesContent(maximized: true)
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .principal) {
@@ -2985,18 +3050,6 @@ struct ToolPanelView: View {
                 .sheet(isPresented: $showingAddVerseSheet) {
                     addVerseSheet
                 }
-                .confirmationDialog(
-                    "Delete this note?",
-                    isPresented: Binding(get: { noteToDelete != nil }, set: { if !$0 { noteToDelete = nil } }),
-                    titleVisibility: .visible
-                ) {
-                    Button("Delete Note", role: .destructive) {
-                        if let index = noteToDelete { deleteNote(at: index) }
-                        noteToDelete = nil
-                    }
-                } message: {
-                    Text("Its footnotes go with it.")
-                }
                 .sheet(item: $passagePreview, onDismiss: {
                     if editingNoteSectionId != nil { noteEditor.resumeTyping() }
                 }) { _ in
@@ -3021,7 +3074,7 @@ struct ToolPanelView: View {
     }
 
     @ViewBuilder
-    private var notesContent: some View {
+    private func notesContent(maximized: Bool) -> some View {
         if isLoading {
             Spacer()
             ProgressView()
@@ -3103,8 +3156,9 @@ struct ToolPanelView: View {
                     // UIKit-based notes list for performance and scroll sync
                     UIKitVerseList(
                         items: items,
-                        cellContent: { item in notesListCell(item) },
+                        cellContent: { item in notesListCell(item, maximized: maximized) },
                         listId: "notes_\(book)_\(chapter)_\(toolTextKey)_\(sections.count - syncedSectionDrift)",
+                        rowID: \.rowID,
                         additionalTopOffset: 0,
                         topInset: caption != nil || rescue != nil ? 0 : (hideHeader ? sharedHeaderHeight : headerBarHeight),
                         // Notes are written here: scrolling them keeps the
@@ -4018,7 +4072,7 @@ struct ToolPanelView: View {
     }
 
     /// Something in the pane holds the notes as they are: one being typed,
-    /// edits not yet saved, or a sheet or confirmation that names a note by
+    /// edits not yet saved, or a sheet that names a note by
     /// its place in the list, which a synced copy could shift.
     private var notesAreBusy: Bool {
         // `editingSection` is the Change Verses sheet's; its index can be
@@ -4026,7 +4080,6 @@ struct ToolPanelView: View {
         // A load in flight may have read before the pass: what it brought is
         // read again once the load lands.
         isLoading || notesPane.hasUnsavedNotes || notesPane.isSaving || editingNoteSectionId != nil || editingSection != nil
-            || noteToDelete != nil
             || showingFootnoteEditor || showingAddVerseSheet || showingNotePicturePicker
             || showingConflictSheet
     }
@@ -4086,7 +4139,7 @@ struct ToolPanelView: View {
     }
 
     @ViewBuilder
-    private func notesListCell(_ item: NotesListItem) -> some View {
+    private func notesListCell(_ item: NotesListItem, maximized: Bool) -> some View {
         switch item {
         case .highlights(let rows):
             ChapterHighlightsSection(
@@ -4112,7 +4165,7 @@ struct ToolPanelView: View {
                 }
             )
         case .section(let data):
-            noteSectionCell(data)
+            noteSectionCell(data, maximized: maximized)
         }
     }
 
@@ -4143,11 +4196,12 @@ struct ToolPanelView: View {
         chapterHighlights = rows
     }
 
-    private func noteSectionCell(_ data: NoteSectionData) -> NoteSectionCell {
+    private func noteSectionCell(_ data: NoteSectionData, maximized: Bool) -> NoteSectionCell {
         let scope = loadedNotes
         let sectionId = data.section.id
         let source = notesPane.load.source
         let readOnly = notesPane.load.isReadOnly
+        let target = NoteDeletion(scope: requestedNotes, sectionID: sectionId, maximized: maximized)
         return NoteSectionCell(
             data: data,
             fontSize: toolFontSize,
@@ -4192,9 +4246,18 @@ struct ToolPanelView: View {
             onEditFootnote: readOnly ? nil : { sectionIndex, footnote in
                 editFootnote(footnote, inSectionAt: sectionIndex)
             },
-            onDelete: { sectionIndex in
-                noteToDelete = sectionIndex
-            },
+            isDeleting: Binding(
+                get: { noteToDelete == target },
+                set: { presented in
+                    if presented {
+                        guard maximized == isMaximized, target.index(in: sections, scope: deletionScope) != nil else { return }
+                        noteToDelete = target
+                    } else if noteToDelete == target {
+                        noteToDelete = nil
+                    }
+                }
+            ),
+            onDelete: { deleteNote(target) },
             onShowPassage: { sectionIndex in
                 showPassage(ofSectionAt: sectionIndex)
             },
@@ -4306,8 +4369,11 @@ struct ToolPanelView: View {
     }
 
     /// Deletes a verse note; the chapter note is emptied, as it is always there.
-    private func deleteNote(at index: Int) {
-        guard index < sections.count else { return }
+    private func deleteNote(_ target: NoteDeletion) {
+        guard noteToDelete == target else { return }
+        noteToDelete = nil
+        guard target.maximized == isMaximized,
+              let index = target.index(in: sections, scope: deletionScope) else { return }
         if sections[index].id == editingNoteSectionId { editingNoteSectionId = nil }
         if sections[index].isGeneral {
             sections[index].content = ""
