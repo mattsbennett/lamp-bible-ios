@@ -27,7 +27,7 @@ final class PhoneLibrary: Sendable {
     typealias Preparation = @Sendable (Database, String) throws -> Void
     private let preparations: [LampModuleKind: Preparation]
 
-    init(rootURL: URL? = nil, capacity: Int = 24,
+    init(rootURL: URL? = nil, fileManager: FileManager = .default, capacity: Int = 24,
          probe: @escaping @Sendable (LampLibrary, String) throws -> Bool = {
              try $0.installedDatabaseExists(moduleID: $1)
          },
@@ -42,7 +42,7 @@ final class PhoneLibrary: Sendable {
          onNotesWait: @escaping @Sendable () -> Void = {},
          isMainThread: @escaping @Sendable () -> Bool = { Thread.isMainThread }) {
         precondition(capacity > 0)
-        let library = LampLibrary(rootURL: rootURL, bundledModulesArchiveURL: nil)
+        let library = LampLibrary(rootURL: rootURL, bundledModulesArchiveURL: nil, fileManager: fileManager)
         self.library = library
         planMetadata = rootURL == nil ? .shared : PlanMetaDataCache()
         conversionLibrary = LampLibrary(rootURL: library.rootURL, bundledModulesArchiveURL: nil)

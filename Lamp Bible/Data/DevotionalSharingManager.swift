@@ -378,6 +378,7 @@ class DevotionalSharingManager {
         // Extract to temp directory
         let tempDir = fileManager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try fileManager.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: tempDir) }
 
         // Unzip using native API
         try extractZipArchive(from: fileURL, to: tempDir)
@@ -406,9 +407,6 @@ class DevotionalSharingManager {
                 }
             }
         }
-
-        // Cleanup temp directory
-        try? fileManager.removeItem(at: tempDir)
 
         return devotional
     }

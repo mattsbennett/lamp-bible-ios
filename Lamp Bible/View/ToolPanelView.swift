@@ -1528,6 +1528,8 @@ final class NotesPane {
     private var revision = 0
     var isSaving: Bool { tail != nil }
     private(set) var saveTask: Task<Void, Never>?
+    /// The rest an edit waits for before it is saved.
+    @ObservationIgnored var debounce: () async throws -> Void = { try await Task.sleep(for: .seconds(1)) }
     private(set) var hasUnsavedNotes = false
     /// Counts saves that left the store with a note this pane hasn't shown,
     /// for the view to read the chapter again.
@@ -1743,7 +1745,7 @@ final class NotesPane {
         let files = OpenFiles.Hold(notes: scope)
         saveTask = Task {
             defer { files.end() }
-            do { try await Task.sleep(for: .seconds(1)) }
+            do { try await debounce() }
             catch { return }
             guard !Task.isCancelled else { return }
             saveTask = nil

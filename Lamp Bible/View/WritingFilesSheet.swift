@@ -50,9 +50,7 @@ enum WritingDocuments {
     @MainActor
     static func load(writingID: String, store: WritingStore = .shared) async -> [WritingFile] {
         let files = await Task.detached(priority: .userInitiated) {
-            let files = (try? store.database.readRoots.documentStore.documents(writingID: writingID).map(WritingFile.init)) ?? []
-            await store.afterRead()
-            return files
+            (try? store.database.readRoots.documentStore.documents(writingID: writingID).map(WritingFile.init)) ?? []
         }.value
         for file in files {
             if let text = file.contents.decoded?.text {
@@ -228,8 +226,6 @@ struct WritingFilesSheet: View {
     /// The writing's reading size, which a file is read at too.
     let fontSize: CGFloat
     var store: WritingStore = .shared
-    /// Told what is listed once a read has been taken in, or dropped.
-    var didRead: ([String]) -> Void = { _ in }
     @Environment(\.dismiss) private var dismiss
     @State private var files: [WritingFile] = []
     @State private var loaded = false
@@ -239,9 +235,6 @@ struct WritingFilesSheet: View {
     /// How many of the assistant's changes each file holds still to read.
     @State private var toReview: [String: Int] = [:]
     @State private var countReads = 0
-    /// The ID the files were last asked for. A recovery gives the writing a
-    /// new one, and a read for the one before is dropped.
-    @State private var askedID: String?
 
     var body: some View {
         NavigationStack {
@@ -336,10 +329,7 @@ struct WritingFilesSheet: View {
                 }
             }
         }
-        .task(id: writingID) {
-            askedID = writingID
-            await reload()
-        }
+        .task { await reload() }
         .onReceive(NotificationCenter.default.publisher(for: .writingDocumentsDidChange)) { _ in
             Task { await reload() }
         }
@@ -414,11 +404,9 @@ struct WritingFilesSheet: View {
     }
 
     private func reload() async {
-        let writingID = askedID ?? writingID
         countReads += 1
         let read = countReads
         let loaded = await WritingDocuments.load(writingID: writingID, store: store)
-        defer { didRead(files.map(\.id)) }
         guard read == countReads, !Task.isCancelled else { return }
         files = loaded
         self.loaded = true
@@ -426,6 +414,7 @@ struct WritingFilesSheet: View {
             toReview = [:]
             return
         }
+        let writingID = writingID
         let known = Dictionary(uniqueKeysWithValues: loaded.map {
             ($0.id, WritingReviewTexts.shared.known(for: writingID, document: $0.id))
         })

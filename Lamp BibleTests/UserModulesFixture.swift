@@ -22,14 +22,16 @@ enum UserModulesFixture {
         }
     }
 
-    static func empty(in test: XCTestCase, probe: (@Sendable (String) throws -> Bool)? = nil) throws -> ModuleDatabase {
+    static func empty(
+        in test: XCTestCase, files: FileManager = .default, probe: (@Sendable (String) throws -> Bool)? = nil
+    ) throws -> ModuleDatabase {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         test.addTeardownBlock { assertSharedLibraryIsEmpty() }
         test.addTeardownBlock { try FileManager.default.removeItem(at: folder) }
         let root = folder.appendingPathComponent("Support/Library")
         let phone = probe.map { check in PhoneLibrary(rootURL: root, probe: { _, id in try check(id) }) }
-            ?? PhoneLibrary(rootURL: root)
+            ?? PhoneLibrary(rootURL: root, fileManager: files)
         return try ModuleDatabase(at: folder.appendingPathComponent("usermodules.db"), phone: phone)
     }
 

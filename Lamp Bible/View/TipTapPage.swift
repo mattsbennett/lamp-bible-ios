@@ -177,7 +177,7 @@ final class TipTapPage: NSObject, WKScriptMessageHandler, WKNavigationDelegate, 
         guard verseCatalogTranslation != translationId else { return }
         verseCatalogTranslation = translationId
         Task { @MainActor in
-            guard let json = await VerseCatalog.json(for: translationId),
+            guard let json = await TipTapPagePool.shared.verseCatalog(translationId),
                   verseCatalogTranslation == translationId else { return }
             run("window.editorAPI.setVerseCatalog(\(json))")
         }
@@ -405,6 +405,7 @@ final class TipTapPagePool {
     private let live = NSHashTable<TipTapPage>.weakObjects()
     /// Whose books and verses a page finds references by.
     var readerTranslation: () -> String = { UserDatabase.shared.getSettings().readerTranslation }
+    var verseCatalog: (String) async -> String? = { await VerseCatalog.json(for: $0) }
 
     /// Loads a page ahead of need, so the first editor opened is warm.
     func warmUp(_ kind: TipTapPage.Kind) {

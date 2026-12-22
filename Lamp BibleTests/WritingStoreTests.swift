@@ -117,10 +117,18 @@ final class Hosted {
             .evaluateJavaScript("document.querySelector('.ProseMirror')?.isContentEditable === true") as? Bool
     }
 
-    /// Typed on the page, which reports it a moment later.
-    func typeOnPage(_ mark: Int) async throws {
-        _ = try await XCTUnwrap(find(WKWebView.self))
-            .evaluateJavaScript("window.editorAPI.insertFootnoteRef('\(mark)'); true")
+    /// Typed on the page, which reports it a moment later, or not at all.
+    func typeOnPage(_ mark: Int, reported: Bool = true) async throws {
+        let edit = "window.editorAPI.insertFootnoteRef('\(mark)');"
+        // The report waits on a timer the edit sets.
+        let script = reported ? edit : """
+
+            const later = window.setTimeout
+            window.setTimeout = () => 0
+            try { \(edit) } finally { window.setTimeout = later }
+            """
+
+        _ = try await XCTUnwrap(find(WKWebView.self)).evaluateJavaScript("(() => { \(script) })(); true")
     }
 }
 
@@ -134,10 +142,8 @@ final class ShownWriting: ObservableObject {
 struct FilesHost: View {
     @ObservedObject var shown: ShownWriting
     let store: WritingStore
-    var didRead: ([String]) -> Void = { _ in }
     var body: some View {
-        WritingFilesSheet(writingID: shown.id, writingTitle: "Writing", canEdit: true, fontSize: 16, store: store,
-                          didRead: didRead)
+        WritingFilesSheet(writingID: shown.id, writingTitle: "Writing", canEdit: true, fontSize: 16, store: store)
     }
 }
 
@@ -184,8 +190,8 @@ final class WritingStoreTests: XCTestCase {
         override func scheduleLibraryPass() async { passes.withLock { $0 += 1 } }
     }
 
-    private func fixture() throws -> WritingStore {
-        let database = try UserModulesFixture.empty(in: self)
+    private func fixture(files: FileManager = .default) throws -> WritingStore {
+        let database = try UserModulesFixture.empty(in: self, files: files)
         try database.saveModule(Module(id: "journal", type: .devotional, name: "Journal",
                                        filePath: "journal.lamp", isEditable: true))
         let manager = FixtureManager(database: database)
@@ -250,8 +256,8 @@ final class WritingStoreTests: XCTestCase {
         }
     }
 
-    @concurrent private func claimedStore() async throws -> WritingStore {
-        let store = try fixture()
+    @concurrent private func claimedStore(files: FileManager = .default) async throws -> WritingStore {
+        let store = try fixture(files: files)
         await store.manager.initialConflictLoad?.value
         try insert("abc", in: store, title: "Old", second: 1)
         try store.database.write { try store.database.recordClaim(.devotional, in: $0) }
@@ -1384,7 +1390,7 @@ final class WritingStoreTests: XCTestCase {
         XCTAssertEqual(try documents.documents(writingID: "kept").count, 2)
     }
 
-    /// The page reports typing a moment late.
+    /// Typed just before, the last edit is one the page has yet to report.
     @MainActor func testKeepingAPagesTextAsACopyStopsTheTypingAndTakesAllOfIt() async throws {
         let (store, manager) = await paused(try await claimedStore())
         defer { manager.paused = false }
@@ -1404,7 +1410,7 @@ final class WritingStoreTests: XCTestCase {
         try await shown.eventually("editing") { await shown.pageTakesTyping() == true }
         try await shown.typeOnPage(1)
         // Its save finds the other copy.
-        try await shown.choose("Keep Mine as a Copy") { try await shown.typeOnPage(2) }
+        try await shown.choose("Keep Mine as a Copy") { try await shown.typeOnPage(2, reported: false) }
         try await shown.eventually("the copy") { manager.reached }
         let still = await shown.pageTakesTyping()
         XCTAssertEqual(still, false)
@@ -1449,37 +1455,6 @@ final class WritingStoreTests: XCTestCase {
         XCTAssertEqual(missed, 0)
         shown.close()
         try await shown.eventually("the hold to end") { !OpenFiles.writings.contains("over") }
-    }
-
-    /// A recovery gives the writing a new ID while its files are being read
-    /// again, as after a sync.
-    @MainActor func testALateReadOfTheFilesNeverLandsUnderAnotherID() async throws {
-        var store = try await claimedStore()
-        let documents = store.database.roots.documentStore
-        XCTAssertTrue(try documents.write(Data("One".utf8), writingID: "read-old", name: "one.md", replacing: nil))
-        for name in ["one.md", "two.md"] {
-            XCTAssertTrue(try documents.write(Data("New".utf8), writingID: "read-new", name: name, replacing: nil))
-        }
-        // The first read is the sheet's own, which the new ID would cancel.
-        // The second isn't, and is held back.
-        let started = OSAllocatedUnfairLock(initialState: 0)
-        let gate = AsyncStream<Void>.makeStream()
-        store.afterRead = {
-            let second = started.withLock { $0 += 1; return $0 == 2 }
-            if second { for await _ in gate.stream {} }
-        }
-        var listed: [[String]] = []
-        let writing = ShownWriting("read-old")
-        let shown = Hosted(FilesHost(shown: writing, store: store) { listed.append($0) })
-        defer { gate.continuation.finish(); shown.close() }
-        try await shown.eventually("the first read") { listed == [["one.md"]] }
-        NotificationCenter.default.post(name: .writingDocumentsDidChange, object: nil)
-        try await shown.eventually("the second read") { started.withLock { $0 } == 2 }
-        writing.id = "read-new"
-        try await shown.eventually("the new files") { listed.count == 2 }
-        gate.continuation.finish()
-        try await shown.eventually("the late read") { listed.count == 3 }
-        XCTAssertEqual(listed, [["one.md"], ["one.md", "two.md"], ["one.md", "two.md"]])
     }
 
     func testLocalWritingDeletionThenModuleLossCannotRecover() async throws {
@@ -1599,12 +1574,16 @@ final class WritingStoreTests: XCTestCase {
     }
 
     @MainActor func testAnImportHoldsItsWritingsUntilItIsPublished() async throws {
-        let store = try await claimedStore()
         let id = UUID().uuidString
+        let files = CopyWatch()
+        files.writing = id
+        let store = try await claimedStore(files: files)
         let picture = store.database.documentsURL.appendingPathComponent("map.png")
         try Data([1]).write(to: picture)
         let imports = try await store.importStore(newWritingsInto: WritingCollection.id)
+        files.copies = []
         _ = try await imports.storeImportedMedia(from: picture, writingID: id)
+        XCTAssertEqual(files.copies.map(\.held), [true])
         XCTAssertTrue(OpenFiles.writings.contains(id))
         await imports.publishChanges()
         XCTAssertFalse(OpenFiles.writings.contains(id))
@@ -1617,12 +1596,20 @@ final class WritingStoreTests: XCTestCase {
         @MainActor private func note() { held.append(OpenFiles.writings) }
     }
 
-    /// Asks whether a writing is held as its picture is copied in.
-    private final class CopyWatch: FileManager, @unchecked Sendable {
+    /// Has a temporary folder of its own.
+    private class FixtureFiles: FileManager, @unchecked Sendable {
+        var temporary: URL?
+        override var temporaryDirectory: URL { temporary ?? super.temporaryDirectory }
+    }
+
+    /// Asks whether a writing is held as its picture is copied in: the one
+    /// named, or the one whose folder the copy goes to.
+    private final class CopyWatch: FixtureFiles, @unchecked Sendable {
         @MainActor var copies: [(id: String, held: Bool)] = []
+        var writing: String?
         var refuses = false
         override func copyItem(at source: URL, to destination: URL) throws {
-            let id = destination.deletingLastPathComponent().lastPathComponent
+            let id = writing ?? destination.deletingLastPathComponent().lastPathComponent
             // The import runs off the main thread, which waits for it unblocked.
             DispatchQueue.main.sync { copies.append((id, OpenFiles.writings.contains(id))) }
             if refuses { throw CocoaError(.fileWriteOutOfSpace) }
@@ -1641,10 +1628,14 @@ final class WritingStoreTests: XCTestCase {
         shared.media = [.init(id: "map", type: .image, filename: "map.png", mimeType: "image/png")]
         try store.ensureMediaFolder(writingId: shared.id, moduleId: "journal")
         try Data([1]).write(to: store.mediaFolder(writingId: shared.id, moduleId: "journal").appendingPathComponent("map.png"))
-        let bundle = try DevotionalSharingManager.shared.exportForSharing(shared, moduleId: "journal", store: store)
-        defer { try? FileManager.default.removeItem(at: bundle) }
+        let temporary = store.database.documentsURL.appendingPathComponent("Temporary")
+        try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: false)
+        func leftovers() throws -> [String] { try FileManager.default.contentsOfDirectory(atPath: temporary.path) }
+        let exports = FixtureFiles(), files = CopyWatch()
+        (exports.temporary, files.temporary) = (temporary, temporary)
+        let bundle = try DevotionalSharingManager(fileManager: exports).exportForSharing(shared, moduleId: "journal", store: store)
+        XCTAssertEqual(try leftovers(), [bundle.lastPathComponent])
 
-        let files = CopyWatch()
         let saved = try await DevotionalSharingManager(fileManager: files).importAndSave(bundle, moduleId: "journal", store: store)
         let id = try XCTUnwrap(saved.first).id
         XCTAssertEqual(files.copies.map(\.id), [id])
@@ -1660,6 +1651,7 @@ final class WritingStoreTests: XCTestCase {
         XCTAssertEqual(files.copies.map(\.held), [true, true])
         XCTAssertFalse(OpenFiles.writings.contains(try XCTUnwrap(files.copies.last).id))
         XCTAssertEqual(manager.held.count, 1)
+        XCTAssertEqual(try leftovers(), [bundle.lastPathComponent])
     }
 
     @MainActor func testEveryWritingInASharedFileIsHeldUntilTheLastIsSaved() async throws {

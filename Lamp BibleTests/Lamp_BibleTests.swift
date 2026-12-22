@@ -6928,18 +6928,9 @@ final class PersonalLibraryTests: XCTestCase {
         let line = WritingSaveLine(moduleId: "journal", writingID: "Paged", store: writings)
         let view = OpenFiles.Hold { line.openFiles }
         defer { view.end() }
-        // Its files are read under the new ID once the sheet and the page have it.
-        let recovered = OSAllocatedUnfairLock(initialState: false), reading = OSAllocatedUnfairLock(initialState: false)
-        let gate = AsyncStream<Void>.makeStream()
-        var files = writings
-        files.afterRead = {
-            guard recovered.withLock({ $0 }) else { return }
-            reading.withLock { $0 = true }
-            for await _ in gate.stream {}
-        }
         let writing = ShownWriting("Paged")
-        let shown = Hosted(FilesHost(shown: writing, store: files))
-        defer { gate.continuation.finish(); shown.close() }
+        let shown = Hosted(FilesHost(shown: writing, store: writings))
+        defer { shown.close() }
         try await shown.openFile(0, of: 1)
         try await shown.eventually("the page") { await shown.pageText()?.contains("Draft") == true }
         try await shown.press("Edit")
@@ -6955,11 +6946,9 @@ final class PersonalLibraryTests: XCTestCase {
         let copy = try await recover("Paged", line, writings)
         let documents = store.readRoots.documentStore
         let old = try documents.documents(writingID: "Paged").map(\.data)
-        recovered.withLock { $0 = true }
         writing.id = copy
-        try await shown.eventually("the new ID") { reading.withLock { $0 } }
+        shown.window.layoutIfNeeded()
         try await shown.typeOnPage(9)
-        gate.continuation.finish()
         try await shown.choose("Keep Mine as a Copy")
         try await shown.eventually("the copy") { try !documents.documents(writingID: copy).isEmpty }
         let kept = try documents.documents(writingID: copy).compactMap(\.text)
@@ -7122,18 +7111,24 @@ final class PersonalLibraryTests: XCTestCase {
         let index = try XCTUnwrap(pane.sections.firstIndex { $0.verseStart == 3 })
         try notes.movePictures(moduleId: "notes", from: obadiah + 3, to: target, mediaJson: pane.sections[index].mediaJson)
         pane.sections[index] = pane.sections[index].changingVerses(start: 5, end: 5)
-        let reached = AsyncStream<Void>.makeStream()
-        let gate = AsyncStream<Void>.makeStream()
+        let debounce = AsyncStream<Void>.makeStream(), gate = AsyncStream<Void>.makeStream()
+        defer { debounce.continuation.finish(); gate.continuation.finish() }
+        let reached = expectation(description: "The save reaches the store")
+        // Publishing comes through here too.
+        reached.assertForOverFulfill = false
         var slow = notes
         slow.beforeWrite = {
-            reached.continuation.finish()
+            reached.fulfill()
             for await _ in gate.stream {}
         }
+        pane.debounce = { for await _ in debounce.stream {} }
         pane.scheduleSave(store: slow)
         let folder = try notePictures(target, in: store)
         _ = try await synced(pass)
         XCTAssertTrue(left(folder), "Before the save starts")
-        for await _ in reached.stream {}
+        XCTAssertFalse(pane.isSaving)
+        debounce.continuation.finish()
+        await fulfillment(of: [reached], timeout: 20)
         _ = try await synced(pass)
         XCTAssertTrue(left(folder), "While the save runs")
         gate.continuation.finish()
@@ -8879,6 +8874,9 @@ final class NoteMarkdownTests: XCTestCase {
 final class NoteEditorPageTests: XCTestCase {
     private var window: UIWindow!
     private var readerTranslation: (() -> String)!
+    private var verseCatalog: ((String) async -> String?)!
+    private let translation = "fixture-\(UUID().uuidString)"
+    private var catalogs: [String] = []
 
     override func setUp() async throws {
         let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
@@ -8886,13 +8884,19 @@ final class NoteEditorPageTests: XCTestCase {
         window.frame = CGRect(x: 0, y: 0, width: 390, height: 800)
         window.makeKeyAndVisible()
         readerTranslation = TipTapPagePool.shared.readerTranslation
-        TipTapPagePool.shared.readerTranslation = { "KJV" }
+        verseCatalog = TipTapPagePool.shared.verseCatalog
+        TipTapPagePool.shared.readerTranslation = { [translation] in translation }
+        TipTapPagePool.shared.verseCatalog = { [weak self] in
+            self?.catalogs.append($0)
+            return #"{"names":{"genesis":1},"abbreviations":{"gen":1},"verses":{"1":[31]}}"#
+        }
     }
 
     override func tearDown() async throws {
         window.isHidden = true
         window = nil
         TipTapPagePool.shared.readerTranslation = readerTranslation
+        TipTapPagePool.shared.verseCatalog = verseCatalog
     }
 
     private func host() -> NoteEditorHostView {
@@ -9276,19 +9280,28 @@ final class NoteEditorPageTests: XCTestCase {
         let next = NotesScope(moduleId: "notes", book: 1, chapter: 2)
         for leaving in Leaving.allCases {
             // The warm page can hold the note as the last one left it.
-            TipTapPagePool.shared.forgetDocuments { _ in true }
+            TipTapPagePool.shared.forgetDocuments { [chapter] in $0.hasPrefix(chapter.editorKeyPrefix) }
             let (pane, store) = try await pane([.verse(3, content: "Old")])
             try await store.saveChapter([.verse(3, content: "Next")], base: [], in: next)
             func stored() async throws -> [String] { try await store.all(moduleId: "notes").map(\.content) }
             let section = try XCTUnwrap(pane.sections.first { $0.id == "v3" })
-            var editing = pane.editing(section, store: store)
+            // Only the save of its last words is held back.
+            let typed = OSAllocatedUnfairLock(initialState: false), reached = OSAllocatedUnfairLock(initialState: false)
+            let gate = AsyncStream<Void>.makeStream()
+            defer { gate.continuation.finish() }
+            var slow = store
+            slow.beforeWrite = {
+                guard typed.withLock({ $0 }) else { return }
+                reached.withLock { $0 = true }
+                for await _ in gate.stream {}
+            }
+            var editing = pane.editing(section, store: slow)
             let write = editing.wrote
             var replies = 0
             editing.wrote = {
                 XCTAssertTrue(OpenFiles.notes.holds(1_001_003), "\(leaving), before the reply is handled")
-                replies += 1
                 write($0)
-                XCTAssertTrue(OpenFiles.notes.holds(1_001_003), "\(leaving), before its save has ended")
+                replies += 1
             }
             let note = OpenNote(section, editing)
             let handle = NoteEditorHandle()
@@ -9303,6 +9316,7 @@ final class NoteEditorPageTests: XCTestCase {
                 XCTAssertEqual(pane.openFiles.chapters, [next.chapterKey])
                 XCTAssertTrue(OpenFiles.notes.holds(1_001_003), "\(leaving), the pane on another chapter")
             }
+            typed.withLock { $0 = true }
             handle.run("insertFootnoteRef('9')")
             switch leaving {
             case .closed: note.isOpen = false
@@ -9314,6 +9328,13 @@ final class NoteEditorPageTests: XCTestCase {
                 pane.deleteSection(at: 0)
                 note.isOpen = false
             }
+            if leaving != .noteDeleted {
+                // The editor has given its words up, and only the save holds them.
+                try await shown.eventually("the late save") { reached.withLock { $0 } }
+                XCTAssertEqual(replies, 1)
+                XCTAssertTrue(OpenFiles.notes.holds(1_001_003), "\(leaving), while its save runs")
+                gate.continuation.finish()
+            }
             try await shown.eventually("the hold to end") { !OpenFiles.notes.holds(1_001_003) }
             let rows = try await stored()
             XCTAssertEqual(replies, leaving == .noteDeleted ? 0 : 1)
@@ -9324,6 +9345,8 @@ final class NoteEditorPageTests: XCTestCase {
             shown.close()
             try await shown.eventually("the next hold to end") { !OpenFiles.notes.holds(1_002_003) }
         }
+        // References are found by the fixture's verses, not the library's.
+        XCTAssertEqual(Set(catalogs), [translation])
     }
 
     /// A new page takes the note over when its page's process ends.

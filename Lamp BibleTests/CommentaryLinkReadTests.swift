@@ -418,7 +418,7 @@ final class CommentaryLinkReadTests: XCTestCase {
         pane.apply(.pin(item))
         func show() async throws -> Hosted {
             let shown = Hosted(PhonePinnedWriting(
-                item: item, pane: pane, text: .current, translationID: "KJV",
+                item: item, pane: pane, text: LampToolText(size: 16, typeface: "serif", lineSpacing: 4), translationID: "KJV",
                 store: WritingStore(database: database, manager: manager)
             ))
             // The hold it was read under has ended by the time its page is up.
