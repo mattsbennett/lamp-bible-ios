@@ -7,10 +7,11 @@
 
 import SwiftUI
 import LampCore
-import GRDB
+import LampModuleKit
 
 struct ModuleSettingsView: View {
-    @Binding var userSettings: UserSettings
+    @State var userSettings: UserSettings
+    @State private var pendingWrite: Task<Void, Never>?
 
     private let generator = UINotificationFeedbackGenerator()
 
@@ -18,36 +19,74 @@ struct ModuleSettingsView: View {
     /// and again when the library changes, rather than on every access by
     /// the lists' rows and swipe actions.
     @State private var translations: [TranslationModule] = []
+    @State private var translationAliases: [String: String] = [:]
     @State private var greekLexicons: [(key: String, name: String)] = []
     @State private var hebrewLexicons: [(key: String, name: String)] = []
     @State private var commentarySeries: [String] = []
     @State private var commentaryLoadFailed = false
     @State private var loadGeneration = 0
 
-    // Binding helpers that persist to database
-    private func hiddenList(_ field: WritableKeyPath<UserSettings, String> & Sendable) -> Binding<String> {
-        let displayed = userSettings[keyPath: field]
-        return Binding(
-            get: { displayed },
-            set: { value in
-                Task {
-                    await Task.detached {
-                        try? Self.saveHiddenList(field, displayed: displayed, value: value, in: .shared)
-                    }.value
-                    loadGeneration &+= 1
-                }
+    /// Keep distinct stored spellings, including IDs Swift considers canonically equivalent.
+    struct HiddenModules {
+        private let entries: [(stored: String, id: LampExactID)]
+
+        init(_ value: String, aliases: [String: String] = [:]) {
+            entries = value.split(separator: ",").compactMap { part in
+                let key = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !key.isEmpty else { return nil }
+                return (key, LampExactID(aliases[key] ?? key))
             }
-        )
+        }
+
+        var ids: Set<LampExactID> { Set(entries.map(\.id)) }
+
+        func showing(_ id: LampExactID) -> String {
+            entries.filter { $0.id != id }.map(\.stored).joined(separator: ",")
+        }
     }
 
-    /// A swipe is valid for the list it was offered on. A sync might have
-    /// changed even which item is the last visible one before the write.
-    nonisolated static func saveHiddenList(
-        _ field: WritableKeyPath<UserSettings, String>, displayed: String, value: String, in database: UserDatabase
-    ) throws {
-        try database.updateSettingsIfChanged { settings in
-            guard settings[keyPath: field].utf8.elementsEqual(displayed.utf8) else { return }
-            settings[keyPath: field] = value
+    struct VisibilityEdit: Sendable {
+        let field: WritableKeyPath<UserSettings, String> & Sendable
+        let installed: [String]
+        let id: String
+        let hide: Bool
+        var aliases: [String: String] = [:]
+
+        func submit(to displayed: inout UserSettings, after previous: Task<Void, Never>?,
+                    in database: UserDatabase? = nil) -> Task<Void, Never> {
+            apply(to: &displayed)
+            return Task.detached {
+                await previous?.value
+                try? (database ?? .shared).updateSettingsIfChanged(apply)
+            }
+        }
+
+        /// Apply the same swipe to the row on screen and to the row inside
+        /// the write. An older translation spelling can hide the same ID.
+        func apply(to settings: inout UserSettings) {
+            let value = settings[keyPath: field]
+            let hidden = HiddenModules(value, aliases: aliases)
+            let target = LampExactID(id)
+            let ids = hidden.ids
+            if hide {
+                guard !ids.contains(target),
+                      installed.lazy.map(LampExactID.init).contains(where: { $0 != target && !ids.contains($0) })
+                else { return }
+                settings[keyPath: field] = value.isEmpty ? id : value + "," + id
+            } else if ids.contains(target) {
+                settings[keyPath: field] = hidden.showing(target)
+            }
+        }
+    }
+
+    private func editVisibility(
+        _ field: WritableKeyPath<UserSettings, String> & Sendable, installed: [String]
+    ) -> (String, Bool) -> Void {
+        { id, hide in
+            let edit = VisibilityEdit(field: field, installed: installed, id: id, hide: hide,
+                                      aliases: field == \.hiddenTranslations ? translationAliases : [:])
+            pendingWrite = edit.submit(to: &userSettings, after: pendingWrite)
+            loadGeneration &+= 1
         }
     }
 
@@ -102,8 +141,9 @@ struct ModuleSettingsView: View {
             Section {
                 TranslationList(
                     translations: translations,
-                    userSettings: $userSettings,
-                    hiddenString: hiddenList(\.hiddenTranslations),
+                    aliases: translationAliases,
+                    userSettings: userSettings,
+                    editVisibility: editVisibility(\.hiddenTranslations, installed: translations.map(\.id)),
                     onSetDefault: { translationId in
                         setDefaultTranslation(translationId)
                     }
@@ -151,7 +191,8 @@ struct ModuleSettingsView: View {
                 LexiconOrderListWithHiding(
                     allLexicons: greekLexicons,
                     orderString: greekLexiconOrder,
-                    hiddenString: hiddenList(\.hiddenGreekLexicons)
+                    hiddenString: userSettings.hiddenGreekLexicons,
+                    editVisibility: editVisibility(\.hiddenGreekLexicons, installed: greekLexicons.map(\.key))
                 )
             } header: {
                 Text("Greek Lexicons")
@@ -163,7 +204,8 @@ struct ModuleSettingsView: View {
                 LexiconOrderListWithHiding(
                     allLexicons: hebrewLexicons,
                     orderString: hebrewLexiconOrder,
-                    hiddenString: hiddenList(\.hiddenHebrewLexicons)
+                    hiddenString: userSettings.hiddenHebrewLexicons,
+                    editVisibility: editVisibility(\.hiddenHebrewLexicons, installed: hebrewLexicons.map(\.key))
                 )
             } header: {
                 Text("Hebrew Lexicons")
@@ -187,8 +229,9 @@ struct ModuleSettingsView: View {
     }
 
     private struct ListedModules {
-        let settings: UserSettings
+        let settings: UserSettings?
         let translations: [TranslationModule]
+        let aliases: [String: String]
         let greek: [(key: String, name: String)]
         let hebrew: [(key: String, name: String)]
         let commentaries: ToolPanelView.SeriesList
@@ -196,22 +239,36 @@ struct ModuleSettingsView: View {
 
     private func loadModules() async {
         let generation = loadGeneration
+        await pendingWrite?.value
+        guard !Task.isCancelled, generation == loadGeneration else { return }
         let listed = await Task.detached(priority: .userInitiated) {
             ListedModules(
-                settings: UserDatabase.shared.getSettings(),
+                settings: try? UserDatabase.shared.storedSettings(),
                 translations: (try? TranslationDatabase.shared.getAllTranslations()) ?? [],
+                aliases: Self.translationAliases(in: .shared),
                 greek: Self.lexicons(in: "greek"),
                 hebrew: Self.lexicons(in: "hebrew"),
                 commentaries: await ToolPanelView.commentarySeriesList(bundled: .shared, user: .shared)
             )
         }.value
         guard !Task.isCancelled, generation == loadGeneration else { return }
-        userSettings = listed.settings
+        if let settings = listed.settings { userSettings = settings }
         translations = listed.translations
+        translationAliases = listed.aliases
         greekLexicons = listed.greek
         hebrewLexicons = listed.hebrew
         commentaryLoadFailed = listed.commentaries.failed
         commentarySeries = listed.commentaries.names
+    }
+
+    /// Resolve both spellings before a swipe. The settings write only needs this snapshot.
+    nonisolated static func translationAliases(in database: TranslationDatabase) -> [String: String] {
+        var aliases: [String: String] = [:]
+        for (old, current) in LampTranslationID.renamed {
+            aliases[old] = database.held(old)
+            aliases[current] = database.held(current)
+        }
+        return aliases
     }
 
     /// The bundle's lexicons in a language ("greek" or "hebrew"), and the
@@ -245,8 +302,9 @@ struct ModuleSettingsView: View {
 struct TranslationList: View {
     /// Every translation, bundled and installed, as the settings screen read them.
     let translations: [TranslationModule]
-    @Binding var userSettings: UserSettings
-    @Binding var hiddenString: String
+    let aliases: [String: String]
+    let userSettings: UserSettings
+    let editVisibility: (String, Bool) -> Void
     let onSetDefault: (String) -> Void
 
     private var defaultTranslationId: String {
@@ -255,21 +313,18 @@ struct TranslationList: View {
 
     /// The installed translations hidden, the stored list read through
     /// the rename of the IDs ending in "s".
-    private var hiddenIds: Set<String> {
-        TranslationDatabase.shared.hiddenTranslationIDs(in: hiddenString)
-    }
-
-    /// The list as stored, which keeps the IDs as they were hidden.
-    private var storedHiddenIds: [String] {
-        LampModuleSelection.identifiers(in: hiddenString)
+    private var hiddenIds: Set<LampExactID> {
+        ModuleSettingsView.HiddenModules(userSettings.hiddenTranslations, aliases: aliases).ids
     }
 
     private var visibleTranslationsList: [TranslationModule] {
-        translations.filter { !hiddenIds.contains($0.id) }
+        let hidden = hiddenIds
+        return translations.filter { !hidden.contains(LampExactID($0.id)) }
     }
 
     private var hiddenTranslationsList: [TranslationModule] {
-        translations.filter { hiddenIds.contains($0.id) }
+        let hidden = hiddenIds
+        return translations.filter { hidden.contains(LampExactID($0.id)) }
     }
 
     var body: some View {
@@ -299,7 +354,7 @@ struct TranslationList: View {
                 .swipeActions(edge: .trailing) {
                     if visibleTranslationsList.count > 1 {
                         Button {
-                            hideTranslation(translation.id)
+                            editVisibility(translation.id, true)
                         } label: {
                             Label("Hide", systemImage: "eye.slash")
                         }
@@ -323,7 +378,7 @@ struct TranslationList: View {
                 }
                 .swipeActions(edge: .trailing) {
                     Button {
-                        showTranslation(translation.id)
+                        editVisibility(translation.id, false)
                     } label: {
                         Label("Show", systemImage: "eye")
                     }
@@ -352,19 +407,6 @@ struct TranslationList: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .listRowInsets(EdgeInsets(top: isFirst ? 12 : 24, leading: 20, bottom: 8, trailing: 20))
             .listRowSeparator(.hidden, edges: .bottom)
-    }
-
-    private func hideTranslation(_ id: String) {
-        var hidden = storedHiddenIds
-        if !hidden.contains(id) { hidden.append(id) }
-        hiddenString = hidden.joined(separator: ",")
-    }
-
-    /// Every stored entry that hides it goes: "BSBs" hides BSB too.
-    private func showTranslation(_ id: String) {
-        hiddenString = storedHiddenIds
-            .filter { TranslationDatabase.shared.held($0) != id }
-            .joined(separator: ",")
     }
 }
 
@@ -437,11 +479,8 @@ struct LexiconOrderListWithHiding: View {
     /// bundle's, and the user's dictionaries keyed by its Strong's numbers.
     let allLexicons: [(key: String, name: String)]
     @Binding var orderString: String
-    @Binding var hiddenString: String
-
-    private var hiddenKeys: Set<String> {
-        Set(LampModuleSelection.identifiers(in: hiddenString))
-    }
+    let hiddenString: String
+    let editVisibility: (String, Bool) -> Void
 
     private var orderedLexicons: [(key: String, name: String)] {
         LampModuleSelection.ordered(
@@ -450,11 +489,13 @@ struct LexiconOrderListWithHiding: View {
     }
 
     private var visibleLexicons: [(key: String, name: String)] {
-        orderedLexicons.filter { !hiddenKeys.contains($0.key) }
+        let hidden = ModuleSettingsView.HiddenModules(hiddenString).ids
+        return orderedLexicons.filter { !hidden.contains(LampExactID($0.key)) }
     }
 
     private var hiddenLexiconsList: [(key: String, name: String)] {
-        orderedLexicons.filter { hiddenKeys.contains($0.key) }
+        let hidden = ModuleSettingsView.HiddenModules(hiddenString).ids
+        return orderedLexicons.filter { hidden.contains(LampExactID($0.key)) }
     }
 
     var body: some View {
@@ -468,7 +509,7 @@ struct LexiconOrderListWithHiding: View {
             .swipeActions(edge: .trailing) {
                 if visibleLexicons.count > 1 {
                     Button {
-                        hideLexicon(lexicon.key)
+                        editVisibility(lexicon.key, true)
                     } label: {
                         Label("Hide", systemImage: "eye.slash")
                     }
@@ -504,7 +545,7 @@ struct LexiconOrderListWithHiding: View {
                 }
                 .swipeActions(edge: .trailing) {
                     Button {
-                        showLexicon(lexicon.key)
+                        editVisibility(lexicon.key, false)
                     } label: {
                         Label("Show", systemImage: "eye")
                     }
@@ -513,28 +554,10 @@ struct LexiconOrderListWithHiding: View {
             }
         }
     }
-
-    private func hideLexicon(_ key: String) {
-        var hidden = hiddenKeys
-        hidden.insert(key)
-        hiddenString = hidden.map { String($0) }.joined(separator: ",")
-    }
-
-    private func showLexicon(_ key: String) {
-        var hidden = hiddenKeys
-        hidden.remove(key)
-        hiddenString = hidden.map { String($0) }.joined(separator: ",")
-    }
 }
 
 #Preview {
-    struct PreviewWrapper: View {
-        @State var settings = UserSettings()
-        var body: some View {
-            NavigationStack {
-                ModuleSettingsView(userSettings: $settings)
-            }
-        }
+    NavigationStack {
+        ModuleSettingsView(userSettings: UserSettings())
     }
-    return PreviewWrapper()
 }

@@ -515,23 +515,6 @@ class SyncCoordinator: ObservableObject {
         }
     }
 
-    /// Reload settings saved elsewhere, including before coordinator startup.
-    func reloadSettings() async {
-        await launchTask?.value
-        guard !backendTransitionInProgress else { return }
-        do {
-            try await withRecoveredProvider {
-                let saved = await Task.detached { [userDatabase = self.userDatabase] in userDatabase.getSyncSettings() }.value
-                if let saved {
-                    self.settings = saved
-                    self.configureStorage()
-                }
-            }
-        } catch {
-            print("[SyncCoordinator] Cannot reload settings during backend recovery: \(error)")
-        }
-    }
-
     // MARK: - Sync Operations
 
     /// Perform a full sync of all content

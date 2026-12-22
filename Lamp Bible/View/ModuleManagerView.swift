@@ -431,6 +431,7 @@ struct ModuleLibrarySnapshot {
 }
 
 struct ModuleShareSelection {
+    let id = UUID()
     private var checked: Set<ModuleListRow.ID> = []
 
     func contains(_ row: ModuleListRow) -> Bool {
@@ -635,7 +636,7 @@ struct ModuleManagerView: View {
     @Environment(AppNavigator.self) private var navigator: AppNavigator?
     @Environment(\.scenePhase) private var scenePhase
     @State private var library = ModuleLibrarySnapshot()
-    @State private var selection: ModuleShareSelection? = nil
+    @State private var localSelection: ModuleShareSelection?
     @State private var pendingDeletion: ModuleShareSelection.Batch?
     @State private var isDeleting = false
     /// Covers the reload after a deletion, so no deleted row can be opened.
@@ -698,6 +699,25 @@ struct ModuleManagerView: View {
 
     private let database = ModuleDatabase.shared
     private let syncManager = ModuleSyncManager.shared
+
+    // Checked rows belong to this list. Navigation can end a selection
+    // while Settings keeps the list mounted underneath another screen.
+    private var selection: ModuleShareSelection? {
+        if inSettings, localSelection?.id != navigator?.settingsModuleSelectionID { return nil }
+        return localSelection
+    }
+
+    private func beginSelection() {
+        let next = ModuleShareSelection()
+        if inSettings { navigator?.beginSettingsModuleSelection(next.id) }
+        localSelection = next
+    }
+
+    private func endSelection(_ id: UUID?) {
+        guard let id, localSelection?.id == id else { return }
+        if inSettings { navigator?.endSettingsModuleSelection(id) }
+        localSelection = nil
+    }
 
     var body: some View {
         let sections = library.sections(type: selectedType, source: selectedSource)
@@ -899,8 +919,9 @@ struct ModuleManagerView: View {
         if let batch {
             ToolbarItemGroup(placement: .bottomBar) {
                 Button("Share", systemImage: "square.and.arrow.up") {
+                    let selectionID = selection?.id
                     ModuleSharePresenter.share(name: batch.name, requests: batch.requests) {
-                        selection = nil
+                        endSelection(selectionID)
                     }
                 }
                 .disabled(!batch.canShare)
@@ -1177,10 +1198,10 @@ struct ModuleManagerView: View {
 
     @ViewBuilder private var moduleActions: some View {
         if selection != nil {
-            Button("Cancel") { selection = nil }.foregroundStyle(Color.accentColor)
+            Button("Cancel") { endSelection(selection?.id) }.foregroundStyle(Color.accentColor)
         } else {
             LampHeaderMore {
-                Button("Select", systemImage: "checkmark.circle") { selection = ModuleShareSelection() }
+                Button("Select", systemImage: "checkmark.circle", action: beginSelection)
                     .disabled(isLoading || !library.sections().contains { $0.rows.contains(where: \.isSelectable) })
                 Button("Import Module", systemImage: "square.and.arrow.down") { showingImportSheet = true }
                 Button("Create New Module", systemImage: "plus.square") { showingCreateModule = true }
@@ -1256,7 +1277,7 @@ struct ModuleManagerView: View {
             return ModuleRowSelection(isSelected: false, toggle: nil)
         }
         return ModuleRowSelection(isSelected: selection.contains(row)) {
-            self.selection?.toggle(row)
+            self.localSelection?.toggle(row)
         }
     }
 
@@ -1384,7 +1405,7 @@ struct ModuleManagerView: View {
         libraryRead = nil
         guard !Task.isCancelled, !read.isCancelled else { return }
         library = snapshot
-        selection?.reconcile(with: snapshot)
+        localSelection?.reconcile(with: snapshot)
         isLoading = false
         runInitialAction()
     }
@@ -1673,13 +1694,14 @@ struct ModuleManagerView: View {
         isDeleting = true
         libraryRead?.cancel()
         loadGeneration &+= 1  // Discard any read started before the deletion.
+        let selectionID = selection?.id
         Task {
             let failures = await Task.detached(priority: .userInitiated) {
                 await ModuleDeletion.run(targets) { try await $0.perform() }
             }.value
 
             // After a failure the rows that stay stay checked, to try again.
-            if failures.isEmpty { selection = nil }
+            if failures.isEmpty { endSelection(selectionID) }
             selectedCommentarySeries = nil
             selectedDictionarySeries = nil
             // The list stays in place under the overlay until the reload.

@@ -152,14 +152,14 @@ struct SettingsView: View {
     @Environment(\.horizontalSizeClass) var horizontalSizeClass
     @AppStorage("notesPanelOrientation") private var notesPanelOrientation: String = "bottom"
     @AppStorage("readerSimplifiedText") private var readerSimplifiedText: Bool = false
-    let installedApps: Set<ExternalBibleApp>
+    let apps: BibleAppScan
 
     init(
-        installedApps: Set<ExternalBibleApp>,
+        apps: BibleAppScan,
         userSettings: Binding<UserSettings>,
         planViewRefreshId: Binding<UUID>
     ) {
-        self.installedApps = installedApps
+        self.apps = apps
         _userSettings = userSettings
         _planViewRefreshID = planViewRefreshId
     }
@@ -774,8 +774,8 @@ struct SettingsView: View {
                 Section {
                     // Apps that can be chosen get rows; those not installed are
                     // named once, in a line, rather than as rows that do nothing.
-                    let choosable = externalBibleApps.filter { $0.application == nil || installedApps.contains($0) }
-                    let uninstalled = externalBibleApps.filter { $0.application != nil && !installedApps.contains($0) }
+                    let choosable = externalBibleApps.filter { $0.application == nil || apps.displayed?.contains($0) == true }
+                    let uninstalled = apps.uninstalled
                     ForEach(choosable) { app in
                         let chosen = userSettings.planExternalBible == app.name
                             || (userSettings.planExternalBible == nil && app.name == "None")
@@ -1874,7 +1874,7 @@ struct SettingsViewPreview: View {
 
     var body: some View {
         SettingsView(
-            installedApps: [],
+            apps: BibleAppScan(),
             userSettings: $settings,
             planViewRefreshId: $previewUUID
         )

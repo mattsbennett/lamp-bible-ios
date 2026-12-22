@@ -45,6 +45,25 @@ enum ContinueRefresh {
     }
 }
 
+/// Keep the last completed scan on screen while the foreground scan runs.
+struct BibleAppScan {
+    private(set) var displayed: Set<ExternalBibleApp>?
+    private var scanning = false
+    var confirmed: Set<ExternalBibleApp>? { scanning ? nil : displayed }
+
+    var uninstalled: [ExternalBibleApp] {
+        guard let displayed else { return [] }
+        return externalBibleApps.filter { $0.application != nil && !displayed.contains($0) }
+    }
+
+    mutating func begin() { scanning = true }
+
+    mutating func finish(_ installed: Set<ExternalBibleApp>) {
+        displayed = installed
+        scanning = false
+    }
+}
+
 struct PlanView: View {
     @State private var userSettings: UserSettings?
     @State private var editableSettings = UserSettings()
@@ -71,7 +90,7 @@ struct PlanView: View {
     @State private var recentRevision = 0
     @State private var completed: Set<LampExactID> = []
     @Environment(\.scenePhase) private var scenePhase
-    @State private var installedApps: Set<ExternalBibleApp>?
+    @State private var apps = BibleAppScan()
 
     /// One excerpt per distinct next verse, retained only for this day's
     /// cards. Remounting Today must restore the same card heights.
@@ -124,12 +143,12 @@ struct PlanView: View {
                     }
                 } else {
                     tabStack(.settings) {
-                        SettingsView(installedApps: installedApps ?? [], userSettings: $editableSettings,
+                        SettingsView(apps: apps, userSettings: $editableSettings,
                                      planViewRefreshId: $planViewRefreshId)
                     }
                 }
             }
-            .planBottomBar(isVisible: navigator.path.isEmpty) { PlanBottomBar(mount: tabMount) }
+            .planBottomBar(isVisible: navigator.planBarVisible) { PlanBottomBar(mount: tabMount) }
             .simultaneousGesture(TapGesture().onEnded { navigator.resetPendingLibrary() },
                                  isEnabled: navigator.libraryIsUp)
             .alert("Couldn’t Update Continue", isPresented: keepAlert(inLibrary: false)) {
@@ -167,14 +186,14 @@ struct PlanView: View {
                 // Share one scan per foreground session. A tap during the
                 // scan checks just the chosen scheme.
                 guard scenePhase == .active else { return }
-                installedApps = nil
+                apps.begin()
                 var installed: Set<ExternalBibleApp> = []
                 for app in externalBibleApps where app.application != nil {
                     await Task.yield()
                     guard !Task.isCancelled else { return }
                     if app.isInstalled { installed.insert(app) }
                 }
-                installedApps = installed
+                apps.finish(installed)
             }
             .task(id: previewRequest) { [request = previewRequest] in
                 let verses = await Self.loadPreviews(request)
@@ -333,7 +352,7 @@ struct PlanView: View {
         case .settingsPage(.modules):
             ModuleManagerView(inSettings: true)
         case .settingsPage(.translations):
-            ModuleSettingsView(userSettings: $editableSettings)
+            ModuleSettingsView(userSettings: editableSettings)
         }
     }
 
@@ -469,7 +488,7 @@ struct PlanView: View {
     /// Match the plan’s reading rows. With no Bible selected, tapping a
     /// reading marks it read or undoes its tick.
     private func openOutsideLamp(_ reading: ReadingMetaData, appName: String?) {
-        let app = ReadingsView.appAtTap(named: appName, installed: installedApps)
+        let app = ReadingsView.appAtTap(named: appName, installed: apps.confirmed)
         Task {
             if let app {
                 let url = await Task.detached { app.getFullUrl(sv: reading.sv, ev: reading.ev) }.value
@@ -684,7 +703,7 @@ struct PlanView: View {
                         try? UserDatabase.shared.updateSettings { $0.planReaderCount = count }
                     }
                 ),
-                installedApps: installedApps,
+                apps: apps,
                 upNext: loadedPreview?.translation == LampExactID(settings.readerTranslationId)
                     && loadedPreview?.revision == translationRevision ? previews : [:],
                 planMetaData: planMetaData,
@@ -748,7 +767,20 @@ enum PlanBarItem: Int, CaseIterable {
     weak var bar: UIView?
     private var outgoing: UIView?
     private var destination: AppNavigator.Tab?
-    private var expiry: Task<Void, Never>?
+    private(set) var expiry: Task<Void, Never>?
+    private let waitForExpiry: @MainActor () async throws -> Void
+
+    init(waitForExpiry: @escaping @MainActor () async throws -> Void = {
+        try await Task.sleep(for: .milliseconds(500))
+    }) {
+        self.waitForExpiry = waitForExpiry
+    }
+
+    func sceneChanged(_ phase: ScenePhase, pending: inout AppNavigator.Tab?) {
+        guard phase != .active else { return }
+        cancel()
+        pending = nil
+    }
 
     func select(_ tab: AppNavigator.Tab, in navigator: AppNavigator) {
         // Navigation can overtake a tap while it waits for the refresh.
@@ -776,7 +808,7 @@ enum PlanBarItem: Int, CaseIterable {
         // A replacement route can prevent the destination from appearing
         // even while the scene and its bar remain visible.
         expiry = Task {
-            try? await Task.sleep(for: .milliseconds(500))
+            try? await waitForExpiry()
             guard !Task.isCancelled else { return }
             removePage()
         }
@@ -841,16 +873,13 @@ private struct PlanBottomBar: View {
                         mount.schedule {
                             guard pending == next else { return }
                             pending = nil
-                            guard navigator.path.isEmpty, !navigator.libraryIsUp,
+                            guard navigator.planBarVisible, !navigator.libraryIsUp,
                                   navigator.cover == nil, navigator.presented == nil else { return }
                             mount.select(next, in: navigator)
                         }
                     }
                     .onChange(of: scenePhase) {
-                        if scenePhase != .active {
-                            mount.cancel()
-                            pending = nil
-                        }
+                        mount.sceneChanged(scenePhase, pending: &pending)
                     }
                     .onDisappear {
                         mount.cancel()
@@ -929,7 +958,7 @@ private struct NativePlanBar: UIViewRepresentable {
 /// UIKit owns the glass and tracks gestures beginning on a tab. The other
 /// three targets are siblings so even touch-down never reaches the lens.
 @available(iOS 26, *)
-final class PlanBarControls: UIView, UITabBarDelegate {
+final class PlanBarControls: UIView, UITabBarDelegate, UILargeContentViewerInteractionDelegate {
     // Keep UIKit in the compact, stacked layout even in a wide window.
     private static let maximumWidth: CGFloat = 440
     let bar = UITabBar()
@@ -968,7 +997,7 @@ final class PlanBarControls: UIView, UITabBarDelegate {
         // and Voice Control. UIKit's copies would announce actions as tabs.
         bar.accessibilityElementsHidden = true
         accessibilityTraits.insert(.tabBar)
-        addInteraction(UILargeContentViewerInteraction())
+        addInteraction(UILargeContentViewerInteraction(delegate: self))
         buttons = PlanBarItem.allCases.map { item in
             let button = TargetButton(frame: .zero)
             button.isAccessibilityElement = true
@@ -1019,8 +1048,16 @@ final class PlanBarControls: UIView, UITabBarDelegate {
         }
     }
 
+    func largeContentViewerInteraction(
+        _ interaction: UILargeContentViewerInteraction, didEndOn item: UILargeContentViewerItem?, at point: CGPoint
+    ) {
+        guard let button = item as? UIButton, buttons.contains(button) else { return }
+        button.sendActions(for: .primaryActionTriggered)
+    }
+
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         let hit = super.hitTest(point, with: event)
+        if hit === self { return nil }
         guard event?.type == .touches, !UIAccessibility.isReduceMotionEnabled,
               !UILargeContentViewerInteraction.isEnabled,
               let button = hit as? UIButton,

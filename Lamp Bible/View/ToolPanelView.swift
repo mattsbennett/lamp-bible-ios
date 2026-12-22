@@ -2610,8 +2610,7 @@ struct ToolPanelView: View {
                 } else if panelMode == .verse {
                     PhoneVerseTool(
                         source: verseSource, visible: book * 1_000_000 + chapter * 1_000 + currentVerse,
-                        text: toolText, openWord: { word in
-                            let lookup = PhoneWordLookup(word: word, sourceTranslationID: readerTranslationId)
+                        text: toolText, openWord: { lookup in
                             readerLexicon.open(lookup) { sheetWord = lookup }
                         },
                         openPassage: { verseSource.destination = $0 }

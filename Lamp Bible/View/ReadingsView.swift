@@ -23,9 +23,9 @@ struct ReadingsView: View {
     let userSettings: UserSettings
     @Binding var completed: Set<LampExactID>
     @Binding var readerCount: Int
-    let installedApps: Set<ExternalBibleApp>?
+    let apps: BibleAppScan
     private var externalApp: ExternalBibleApp? {
-        installedApps?.first { $0.name == userSettings.planExternalBible }
+        apps.displayed?.first { $0.name == userSettings.planExternalBible }
     }
 
     static func appAtTap(
@@ -269,7 +269,7 @@ struct ReadingsView: View {
             .buttonStyle(HeroButtonStyle())
         } else if let app = externalApp, let next {
             Button {
-                openExternally(next, in: app)
+                openDisplayedApp(app, for: next)
             } label: {
                 HeroButtonLabel(
                     title: allRead ? "Read Again in \(app.name)"
@@ -459,7 +459,7 @@ struct ReadingsView: View {
         // goes, beside the in-app Bible's way in: the reading itself.
         if let app = externalApp {
             Button {
-                openExternally(reading, in: app)
+                openDisplayedApp(app, for: reading)
             } label: {
                 // The arrow says it opens another app; each card
                 // repeating "Open in" said it louder than it needed.
@@ -490,7 +490,7 @@ struct ReadingsView: View {
             .buttonStyle(.plain)
         } else {
             Button {
-                if let app = Self.appAtTap(named: userSettings.planExternalBible, installed: installedApps) {
+                if let app = Self.appAtTap(named: userSettings.planExternalBible, installed: apps.confirmed) {
                     openExternally(reading, in: app)
                 } else {
                     toggleRead(reading)
@@ -522,6 +522,11 @@ struct ReadingsView: View {
             completed.insert(LampExactID(reading.id))
         }
         WidgetDataService.shared.refreshWidget()
+    }
+
+    private func openDisplayedApp(_ app: ExternalBibleApp, for reading: ReadingMetaData) {
+        guard let available = Self.appAtTap(named: app.name, installed: apps.confirmed) else { return }
+        openExternally(reading, in: available)
     }
 
     private func openExternally(_ reading: ReadingMetaData, in app: ExternalBibleApp) {

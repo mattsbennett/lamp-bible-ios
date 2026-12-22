@@ -10,7 +10,12 @@ struct PhoneWordLookup: Identifiable {
     var query: String?
     /// Commentary can count uses in a different translation from the reader's.
     var sourceTranslationID: String?
-    var initialLexicon: String?
+    /// The pane can be unmounted while another tool is open. Keep the
+    /// reader's choice with this lookup across mounts and list reordering.
+    final class PanePage {
+        @MainActor var key: String?
+    }
+    var panePage = PanePage()
     /// A Bible dictionary can reuse the sheet to show senses for a headword.
     var isHeadword = false
     let id = UUID()
@@ -20,15 +25,20 @@ struct PhoneWordLookup: Identifiable {
              sourceTranslationID: translationID)
     }
 
-    func forPane(page: Int, in keys: [String]) -> Self {
+    @MainActor func forPane(page: Int, in keys: [String]) -> Self {
         var target = self
-        if keys.indices.contains(page) { target.initialLexicon = keys[page] }
+        target.panePage = PanePage()
+        target.selectPage(page, in: keys)
         return target
     }
 
-    func initialPage(in keys: [String]) -> Int? {
-        guard let initialLexicon else { return nil }
-        return keys.firstIndex { LampExactID.same($0, initialLexicon) }
+    @MainActor func selectPage(_ index: Int, in keys: [String]) {
+        if keys.indices.contains(index) { panePage.key = keys[index] }
+    }
+
+    @MainActor func selectedPage(in keys: [String]) -> Int? {
+        guard let key = panePage.key else { return nil }
+        return keys.firstIndex { LampExactID.same($0, key) }
     }
 
     @MainActor

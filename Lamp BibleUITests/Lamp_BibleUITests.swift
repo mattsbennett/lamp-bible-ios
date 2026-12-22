@@ -95,6 +95,12 @@ final class Lamp_BibleUITests: XCTestCase {
         try checkTheBar(launchOnToday())
     }
 
+    @MainActor func testTheBarMirrorsItsDrawnTitlesWithTheButtons() throws {
+        let app = launchOnToday(rightToLeft: true)
+        XCTAssertGreaterThan(app.buttons["lamp.bar.Today"].frame.midX, app.buttons["lamp.bar.Settings"].frame.midX)
+        try checkTheBar(app)
+    }
+
     @MainActor func testTheBarMatchesItsTitlesAcrossAWideIPad() throws {
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "The phone stays in portrait")
         XCUIDevice.shared.orientation = .landscapeLeft
@@ -721,8 +727,14 @@ final class Lamp_BibleUITests: XCTestCase {
         study.tap("Yours")
         let places = NSPredicate(format: "label CONTAINS %@", "Places in Genesis")
         XCTAssertTrue(app.descendants(matching: .any).matching(places).firstMatch.waitForExistence(timeout: 15))
-        study.tap("More")
-        study.tap("Select")
+        let planButtons = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'lamp.bar.'"))
+        func beginSelection() {
+            study.tap("More")
+            study.tap("Select")
+            XCTAssertTrue(app.buttons["Cancel"].firstMatch.waitForExistence(timeout: 10))
+            XCTAssertTrue(planButtons.firstMatch.waitForNonExistence(timeout: 5))
+        }
+        beginSelection()
         let row = app.buttons.matching(places).firstMatch
         XCTAssertTrue(row.wait(for: \.isHittable, toEqual: true, timeout: 10))
         row.tap()
@@ -732,11 +744,25 @@ final class Lamp_BibleUITests: XCTestCase {
         study.tap("All")
         app.swipeUp()
         XCTAssertFalse(app.staticTexts["lamp.header.title"].firstMatch.isHittable)
+        let share = app.buttons["Share"].firstMatch
         let delete = app.buttons["Delete"].firstMatch
-        XCTAssertTrue(delete.isHittable)
-        XCTAssertTrue(count.isHittable)
+        XCTAssertFalse(planButtons.firstMatch.exists)
+        for item in [share, count, delete] {
+            XCTAssertTrue(item.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        }
+        XCTAssertLessThanOrEqual(share.frame.maxX, count.frame.minX)
+        XCTAssertLessThanOrEqual(count.frame.maxX, delete.frame.minX)
+        XCTAssertEqual(count.frame.midY, share.frame.midY, accuracy: 10)
         XCTAssertEqual(count.frame.midY, delete.frame.midY, accuracy: 10)
         keepScreenshot("modules-selection")
+
+        study.tap("Cancel")
+        XCTAssertTrue(count.waitForNonExistence(timeout: 5))
+        assertBar(app, selected: "Settings")
+        beginSelection()
+        study.tap("lamp.header.back")
+        XCTAssertTrue(app.buttons["Manager"].wait(for: \.isHittable, toEqual: true, timeout: 10))
+        assertBar(app, selected: "Settings")
     }
 
     @MainActor func testRefinementsNativeBar() {
@@ -950,9 +976,12 @@ final class Lamp_BibleUITests: XCTestCase {
         return app
     }
 
-    private func launchOnToday() -> XCUIApplication {
+    private func launchOnToday(rightToLeft: Bool = false) -> XCUIApplication {
         let app = lampApplication()
         app.launchArguments += ["-library.showUpgradeNote", "NO"]
+        if rightToLeft {
+            app.launchArguments += ["-AppleTextDirection", "YES", "-NSForceRightToLeftWritingDirection", "YES"]
+        }
         app.launch()
         XCTAssertTrue(app.buttons["lamp.bar.Read"].waitForExistence(timeout: 30))
         XCTAssertTrue(app.buttons["Reading Plan"].waitForExistence(timeout: 10))

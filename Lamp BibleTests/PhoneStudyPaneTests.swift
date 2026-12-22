@@ -232,12 +232,28 @@ final class PhoneStudyPaneTests: XCTestCase {
         let lookup = PhoneWordLookup.strongs("G26")
         let target = lookup.forPane(page: 1, in: ["first", "strongs"])
         XCTAssertNil(target.sourceTranslationID)
-        XCTAssertEqual(target.initialPage(in: ["other", "first", "strongs"]), 2)
-        XCTAssertNil(target.initialPage(in: ["first"]))
+        XCTAssertEqual(target.selectedPage(in: ["other", "first", "strongs"]), 2)
+        XCTAssertNil(target.selectedPage(in: ["first"]))
         XCTAssertEqual(target.view(translationID: "BSB", inPane: true).translationId, "BSB")
         XCTAssertEqual(target.view(translationID: "KJV", inPane: true).translationId, "KJV")
         let exact = lookup.forPane(page: 0, in: ["user-é"])
-        XCTAssertEqual(exact.initialPage(in: ["user-e\u{301}", "user-é"]), 1)
+        XCTAssertEqual(exact.selectedPage(in: ["user-e\u{301}", "user-é"]), 1)
+    }
+
+    func testOpeningPageOnlyAppliesOncePerRequest() {
+        let pane = PhoneStudyPane(defaults: defaults, aiEnabled: false)
+        let keys = ["first", "strongs"]
+        let word = PhoneWordLookup.strongs("G26")
+        pane.lookUp(word.forPane(page: 1, in: keys))
+        guard case .word(let lookup) = pane.lexicon else { return XCTFail("Missing lookup") }
+        XCTAssertEqual(lookup.selectedPage(in: keys), 1)
+        lookup.selectPage(0, in: keys)
+        XCTAssertEqual(lookup.selectedPage(in: keys), 0)
+        pane.mode = .verse
+        pane.mode = .lexicon
+        guard case .word(let reopened) = pane.lexicon else { return XCTFail("Missing lookup") }
+        XCTAssertEqual(reopened.selectedPage(in: ["strongs", "first"]), 1)
+        XCTAssertEqual(word.forPane(page: 1, in: keys).selectedPage(in: keys), 1)
     }
 
     func testOpenInToolPaneRevealsTheReaderAndKeepsTheWholeLookup() {
@@ -269,7 +285,7 @@ final class PhoneStudyPaneTests: XCTestCase {
         XCTAssertNotEqual(route.paneWordID, lookup.id, "Even the same key can be a different word")
         pane.mode = .commentary
         XCTAssertNil(route.paneWordID)
-        XCTAssertEqual(shown.initialLexicon, "strongs")
+        XCTAssertEqual(shown.panePage.key, "strongs")
         let view = shown.view(translationID: "BSB", inPane: true)
         XCTAssertEqual(view.translationId, "KJV")
         XCTAssertEqual(view.readerTranslationId, "BSB")
@@ -302,10 +318,17 @@ final class PhoneStudyPaneTests: XCTestCase {
         }
         let sheet = CommentaryEntrySheet(moduleId: "test", entryId: "note", verseId: nil,
                                          translationId: "KJV", reader: reader)
-        let lookup = sheet.lexicon(for: "G26", leaving: StudySheetExit { left = true })
+        var deferred: (() -> Void)?
+        let lookup = sheet.lexicon(for: "G26", leaving: StudySheetExit { left = true }) { open in
+            XCTAssertTrue(left)
+            deferred = open
+        }
         XCTAssertEqual(lookup.translationId, "KJV")
         XCTAssertEqual(lookup.readerTranslationId, "BSB")
         lookup.onNavigateToVerse?(1_001_001)
+        XCTAssertTrue(left)
+        XCTAssertNil(opened)
+        deferred?()
         XCTAssertEqual(opened, 1_001_001)
     }
 
@@ -337,12 +360,13 @@ final class PhoneStudyPaneTests: XCTestCase {
         pane.mode = .verse
         let tag = LampVerseAnnotation(kind: "strongs", startOffset: 0, endOffset: 7, text: "created",
                                       strongs: "H853,H01254", morphology: "V", gloss: "create", subKey: "H853,H1254a")
-        let word = try XCTUnwrap(PhoneVerseRequest.word(tag))
-        pane.lookUp(PhoneWordLookup(word: word))
+        pane.lookUp(try XCTUnwrap(PhoneVerseRequest.lookup(tag)))
         XCTAssertEqual(pane.study.showing, .tool(.lexicon))
         guard case .word(let lookup) = pane.lexicon else { return XCTFail("Missing Verse lookup") }
         let view = lookup.view(translationID: "BSB", inPane: true)
         XCTAssertTrue(view.inPane)
+        XCTAssertNil(lookup.sourceTranslationID)
+        XCTAssertEqual(lookup.view(translationID: "KJV", inPane: true).translationId, "KJV")
         XCTAssertEqual(view.strongs, ["H1254"])
         XCTAssertEqual(view.subKeys, ["H1254a"])
         XCTAssertEqual(view.morphology, "V")

@@ -445,6 +445,12 @@ class UserDatabase {
         }
     }
 
+    /// Reconcile optimistic settings edits with the committed row, bypassing the cache.
+    func storedSettings() throws -> UserSettings {
+        guard let dbQueue else { throw DatabaseError(message: "Database not initialized") }
+        return try dbQueue.read { db in try UserSettings.fetchOne(db, key: 1) ?? UserSettings() }
+    }
+
     /// Read the choice and this device's fallback together. The fallback
     /// never enters a settings row, even temporarily during an export.
     func settingsForToday() -> (settings: UserSettings, keptIDs: [String]) {

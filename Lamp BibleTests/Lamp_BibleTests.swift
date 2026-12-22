@@ -582,11 +582,11 @@ final class Lamp_BibleTests: XCTestCase {
 
     @MainActor
     func testFailedSwitchOnlyKeepsLocalNotesAndOldBackend() async throws {
-        let coordinator = SyncCoordinator.shared
-        let previousSettings = coordinator.settings
-        var localSettings = previousSettings
-        localSettings.backend = .none
-        localSettings.webdavURL = nil
+        let store = try UserModulesFixture.empty(in: self)
+        let user = store.userDatabase
+        try user.saveSyncSettings(.default)
+        let coordinator = SyncCoordinator(database: store, userDatabase: user)
+        await coordinator.prepareForSettings()
         let module = Module(
             id: "switch-only-\(UUID().uuidString)",
             type: .notes,
@@ -599,38 +599,23 @@ final class Lamp_BibleTests: XCTestCase {
             content: "Keep this note if target setup fails"
         )
 
-        var workError: Error?
+        try store.saveModule(module)
+        try store.saveImportedNoteEntry(note)
         do {
-            try UserDatabase.shared.saveSyncSettings(localSettings)
-            await coordinator.reloadSettings()
-            try ModuleDatabase.shared.saveModule(module)
-            try ModuleDatabase.shared.saveImportedNoteEntry(note)
-
-            do {
-                try await coordinator.switchBackend(to: .webdav, migrateData: false)
-                XCTFail("An unconfigured WebDAV backend must stop the switch")
-            } catch SyncError.notConfigured {
-                // Publishing the target could not begin.
-            }
-            XCTAssertNotNil(try ModuleDatabase.shared.getNoteEntry(id: note.id))
-            XCTAssertEqual(coordinator.settings.backend, .none)
-        } catch {
-            workError = error
+            try await coordinator.switchBackend(to: .webdav, migrateData: false)
+            XCTFail("An unconfigured WebDAV backend must stop the switch")
+        } catch SyncError.notConfigured {
+            // Publishing the target could not begin.
         }
-
-        try? ModuleDatabase.shared.deleteModule(id: module.id)
-        try UserDatabase.shared.saveSyncSettings(previousSettings)
-        await coordinator.reloadSettings()
-        if let workError { throw workError }
+        XCTAssertNotNil(try store.getNoteEntry(id: note.id))
+        XCTAssertEqual(coordinator.settings.backend, .none)
     }
 
     @MainActor
     func testPendingBackendSwitchRestoresOldProviderAndKeepsNotes() async throws {
-        let coordinator = SyncCoordinator.shared
-        let originalSettings = coordinator.settings
-        var previous = originalSettings
-        previous.backend = .none
-        previous.backendSelectionWasExplicit = true
+        let store = try UserModulesFixture.empty(in: self)
+        let user = store.userDatabase
+        let previous = SyncSettings.default
         var attempted = previous
         attempted.backend = .webdav
 
@@ -646,37 +631,21 @@ final class Lamp_BibleTests: XCTestCase {
             content: "Keep this note while restoring the provider"
         )
 
-        var workError: Error?
-        do {
-            try UserDatabase.shared.saveSyncSettings(previous)
-            await coordinator.reloadSettings()
-            try ModuleDatabase.shared.saveModule(module)
-            try ModuleDatabase.shared.saveImportedNoteEntry(note)
+        try user.saveSyncSettings(previous)
+        try store.saveModule(module)
+        try store.saveImportedNoteEntry(note)
 
-            // Recreate the durable state after provider persistence but before
-            // the module wipe, as if the app stopped at that point.
-            try await Task.detached {
-                try UserDatabase.shared.prepareBackendTransition(previousSettings: previous)
-                try UserDatabase.shared.saveSyncSettings(attempted)
-                XCTAssertTrue(try UserDatabase.hasPendingBackendTransition(in: ModuleDatabase.shared.documentsURL))
-            }.value
-            await coordinator.reloadSettings()
+        // Relaunch after provider persistence but before the module wipe.
+        try user.prepareBackendTransition(previousSettings: previous)
+        try user.saveSyncSettings(attempted)
+        XCTAssertTrue(try UserDatabase.hasPendingBackendTransition(in: store.documentsURL))
+        let coordinator = SyncCoordinator(database: store, userDatabase: user)
+        await coordinator.prepareForSettings()
 
-            XCTAssertEqual(coordinator.settings.backend, .none)
-            try await Task.detached {
-                XCTAssertEqual(UserDatabase.shared.getSyncSettings()?.backend, SyncBackend.none)
-                XCTAssertNil(try UserDatabase.shared.pendingBackendTransition())
-                XCTAssertNotNil(try ModuleDatabase.shared.getNoteEntry(id: note.id))
-            }.value
-        } catch {
-            workError = error
-        }
-
-        try? UserDatabase.shared.clearPendingBackendTransition()
-        try? ModuleDatabase.shared.deleteModule(id: module.id)
-        try UserDatabase.shared.saveSyncSettings(originalSettings)
-        await coordinator.reloadSettings()
-        if let workError { throw workError }
+        XCTAssertEqual(coordinator.settings.backend, .none)
+        XCTAssertEqual(user.getSyncSettings()?.backend, SyncBackend.none)
+        XCTAssertNil(try user.pendingBackendTransition())
+        XCTAssertNotNil(try store.getNoteEntry(id: note.id))
     }
 
     func testICloudInspectionTreatsMissingOrEmptyDirectoriesAsEmpty() throws {
@@ -1383,38 +1352,21 @@ final class Lamp_BibleTests: XCTestCase {
 
     @MainActor
     func testLocalOnlyDefaultModulesDoNotRequireRemoteStorage() async throws {
-        let coordinator = SyncCoordinator.shared
-        let previous = coordinator.settings
-        var localOnly = previous
-        localOnly.backend = .none
-        localOnly.backendSelectionWasExplicit = true
-        let database = ModuleDatabase.shared
-        let hadNotes = try database.registry.getModule(id: "notes") != nil
-        let hadDevotionals = try database.registry.getModule(id: WritingCollection.id) != nil
-
-        var workError: Error?
-        do {
-            try UserDatabase.shared.saveSyncSettings(localOnly)
-            await coordinator.reloadSettings()
-            try await ModuleSyncManager.shared.ensureDefaultNotesModule()
-            async let firstDevotionalSetup: Void =
-                ModuleSyncManager.shared.ensureDefaultDevotionalsModule()
-            async let secondDevotionalSetup: Void =
-                ModuleSyncManager.shared.ensureDefaultDevotionalsModule()
-            try await firstDevotionalSetup
-            try await secondDevotionalSetup
-            XCTAssertFalse(try database.registry.getAllModules(type: .notes).isEmpty)
-            XCTAssertTrue(try database.registry.getAllModules(type: .devotional)
-                .contains(where: { $0.isEditable }))
-        } catch {
-            workError = error
-        }
-
-        try UserDatabase.shared.saveSyncSettings(previous)
-        await coordinator.reloadSettings()
-        if !hadNotes { try? database.deleteModule(id: "notes") }
-        if !hadDevotionals { try? database.deleteModule(id: WritingCollection.id) }
-        if let workError { throw workError }
+        let database = try UserModulesFixture.empty(in: self)
+        let user = database.userDatabase
+        try user.saveSyncSettings(.default)
+        let coordinator = SyncCoordinator(database: database, userDatabase: user)
+        await coordinator.prepareForSettings()
+        XCTAssertEqual(coordinator.settings.backend, .none)
+        let manager = ModuleSyncManager(database: database)
+        try await manager.ensureDefaultNotesModule()
+        async let firstWriting: Void = manager.ensureDefaultDevotionalsModule()
+        async let secondWriting: Void = manager.ensureDefaultDevotionalsModule()
+        try await firstWriting
+        try await secondWriting
+        XCTAssertFalse(try database.registry.getAllModules(type: .notes).isEmpty)
+        XCTAssertTrue(try database.registry.getAllModules(type: .devotional)
+            .contains(where: { $0.isEditable }))
     }
 
     // MARK: - Taking modules in
@@ -5739,15 +5691,56 @@ extension UserModulesFixture {
 }
 
 final class ModuleSettingsTests: XCTestCase {
-    func testHiddenListSwipeCannotOverwriteASync() throws {
+    func testQuickSwipesMergeWithSyncAndKeepTheLastVisibleRow() async throws {
         let store = try UserModulesFixture.empty(in: self)
         let user = store.userDatabase
-        for field in [\UserSettings.hiddenTranslations, \.hiddenGreekLexicons, \.hiddenHebrewLexicons] {
+        let fields: [WritableKeyPath<UserSettings, String> & Sendable] = [
+            \.hiddenTranslations, \.hiddenGreekLexicons, \.hiddenHebrewLexicons
+        ]
+        for field in fields {
+            let installed = ["first", "second", "last", "synced"]
+            func edit(_ id: String, hide: Bool) -> ModuleSettingsView.VisibilityEdit {
+                .init(field: field, installed: installed, id: id, hide: hide)
+            }
+            var displayed = UserSettings()
+            displayed[keyPath: field] = "first"
             try user.updateSettings { $0[keyPath: field] = "first,synced" }
-            try ModuleSettingsView.saveHiddenList(field, displayed: "first", value: "", in: user)
-            XCTAssertEqual(user.getSettings()[keyPath: field], "first,synced")
-            try ModuleSettingsView.saveHiddenList(field, displayed: "first,synced", value: "synced", in: user)
-            XCTAssertEqual(user.getSettings()[keyPath: field], "synced")
+            let first = edit("first", hide: false).submit(to: &displayed, after: nil, in: user)
+            XCTAssertEqual(displayed[keyPath: field], "")
+            let second = edit("second", hide: true).submit(to: &displayed, after: first, in: user)
+            XCTAssertEqual(displayed[keyPath: field], "second")
+            await second.value
+            XCTAssertEqual(try user.storedSettings()[keyPath: field], "synced,second")
+
+            let hide = edit("first", hide: true).submit(to: &displayed, after: second, in: user)
+            let last = edit("last", hide: true).submit(to: &displayed, after: hide, in: user)
+            await last.value
+            XCTAssertEqual(try user.storedSettings()[keyPath: field], "synced,second,first")
+        }
+    }
+
+    func testShowingOneLexiconKeepsTheOtherSpellingHidden() {
+        var settings = UserSettings()
+        let keys = ["user-é", "user-e\u{301}"]
+        settings.hiddenGreekLexicons = keys.joined(separator: ",")
+        ModuleSettingsView.VisibilityEdit(field: \.hiddenGreekLexicons, installed: keys,
+                                          id: keys[0], hide: false).apply(to: &settings)
+        let hidden = ModuleSettingsView.HiddenModules(settings.hiddenGreekLexicons)
+        XCTAssertEqual(hidden.ids, [LampExactID(keys[1])])
+    }
+
+    @concurrent func testShowingATranslationResolvesOnlyItsInstalledSpellings() async throws {
+        var settings = UserSettings()
+        for installed in [["ESV"], ["ESVs"], ["ESV", "ESVs"]] {
+            let store = try UserModulesFixture.empty(in: self)
+            try store.write { db in
+                for id in installed { try UserModulesFixture.addTranslation(id, in: db) }
+            }
+            let aliases = ModuleSettingsView.translationAliases(in: TranslationDatabase(userDb: store))
+            settings.hiddenTranslations = "ESVs,ESV,other"
+            ModuleSettingsView.VisibilityEdit(field: \.hiddenTranslations, installed: installed,
+                                              id: installed[0], hide: false, aliases: aliases).apply(to: &settings)
+            XCTAssertEqual(settings.hiddenTranslations, installed.count == 2 ? "ESVs,other" : "other")
         }
     }
 }
@@ -5776,7 +5769,7 @@ final class BackendJournalTests: XCTestCase {
         try await checkRecovery(both: true)
     }
 
-    func testProviderEditsAndReloadStillWorkDuringPass() async throws {
+    func testOpeningSettingsDuringPassKeepsProviderEdits() async throws {
         let store = try UserModulesFixture.empty(in: self)
         let user = store.userDatabase
         try user.saveSyncSettings(.default)
@@ -5788,9 +5781,9 @@ final class BackendJournalTests: XCTestCase {
             var saved = edited
             saved.webdavUsername = "second"
             try user.saveSyncSettings(saved)
-            await coordinator.reloadSettings()
+            await coordinator.prepareForSettings()
             let loaded = await coordinator.settings
-            XCTAssertEqual(loaded.webdavUsername, "second")
+            XCTAssertEqual(loaded.webdavUsername, "first")
         }
     }
 
@@ -5818,7 +5811,7 @@ final class BackendJournalTests: XCTestCase {
         XCTAssertEqual(try store.legacyBackendTransition()?.webdavUsername, "previous")
         XCTAssertNil(try user.pendingBackendTransition())
         try await faults.write { try $0.execute(sql: "DROP TRIGGER refuse_carry") }
-        await coordinator.reloadSettings()
+        await coordinator.prepareForSettings()
         XCTAssertNil(try store.legacyBackendTransition())
         XCTAssertEqual(try user.pendingBackendTransition()?.webdavUsername, "previous")
         // The settings write rolled back along with the refused retirement.
@@ -5853,7 +5846,7 @@ final class BackendJournalTests: XCTestCase {
             let settings = reopened.userDatabase
             let coordinator = await SyncCoordinator(database: reopened, userDatabase: settings)
             await coordinator.launchTask?.value
-            await coordinator.reloadSettings()
+            await coordinator.prepareForSettings()
             let selected = await coordinator.settings
             XCTAssertEqual(selected.backend, .webdav)
             XCTAssertEqual(selected.webdavUsername, "previous")

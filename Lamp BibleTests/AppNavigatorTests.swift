@@ -24,6 +24,22 @@ final class AppNavigatorTests: XCTestCase {
         XCTAssertEqual(probes, [app, app])
     }
 
+    func testForegroundScanKeepsTheLastDisplayButRechecksAtTap() throws {
+        let app = try XCTUnwrap(externalBibleApps.first { $0.application != nil })
+        var apps = BibleAppScan()
+        apps.begin()
+        XCTAssertTrue(apps.uninstalled.isEmpty)
+        apps.finish([app])
+        XCTAssertEqual(apps.confirmed, [app])
+        apps.begin()
+        XCTAssertEqual(apps.displayed, [app])
+        XCTAssertFalse(apps.uninstalled.contains(app))
+        XCTAssertNil(ReadingsView.appAtTap(named: app.name, installed: apps.confirmed) { _ in false })
+        apps.finish([])
+        XCTAssertTrue(apps.uninstalled.contains(app))
+        XCTAssertEqual(apps.displayed, [])
+    }
+
     func testProviderSwitchWaitsForTheCurrentSettings() {
         let settings = SyncSettings(backend: .webdav, webdavURL: "https://fixture.invalid", webdavUsername: "first")
         let displayed = SettingsView.Provider(settings)
@@ -38,14 +54,46 @@ final class AppNavigatorTests: XCTestCase {
         XCTAssertFalse(SettingsView.Provider(changed).canSwitch(loaded: displayed, pending: nil))
     }
 
+    private final class SnapshotWindow: UIWindow {
+        let picture = UIView()
+        override func resizableSnapshotView(from rect: CGRect, afterScreenUpdates: Bool,
+                                            withCapInsets: UIEdgeInsets) -> UIView? { picture }
+    }
+
+    func testTabMountExpiresAndCancelsOnLeavingTheScene() async throws {
+        let window = SnapshotWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 800))
+        let bar = UIView(frame: CGRect(x: 0, y: 720, width: 400, height: 80))
+        window.addSubview(bar)
+        var waits = 0
+        let mount = TabMount { waits += 1 }
+        mount.bar = bar
+        defer { mount.cancel() }
+        let navigator = AppNavigator()
+        mount.select(.settings, in: navigator)
+        XCTAssertTrue(window.picture.superview === window)
+        let expiry = try XCTUnwrap(mount.expiry)
+        await expiry.value
+        XCTAssertEqual(waits, 1)
+        XCTAssertNil(window.picture.superview)
+
+        mount.select(.today, in: navigator)
+        let cancelled = try XCTUnwrap(mount.expiry)
+        var pending: AppNavigator.Tab? = .settings
+        mount.sceneChanged(.active, pending: &pending)
+        XCTAssertTrue(window.picture.superview === window)
+        XCTAssertEqual(pending, .settings)
+        mount.sceneChanged(.inactive, pending: &pending)
+        XCTAssertNil(pending)
+        XCTAssertNil(window.picture.superview)
+        XCTAssertTrue(cancelled.isCancelled)
+        mount.schedule { XCTFail("A background scene must not switch tabs") }
+        mount.sceneChanged(.background, pending: &pending)
+        mount.refresh()
+    }
+
     @available(iOS 26, *)
     func testTabMountReleasesThePictureOnRefreshOrBarRemoval() {
-        final class Window: UIWindow {
-            let picture = UIView()
-            override func resizableSnapshotView(from rect: CGRect, afterScreenUpdates: Bool,
-                                                withCapInsets: UIEdgeInsets) -> UIView? { picture }
-        }
-        let window = Window(frame: CGRect(x: 0, y: 0, width: 400, height: 800))
+        let window = SnapshotWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 800))
         let controls = PlanBarControls()
         controls.frame = CGRect(x: 0, y: 720, width: 400, height: 80)
         window.addSubview(controls)
@@ -83,6 +131,11 @@ final class AppNavigatorTests: XCTestCase {
                 XCTAssertEqual(buttons.count, 5)
                 XCTAssertEqual(controls.bar.frame.midX, width / 2, accuracy: 0.5)
                 XCTAssertEqual(controls.bar.frame.width, min(440, width))
+                if width > controls.bar.frame.width {
+                    for x in [CGFloat(1), width - 1] {
+                        XCTAssertNil(controls.hitTest(CGPoint(x: x, y: controls.bounds.midY), with: nil))
+                    }
+                }
                 let physical = buttons.sorted { $0.center.x < $1.center.x }
                 let expected = PlanBarItem.allCases.map(\.identifier)
                 XCTAssertEqual(physical.compactMap(\.accessibilityIdentifier),
@@ -124,9 +177,13 @@ final class AppNavigatorTests: XCTestCase {
         let buttons = try XCTUnwrap(controls.accessibilityElements as? [UIButton])
         XCTAssertEqual(buttons.count, 5)
         XCTAssertTrue(controls.bar.accessibilityElementsHidden)
-        XCTAssertTrue(controls.interactions.contains { $0 is UILargeContentViewerInteraction })
+        let viewer = try XCTUnwrap(controls.interactions.compactMap { $0 as? UILargeContentViewerInteraction }.first)
+        let delegate = try XCTUnwrap(viewer.delegate)
         var fired: [PlanBarItem] = []
         controls.activate = { fired.append($0) }
+        delegate.largeContentViewerInteraction?(viewer, didEndOn: nil, at: .zero)
+        delegate.largeContentViewerInteraction?(viewer, didEndOn: UIButton(), at: .zero)
+        XCTAssertTrue(fired.isEmpty)
         for tab in [PlanBarItem.today, .settings] {
             controls.select(try XCTUnwrap(tab.tab))
             for (item, button) in zip(PlanBarItem.allCases, buttons) {
@@ -147,6 +204,9 @@ final class AppNavigatorTests: XCTestCase {
                 XCTAssertTrue(button.accessibilityActivate())
                 button.sendActions(for: .primaryActionTriggered)
                 XCTAssertEqual(fired, [item, item])
+                fired.removeAll()
+                delegate.largeContentViewerInteraction?(viewer, didEndOn: button, at: button.center)
+                XCTAssertEqual(fired, [item])
                 let selected = item.tab == nil ? tab : item
                 XCTAssertEqual(controls.bar.selectedItem?.tag, selected.rawValue)
                 XCTAssertEqual(buttons.filter { $0.accessibilityTraits.contains(.selected) }.map(\.accessibilityLabel),
@@ -175,6 +235,67 @@ final class AppNavigatorTests: XCTestCase {
         nav.select(.today)
         XCTAssertTrue(nav.stack(for: .today).wrappedValue.isEmpty)
         XCTAssertEqual(settings.wrappedValue, [.settingsPage(.translations)])
+    }
+
+    func testSettingsModuleSelectionEndsWhenItsPageIsLeft() {
+        let nav = AppNavigator()
+        let settings = nav.stack(for: .settings)
+        nav.select(.settings)
+        settings.wrappedValue = [.settingsPage(.modules)]
+
+        func selectModules() {
+            XCTAssertTrue(nav.planBarVisible)
+            nav.beginSettingsModuleSelection(UUID())
+            XCTAssertFalse(nav.planBarVisible)
+        }
+        func checkReturn() {
+            XCTAssertNil(nav.settingsModuleSelectionID)
+            XCTAssertTrue(nav.planBarVisible)
+        }
+
+        let first = UUID()
+        nav.beginSettingsModuleSelection(first)
+        XCTAssertFalse(nav.planBarVisible)
+        nav.endSettingsModuleSelection(first)
+        checkReturn()
+
+        selectModules()
+        settings.wrappedValue.removeLast() // Back and the completed edge swipe
+        nav.beginSettingsModuleSelection(UUID()) // Late Select from a dismissed menu
+        checkReturn()
+
+        settings.wrappedValue = [.settingsPage(.modules)]
+        selectModules()
+        nav.endSettingsModuleSelection(first)
+        XCTAssertFalse(nav.planBarVisible, "A late completion belongs to the earlier selection")
+        nav.open(.passage(.init()))
+        XCTAssertFalse(nav.planBarVisible, "The reader still owns the bottom edge")
+        nav.pop()
+        checkReturn()
+
+        selectModules()
+        nav.present(.importedDecks)
+        nav.pop()
+        checkReturn()
+
+        selectModules()
+        nav.openCover(.deck(.init(deck: .starter(), origin: .imported, modifiedAt: nil)))
+        nav.visibleCover = nil
+        checkReturn()
+
+        selectModules()
+        nav.libraryTapped()
+        nav.libraryDidAppear()
+        nav.showingLibrary = false
+        nav.libraryDidDismiss()
+        checkReturn()
+
+        selectModules()
+        nav.select(.today)
+        checkReturn()
+        nav.select(.settings)
+        XCTAssertEqual(settings.wrappedValue, [.settingsPage(.modules)])
+        checkReturn()
     }
 
     func testLibraryModulesReusesSettingsModuleManager() {

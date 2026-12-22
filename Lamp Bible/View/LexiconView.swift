@@ -4032,6 +4032,7 @@ struct LexiconSheetView: View {
                     .tabViewStyle(.page(indexDisplayMode: .never))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .onChange(of: currentPage) { _, newPage in
+                        if inPane { lookup.selectPage(newPage, in: loader.cachedLexicons) }
                         // Debounce: only update settledPage after swipe finishes (no change for 250ms)
                         settleTask?.cancel()
                         settleTask = Task {
@@ -4101,7 +4102,10 @@ struct LexiconSheetView: View {
                 )
             }
             .onReceive(loader.$cachedLexicons.dropFirst()) { keys in
-                guard let index = lookup.initialPage(in: keys) else { return }
+                guard inPane, loading == request, !keys.isEmpty else { return }
+                let index = lookup.selectedPage(in: keys) ?? 0
+                lookup.selectPage(index, in: keys)
+                settleTask?.cancel()
                 currentPage = index
                 settledPage = index
             }

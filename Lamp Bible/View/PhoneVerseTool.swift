@@ -98,6 +98,10 @@ struct PhoneVerseRequest: Hashable, Sendable {
         return Notes(request: self, footnotes: matches ? data?.footnotes ?? [] : [])
     }
 
+    static func lookup(_ annotation: LampVerseAnnotation) -> PhoneWordLookup? {
+        word(annotation).map { PhoneWordLookup(word: $0) }
+    }
+
     static func word(_ annotation: LampVerseAnnotation) -> AnnotatedWord? {
         guard let strongs = annotation.strongs, !strongs.isEmpty else { return nil }
         let keys = LampStrongsKey.readerLookupKeys([strongs])
@@ -122,7 +126,7 @@ struct PhoneVerseTool: View {
     let source: PhoneVerseSource
     let visible: Int
     let text: LampToolText
-    let openWord: (AnnotatedWord) -> Void
+    let openWord: (PhoneWordLookup) -> Void
     let openPassage: (Int) -> Void
     @AppStorage("reader.crossReferences.canonicalOrder") private var canonical = false
     @Environment(\.panelObscuredBottom) private var bottom
@@ -208,8 +212,8 @@ struct PhoneVerseTool: View {
             VStack(spacing: 0) {
                 ForEach(Array(group.lexical.enumerated()), id: \.offset) { index, annotation in
                     if index > 0 { Divider() }
-                    if let word = PhoneVerseRequest.word(annotation) {
-                        Button { openWord(word) } label: { wordRow(annotation) }
+                    if let lookup = PhoneVerseRequest.lookup(annotation) {
+                        Button { openWord(lookup) } label: { wordRow(annotation) }
                             .buttonStyle(.plain)
                             .accessibilityIdentifier("lamp.verse.word.\(index)")
                     } else {

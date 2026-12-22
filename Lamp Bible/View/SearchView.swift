@@ -3650,11 +3650,16 @@ struct CommentaryEntrySheet: View {
         readerLexicon.open(.strongs(key, translationID: translationId), leaving: leaveStudySheet) { strongsKey = key }
     }
 
-    func lexicon(for key: String, leaving commentary: StudySheetExit) -> LexiconSheetView {
+    func lexicon(
+        for key: String, leaving commentary: StudySheetExit,
+        afterDismissal: @escaping (@escaping () -> Void) -> Void = { open in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { open() }
+        }
+    ) -> LexiconSheetView {
         PhoneWordLookup.strongs(key, translationID: translationId)
             .view(translationID: reader.translationID) { verse in
                 commentary.dismiss()
-                reader.open(verse)
+                afterDismissal { reader.open(verse) }
             }
     }
 

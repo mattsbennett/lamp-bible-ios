@@ -128,9 +128,12 @@ final class AppNavigator {
     private(set) var path: [Screen] = [] {
         didSet {
             if oldValue.first != path.first { pendingBible = nil }
+            if !path.isEmpty { settingsModuleSelectionID = nil }
         }
     }
-    private(set) var cover: Cover?
+    private(set) var cover: Cover? {
+        didSet { if cover != nil { settingsModuleSelectionID = nil } }
+    }
     // A book or deck can itself open from a linked sheet. Leave that sheet
     // mounted underneath it. Each presenter owns at most one sheet.
     final class CoverHost {
@@ -162,7 +165,9 @@ final class AppNavigator {
         get { libraryState == .requested || libraryState == .dismissOnAppearance || libraryState == .showing }
         set {
             switch (libraryState, newValue) {
-            case (.closed, true): libraryState = .requested
+            case (.closed, true):
+                settingsModuleSelectionID = nil
+                libraryState = .requested
             // Keep the request alive until onAppear. Retracting it early
             // can cancel presentation without ever sending onDismiss.
             case (.requested, false): libraryState = .dismissOnAppearance
@@ -208,9 +213,28 @@ final class AppNavigator {
     private var chapterName = "Reader"
 
     private(set) var selectedTab = Tab.today
-    private(set) var settingsPage: SettingsPage?
+    private(set) var settingsPage: SettingsPage? {
+        didSet { if settingsPage != .modules { settingsModuleSelectionID = nil } }
+    }
+
+    /// Settings retains its page under other screens, but selection belongs
+    /// only to the visible Module Manager. Its toolbar takes the bar's place.
+    private(set) var settingsModuleSelectionID: UUID?
+    var planBarVisible: Bool { path.isEmpty && settingsModuleSelectionID == nil }
+
+    func beginSettingsModuleSelection(_ id: UUID) {
+        // A menu action can arrive after a link has taken us elsewhere.
+        guard selectedTab == .settings, settingsPage == .modules, path.isEmpty,
+              cover == nil, presented == nil, !libraryIsUp else { return }
+        settingsModuleSelectionID = id
+    }
+
+    func endSettingsModuleSelection(_ id: UUID) {
+        if settingsModuleSelectionID == id { settingsModuleSelectionID = nil }
+    }
 
     func select(_ tab: Tab) {
+        settingsModuleSelectionID = nil
         showingLibrary = false
         writingLoad?.cancel()
         closeSheets()
@@ -342,6 +366,7 @@ final class AppNavigator {
     }
 
     func present(_ item: Item, onClose: @escaping () -> Void = {}) {
+        settingsModuleSelectionID = nil
         showingLibrary = false
         writingLoad?.cancel()
         // A host's weak reference goes nil before its deinit task can run.
