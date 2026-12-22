@@ -400,7 +400,7 @@ final class CommentaryLinkReadTests: XCTestCase {
     }
 
     /// The pinned page shows the writing's pictures, and lets go of a
-    /// writing that has gone, whose files have somewhere to move.
+    /// writing that has gone.
     @MainActor
     func testAPinnedWritingHoldsItsFilesWhileItIsShown() async throws {
         let database = try UserModulesFixture.empty(in: self)

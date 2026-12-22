@@ -6748,9 +6748,12 @@ final class PersonalLibraryTests: XCTestCase {
     }
 
     /// Saves the writing as its open view does, with its module gone.
-    private func recover(_ id: String, _ line: WritingSaveLine, _ writings: WritingStore) async throws -> String {
-        let draft = Devotional(meta: DevotionalMeta(id: id, title: id, created: 1, lastModified: 1_730_000_010),
+    private func recover(
+        _ id: String, _ line: WritingSaveLine, _ writings: WritingStore, media: [DevotionalMediaReference]? = nil
+    ) async throws -> String {
+        var draft = Devotional(meta: DevotionalMeta(id: id, title: id, created: 1, lastModified: 1_730_000_010),
                                markdownContent: "Typed")
+        draft.media = media
         _ = try await line.saveHeld(.init(writing: draft, markdown: "Typed"), moduleId: "journal", over: 1_730_000_010,
                                     snapshot: line.takeSnapshot(), store: writings)
         return try XCTUnwrap(line.recovery).writing.id
@@ -6797,6 +6800,105 @@ final class PersonalLibraryTests: XCTestCase {
             let removed = LampSyncRemovedModules.load(fromLibraryAt: library.rootURL).removedAt
             XCTAssertNil(removed[paths.document])
             XCTAssertNil(removed[paths.review])
+        }
+    }
+
+    /// Writings deleted on another device, then their module, while they are
+    /// open here. Two are recovered. The other device had also deleted the
+    /// files of one of those from the server. The third never is, and shows
+    /// that the passes do clear what a deleted writing leaves.
+    func testARecoveredWritingsFilesOutliveEveryPassAndARelaunch() async throws {
+        let (first, server, pass) = try await settledNotes()
+        let kept = "Kept", removed = "Removed", lost = "Lost"
+        let picture = DevotionalMediaReference(id: "map", type: .image, filename: "map.png", mimeType: "image/png")
+        var paths: [String: [String]] = [:]
+        for id in [kept, removed, lost] {
+            try leavePicture(in: writingPictures(id, in: first))
+            try await first.phone.library.savePersonalDevotional(writing(id, in: "journal", picture: true))
+            let own = try workspace(first, id)
+            try first.readRoots.reviewStore.save(
+                LampWritingReview(writingID: id, document: "outline.md").markingAssistantChange(from: "Dra", to: "Draft"))
+            paths[id] = [own.document, own.review,
+                         try LampSyncFolderLayout.writingReviewPath(writingID: id, document: "outline.md"),
+                         "WritingMedia/journal/\(id)/map.png"]
+        }
+        func files(_ id: String, in store: ModuleDatabase) throws -> [String: Data] {
+            let documents = store.readRoots.documentStore, reviews = store.readRoots.reviewStore
+            let urls = ["document": documents.folderURL(writingID: id).appendingPathComponent("outline.md"),
+                        "marks": try reviews.url(writingID: id),
+                        "document marks": try reviews.url(writingID: id, document: "outline.md"),
+                        "picture": writingPictures(id, in: store).appendingPathComponent("map.png")]
+            return urls.compactMapValues { try? Data(contentsOf: $0) }
+        }
+        _ = try await synced(pass)
+        for path in paths.values.joined() {
+            let member = try await isMember(path, on: server)
+            XCTAssertEqual(member, true, path)
+        }
+
+        let writings = await writings(first)
+        let lines = [kept, removed].map { WritingSaveLine(moduleId: "journal", writingID: $0, store: writings) }
+        let open = lines.map { line in OpenFiles.Hold { line.openFiles } } + [OpenFiles.Hold(writing: lost)]
+        var ledger = LampPersonalDeletionLedger()
+        for id in [kept, removed, lost] { ledger.recordDeletion(.devotional, id, at: ModuleDatabase.nowMilliseconds()) }
+        let incoming = try ledger.encoded()
+        let gone = try XCTUnwrap(paths[removed])
+        for path in gone {
+            let revision = await server.file(path)?.revision
+            try await server.delete(path, condition: .ifRevision(try XCTUnwrap(revision)))
+        }
+        _ = try await LampSyncSettingsStore.update(in: pass.storage) { bundle in
+            bundle.personalDeletions = incoming
+            for path in gone { bundle.manifest = try bundle.manifest.removing(path, at: ModuleDatabase.nowMilliseconds(), revision: nil) }
+        }
+        _ = try await synced(pass)
+        try await removeModuleElsewhere(journal, server, pass)
+        _ = try await synced(pass)
+        let copies = [try await recover(kept, lines[0], writings, media: [picture]),
+                      try await recover(removed, lines[1], writings, media: [picture])]
+        let before = try [kept, removed].map { try files($0, in: first) }
+        XCTAssertEqual(before.map(\.count), [4, 4])
+        let unclaimed = try files(lost, in: first)
+        XCTAssertEqual(unclaimed.count, 4, "Open until now")
+
+        for hold in open { hold.end() }
+        XCTAssertTrue(OpenFiles.writings.isDisjoint(with: [kept, removed, lost] + copies))
+        await server.resetLog()
+        var store = first, current = pass
+        var saved: [LampDevotional] = []
+        for id in copies {
+            let row = try await first.phone.library.heldWriting(id: id)
+            saved.append(try XCTUnwrap(row))
+        }
+        for round in 1...4 {
+            if round == 2 {
+                store = try ModuleDatabase(at: first.fileURL)
+                try await store.phone.load()
+                current = LibrarySyncPass(storage: pass.storage, source: pass.source, database: store, defaults: pass.defaults)
+            }
+            let report = try await synced(current)
+            let library = store.phone.library
+            XCTAssertEqual(try [kept, removed].map { try files($0, in: store) }, before, "Pass \(round)")
+            let waiting = try await library.pendingWritingMoveSourceIDs()
+            XCTAssertEqual(Set(waiting), [kept, removed], "Pass \(round)")
+            for (index, id) in copies.enumerated() {
+                let row = try await library.heldWriting(id: id)
+                XCTAssertEqual(row, saved[index], "Pass \(round)")
+                let pictures = writingPictures(id, in: store)
+                let names = try FileManager.default.contentsOfDirectory(atPath: pictures.path)
+                XCTAssertEqual(try names.map { try Data(contentsOf: pictures.appendingPathComponent($0)) }, [Data([7])])
+            }
+            // On the server, what the other device left there stays.
+            let deletes = await server.deleteAttempts
+            XCTAssertTrue(Set(deletes + report.deletionsSent).isDisjoint(with: [kept, removed].flatMap { paths[$0] ?? [] }), "Pass \(round)")
+            for (id, expected) in [(kept, true), (removed, false), (lost, false)] {
+                // Core leaves a removed module's pictures on the server, for a reinstall.
+                for path in paths[id] ?? [] where id != lost || !path.hasPrefix("WritingMedia/") {
+                    let member = try await isMember(path, on: server)
+                    XCTAssertEqual(member, expected, "Pass \(round): \(path)")
+                }
+            }
+            XCTAssertEqual(try files(lost, in: store), [:], "Pass \(round)")
         }
     }
 

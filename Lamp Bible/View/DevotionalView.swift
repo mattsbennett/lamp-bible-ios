@@ -43,7 +43,7 @@ final class WritingSaveLine {
 
     // Before the claim, media registration proceeds independently as it
     // always has. A library save must also await any of that work still
-    // finishing. Recovery can sweep the folder the file was placed in.
+    // finishing. A recovery copies only the files its draft names by then.
     private var earlierMedia: [UUID: Task<Void, Never>] = [:]
 
     func addMedia(store: WritingStore = .shared, _ add: @escaping @MainActor () async -> Void) {
@@ -302,7 +302,7 @@ final class WritingSaveLine {
             }
             // The claim may have landed during the old-store write, after
             // this turn took its snapshot. Register any last file before
-            // core moves the draft and sweeps its old folder.
+            // core saves the draft under a new ID, with copies of its files.
             guard store.usesLibrary else { throw error }
             switch error {
             case LampLibraryError.moduleNotFound, LampLibraryError.invalidPersonalContent: break
