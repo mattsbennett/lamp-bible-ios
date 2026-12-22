@@ -310,6 +310,41 @@ final class LibraryNavigationTests: XCTestCase {
         }
     }
 
+    /// The device's calendar for as long as `body` runs.
+    private func withDeviceCalendar(_ identifier: String, _ body: () throws -> Void) rethrows {
+        let defaults = UserDefaults.standard
+        let old = defaults.persistentDomain(forName: Bundle.main.bundleIdentifier!)?["AppleLocale"]
+        func use(_ value: Any?) {
+            defaults.set(value, forKey: "AppleLocale")
+            // Has Foundation read the locale again, the calendar with it.
+            NSTimeZone.resetSystemTimeZone()
+        }
+        use("en_US@calendar=" + identifier)
+        defer { use(old) }
+        try body()
+    }
+
+    func testPlanDaysAreGregorianWhateverTheDevicesCalendar() throws {
+        let plan = Plan(id: "p", name: "Plan", duration: 366)
+        try withDeviceCalendar("hebrew") {
+            XCTAssertEqual(Calendar.current.identifier, .hebrew, "the test's own way of setting the calendar")
+            for (year, month, day, expected, days) in [
+                (2026, 12, 21, 355, 365), (2027, 1, 1, 1, 365), (2024, 12, 31, 366, 366), (2025, 3, 1, 60, 365)
+            ] {
+                let date = try XCTUnwrap(Calendar.iso8601.date(from: DateComponents(year: year, month: month, day: day, hour: 12)))
+                let metadata = PlanMetaData(id: plan.id, plan: plan, date: date, userSettings: UserSettings()) { id, index in
+                    PlanDay(planId: id, day: index, readingsJson: #"[{"sv":1001001,"ev":1001001}]"#)
+                }
+                XCTAssertEqual(metadata.displayDay, expected)
+                XCTAssertEqual(metadata.yearPosition?.days, days)
+                XCTAssertEqual(ContinueCard.reading(in: [metadata], completed: [])?.detail, "Day \(expected) · 1 to go")
+                let progress = try XCTUnwrap(PlanPickerView.progress(of: plan, on: date))
+                XCTAssertEqual(progress.day, expected)
+                XCTAssertEqual(progress.total, days)
+            }
+        }
+    }
+
     func testContinueShowsCalendarDayWhileReadingsKeepTheLeapDaySlot() throws {
         let plan = Plan(id: "p", name: "Plan", duration: 366)
         for (year, day) in [(2025, 60), (2024, 61)] {

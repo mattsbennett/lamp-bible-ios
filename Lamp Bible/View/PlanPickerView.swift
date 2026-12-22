@@ -233,7 +233,7 @@ struct PlanPickerView: View {
         let weekRead = days.reduce(0) { $0 + $1.read }
         let weekTotal = days.reduce(0) { $0 + $1.total }
         return VStack(alignment: .leading, spacing: 12) {
-            if let progress = progress(of: plan) {
+            if let progress = Self.progress(of: plan) {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Day \(progress.day) of \(progress.total)")
                         .font(.subheadline.weight(.semibold))
@@ -286,11 +286,8 @@ struct PlanPickerView: View {
     }
 
     /// Where today falls in the plan: plans run by the day of the year.
-    private func progress(of plan: Plan) -> (day: Int, total: Int, fraction: Double)? {
-        let calendar = Calendar.current
-        let now = Date.now
-        guard let day = calendar.ordinality(of: .day, in: .year, for: now) else { return nil }
-        let daysInYear = calendar.range(of: .day, in: .year, for: now)?.count ?? 365
+    static func progress(of plan: Plan, on date: Date = .now) -> (day: Int, total: Int, fraction: Double)? {
+        guard let (day, daysInYear) = Calendar.planYearPosition(of: date) else { return nil }
         let total = plan.duration.map { $0 >= 365 ? daysInYear : $0 } ?? daysInYear
         guard total > 0 else { return nil }
         let clamped = min(day, total)

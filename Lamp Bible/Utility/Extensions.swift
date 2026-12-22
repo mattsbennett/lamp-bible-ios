@@ -79,7 +79,17 @@ extension UIApplication {
 }
 
 extension Calendar {
-    static let iso8601 = Calendar(identifier: .iso8601)
+    /// Made afresh, so it is in the time zone the device is in now.
+    static var iso8601: Calendar { Calendar(identifier: .iso8601) }
+
+    /// Where a date falls in the year plans run by: the Gregorian one,
+    /// whichever calendar the device shows its dates in.
+    static func planYearPosition(of date: Date) -> (day: Int, days: Int)? {
+        let calendar = iso8601
+        guard let day = calendar.ordinality(of: .day, in: .year, for: date),
+              let days = calendar.range(of: .day, in: .year, for: date)?.count else { return nil }
+        return (day, days)
+    }
 }
 
 extension Int {

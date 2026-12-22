@@ -194,12 +194,8 @@ struct ReadingsView: View {
 
     /// "Day 310 of 365": where a year-long plan stands on this date.
     private var heroEyebrow: String {
-        let calendar = Calendar.current
-        let date = planMetaData.date
-        guard let day = planMetaData.displayDay,
-              let days = calendar.range(of: .day, in: .year, for: date)?.count
-        else {
-            return date.formatted(.dateTime.weekday(.wide).month(.wide).day()).uppercased()
+        guard let (day, days) = planMetaData.yearPosition else {
+            return planMetaData.date.formatted(.dateTime.weekday(.wide).month(.wide).day()).uppercased()
         }
         return "DAY \(day) OF \(days)"
     }

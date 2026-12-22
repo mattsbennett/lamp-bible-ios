@@ -15,9 +15,11 @@ class PlanMetaData {
     let date: Date
     /// The day shown on both cards, for plans that run the year. The reading
     /// index reserves February 29 every year.
-    var displayDay: Int? {
+    var displayDay: Int? { yearPosition?.day }
+    /// That day, and how many its year has.
+    var yearPosition: (day: Int, days: Int)? {
         guard let duration = plan.duration, duration >= 365 else { return nil }
-        return Calendar.current.ordinality(of: .day, in: .year, for: date)
+        return Calendar.planYearPosition(of: date)
     }
     let description: String
     let readingTime: Int
